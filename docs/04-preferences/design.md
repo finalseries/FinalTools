@@ -67,7 +67,7 @@ the switch's. The switch keeps its state itself, turns over on a click or Space,
 | --- | --- | --- |
 | K-431 reference | The launcher hidden 6.5 s after the open's own warm-up: a summon, the query `shezhi` shown and drawn, cleared, hidden as a user would; read twice, first at that time and then with the drawing factory replaced | The query's drawing is 01's and stays for the process's life (no release at a hide), so it belongs in the reference, not in what the settings window leaves. The empty baseline (summon and Esc, 6.5 s) is still measured and printed. |
 | K-431 fallback time | 10 s after the settings window closes | The segment heap gives freed memory back; the launcher's own tests settle in 4.5 s (history) and 6.5 s (launcher). 10 s leaves margin. |
-| K-431 line | The reading with the drawing factory replaced at most 3 MiB above the reference read the same way; asserted for the four samples after the first close and for cycles 2 to 5 | The owner's ruling after the stopped gate, replacing "+6 MiB raw". Replacing the factory lets go of the software rasteriser's per-worker scratch, whose number no condition can bound (below). With that scratch's change taken out, every reading after a close sat at the reference plus 1.61 to 2.06 MiB in three runs on the desktop. No block size is in any condition. |
+| K-431 line | The reading with the drawing factory replaced at most 4 MiB above the reference read the same way; asserted for the four samples after the first close and for cycles 2 to 5 | The owner's ruling after evidence round 3 ("+4 MB"), replacing the 3 MiB of the ruling after the stopped gate, which had replaced "+6 MiB raw". In evidence round 3 the five cycles settled at +2.17 to +2.39 MiB with GDI and USER at 17 and 18, so the settings window does not leak; a 0.61 MiB margin was not worth a formal gate failing by chance, and 4 MiB still catches a window that is truly not released (+7 MiB or more). Replacing the factory lets go of the software rasteriser's per-worker scratch, whose number no condition can bound (below). No block size is in any condition. |
 | K-431 limit | At most 50 MiB of private bytes in every first reading: the reference after the query, the four samples and cycles 2 to 5 | Section 9. Private bytes are the commit charge (`PrivateUsage`), not resident pages. The empty baseline and the open window (`2-open`) are printed only: the baseline was below the reference in every run, and the scenario bounds the window once it is closed, not while it is open. |
 | K-431 objects | GDI and USER after each later open and close no higher than after the first | The first open adds GDI objects once (9 to 17 on the desktop, in all three runs); later opens and closes added none. |
 
@@ -145,19 +145,33 @@ replacement is the count of the rasteriser's blocks in that cycle's first readin
 frame with text. A cycle from 2 to 5 whose first reading holds none is printed as a warning; that and a count that is
 unavailable are named in the summary. It is never a pass condition.
 
-**What the comparison can and cannot catch.** The rest above the reference with the blocks' change taken out was +1.61
-to +2.06 MiB in the three runs (below). Under a 3 MiB line, an added amount kept after a close that raises the private
-bytes one for one passes while it stays under about 0.94 to 1.39 MiB: 0.94 MiB where the rest was largest (+2.06 MiB,
-cycle 4 of the stopped gate), 1.39 MiB where it was smallest (+1.61 MiB, the samples of evidence round 2). These margins
-come from subtraction, not from readings after a real replacement; the evidence round gives the real figures. The
-comparison cannot catch an increase that the commit charge does not show, or one that other memory falling hides.
+**What the comparison can and cannot catch.** In evidence round 3, the first run with real replacements, the second
+readings of sample 1 and cycles 2 to 5 sat +2,273,280 to +2,510,848 bytes above `1c` (+2.17 to +2.39 MiB). Under the 4
+MiB line, an added amount kept after a close that raises the private bytes one for one passes while it stays under about
+1.61 to 1.83 MiB: 1,683,456 bytes at cycle 5, 1,921,024 at sample 1. A window that is truly not released, +7 MiB or
+more, fails. The comparison cannot catch an increase that the commit charge does not show, or one that other memory
+falling hides (sample 4 below).
 
 The reference's warm-up hides after the query is cleared, while each open hides the input window from the query's four
 lines, so the render target each leaves behind need not be the same size. In the second readings that cancels: the
 replacement drops the target and the factory, so neither holds a target or a factory state. In the first readings it
 does not cancel.
 
-The readings with the factory replaced have not yet been taken on the desktop; the next evidence round takes them.
+**Evidence round 3, at `0e9196d`** (`gate-pr2/evidence3.md`, `evidence3.log`; 15 passed, 85.31 s). DPI 144. Every
+replacement that found the rasteriser's blocks took them to zero (5, 7, 7, 7, 10 and 11 blocks), in 1.14 to 1.32 ms; the
+three at the cold samples 2 to 4 found none and took 32 to 34 us. `1b-after-query` read 15,122,432 bytes and
+`1c-after-query-released` 8,572,928. The first readings peaked at 22,519,808 (cycle 5), under 50 MiB. Second readings
+against `1c`: sample 1 +2,273,280, samples 2 and 3 +212,992 and +192,512, sample 4 −3,203,072, cycles 2 to 5 +2,428,928,
++2,494,464, +2,498,560 and +2,510,848, each 54 to 64 ms after its first reading. Threads 30 to 33, GDI and USER (17, 18)
+in every cycle, no report retried, no figure unavailable, no cycle without blocks.
+
+Seen in one run only (evidence round 3): `d3d10warp.dll` was absent from every reading taken after a replacement before
+the next frame, and the test lists it as unloaded at sample 4. At sample 4, 13.3 s after the first close and with no
+frame since sample 1's replacement, the private region of about 3.4 MB outside the heaps (3,395,584 bytes after each
+close, at the same base as the baseline's 1,802,240) was gone as well, and the private bytes fell to 5,353,472, below
+the empty baseline's 7,819,264. *Inference:* most of the increase that stays after a replacement (+2.17 to +2.39 MiB)
+lives in that region and in heap slack tied to the software rasteriser, released some seconds after its module goes.
+This was not investigated further.
 
 Measured on the desktop, first readings (private bytes, at 144 DPI; "without the blocks" is the change against the
 reference less the change in 932,576-byte blocks, a diagnostic and not a criterion):

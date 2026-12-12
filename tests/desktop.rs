@@ -5890,10 +5890,10 @@ mod preferences {
         const DPI: usize = 4;
         const QUERY: usize = 5;
         /// K-431's declared values: the fallback time after closing; the line for the second readings, taken after the
-        /// drawing factory is replaced, above the reference after the query read the same way (3 MiB, the owner's
-        /// ruling after the stopped gate); and the total limit for the first readings.
+        /// drawing factory is replaced, above the reference after the query read the same way (4 MiB, the owner's
+        /// ruling after evidence round 3); and the total limit for the first readings.
         const FALLBACK: Duration = Duration::from_secs(10);
-        const K431_LINE: usize = 3 * 1024 * 1024;
+        const K431_LINE: usize = 4 * 1024 * 1024;
         const K431_LIMIT: usize = 50 * 1024 * 1024;
         /// K-431's open and close cycles in one run, the first included.
         const K431_CYCLES: usize = 5;
@@ -6749,7 +6749,7 @@ mod preferences {
         /// that time, asserted against 50 MiB only. The second follows after the input window's drawing factory is
         /// replaced through the test build's command: that lets go of the software rasteriser's per-worker text
         /// scratch, whose number changes frame by frame with no bound found (`docs/02-clipboard/design.md:211-230`,
-        /// design.md section 4). It is compared with the reference after the query read the same way, at most 3 MiB
+        /// design.md section 4). It is compared with the reference after the query read the same way, at most 4 MiB
         /// above it.
         ///
         /// The reference is taken after the open's own warm-up: the query `shezhi` shown and drawn, cleared, hidden
@@ -6866,7 +6866,7 @@ mod preferences {
                 keep_report(&run, label, &report, unsaved);
                 (report, done)
             };
-            // The line: the reference after the query with its factory replaced the same way, plus 3 MiB.
+            // The line: the reference after the query with its factory replaced the same way, plus 4 MiB.
             let (reference, reference_done) = released("1c-after-query-released", &query_report, &mut unsaved);
             let reference_at = reference_done.duration_since(hidden);
             eprintln!(
@@ -6876,7 +6876,7 @@ mod preferences {
             );
             let line_base = private_of(&reference)
                 .unwrap_or_else(|why| panic!("K-431 1c-after-query-released: the reference's private bytes are unavailable ({why}); no second reading could be compared"));
-            eprintln!("K-431 the line: 1c-after-query-released {line_base} + 3 MiB = {}", line_base + K431_LINE);
+            eprintln!("K-431 the line: 1c-after-query-released {line_base} + 4 MiB = {}", line_base + K431_LINE);
             // A difference between two figures, or unavailable when either is.
             let diff = |now: &Result<usize, String>, then: &Result<usize, String>| match (now, then) {
                 (Ok(a), Ok(b)) => format!("{:+}", *a as i64 - *b as i64),
@@ -6903,7 +6903,7 @@ mod preferences {
             // The line, for a second reading.
             let over_line = |now: usize, when: &str| {
                 (now > line_base + K431_LINE)
-                    .then(|| format!("K-431: {now} bytes {when}, factory replaced, more than 3 MiB above 1c-after-query-released {line_base}"))
+                    .then(|| format!("K-431: {now} bytes {when}, factory replaced, more than 4 MiB above 1c-after-query-released {line_base}"))
             };
             let second_line = |now: &Result<usize, String>| {
                 format!("private {}; against 1c-after-query-released {}", figure(now), diff(now, &Ok(line_base)))
