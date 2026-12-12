@@ -71,6 +71,17 @@ pub enum Role {
     Warning,
 }
 
+/// What a field's reason line does when the field shows the value in effect (4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason<'a> {
+    /// Says why a value was refused.
+    Say(&'a str),
+    /// Cleared if it spoke for the field: a commit of the field, or a change of it from outside.
+    Clear,
+    /// Left as it is: Esc puts back only the typed text (Q6).
+    Keep,
+}
+
 /// What a control's notification means for the waiting changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said {
@@ -287,29 +298,55 @@ impl Page {
     pub fn refresh(&self, before: &Settings, now: &Settings, keep: impl Fn(LauncherField) -> bool) {
         for f in ALL {
             if !keep(f) && differs(f, before, now) {
-                self.show(f, now, None);
+                self.show(f, now, Reason::Clear);
             }
         }
     }
 
-    /// Field `f` shows the value in effect, and its reason line says `reason`, or is cleared if it spoke for `f`.
-    pub fn show(&self, f: LauncherField, now: &Settings, reason: Option<&str>) {
+    /// Field `f` shows the value in effect, and its reason line does as `reason` says.
+    pub fn show(&self, f: LauncherField, now: &Settings, reason: Reason) {
         self.write(f, now);
         let side = side_of(f);
-        let line = if side == 0 { self.pinned_reason } else { self.recents_limit_reason };
+        let line = self.reason_line(f);
         let mut owners = REASON_OF.with(|r| r.get());
         match reason {
-            Some(text) => {
+            Reason::Say(text) => {
                 owners[side] = Some(f);
                 controls::set_label(line, text);
             }
-            None if owners[side] == Some(f) => {
+            Reason::Clear if owners[side] == Some(f) => {
                 owners[side] = None;
                 controls::set_label(line, "");
             }
-            None => {}
+            Reason::Clear | Reason::Keep => {}
         }
         REASON_OF.with(|r| r.set(owners));
+    }
+
+    /// The line under field `f`'s column that says why its value was refused.
+    pub fn reason_line(&self, f: LauncherField) -> HWND {
+        if side_of(f) == 0 {
+            self.pinned_reason
+        } else {
+            self.recents_limit_reason
+        }
+    }
+
+    /// Whether a refusal of field `f` shows on screen now.
+    pub fn shows_reason(&self, f: LauncherField) -> bool {
+        REASON_OF.with(|r| r.get())[side_of(f)] == Some(f) && !controls::label_text(self.reason_line(f)).is_empty()
+    }
+
+    /// The control that shows field `f`.
+    pub fn control(&self, f: LauncherField) -> HWND {
+        match f {
+            LauncherField::Position => self.position,
+            LauncherField::Retention => self.retention,
+            LauncherField::SearchApps => self.search,
+            LauncherField::ShowRecents => self.recents,
+            LauncherField::PinnedLimit => self.pinned,
+            LauncherField::RecentsLimit => self.recents_limit,
+        }
     }
 
     fn write(&self, f: LauncherField, now: &Settings) {

@@ -428,6 +428,62 @@ fn bright_share_of_box(check: HWND) -> (f64, usize) {
     }
 }
 
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    // SAFETY: a plain query.
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    r
+}
+
+/// The work area of the monitor `hwnd` is on.
+fn work_of(hwnd: HWND) -> RECT {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries; the structure is sized and outlives the call.
+    let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) };
+    mi.rcWork
+}
+
+/// The settings window's frame around client rectangle `c` at `dpi`.
+fn frame_at(c: RECT, dpi: u32) -> RECT {
+    let mut out = c;
+    // SAFETY: adjusts a local rectangle.
+    let _ = unsafe {
+        windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut out, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, false, WS_EX_CONTROLPARENT, dpi)
+    };
+    out
+}
+
+/// The minimum size the window answers `WM_GETMINMAXINFO` with.
+fn min_track_of(hwnd: HWND) -> (i32, i32) {
+    let mut mm = MINMAXINFO::default();
+    // SAFETY: the structure lives on this stack for the whole send.
+    unsafe {
+        SendMessageW(hwnd, WM_GETMINMAXINFO, None, Some(LPARAM(&mut mm as *mut MINMAXINFO as isize)));
+    }
+    (mm.ptMinTrackSize.x, mm.ptMinTrackSize.y)
+}
+
+/// `WM_DPICHANGED` for `dpi` with suggested rectangle `r`, as the system sends it.
+fn dpi_changed(hwnd: HWND, dpi: u32, r: &RECT) {
+    let d = dpi as usize;
+    // SAFETY: the rectangle lives on the caller's stack for the whole send.
+    unsafe {
+        SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(d | (d << 16))), Some(LPARAM(r as *const RECT as isize)));
+    }
+}
+
+/// Control `ctl`'s rectangle in the client coordinates of page host `host`.
+fn in_host(host: HWND, ctl: HWND) -> RECT {
+    let r = window_rect(ctl);
+    let mut pts = [windows::Win32::Foundation::POINT { x: r.left, y: r.top }, windows::Win32::Foundation::POINT { x: r.right, y: r.bottom }];
+    // SAFETY: maps points of our own windows.
+    unsafe {
+        windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(host), &mut pts);
+    }
+    RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }
+}
+
 // ------------------------------------------------------------------------------------------------- the tests
 
 isolated! {
@@ -659,22 +715,314 @@ isolated! {
         assert!(settings::snapshot().is_none() && !settings::is_other(s.hwnd));
     }
 
-    /// 1.5: `WM_DPICHANGED` applies the suggested rectangle and a font at the new DPI.
-    fn a_dpi_change_applies_the_suggested_rectangle() {
+    /// 1.5, in both directions (review: gemini 2, fable 2): `WM_DPICHANGED` applies the suggested rectangle and a font
+    /// at the new DPI, and the window's minimum size follows the DPI it holds, not the system's answer for the window,
+    /// which on this desktop stays 96. The owner's monitor is the other way round, at 144 asked for 96: there the old
+    /// minimum, taken at 144, was larger than the suggested rectangle.
+    fn a_dpi_change_applies_the_suggested_rectangle_both_ways() {
+        let s = open();
+        assert_eq!((s.dpi, s.font_px), (96, 15));
+        let work = work_of(s.hwnd);
+        assert_eq!(min_track_of(s.hwnd), settings::layout::min_track(work, 96, |c| frame_at(c, 96)), "at 96");
+        // 96 to 144: the rectangle grows by half.
+        let r = window_rect(s.hwnd);
+        let want = RECT { left: r.left + 10, top: r.top + 10, right: r.left + 10 + (r.right - r.left) * 3 / 2, bottom: r.top + 10 + (r.bottom - r.top) * 3 / 2 };
+        dpi_changed(s.hwnd, 144, &want);
+        assert_eq!(window_rect(s.hwnd), want, "96 to 144: the suggested rectangle");
+        let t = snap();
+        assert_eq!((t.dpi, t.font_px), (144, 23), "a font at 144, read from the controls");
+        let min144 = settings::layout::min_track(work, 144, |c| frame_at(c, 144));
+        assert_eq!(min_track_of(s.hwnd), min144, "the minimum follows the DPI the window holds");
+        // 144 to 96: the rectangle shrinks by a third, and a rectangle under the minimum at 144 is taken.
+        let r = window_rect(s.hwnd);
+        let want = RECT { left: r.left, top: r.top, right: r.left + (r.right - r.left) * 2 / 3, bottom: r.top + (r.bottom - r.top) * 2 / 3 };
+        dpi_changed(s.hwnd, 96, &want);
+        assert_eq!(window_rect(s.hwnd), want, "144 to 96: the suggested rectangle");
+        let t = snap();
+        assert_eq!((t.dpi, t.font_px), (96, 15));
+        let min96 = settings::layout::min_track(work, 96, |c| frame_at(c, 96));
+        assert_eq!(min_track_of(s.hwnd), min96);
+        let small = RECT { left: r.left, top: r.top, right: r.left + min96.0, bottom: r.top + min96.1 };
+        assert!(min96.0 < min144.0 && min96.1 < min144.1, "the case needs a rectangle between the two minimums");
+        dpi_changed(s.hwnd, 96, &small);
+        assert_eq!(window_rect(s.hwnd), small, "the least size at 96 is taken while the minimum at 144 is larger");
+    }
+
+    /// Review (codex 5): the font size the window reports is read from its controls, so a control left with another
+    /// font shows as no common font at all.
+    fn the_font_size_is_read_from_the_controls() {
         let s = open();
         assert_eq!(s.font_px, 15);
-        let mut r = RECT::default();
-        // SAFETY: a plain query; the rectangle lives on this stack for the whole send.
+        // SAFETY: a stock font set on our own control.
         unsafe {
-            let _ = GetWindowRect(s.hwnd, &mut r);
-            let want = RECT { left: r.left + 10, top: r.top + 10, right: r.left + 10 + (r.right - r.left) * 3 / 2, bottom: r.top + 10 + (r.bottom - r.top) * 3 / 2 };
-            SendMessageW(s.hwnd, WM_DPICHANGED, Some(WPARAM(144 | (144 << 16))), Some(LPARAM(&want as *const RECT as isize)));
-            let mut got = RECT::default();
-            let _ = GetWindowRect(s.hwnd, &mut got);
-            assert_eq!(got, want);
+            let stock = windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT);
+            SendMessageW(s.pinned_field, WM_SETFONT, Some(WPARAM(stock.0 as usize)), Some(LPARAM(0)));
         }
+        assert_eq!(snap().font_px, 0, "one control holds another font");
+    }
+
+    /// Review (codex 11): the end of a first open after the launcher hid. Destroying the window there records a
+    /// destruction while the open runs; the outcome read before it stands: the user who went elsewhere gets silence,
+    /// a focus failure the focus notice.
+    fn cleanup_never_changes_how_a_first_open_ended() {
+        use ft_actions_core::action::Failure;
+        use ft_launcher_win::tool::{Lost, Started};
+        for (found, lost, want) in [
+            (Started::WentElsewhere, Lost::Inactive, Started::WentElsewhere),
+            (Started::Failed(Failure::NoFocus), Lost::Nothing, Started::Failed(Failure::NoFocus)),
+            (Started::WentElsewhere, Lost::Nothing, Started::WentElsewhere),
+        ] {
+            let s = open();
+            let ended = settings::finish_first_open_as_tested(found, lost);
+            assert_eq!(ended, want, "{found:?} with {lost:?} recorded");
+            // SAFETY: a plain query.
+            assert!(!unsafe { IsWindow(Some(s.hwnd)).as_bool() } && settings::snapshot().is_none(), "the window went");
+        }
+        let s = open();
+        assert_eq!(settings::finish_first_open_as_tested(Started::Up, Lost::Nothing), Started::Up);
+        // SAFETY: a plain query.
+        assert!(unsafe { IsWindow(Some(s.hwnd)).as_bool() }, "a start that came up keeps its window");
+    }
+
+    /// Review (codex 8), REQ-405: at the least window size, a refusal in 最近区显示数量 leaves the field and the line
+    /// under it both in view.
+    fn a_refusal_at_the_least_size_shows_the_field_and_its_reason() {
+        let s = open();
+        // SAFETY: sizing our own window to its least client area at 96.
+        unsafe {
+            let (r, mut c) = (window_rect(s.hwnd), RECT::default());
+            let _ = GetClientRect(s.hwnd, &mut c);
+            let (w, h) = (r.right - r.left - c.right + 480, r.bottom - r.top - c.bottom + 320);
+            SetWindowPos(s.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            let _ = GetClientRect(s.hwnd, &mut c);
+            assert_eq!((c.right, c.bottom), (480, 320), "the least client area");
+        }
+        for _ in 0..5 {
+            key(VK_TAB.0);
+        }
+        assert_eq!(focus(), s.recents_field);
+        type_over("51");
+        key(VK_RETURN.0);
         let t = snap();
-        assert_eq!((t.dpi, t.font_px), (144, 23));
+        assert_eq!(t.reasons[1], "「51」超出范围，请填 1～50 的整数");
+        let mut view = RECT::default();
+        // SAFETY: plain queries on our own windows.
+        let (field, reason) = unsafe {
+            let _ = GetClientRect(t.host, &mut view);
+            let reason = GetDlgItem(Some(t.host), 137).expect("the line under 最近区显示数量");
+            (in_host(t.host, t.recents_field), in_host(t.host, reason))
+        };
+        for (what, r) in [("the field", field), ("its reason", reason)] {
+            assert!(r.top >= view.top && r.bottom <= view.bottom, "{what} at {}..{} within the page's {}..{}", r.top, r.bottom, view.top, view.bottom);
+        }
+    }
+
+    /// Review (fable 4), sketch 1.3 step 3: after a restore from minimized, the focus is on the control that had it at
+    /// the minimize, by a second run of 设置 and by a plain restore (the taskbar's), also after a trip to another
+    /// window before the minimize.
+    fn a_restore_from_minimized_gives_the_focus_back_where_it_was() {
+        let s = open();
+        let look = Look { palette: dark(), work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 }, dpi: 96 };
+        // SAFETY: our own controls and window, on this thread.
+        unsafe {
+            let _ = SetFocus(Some(s.pinned_field));
+            pump();
+            let _ = ShowWindow(s.hwnd, SW_MINIMIZE);
+            pump();
+            assert!(snap().iconic);
+        }
+        // The second run: this desktop has no foreground window, so its answer is no proof; the restore is.
+        let fg = unsafe { GetForegroundWindow() };
+        let _ = settings::open(settings::Entry::Action { launcher: fg }, None, look, Hooks { run, current }, || {});
+        pump();
+        assert!(!snap().iconic, "the second run restored it");
+        assert_eq!(focus(), s.pinned_field, "a second run: the field that had the focus");
+        // SAFETY: as above.
+        unsafe {
+            let _ = ShowWindow(s.hwnd, SW_MINIMIZE);
+            pump();
+            let _ = ShowWindow(s.hwnd, SW_RESTORE);
+            pump();
+        }
+        assert_eq!(focus(), s.pinned_field, "a plain restore: the same field");
+        // Another window between: back, a move to 最近区显示数量, then the minimize.
+        let other = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("other"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 200, None, None, None, None).unwrap()
+        };
+        // SAFETY: as above, and a window of this test.
+        unsafe {
+            let _ = SetActiveWindow(other);
+            pump();
+            let _ = SetActiveWindow(s.hwnd);
+            pump();
+            assert_eq!(focus(), s.pinned_field, "back from the other window");
+            let _ = SetFocus(Some(s.recents_field));
+            pump();
+            let _ = ShowWindow(s.hwnd, SW_MINIMIZE);
+            pump();
+            let _ = SetActiveWindow(other);
+            pump();
+            let _ = ShowWindow(s.hwnd, SW_RESTORE);
+            pump();
+        }
+        assert_eq!(focus(), s.recents_field, "the control that had the focus at the minimize, not the older one");
+        type_over("7");
+        assert_eq!(snap().recents_text, "7", "typing goes to it");
+        // SAFETY: a window of this test.
+        unsafe {
+            let _ = DestroyWindow(other);
+        }
+    }
+
+    /// Review (codex 13), Q6 and 4.3: Esc puts back only the typed text; the reason for the refusal before stays until
+    /// the next commit of the field.
+    fn esc_keeps_the_reason_of_the_refusal_before() {
+        let s = open();
+        // SAFETY: our own control.
+        unsafe {
+            let _ = SetFocus(Some(s.pinned_field));
+        }
+        type_over("51");
+        key(VK_RETURN.0);
+        let why = "「51」超出范围，请填 1～50 的整数";
+        assert_eq!(snap().reasons[0], why);
+        type_over("8");
+        key(VK_ESCAPE.0);
+        let t = snap();
+        assert_eq!((t.pinned_text.as_str(), t.reasons[0].as_str()), ("10", why), "the value in effect back, the reason kept");
+        type_over("9");
+        key(VK_RETURN.0);
+        let t = snap();
+        assert_eq!((now().pinned_limit, t.reasons[0].as_str()), (9, ""), "the next commit of the field clears it");
+    }
+
+    /// Review (gemini 5): a refusal never shown, because newer text of the same field took its place, keeps nothing
+    /// open: the close applies the newer value and closes.
+    fn a_superseded_refusal_does_not_hold_the_close() {
+        let s = open();
+        // SAFETY: our own controls and window.
+        unsafe {
+            let _ = SetFocus(Some(s.pinned_field));
+        }
+        type_over("51");
+        // Leaving posts its commit; the focus comes back and newer text is typed before the posted commit runs.
+        // SAFETY: as above.
+        unsafe {
+            let _ = SetFocus(Some(s.recents_field));
+            let _ = SetFocus(Some(s.pinned_field));
+            SendMessageW(s.pinned_field, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            let text = HSTRING::from("20");
+            SendMessageW(s.pinned_field, windows::Win32::UI::Controls::EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(text.as_ptr() as isize)));
+            SendMessageW(s.hwnd, WM_CLOSE, None, None);
+        }
+        assert_eq!(now().pinned_limit, 20, "the newer text was applied");
+        // SAFETY: a plain query.
+        assert!(!unsafe { IsWindow(Some(s.hwnd)).as_bool() }, "nothing refused shows: the close closed");
+        pump();
+    }
+
+    /// Review (codex 10), Q6: a close that arrives inside a hub run, while a valid change is being applied, is carried
+    /// out when the run ends.
+    fn a_close_inside_a_run_closes_when_the_run_ends() {
+        let s = open();
+        // SAFETY: our own controls.
+        unsafe {
+            let _ = SetFocus(Some(s.pinned_field));
+        }
+        type_over("17");
+        // SAFETY: as above.
+        unsafe {
+            let _ = SetFocus(Some(s.recents_field));
+        }
+        settings::run_queue(
+            || {},
+            || Some(now()),
+            |n| {
+                NOW.with(|v| *v.borrow_mut() = n.clone());
+                settings::changed(&Current { launcher: n });
+                // SAFETY: a close sent to our own window from inside the run.
+                unsafe {
+                    SendMessageW(s.hwnd, WM_CLOSE, None, None);
+                }
+                // SAFETY: a plain query.
+                assert!(unsafe { IsWindow(Some(s.hwnd)).as_bool() }, "not inside the run");
+            },
+        );
+        assert_eq!(now().pinned_limit, 17);
+        // SAFETY: a plain query.
+        assert!(!unsafe { IsWindow(Some(s.hwnd)).as_bool() } && settings::snapshot().is_none(), "the run closed it at its end");
+        pump();
+    }
+
+    /// Review (codex 14, gemini 4), sketch 4.2: an insertion the edit cut is refused even when the cut is reported
+    /// before the field's first change. The limit is lowered here only to make the edit cut; the program's is the
+    /// largest a one-line edit takes.
+    fn a_cut_insertion_is_refused_whichever_notification_comes_first() {
+        use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL};
+        let s = open();
+        record_host(s.host);
+        // SAFETY: messages to our own field.
+        unsafe {
+            let _ = SetFocus(Some(s.pinned_field));
+            SendMessageW(s.pinned_field, EM_SETLIMITTEXT, Some(WPARAM(2)), None);
+            SendMessageW(s.pinned_field, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            let text = HSTRING::from("12345");
+            SendMessageW(s.pinned_field, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(text.as_ptr() as isize)));
+        }
+        let order: Vec<u32> = SEEN.with(|v| v.borrow().iter().filter(|x| x.0 == WM_COMMAND && x.2 == s.pinned_field).map(|x| x.1).filter(|c| [EN_MAXTEXT, EN_CHANGE].contains(c)).collect());
+        assert_eq!(order, [EN_MAXTEXT, EN_CHANGE], "the cut is reported first");
+        assert_eq!(snap().pinned_text, "12");
+        key(VK_RETURN.0);
+        let t = snap();
+        assert_eq!((now().pinned_limit, APPLIED.with(Cell::get)), (10, 0), "nothing applied");
+        assert_eq!((t.pinned_text.as_str(), t.reasons[0].as_str()), ("10", "「12」超出范围，请填 1～50 的整数"));
+    }
+
+    /// Review (codex 9): when the page host's class fails to register after the window's class did, a later open
+    /// registers what is missing and comes up.
+    fn a_half_failed_registration_lets_a_later_open_work() {
+        let start = || settings::start(Look { palette: dark(), work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 }, dpi: 96 }, Hooks { run, current });
+        // SAFETY: a class of this test under the host's name, registered and unregistered here.
+        unsafe {
+            let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+            let name = w!("FinalTools.SettingsPage");
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                // SAFETY: default handling.
+                unsafe { DefWindowProcW(h, m, w, l) }
+            }
+            let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(plain), hInstance: module.into(), lpszClassName: name, ..Default::default() };
+            assert_ne!(RegisterClassExW(&wc), 0);
+            assert!(matches!(start(), ft_launcher_win::tool::Started::Failed(_)), "the host's class is taken");
+            assert!(settings::snapshot().is_none());
+            UnregisterClassW(name, Some(module.into())).unwrap();
+        }
+        assert_eq!(start(), ft_launcher_win::tool::Started::Up, "the cause is gone: the open works");
+        assert!(settings::snapshot().is_some());
+    }
+
+    /// Review (gemini 3, fable 3), K-431: a later open and close adds no GDI and no USER object, and the first leaves
+    /// no USER object: the class is given the system's small icon, so it keeps no small copy of its own.
+    fn a_later_open_and_close_adds_no_objects() {
+        let counts = || {
+            use windows::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS};
+            // SAFETY: plain queries on this process.
+            unsafe { (GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS)) }
+        };
+        let base = counts();
+        let mut after = Vec::new();
+        for _ in 0..3 {
+            let s = open();
+            // SAFETY: our own window.
+            unsafe {
+                SendMessageW(s.hwnd, WM_CLOSE, None, None);
+            }
+            pump();
+            assert!(settings::snapshot().is_none());
+            after.push(counts());
+        }
+        println!("answer	GDI, USER objects: before the first open {base:?}, after each of three opens and closes {after:?}");
+        assert_eq!(after[0].1, base.1, "the first open leaves no USER object");
+        assert!(after[1..].iter().all(|c| *c == after[0]), "later opens add nothing: {after:?}");
     }
 
     /// The child this test's parent runs with [`ENV_FORCE`] set: it opens the window and panics with it open.

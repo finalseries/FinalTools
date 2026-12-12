@@ -303,30 +303,40 @@ pub fn decide(c: &Change, now: &Settings) -> (Done, Option<Settings>) {
 pub struct Pending {
     pub typed: Option<Typed>,
     pub queue: VecDeque<Change>,
+    /// A cut reported for a field before its text changed: the control sends `EN_MAXTEXT` before the `EN_CHANGE` of
+    /// the same insertion, so the mark waits for that field's next text.
+    cut_next: Option<LimitField>,
 }
 
 impl Pending {
     /// The user changed a number field's text. Another field's typed text joins the queue first. The same field keeps
-    /// its `cut` mark until the text is left or reverted.
+    /// its `cut` mark until the text is left or reverted; a cut reported for this field just before marks it too.
     pub fn user_text(&mut self, field: LimitField, text: &str) {
+        let cut_before = self.cut_next.take() == Some(field);
         match &mut self.typed {
-            Some(t) if t.field == field => t.text = text.to_string(),
+            Some(t) if t.field == field => {
+                t.text = text.to_string();
+                t.cut |= cut_before;
+            }
             _ => {
                 self.left();
-                self.typed = Some(Typed { field, text: text.to_string(), cut: false });
+                self.typed = Some(Typed { field, text: text.to_string(), cut: cut_before });
             }
         }
     }
 
-    /// The control cut an insertion into `field`'s text.
+    /// The control cut an insertion into `field`'s text. With no text typed in `field` yet, the mark waits for the
+    /// text the insertion brings, whichever of the two notifications comes first.
     pub fn cut(&mut self, field: LimitField) {
-        if let Some(t) = self.typed.as_mut().filter(|t| t.field == field) {
-            t.cut = true;
+        match self.typed.as_mut().filter(|t| t.field == field) {
+            Some(t) => t.cut = true,
+            None => self.cut_next = Some(field),
         }
     }
 
     /// The typed text joins the queue. True if there was one.
     pub fn left(&mut self) -> bool {
+        self.cut_next = None;
         match self.typed.take() {
             Some(t) => {
                 self.queue.push_back(Change::Typed(t));
@@ -343,6 +353,7 @@ impl Pending {
 
     /// Esc: the typed text goes. The field it was typed in, if any.
     pub fn revert(&mut self) -> Option<LimitField> {
+        self.cut_next = None;
         self.typed.take().map(|t| t.field)
     }
 
@@ -547,9 +558,8 @@ mod tests {
     #[test]
     fn a_cut_mark_stays_until_the_text_is_left() {
         let mut p = Pending::default();
-        p.cut(LimitField::Pinned);
-        assert!(p.typed.is_none(), "nothing typed: nothing to mark");
         p.user_text(LimitField::Pinned, "12");
+        assert!(p.typed.as_ref().is_some_and(|t| !t.cut));
         p.cut(LimitField::Pinned);
         p.user_text(LimitField::Pinned, "123");
         assert!(p.typed.as_ref().is_some_and(|t| t.cut && t.text == "123"));
@@ -558,6 +568,43 @@ mod tests {
         p.left();
         p.user_text(LimitField::Pinned, "4");
         assert!(p.typed.as_ref().is_some_and(|t| !t.cut), "a new text starts unmarked");
+    }
+
+    /// Review finding (codex 14, gemini 4): the edit sends `EN_MAXTEXT` before the `EN_CHANGE` of the same insertion,
+    /// so the cut arrives while the field has no typed text yet, or while another field has. The text that follows
+    /// is marked, and its commit is refused as out of range, never saved as the kept prefix.
+    #[test]
+    fn a_cut_before_the_first_change_marks_the_text_it_brings() {
+        let now = Settings::default();
+        let mut p = Pending::default();
+        p.cut(LimitField::Pinned);
+        assert!(p.typed.is_none(), "nothing typed yet");
+        p.user_text(LimitField::Pinned, "12");
+        assert!(p.typed.as_ref().is_some_and(|t| t.cut && t.text == "12"), "{:?}", p.typed);
+        p.left();
+        let (done, next) = decide(p.front().unwrap(), &now);
+        assert_eq!(done, Done::Refused { field: LauncherField::PinnedLimit, text: "「12」超出范围，请填 1～50 的整数".into() });
+        assert!(next.is_none(), "nothing is applied");
+        p.pop_front();
+
+        // Another field typed first: its text joins the queue unmarked, the new field's text is marked.
+        p.user_text(LimitField::Recents, "5");
+        p.cut(LimitField::Pinned);
+        p.user_text(LimitField::Pinned, "12");
+        p.left();
+        let marks: Vec<(LimitField, bool)> =
+            p.queue.iter().map(|c| match c { Change::Typed(t) => (t.field, t.cut), Change::Edit(_) => unreachable!() }).collect();
+        assert_eq!(marks, [(LimitField::Recents, false), (LimitField::Pinned, true)]);
+
+        // A cut for one field never marks the next text of another, nor survives a revert or a leave.
+        let mut p = Pending::default();
+        p.cut(LimitField::Recents);
+        p.user_text(LimitField::Pinned, "12");
+        assert!(p.typed.as_ref().is_some_and(|t| !t.cut));
+        p.cut(LimitField::Recents);
+        p.revert();
+        p.user_text(LimitField::Recents, "3");
+        assert!(p.typed.as_ref().is_some_and(|t| !t.cut), "a revert drops the waiting mark");
     }
 
     #[test]

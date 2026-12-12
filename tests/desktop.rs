@@ -5860,52 +5860,78 @@ mod preferences {
 
     /// 04-preferences PR 2: the settings window in the real program. Each test starts with the desk, sends keys only
     /// while a window it drives is in front, and reaches the live window through the launcher's test command
-    /// (`WM_TEST_SETTINGS`), never through a handle of its own.
+    /// (`WM_TEST_SETTINGS`), never through a handle of its own. Every test sets the input retention to 立即清空, so each
+    /// summon starts with an empty input at any pace; every wait on the window asks the launcher to write the window's
+    /// controls as they stand now.
     mod settings_window {
         use super::*;
         use ft_launcher_core::persist::decode_settings;
         use ft_launcher_win::app::WM_TEST_SETTINGS;
         use ft_launcher_win::windows::Win32::Foundation::CloseHandle;
+        use ft_launcher_win::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
         use ft_launcher_win::windows::Win32::System::Threading::{GetGuiResources, OpenProcess, GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION};
         use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DOWN, VK_F4, VK_MENU, VK_TAB};
-        use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_CLOSE};
+        use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClientRect, GA_ROOT, WM_CLOSE};
         use std::collections::BTreeMap;
 
         const CLASS: &str = ft_launcher_win::settings::CLASS;
         const FRONT: usize = 1;
         const MINIMIZE: usize = 2;
         const CLOSE: usize = 3;
+        const DPI: usize = 4;
+        const QUERY: usize = 5;
         /// The declared fallback time after closing (K-431) and S2's line above the baseline.
         const FALLBACK: Duration = Duration::from_secs(10);
         const S2_LINE: usize = 1536 * 1024;
         const K431_LIMIT: usize = 50 * 1024 * 1024;
         /// Where the capture goes: outside the repository, never committed.
         const CAPTURES: &str = "C:/dev/ft-plans/04-preferences/captures";
+        /// The capture's covering check: a point every this many pixels of the visible bounds, both ways.
+        const GRID: usize = 4;
 
-        /// The settings window's lines of a complete state file, by key without the `settings_` prefix.
+        /// A setup whose input window keeps no text across a hide: 设置 leaves `shezhi` in it otherwise, and the next
+        /// summon within the default 30 s would show it.
+        fn setup(name: &str) -> Setup {
+            let mut s = Setup::new(name);
+            s.settings.input_retention = InputRetention::Immediately;
+            s
+        }
+
+        /// The settings window's lines of a complete state file, by key without the `settings_` prefix, and the
+        /// launcher's settings in effect as `in_effect`.
         fn lines_of(setup: &Setup) -> Option<BTreeMap<String, String>> {
             let text = std::fs::read_to_string(setup.state_file()).ok()?;
             if !text.lines().any(|l| l.starts_with("catalog\t")) {
                 return None;
             }
-            Some(
-                text.lines()
-                    .filter_map(|l| l.strip_prefix("settings_"))
-                    .filter_map(|l| l.split_once('\t'))
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-            )
+            let mut m: BTreeMap<String, String> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("settings_"))
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            if let Some(v) = text.lines().find_map(|l| l.strip_prefix("settings\tlauncher\t")) {
+                m.insert("in_effect".to_string(), v.to_string());
+            }
+            Some(m)
         }
 
-        /// Waits until the settings window's lines pass `pred`; panics with the last ones seen.
-        fn wait_lines(setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
+        /// Asks the launcher to write the settings window's controls as they stand, until they pass `pred`; panics
+        /// with the last ones seen. The launcher writes them once the command is handled, so a change made only
+        /// inside the window is seen without any other event.
+        fn query(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
             let mut last = None;
             let ok = wait_until(WAIT, || {
+                assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
                 last = lines_of(setup);
                 last.as_ref().is_some_and(&pred)
             });
             assert!(ok, "{what}: not reached; last settings lines {last:?}\n{}", desk_report());
             last.unwrap()
+        }
+
+        fn line<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+            m.get(key).map_or("", String::as_str)
         }
 
         fn live(l: &Launcher) -> Vec<HWND> {
@@ -5932,7 +5958,7 @@ mod preferences {
                 "the settings window in front and the input window hidden\n{}",
                 desk_report()
             );
-            let lines = wait_lines(setup, "the settings window's state", |m| m.contains_key("hwnd"));
+            let lines = query(l, setup, "the settings window's state", |m| m.contains_key("hwnd"));
             assert_eq!(lines["hwnd"], (hwnd.0 as usize).to_string());
             assert_eq!(lines["page"], "输入窗");
             hwnd
@@ -5953,6 +5979,7 @@ mod preferences {
             decode_settings(&file_text(setup)).ok()
         }
 
+        /// The reason line under 固定区显示数量.
         fn refusal(m: &BTreeMap<String, String>) -> String {
             m.get("refusal").and_then(|r| r.split('\t').next()).unwrap_or("").to_string()
         }
@@ -5963,7 +5990,7 @@ mod preferences {
         fn k401_shezhi_opens_settings_and_a_second_run_brings_the_same_window() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("k401");
+            let setup = setup("k401");
             let l = setup.start_test_build();
             let first = open_settings(&l, &setup);
             let second = open_settings(&l, &setup);
@@ -5972,18 +5999,25 @@ mod preferences {
             l.quit();
         }
 
+        /// 1.3: a second run restores the window from minimized, and the focus comes back to the control that had it
+        /// at the minimize: a key typed then goes to 固定区显示数量.
         #[test]
         fn settings_a_second_run_restores_it_from_minimized() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-restore");
+            let setup = setup("settings-restore");
             let l = setup.start_test_build();
             let hwnd = open_settings(&l, &setup);
+            to_pinned_field();
             assert_eq!(l.command(WM_TEST_SETTINGS, MINIMIZE), 1);
-            wait_lines(&setup, "minimized", |m| m.get("iconic").map(String::as_str) == Some("true"));
+            query(&l, &setup, "minimized", |m| line(m, "iconic") == "true");
             // `summon` brings the desk's editor back first: the minimized window left nothing driven in front.
             assert_eq!(open_settings(&l, &setup), hwnd);
-            wait_lines(&setup, "restored", |m| m.get("iconic").map(String::as_str) == Some("false"));
+            query(&l, &setup, "restored", |m| line(m, "iconic") == "false");
+            type_text("3");
+            query(&l, &setup, "the key went to 固定区显示数量", |m| line(m, "pinned_text").contains('3'));
+            press(VK_ESCAPE);
+            query(&l, &setup, "Esc put the value in effect back", |m| line(m, "pinned_text") == "10");
             l.quit();
         }
 
@@ -5991,7 +6025,7 @@ mod preferences {
         fn settings_a_pinned_limit_shows_in_the_launcher() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-pinned");
+            let setup = setup("settings-pinned");
             setup.write_user_data(&five_pins());
             let l = setup.start_test_build();
             let before = l.summon();
@@ -6003,30 +6037,33 @@ mod preferences {
             type_text("3");
             press(VK_RETURN);
             assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.pinned_limit == 3)), "settings.json holds 3: {}", file_text(&setup));
-            wait_lines(&setup, "the field shows 3", |m| m.get("pinned_text").map(String::as_str) == Some("3"));
+            query(&l, &setup, "the field shows 3", |m| line(m, "pinned_text") == "3");
             let s = l.summon();
+            assert!(s.text.is_empty(), "the summon starts with an empty input: {:?}", s.text);
             assert_eq!(s.section("Pinned").len(), 3, "at most 3 pinned rows: {:?}", s.section("Pinned"));
             l.quit();
         }
 
-        /// REQ-405: each refused text leaves the value in effect and the file's bytes alone, with its reason beside
-        /// the field; ` 12 ` is saved as 12.
+        /// REQ-405: each refused text, the 17-digit number among them, leaves the field showing the value in effect,
+        /// the file's bytes alone and the launcher's settings unchanged, with its reason beside the field; ` 12 ` is
+        /// saved as 12. Typed, not pasted: the clipboard is not touched.
         #[test]
         fn settings_bad_numbers_keep_the_old_value_and_say_why() {
             let _one = serial();
-            let _clip = Clipboard::save();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-bad");
+            let setup = setup("settings-bad");
             let l = setup.start_test_build();
             let old = setup.settings.pinned_limit.to_string();
             open_settings(&l, &setup);
             let bytes = file_text(&setup);
+            let in_effect = query(&l, &setup, "the settings in effect", |m| m.contains_key("in_effect"))["in_effect"].clone();
             to_pinned_field();
-            let cases: [(&str, &str); 4] = [
+            let cases: [(&str, &str); 5] = [
                 ("", "不能为空，请填 1～50 的整数"),
                 ("abc", "「abc」不是整数，请填 1～50 的整数"),
                 ("0", "「0」超出范围，请填 1～50 的整数"),
                 ("51", "「51」超出范围，请填 1～50 的整数"),
+                ("00000000000000123", "「0000000000…」超出范围，请填 1～50 的整数"),
             ];
             for (typed, why) in cases {
                 // After Tab or a refused Enter the field's text is selected: typing replaces it.
@@ -6036,18 +6073,14 @@ mod preferences {
                     type_text(typed);
                 }
                 press(VK_RETURN);
-                let m = wait_lines(&setup, &format!("refused {typed:?}"), |m| refusal(m) == why);
+                let m = query(&l, &setup, &format!("refused {typed:?}"), |m| refusal(m) == why);
                 assert_eq!(m["pinned_text"], old, "{typed:?}: the field shows the value in effect");
+                assert_eq!(m["in_effect"], in_effect, "{typed:?}: the launcher's settings are unchanged");
                 assert_eq!(file_text(&setup), bytes, "{typed:?}: settings.json is unchanged");
             }
-            copy_text("00000000000000123");
-            chord(VK_CONTROL, ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(u16::from(b'V')));
-            press(VK_RETURN);
-            wait_lines(&setup, "a pasted long number refused", |m| refusal(m) == "「0000000000…」超出范围，请填 1～50 的整数");
-            assert_eq!(file_text(&setup), bytes);
             type_text(" 12 ");
             press(VK_RETURN);
-            wait_lines(&setup, "12 saved", |m| m.get("pinned_text").map(String::as_str) == Some("12") && refusal(m).is_empty());
+            query(&l, &setup, "12 saved", |m| line(m, "pinned_text") == "12" && refusal(m).is_empty());
             assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.pinned_limit == 12)));
             l.quit();
         }
@@ -6056,7 +6089,7 @@ mod preferences {
         fn settings_a_number_commits_when_focus_leaves() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-leave");
+            let setup = setup("settings-leave");
             let l = setup.start_test_build();
             open_settings(&l, &setup);
             to_pinned_field();
@@ -6073,11 +6106,12 @@ mod preferences {
             let _one = serial();
             let _clip = Clipboard::save();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-over");
+            let setup = setup("settings-over");
             let l = setup.start_test_build();
             copy_text("settings over seed");
             let hwnd = open_settings(&l, &setup);
-            l.summon();
+            let s = l.summon();
+            assert!(s.text.is_empty(), "an empty input: one Esc hides it");
             press(VK_ESCAPE);
             l.wait_hidden("the input window hid");
             assert!(wait_until(WAIT, || foreground() == hwnd), "Esc gave the foreground back to the settings window");
@@ -6094,7 +6128,7 @@ mod preferences {
             let _one = serial();
             let _clip = Clipboard::save();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-d9");
+            let setup = setup("settings-d9");
             let exe = setup.root.0.join("Apps").join("Tool").join("tool.exe");
             probe_copy(&exe);
             make_lnk(&setup.start_menu.join("Tool.lnk"), &exe, "", None);
@@ -6109,7 +6143,8 @@ mod preferences {
             assert_eq!(l.command(WM_TEST_SETTINGS, FRONT), 1);
             l.wait_hidden("the history hid");
             l.summon();
-            l.search("tool");
+            let s = l.search("tool");
+            assert_eq!(s.rows.first().map(|r| r.name.as_str()), Some("Tool"), "Tool is the first row: {:?}", s.names());
             l.choose("添加别名…");
             let mut prompt = HWND::default();
             assert!(
@@ -6132,7 +6167,7 @@ mod preferences {
         fn settings_esc_alt_f4_and_close_end_only_the_window() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-close");
+            let setup = setup("settings-close");
             let mut l = setup.start_test_build();
             let hwnd = open_settings(&l, &setup);
             press(VK_ESCAPE);
@@ -6141,7 +6176,8 @@ mod preferences {
             chord(VK_MENU, VK_F4);
             assert!(wait_until(WAIT, || live(&l).is_empty()), "Alt+F4 closed the window");
             assert!(l.alive(), "the program runs on");
-            l.summon();
+            let s = l.summon();
+            assert!(s.text.is_empty(), "an empty input: one Esc hides it");
             press(VK_ESCAPE);
             l.wait_hidden("hidden");
             open_settings(&l, &setup);
@@ -6156,14 +6192,15 @@ mod preferences {
         fn settings_close_with_a_refused_value_stays_open() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-close-refused");
+            let setup = setup("settings-close-refused");
             let l = setup.start_test_build();
             let hwnd = open_settings(&l, &setup);
             let bytes = file_text(&setup);
             to_pinned_field();
             type_text("51");
             assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
-            wait_lines(&setup, "the reason shown", |m| refusal(m) == "「51」超出范围，请填 1～50 的整数");
+            let m = query(&l, &setup, "the reason shown", |m| refusal(m) == "「51」超出范围，请填 1～50 的整数");
+            assert_eq!(m["pinned_text"], "10", "the field shows the value in effect");
             assert!(is_shown(hwnd), "the window stays open");
             assert_eq!(file_text(&setup), bytes);
             assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
@@ -6177,16 +6214,16 @@ mod preferences {
         fn settings_req406_a_hand_edit_while_typing_keeps_the_typed_field() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-req406");
+            let setup = setup("settings-req406");
             let l = setup.start_test_build();
             open_settings(&l, &setup);
             to_pinned_field();
             type_text("20");
-            wait_lines(&setup, "typed", |m| m.get("pinned_text").map(String::as_str) == Some("20"));
+            query(&l, &setup, "typed", |m| line(m, "pinned_text") == "20");
             let edited = Settings { show_recents: !setup.settings.show_recents, ..setup.settings.clone() };
             std::fs::write(setup.data.join(SETTINGS_FILE), encode_settings(&edited)).unwrap();
             let want = edited.show_recents.to_string();
-            let m = wait_lines(&setup, "the hand edit shown", |m| m.get("show_recents") == Some(&want));
+            let m = query(&l, &setup, "the hand edit shown", |m| line(m, "show_recents") == want);
             assert_eq!(m["pinned_text"], "20", "the typed text stays");
             press(VK_RETURN);
             assert!(
@@ -6203,7 +6240,7 @@ mod preferences {
         fn settings_an_unusable_file_is_kept_at_the_next_commit() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-unusable");
+            let setup = setup("settings-unusable");
             let l = setup.start_test_build();
             open_settings(&l, &setup);
             std::fs::write(setup.data.join(SETTINGS_FILE), "这不是设置 {").unwrap();
@@ -6239,12 +6276,13 @@ mod preferences {
         }
 
         /// K-431 (section 9): after browsing every page and closing, the private bytes fall back within the declared
-        /// 10 s to at most 50 MB and the baseline plus 1.5 MB, and the GDI and USER counts to the baseline's.
+        /// 10 s to at most 50 MB and the baseline plus 1.5 MB, the baseline taken before the first open. A leak of GDI
+        /// or USER objects would grow with each open: a second open and close adds none to the counts after the first.
         #[test]
         fn k431_after_closing_settings_memory_falls_back() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("k431");
+            let setup = setup("k431");
             let l = setup.start_test_build();
             l.summon();
             press(VK_ESCAPE);
@@ -6266,14 +6304,24 @@ mod preferences {
             std::thread::sleep(FALLBACK);
             for _ in 0..4 {
                 let now = private_bytes(&l, &setup);
-                let objects = gui_objects(&l);
                 let at = t.elapsed().as_millis();
-                eprintln!("K-431 {at} ms after closing: private {now} (baseline {base}); GDI, USER {objects:?} (baseline {base_objects:?})");
+                eprintln!("K-431 {at} ms after closing: private {now} (baseline {base})");
                 assert!(now <= K431_LIMIT, "K-431: {now} bytes {at} ms after closing, over 50 MB");
                 assert!(now <= base + S2_LINE, "K-431: {now} bytes {at} ms after closing, more than 1.5 MB above the baseline {base}");
-                assert!(objects.0 <= base_objects.0 && objects.1 <= base_objects.1, "K-431: GDI, USER {objects:?} against {base_objects:?}");
                 std::thread::sleep(Duration::from_secs(1));
             }
+            let first = gui_objects(&l);
+            eprintln!("K-431 GDI, USER: before the first open {base_objects:?}, after it closed {first:?}");
+            open_settings(&l, &setup);
+            assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+            assert!(wait_until(WAIT, || live(&l).is_empty()), "closed again");
+            let mut second = (0, 0);
+            let none_added = wait_until(WAIT, || {
+                second = gui_objects(&l);
+                second.0 <= first.0 && second.1 <= first.1
+            });
+            eprintln!("K-431 GDI, USER after the second close {second:?}");
+            assert!(none_added, "K-431: a second open and close added objects: {second:?} against {first:?}");
             l.quit();
         }
 
@@ -6283,13 +6331,13 @@ mod preferences {
         fn settings_quit_with_the_window_open_ends_cleanly() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-quit");
+            let setup = setup("settings-quit");
             let mut l = setup.start_test_build();
             open_settings(&l, &setup);
             let bytes = file_text(&setup);
             to_pinned_field();
             type_text("7");
-            wait_lines(&setup, "typed", |m| m.get("pinned_text").map(String::as_str) == Some("7"));
+            query(&l, &setup, "typed", |m| line(m, "pinned_text") == "7");
             let pid = l.pid();
             l.command(WM_CLOSE, 0);
             assert_eq!(l.wait_exit(WAIT), Some(0), "the program exits 0");
@@ -6298,39 +6346,88 @@ mod preferences {
             assert!(l.log_text().contains("settings: not committed at close: PinnedLimit"), "{}", l.log_text());
         }
 
-        /// 1.5: the DPI command applies the suggested rectangle and a font at the new DPI. The machine's monitor may
-        /// already be at 144, so the command asks for 96 there and 144 elsewhere.
+        /// 1.5: the DPI command applies the suggested rectangle, and the controls hold a font at the new DPI; then back
+        /// again. The machine's monitor may be at 144, so the first change goes to 96 there and to 144 elsewhere.
         #[test]
         fn settings_dpi_change_applies_the_suggested_rectangle() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-dpi");
+            let setup = setup("settings-dpi");
             let l = setup.start_test_build();
             let hwnd = open_settings(&l, &setup);
-            let m = wait_lines(&setup, "the DPI", |m| m.contains_key("dpi"));
+            let m = query(&l, &setup, "the DPI", |m| m.contains_key("dpi"));
             let from: u32 = m["dpi"].parse().unwrap();
-            let to: u32 = if from == 144 { 96 } else { 144 };
-            assert_eq!(l.command(WM_TEST_SETTINGS, 4 | ((to as usize) << 16)), 1);
-            let want = Dpi(to).px(15).to_string();
-            let m = wait_lines(&setup, "the new DPI", |m| m.get("dpi") == Some(&to.to_string()) && m.contains_key("dpi_rect"));
-            assert_eq!(m["font_px"], want);
-            let r: Vec<i32> = m["dpi_rect"].split('\t').map(|v| v.parse().unwrap()).collect();
-            let got = rect_of(hwnd);
-            assert_eq!((got.left, got.top, got.right, got.bottom), (r[0], r[1], r[2], r[3]), "the window took the suggested rectangle");
+            let mut last_rect = m.get("dpi_rect").cloned();
+            for to in [if from == 144 { 96 } else { 144 }, from] {
+                assert_eq!(l.command(WM_TEST_SETTINGS, DPI | ((to as usize) << 16)), 1);
+                let m = query(&l, &setup, &format!("DPI {to}"), |m| line(m, "dpi") == to.to_string() && m.get("dpi_rect") != last_rect.as_ref());
+                assert_eq!(m["font_px"], Dpi(to).px(15).to_string(), "the font the controls hold at {to}");
+                let r: Vec<i32> = m["dpi_rect"].split('\t').map(|v| v.parse().unwrap()).collect();
+                let got = rect_of(hwnd);
+                assert_eq!((got.left, got.top, got.right, got.bottom), (r[0], r[1], r[2], r[3]), "at {to}: the window took the suggested rectangle");
+                last_rect = m.get("dpi_rect").cloned();
+            }
             l.quit();
         }
 
-        /// The settings window's rectangle, as the screen shows it, saved under the plans folder for the owner's look
-        /// review; never committed. The same covering and painted checks as PR 1's notice capture.
+        /// The visible bounds of a window: its rectangle without the invisible resize borders `GetWindowRect` may
+        /// include (`DWMWA_EXTENDED_FRAME_BOUNDS`; not adjusted for DPI, and this process is per-monitor aware).
+        fn visible_bounds(hwnd: HWND) -> RECT {
+            let mut r = RECT::default();
+            // SAFETY: a documented attribute read into a local rectangle of its size.
+            unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32) }
+                .expect("the visible bounds");
+            r
+        }
+
+        /// The points of a grid `GRID` pixels apart over `r`, its last column and row included, where the top window is
+        /// not `window`.
+        fn covered_points(window: HWND, r: RECT) -> Vec<(i32, i32)> {
+            let xs: Vec<i32> = (r.left..r.right).step_by(GRID).chain([r.right - 1]).collect();
+            let ys: Vec<i32> = (r.top..r.bottom).step_by(GRID).chain([r.bottom - 1]).collect();
+            let mut covered = Vec::new();
+            for &y in &ys {
+                for &x in &xs {
+                    let at = window_at(x, y);
+                    // SAFETY: a plain query.
+                    let root = if at.is_invalid() { at } else { unsafe { GetAncestor(at, GA_ROOT) } };
+                    if root != window {
+                        covered.push((x, y));
+                    }
+                }
+            }
+            covered
+        }
+
+        /// Fails, saving nothing, when any point of the grid over `r` shows a window other than `window`.
+        fn assert_all_its_own(window: HWND, r: RECT, when: &str) {
+            let covered = covered_points(window, r);
+            assert!(
+                covered.is_empty(),
+                "{when}: {} points of the settings window's visible bounds show another window, the first at {:?} ({}); nothing is saved",
+                covered.len(),
+                covered.first(),
+                covered.first().map_or(String::new(), |p| describe_window(window_at(p.0, p.1)))
+            );
+        }
+
+        /// The settings window's visible bounds, as the screen shows them, saved under the plans folder for the
+        /// owner's look review; never committed. Every point of a dense grid over the bounds must be the window's,
+        /// before and after the copy, or nothing is saved.
         #[test]
         fn settings_window_capture_is_saved() {
             let _one = serial();
             let _desk = Desk::new();
-            let setup = Setup::new("settings-capture");
+            let setup = setup("settings-capture");
             let l = setup.start_test_build();
             let hwnd = open_settings(&l, &setup);
             std::thread::sleep(Duration::from_millis(300));
-            let r = rect_of(hwnd);
+            let r = visible_bounds(hwnd);
+            let outer = rect_of(hwnd);
+            assert!(
+                r.left >= outer.left && r.top >= outer.top && r.right <= outer.right && r.bottom <= outer.bottom,
+                "the visible bounds {r:?} lie in the window's rectangle {outer:?}"
+            );
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let mut client = RECT::default();
             // SAFETY: a plain query on the launcher's window.
@@ -6338,16 +6435,23 @@ mod preferences {
             let inner = RECT { left: 12, top: 40, right: (w - 12).max(13), bottom: (h - 12).max(41) };
             let mut pixels = Vec::new();
             let painted_now = wait_until(WAIT, || {
-                assert_uncovered(hwnd, r, "before the capture");
+                assert_all_its_own(hwnd, r, "before the capture");
                 pixels = window_pixels(r.left, r.top, w, h);
-                assert_uncovered(hwnd, r, "after the capture");
+                assert_all_its_own(hwnd, r, "after the capture");
                 painted(&pixels, w, inner)
             });
             assert!(painted_now, "the settings window was painted");
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let path = Path::new(CAPTURES).join(format!("settings-window-{secs}-{}.bmp", std::process::id()));
             save_bmp(&path, w, h, &pixels);
-            println!("the settings window's rectangle, {w} x {h} (client {} x {}), is saved as {}", client.right, client.bottom, path.display());
+            println!(
+                "the settings window's visible bounds, {w} x {h} (window {} x {}, client {} x {}), are saved as {}",
+                outer.right - outer.left,
+                outer.bottom - outer.top,
+                client.right,
+                client.bottom,
+                path.display()
+            );
             l.quit();
         }
     }

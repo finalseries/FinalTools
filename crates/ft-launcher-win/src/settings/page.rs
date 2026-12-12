@@ -6,7 +6,7 @@ use ft_prefs_core::fields::{LauncherField, LimitField};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
-use super::launcher::{self, Said};
+use super::launcher::{self, Reason, Said};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageId {
@@ -115,9 +115,27 @@ impl Page {
         }
     }
 
-    pub fn show(&self, f: LauncherField, now: &Current, reason: Option<&str>) {
+    pub fn show(&self, f: LauncherField, now: &Current, reason: Reason) {
         match self {
             Page::Launcher(p) => p.show(f, &now.launcher, reason),
+        }
+    }
+
+    pub fn shows_reason(&self, f: LauncherField) -> bool {
+        match self {
+            Page::Launcher(p) => p.shows_reason(f),
+        }
+    }
+
+    pub fn control(&self, f: LauncherField) -> HWND {
+        match self {
+            Page::Launcher(p) => p.control(f),
+        }
+    }
+
+    pub fn reason_line(&self, f: LauncherField) -> HWND {
+        match self {
+            Page::Launcher(p) => p.reason_line(f),
         }
     }
 

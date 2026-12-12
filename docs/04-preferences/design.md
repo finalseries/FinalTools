@@ -36,7 +36,11 @@ copy of the range.
 - An optional sign, then digits, is an integer; anything else is not. A minus sign with digits is out of range.
 - Leading zeros are dropped. More than five significant digits is out of range, so no length overflows.
 - The edit's text limit is raised to the largest a one-line edit takes, so no paste is cut short; an insertion the
-  control cut anyway (`EN_MAXTEXT`) that reads as an integer is out of range.
+  control cut anyway (`EN_MAXTEXT`) that reads as an integer is out of range, whichever of its notifications comes
+  first.
+- Esc in a field puts back the value in effect and keeps the line under it.
+- Only a reason on screen holds the window open at close, or the page at a page switch. A close asked while the hub
+  resolves a change closes when that ends, unless a reason then shows.
 - A value equal to the one in effect saves nothing.
 - A refused value is not applied and not saved. The field shows the value in effect again, and the line under it
   says why: `不能为空，请填 1～50 的整数`, `「abc」不是整数，请填 1～50 的整数` or `「51」超出范围，请填 1～50 的整数`. The quoted
@@ -54,7 +58,8 @@ the switch's. The switch keeps its state itself, turns over on a click or Space,
 | Value | Declared | Rests on |
 | --- | --- | --- |
 | K-431 fallback time | 10 s after the settings window closes | The segment heap gives freed memory back; the launcher's own tests settle in 4.5 s (history) and 6.5 s (launcher). 10 s leaves margin. |
-| K-431 target after close | At most the hidden baseline plus 1.5 MB, and at most 50 MB | The baseline is the launcher hidden after its own 6.5 s settle; 1.5 MB is S2's line, as PERF-208 uses. GDI and USER object counts return to the baseline's. |
+| K-431 target after close | At most the hidden baseline plus 1.5 MB, and at most 50 MB | The baseline is the launcher hidden after its own 6.5 s settle; 1.5 MB is S2's line, as PERF-208 uses. A later open and close adds no GDI or USER object. The first open leaves one GDI object for the process's life, measured on a private desktop; the window class takes the shared small system icon, so no copy of it stays. |
 
 The desktop test `k431_after_closing_settings_memory_falls_back` measures both: it opens the window, walks every page,
-closes it, waits the fallback time, then samples the private bytes four times, 1 s apart.
+closes it, waits the fallback time, then samples the private bytes four times, 1 s apart. It then opens and closes the
+window once more and checks that the GDI and USER counts are no higher than after the first close.

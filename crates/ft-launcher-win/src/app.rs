@@ -3783,7 +3783,13 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(1))
         }
         #[cfg(feature = "desktop-tests")]
-        WM_TEST_SETTINGS => Some(LRESULT(settings::test_command(settings::TestCommand::from_wparam(wp.0)))),
+        WM_TEST_SETTINGS => {
+            // The state is written once the command returns, from the controls as they stand then: a change made
+            // only inside the settings window reaches the file through no other event.
+            let done = settings::test_command(settings::TestCommand::from_wparam(wp.0));
+            write_test_state();
+            Some(LRESULT(done))
+        }
         #[cfg(feature = "desktop-tests")]
         WM_TEST_WRITE_FAULT => {
             with(|a| a.write_fault.fail_next_at(0));

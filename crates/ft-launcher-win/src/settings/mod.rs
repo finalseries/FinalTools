@@ -24,7 +24,7 @@ use windows::core::{w, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW, MapWindowPoints, MonitorFromWindow,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW, GetObjectW, MapWindowPoints, MonitorFromWindow, HGDIOBJ, LOGFONTW,
     InvalidateRect, RedrawWindow, SetBkColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, HBRUSH, HDC, HFONT,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
 };
@@ -42,6 +42,7 @@ use crate::util::{guarded, log};
 
 pub use fields::{Change, Done};
 pub use page::{Current, PageId};
+use launcher::Reason;
 use page::Page;
 
 /// The window's class; the desktop tests find it by this name in the launcher's process.
@@ -118,10 +119,13 @@ thread_local! {
     /// Set once the window is going: a focus change destruction causes is not a commit.
     static CLOSING: Cell<bool> = const { Cell::new(false) };
     static RUNNING: Cell<bool> = const { Cell::new(false) };
-    /// Set when a hub run refused a value; a close or a page switch asked before it waits.
-    static REFUSED: Cell<bool> = const { Cell::new(false) };
+    /// The fields a hub run refused, with the reason shown, since a close or a page switch was asked.
+    static REFUSED: RefCell<Vec<LauncherField>> = const { RefCell::new(Vec::new()) };
+    /// A close asked while a hub run was under way: the run closes the window when it ends.
+    static CLOSE_WAITS: Cell<bool> = const { Cell::new(false) };
     static LOST: Cell<Lost> = const { Cell::new(Lost::Nothing) };
-    static REGISTERED: Cell<bool> = const { Cell::new(false) };
+    /// Which of the two classes, the window's and the page host's, are registered.
+    static REGISTERED: Cell<[bool; 2]> = const { Cell::new([false, false]) };
     #[cfg(feature = "desktop-tests")]
     static DPI_RECT: Cell<Option<RECT>> = const { Cell::new(None) };
 }
@@ -238,12 +242,15 @@ fn set_title_bar(hwnd: HWND, p: &Palette) {
     };
 }
 
+/// Registers the window's class and the page host's, each until it has been: one that failed is tried again at the
+/// next open.
 fn register() -> bool {
-    if REGISTERED.with(|r| r.get()) {
+    let [top_done, host_done] = REGISTERED.with(|r| r.get());
+    if top_done && host_done {
         return true;
     }
     // SAFETY: registering classes of this module for this thread; the strings outlive the calls.
-    let ok = unsafe {
+    let done = unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return false };
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let top = HSTRING::from(CLASS);
@@ -253,6 +260,11 @@ fn register() -> bool {
             hInstance: module.into(),
             hCursor: cursor,
             hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            // The small icon too, the system's shared one: left empty, the class makes a small copy of `hIcon` that it
+            // holds until it is unregistered (K-431's object counts).
+            hIconSm: LoadImageW(None, IDI_APPLICATION, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED)
+                .map(|h| HICON(h.0))
+                .unwrap_or_default(),
             lpszClassName: PCWSTR(top.as_ptr()),
             ..Default::default()
         };
@@ -265,10 +277,10 @@ fn register() -> bool {
             lpszClassName: PCWSTR(host.as_ptr()),
             ..Default::default()
         };
-        RegisterClassExW(&wc) != 0 && RegisterClassExW(&hc) != 0
+        [top_done || RegisterClassExW(&wc) != 0, host_done || RegisterClassExW(&hc) != 0]
     };
-    REGISTERED.with(|r| r.set(ok));
-    ok
+    REGISTERED.with(|r| r.set(done));
+    done == [true, true]
 }
 
 /// Opens the window, or brings the open one forward, while `entry`'s window holds the foreground. `opened` runs
@@ -298,11 +310,30 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
         return s;
     }
     opened();
-    if let Err(s) = check(w.hwnd, focus, LOST.with(|l| l.get())) {
-        destroy_now();
-        return after_hide(s, LOST.with(|l| l.get()));
+    finish_first_open(check(w.hwnd, focus, LOST.with(|l| l.get())))
+}
+
+/// The end of a first open once `opened` ran and the launcher hid: up, or the window goes. What was lost is read
+/// before the window goes, whose own destruction would otherwise record itself as the loss (sketch 1.2).
+fn finish_first_open(found: Result<(), Started>) -> Started {
+    match found {
+        Ok(()) => Started::Up,
+        Err(s) => {
+            let ended = after_hide(s, LOST.with(|l| l.get()));
+            destroy_now();
+            ended
+        }
     }
-    Started::Up
+}
+
+/// Test builds of the window itself: the end of a first open on the window [`start`] made, as [`open`] ends it when
+/// its check after the hide found `found` with `lost` recorded meanwhile. The private desktop the window tests run
+/// on has no foreground window, so `open` itself never gets that far there.
+#[doc(hidden)]
+pub fn finish_first_open_as_tested(found: Started, lost: Lost) -> Started {
+    let _opening = Opening::enter();
+    LOST.with(|l| l.set(lost));
+    finish_first_open(if found == Started::Up { Ok(()) } else { Err(found) })
 }
 
 /// Test builds of the window itself: creates and shows the window with no entry and no foreground check, and returns
@@ -352,7 +383,8 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
     HOOKS.with(|h| h.set(Some(hooks)));
     let Some(now) = (hooks.current)() else { return Err(refused) };
     CLOSING.with(|c| c.set(false));
-    REFUSED.with(|r| r.set(false));
+    CLOSE_WAITS.with(|c| c.set(false));
+    REFUSED.with(|r| r.borrow_mut().clear());
     pending(|p| *p = Pending::default());
     let w = create(page.unwrap_or(PageId::ALL[0]), look, &now).ok_or(refused)?;
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
@@ -487,25 +519,42 @@ fn scroll_to(y: i32) {
     layout_page();
 }
 
-/// Scrolls the page so control `ctl` is in view.
-fn ensure_visible(ctl: HWND) {
+/// Scrolls the page so controls `ctls`, from the top one to the bottom one, are in view; if they are taller than the
+/// page, their top is.
+fn ensure_visible(ctls: &[HWND]) {
     let Some(w) = slot() else { return };
-    let mut r = RECT::default();
+    let (mut top, mut bottom) = (i32::MAX, i32::MIN);
     let mut c = RECT::default();
     // SAFETY: plain queries on our own windows.
     unsafe {
-        if !IsChild(w.host, ctl).as_bool() || GetWindowRect(ctl, &mut r).is_err() {
+        for ctl in ctls {
+            let mut r = RECT::default();
+            if !IsChild(w.host, *ctl).as_bool() || GetWindowRect(*ctl, &mut r).is_err() {
+                continue;
+            }
+            let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+            MapWindowPoints(None, Some(w.host), &mut pts);
+            top = top.min(pts[0].y);
+            bottom = bottom.max(pts[1].y);
+        }
+        if top > bottom {
             return;
         }
         let _ = GetClientRect(w.host, &mut c);
-        let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
-        MapWindowPoints(None, Some(w.host), &mut pts);
-        let m = layout::scale(layout::INSET_DIP, w.dpi);
-        if pts[0].y < 0 {
-            scroll_to(w.scroll + pts[0].y - m);
-        } else if pts[1].y > c.bottom {
-            scroll_to(w.scroll + (pts[1].y - c.bottom + m).min(pts[0].y));
-        }
+    }
+    let m = layout::scale(layout::INSET_DIP, w.dpi);
+    if top < m {
+        scroll_to(w.scroll + top - m);
+    } else if bottom > c.bottom - m {
+        scroll_to(w.scroll + (bottom - c.bottom + m).min(top - m));
+    }
+}
+
+/// The control with the focus now, kept so activation gives it back: at a minimize the focus is gone before the
+/// window hears it is inactive.
+fn remember_focus(ctl: HWND) {
+    if let Some(w) = slot() {
+        modify(w.hwnd, |s| s.focus = ctl);
     }
 }
 
@@ -577,7 +626,7 @@ fn revert(f: LimitField) {
         return;
     }
     if let (Some(w), Some(now)) = (slot(), current()) {
-        w.page.show(f.field(), &now, None);
+        w.page.show(f.field(), &now, Reason::Keep);
         // SAFETY: a message to our own field.
         unsafe {
             SendMessageW(w.page.field_control(f), EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
@@ -599,18 +648,27 @@ pub fn finish_front(done: Done) {
         Some((field, p.pop_front()?))
     });
     let Some((field, may_write)) = popped else { return };
-    if matches!(done, Done::Refused { .. }) {
-        REFUSED.with(|r| r.set(true));
-    }
     if !may_write {
         return;
     }
     let (Some(w), Some(now)) = (slot(), current()) else { return };
-    let reason = match &done {
-        Done::Refused { text, .. } => Some(text.as_str()),
-        Done::Applied | Done::Unchanged => None,
-    };
-    w.page.show(field, &now, reason);
+    match &done {
+        Done::Refused { text, .. } => {
+            w.page.show(field, &now, Reason::Say(text));
+            REFUSED.with(|r| r.borrow_mut().push(field));
+            // REQ-405: the field and the reason beside it, both in view.
+            ensure_visible(&[w.page.control(field), w.page.reason_line(field)]);
+        }
+        Done::Applied | Done::Unchanged => w.page.show(field, &now, Reason::Clear),
+    }
+}
+
+/// Whether a value refused since the close or the page switch was asked still shows its reason: a later commit of
+/// the same field, or a change of it from outside, has cleared it otherwise.
+fn refusal_shown() -> bool {
+    let Some(w) = slot() else { return false };
+    let refused = REFUSED.with(|r| r.borrow().clone());
+    refused.iter().any(|f| w.page.shows_reason(*f))
 }
 
 /// The hub: the waiting changes in order, front first, each resolved over the values in effect when its turn comes.
@@ -640,6 +698,11 @@ pub fn run_queue(mut drain: impl FnMut(), mut settings: impl FnMut() -> Option<S
             apply(next);
         }
         finish_front(done);
+    }
+    if CLOSE_WAITS.with(|c| c.replace(false)) {
+        if let Some(w) = slot() {
+            close_if_done(w.hwnd);
+        }
     }
 }
 
@@ -687,12 +750,22 @@ pub fn close_exit() {
 }
 
 /// A close (the close button, Alt+F4, the test seam): the typed text becomes a change and the hub runs; a refusal or
-/// a change still waiting keeps the window open, with the reason beside the field.
+/// a change still waiting keeps the window open, with the reason beside the field. A close that comes inside a hub
+/// run (a message one of its calls dispatched) is carried out by that run when it ends.
 fn close_asked(hwnd: HWND) {
-    REFUSED.with(|r| r.set(false));
+    REFUSED.with(|r| r.borrow_mut().clear());
     pending(|p| p.left());
+    if RUNNING.with(|r| r.get()) {
+        CLOSE_WAITS.with(|c| c.set(true));
+        return;
+    }
     run_hub();
-    if REFUSED.with(|r| r.get()) || !pending(|p| p.is_empty()) {
+    close_if_done(hwnd);
+}
+
+/// Closes the window unless a refusal shows or a change still waits.
+fn close_if_done(hwnd: HWND) {
+    if refusal_shown() || !pending(|p| p.is_empty()) {
         return;
     }
     CLOSING.with(|c| c.set(true));
@@ -705,13 +778,13 @@ fn close_asked(hwnd: HWND) {
 /// Shows page `id`, once the waiting changes ran with no refusal and none waits. Otherwise the list selects the
 /// shown page again.
 fn switch_to(id: PageId) {
-    REFUSED.with(|r| r.set(false));
+    REFUSED.with(|r| r.borrow_mut().clear());
     pending(|p| p.left());
     run_hub();
     let Some(w) = slot() else { return };
     let row = |p: PageId| PageId::ALL.iter().position(|q| *q == p);
     let now = current();
-    let (Some(now), false, true) = (now, REFUSED.with(|r| r.get()), pending(|p| p.is_empty())) else {
+    let (Some(now), false, true) = (now, refusal_shown(), pending(|p| p.is_empty())) else {
         controls::select_row(w.pages, row(w.page.id()));
         return;
     };
@@ -744,7 +817,8 @@ fn names(fields: &[LauncherField]) -> String {
 /// What a control's notification asks of the waiting changes.
 fn on_command(id: u16, code: u32, ctl: HWND) {
     if matches!(code, EN_SETFOCUS | LBN_SETFOCUS | BN_SETFOCUS) {
-        ensure_visible(ctl);
+        ensure_visible(&[ctl]);
+        remember_focus(ctl);
     }
     if CLOSING.with(|c| c.get()) {
         return;
@@ -866,7 +940,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
-        WM_COMMAND if lp.0 != 0 && high(wp.0) == LBN_SETFOCUS => None,
+        WM_COMMAND if lp.0 != 0 && high(wp.0) == LBN_SETFOCUS => {
+            remember_focus(HWND(lp.0 as *mut _));
+            None
+        }
         WM_CTLCOLORLISTBOX => w.map(|w| colour(&w, HDC(wp.0 as *mut _), HWND(lp.0 as *mut _))),
         WM_MEASUREITEM => Some(measure(hwnd, lp, PAGE_ROW_DIP)),
         WM_DRAWITEM => {
@@ -887,7 +964,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             None
         }
         WM_GETMINMAXINFO => {
-            let (work, dpi) = monitor_of(hwnd)?;
+            let (work, monitor_dpi) = monitor_of(hwnd)?;
+            // The DPI the window holds: after `WM_DPICHANGED` the system's answer for the window can still be the
+            // old one (1.5).
+            let dpi = w.map_or(monitor_dpi, |w| w.dpi);
             let (x, y) = layout::min_track(work, dpi, |c| frame(c, dpi));
             // SAFETY: the structure the system handed us for this message.
             unsafe {
@@ -1110,6 +1190,8 @@ pub enum TestCommand {
     Close,
     /// Sends `WM_DPICHANGED` for this DPI, with its rectangle scaled to it.
     Dpi(u32),
+    /// Does nothing: the launcher writes its state after every command, so this asks for the controls as they are.
+    Query,
     Unknown,
 }
 
@@ -1125,6 +1207,7 @@ impl TestCommand {
                 0 => 144,
                 d => d,
             }),
+            5 => TestCommand::Query,
             _ => TestCommand::Unknown,
         }
     }
@@ -1133,6 +1216,9 @@ impl TestCommand {
 /// Test builds only: carries out `c` on the live window. 1 if done (or posted), 0 otherwise.
 #[cfg(feature = "desktop-tests")]
 pub fn test_command(c: TestCommand) -> isize {
+    if c == TestCommand::Query {
+        return 1;
+    }
     let Some(w) = slot() else { return 0 };
     let posted = |m: u32, wp: usize| {
         // SAFETY: posting to our own window.
@@ -1164,7 +1250,7 @@ pub fn test_command(c: TestCommand) -> isize {
             }
             1
         }
-        TestCommand::Unknown => 0,
+        TestCommand::Query | TestCommand::Unknown => 0,
     }
 }
 
@@ -1193,10 +1279,30 @@ pub struct Snapshot {
     /// Text typed and changes waiting, by field.
     pub waiting: Vec<LauncherField>,
     pub dpi: u32,
+    /// The height of the font the controls hold, read from them; 0 if they do not all hold one font.
     pub font_px: i32,
     pub scroll: i32,
     pub content: i32,
     pub iconic: bool,
+}
+
+/// The height in pixels of the font the window's controls hold, read from the controls; 0 unless all hold one font.
+fn font_px_held(w: &Window) -> i32 {
+    let mut held = vec![w.pages];
+    held.extend(w.page.all());
+    // SAFETY: questions to our own controls, and a read of a font they hold into a local structure.
+    unsafe {
+        let fonts: Vec<isize> = held.iter().map(|c| SendMessageW(*c, WM_GETFONT, None, None).0).collect();
+        if fonts.is_empty() || fonts[0] == 0 || fonts.iter().any(|f| *f != fonts[0]) {
+            return 0;
+        }
+        let mut lf = LOGFONTW::default();
+        let size = std::mem::size_of::<LOGFONTW>() as i32;
+        if GetObjectW(HGDIOBJ(fonts[0] as *mut _), size, Some(&mut lf as *mut LOGFONTW as *mut _)) != size {
+            return 0;
+        }
+        lf.lfHeight.abs()
+    }
 }
 
 #[doc(hidden)]
@@ -1223,7 +1329,7 @@ pub fn snapshot() -> Option<Snapshot> {
         reasons: p.reasons(),
         waiting: pending(|q| q.fields()),
         dpi: w.dpi,
-        font_px: layout::scale(FONT_DIP, w.dpi),
+        font_px: font_px_held(&w),
         scroll: w.scroll,
         content: w.content,
         // SAFETY: a plain query.
