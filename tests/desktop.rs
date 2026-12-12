@@ -5872,8 +5872,12 @@ mod preferences {
         use ft_launcher_win::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
         use ft_launcher_win::windows::Win32::System::Threading::{GetGuiResources, OpenProcess, GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION};
         use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DOWN, VK_F4, VK_MENU, VK_TAB};
-        use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClientRect, GA_ROOT, WM_CLOSE};
-        use std::collections::BTreeMap;
+        use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetClientRect, SetWindowPos, ShowWindow, GA_ROOT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_CLOSE,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::PathBuf;
 
         const CLASS: &str = ft_launcher_win::settings::CLASS;
         const FRONT: usize = 1;
@@ -5889,6 +5893,76 @@ mod preferences {
         const CAPTURES: &str = "C:/dev/ft-plans/04-preferences/captures";
         /// The capture's covering check: a point every this many pixels of the visible bounds, both ways.
         const GRID: usize = 4;
+        /// Where a failing test's evidence and K-431's memory reports go: outside the repository, never committed.
+        const GATE: &str = "C:/dev/ft-plans/04-preferences/gate-pr2";
+
+        /// The foreground window by class and process (never its title), whether the input window is shown, and each
+        /// settings window of the launcher with its rectangle, DPI and whether it is shown.
+        fn desk_line(launcher: HWND, pid: u32) -> String {
+            let fg = foreground();
+            let image = image_of(pid_of(fg)).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+            let settings: Vec<String> = windows_of_process(CLASS, pid)
+                .into_iter()
+                .map(|w| {
+                    let r = rect_of(w);
+                    // SAFETY: a plain query.
+                    let dpi = unsafe { GetDpiForWindow(w) };
+                    let front = if w == fg { ", in front" } else { "" };
+                    format!("({}, {}, {}, {}) dpi {dpi} shown {}{front}", r.left, r.top, r.right, r.bottom, is_shown(w))
+                })
+                .collect();
+            format!(
+                "foreground: class {:?} process {image}; input window shown {}; settings windows {settings:?}",
+                if fg.is_invalid() { String::new() } else { class_of(fg) },
+                is_shown(launcher)
+            )
+        }
+
+        /// A file under [`GATE`] for this run: `<what>-<time>-<pid>.<ext>`.
+        fn gate_file(what: &str, ext: &str) -> PathBuf {
+            let _ = std::fs::create_dir_all(GATE);
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            Path::new(GATE).join(format!("{what}-{secs}-{}.{ext}", std::process::id()))
+        }
+
+        /// A failing test's evidence. Made after the launcher starts, it drops before the launcher and the data
+        /// folder do; when the test is failing it saves the launcher's log and its last state file under [`GATE`],
+        /// named by the test, and prints and saves the desk as it stands.
+        struct Evidence {
+            name: &'static str,
+            log: PathBuf,
+            state: PathBuf,
+            launcher: HWND,
+            pid: u32,
+        }
+
+        impl Evidence {
+            fn new(name: &'static str, setup: &Setup, l: &Launcher) -> Evidence {
+                Evidence { name, log: setup.data.join("launcher.log"), state: setup.state_file(), launcher: l.hwnd, pid: l.pid() }
+            }
+        }
+
+        impl Drop for Evidence {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    return;
+                }
+                let desk = desk_line(self.launcher, self.pid);
+                eprintln!("{}: at the failure, {desk}", self.name);
+                let saved: Vec<String> = [("launcher-log", &self.log, "log"), ("state", &self.state, "txt")]
+                    .into_iter()
+                    .map(|(what, from, ext)| {
+                        let to = gate_file(&format!("{}-{what}", self.name), ext);
+                        match std::fs::copy(from, &to) {
+                            Ok(_) => to.display().to_string(),
+                            Err(e) => format!("{what} not saved ({e})"),
+                        }
+                    })
+                    .collect();
+                let _ = std::fs::write(gate_file(&format!("{}-desk", self.name), "txt"), &desk);
+                eprintln!("{}: evidence {saved:?}", self.name);
+            }
+        }
 
         /// A setup whose input window keeps no text across a hide: 设置 leaves `shezhi` in it otherwise, and the next
         /// summon within the default 30 s would show it.
@@ -5927,7 +6001,7 @@ mod preferences {
                 last = lines_of(setup);
                 last.as_ref().is_some_and(&pred)
             });
-            assert!(ok, "{what}: not reached; last settings lines {last:?}\n{}", desk_report());
+            assert!(ok, "{what}: not reached; last settings lines {last:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report());
             last.unwrap()
         }
 
@@ -5979,7 +6053,8 @@ mod preferences {
                     hwnd = live(l).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
                     !hwnd.is_invalid() && foreground() == hwnd && !l.shown()
                 }),
-                "the settings window in front and the input window hidden\n{}",
+                "the settings window in front and the input window hidden\n{}\n{}",
+                desk_line(l.hwnd, l.pid()),
                 desk_report()
             );
             let lines = query(l, setup, "the settings window's state", |m| m.contains_key("hwnd"));
@@ -6018,6 +6093,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("k401");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("k401_shezhi_opens_settings_and_a_second_run_brings_the_same_window", &setup, &l);
             let first = open_settings(&l, &setup);
             let second = open_settings(&l, &setup);
             assert_eq!(first, second, "the same window");
@@ -6033,6 +6109,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-restore");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_a_second_run_restores_it_from_minimized", &setup, &l);
             let hwnd = open_settings(&l, &setup);
             to_pinned_field(&l, &setup);
             assert_eq!(l.command(WM_TEST_SETTINGS, MINIMIZE), 1);
@@ -6057,6 +6134,7 @@ mod preferences {
             let setup = setup("settings-pinned");
             setup.write_user_data(&five_pins());
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_a_pinned_limit_shows_in_the_launcher", &setup, &l);
             let ids = ["lock", "sleep", "window-info", "screenshot", "color-picker"];
             l.summon();
             l.wait("five pins in an empty view", |s| s.text.is_empty() && pinned_ids(s) == ids);
@@ -6082,6 +6160,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-bad");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_bad_numbers_keep_the_old_value_and_say_why", &setup, &l);
             let old = setup.settings.pinned_limit.to_string();
             open_settings(&l, &setup);
             let bytes = file_text(&setup);
@@ -6121,6 +6200,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-leave");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_a_number_commits_when_focus_leaves", &setup, &l);
             open_settings(&l, &setup);
             to_pinned_field(&l, &setup);
             type_text("7");
@@ -6144,18 +6224,30 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-over");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_the_input_window_and_history_summon_over_it", &setup, &l);
             copy_text("settings over seed");
             let hwnd = open_settings(&l, &setup);
             l.summon();
             l.wait("an empty input: one Esc hides it", |s| s.text.is_empty());
             press(VK_ESCAPE);
             l.wait_hidden("the input window hid");
-            assert!(wait_until(WAIT, || foreground() == hwnd), "Esc gave the foreground back to the settings window");
+            assert!(wait_until(WAIT, || foreground() == hwnd), "Esc gave the foreground back to the settings window; {}", desk_line(l.hwnd, l.pid()));
             l.history();
             press(VK_ESCAPE);
             l.wait_hidden("the history hid");
-            assert!(wait_until(WAIT, || foreground() == hwnd), "Esc gave the foreground back to the settings window");
+            assert!(wait_until(WAIT, || foreground() == hwnd), "Esc gave the foreground back to the settings window; {}", desk_line(l.hwnd, l.pid()));
             l.quit();
+        }
+
+        /// The Front command over a shown launcher: D9 is judged by its outcome, the launcher hidden and the settings
+        /// window in front. The command's own answer is `SetForegroundWindow`'s, which the system may deny even when
+        /// its conditions hold; it is printed, not asserted.
+        fn front_hides(l: &Launcher, hwnd: HWND, what: &str) {
+            let front = l.command(WM_TEST_SETTINGS, FRONT);
+            eprintln!("D9 over {what}: the Front command returned {front} (its SetForegroundWindow); right after it, {}", desk_line(l.hwnd, l.pid()));
+            assert!(wait_until(WAIT, || !l.shown()), "{what} hid when the settings window came forward; Front returned {front}; {}", desk_line(l.hwnd, l.pid()));
+            assert!(wait_until(WAIT, || foreground() == hwnd), "the settings window in front; Front returned {front}; {}", desk_line(l.hwnd, l.pid()));
+            eprintln!("D9 over {what}: outcome reached; {}", desk_line(l.hwnd, l.pid()));
         }
 
         /// D9: activating the settings window hides the input window, the history and the alias prompt.
@@ -6169,15 +6261,13 @@ mod preferences {
             probe_copy(&exe);
             make_lnk(&setup.start_menu.join("Tool.lnk"), &exe, "", None);
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_d9_activating_it_hides_the_input_window_history_and_prompt", &setup, &l);
             copy_text("settings d9 seed");
             let hwnd = open_settings(&l, &setup);
             l.summon();
-            assert_eq!(l.command(WM_TEST_SETTINGS, FRONT), 1);
-            l.wait_hidden("the input window hid when the settings window came forward");
-            assert!(wait_until(WAIT, || foreground() == hwnd));
+            front_hides(&l, hwnd, "the input window");
             l.history();
-            assert_eq!(l.command(WM_TEST_SETTINGS, FRONT), 1);
-            l.wait_hidden("the history hid");
+            front_hides(&l, hwnd, "the history");
             l.summon();
             let s = l.search("tool");
             let selected = match &s.pick {
@@ -6194,13 +6284,15 @@ mod preferences {
                 }),
                 "this launcher's alias prompt in front"
             );
-            assert_eq!(l.command(WM_TEST_SETTINGS, FRONT), 1);
+            let front = l.command(WM_TEST_SETTINGS, FRONT);
+            eprintln!("D9 with the prompt: the Front command returned {front} (its SetForegroundWindow); right after it, {}", desk_line(l.hwnd, l.pid()));
             assert!(
                 wait_until(WAIT, || !windows_of_process(ft_launcher_win::dialogs::PROMPT_CLASS, l.pid()).contains(&prompt)),
-                "this launcher's prompt was cancelled"
+                "this launcher's prompt was cancelled; Front returned {front}; {}",
+                desk_line(l.hwnd, l.pid())
             );
-            l.wait_hidden("the input window hid after the prompt");
-            assert!(wait_until(WAIT, || foreground() == hwnd));
+            assert!(wait_until(WAIT, || !l.shown()), "the input window hid after the prompt; {}", desk_line(l.hwnd, l.pid()));
+            assert!(wait_until(WAIT, || foreground() == hwnd), "the settings window in front; {}", desk_line(l.hwnd, l.pid()));
             l.quit();
         }
 
@@ -6212,6 +6304,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-close");
             let mut l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_esc_alt_f4_and_close_end_only_the_window", &setup, &l);
             let hwnd = open_settings(&l, &setup);
             press(VK_ESCAPE);
             std::thread::sleep(Duration::from_millis(300));
@@ -6237,6 +6330,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-close-refused");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_close_with_a_refused_value_stays_open", &setup, &l);
             let hwnd = open_settings(&l, &setup);
             let bytes = file_text(&setup);
             to_pinned_field(&l, &setup);
@@ -6260,6 +6354,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-req406");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_req406_a_hand_edit_while_typing_keeps_the_typed_field", &setup, &l);
             open_settings(&l, &setup);
             to_pinned_field(&l, &setup);
             type_text("20");
@@ -6286,6 +6381,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-unusable");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_an_unusable_file_is_kept_at_the_next_commit", &setup, &l);
             open_settings(&l, &setup);
             // The watcher's record of an unusable launcher settings file: after the time, its line starts so; the other
             // groups' lines start with their own names.
@@ -6311,13 +6407,49 @@ mod preferences {
             l.quit();
         }
 
-        /// The private bytes the test build's memory probe reports.
-        fn private_bytes(l: &Launcher, setup: &Setup) -> usize {
+        /// The test build's memory probe report: heaps, blocks outside them, stacks, images, threads and modules.
+        fn mem_report(l: &Launcher, setup: &Setup) -> String {
             let file = setup.data.join("memprobe.txt");
             let _ = std::fs::remove_file(&file);
             send_to(l.hwnd, ft_launcher_win::memprobe::WM_MEMPROBE, 0);
-            let text = std::fs::read_to_string(&file).expect("the probe's report");
-            text.lines().find_map(|line| line.strip_prefix("private ").and_then(|r| r.split(' ').nth(1)).and_then(|n| n.parse().ok())).expect("private bytes")
+            std::fs::read_to_string(&file).expect("the probe's report")
+        }
+
+        /// The private bytes of a report.
+        fn private_of(report: &str) -> usize {
+            report.lines().find_map(|line| line.strip_prefix("private ").and_then(|r| r.split(' ').nth(1)).and_then(|n| n.parse().ok())).expect("private bytes")
+        }
+
+        /// A report in one line: the private bytes, the heaps' committed total, the blocks outside the heaps (their
+        /// total, and those of 1 MB or more, the largest first), the images' writable pages, threads and modules.
+        fn digest(report: &str) -> String {
+            let field = |l: &str, key: &str| l.split(' ').find_map(|f| f.strip_prefix(key)).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let heaps: usize = report.lines().filter(|l| l.starts_with("heap ")).map(|l| field(l, "committed_regions=")).sum();
+            let mut others: Vec<usize> = report.lines().filter_map(|l| l.strip_prefix("other ")).filter_map(|l| l.split(' ').nth(1)?.parse().ok()).collect();
+            others.sort_unstable_by(|a, b| b.cmp(a));
+            let large: Vec<usize> = others.iter().copied().filter(|b| *b >= 1 << 20).collect();
+            let images: usize = report.lines().filter_map(|l| l.strip_prefix("image ")).filter_map(|l| l.split(' ').next()?.parse::<usize>().ok()).sum();
+            let threads = report.lines().find_map(|l| l.strip_prefix("threads ")).unwrap_or("?");
+            let modules = report.lines().filter(|l| l.starts_with("module ")).count();
+            format!(
+                "private {}; heaps {heaps}; outside the heaps {} in {} blocks, of 1 MB or more {large:?}; images {images}; threads {threads}; modules {modules}",
+                private_of(report),
+                others.iter().sum::<usize>(),
+                others.len()
+            )
+        }
+
+        /// The file names of the modules a report lists.
+        fn modules_of(report: &str) -> BTreeSet<String> {
+            report.lines().filter_map(|l| l.strip_prefix("module ")).map(|m| m.rsplit(['\\', '/']).next().unwrap_or(m).to_lowercase()).collect()
+        }
+
+        /// Saves a K-431 report under [`GATE`] and prints its digest.
+        fn keep_report(run: &str, label: &str, report: &str) {
+            let to = Path::new(GATE).join(format!("k431-{run}-{label}.txt"));
+            let _ = std::fs::create_dir_all(GATE);
+            let saved = std::fs::write(&to, report).map_or_else(|e| format!("not saved ({e})"), |_| to.display().to_string());
+            eprintln!("K-431 {label}: {}; report {saved}", digest(report));
         }
 
         /// The launcher's GDI and USER object counts.
@@ -6334,17 +6466,27 @@ mod preferences {
         /// K-431 (section 9): after browsing every page and closing, the private bytes fall back within the declared
         /// 10 s to at most 50 MB and the baseline plus 1.5 MB, the baseline taken before the first open. A leak of GDI
         /// or USER objects would grow with each open: a second open and close adds none to the counts after the first.
+        /// The memory probe's full report is saved under [`GATE`] at the baseline, with the window open, at each of the
+        /// four samples and after a second open and close, each printed in one line; every measurement is taken
+        /// before the test fails.
         #[test]
         fn k431_after_closing_settings_memory_falls_back() {
             let _one = serial();
             let _desk = Desk::new();
             let setup = setup("k431");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("k431_after_closing_settings_memory_falls_back", &setup, &l);
+            let run = {
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                format!("{secs}-{}", std::process::id())
+            };
             l.summon();
             press(VK_ESCAPE);
             l.wait_hidden("hidden");
             std::thread::sleep(Duration::from_millis(6500));
-            let base = private_bytes(&l, &setup);
+            let base_report = mem_report(&l, &setup);
+            keep_report(&run, "1-baseline", &base_report);
+            let base = private_of(&base_report);
             let base_objects = gui_objects(&l);
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
@@ -6358,18 +6500,31 @@ mod preferences {
             }
             press(VK_TAB);
             focus_on(&l, &setup, "position");
+            keep_report(&run, "2-open", &mem_report(&l, &setup));
             assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
             assert!(wait_until(WAIT, || live(&l).is_empty()), "closed");
             let t = Instant::now();
             std::thread::sleep(FALLBACK);
-            for _ in 0..4 {
-                let now = private_bytes(&l, &setup);
+            let mut failures = Vec::new();
+            let mut last = String::new();
+            for k in 1..=4 {
+                let report = mem_report(&l, &setup);
+                let now = private_of(&report);
                 let at = t.elapsed().as_millis();
                 eprintln!("K-431 {at} ms after closing: private {now} (baseline {base})");
-                assert!(now <= K431_LIMIT, "K-431: {now} bytes {at} ms after closing, over 50 MB");
-                assert!(now <= base + S2_LINE, "K-431: {now} bytes {at} ms after closing, more than 1.5 MB above the baseline {base}");
+                keep_report(&run, &format!("3-sample{k}"), &report);
+                if now > K431_LIMIT {
+                    failures.push(format!("K-431: {now} bytes {at} ms after closing, over 50 MB"));
+                }
+                if now > base + S2_LINE {
+                    failures.push(format!("K-431: {now} bytes {at} ms after closing, more than 1.5 MB above the baseline {base}"));
+                }
+                last = report;
                 std::thread::sleep(Duration::from_secs(1));
             }
+            let loaded: Vec<String> = modules_of(&last).difference(&modules_of(&base_report)).cloned().collect();
+            let unloaded: Vec<String> = modules_of(&base_report).difference(&modules_of(&last)).cloned().collect();
+            eprintln!("K-431 modules loaded since the baseline {loaded:?}; unloaded {unloaded:?}");
             let first = gui_objects(&l);
             eprintln!("K-431 GDI, USER: before the first open {base_objects:?}, after it closed {first:?}");
             open_settings(&l, &setup);
@@ -6381,7 +6536,18 @@ mod preferences {
                 second.0 <= first.0 && second.1 <= first.1
             });
             eprintln!("K-431 GDI, USER after the second close {second:?}");
-            assert!(none_added, "K-431: a second open and close added objects: {second:?} against {first:?}");
+            if !none_added {
+                failures.push(format!("K-431: a second open and close added objects: {second:?} against {first:?}"));
+            }
+            std::thread::sleep(FALLBACK);
+            let again = mem_report(&l, &setup);
+            keep_report(&run, "4-second-close", &again);
+            eprintln!(
+                "K-431 10 s after the second close: private {} against {} after the first (not asserted)",
+                private_of(&again),
+                private_of(&last)
+            );
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
             l.quit();
         }
 
@@ -6393,6 +6559,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-quit");
             let mut l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_quit_with_the_window_open_ends_cleanly", &setup, &l);
             open_settings(&l, &setup);
             let bytes = file_text(&setup);
             to_pinned_field(&l, &setup);
@@ -6414,6 +6581,7 @@ mod preferences {
             let _desk = Desk::new();
             let setup = setup("settings-dpi");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_dpi_change_applies_the_suggested_rectangle", &setup, &l);
             let hwnd = open_settings(&l, &setup);
             let m = query(&l, &setup, "the DPI", |m| m.contains_key("dpi"));
             let from: u32 = m["dpi"].parse().unwrap();
@@ -6471,16 +6639,45 @@ mod preferences {
             );
         }
 
+        /// The desk's editor, which is topmost (`ft-probe editor`), hidden while this lives and shown again where it
+        /// was, topmost, without activation, when it ends: the kit's desk as the kit made it.
+        struct EditorAside(HWND);
+
+        impl EditorAside {
+            fn new(editor: HWND) -> EditorAside {
+                // SAFETY: hiding the test's own probe window.
+                unsafe {
+                    let _ = ShowWindow(editor, SW_HIDE);
+                }
+                assert!(wait_until(WAIT, || !is_shown(editor)), "the desk's editor hidden for the capture");
+                EditorAside(editor)
+            }
+        }
+
+        impl Drop for EditorAside {
+            fn drop(&mut self) {
+                // SAFETY: showing the test's own probe window again, topmost, without activating it.
+                unsafe {
+                    let _ = SetWindowPos(self.0, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+            }
+        }
+
         /// The settings window's visible bounds, as the screen shows them, saved under the plans folder for the
-        /// owner's look review; never committed. Every point of a dense grid over the bounds must be the window's,
-        /// before and after the copy, or nothing is saved.
+        /// owner's look review; never committed. The desk's editor is topmost and may overlap the window, so it is
+        /// set aside for the capture and put back after. Every point of a dense grid over the bounds must be the
+        /// window's, before and after the copy, or nothing is saved.
         #[test]
         fn settings_window_capture_is_saved() {
             let _one = serial();
-            let _desk = Desk::new();
+            let desk = Desk::new();
             let setup = setup("settings-capture");
             let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_window_capture_is_saved", &setup, &l);
             let hwnd = open_settings(&l, &setup);
+            let editor_rect = rect_of(desk.editor);
+            let aside = EditorAside::new(desk.editor);
+            assert_eq!(foreground(), hwnd, "the settings window stays in front with the editor aside; {}", desk_line(l.hwnd, l.pid()));
             std::thread::sleep(Duration::from_millis(300));
             let r = visible_bounds(hwnd);
             let outer = rect_of(hwnd);
@@ -6501,6 +6698,15 @@ mod preferences {
                 painted(&pixels, w, inner)
             });
             assert!(painted_now, "the settings window was painted");
+            drop(aside);
+            assert!(wait_until(WAIT, || is_shown(desk.editor)), "the desk's editor shown again");
+            let back = rect_of(desk.editor);
+            assert_eq!(
+                (back.left, back.top, back.right, back.bottom),
+                (editor_rect.left, editor_rect.top, editor_rect.right, editor_rect.bottom),
+                "the desk's editor where it was"
+            );
+            assert_eq!(foreground(), hwnd, "the settings window still in front; {}", desk_line(l.hwnd, l.pid()));
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let path = Path::new(CAPTURES).join(format!("settings-window-{secs}-{}.bmp", std::process::id()));
             save_bmp(&path, w, h, &pixels);
