@@ -65,10 +65,10 @@ the switch's. The switch keeps its state itself, turns over on a click or Space,
 
 | Value | Declared | Rests on |
 | --- | --- | --- |
-| K-431 reference | The launcher hidden 6.5 s after the open's own warm-up: a summon, the query `shezhi` shown and drawn, hidden as a user would; read twice, as it is and with the drawing factory replaced | The query's drawing is 01's and stays for the process's life (no release at a hide), so it belongs in the reference, not in what the settings window leaves. The empty baseline (summon and Esc, 6.5 s) is still measured and printed. |
+| K-431 reference | The launcher hidden 6.5 s after the open's own warm-up: a summon, the query `shezhi` shown and drawn, cleared, hidden as a user would; read twice, first at that time and then with the drawing factory replaced | The query's drawing is 01's and stays for the process's life (no release at a hide), so it belongs in the reference, not in what the settings window leaves. The empty baseline (summon and Esc, 6.5 s) is still measured and printed. |
 | K-431 fallback time | 10 s after the settings window closes | The segment heap gives freed memory back; the launcher's own tests settle in 4.5 s (history) and 6.5 s (launcher). 10 s leaves margin. |
 | K-431 line | The reading with the drawing factory replaced at most 3 MiB above the reference read the same way; asserted for the four samples after the first close and for cycles 2 to 5 | The owner's ruling after the stopped gate, replacing "+6 MiB raw". Replacing the factory lets go of the software rasteriser's per-worker scratch, whose number no condition can bound (below). With that scratch's change taken out, every reading after a close sat at the reference plus 1.61 to 2.06 MiB in three runs on the desktop. No block size is in any condition. |
-| K-431 limit | At most 50 MiB of private bytes in every reading as it is | Section 9. These are the real resident figures. |
+| K-431 limit | At most 50 MiB of private bytes in every first reading: the reference after the query, the four samples and cycles 2 to 5 | Section 9. Private bytes are the commit charge (`PrivateUsage`), not resident pages. The empty baseline and the open window (`2-open`) are printed only: the baseline is below the reference by construction, and the scenario bounds the window once it is closed, not while it is open. |
 | K-431 objects | GDI and USER after each later open and close no higher than after the first | The first open adds GDI objects once (9 to 17 on the desktop, in all three runs); later opens and closes added none. |
 
 **Why two readings.** The input window draws through a Direct2D render target of the software type (01's `render.rs`).
@@ -79,9 +79,8 @@ number is set by the last frame with text: in the second desktop gate, at `2e613
 4 of them and cycle 4 held 9, so cycle 4 read +6.51 MiB against the reference and crossed the +6 MiB line then in force,
 while with the blocks' change taken out it was +2.06 MiB. No bound on their number was found. The settings window makes
 none: it draws with user32 and GDI and creates no Direct2D object; the blocks change at each open because the test opens
-it through the input window, which draws the query first. So K-431 reads every point twice: first as it is, for the real
-resident figures and the 50 MiB limit, then at once after the factory is replaced through a test-only command, for the
-line.
+it through the input window, which draws the query first. So K-431 reads every point twice: first at that time, for the
+50 MiB limit, then after the factory is replaced through a test-only command, for the line.
 
 Measured only on a private window station (a probe built from the launcher's own `Renderer`, not committed; station
 figures, not the desktop's): the blocks are not Rust allocations (a counting allocator saw no request of that size or of
@@ -91,25 +90,65 @@ exactly 1); 52 s without a frame frees none; replacing the factory frees all of 
 with no text leave none.
 
 **The test-only command.** `WM_RENDERER_RELEASE` (`WM_APP + 0x36`) is declared in `memprobe.rs` and handled beside
-`WM_MEMPROBE` in `app.rs`; both exist only in the desktop-tests build (`#[cfg(feature = "desktop-tests")]`). It calls
-the existing `Renderer::release_at_history_hide` and answers 1 plus the microseconds that took, or −1 with no renderer;
-the test fails, saying which, on no answer or on −1. The release build, an ordinary build and 01's own release at a hide
-from the history mode are unchanged. After a replacement the factory is cold: the next summon's first frame makes the
-rasteriser's state again, about 4 ms more as 02 measured.
+`WM_MEMPROBE` in `app.rs`; both exist only in the desktop-tests build (`#[cfg(feature = "desktop-tests")]`), as does
+`Renderer::factory_identity` in `render.rs`, which gives the factory's interface pointer as a number. The handler calls
+the existing `Renderer::release_at_history_hide` and compares the factory's identity before and after it. That method
+makes the new factory while the old one is still held, and when `D2D1CreateFactory` fails it only logs and keeps the old
+one. So the handler answers 1 plus the microseconds the call took only when the factory is a new object; −2 when it is
+the same object, logged as not replaced; and −1 with no renderer. The test sends the command itself and checks the
+send's own status, so it fails saying only what is known: the send failed or timed out, the launcher had no renderer, or
+the factory was not replaced. A kept factory at the reference would raise the line and hide a real increase. The release
+build, an ordinary build and 01's own release at a hide from the history mode are unchanged. After a replacement the
+factory is cold: the next summon's first frame makes the rasteriser's state again, about 4 ms more as 02 measured.
+
+**A report is a new one or the test stops.** Before each reading the test removes the last report and checks that it is
+gone, then sends `WM_MEMPROBE` checking the send, and the probe answers 1 only when it wrote the new report (−1, logged,
+when it could not). The second reading follows the first within a fraction of a second (the delay is printed per
+reading), so a report that was not rewritten would otherwise be read as the second reading; at the reference that would
+raise the line. A figure the report does not give is unavailable, never 0: the probe writes 0 private bytes when
+`GetProcessMemoryInfo` fails, and a running process always has some.
 
 The desktop test `k431_after_closing_settings_memory_falls_back` takes the empty baseline, then the reference after the
 query, read twice, opens the window, walks every page, closes it and waits the fallback time. It reads four samples, the
 first at 10 s and then about 1.2 s apart, and opens and closes the window until there have been five cycles, each read
-as long after its close as sample one was. At each point the first reading is at that time and the second about 0.1 s
-later. The limit is asserted on the first readings, the line on the second, GDI and USER for cycles 2 to 5, and every
-reading is collected before the test fails. Printed and never compared: the count of the rasteriser's blocks before and
-after each replacement and the time it took, the change against the first reference with the blocks' change taken out,
-the threads, the region outside the heaps that the open grew, and a summary from cycle to cycle. A figure the report
-does not give is printed as unavailable, with the reason, and named in the summary, as is a report that could not be
-saved. The memory probe's full report at each reading is saved outside the repository. The readings with the factory
-replaced have not yet been taken on the desktop; the next evidence round takes them.
+as long after its close as sample one was. The 10 s fall-back is judged on the first reading's time. Each second reading
+is timed when its report is back, before anything is printed or saved, and its delay after the first reading's report is
+printed per reading. Sample 1's first reading and each later cycle's are the process as the close leaves it. The first
+readings of samples 2 to 4 follow the previous sample's replacement with no frame between, so their factory is cold and
+holds no scratch; they are labelled so in the printed line and in the 50 MiB failure. This order keeps two readings at
+every point, as ruled: no order gives both four untouched samples and four immediate second readings. The limit is
+asserted on the first readings of the reference, the samples and cycles 2 to 5, the line on the second readings of the
+samples and cycles 2 to 5, GDI and USER for cycles 2 to 5. Those are collected and all printed before the test fails,
+and a pass condition whose figure is unavailable fails, naming why. A measurement that cannot be made stops the test at
+once, because nothing after it could be compared: a send that failed or timed out, a report that was not rewritten, a
+replacement not confirmed. Printed and never compared: the count of the rasteriser's blocks before and after each
+replacement and the time it took, the change against the first reference with the blocks' change taken out, the threads,
+the region outside the heaps that the open grew, and a summary from cycle to cycle. A figure the report does not give is
+printed as unavailable, with the reason, and named in the summary, as is a report that could not be saved. The memory
+probe's full report at each reading is saved outside the repository.
 
-Measured on the desktop, readings as they are (private bytes, at 144 DPI; "without the blocks" is the change against the
+**A frame after a replacement.** The test cannot see pixels, and the update region it waits on is empty once painting
+begins, before the frame is drawn: the launcher calls `BeginPaint` before it draws, and `BeginPaint` validates the
+update region (the `GetUpdateRect` page). The evidence that a later cycle's open drew a text frame after the last
+replacement is the count of the rasteriser's blocks in that cycle's first reading, since the blocks come only from a
+frame with text. A cycle from 2 to 5 whose first reading holds none is printed as a warning; that and a count that is
+unavailable are named in the summary. It is never a pass condition.
+
+**What the comparison can and cannot catch.** The rest above the reference with the blocks' change taken out was +1.61
+to +2.06 MiB in the three runs (below). Under a 3 MiB line, an added amount kept after a close that raises the private
+bytes one for one passes while it stays under about 0.94 to 1.39 MiB: 0.94 MiB where the rest was largest (+2.06 MiB,
+cycle 4 of the stopped gate), 1.39 MiB where it was smallest (+1.61 MiB, the samples of evidence round 2). These margins
+come from subtraction, not from readings after a real replacement; the evidence round gives the real figures. The
+comparison cannot catch an increase that the commit charge does not show, or one that other memory falling hides.
+
+The reference's warm-up hides after the query is cleared, while each open hides the input window from the query's four
+lines, so the render target each leaves behind need not be the same size. In the second readings that cancels: the
+replacement drops the target and the factory, so neither holds a target or a factory state. In the first readings it
+does not cancel.
+
+The readings with the factory replaced have not yet been taken on the desktop; the next evidence round takes them.
+
+Measured on the desktop, first readings (private bytes, at 144 DPI; "without the blocks" is the change against the
 reference less the change in 932,576-byte blocks, a diagnostic and not a criterion):
 
 | Point | Evidence round 1, at `6ce77c4` | Evidence round 2, at `ff34e19` | Second gate, at `2e613f1` (stopped) |

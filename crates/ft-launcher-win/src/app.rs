@@ -3609,31 +3609,44 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match msg {
         #[cfg(feature = "desktop-tests")]
         crate::memprobe::WM_MEMPROBE => {
-            if let Some(dir) = with(|a| a.store.dir().to_path_buf()) {
-                crate::memprobe::write(&dir.join("memprobe.txt"));
+            let written = match with(|a| a.store.dir().to_path_buf()) {
+                Some(dir) => crate::memprobe::write(&dir.join("memprobe.txt")).map_err(|e| e.to_string()),
+                None => Err("no data folder".to_string()),
+            };
+            match written {
+                Ok(()) => Some(LRESULT(crate::memprobe::PROBE_WRITTEN)),
+                Err(why) => {
+                    log(&format!("test: WM_MEMPROBE, the report was not written ({why})"));
+                    Some(LRESULT(crate::memprobe::PROBE_NOT_WRITTEN))
+                }
             }
-            Some(LRESULT(1))
         }
         // Test builds only (04's K-431): the drawing factory replaced through 01's own release, as at a hide from
-        // the history mode; the next paint makes the target and the rasteriser's state again.
+        // the history mode; the next paint makes the target and the rasteriser's state again. The factory's identity
+        // before and after tells a replacement from a kept factory, which the release only logs.
         #[cfg(feature = "desktop-tests")]
         crate::memprobe::WM_RENDERER_RELEASE => {
-            let took = with(|a| {
+            let outcome = with(|a| {
                 a.renderer.as_mut().map(|r| {
+                    let before = r.factory_identity();
                     let started = Instant::now();
                     r.release_at_history_hide();
-                    started.elapsed()
+                    (started.elapsed(), r.factory_identity() != before)
                 })
             })
             .flatten();
-            match took {
-                Some(d) => {
+            match outcome {
+                Some((d, true)) => {
                     log(&format!("test: WM_RENDERER_RELEASE, the drawing factory replaced in {} us", d.as_micros()));
                     Some(LRESULT(1 + d.as_micros().min(isize::MAX as u128 - 1) as isize))
                 }
+                Some((d, false)) => {
+                    log(&format!("test: WM_RENDERER_RELEASE, the drawing factory not replaced, the old one kept ({} us)", d.as_micros()));
+                    Some(LRESULT(crate::memprobe::RELEASE_FACTORY_KEPT))
+                }
                 None => {
                     log("test: WM_RENDERER_RELEASE, no renderer to release");
-                    Some(LRESULT(-1))
+                    Some(LRESULT(crate::memprobe::RELEASE_NO_RENDERER))
                 }
             }
         }

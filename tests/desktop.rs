@@ -5889,9 +5889,9 @@ mod preferences {
         const CLOSE: usize = 3;
         const DPI: usize = 4;
         const QUERY: usize = 5;
-        /// K-431's declared values: the fallback time after closing; the line for the readings taken after the drawing
-        /// factory is replaced, above the reference after the query taken the same way (3 MiB, the owner's ruling
-        /// after the stopped gate); and the total limit for the readings as they are.
+        /// K-431's declared values: the fallback time after closing; the line for the second readings, taken after the
+        /// drawing factory is replaced, above the reference after the query read the same way (3 MiB, the owner's
+        /// ruling after the stopped gate); and the total limit for the first readings.
         const FALLBACK: Duration = Duration::from_secs(10);
         const K431_LINE: usize = 3 * 1024 * 1024;
         const K431_LIMIT: usize = 50 * 1024 * 1024;
@@ -6269,11 +6269,10 @@ mod preferences {
             l.quit();
         }
 
-        /// D9's Front command, sent by the test itself so that a failed send and the launcher's answer are told apart.
-        /// A failed send fails the test, with its error code and the time it took. An answer is printed as it came:
-        /// Front answers what `SetForegroundWindow` returned, or 0 with no settings window, and that call returns 0
-        /// when the window was not brought to the foreground, so nothing leans on a 0 being harmless.
-        fn send_front(l: &Launcher, what: &str) -> isize {
+        /// Sends a test command to this test's launcher and returns its answer and the milliseconds the send took. The
+        /// send's own status is checked, so a failed or timed-out send fails the test, with its error code and time,
+        /// and is never read as an answer. `what` names the send in that message.
+        fn send_checked(l: &Launcher, msg: u32, wp: usize, what: &str) -> (usize, u128) {
             // SAFETY: a plain query.
             let alive = unsafe { IsWindow(Some(l.hwnd)) }.as_bool();
             assert!(alive && pid_of(l.hwnd) == l.pid(), "not this test's launcher");
@@ -6283,13 +6282,13 @@ mod preferences {
             // error is cleared first, as the SendMessageTimeout page asks when the reason for a failure matters.
             let (sent, code) = unsafe {
                 SetLastError(ERROR_SUCCESS);
-                let sent = SendMessageTimeoutW(l.hwnd, WM_TEST_SETTINGS, WPARAM(FRONT), LPARAM(0), SMTO_ABORTIFHUNG, 5_000, Some(&mut out));
+                let sent = SendMessageTimeoutW(l.hwnd, msg, WPARAM(wp), LPARAM(0), SMTO_ABORTIFHUNG, 5_000, Some(&mut out));
                 (sent.0 != 0, GetLastError())
             };
             let took = started.elapsed().as_millis();
             assert!(
                 sent,
-                "D9 {what}: the Front command's send failed after {took} ms with error {} ({}); {}",
+                "{what} failed after {took} ms with error {} ({}); {}",
                 code.0,
                 if code == ERROR_TIMEOUT {
                     "timed out"
@@ -6300,6 +6299,15 @@ mod preferences {
                 },
                 desk_line(l.hwnd, l.pid())
             );
+            (out, took)
+        }
+
+        /// D9's Front command, sent by the test itself so that a failed send and the launcher's answer are told apart.
+        /// A failed send fails the test, with its error code and the time it took. An answer is printed as it came:
+        /// Front answers what `SetForegroundWindow` returned, or 0 with no settings window, and that call returns 0
+        /// when the window was not brought to the foreground, so nothing leans on a 0 being harmless.
+        fn send_front(l: &Launcher, what: &str) -> isize {
+            let (out, took) = send_checked(l, WM_TEST_SETTINGS, FRONT, &format!("D9 {what}: the Front command's send"));
             let meaning = if out == 0 { "0: SetForegroundWindow returned false, or there was no settings window" } else { "SetForegroundWindow returned true" };
             eprintln!(
                 "D9 {what}: the launcher answered the Front command after {took} ms with {out} ({meaning}); settings windows {}; right after it, {}",
@@ -6502,51 +6510,84 @@ mod preferences {
         }
 
         /// Replaces the launcher's drawing factory through the test build's command (K-431's seam, which calls 01's own
-        /// `Renderer::release_at_history_hide`): the software rasteriser's per-worker scratch goes with it. Fails the
-        /// test, naming which, if the command was not delivered or found no renderer. Returns the time the launcher
-        /// reported for the replacement and the send's round trip.
+        /// `Renderer::release_at_history_hide`): the software rasteriser's per-worker scratch goes with it. A positive
+        /// answer means the factory is a new object afterwards. Fails the test, saying only what is known, when the
+        /// send failed or timed out, when the launcher had no renderer, or when the factory was not replaced. Returns
+        /// the time the launcher reported for the replacement and the send's round trip.
         fn release_renderer(l: &Launcher, what: &str) -> (Duration, Duration) {
+            use ft_launcher_win::memprobe::{RELEASE_FACTORY_KEPT, RELEASE_NO_RENDERER, WM_RENDERER_RELEASE};
             let started = Instant::now();
-            let answer = l.command(ft_launcher_win::memprobe::WM_RENDERER_RELEASE, 0);
+            let (out, _) = send_checked(l, WM_RENDERER_RELEASE, 0, &format!("K-431 {what}: the drawing factory's replacement command's send"));
             let round = started.elapsed();
-            assert!(answer != 0, "K-431 {what}: the drawing factory was not replaced: the command was not delivered within 5 s; {}", desk_line(l.hwnd, l.pid()));
-            assert!(answer > 0, "K-431 {what}: the drawing factory was not replaced: the launcher had no renderer (answer {answer})");
+            let answer = out as isize;
+            assert!(answer != RELEASE_NO_RENDERER, "K-431 {what}: the drawing factory was not replaced: the launcher had no renderer (answer {answer})");
+            assert!(
+                answer != RELEASE_FACTORY_KEPT,
+                "K-431 {what}: the drawing factory was not replaced: it was the same object after the release, the old one kept (answer {answer}; the launcher's log has the renderer's error)"
+            );
+            assert!(answer > 0, "K-431 {what}: the replacement command answered {answer}, an answer it never gives");
             (Duration::from_micros(answer as u64 - 1), round)
         }
 
-        /// The test build's memory probe report: heaps, blocks outside them, stacks, images, threads and modules.
-        fn mem_report(l: &Launcher, setup: &Setup) -> String {
+        /// The test build's memory probe report: heaps, blocks outside them, stacks, images, threads and modules. The
+        /// last report is removed first and must be gone before the send, and the probe must answer that it wrote the
+        /// new one, so a report that was not rewritten is never read as a new reading; otherwise the test fails,
+        /// naming the reading.
+        fn mem_report(l: &Launcher, setup: &Setup, what: &str) -> String {
+            use ft_launcher_win::memprobe::{PROBE_WRITTEN, WM_MEMPROBE};
             let file = setup.data.join("memprobe.txt");
-            let _ = std::fs::remove_file(&file);
-            send_to(l.hwnd, ft_launcher_win::memprobe::WM_MEMPROBE, 0);
-            std::fs::read_to_string(&file).expect("the probe's report")
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("K-431 {what}: the last report could not be removed ({e}), so a new one could not be told from it"),
+            }
+            assert!(!file.exists(), "K-431 {what}: the last report is still there after its removal");
+            let (out, _) = send_checked(l, WM_MEMPROBE, 0, &format!("K-431 {what}: the memory probe's send"));
+            let answer = out as isize;
+            assert!(answer == PROBE_WRITTEN, "K-431 {what}: the memory probe answered {answer}, not that it wrote its report (the launcher's log has the reason)");
+            std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("K-431 {what}: the probe answered that it wrote its report, but it could not be read ({e})"))
         }
 
-        /// The private bytes of a report.
-        fn private_of(report: &str) -> usize {
-            report.lines().find_map(|line| line.strip_prefix("private ").and_then(|r| r.split(' ').nth(1)).and_then(|n| n.parse().ok())).expect("private bytes")
+        /// The private bytes of a report (the probe's `private <before> <after>` row; the figure is `after`, read when
+        /// the probe has walked the process), or why they are unavailable. The probe writes 0 when
+        /// `GetProcessMemoryInfo` fails, and a running process always has private bytes, so 0 is unavailable too.
+        fn private_of(report: &str) -> Result<usize, String> {
+            let Some(row) = report.lines().find_map(|l| l.strip_prefix("private ")) else { return Err("the report has no private row".to_string()) };
+            match row.split(' ').nth(1).map(str::parse::<usize>) {
+                Some(Ok(0)) => Err("private 0: the probe could not read the process's memory counters".to_string()),
+                Some(Ok(n)) => Ok(n),
+                _ => Err(format!("the private row is unreadable: {row:?}")),
+            }
         }
 
         /// A report in one line: the private bytes, the heaps' committed total, the blocks outside the heaps (their
         /// total, and those of 1 MB or more, the largest first), the threads' stacks, the images' writable pages,
         /// threads and modules.
         fn digest(report: &str) -> String {
-            let field = |l: &str, key: &str| l.split(' ').find_map(|f| f.strip_prefix(key)).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-            let heaps: usize = report.lines().filter(|l| l.starts_with("heap ")).map(|l| field(l, "committed_regions=")).sum();
+            let field = |l: &str, key: &str| l.split(' ').find_map(|f| f.strip_prefix(key)).and_then(|v| v.parse::<usize>().ok());
+            let rows: Vec<&str> = report.lines().filter(|l| l.starts_with("heap ")).collect();
+            let heaps: Result<usize, String> = if rows.is_empty() {
+                Err("the report lists no heap".to_string())
+            } else {
+                rows.iter().map(|l| field(l, "committed_regions=").ok_or_else(|| format!("a heap row without its committed size: {l:?}"))).sum()
+            };
             let mut others: Vec<usize> = report.lines().filter_map(|l| l.strip_prefix("other ")).filter_map(|l| l.split(' ').nth(1)?.parse().ok()).collect();
             others.sort_unstable_by(|a, b| b.cmp(a));
             let stacks: Vec<usize> = report.lines().filter_map(|l| l.strip_prefix("stack ")).filter_map(|l| l.split(' ').nth(1)?.parse().ok()).collect();
             let large: Vec<usize> = others.iter().copied().filter(|b| *b >= 1 << 20).collect();
             let images: usize = report.lines().filter_map(|l| l.strip_prefix("image ")).filter_map(|l| l.split(' ').next()?.parse::<usize>().ok()).sum();
-            let threads = report.lines().find_map(|l| l.strip_prefix("threads ")).unwrap_or("?");
             let modules = report.lines().filter(|l| l.starts_with("module ")).count();
+            let modules: Result<usize, String> = if modules == 0 { Err("the report lists no module".to_string()) } else { Ok(modules) };
             format!(
-                "private {}; heaps {heaps}; outside the heaps {} in {} blocks, of 1 MB or more {large:?}; stacks {} in {}; images {images}; threads {threads}; modules {modules}",
-                private_of(report),
+                "private {}; heaps {}; outside the heaps {} in {} blocks, of 1 MB or more {large:?}; stacks {} in {}; images {images}; threads {}; modules {}",
+                figure(&private_of(report)),
+                figure(&heaps),
                 others.iter().sum::<usize>(),
                 others.len(),
                 stacks.iter().sum::<usize>(),
-                stacks.len()
+                stacks.len(),
+                figure(&threads_of(report)),
+                figure(&modules)
             )
         }
 
@@ -6575,8 +6616,9 @@ mod preferences {
             f.as_ref().map_or_else(|why| format!("unavailable ({why})"), ToString::to_string)
         }
 
-        /// Waits, up to [`WAIT`], until the launcher's window has no update region left, so the frame showing what the
-        /// state file reports has been drawn; prints what it saw and fails nothing. The state file is written when an
+        /// Waits, up to [`WAIT`], until the launcher's window has no update region left, so painting the frame showing
+        /// what the state file reports has begun (`BeginPaint` validates the region before the frame is drawn, so this
+        /// does not prove it was drawn); prints what it saw and fails nothing. The state file is written when an
         /// event is handled, before the window paints, and records no drawn frame of these lines. `GetUpdateRect`
         /// reads another thread's window as well (checked on the private station across threads; across processes it
         /// is not checked).
@@ -6586,7 +6628,7 @@ mod preferences {
             let drawn = wait_until(WAIT, || !unsafe { GetUpdateRect(l.hwnd, None, false) }.as_bool());
             eprintln!(
                 "K-431 {what}: {} after {} ms",
-                if drawn { "no update region left, the frame is drawn" } else { "an update region still pending at the bound" },
+                if drawn { "no update region left, its painting has begun" } else { "an update region still pending at the bound" },
                 started.elapsed().as_millis()
             );
         }
@@ -6658,29 +6700,44 @@ mod preferences {
         }
 
         /// K-431 (section 9): after browsing every page and closing, the private bytes fall back within the declared
-        /// 10 s. Every point is read twice (the owner's ruling after the stopped gate). The first reading is the
-        /// process as it is: the real resident figures, printed and saved, asserted against 50 MiB only. The second
-        /// follows at once, after the input window's drawing factory is replaced through the test build's command:
-        /// that lets go of the software rasteriser's per-worker text scratch, whose number changes frame by frame with
-        /// no bound found (`docs/02-clipboard/design.md:211-230`, design.md section 4). It is compared with the
-        /// reference after the query read the same way, at most 3 MiB above it.
+        /// 10 s. Every point is read twice (the owner's ruling after the stopped gate). Each reading is the probe's
+        /// private bytes (the commit charge, `PrivateUsage`), printed and saved. The first reading is the process at
+        /// that time, asserted against 50 MiB only. The second follows after the input window's drawing factory is
+        /// replaced through the test build's command: that lets go of the software rasteriser's per-worker text
+        /// scratch, whose number changes frame by frame with no bound found (`docs/02-clipboard/design.md:211-230`,
+        /// design.md section 4). It is compared with the reference after the query read the same way, at most 3 MiB
+        /// above it.
         ///
-        /// The reference is taken after the open's own warm-up: the query `shezhi` shown and drawn, hidden as a user
-        /// would, 6.5 s; in this setup it shows action lines only. The empty baseline before it is printed only. Four
-        /// samples follow the first close, the first at 10 s and then about 1.2 s apart; the window is then opened and
-        /// closed until there have been five cycles, each read as long after its close as sample one was. At each
-        /// point the first reading is at that time and the second about 0.1 s later (the replacement, a few
-        /// milliseconds, and the second report). The line is asserted on the second readings of the four samples and
-        /// cycles 2 to 5, the limit on their first readings, and GDI and USER after every later cycle are no higher
-        /// than after the first; all of it is collected before the test fails. Printed, never compared: the count of
-        /// the rasteriser's blocks before and after each replacement and the time it took; per cycle the private
-        /// bytes, threads, the region outside the heaps that the open grew, GDI and USER; a summary from cycle to
-        /// cycle. A figure the report does not give is printed as unavailable, with the reason, and named in the
-        /// summary, as is a report that could not be saved. Every report is saved under [`GATE`].
+        /// The reference is taken after the open's own warm-up: the query `shezhi` shown and drawn, cleared, hidden
+        /// as a user would, 6.5 s; in this setup it shows action lines only. Its first reading is checked against
+        /// 50 MiB like every later first reading. The empty baseline before it and the open window (`2-open`) are
+        /// printed only: the baseline is below the reference by construction, and the scenario bounds the window
+        /// once it is closed, not while it is open. Four samples follow the first close, the first at 10 s and then
+        /// about 1.2 s apart; the window is then opened and closed until there have been five cycles, each read as long
+        /// after its close as sample one was. The 10 s fall-back is judged on the first reading's time; the second is
+        /// later by the delay printed per reading, measured from the first report's return to the second's.
         ///
-        /// A replacement leaves the factory cold: the next summon's first frame makes the rasteriser's state again
-        /// (02 measured about 4 ms more), and the first readings of samples 2 to 4 follow a replacement with no frame
-        /// between, so they hold no scratch either. Each later cycle's open draws the query again before its close.
+        /// What each first reading is: sample 1's and each later cycle's are the process as the close leaves it.
+        /// Samples 2 to 4 follow the previous sample's replacement with no frame between, so their factory is cold and
+        /// holds no scratch; they are labelled so. This order keeps two readings at every point, as ruled: no order
+        /// gives both four untouched samples and four immediate second readings.
+        ///
+        /// Asserted, all collected before the test fails: the limit on the first readings of the reference, the four
+        /// samples and cycles 2 to 5; the line on the second readings of the samples and cycles 2 to 5; GDI and USER
+        /// after every later cycle no higher than after the first. A pass condition whose figure the report did not
+        /// give fails, naming why. A measurement that cannot be made stops the test at once, since nothing after it
+        /// could be compared: a send that failed or timed out, a report that was not rewritten, a replacement that the
+        /// launcher did not confirm. Printed, never compared: the count of the rasteriser's blocks before and after
+        /// each replacement and the time it took; per cycle the private bytes, threads, the region outside the heaps
+        /// that the open grew, GDI and USER; a summary from cycle to cycle. A figure the report does not give is
+        /// printed as unavailable, with the reason, and named in the summary, as is a report that could not be saved.
+        /// Every report is saved under [`GATE`].
+        ///
+        /// A frame after a replacement: the test cannot see pixels. The rasteriser's blocks come only from a frame with
+        /// text, so a later cycle's first reading with none means no evidence that its open drew one after the last
+        /// replacement; that is printed as a warning and named in the summary, never a pass condition. A replacement
+        /// leaves the factory cold: the next summon's first frame makes the rasteriser's state again (02 measured
+        /// about 4 ms more).
         #[test]
         fn k431_after_closing_settings_memory_falls_back() {
             let _one = serial();
@@ -6694,11 +6751,16 @@ mod preferences {
             };
             // The reports that could not be saved, for the summary.
             let mut unsaved: Vec<String> = Vec::new();
+            // Every pass condition that failed, all printed before the test fails.
+            let mut failures: Vec<String> = Vec::new();
+            // The limit, for a first reading, and a pass condition whose figure is unavailable.
+            let over_limit = |now: usize, when: &str| (now > K431_LIMIT).then(|| format!("K-431: {now} bytes {when}, over 50 MiB"));
+            let missing = |why: &str, when: &str, check: &str| format!("K-431: the private bytes {when} are unavailable ({why}); not checked against {check}");
             l.summon();
             press(VK_ESCAPE);
             l.wait_hidden("hidden");
             std::thread::sleep(Duration::from_millis(6500));
-            let base_report = mem_report(&l, &setup);
+            let base_report = mem_report(&l, &setup, "1-baseline");
             keep_report(&run, "1-baseline", &base_report, &mut unsaved);
             let base = private_of(&base_report);
             let base_objects = gui_objects(&l);
@@ -6724,15 +6786,22 @@ mod preferences {
             press(VK_ESCAPE);
             l.wait_hidden("hidden after the query");
             std::thread::sleep(Duration::from_millis(6500));
-            let query_report = mem_report(&l, &setup);
+            let query_report = mem_report(&l, &setup, "1b-after-query");
             keep_report(&run, "1b-after-query", &query_report, &mut unsaved);
             let after_query = private_of(&query_report);
             eprintln!("K-431 GDI, USER after the query {:?}", gui_objects(&l));
-            // The second reading of a point: the drawing factory replaced, then a report, printed with the
-            // rasteriser's blocks before and after (a diagnostic) and saved under its own label.
+            let reference_when = "at 1b-after-query (the reference, first reading)";
+            match &after_query {
+                Ok(now) => failures.extend(over_limit(*now, reference_when)),
+                Err(why) => failures.push(missing(why, reference_when, "50 MiB")),
+            }
+            // The second reading of a point: the drawing factory replaced, then a report, timed when the report is
+            // back, before anything is printed or saved; printed with the rasteriser's blocks before and after (a
+            // diagnostic) and saved under its own label.
             let released = |label: &str, first: &str, unsaved: &mut Vec<String>| {
                 let (took, round) = release_renderer(&l, label);
-                let report = mem_report(&l, &setup);
+                let report = mem_report(&l, &setup, label);
+                let done = Instant::now();
                 eprintln!(
                     "K-431 {label}: the drawing factory replaced in {} us (round trip {} us); diagnostic, not compared: blocks of {K431_BUCKET} bytes {} before, {} after",
                     took.as_micros(),
@@ -6741,34 +6810,44 @@ mod preferences {
                     figure(&bucket_of(&report, K431_BUCKET).map(|b| b.0))
                 );
                 keep_report(&run, label, &report, unsaved);
-                report
+                (report, done)
             };
             // The line: the reference after the query with its factory replaced the same way, plus 3 MiB.
-            let line_base = private_of(&released("1c-after-query-released", &query_report, &mut unsaved));
+            let (reference, _) = released("1c-after-query-released", &query_report, &mut unsaved);
+            let line_base = private_of(&reference)
+                .unwrap_or_else(|why| panic!("K-431 1c-after-query-released: the reference's private bytes are unavailable ({why}); no second reading could be compared"));
             eprintln!("K-431 the line: 1c-after-query-released {line_base} + 3 MiB = {}", line_base + K431_LINE);
-            let against = |now: usize| format!("against 1b-after-query {:+}, against 1-baseline {:+}", now as i64 - after_query as i64, now as i64 - base as i64);
+            // A difference between two figures, or unavailable when either is.
+            let diff = |now: &Result<usize, String>, then: &Result<usize, String>| match (now, then) {
+                (Ok(a), Ok(b)) => format!("{:+}", *a as i64 - *b as i64),
+                _ => "unavailable".to_string(),
+            };
+            let against = |now: &Result<usize, String>| format!("against 1b-after-query {}, against 1-baseline {}", diff(now, &after_query), diff(now, &base));
             // A diagnostic, compared with nothing: the change against the reference with the change in the blocks of
             // K431_BUCKET bytes taken out (their count swings from run to run and cycle to cycle).
             let query_blocks = bucket_of(&query_report, K431_BUCKET);
             let without_blocks = |report: &str| {
-                let shown = match (&query_blocks, bucket_of(report, K431_BUCKET)) {
-                    (Ok((then, _)), Ok((now, _))) => {
+                let shown = match (&query_blocks, bucket_of(report, K431_BUCKET), private_of(report), &after_query) {
+                    (Ok((then, _)), Ok((now, _)), Ok(private), Ok(reference)) => {
                         let blocks = now as i64 - *then as i64;
-                        let rest = private_of(report) as i64 - after_query as i64 - blocks * K431_BUCKET as i64;
+                        let rest = private as i64 - *reference as i64 - blocks * K431_BUCKET as i64;
                         format!("{rest:+} ({blocks:+} blocks)")
                     }
-                    (Err(why), _) => format!("unavailable (at 1b-after-query: {why})"),
-                    (_, Err(why)) => format!("unavailable ({why})"),
+                    (Err(why), ..) => format!("unavailable (at 1b-after-query: {why})"),
+                    (_, Err(why), ..) => format!("unavailable ({why})"),
+                    (_, _, Err(why), _) => format!("unavailable ({why})"),
+                    (.., Err(why)) => format!("unavailable (at 1b-after-query: {why})"),
                 };
                 format!("diagnostic, not compared: against 1b-after-query without the blocks of {K431_BUCKET} bytes {shown}")
             };
-            // The limit, for a first reading; the line, for a second.
-            let over_limit = |now: usize, when: &str| (now > K431_LIMIT).then(|| format!("K-431: {now} bytes {when}, as it is, over 50 MiB"));
+            // The line, for a second reading.
             let over_line = |now: usize, when: &str| {
                 (now > line_base + K431_LINE)
                     .then(|| format!("K-431: {now} bytes {when}, factory replaced, more than 3 MiB above 1c-after-query-released {line_base}"))
             };
-            let second_line = |now: usize| format!("private {now}; against 1c-after-query-released {:+}", now as i64 - line_base as i64);
+            let second_line = |now: &Result<usize, String>| {
+                format!("private {}; against 1c-after-query-released {}", figure(now), diff(now, &Ok(line_base)))
+            };
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
             // lands on 呼出位置 only once they are handled, so the close comes after them.
@@ -6781,7 +6860,8 @@ mod preferences {
             }
             press(VK_TAB);
             focus_on(&l, &setup, "position");
-            let open_report = mem_report(&l, &setup);
+            // Printed only: the open window, which the scenario does not bound.
+            let open_report = mem_report(&l, &setup, "2-open");
             keep_report(&run, "2-open", &open_report, &mut unsaved);
             // The region outside the heaps that the open grew most, followed through every cycle by its base address.
             let region = {
@@ -6797,20 +6877,21 @@ mod preferences {
             assert!(wait_until(WAIT, || live(&l).is_empty()), "closed");
             let t = Instant::now();
             std::thread::sleep(FALLBACK);
-            let mut failures = Vec::new();
             let mut first_at = Duration::ZERO;
             /// One cycle's figures, for the summary. A figure the report did not give holds the reason.
             struct Cycle {
                 k: usize,
-                private: usize,
+                private: Result<usize, String>,
                 /// The private bytes of the second reading, after the factory was replaced.
-                released: usize,
+                released: Result<usize, String>,
                 blocks: Result<usize, String>,
                 threads: Result<usize, String>,
                 grown: usize,
                 objects: (u32, u32),
             }
             let mut cycles: Vec<Cycle> = Vec::new();
+            // The later cycles whose first reading gives no evidence of a text frame after the last replacement.
+            let mut no_frame: Vec<String> = Vec::new();
             // Prints one cycle's line from figures already read; nothing here touches the disk.
             let cycle_line = |k: usize, report: &str, objects: (u32, u32), objects_at: Duration, report_at: Duration| {
                 let private = private_of(report);
@@ -6819,11 +6900,12 @@ mod preferences {
                 let threads = threads_of(report);
                 let grown = others_of(report).get(&region).copied().unwrap_or(0);
                 eprintln!(
-                    "K-431 cycle {k}: GDI, USER {objects:?} at {} ms after close {k}; report at {} ms: private {private}; {}; blocks of {K431_BUCKET} bytes: {}; \
-                     largest block size {} x {} ({} bytes); threads {}; region {region} {grown}; {}",
+                    "K-431 cycle {k}: GDI, USER {objects:?} at {} ms after close {k}; report at {} ms (first reading, as the close leaves it): private {}; {}; \
+                     blocks of {K431_BUCKET} bytes: {}; largest block size {} x {} ({} bytes); threads {}; region {region} {grown}; {}",
                     objects_at.as_millis(),
                     report_at.as_millis(),
-                    against(private),
+                    figure(&private),
+                    against(&private),
                     bucket.as_ref().map_or_else(|why| format!("unavailable ({why})"), |(n, bytes)| format!("{n} ({bytes} bytes)")),
                     largest.0,
                     largest.1,
@@ -6831,7 +6913,7 @@ mod preferences {
                     figure(&threads),
                     without_blocks(report)
                 );
-                Cycle { k, private, released: 0, blocks: bucket.map(|(n, _)| n), threads, grown, objects }
+                Cycle { k, private, released: Err("not read".to_string()), blocks: bucket.map(|(n, _)| n), threads, grown, objects }
             };
             for k in 1..=4 {
                 let sampled = t.elapsed();
@@ -6842,19 +6924,45 @@ mod preferences {
                     (gui_objects(&l), sampled)
                 });
                 let report_at = t.elapsed();
-                let at = report_at.as_millis();
-                let report = mem_report(&l, &setup);
+                let report = mem_report(&l, &setup, &format!("3-sample{k}"));
+                let first_done = t.elapsed();
+                let state = if k == 1 {
+                    "first reading, as the close leaves it".to_string()
+                } else {
+                    format!("first reading, the factory cold since sample {}'s replacement with no frame between", k - 1)
+                };
                 let now = private_of(&report);
-                eprintln!("K-431 {at} ms after closing: private {now}; {}; {}", against(now), without_blocks(&report));
+                eprintln!(
+                    "K-431 sample {k}, {} ms after closing ({state}; report back at {} ms): private {}; {}; {}",
+                    report_at.as_millis(),
+                    first_done.as_millis(),
+                    figure(&now),
+                    against(&now),
+                    without_blocks(&report)
+                );
                 if let Some((objects, objects_at)) = objects {
                     cycles.push(cycle_line(1, &report, objects, objects_at, report_at));
                 }
                 keep_report(&run, &format!("3-sample{k}"), &report, &mut unsaved);
-                failures.extend(over_limit(now, &format!("{at} ms after closing (sample {k})")));
-                let second = private_of(&released(&format!("3-sample{k}-released"), &report, &mut unsaved));
-                let second_at = t.elapsed().as_millis();
-                eprintln!("K-431 {second_at} ms after closing, factory replaced: {}", second_line(second));
-                failures.extend(over_line(second, &format!("{second_at} ms after closing (sample {k})")));
+                let when = format!("{} ms after closing (sample {k}, {state})", report_at.as_millis());
+                match &now {
+                    Ok(now) => failures.extend(over_limit(*now, &when)),
+                    Err(why) => failures.push(missing(why, &when, "50 MiB")),
+                }
+                let (second_report, second_done) = released(&format!("3-sample{k}-released"), &report, &mut unsaved);
+                let second_at = second_done.duration_since(t);
+                let second = private_of(&second_report);
+                eprintln!(
+                    "K-431 sample {k}, second reading (factory replaced), report back at {} ms, {} ms after the first's: {}",
+                    second_at.as_millis(),
+                    second_at.saturating_sub(first_done).as_millis(),
+                    second_line(&second)
+                );
+                let when = format!("{} ms after closing (sample {k}, second reading)", second_at.as_millis());
+                match &second {
+                    Ok(now) => failures.extend(over_line(*now, &when)),
+                    Err(why) => failures.push(missing(why, &when, "the line")),
+                }
                 if k == 1 {
                     cycles[0].released = second;
                 }
@@ -6873,19 +6981,49 @@ mod preferences {
                 assert!(wait_until(WAIT, || live(&l).is_empty()), "closed in cycle {k}");
                 let tk = Instant::now();
                 // As long after this close as sample one was after the first: GDI and USER at that time, then the
-                // report, then the line; the report is saved only after both readings.
+                // first reading, then the second; each report is saved only after it is timed.
                 std::thread::sleep(first_at.saturating_sub(tk.elapsed()));
                 let objects_at = tk.elapsed();
                 let objects = gui_objects(&l);
                 let report_at = tk.elapsed();
-                let report = mem_report(&l, &setup);
-                cycles.push(cycle_line(k, &report, objects, objects_at, report_at));
+                let report = mem_report(&l, &setup, &format!("4-cycle{k}"));
+                let first_done = tk.elapsed();
+                let cycle = cycle_line(k, &report, objects, objects_at, report_at);
+                // The evidence that this cycle's open drew a text frame after the last replacement: the blocks come only
+                // from a frame with text. A diagnostic, never a pass condition.
+                match &cycle.blocks {
+                    Ok(0) => {
+                        eprintln!(
+                            "K-431 WARNING (diagnostic, not a pass condition): cycle {k}'s first reading holds no blocks of {K431_BUCKET} bytes: \
+                             no evidence that a text frame was drawn after the last replacement"
+                        );
+                        no_frame.push(format!("cycle {k} (no blocks)"));
+                    }
+                    Err(why) => no_frame.push(format!("cycle {k} (blocks unavailable: {why})")),
+                    Ok(_) => {}
+                }
+                let now = cycle.private.clone();
+                cycles.push(cycle);
                 keep_report(&run, &format!("4-cycle{k}"), &report, &mut unsaved);
-                failures.extend(over_limit(private_of(&report), &format!("{} ms after close {k} (cycle {k})", report_at.as_millis())));
-                let second = private_of(&released(&format!("4-cycle{k}-released"), &report, &mut unsaved));
-                let second_at = tk.elapsed().as_millis();
-                eprintln!("K-431 cycle {k}, {second_at} ms after close {k}, factory replaced: {}", second_line(second));
-                failures.extend(over_line(second, &format!("{second_at} ms after close {k} (cycle {k})")));
+                let when = format!("{} ms after close {k} (cycle {k}, first reading, as the close leaves it)", report_at.as_millis());
+                match &now {
+                    Ok(now) => failures.extend(over_limit(*now, &when)),
+                    Err(why) => failures.push(missing(why, &when, "50 MiB")),
+                }
+                let (second_report, second_done) = released(&format!("4-cycle{k}-released"), &report, &mut unsaved);
+                let second_at = second_done.duration_since(tk);
+                let second = private_of(&second_report);
+                eprintln!(
+                    "K-431 cycle {k}, second reading (factory replaced), report back at {} ms after close {k}, {} ms after the first's: {}",
+                    second_at.as_millis(),
+                    second_at.saturating_sub(first_done).as_millis(),
+                    second_line(&second)
+                );
+                let when = format!("{} ms after close {k} (cycle {k}, second reading)", second_at.as_millis());
+                match &second {
+                    Ok(now) => failures.extend(over_line(*now, &when)),
+                    Err(why) => failures.push(missing(why, &when, "the line")),
+                }
                 if let Some(c) = cycles.last_mut() {
                     c.released = second;
                 }
@@ -6893,22 +7031,18 @@ mod preferences {
                     failures.push(format!("K-431: cycle {k} added objects: {objects:?} against {first:?} after the first"));
                 }
             }
-            let change = |a: &Result<usize, String>, b: &Result<usize, String>| match (a, b) {
-                (Ok(a), Ok(b)) => format!("{:+}", *b as i64 - *a as i64),
-                _ => "unavailable".to_string(),
-            };
             let summary: Vec<String> = cycles
                 .windows(2)
                 .map(|w| {
                     let (a, b) = (&w[0], &w[1]);
                     format!(
-                        "cycle {} - {}: private {:+}, factory replaced {:+}, blocks of {K431_BUCKET} {}, threads {}, region {:+}, GDI {:+}, USER {:+}",
+                        "cycle {} - {}: private {}, factory replaced {}, blocks of {K431_BUCKET} {}, threads {}, region {:+}, GDI {:+}, USER {:+}",
                         b.k,
                         a.k,
-                        b.private as i64 - a.private as i64,
-                        b.released as i64 - a.released as i64,
-                        change(&a.blocks, &b.blocks),
-                        change(&a.threads, &b.threads),
+                        diff(&b.private, &a.private),
+                        diff(&b.released, &a.released),
+                        diff(&b.blocks, &a.blocks),
+                        diff(&b.threads, &a.threads),
                         b.grown as i64 - a.grown as i64,
                         b.objects.0 as i64 - a.objects.0 as i64,
                         b.objects.1 as i64 - a.objects.1 as i64
@@ -6919,13 +7053,16 @@ mod preferences {
             let unavailable: Vec<String> = cycles
                 .iter()
                 .flat_map(|c| {
+                    let private = c.private.as_ref().err().map(|why| format!("cycle {} private, first reading ({why})", c.k));
+                    let released = c.released.as_ref().err().map(|why| format!("cycle {} private, second reading ({why})", c.k));
                     let blocks = c.blocks.as_ref().err().map(|why| format!("cycle {} blocks of {K431_BUCKET} ({why})", c.k));
                     let threads = c.threads.as_ref().err().map(|why| format!("cycle {} threads ({why})", c.k));
-                    [blocks, threads].into_iter().flatten()
+                    [private, released, blocks, threads].into_iter().flatten()
                 })
                 .collect();
             let named = |v: &[String]| if v.is_empty() { "none".to_string() } else { v.join("; ") };
             eprintln!("K-431 figures unavailable: {}", named(&unavailable));
+            eprintln!("K-431 later cycles with no evidence of a text frame after a replacement (diagnostic): {}", named(&no_frame));
             eprintln!("K-431 reports not saved: {}", named(&unsaved));
             assert!(failures.is_empty(), "{}", failures.join("\n"));
             l.quit();

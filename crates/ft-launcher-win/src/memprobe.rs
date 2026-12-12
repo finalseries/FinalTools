@@ -22,14 +22,26 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, K32EnumProcessModules, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 
-/// Sent by the measurement harness; the window writes the report and returns 1.
+/// Sent by the measurement harness; the window writes the report and answers [`PROBE_WRITTEN`], or
+/// [`PROBE_NOT_WRITTEN`] when it could not (logged with the reason).
 pub const WM_MEMPROBE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x30;
+/// `WM_MEMPROBE`'s answer when the report was written.
+pub const PROBE_WRITTEN: isize = 1;
+/// `WM_MEMPROBE`'s answer when the report was not written: no data folder, or the write failed.
+pub const PROBE_NOT_WRITTEN: isize = -1;
 
 /// Sent by the measurement harness (04's K-431): the window replaces its drawing factory through 01's own
 /// `Renderer::release_at_history_hide`, so the software rasteriser's per-worker scratch goes with it
-/// (`docs/02-clipboard/design.md:211-230`), and answers 1 plus the microseconds that took, or -1 when it has no
-/// renderer. This module, and the window's handling of the message, exist only in the desktop-tests build.
+/// (`docs/02-clipboard/design.md:211-230`). It answers 1 plus the microseconds that took when the factory is a new
+/// object afterwards, [`RELEASE_FACTORY_KEPT`] when it is the same object, and [`RELEASE_NO_RENDERER`] when the
+/// window has no renderer. This module, and the window's handling of the message, exist only in the desktop-tests
+/// build.
 pub const WM_RENDERER_RELEASE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x36;
+/// `WM_RENDERER_RELEASE`'s answer when the window has no renderer.
+pub const RELEASE_NO_RENDERER: isize = -1;
+/// `WM_RENDERER_RELEASE`'s answer when the factory is the same object after the release: a new one could not be
+/// made and the old one is kept (the renderer logs the error).
+pub const RELEASE_FACTORY_KEPT: isize = -2;
 
 /// The test build's allocator: the system's, counting the bytes Rust code holds, so the report can tell this
 /// program's own allocations from those of the system's components in the same heap.
@@ -374,7 +386,7 @@ pub fn report() -> String {
 }
 
 /// Writes the report to `path`.
-pub fn write(path: &Path) {
+pub fn write(path: &Path) -> std::io::Result<()> {
     let r = report();
-    let _ = std::fs::write(path, r);
+    std::fs::write(path, r)
 }
