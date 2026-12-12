@@ -53,7 +53,7 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    GetActiveWindow, GetDoubleClickTime, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_INSERT, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
     VK_UP,
 };
@@ -106,6 +106,9 @@ const WM_FRONT_READ: u32 = WM_APP + 15;
 /// Front rows are painted and on the screen: `wParam` is their generation, `lParam` which rows. Posted, it is taken
 /// before any input already queued, and its message time is their shown moment (03's K-19).
 const WM_FRONT_SHOWN: u32 = WM_APP + 16;
+/// A deactivation toward this program's settings window, settled once that activation has finished (04's D9):
+/// `wParam` is its number, and only the latest one acts.
+const WM_SETTLE_DEACTIVATION: u32 = WM_APP + 22;
 /// Test builds only: a direct clipboard write saw something; the state file is written again.
 #[cfg(feature = "desktop-tests")]
 const WM_TEST_SEEN: u32 = WM_APP + 0x34;
@@ -299,6 +302,94 @@ thread_local! {
     static SUPPRESS: Cell<bool> = const { Cell::new(false) };
     /// Set while the launcher itself places the window, so the system's suggested DPI rectangle is ignored.
     static POSITIONING: Cell<bool> = const { Cell::new(false) };
+    /// The deactivation toward the settings window waiting to be settled (04's D9), and the last number given.
+    static SETTLING: Cell<Option<Settling>> = const { Cell::new(None) };
+    static SETTLE_SEQ: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A deactivation toward this program's settings window, put off until that activation has finished (04's D9):
+/// with one input queue the window being deactivated is told first, before the other is active, and hiding it
+/// there makes the system activate yet another window, so the settings window's activation fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settling {
+    /// Its number, the `wParam` of its [`WM_SETTLE_DEACTIVATION`].
+    id: usize,
+    /// The mode that was shown and deactivated.
+    mode: Mode,
+    /// The surface's showings then: a summon since, in either mode, counts one more.
+    showings: u64,
+}
+
+/// What the settling step finds when its message arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettleNow {
+    /// The number the message carries.
+    arrived: usize,
+    /// The deactivation waiting, if any.
+    pending: Option<Settling>,
+    /// The mode shown now; `None` while hidden or once the app state is gone.
+    shown: Option<Mode>,
+    /// The surface's showings now.
+    showings: u64,
+    /// The foreground is one of this program's windows that count as it (the input window included), or the input
+    /// window is active again.
+    ours_in_front: bool,
+    /// A menu, prompt or dialog of the launcher is open.
+    modal: bool,
+}
+
+/// Whether the settling step tells the shown session it was deactivated: only for the latest deactivation, while
+/// the same mode is still shown with no summon since, the input window has not taken the foreground or the
+/// activation back, and no menu, prompt or dialog of the launcher is open.
+fn settle_hides(n: SettleNow) -> bool {
+    n.pending.is_some_and(|p| p.id == n.arrived && n.shown == Some(p.mode) && n.showings == p.showings) && !n.ours_in_front && !n.modal
+}
+
+/// Puts the deactivation of `mode` off until the activation under way has finished (04's D9). If the message
+/// cannot be posted, the deactivation is handled at once, as every other one is.
+fn defer_deactivation(mode: Mode) {
+    let id = SETTLE_SEQ.with(|n| {
+        let id = n.get().wrapping_add(1);
+        n.set(id);
+        id
+    });
+    let Some(showings) = with(|a| a.showings) else { return };
+    SETTLING.with(|s| s.set(Some(Settling { id, mode, showings })));
+    trace(|| format!("deactivation {id}: toward the settings window, settled once its activation has finished"));
+    // SAFETY: posting to our own window.
+    let posted = unsafe { PostMessageW(Some(handles().hwnd), WM_SETTLE_DEACTIVATION, WPARAM(id), LPARAM(0)) }.is_ok();
+    if !posted {
+        SETTLING.with(|s| s.set(None));
+        deactivated(mode);
+    }
+}
+
+/// The settling step: the deactivation `arrived` hides only if [`settle_hides`] says so.
+fn settle_deactivation(arrived: usize) {
+    let pending = SETTLING.with(|s| s.get());
+    if pending.is_some_and(|p| p.id == arrived) {
+        SETTLING.with(|s| s.set(None));
+    }
+    let h = handles();
+    // SAFETY: plain queries.
+    let (fg, active) = unsafe { (GetForegroundWindow(), GetActiveWindow()) };
+    let (shown, showings) = with(|a| (a.surface.shown(), a.showings)).unwrap_or((None, 0));
+    let now = SettleNow { arrived, pending, shown, showings, ours_in_front: counts_as_ours(fg) || active == h.hwnd, modal: modal_open() };
+    let hides = settle_hides(now);
+    trace(|| format!("deactivation {arrived}: settled, {}; foreground {}", if hides { "the window hides" } else { "nothing to do" }, describe(fg)));
+    if hides {
+        if let Some(p) = pending {
+            deactivated(p.mode);
+        }
+    }
+}
+
+/// Tells the session of `mode` it was deactivated.
+fn deactivated(mode: Mode) {
+    match mode {
+        Mode::Launcher => dispatch(Event::Deactivated),
+        Mode::History => history_dispatch(clip::Event::Deactivated),
+    }
 }
 
 /// Runs `f` on the app state. The borrow ends when `f` returns; `f` must not call anything that can send a
@@ -3544,11 +3635,26 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 trace(|| format!("deactivated: to {}", describe(other)));
             }
             if inactive && !modal_open() && !counts_as_ours(other) {
+                // Toward this program's settings window, once it is up, the hide waits until that activation has
+                // finished (04's D9); every other deactivation is handled here, as before.
+                let toward_settings = crate::settings::is_other(other);
                 if !history_shown() {
-                    dispatch(Event::Deactivated);
+                    if toward_settings {
+                        defer_deactivation(Mode::Launcher);
+                    } else {
+                        dispatch(Event::Deactivated);
+                    }
                 } else if !with(|a| std::mem::take(&mut a.history.hold)).unwrap_or(false) {
-                    history_dispatch(clip::Event::Deactivated);
+                    if toward_settings {
+                        defer_deactivation(Mode::History);
+                    } else {
+                        history_dispatch(clip::Event::Deactivated);
+                    }
                 }
+            }
+            if !inactive {
+                // The input window is active again: a deactivation waiting to be settled has nothing left to do.
+                SETTLING.with(|s| s.set(None));
             }
             None
         }
@@ -3799,6 +3905,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // SAFETY: plain query; the time of the message being handled.
             let at = unsafe { GetMessageTime() } as u32;
             dispatch(Event::StepShown { step: wp.0 as u64, at });
+            Some(LRESULT(0))
+        }
+        WM_SETTLE_DEACTIVATION => {
+            settle_deactivation(wp.0);
             Some(LRESULT(0))
         }
         WM_FRONT_SHOWN => {
@@ -4157,6 +4267,46 @@ fn write_test_state() {}
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// D9's settling step as it finds things in the ordinary case: the latest deactivation of the launcher, still
+    /// shown with no summon since, the settings window in front, nothing modal open.
+    fn settle(edit: impl FnOnce(&mut SettleNow)) -> bool {
+        let p = Settling { id: 7, mode: Mode::Launcher, showings: 3 };
+        let mut n = SettleNow { arrived: 7, pending: Some(p), shown: Some(Mode::Launcher), showings: 3, ours_in_front: false, modal: false };
+        edit(&mut n);
+        settle_hides(n)
+    }
+
+    #[test]
+    fn d9_the_settling_step_hides_once_the_settings_window_has_the_activation() {
+        assert!(settle(|_| {}));
+        assert!(settle(|n| {
+            n.pending = Some(Settling { id: 7, mode: Mode::History, showings: 3 });
+            n.shown = Some(Mode::History);
+        }));
+    }
+
+    #[test]
+    fn d9_the_settling_step_leaves_a_window_shown_again_or_taken_back() {
+        // A new summon since, in either mode, even one that did not take the foreground.
+        assert!(!settle(|n| n.showings = 4));
+        // The input window took the foreground or the activation back (a quick switch back).
+        assert!(!settle(|n| n.ours_in_front = true));
+        // A menu, prompt or dialog of the launcher opened meanwhile.
+        assert!(!settle(|n| n.modal = true));
+    }
+
+    #[test]
+    fn d9_the_settling_step_acts_on_no_state_that_is_gone() {
+        // Hidden for another reason (an action's hide, Esc), or the app state gone while quitting.
+        assert!(!settle(|n| n.shown = None));
+        // The mode switched between the launcher and the history.
+        assert!(!settle(|n| n.shown = Some(Mode::History)));
+        // Settled already, or the input window was activated again.
+        assert!(!settle(|n| n.pending = None));
+        // An earlier deactivation's message: only the latest acts, and several pending are harmless.
+        assert!(!settle(|n| n.arrived = 6));
+    }
 
     /// What the action thread asked for, in order.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

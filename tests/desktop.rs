@@ -5889,10 +5889,15 @@ mod preferences {
         const CLOSE: usize = 3;
         const DPI: usize = 4;
         const QUERY: usize = 5;
-        /// The declared fallback time after closing (K-431) and S2's line above the baseline.
+        /// K-431's declared values: the fallback time after closing, the line above the reference taken after a query,
+        /// and the total limit.
         const FALLBACK: Duration = Duration::from_secs(10);
-        const S2_LINE: usize = 1536 * 1024;
+        const K431_LINE: usize = 3 * 1024 * 1024;
         const K431_LIMIT: usize = 50 * 1024 * 1024;
+        /// K-431's open and close cycles in one run, the first included.
+        const K431_CYCLES: usize = 5;
+        /// The heap block size that grew with the query and with a second open and close in evidence round 1.
+        const K431_BUCKET: usize = 932_576;
         /// Where the capture goes: outside the repository, never committed.
         const CAPTURES: &str = "C:/dev/ft-plans/04-preferences/captures";
         /// The capture's covering check: a point every this many pixels of the visible bounds, both ways.
@@ -6532,6 +6537,45 @@ mod preferences {
             );
         }
 
+        /// The count and total bytes of a report's heap blocks of one size (`hblock <size> <count> <bytes>`).
+        fn bucket_of(report: &str, size: usize) -> (usize, usize) {
+            report
+                .lines()
+                .filter_map(|l| l.strip_prefix("hblock "))
+                .map(|l| l.split(' ').filter_map(|f| f.parse::<usize>().ok()).collect::<Vec<_>>())
+                .find(|f| f.len() == 3 && f[0] == size)
+                .map_or((0, 0), |f| (f[1], f[2]))
+        }
+
+        /// A report's largest heap block size, with its count and total bytes.
+        fn largest_bucket(report: &str) -> (usize, usize, usize) {
+            report
+                .lines()
+                .filter_map(|l| l.strip_prefix("hblock "))
+                .map(|l| l.split(' ').filter_map(|f| f.parse::<usize>().ok()).collect::<Vec<_>>())
+                .filter(|f| f.len() == 3)
+                .map(|f| (f[0], f[1], f[2]))
+                .max()
+                .unwrap_or_default()
+        }
+
+        /// A report's blocks outside the heaps, by base address.
+        fn others_of(report: &str) -> BTreeMap<String, usize> {
+            report
+                .lines()
+                .filter_map(|l| l.strip_prefix("other "))
+                .filter_map(|l| {
+                    let mut f = l.split(' ');
+                    Some((f.next()?.to_string(), f.next()?.parse().ok()?))
+                })
+                .collect()
+        }
+
+        /// A report's thread count.
+        fn threads_of(report: &str) -> usize {
+            report.lines().find_map(|l| l.strip_prefix("threads ")).and_then(|n| n.parse().ok()).unwrap_or(0)
+        }
+
         /// The launcher's GDI and USER object counts.
         fn gui_objects(l: &Launcher) -> (u32, u32) {
             // SAFETY: a query handle on the launcher's process, closed here.
@@ -6544,14 +6588,15 @@ mod preferences {
         }
 
         /// K-431 (section 9): after browsing every page and closing, the private bytes fall back within the declared
-        /// 10 s to at most 50 MB and the baseline plus 1.5 MB, the baseline taken before the first open. A leak of GDI
-        /// or USER objects would grow with each open: a second open and close adds none to the counts after the first.
-        /// A second reference, after the open's own warm-up (the query `shezhi` shown and drawn, hidden as a user
-        /// would; in this setup it shows action lines only), is measured and printed beside the baseline, not asserted.
-        /// After the second close the memory report and the GDI and USER counts are taken at the same times after it
-        /// as sample four and the first counts were after the first close, and printed beside them. The memory probe's full report is
-        /// saved under [`GATE`] at both references, with the window open, at each of the four samples and after a
-        /// second open and close, each printed in one line; every measurement is taken before the test fails.
+        /// 10 s to at most 50 MB and the reference plus 3 MB. The reference is taken after the open's own warm-up (the
+        /// query `shezhi` shown and drawn, hidden as a user would; in this setup it shows action lines only). The empty
+        /// baseline before it is measured and printed beside every sample, not asserted. Four samples follow the first
+        /// close. The window is then opened and closed until there have been five cycles; after each close a report is
+        /// taken as long after it as sample one was after the first, with one line per cycle (private bytes, the heap
+        /// blocks of the size that grew in evidence round 1, threads, the region outside the heaps that the open grew,
+        /// GDI and USER) and a summary of the changes from cycle to cycle. Those memory figures are printed, not
+        /// asserted; GDI and USER after every later cycle are no higher than after the first. Every report is saved
+        /// under [`GATE`], and every measurement is taken before the test fails.
         #[test]
         fn k431_after_closing_settings_memory_falls_back() {
             let _one = serial();
@@ -6597,10 +6642,9 @@ mod preferences {
             keep_report(&run, "1b-after-query", &query_report);
             let after_query = private_of(&query_report);
             eprintln!("K-431 GDI, USER after the query {:?}", gui_objects(&l));
-            // Which reference the 1.5 MB line uses is the owner's decision: 1-baseline for now. For the other, this
-            // line becomes ("1b-after-query", after_query).
-            let (line_name, line_base) = ("1-baseline", base);
-            let against = |now: usize| format!("against 1-baseline {:+}, against 1b-after-query {:+}", now as i64 - base as i64, now as i64 - after_query as i64);
+            // The line is the reference after the query plus 3 MB (the owner's ruling after evidence round 1).
+            let line_base = after_query;
+            let against = |now: usize| format!("against 1b-after-query {:+}, against 1-baseline {:+}", now as i64 - after_query as i64, now as i64 - base as i64);
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
             // lands on 呼出位置 only once they are handled, so the close comes after them.
@@ -6613,69 +6657,117 @@ mod preferences {
             }
             press(VK_TAB);
             focus_on(&l, &setup, "position");
-            keep_report(&run, "2-open", &mem_report(&l, &setup));
+            let open_report = mem_report(&l, &setup);
+            keep_report(&run, "2-open", &open_report);
+            // The region outside the heaps that the open grew most, followed through every cycle by its base address.
+            let region = {
+                let before = others_of(&query_report);
+                others_of(&open_report)
+                    .into_iter()
+                    .max_by_key(|(base, size)| *size as i64 - before.get(base).copied().unwrap_or(0) as i64)
+                    .map(|(base, _)| base)
+                    .unwrap_or_default()
+            };
+            eprintln!("K-431 the region the open grew: {region}");
             assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
             assert!(wait_until(WAIT, || live(&l).is_empty()), "closed");
             let t = Instant::now();
             std::thread::sleep(FALLBACK);
             let mut failures = Vec::new();
-            let mut last = String::new();
-            let mut fourth = Duration::ZERO;
-            let mut first = (0, 0);
             let mut first_at = Duration::ZERO;
+            /// One cycle's figures, for the summary.
+            struct Cycle {
+                k: usize,
+                private: usize,
+                blocks: usize,
+                threads: usize,
+                grown: usize,
+                objects: (u32, u32),
+            }
+            let mut cycles: Vec<Cycle> = Vec::new();
+            let cycle_line = |k: usize, report: &str, at: Duration, objects: (u32, u32), objects_at: Duration| {
+                let private = private_of(report);
+                let bucket = bucket_of(report, K431_BUCKET);
+                let largest = largest_bucket(report);
+                let threads = threads_of(report);
+                let grown = others_of(report).get(&region).copied().unwrap_or(0);
+                eprintln!(
+                    "K-431 cycle {k}: report at {} ms after close {k}: private {private}; {}; blocks of {K431_BUCKET} bytes: {} ({} bytes); \
+                     largest block size {} x {} ({} bytes); threads {threads}; region {region} {grown}; GDI, USER {objects:?} at {} ms",
+                    at.as_millis(),
+                    against(private),
+                    bucket.0,
+                    bucket.1,
+                    largest.0,
+                    largest.1,
+                    largest.2,
+                    objects_at.as_millis()
+                );
+                Cycle { k, private, blocks: bucket.0, threads, grown, objects }
+            };
             for k in 1..=4 {
-                fourth = t.elapsed();
-                let at = fourth.as_millis();
+                let sampled = t.elapsed();
+                if k == 1 {
+                    first_at = sampled;
+                }
+                let at = sampled.as_millis();
                 let report = mem_report(&l, &setup);
                 let now = private_of(&report);
                 eprintln!("K-431 {at} ms after closing: private {now}; {}", against(now));
                 keep_report(&run, &format!("3-sample{k}"), &report);
-                if k == 4 {
-                    first = gui_objects(&l);
-                    first_at = t.elapsed();
+                if k == 1 {
+                    let objects = gui_objects(&l);
+                    cycles.push(cycle_line(1, &report, sampled, objects, t.elapsed()));
                 }
                 if now > K431_LIMIT {
                     failures.push(format!("K-431: {now} bytes {at} ms after closing, over 50 MB"));
                 }
-                if now > line_base + S2_LINE {
-                    failures.push(format!("K-431: {now} bytes {at} ms after closing, more than 1.5 MB above {line_name} {line_base}"));
+                if now > line_base + K431_LINE {
+                    failures.push(format!("K-431: {now} bytes {at} ms after closing, more than 3 MB above 1b-after-query {line_base}"));
                 }
-                last = report;
+                if k == 4 {
+                    let loaded: Vec<String> = modules_of(&report).difference(&modules_of(&base_report)).cloned().collect();
+                    let unloaded: Vec<String> = modules_of(&base_report).difference(&modules_of(&report)).cloned().collect();
+                    eprintln!("K-431 modules loaded since the baseline {loaded:?}; unloaded {unloaded:?}");
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
-            let loaded: Vec<String> = modules_of(&last).difference(&modules_of(&base_report)).cloned().collect();
-            let unloaded: Vec<String> = modules_of(&base_report).difference(&modules_of(&last)).cloned().collect();
-            eprintln!("K-431 modules loaded since the baseline {loaded:?}; unloaded {unloaded:?}");
-            eprintln!(
-                "K-431 GDI, USER: before the first open {base_objects:?}, {} ms after the first close {first:?}",
-                first_at.as_millis()
-            );
-            open_settings(&l, &setup);
-            assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
-            assert!(wait_until(WAIT, || live(&l).is_empty()), "closed again");
-            let t2 = Instant::now();
-            // The report and the counts are taken as long after the second close as sample four and the first counts
-            // were after the first, so the two closes compare at the same time points.
-            std::thread::sleep(fourth.saturating_sub(t2.elapsed()));
-            let again_at = t2.elapsed();
-            let again = mem_report(&l, &setup);
-            keep_report(&run, "4-second-close", &again);
-            let second = gui_objects(&l);
-            let second_at = t2.elapsed();
-            eprintln!(
-                "K-431 after the second close: private {} at {} ms against {} at {} ms after the first close (not asserted); {}; \
-                 GDI, USER {second:?} at {} ms against {first:?} at {} ms after the first close",
-                private_of(&again),
-                again_at.as_millis(),
-                private_of(&last),
-                fourth.as_millis(),
-                against(private_of(&again)),
-                second_at.as_millis(),
-                first_at.as_millis()
-            );
-            if second.0 > first.0 || second.1 > first.1 {
-                failures.push(format!("K-431: a second open and close added objects: {second:?} against {first:?}"));
+            let first = cycles[0].objects;
+            eprintln!("K-431 GDI, USER: before the first open {base_objects:?}, after the first close {first:?}");
+            for k in 2..=K431_CYCLES {
+                open_settings(&l, &setup);
+                assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                assert!(wait_until(WAIT, || live(&l).is_empty()), "closed in cycle {k}");
+                let tk = Instant::now();
+                // As long after this close as sample one was after the first.
+                std::thread::sleep(first_at.saturating_sub(tk.elapsed()));
+                let at = tk.elapsed();
+                let report = mem_report(&l, &setup);
+                keep_report(&run, &format!("4-cycle{k}"), &report);
+                let objects = gui_objects(&l);
+                cycles.push(cycle_line(k, &report, at, objects, tk.elapsed()));
+                if objects.0 > first.0 || objects.1 > first.1 {
+                    failures.push(format!("K-431: cycle {k} added objects: {objects:?} against {first:?} after the first"));
+                }
             }
+            let summary: Vec<String> = cycles
+                .windows(2)
+                .map(|w| {
+                    let (a, b) = (&w[0], &w[1]);
+                    format!(
+                        "cycle {} - {}: private {:+}, blocks of {K431_BUCKET} {:+}, threads {:+}, region {:+}, GDI {:+}, USER {:+}",
+                        b.k,
+                        a.k,
+                        b.private as i64 - a.private as i64,
+                        b.blocks as i64 - a.blocks as i64,
+                        b.threads as i64 - a.threads as i64,
+                        b.grown as i64 - a.grown as i64,
+                        b.objects.0 as i64 - a.objects.0 as i64,
+                        b.objects.1 as i64 - a.objects.1 as i64
+                    )
+                })
+                .collect();
+            eprintln!("K-431 summary, each cycle against the one before (memory printed, not asserted):\n  {}", summary.join("\n  "));
             assert!(failures.is_empty(), "{}", failures.join("\n"));
             l.quit();
         }

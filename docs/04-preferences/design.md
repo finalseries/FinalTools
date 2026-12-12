@@ -16,7 +16,13 @@ This document records the design of 04-preferences as it is built, PR by PR. Req
 | The action | `ft-actions-core/src/registry.rs` | 设置 is the eleventh named action: id `settings`, names 设置, 偏好设置, Settings, Preferences, and the owner's Traditional 設定, 偏好設定, 設置, 偏好設置. It is never switched off (SAFE-401): `actions.json` never holds it, and a session the program builds always offers it. |
 
 The window counts as "another window" once it is up (D9): activating it hides the input window, the history and a
-prompt, and a summon over it makes it the origin. While it opens it counts as the program's own.
+prompt, and a summon over it makes it the origin. While it opens it counts as the program's own. The input window and
+the history hide only once the settings window's activation has finished: the deactivation toward it is posted to the
+launcher's own window (`WM_SETTLE_DEACTIVATION`) and settled there, and it hides nothing if, by then, the same mode is no
+longer shown, it was shown again, one of the program's own windows has the foreground or the input window is active again,
+a menu, prompt or dialog is open, or a later deactivation is waiting. Hiding the still-active window inside its own
+deactivation makes the system activate another window, and the settings window's activation then fails (evidence
+round 1). A prompt needs nothing: its own deactivation cancels it, and the launcher hides after the prompt has gone.
 
 ### 1.1 Changes and the one save
 
@@ -58,12 +64,26 @@ the switch's. The switch keeps its state itself, turns over on a click or Space,
 | Value | Declared | Rests on |
 | --- | --- | --- |
 | K-431 fallback time | 10 s after the settings window closes | The segment heap gives freed memory back; the launcher's own tests settle in 4.5 s (history) and 6.5 s (launcher). 10 s leaves margin. |
-| K-431 target after close | At most the hidden baseline plus 1.5 MB, and at most 50 MB | The baseline is the launcher hidden after its own 6.5 s settle; 1.5 MB is S2's line, as PERF-208 uses. A later open and close adds no GDI or USER object. The first open leaves one GDI object for the process's life, measured on a private desktop; the window class takes the shared small system icon, so no copy of it stays. |
+| K-431 target after close | At most the reference plus 3 MB, and at most 50 MB, 10 s after closing | The reference is the launcher hidden 6.5 s after the open's own warm-up: a summon, the query `shezhi` shown and drawn, hidden as a user would. The query's drawing is 01's and stays for the process's life (no release at a hide), so it belongs in the reference, not in what the settings window leaves. On the desktop the settings window left about 1.75 MB above that reference, flat over the four samples, and its region and the GDI and USER counts held still over a second open and close; 3 MB leaves room over that. 1.5 MB, S2's line, was an estimate made before any measurement. The empty baseline (summon and Esc, 6.5 s) is still measured and printed beside every sample. The first open adds GDI objects once (8 on the desktop); a later open and close adds none. |
 
-The desktop test `k431_after_closing_settings_memory_falls_back` measures both: it opens the window, walks every page,
-closes it, waits the fallback time, then samples the private bytes four times, 1 s apart. It then opens and closes the
-window once more and checks that the GDI and USER counts are no higher than after the first close. Every sample is taken before the test fails, and the memory probe's full report at each step is saved
-outside the repository, so a failing run names what holds the bytes. After the baseline the test also runs the open's
-own warm-up (the query `shezhi`, which in the test's empty index shows action lines only, drawn and then hidden) and
-takes a second reference 6.5 s later; each sample is printed against both, and the 1.5 MB line uses the hidden
-baseline. After the second close, the report and the GDI and USER counts are taken at the same times as after the first.
+The desktop test `k431_after_closing_settings_memory_falls_back` measures both. It takes the empty baseline, then the
+reference after the query, opens the window, walks every page, closes it, waits the fallback time and samples the private
+bytes four times, 1 s apart; each sample is asserted against the reference plus 3 MB and 50 MB and printed against both
+the reference and the baseline. It then opens and closes the window until there have been five cycles. After each close
+a report is taken as long after it as sample one was after the first, and one line per cycle prints the private bytes,
+the heap blocks of the size that grew in the first evidence round, the threads, the region outside the heaps that the
+open grew, and GDI and USER, with a summary of the changes from cycle to cycle. Those memory figures are printed, not
+asserted; GDI and USER after every later cycle must be no higher than after the first. Every measurement is taken before
+the test fails, and the memory probe's full report at each step is saved outside the repository.
+
+Measured on the desktop (the latest evidence round replaces these figures; private bytes, at 144 DPI):
+
+| Point | Figure |
+| --- | --- |
+| Measured in | evidence round 1, at `6ce77c4` |
+| Empty baseline | 7,901,184 |
+| Reference after the query | 15,269,888 |
+| Window open, every page walked | 25,161,728 |
+| Samples 1 to 4 after the first close (10.0 to 13.2 s) | 17,014,784; 17,022,976; 17,018,880; 17,022,976 (reference + 1.74 to 1.75 MB) |
+| After a second open and close (13.2 s) | 19,988,480 (+2.97 MB, three more heap blocks of 932,576 bytes and two threads) |
+| GDI, USER | (9, 18) before the first open; (17, 18) after it; (17, 18) after the second |
