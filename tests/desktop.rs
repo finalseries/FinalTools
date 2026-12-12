@@ -6529,26 +6529,67 @@ mod preferences {
             (Duration::from_micros(answer as u64 - 1), round)
         }
 
-        /// The test build's memory probe report: heaps, blocks outside them, stacks, images, threads and modules. The
-        /// last report is removed first and must be gone before the send, and the send itself is checked, so a report
-        /// there afterwards was written by this send: a report that was not rewritten is never read as a new reading.
-        /// 02's probe answers 1 whether or not it wrote, so a missing or unreadable report fails the test, naming the
-        /// reading; why the write failed is not known to the test.
-        fn mem_report(l: &Launcher, setup: &Setup, what: &str) -> String {
+        /// The test build's memory probe report: heaps, blocks outside them, stacks, images, threads and modules, and
+        /// when the accepted attempt's send began (the reading's time). Each attempt removes the last report, checks
+        /// that it is gone and sends with the send itself checked, so a report there afterwards was written by that
+        /// send: a report that was not rewritten is never read as a new reading. 02's probe answers 1 whether or not
+        /// it wrote, and discards a write's error. Another program briefly holding the file can leave the removal
+        /// pending and the write failing, so a failed step (removal, absence, a missing, unreadable or incomplete
+        /// report) is printed and the attempt repeated, up to four attempts 30 ms apart; then the test fails, naming
+        /// the reading and the last failed step. Why a write failed is not known to the test. A failed send fails at
+        /// once.
+        fn mem_report(l: &Launcher, setup: &Setup, what: &str) -> (String, Instant) {
+            const ATTEMPTS: u32 = 4;
+            const PAUSE: Duration = Duration::from_millis(30);
             let file = setup.data.join("memprobe.txt");
-            match std::fs::remove_file(&file) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => panic!("K-431 {what}: the last report could not be removed ({e}), so a new one could not be told from it"),
+            let mut failed = String::new();
+            for attempt in 1..=ATTEMPTS {
+                if attempt > 1 {
+                    eprintln!("K-431 {what}: attempt {} of {ATTEMPTS} for the report failed: {failed}; again in {} ms", attempt - 1, PAUSE.as_millis());
+                    std::thread::sleep(PAUSE);
+                }
+                match std::fs::remove_file(&file) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        failed = format!("the last report could not be removed ({e})");
+                        continue;
+                    }
+                }
+                if file.exists() {
+                    failed = "the last report is still there after its removal".to_string();
+                    continue;
+                }
+                let sent = Instant::now();
+                let (out, _) = send_checked(l, ft_launcher_win::memprobe::WM_MEMPROBE, 0, &format!("K-431 {what}: the memory probe's send"));
+                match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|r| report_whole(&r).map(|()| r)) {
+                    Ok(report) => {
+                        if attempt > 1 {
+                            eprintln!("K-431 {what}: the report of attempt {attempt} accepted; the reading's time is that attempt's");
+                        }
+                        return (report, sent);
+                    }
+                    Err(why) => failed = format!("no new whole report after the probe's send (answer {}): {why}", out as isize),
+                }
             }
-            assert!(!file.exists(), "K-431 {what}: the last report is still there after its removal");
-            let (out, _) = send_checked(l, ft_launcher_win::memprobe::WM_MEMPROBE, 0, &format!("K-431 {what}: the memory probe's send"));
-            std::fs::read_to_string(&file).unwrap_or_else(|e| {
-                panic!(
-                    "K-431 {what}: no new report after the probe's send (answer {}; the probe does not say why a write failed, so the reason is not known to the test): {e}",
-                    out as isize
-                )
-            })
+            panic!("K-431 {what}: no new whole report in {ATTEMPTS} attempts {} ms apart; the last: {failed} (why a write failed is not known to the test)", PAUSE.as_millis())
+        }
+
+        /// Whether a report is whole: it ends with a whole line, starts with the private row, and its last row before
+        /// the module rows is the `mapped` row, which the probe writes after every row the test reads. A report cut
+        /// off between two module rows passes; the module list is a diagnostic only.
+        fn report_whole(report: &str) -> Result<(), String> {
+            if !report.ends_with('\n') {
+                return Err(format!("the report does not end with a whole line ({} bytes)", report.len()));
+            }
+            if !report.starts_with("private ") {
+                return Err("the report's first row is not the private row".to_string());
+            }
+            match report.lines().rev().find(|l| !l.starts_with("module ")) {
+                Some(l) if l.starts_with("mapped ") => Ok(()),
+                Some(l) => Err(format!("the report's last row before the modules is not the mapped row: {l:?}")),
+                None => Err("the report has no mapped row".to_string()),
+            }
         }
 
         /// The private bytes of a report (the probe's `private <before> <after>` row; the figure is `after`, read when
@@ -6714,7 +6755,7 @@ mod preferences {
         /// The reference is taken after the open's own warm-up: the query `shezhi` shown and drawn, cleared, hidden
         /// as a user would, 6.5 s; in this setup it shows action lines only. Its first reading is checked against
         /// 50 MiB like every later first reading. The empty baseline before it and the open window (`2-open`) are
-        /// printed only: the baseline is below the reference by construction, and the scenario bounds the window
+        /// printed only: the baseline was below the reference in every run, and the scenario bounds the window
         /// once it is closed, not while it is open. Four samples follow the first close, the first at 10 s and then
         /// about 1.2 s apart; the window is then opened and closed until there have been five cycles, each read as long
         /// after its close as sample one was. The 10 s fall-back is judged on the first reading's time; the second is
@@ -6732,9 +6773,12 @@ mod preferences {
         /// could be compared: a send that failed or timed out, a report that was not rewritten, a replacement that the
         /// launcher did not confirm. Printed, never compared: the count of the rasteriser's blocks before and after
         /// each replacement and the time it took; per cycle the private bytes, threads, the region outside the heaps
-        /// that the open grew, GDI and USER; a summary from cycle to cycle. A figure the report does not give is
-        /// printed as unavailable, with the reason, and named in the summary, as is a report that could not be saved.
-        /// Every report is saved under [`GATE`].
+        /// that the open grew, GDI and USER; a summary from cycle to cycle. The private bytes, heap total, threads,
+        /// modules and block counts are printed as unavailable, with the reason, where the report does not give them.
+        /// The summary names those of the five cycle records (both readings' private bytes, the first reading's blocks
+        /// and threads) and every report that could not be saved. Every report is saved under [`GATE`]. Each reading
+        /// prints when its report was asked for and when it was back, and each second reading its delay after the
+        /// first's.
         ///
         /// A frame after a replacement: the test cannot see pixels. The rasteriser's blocks come only from a frame with
         /// text, so a later cycle's first reading with none means no evidence that its open drew one after the last
@@ -6763,7 +6807,7 @@ mod preferences {
             press(VK_ESCAPE);
             l.wait_hidden("hidden");
             std::thread::sleep(Duration::from_millis(6500));
-            let base_report = mem_report(&l, &setup, "1-baseline");
+            let (base_report, _) = mem_report(&l, &setup, "1-baseline");
             keep_report(&run, "1-baseline", &base_report, &mut unsaved);
             let base = private_of(&base_report);
             let base_objects = gui_objects(&l);
@@ -6788,8 +6832,15 @@ mod preferences {
             l.wait("the query cleared", |s| s.text.is_empty());
             press(VK_ESCAPE);
             l.wait_hidden("hidden after the query");
+            let hidden = Instant::now();
             std::thread::sleep(Duration::from_millis(6500));
-            let query_report = mem_report(&l, &setup, "1b-after-query");
+            let (query_report, query_sent) = mem_report(&l, &setup, "1b-after-query");
+            let query_done = hidden.elapsed();
+            eprintln!(
+                "K-431 1b-after-query: report at {} ms after the hide, back at {} ms (the reference, first reading)",
+                query_sent.duration_since(hidden).as_millis(),
+                query_done.as_millis()
+            );
             keep_report(&run, "1b-after-query", &query_report, &mut unsaved);
             let after_query = private_of(&query_report);
             eprintln!("K-431 GDI, USER after the query {:?}", gui_objects(&l));
@@ -6803,7 +6854,7 @@ mod preferences {
             // diagnostic) and saved under its own label.
             let released = |label: &str, first: &str, unsaved: &mut Vec<String>| {
                 let (took, round) = release_renderer(&l, label);
-                let report = mem_report(&l, &setup, label);
+                let (report, _) = mem_report(&l, &setup, label);
                 let done = Instant::now();
                 eprintln!(
                     "K-431 {label}: the drawing factory replaced in {} us (round trip {} us); diagnostic, not compared: blocks of {K431_BUCKET} bytes {} before, {} after",
@@ -6816,7 +6867,13 @@ mod preferences {
                 (report, done)
             };
             // The line: the reference after the query with its factory replaced the same way, plus 3 MiB.
-            let (reference, _) = released("1c-after-query-released", &query_report, &mut unsaved);
+            let (reference, reference_done) = released("1c-after-query-released", &query_report, &mut unsaved);
+            let reference_at = reference_done.duration_since(hidden);
+            eprintln!(
+                "K-431 1c-after-query-released: report back at {} ms after the hide, {} ms after the first's",
+                reference_at.as_millis(),
+                reference_at.saturating_sub(query_done).as_millis()
+            );
             let line_base = private_of(&reference)
                 .unwrap_or_else(|why| panic!("K-431 1c-after-query-released: the reference's private bytes are unavailable ({why}); no second reading could be compared"));
             eprintln!("K-431 the line: 1c-after-query-released {line_base} + 3 MiB = {}", line_base + K431_LINE);
@@ -6864,7 +6921,7 @@ mod preferences {
             press(VK_TAB);
             focus_on(&l, &setup, "position");
             // Printed only: the open window, which the scenario does not bound.
-            let open_report = mem_report(&l, &setup, "2-open");
+            let (open_report, _) = mem_report(&l, &setup, "2-open");
             keep_report(&run, "2-open", &open_report, &mut unsaved);
             // The region outside the heaps that the open grew most, followed through every cycle by its base address.
             let region = {
@@ -6896,17 +6953,18 @@ mod preferences {
             // The later cycles whose first reading gives no evidence of a text frame after the last replacement.
             let mut no_frame: Vec<String> = Vec::new();
             // Prints one cycle's line from figures already read; nothing here touches the disk.
-            let cycle_line = |k: usize, report: &str, objects: (u32, u32), objects_at: Duration, report_at: Duration| {
+            let cycle_line = |k: usize, report: &str, objects: (u32, u32), objects_at: Duration, report_at: Duration, report_back: Duration| {
                 let private = private_of(report);
                 let bucket = bucket_of(report, K431_BUCKET);
                 let largest = largest_bucket(report);
                 let threads = threads_of(report);
                 let grown = others_of(report).get(&region).copied().unwrap_or(0);
                 eprintln!(
-                    "K-431 cycle {k}: GDI, USER {objects:?} at {} ms after close {k}; report at {} ms (first reading, as the close leaves it): private {}; {}; \
+                    "K-431 cycle {k}: GDI, USER {objects:?} at {} ms after close {k}; report at {} ms, back at {} ms (first reading, as the close leaves it): private {}; {}; \
                      blocks of {K431_BUCKET} bytes: {}; largest block size {} x {} ({} bytes); threads {}; region {region} {grown}; {}",
                     objects_at.as_millis(),
                     report_at.as_millis(),
+                    report_back.as_millis(),
                     figure(&private),
                     against(&private),
                     bucket.as_ref().map_or_else(|why| format!("unavailable ({why})"), |(n, bytes)| format!("{n} ({bytes} bytes)")),
@@ -6926,9 +6984,9 @@ mod preferences {
                     first_at = sampled;
                     (gui_objects(&l), sampled)
                 });
-                let report_at = t.elapsed();
-                let report = mem_report(&l, &setup, &format!("3-sample{k}"));
+                let (report, sent) = mem_report(&l, &setup, &format!("3-sample{k}"));
                 let first_done = t.elapsed();
+                let report_at = sent.duration_since(t);
                 let state = if k == 1 {
                     "first reading, as the close leaves it".to_string()
                 } else {
@@ -6944,7 +7002,7 @@ mod preferences {
                     without_blocks(&report)
                 );
                 if let Some((objects, objects_at)) = objects {
-                    cycles.push(cycle_line(1, &report, objects, objects_at, report_at));
+                    cycles.push(cycle_line(1, &report, objects, objects_at, report_at, first_done));
                 }
                 keep_report(&run, &format!("3-sample{k}"), &report, &mut unsaved);
                 let when = format!("{} ms after closing (sample {k}, {state})", report_at.as_millis());
@@ -6988,10 +7046,10 @@ mod preferences {
                 std::thread::sleep(first_at.saturating_sub(tk.elapsed()));
                 let objects_at = tk.elapsed();
                 let objects = gui_objects(&l);
-                let report_at = tk.elapsed();
-                let report = mem_report(&l, &setup, &format!("4-cycle{k}"));
+                let (report, sent) = mem_report(&l, &setup, &format!("4-cycle{k}"));
                 let first_done = tk.elapsed();
-                let cycle = cycle_line(k, &report, objects, objects_at, report_at);
+                let report_at = sent.duration_since(tk);
+                let cycle = cycle_line(k, &report, objects, objects_at, report_at, first_done);
                 // The evidence that this cycle's open drew a text frame after the last replacement: the blocks come only
                 // from a frame with text. A diagnostic, never a pass condition.
                 match &cycle.blocks {

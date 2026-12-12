@@ -68,7 +68,7 @@ the switch's. The switch keeps its state itself, turns over on a click or Space,
 | K-431 reference | The launcher hidden 6.5 s after the open's own warm-up: a summon, the query `shezhi` shown and drawn, cleared, hidden as a user would; read twice, first at that time and then with the drawing factory replaced | The query's drawing is 01's and stays for the process's life (no release at a hide), so it belongs in the reference, not in what the settings window leaves. The empty baseline (summon and Esc, 6.5 s) is still measured and printed. |
 | K-431 fallback time | 10 s after the settings window closes | The segment heap gives freed memory back; the launcher's own tests settle in 4.5 s (history) and 6.5 s (launcher). 10 s leaves margin. |
 | K-431 line | The reading with the drawing factory replaced at most 3 MiB above the reference read the same way; asserted for the four samples after the first close and for cycles 2 to 5 | The owner's ruling after the stopped gate, replacing "+6 MiB raw". Replacing the factory lets go of the software rasteriser's per-worker scratch, whose number no condition can bound (below). With that scratch's change taken out, every reading after a close sat at the reference plus 1.61 to 2.06 MiB in three runs on the desktop. No block size is in any condition. |
-| K-431 limit | At most 50 MiB of private bytes in every first reading: the reference after the query, the four samples and cycles 2 to 5 | Section 9. Private bytes are the commit charge (`PrivateUsage`), not resident pages. The empty baseline and the open window (`2-open`) are printed only: the baseline is below the reference by construction, and the scenario bounds the window once it is closed, not while it is open. |
+| K-431 limit | At most 50 MiB of private bytes in every first reading: the reference after the query, the four samples and cycles 2 to 5 | Section 9. Private bytes are the commit charge (`PrivateUsage`), not resident pages. The empty baseline and the open window (`2-open`) are printed only: the baseline was below the reference in every run, and the scenario bounds the window once it is closed, not while it is open. |
 | K-431 objects | GDI and USER after each later open and close no higher than after the first | The first open adds GDI objects once (9 to 17 on the desktop, in all three runs); later opens and closes added none. |
 
 **Why two readings.** The input window draws through a Direct2D render target of the software type (01's `render.rs`).
@@ -101,20 +101,28 @@ the factory was not replaced. A kept factory at the reference would raise the li
 build, an ordinary build and 01's own release at a hide from the history mode are unchanged. After a replacement the
 factory is cold: the next summon's first frame makes the rasteriser's state again, about 4 ms more as 02 measured.
 
-**A report is a new one or the test stops.** Before each reading the test removes the last report and checks that it is
-gone, then sends `WM_MEMPROBE` checking the send's own status, so a report there afterwards was written by that send.
-02's probe is unchanged: it answers 1 whether or not the write succeeded, so a missing or unreadable report fails the
-test, naming the reading, and why the write failed is not known to the test. The second reading follows the first within
-a fraction of a second (the delay is printed per reading), so a report that was not rewritten would otherwise be read as
-the second reading; at the reference that would raise the line. A figure the report does not give is unavailable, never
-0: the probe writes 0 private bytes when `GetProcessMemoryInfo` fails, and a running process always has some.
+**A report is a new one or the test stops.** Each attempt at a report removes the last one and checks that it is gone,
+then sends `WM_MEMPROBE` checking the send's own status, so a report there afterwards was written by that send. 02's
+probe is unchanged: it answers 1 whether or not the write succeeded and discards a write's error. So the test also
+checks that the report is whole: it ends with a whole line, starts with the private row, and its last row before the
+module rows is the `mapped` row, which the probe writes after every row the test reads (all 30 reports saved from the
+earlier runs pass; a report cut off between two module rows would pass too, and the module list is a diagnostic only).
+Another program briefly holding the file can leave the removal pending and the write failing. A failed step (the
+removal, the absence, a missing, unreadable or incomplete report) is printed and the attempt repeated, up to four
+attempts 30 ms apart; then the test fails, naming the reading and the last failed step, and why a write failed is not
+known to the test. The reading's time is when the accepted attempt's send began. The second reading follows the first
+within a fraction of a second (the delay is printed per reading), so a report that was not rewritten would otherwise be
+read as the second reading; at the reference that would raise the line. The private bytes are unavailable, never 0,
+where the report does not give them: the probe writes 0 when `GetProcessMemoryInfo` fails, and a running process always
+has some.
 
 The desktop test `k431_after_closing_settings_memory_falls_back` takes the empty baseline, then the reference after the
 query, read twice, opens the window, walks every page, closes it and waits the fallback time. It reads four samples, the
 first at 10 s and then about 1.2 s apart, and opens and closes the window until there have been five cycles, each read
-as long after its close as sample one was. The 10 s fall-back is judged on the first reading's time. Each second reading
-is timed when its report is back, before anything is printed or saved, and its delay after the first reading's report is
-printed per reading. Sample 1's first reading and each later cycle's are the process as the close leaves it. The first
+as long after its close as sample one was. The 10 s fall-back is judged on the first reading's time. Every reading prints
+when its report was asked for and when it was back (the reference's on a clock started at its hide), and each second
+reading, timed when its report is back before anything is printed or saved, prints its delay after the first's: nine
+of each. Sample 1's first reading and each later cycle's are the process as the close leaves it. The first
 readings of samples 2 to 4 follow the previous sample's replacement with no frame between, so their factory is cold and
 holds no scratch; they are labelled so in the printed line and in the 50 MiB failure. This order keeps two readings at
 every point, as ruled: no order gives both four untouched samples and four immediate second readings. The limit is
@@ -124,8 +132,10 @@ and a pass condition whose figure is unavailable fails, naming why. A measuremen
 once, because nothing after it could be compared: a send that failed or timed out, a report that was not rewritten, a
 replacement not confirmed. Printed and never compared: the count of the rasteriser's blocks before and after each
 replacement and the time it took, the change against the first reference with the blocks' change taken out, the threads,
-the region outside the heaps that the open grew, and a summary from cycle to cycle. A figure the report does not give is
-printed as unavailable, with the reason, and named in the summary, as is a report that could not be saved. The memory
+the region outside the heaps that the open grew, and a summary from cycle to cycle. The private bytes, heap total,
+threads, modules and block counts are printed as unavailable, with the reason, where the report does not give them. The
+summary names those of the five cycle records (both readings' private bytes, the first reading's blocks and threads)
+and every report that could not be saved; other unavailable figures appear only in their reading's line. The memory
 probe's full report at each reading is saved outside the repository.
 
 **A frame after a replacement.** The test cannot see pixels, and the update region it waits on is empty once painting
