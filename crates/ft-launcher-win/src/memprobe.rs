@@ -22,13 +22,8 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, K32EnumProcessModules, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 
-/// Sent by the measurement harness; the window writes the report and answers [`PROBE_WRITTEN`], or
-/// [`PROBE_NOT_WRITTEN`] when it could not (logged with the reason).
+/// Sent by the measurement harness; the window writes the report and returns 1.
 pub const WM_MEMPROBE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x30;
-/// `WM_MEMPROBE`'s answer when the report was written.
-pub const PROBE_WRITTEN: isize = 1;
-/// `WM_MEMPROBE`'s answer when the report was not written: no data folder, or the write failed.
-pub const PROBE_NOT_WRITTEN: isize = -1;
 
 /// Sent by the measurement harness (04's K-431): the window replaces its drawing factory through 01's own
 /// `Renderer::release_at_history_hide`, so the software rasteriser's per-worker scratch goes with it
@@ -386,7 +381,7 @@ pub fn report() -> String {
 }
 
 /// Writes the report to `path`.
-pub fn write(path: &Path) -> std::io::Result<()> {
+pub fn write(path: &Path) {
     let r = report();
-    std::fs::write(path, r)
+    let _ = std::fs::write(path, r);
 }

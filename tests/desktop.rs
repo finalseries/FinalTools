@@ -6530,11 +6530,11 @@ mod preferences {
         }
 
         /// The test build's memory probe report: heaps, blocks outside them, stacks, images, threads and modules. The
-        /// last report is removed first and must be gone before the send, and the probe must answer that it wrote the
-        /// new one, so a report that was not rewritten is never read as a new reading; otherwise the test fails,
-        /// naming the reading.
+        /// last report is removed first and must be gone before the send, and the send itself is checked, so a report
+        /// there afterwards was written by this send: a report that was not rewritten is never read as a new reading.
+        /// 02's probe answers 1 whether or not it wrote, so a missing or unreadable report fails the test, naming the
+        /// reading; why the write failed is not known to the test.
         fn mem_report(l: &Launcher, setup: &Setup, what: &str) -> String {
-            use ft_launcher_win::memprobe::{PROBE_WRITTEN, WM_MEMPROBE};
             let file = setup.data.join("memprobe.txt");
             match std::fs::remove_file(&file) {
                 Ok(()) => {}
@@ -6542,10 +6542,13 @@ mod preferences {
                 Err(e) => panic!("K-431 {what}: the last report could not be removed ({e}), so a new one could not be told from it"),
             }
             assert!(!file.exists(), "K-431 {what}: the last report is still there after its removal");
-            let (out, _) = send_checked(l, WM_MEMPROBE, 0, &format!("K-431 {what}: the memory probe's send"));
-            let answer = out as isize;
-            assert!(answer == PROBE_WRITTEN, "K-431 {what}: the memory probe answered {answer}, not that it wrote its report (the launcher's log has the reason)");
-            std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("K-431 {what}: the probe answered that it wrote its report, but it could not be read ({e})"))
+            let (out, _) = send_checked(l, ft_launcher_win::memprobe::WM_MEMPROBE, 0, &format!("K-431 {what}: the memory probe's send"));
+            std::fs::read_to_string(&file).unwrap_or_else(|e| {
+                panic!(
+                    "K-431 {what}: no new report after the probe's send (answer {}; the probe does not say why a write failed, so the reason is not known to the test): {e}",
+                    out as isize
+                )
+            })
         }
 
         /// The private bytes of a report (the probe's `private <before> <after>` row; the figure is `after`, read when

@@ -102,11 +102,12 @@ build, an ordinary build and 01's own release at a hide from the history mode ar
 factory is cold: the next summon's first frame makes the rasteriser's state again, about 4 ms more as 02 measured.
 
 **A report is a new one or the test stops.** Before each reading the test removes the last report and checks that it is
-gone, then sends `WM_MEMPROBE` checking the send, and the probe answers 1 only when it wrote the new report (−1, logged,
-when it could not). The second reading follows the first within a fraction of a second (the delay is printed per
-reading), so a report that was not rewritten would otherwise be read as the second reading; at the reference that would
-raise the line. A figure the report does not give is unavailable, never 0: the probe writes 0 private bytes when
-`GetProcessMemoryInfo` fails, and a running process always has some.
+gone, then sends `WM_MEMPROBE` checking the send's own status, so a report there afterwards was written by that send.
+02's probe is unchanged: it answers 1 whether or not the write succeeded, so a missing or unreadable report fails the
+test, naming the reading, and why the write failed is not known to the test. The second reading follows the first within
+a fraction of a second (the delay is printed per reading), so a report that was not rewritten would otherwise be read as
+the second reading; at the reference that would raise the line. A figure the report does not give is unavailable, never
+0: the probe writes 0 private bytes when `GetProcessMemoryInfo` fails, and a running process always has some.
 
 The desktop test `k431_after_closing_settings_memory_falls_back` takes the empty baseline, then the reference after the
 query, read twice, opens the window, walks every page, closes it and waits the fallback time. It reads four samples, the

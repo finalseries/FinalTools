@@ -3609,17 +3609,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match msg {
         #[cfg(feature = "desktop-tests")]
         crate::memprobe::WM_MEMPROBE => {
-            let written = match with(|a| a.store.dir().to_path_buf()) {
-                Some(dir) => crate::memprobe::write(&dir.join("memprobe.txt")).map_err(|e| e.to_string()),
-                None => Err("no data folder".to_string()),
-            };
-            match written {
-                Ok(()) => Some(LRESULT(crate::memprobe::PROBE_WRITTEN)),
-                Err(why) => {
-                    log(&format!("test: WM_MEMPROBE, the report was not written ({why})"));
-                    Some(LRESULT(crate::memprobe::PROBE_NOT_WRITTEN))
-                }
+            if let Some(dir) = with(|a| a.store.dir().to_path_buf()) {
+                crate::memprobe::write(&dir.join("memprobe.txt"));
             }
+            Some(LRESULT(1))
         }
         // Test builds only (04's K-431): the drawing factory replaced through 01's own release, as at a hide from
         // the history mode; the next paint makes the target and the rasteriser's state again. The factory's identity
