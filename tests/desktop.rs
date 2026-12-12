@@ -5889,14 +5889,15 @@ mod preferences {
         const CLOSE: usize = 3;
         const DPI: usize = 4;
         const QUERY: usize = 5;
-        /// K-431's declared values: the fallback time after closing, the line above the reference taken after a query,
-        /// and the total limit.
+        /// K-431's declared values: the fallback time after closing, the line above the reference taken after a query
+        /// (6 MiB, the owner's ruling after evidence round 2), and the total limit.
         const FALLBACK: Duration = Duration::from_secs(10);
-        const K431_LINE: usize = 3 * 1024 * 1024;
+        const K431_LINE: usize = 6 * 1024 * 1024;
         const K431_LIMIT: usize = 50 * 1024 * 1024;
         /// K-431's open and close cycles in one run, the first included.
         const K431_CYCLES: usize = 5;
-        /// The heap block size that grew with the query and with a second open and close in evidence round 1.
+        /// The heap block size that grew with the query and with a second open and close in evidence round 1. It is
+        /// tied to the DPI and the system's implementation, so it only labels diagnostics and is in no pass condition.
         const K431_BUCKET: usize = 932_576;
         /// Where the capture goes: outside the repository, never committed.
         const CAPTURES: &str = "C:/dev/ft-plans/04-preferences/captures";
@@ -6643,17 +6644,20 @@ mod preferences {
         }
 
         /// K-431 (section 9): after browsing every page and closing, the private bytes fall back within the declared
-        /// 10 s to at most 50 MB and the reference plus 3 MB. The reference is taken after the open's own warm-up (the
-        /// query `shezhi` shown and drawn, hidden as a user would; in this setup it shows action lines only). The empty
-        /// baseline before it is measured and printed beside every sample, not asserted. Four samples follow the first
-        /// close. The window is then opened and closed until there have been five cycles; after each close a report is
-        /// taken as long after it as sample one was after the first, with one line per cycle (private bytes, the heap
-        /// blocks of the size that grew in evidence round 1, threads, the region outside the heaps that the open grew,
-        /// GDI and USER) and a summary of the changes from cycle to cycle. GDI and USER are read at the cycle's time,
-        /// before the report; the report is saved after both. Those memory figures are printed, not asserted; one the
-        /// report does not give is printed as unavailable, with the reason, and named in the summary, as is a report
-        /// that could not be saved. GDI and USER after every later cycle are no higher than after the first. Every
-        /// report is saved under [`GATE`], and every measurement is taken before the test fails.
+        /// 10 s to at most 50 MiB and the reference plus 6 MiB, raw bytes against raw bytes. The reference is taken
+        /// after the open's own warm-up (the query `shezhi` shown and drawn, hidden as a user would; in this setup it
+        /// shows action lines only). The empty baseline before it is measured and printed beside every reading, not
+        /// asserted. Four samples follow the first close. The window is then opened and closed until there have been
+        /// five cycles; after each close a report is taken as long after it as sample one was after the first, with
+        /// one line per cycle (private bytes, the heap blocks of the size that grew in evidence round 1, threads, the
+        /// region outside the heaps that the open grew, GDI and USER) and a summary of the changes from cycle to cycle.
+        /// GDI and USER are read at the cycle's time, before the report; the report is saved after both. The line and
+        /// the limit are asserted for the four samples and for each later cycle's reading; GDI and USER after every
+        /// later cycle are no higher than after the first. The other memory figures are printed, not asserted, among
+        /// them a diagnostic per reading: the change against the reference with the change in those blocks taken out,
+        /// compared with nothing. A figure the report does not give is printed as unavailable, with the reason, and
+        /// named in the summary, as is a report that could not be saved. Every report is saved under [`GATE`], and
+        /// every measurement is taken before the test fails.
         #[test]
         fn k431_after_closing_settings_memory_falls_back() {
             let _one = serial();
@@ -6701,9 +6705,36 @@ mod preferences {
             keep_report(&run, "1b-after-query", &query_report, &mut unsaved);
             let after_query = private_of(&query_report);
             eprintln!("K-431 GDI, USER after the query {:?}", gui_objects(&l));
-            // The line is the reference after the query plus 3 MB (the owner's ruling after evidence round 1).
+            // The line is the reference after the query plus 6 MiB, raw private bytes (the owner's ruling after
+            // evidence round 2).
             let line_base = after_query;
             let against = |now: usize| format!("against 1b-after-query {:+}, against 1-baseline {:+}", now as i64 - after_query as i64, now as i64 - base as i64);
+            // A diagnostic, compared with nothing: the change against the reference with the change in the blocks of
+            // K431_BUCKET bytes taken out (their count swings from run to run and cycle to cycle).
+            let query_blocks = bucket_of(&query_report, K431_BUCKET);
+            let without_blocks = |report: &str| {
+                let shown = match (&query_blocks, bucket_of(report, K431_BUCKET)) {
+                    (Ok((then, _)), Ok((now, _))) => {
+                        let blocks = now as i64 - *then as i64;
+                        let rest = private_of(report) as i64 - after_query as i64 - blocks * K431_BUCKET as i64;
+                        format!("{rest:+} ({blocks:+} blocks)")
+                    }
+                    (Err(why), _) => format!("unavailable (at 1b-after-query: {why})"),
+                    (_, Err(why)) => format!("unavailable ({why})"),
+                };
+                format!("diagnostic, not compared: against 1b-after-query without the blocks of {K431_BUCKET} bytes {shown}")
+            };
+            // The line and the limit, for one reading.
+            let over = |now: usize, when: &str| {
+                let mut out = Vec::new();
+                if now > K431_LIMIT {
+                    out.push(format!("K-431: {now} bytes {when}, over 50 MiB"));
+                }
+                if now > line_base + K431_LINE {
+                    out.push(format!("K-431: {now} bytes {when}, more than 6 MiB above 1b-after-query {line_base}"));
+                }
+                out
+            };
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
             // lands on 呼出位置 only once they are handled, so the close comes after them.
@@ -6753,7 +6784,7 @@ mod preferences {
                 let grown = others_of(report).get(&region).copied().unwrap_or(0);
                 eprintln!(
                     "K-431 cycle {k}: GDI, USER {objects:?} at {} ms after close {k}; report at {} ms: private {private}; {}; blocks of {K431_BUCKET} bytes: {}; \
-                     largest block size {} x {} ({} bytes); threads {}; region {region} {grown}",
+                     largest block size {} x {} ({} bytes); threads {}; region {region} {grown}; {}",
                     objects_at.as_millis(),
                     report_at.as_millis(),
                     against(private),
@@ -6761,7 +6792,8 @@ mod preferences {
                     largest.0,
                     largest.1,
                     largest.2,
-                    figure(&threads)
+                    figure(&threads),
+                    without_blocks(report)
                 );
                 Cycle { k, private, blocks: bucket.map(|(n, _)| n), threads, grown, objects }
             };
@@ -6777,17 +6809,12 @@ mod preferences {
                 let at = report_at.as_millis();
                 let report = mem_report(&l, &setup);
                 let now = private_of(&report);
-                eprintln!("K-431 {at} ms after closing: private {now}; {}", against(now));
+                eprintln!("K-431 {at} ms after closing: private {now}; {}; {}", against(now), without_blocks(&report));
                 if let Some((objects, objects_at)) = objects {
                     cycles.push(cycle_line(1, &report, objects, objects_at, report_at));
                 }
                 keep_report(&run, &format!("3-sample{k}"), &report, &mut unsaved);
-                if now > K431_LIMIT {
-                    failures.push(format!("K-431: {now} bytes {at} ms after closing, over 50 MB"));
-                }
-                if now > line_base + K431_LINE {
-                    failures.push(format!("K-431: {now} bytes {at} ms after closing, more than 3 MB above 1b-after-query {line_base}"));
-                }
+                failures.extend(over(now, &format!("{at} ms after closing (sample {k})")));
                 if k == 4 {
                     let loaded: Vec<String> = modules_of(&report).difference(&modules_of(&base_report)).cloned().collect();
                     let unloaded: Vec<String> = modules_of(&base_report).difference(&modules_of(&report)).cloned().collect();
@@ -6811,6 +6838,7 @@ mod preferences {
                 let report = mem_report(&l, &setup);
                 cycles.push(cycle_line(k, &report, objects, objects_at, report_at));
                 keep_report(&run, &format!("4-cycle{k}"), &report, &mut unsaved);
+                failures.extend(over(private_of(&report), &format!("{} ms after close {k} (cycle {k})", report_at.as_millis())));
                 if objects.0 > first.0 || objects.1 > first.1 {
                     failures.push(format!("K-431: cycle {k} added objects: {objects:?} against {first:?} after the first"));
                 }
@@ -6836,7 +6864,7 @@ mod preferences {
                     )
                 })
                 .collect();
-            eprintln!("K-431 summary, each cycle against the one before (memory printed, not asserted):\n  {}", summary.join("\n  "));
+            eprintln!("K-431 summary, each cycle against the one before (printed; the line and the limit are asserted per reading above):\n  {}", summary.join("\n  "));
             let unavailable: Vec<String> = cycles
                 .iter()
                 .flat_map(|c| {

@@ -65,29 +65,42 @@ the switch's. The switch keeps its state itself, turns over on a click or Space,
 
 | Value | Declared | Rests on |
 | --- | --- | --- |
+| K-431 reference | The launcher hidden 6.5 s after the open's own warm-up: a summon, the query `shezhi` shown and drawn, hidden as a user would | The query's drawing is 01's and stays for the process's life (no release at a hide), so it belongs in the reference, not in what the settings window leaves. The empty baseline (summon and Esc, 6.5 s) is still measured and printed beside every reading. |
 | K-431 fallback time | 10 s after the settings window closes | The segment heap gives freed memory back; the launcher's own tests settle in 4.5 s (history) and 6.5 s (launcher). 10 s leaves margin. |
-| K-431 target after close | At most the reference plus 3 MB, and at most 50 MB, 10 s after closing | The reference is the launcher hidden 6.5 s after the open's own warm-up: a summon, the query `shezhi` shown and drawn, hidden as a user would. The query's drawing is 01's and stays for the process's life (no release at a hide), so it belongs in the reference, not in what the settings window leaves. On the desktop the settings window left about 1.75 MB above that reference, flat over the four samples, and its region and the GDI and USER counts held still over a second open and close; 3 MB leaves room over that. 1.5 MB, S2's line, was an estimate made before any measurement. The empty baseline (summon and Esc, 6.5 s) is still measured and printed beside every sample. The first open adds GDI objects once (8 on the desktop); a later open and close adds none. |
+| K-431 line | At most the reference plus 6 MiB, raw private bytes against raw private bytes, 10 s after closing; asserted for the four samples after the first close and for each later cycle's reading | The owner's ruling after evidence round 2. 6 MiB takes in the swing of the 932,576-byte heap blocks (5 to 8 seen) plus what the settings window keeps (the worst reading seen was the reference + 4.50 MiB) and stays well under the open window's peak and the 50 MiB limit. No block count is subtracted in any pass condition: that block size is tied to the current DPI and the system's implementation. 3 MiB (after evidence round 1) and 1.5 MiB (S2's estimate before any measurement) are replaced. |
+| K-431 limit | At most 50 MiB of private bytes at every reading | Section 9. |
+| K-431 objects | GDI and USER after each later open and close no higher than after the first | The first open adds GDI objects once (9 to 17 on the desktop, in both rounds); later opens and closes added none. |
 
-The desktop test `k431_after_closing_settings_memory_falls_back` measures both. It takes the empty baseline, then the
+The desktop test `k431_after_closing_settings_memory_falls_back` measures them. It takes the empty baseline, then the
 reference after the query, opens the window, walks every page, closes it, waits the fallback time and samples the
-private bytes four times, 1 s apart; each sample is asserted against the reference plus 3 MB and 50 MB and printed
-against both the reference and the baseline. It then opens and closes the window until there have been five cycles.
-After each close GDI and USER are read as long after it as sample one was after the first, then a report, and one line
-per cycle prints GDI and USER, the private bytes, the heap blocks of the size that grew in the first evidence round, the
-threads and the region outside the heaps that the open grew, each reading with its own time, with a summary of the
-changes from cycle to cycle. Those memory figures are printed, not asserted; a figure the report does not give is
-printed as unavailable, with the reason, and named in the summary, as is a report that could not be saved. GDI and USER
-after every later cycle must be no higher than after the first. Every measurement is taken before the test fails, and
-the memory probe's full report at each step is saved outside the repository.
+private bytes four times, 1 s apart. It then opens and closes the window until there have been five cycles; after each
+close GDI and USER are read as long after it as sample one was after the first, then a report. The line and the limit
+are asserted for the four samples and for cycles 2 to 5, GDI and USER for cycles 2 to 5, and every reading is collected
+before the test fails. One line per cycle prints GDI and USER, the private bytes against the reference and the baseline,
+the heap blocks of 932,576 bytes, the largest block size, the threads and the region outside the heaps that the open
+grew, each reading with its own time, with a summary of the changes from cycle to cycle. Each reading also prints a
+diagnostic, compared with nothing: the change against the reference with the change in those blocks taken out. A figure
+the report does not give is printed as unavailable, with the reason, and named in the summary, as is a report that could
+not be saved. The memory probe's full report at each step is saved outside the repository.
 
-Measured on the desktop (the latest evidence round replaces these figures; private bytes, at 144 DPI):
+Measured on the desktop (private bytes, at 144 DPI; "without the blocks" is the change against the reference less the
+change in 932,576-byte blocks, a measured observation and not a criterion):
 
-| Point | Figure |
-| --- | --- |
-| Measured in | evidence round 1, at `6ce77c4` |
-| Empty baseline | 7,901,184 |
-| Reference after the query | 15,269,888 |
-| Window open, every page walked | 25,161,728 |
-| Samples 1 to 4 after the first close (10.0 to 13.2 s) | 17,014,784; 17,022,976; 17,018,880; 17,022,976 (reference + 1.74 to 1.75 MB) |
-| After a second open and close (13.2 s) | 19,988,480 (+2.97 MB, three more heap blocks of 932,576 bytes and two threads) |
-| GDI, USER | (9, 18) before the first open; (17, 18) after it; (17, 18) after the second |
+| Point | Evidence round 1, at `6ce77c4` | Evidence round 2, at `ff34e19` |
+| --- | --- | --- |
+| Empty baseline | 7,901,184 | 7,897,088 |
+| Reference after the query | 15,269,888, 5 blocks | 17,985,536, 8 blocks |
+| Window open, every page walked | 25,161,728, 5 blocks | 25,837,568, 6 blocks |
+| Samples 1 to 4 after the first close (10.0 to 13.2 s) | 17,014,784 to 17,022,976, 5 blocks: reference + 1.66 to 1.67 MiB, the same without the blocks | 17,813,504 to 17,821,696, 6 blocks: reference − 0.16 MiB; without the blocks + 1.61 to 1.62 MiB |
+| Cycle 2 | 19,988,480, 8 blocks: + 4.50 MiB; without the blocks + 1.83 MiB | 18,821,120, 7 blocks: + 0.80 MiB; without the blocks + 1.69 MiB |
+| Cycle 3 | — | 19,058,688, 7 blocks: + 1.02 MiB; without the blocks + 1.91 MiB |
+| Cycle 4 | — | 17,195,008, 5 blocks: − 0.75 MiB; without the blocks + 1.91 MiB |
+| Cycle 5 | — | 16,932,864, 5 blocks: − 1.00 MiB; without the blocks + 1.66 MiB |
+| Threads, cycles 1 to 5 | 31; 33 | 28; 31; 33; 33; 31 |
+| GDI, USER | (9, 18) before the first open; (17, 18) after it and after the second | (9, 18) before the first open; (17, 18) after it and after every later one |
+
+The 932,576-byte blocks swing between 5 and 8 from run to run and from cycle to cycle: the same query at the same DPI
+left 5 in round 1 and 8 in round 2, which is why the two references differ by 2.6 MiB. With their change taken out,
+every reading after a close sits at the reference plus 1.61 to 1.91 MiB, with no growth over the five cycles of round 2
+(the cycles alone: + 1.62 to + 1.91 MiB). The region outside the heaps that the open grew held at 3,395,584 bytes in
+every cycle.
