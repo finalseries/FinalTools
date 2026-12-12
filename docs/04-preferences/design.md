@@ -65,42 +65,68 @@ the switch's. The switch keeps its state itself, turns over on a click or Space,
 
 | Value | Declared | Rests on |
 | --- | --- | --- |
-| K-431 reference | The launcher hidden 6.5 s after the open's own warm-up: a summon, the query `shezhi` shown and drawn, hidden as a user would | The query's drawing is 01's and stays for the process's life (no release at a hide), so it belongs in the reference, not in what the settings window leaves. The empty baseline (summon and Esc, 6.5 s) is still measured and printed beside every reading. |
+| K-431 reference | The launcher hidden 6.5 s after the open's own warm-up: a summon, the query `shezhi` shown and drawn, hidden as a user would; read twice, as it is and with the drawing factory replaced | The query's drawing is 01's and stays for the process's life (no release at a hide), so it belongs in the reference, not in what the settings window leaves. The empty baseline (summon and Esc, 6.5 s) is still measured and printed. |
 | K-431 fallback time | 10 s after the settings window closes | The segment heap gives freed memory back; the launcher's own tests settle in 4.5 s (history) and 6.5 s (launcher). 10 s leaves margin. |
-| K-431 line | At most the reference plus 6 MiB, raw private bytes against raw private bytes, 10 s after closing; asserted for the four samples after the first close and for each later cycle's reading | The owner's ruling after evidence round 2. 6 MiB takes in the swing of the 932,576-byte heap blocks (5 to 8 seen) plus what the settings window keeps (the worst reading seen was the reference + 4.50 MiB) and stays well under the open window's peak and the 50 MiB limit. No block count is subtracted in any pass condition: that block size is tied to the current DPI and the system's implementation. 3 MiB (after evidence round 1) and 1.5 MiB (S2's estimate before any measurement) are replaced. |
-| K-431 limit | At most 50 MiB of private bytes at every reading | Section 9. |
-| K-431 objects | GDI and USER after each later open and close no higher than after the first | The first open adds GDI objects once (9 to 17 on the desktop, in both rounds); later opens and closes added none. |
+| K-431 line | The reading with the drawing factory replaced at most 3 MiB above the reference read the same way; asserted for the four samples after the first close and for cycles 2 to 5 | The owner's ruling after the stopped gate, replacing "+6 MiB raw". Replacing the factory lets go of the software rasteriser's per-worker scratch, whose number no condition can bound (below). With that scratch's change taken out, every reading after a close sat at the reference plus 1.61 to 2.06 MiB in three runs on the desktop. No block size is in any condition. |
+| K-431 limit | At most 50 MiB of private bytes in every reading as it is | Section 9. These are the real resident figures. |
+| K-431 objects | GDI and USER after each later open and close no higher than after the first | The first open adds GDI objects once (9 to 17 on the desktop, in all three runs); later opens and closes added none. |
 
-The desktop test `k431_after_closing_settings_memory_falls_back` measures them. It takes the empty baseline, then the
-reference after the query, opens the window, walks every page, closes it, waits the fallback time and samples the
-private bytes four times, 1 s apart. It then opens and closes the window until there have been five cycles; after each
-close GDI and USER are read as long after it as sample one was after the first, then a report. The line and the limit
-are asserted for the four samples and for cycles 2 to 5, GDI and USER for cycles 2 to 5, and every reading is collected
-before the test fails. One line per cycle prints GDI and USER, the private bytes against the reference and the baseline,
-the heap blocks of 932,576 bytes, the largest block size, the threads and the region outside the heaps that the open
-grew, each reading with its own time, with a summary of the changes from cycle to cycle. Each reading also prints a
-diagnostic, compared with nothing: the change against the reference with the change in those blocks taken out. A figure
-the report does not give is printed as unavailable, with the reason, and named in the summary, as is a report that could
-not be saved. The memory probe's full report at each step is saved outside the repository.
+**Why two readings.** The input window draws through a Direct2D render target of the software type (01's `render.rs`).
+Its software rasteriser draws text on the system thread pool's workers, and the Direct2D factory keeps a heap block of
+932,576 bytes for each worker that drew, plus one of its own; replacing the factory gives them back at once. 02 recorded
+this in its phase 6b (`docs/02-clipboard/design.md:211-230`, the comment on `Renderer::release_at_history_hide`). Their
+number is set by the last frame with text: in the second desktop gate, at `2e613f1`, the reference after the query held
+4 of them and cycle 4 held 9, so cycle 4 read +6.51 MiB against the reference and crossed the +6 MiB line then in force,
+while with the blocks' change taken out it was +2.06 MiB. No bound on their number was found. The settings window makes
+none: it draws with user32 and GDI and creates no Direct2D object; the blocks change at each open because the test opens
+it through the input window, which draws the query first. So K-431 reads every point twice: first as it is, for the real
+resident figures and the 50 MiB limit, then at once after the factory is replaced through a test-only command, for the
+line.
 
-Measured on the desktop (private bytes, at 144 DPI; "without the blocks" is the change against the reference less the
-change in 932,576-byte blocks, a measured observation and not a criterion):
+Measured only on a private window station (a probe built from the launcher's own `Renderer`, not committed; station
+figures, not the desktop's): the blocks are not Rust allocations (a counting allocator saw no request of that size or of
+400 KB or more); their size stays 932,576 bytes at 640 × 232 px at DPI 96 and at 1920 × 1080 px at DPI 192; each frame
+leaves as many as its text drawing used (the query's four lines 2 to 6, forty long lines up to 12, a frame with no text
+exactly 1); 52 s without a frame frees none; replacing the factory frees all of them at once, and a new factory's frames
+with no text leave none.
 
-| Point | Evidence round 1, at `6ce77c4` | Evidence round 2, at `ff34e19` |
-| --- | --- | --- |
-| Empty baseline | 7,901,184 | 7,897,088 |
-| Reference after the query | 15,269,888, 5 blocks | 17,985,536, 8 blocks |
-| Window open, every page walked | 25,161,728, 5 blocks | 25,837,568, 6 blocks |
-| Samples 1 to 4 after the first close (10.0 to 13.2 s) | 17,014,784 to 17,022,976, 5 blocks: reference + 1.66 to 1.67 MiB, the same without the blocks | 17,813,504 to 17,821,696, 6 blocks: reference − 0.16 MiB; without the blocks + 1.61 to 1.62 MiB |
-| Cycle 2 | 19,988,480, 8 blocks: + 4.50 MiB; without the blocks + 1.83 MiB | 18,821,120, 7 blocks: + 0.80 MiB; without the blocks + 1.69 MiB |
-| Cycle 3 | — | 19,058,688, 7 blocks: + 1.02 MiB; without the blocks + 1.91 MiB |
-| Cycle 4 | — | 17,195,008, 5 blocks: − 0.75 MiB; without the blocks + 1.91 MiB |
-| Cycle 5 | — | 16,932,864, 5 blocks: − 1.00 MiB; without the blocks + 1.66 MiB |
-| Threads, cycles 1 to 5 | 31; 33 | 28; 31; 33; 33; 31 |
-| GDI, USER | (9, 18) before the first open; (17, 18) after it and after the second | (9, 18) before the first open; (17, 18) after it and after every later one |
+**The test-only command.** `WM_RENDERER_RELEASE` (`WM_APP + 0x36`) is declared in `memprobe.rs` and handled beside
+`WM_MEMPROBE` in `app.rs`; both exist only in the desktop-tests build (`#[cfg(feature = "desktop-tests")]`). It calls
+the existing `Renderer::release_at_history_hide` and answers 1 plus the microseconds that took, or −1 with no renderer;
+the test fails, saying which, on no answer or on −1. The release build, an ordinary build and 01's own release at a hide
+from the history mode are unchanged. After a replacement the factory is cold: the next summon's first frame makes the
+rasteriser's state again, about 4 ms more as 02 measured.
 
-The 932,576-byte blocks swing between 5 and 8 from run to run and from cycle to cycle: the same query at the same DPI
-left 5 in round 1 and 8 in round 2, which is why the two references differ by 2.6 MiB. With their change taken out,
-every reading after a close sits at the reference plus 1.61 to 1.91 MiB, with no growth over the five cycles of round 2
-(the cycles alone: + 1.62 to + 1.91 MiB). The region outside the heaps that the open grew held at 3,395,584 bytes in
-every cycle.
+The desktop test `k431_after_closing_settings_memory_falls_back` takes the empty baseline, then the reference after the
+query, read twice, opens the window, walks every page, closes it and waits the fallback time. It reads four samples, the
+first at 10 s and then about 1.2 s apart, and opens and closes the window until there have been five cycles, each read
+as long after its close as sample one was. At each point the first reading is at that time and the second about 0.1 s
+later. The limit is asserted on the first readings, the line on the second, GDI and USER for cycles 2 to 5, and every
+reading is collected before the test fails. Printed and never compared: the count of the rasteriser's blocks before and
+after each replacement and the time it took, the change against the first reference with the blocks' change taken out,
+the threads, the region outside the heaps that the open grew, and a summary from cycle to cycle. A figure the report
+does not give is printed as unavailable, with the reason, and named in the summary, as is a report that could not be
+saved. The memory probe's full report at each reading is saved outside the repository. The readings with the factory
+replaced have not yet been taken on the desktop; the next evidence round takes them.
+
+Measured on the desktop, readings as they are (private bytes, at 144 DPI; "without the blocks" is the change against the
+reference less the change in 932,576-byte blocks, a diagnostic and not a criterion):
+
+| Point | Evidence round 1, at `6ce77c4` | Evidence round 2, at `ff34e19` | Second gate, at `2e613f1` (stopped) |
+| --- | --- | --- | --- |
+| Empty baseline | 7,901,184 | 7,897,088 | 7,753,728 |
+| Reference after the query | 15,269,888, 5 blocks | 17,985,536, 8 blocks | 13,971,456, 4 blocks |
+| Window open, every page walked | 25,161,728, 5 blocks | 25,837,568, 6 blocks | 25,669,632, 6 blocks |
+| Samples 1 to 4 after the first close (10.0 to 13.3 s) | 5 blocks: + 1.66 to + 1.67 MiB; the same without the blocks | 6 blocks: − 0.16 MiB; without the blocks + 1.61 to + 1.62 MiB | 6 blocks: + 3.46 to + 3.47 MiB; without the blocks + 1.68 to + 1.69 MiB |
+| Cycle 2 | 8 blocks: + 4.50 MiB; without + 1.83 MiB | 7 blocks: + 0.80 MiB; without + 1.69 MiB | 6 blocks: + 3.63 MiB; without + 1.85 MiB |
+| Cycle 3 | — | 7 blocks: + 1.02 MiB; without + 1.91 MiB | 7 blocks: + 4.58 MiB; without + 1.91 MiB |
+| Cycle 4 | — | 5 blocks: − 0.75 MiB; without + 1.91 MiB | 9 blocks: + 6.51 MiB; without + 2.06 MiB |
+| Cycle 5 | — | 5 blocks: − 1.00 MiB; without + 1.66 MiB | 7 blocks: + 4.72 MiB; without + 2.05 MiB |
+| Threads, cycles 1 to 5 | 31; 33 | 28; 31; 33; 33; 31 | 27; 29; 30; 31; 29 |
+| GDI, USER | (9, 18) before the first open; (17, 18) after every close | the same | the same |
+
+The blocks ranged from 4 to 9 across the three runs. With their change taken out, every reading after a close sits at
+the reference plus 1.61 to 2.06 MiB. About 1.45 to 1.50 MiB of that is one private region outside the heaps: it exists
+from start (1,802,240 bytes), grows while the settings window is open (9,252,864) and keeps 3,395,584 bytes after every
+close, in every cycle of the runs that recorded it; what owns it is not known. The rest is heap slack, the stacks of new
+pool threads and small heap blocks.

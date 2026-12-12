@@ -5889,15 +5889,16 @@ mod preferences {
         const CLOSE: usize = 3;
         const DPI: usize = 4;
         const QUERY: usize = 5;
-        /// K-431's declared values: the fallback time after closing, the line above the reference taken after a query
-        /// (6 MiB, the owner's ruling after evidence round 2), and the total limit.
+        /// K-431's declared values: the fallback time after closing; the line for the readings taken after the drawing
+        /// factory is replaced, above the reference after the query taken the same way (3 MiB, the owner's ruling
+        /// after the stopped gate); and the total limit for the readings as they are.
         const FALLBACK: Duration = Duration::from_secs(10);
-        const K431_LINE: usize = 6 * 1024 * 1024;
+        const K431_LINE: usize = 3 * 1024 * 1024;
         const K431_LIMIT: usize = 50 * 1024 * 1024;
         /// K-431's open and close cycles in one run, the first included.
         const K431_CYCLES: usize = 5;
-        /// The heap block size that grew with the query and with a second open and close in evidence round 1. It is
-        /// tied to the DPI and the system's implementation, so it only labels diagnostics and is in no pass condition.
+        /// The size of the software rasteriser's per-worker text scratch blocks (`docs/02-clipboard/design.md:211-230`).
+        /// It is the system's implementation, so it only counts blocks for diagnostics and is in no pass condition.
         const K431_BUCKET: usize = 932_576;
         /// Where the capture goes: outside the repository, never committed.
         const CAPTURES: &str = "C:/dev/ft-plans/04-preferences/captures";
@@ -6500,6 +6501,19 @@ mod preferences {
             l.quit();
         }
 
+        /// Replaces the launcher's drawing factory through the test build's command (K-431's seam, which calls 01's own
+        /// `Renderer::release_at_history_hide`): the software rasteriser's per-worker scratch goes with it. Fails the
+        /// test, naming which, if the command was not delivered or found no renderer. Returns the time the launcher
+        /// reported for the replacement and the send's round trip.
+        fn release_renderer(l: &Launcher, what: &str) -> (Duration, Duration) {
+            let started = Instant::now();
+            let answer = l.command(ft_launcher_win::memprobe::WM_RENDERER_RELEASE, 0);
+            let round = started.elapsed();
+            assert!(answer != 0, "K-431 {what}: the drawing factory was not replaced: the command was not delivered within 5 s; {}", desk_line(l.hwnd, l.pid()));
+            assert!(answer > 0, "K-431 {what}: the drawing factory was not replaced: the launcher had no renderer (answer {answer})");
+            (Duration::from_micros(answer as u64 - 1), round)
+        }
+
         /// The test build's memory probe report: heaps, blocks outside them, stacks, images, threads and modules.
         fn mem_report(l: &Launcher, setup: &Setup) -> String {
             let file = setup.data.join("memprobe.txt");
@@ -6644,20 +6658,29 @@ mod preferences {
         }
 
         /// K-431 (section 9): after browsing every page and closing, the private bytes fall back within the declared
-        /// 10 s to at most 50 MiB and the reference plus 6 MiB, raw bytes against raw bytes. The reference is taken
-        /// after the open's own warm-up (the query `shezhi` shown and drawn, hidden as a user would; in this setup it
-        /// shows action lines only). The empty baseline before it is measured and printed beside every reading, not
-        /// asserted. Four samples follow the first close. The window is then opened and closed until there have been
-        /// five cycles; after each close a report is taken as long after it as sample one was after the first, with
-        /// one line per cycle (private bytes, the heap blocks of the size that grew in evidence round 1, threads, the
-        /// region outside the heaps that the open grew, GDI and USER) and a summary of the changes from cycle to cycle.
-        /// GDI and USER are read at the cycle's time, before the report; the report is saved after both. The line and
-        /// the limit are asserted for the four samples and for each later cycle's reading; GDI and USER after every
-        /// later cycle are no higher than after the first. The other memory figures are printed, not asserted, among
-        /// them a diagnostic per reading: the change against the reference with the change in those blocks taken out,
-        /// compared with nothing. A figure the report does not give is printed as unavailable, with the reason, and
-        /// named in the summary, as is a report that could not be saved. Every report is saved under [`GATE`], and
-        /// every measurement is taken before the test fails.
+        /// 10 s. Every point is read twice (the owner's ruling after the stopped gate). The first reading is the
+        /// process as it is: the real resident figures, printed and saved, asserted against 50 MiB only. The second
+        /// follows at once, after the input window's drawing factory is replaced through the test build's command:
+        /// that lets go of the software rasteriser's per-worker text scratch, whose number changes frame by frame with
+        /// no bound found (`docs/02-clipboard/design.md:211-230`, design.md section 4). It is compared with the
+        /// reference after the query read the same way, at most 3 MiB above it.
+        ///
+        /// The reference is taken after the open's own warm-up: the query `shezhi` shown and drawn, hidden as a user
+        /// would, 6.5 s; in this setup it shows action lines only. The empty baseline before it is printed only. Four
+        /// samples follow the first close, the first at 10 s and then about 1.2 s apart; the window is then opened and
+        /// closed until there have been five cycles, each read as long after its close as sample one was. At each
+        /// point the first reading is at that time and the second about 0.1 s later (the replacement, a few
+        /// milliseconds, and the second report). The line is asserted on the second readings of the four samples and
+        /// cycles 2 to 5, the limit on their first readings, and GDI and USER after every later cycle are no higher
+        /// than after the first; all of it is collected before the test fails. Printed, never compared: the count of
+        /// the rasteriser's blocks before and after each replacement and the time it took; per cycle the private
+        /// bytes, threads, the region outside the heaps that the open grew, GDI and USER; a summary from cycle to
+        /// cycle. A figure the report does not give is printed as unavailable, with the reason, and named in the
+        /// summary, as is a report that could not be saved. Every report is saved under [`GATE`].
+        ///
+        /// A replacement leaves the factory cold: the next summon's first frame makes the rasteriser's state again
+        /// (02 measured about 4 ms more), and the first readings of samples 2 to 4 follow a replacement with no frame
+        /// between, so they hold no scratch either. Each later cycle's open draws the query again before its close.
         #[test]
         fn k431_after_closing_settings_memory_falls_back() {
             let _one = serial();
@@ -6705,9 +6728,24 @@ mod preferences {
             keep_report(&run, "1b-after-query", &query_report, &mut unsaved);
             let after_query = private_of(&query_report);
             eprintln!("K-431 GDI, USER after the query {:?}", gui_objects(&l));
-            // The line is the reference after the query plus 6 MiB, raw private bytes (the owner's ruling after
-            // evidence round 2).
-            let line_base = after_query;
+            // The second reading of a point: the drawing factory replaced, then a report, printed with the
+            // rasteriser's blocks before and after (a diagnostic) and saved under its own label.
+            let released = |label: &str, first: &str, unsaved: &mut Vec<String>| {
+                let (took, round) = release_renderer(&l, label);
+                let report = mem_report(&l, &setup);
+                eprintln!(
+                    "K-431 {label}: the drawing factory replaced in {} us (round trip {} us); diagnostic, not compared: blocks of {K431_BUCKET} bytes {} before, {} after",
+                    took.as_micros(),
+                    round.as_micros(),
+                    figure(&bucket_of(first, K431_BUCKET).map(|b| b.0)),
+                    figure(&bucket_of(&report, K431_BUCKET).map(|b| b.0))
+                );
+                keep_report(&run, label, &report, unsaved);
+                report
+            };
+            // The line: the reference after the query with its factory replaced the same way, plus 3 MiB.
+            let line_base = private_of(&released("1c-after-query-released", &query_report, &mut unsaved));
+            eprintln!("K-431 the line: 1c-after-query-released {line_base} + 3 MiB = {}", line_base + K431_LINE);
             let against = |now: usize| format!("against 1b-after-query {:+}, against 1-baseline {:+}", now as i64 - after_query as i64, now as i64 - base as i64);
             // A diagnostic, compared with nothing: the change against the reference with the change in the blocks of
             // K431_BUCKET bytes taken out (their count swings from run to run and cycle to cycle).
@@ -6724,17 +6762,13 @@ mod preferences {
                 };
                 format!("diagnostic, not compared: against 1b-after-query without the blocks of {K431_BUCKET} bytes {shown}")
             };
-            // The line and the limit, for one reading.
-            let over = |now: usize, when: &str| {
-                let mut out = Vec::new();
-                if now > K431_LIMIT {
-                    out.push(format!("K-431: {now} bytes {when}, over 50 MiB"));
-                }
-                if now > line_base + K431_LINE {
-                    out.push(format!("K-431: {now} bytes {when}, more than 6 MiB above 1b-after-query {line_base}"));
-                }
-                out
+            // The limit, for a first reading; the line, for a second.
+            let over_limit = |now: usize, when: &str| (now > K431_LIMIT).then(|| format!("K-431: {now} bytes {when}, as it is, over 50 MiB"));
+            let over_line = |now: usize, when: &str| {
+                (now > line_base + K431_LINE)
+                    .then(|| format!("K-431: {now} bytes {when}, factory replaced, more than 3 MiB above 1c-after-query-released {line_base}"))
             };
+            let second_line = |now: usize| format!("private {now}; against 1c-after-query-released {:+}", now as i64 - line_base as i64);
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
             // lands on 呼出位置 only once they are handled, so the close comes after them.
@@ -6769,6 +6803,8 @@ mod preferences {
             struct Cycle {
                 k: usize,
                 private: usize,
+                /// The private bytes of the second reading, after the factory was replaced.
+                released: usize,
                 blocks: Result<usize, String>,
                 threads: Result<usize, String>,
                 grown: usize,
@@ -6795,7 +6831,7 @@ mod preferences {
                     figure(&threads),
                     without_blocks(report)
                 );
-                Cycle { k, private, blocks: bucket.map(|(n, _)| n), threads, grown, objects }
+                Cycle { k, private, released: 0, blocks: bucket.map(|(n, _)| n), threads, grown, objects }
             };
             for k in 1..=4 {
                 let sampled = t.elapsed();
@@ -6814,7 +6850,14 @@ mod preferences {
                     cycles.push(cycle_line(1, &report, objects, objects_at, report_at));
                 }
                 keep_report(&run, &format!("3-sample{k}"), &report, &mut unsaved);
-                failures.extend(over(now, &format!("{at} ms after closing (sample {k})")));
+                failures.extend(over_limit(now, &format!("{at} ms after closing (sample {k})")));
+                let second = private_of(&released(&format!("3-sample{k}-released"), &report, &mut unsaved));
+                let second_at = t.elapsed().as_millis();
+                eprintln!("K-431 {second_at} ms after closing, factory replaced: {}", second_line(second));
+                failures.extend(over_line(second, &format!("{second_at} ms after closing (sample {k})")));
+                if k == 1 {
+                    cycles[0].released = second;
+                }
                 if k == 4 {
                     let loaded: Vec<String> = modules_of(&report).difference(&modules_of(&base_report)).cloned().collect();
                     let unloaded: Vec<String> = modules_of(&base_report).difference(&modules_of(&report)).cloned().collect();
@@ -6838,7 +6881,14 @@ mod preferences {
                 let report = mem_report(&l, &setup);
                 cycles.push(cycle_line(k, &report, objects, objects_at, report_at));
                 keep_report(&run, &format!("4-cycle{k}"), &report, &mut unsaved);
-                failures.extend(over(private_of(&report), &format!("{} ms after close {k} (cycle {k})", report_at.as_millis())));
+                failures.extend(over_limit(private_of(&report), &format!("{} ms after close {k} (cycle {k})", report_at.as_millis())));
+                let second = private_of(&released(&format!("4-cycle{k}-released"), &report, &mut unsaved));
+                let second_at = tk.elapsed().as_millis();
+                eprintln!("K-431 cycle {k}, {second_at} ms after close {k}, factory replaced: {}", second_line(second));
+                failures.extend(over_line(second, &format!("{second_at} ms after close {k} (cycle {k})")));
+                if let Some(c) = cycles.last_mut() {
+                    c.released = second;
+                }
                 if objects.0 > first.0 || objects.1 > first.1 {
                     failures.push(format!("K-431: cycle {k} added objects: {objects:?} against {first:?} after the first"));
                 }
@@ -6852,10 +6902,11 @@ mod preferences {
                 .map(|w| {
                     let (a, b) = (&w[0], &w[1]);
                     format!(
-                        "cycle {} - {}: private {:+}, blocks of {K431_BUCKET} {}, threads {}, region {:+}, GDI {:+}, USER {:+}",
+                        "cycle {} - {}: private {:+}, factory replaced {:+}, blocks of {K431_BUCKET} {}, threads {}, region {:+}, GDI {:+}, USER {:+}",
                         b.k,
                         a.k,
                         b.private as i64 - a.private as i64,
+                        b.released as i64 - a.released as i64,
                         change(&a.blocks, &b.blocks),
                         change(&a.threads, &b.threads),
                         b.grown as i64 - a.grown as i64,

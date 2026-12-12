@@ -3614,6 +3614,29 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(1))
         }
+        // Test builds only (04's K-431): the drawing factory replaced through 01's own release, as at a hide from
+        // the history mode; the next paint makes the target and the rasteriser's state again.
+        #[cfg(feature = "desktop-tests")]
+        crate::memprobe::WM_RENDERER_RELEASE => {
+            let took = with(|a| {
+                a.renderer.as_mut().map(|r| {
+                    let started = Instant::now();
+                    r.release_at_history_hide();
+                    started.elapsed()
+                })
+            })
+            .flatten();
+            match took {
+                Some(d) => {
+                    log(&format!("test: WM_RENDERER_RELEASE, the drawing factory replaced in {} us", d.as_micros()));
+                    Some(LRESULT(1 + d.as_micros().min(isize::MAX as u128 - 1) as isize))
+                }
+                None => {
+                    log("test: WM_RENDERER_RELEASE, no renderer to release");
+                    Some(LRESULT(-1))
+                }
+            }
+        }
         WM_HOTKEY => {
             on_hotkey(wp.0 as i32);
             Some(LRESULT(0))

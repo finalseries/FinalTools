@@ -25,6 +25,12 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 /// Sent by the measurement harness; the window writes the report and returns 1.
 pub const WM_MEMPROBE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x30;
 
+/// Sent by the measurement harness (04's K-431): the window replaces its drawing factory through 01's own
+/// `Renderer::release_at_history_hide`, so the software rasteriser's per-worker scratch goes with it
+/// (`docs/02-clipboard/design.md:211-230`), and answers 1 plus the microseconds that took, or -1 when it has no
+/// renderer. This module, and the window's handling of the message, exist only in the desktop-tests build.
+pub const WM_RENDERER_RELEASE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x36;
+
 /// The test build's allocator: the system's, counting the bytes Rust code holds, so the report can tell this
 /// program's own allocations from those of the system's components in the same heap.
 pub struct Counting;
