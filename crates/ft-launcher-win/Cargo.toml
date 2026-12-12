@@ -55,3 +55,9 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# Test builds only: `tests/settings_window.rs` opens the settings window on a private window station and desktop,
+# never the operator's (owner's approval of 2026-12-12). Normal and release builds do not enable it.
+[dev-dependencies.windows]
+version = "0.101"
+features = ["Win32_System_StationsAndDesktops"]

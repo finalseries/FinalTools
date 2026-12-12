@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::registry::Builtin;
+use crate::registry::{Builtin, Named};
 use crate::search::{default_engines, Engine, EngineError};
 use crate::terminal::{CommandError, CustomCommand, Terminal};
 
@@ -58,7 +58,16 @@ impl ActionSettings {
     pub fn enabled(&self, action: impl Into<Builtin>) -> bool {
         !self.disabled.contains(&action.into())
     }
+
+    /// These settings with 设置 switched on: 04-preferences' SAFE-401 keeps it out of `disabled` on every path.
+    pub fn with_settings_on(mut self) -> ActionSettings {
+        self.disabled.remove(&SETTINGS);
+        self
+    }
 }
+
+/// 04-preferences' 设置, which no switch turns off (its SAFE-401): never in `disabled`, never in the file.
+const SETTINGS: Builtin = Builtin::Named(Named::Settings);
 
 /// 终端 with 自定义终端命令 (spec 2.8, REQ-333). The custom command is kept while another terminal is chosen.
 /// [`TerminalSetting::new`] refuses a command [`CustomCommand::parse`] refuses while [`Terminal::Custom`] is chosen;
@@ -144,7 +153,7 @@ impl From<&ActionSettings> for Raw {
                 .collect(),
             terminal: s.terminal.choice(),
             custom_command: s.terminal.custom_command().to_owned(),
-            disabled: s.disabled.iter().map(|b| b.id().to_owned()).collect(),
+            disabled: s.disabled.iter().filter(|b| **b != SETTINGS).map(|b| b.id().to_owned()).collect(),
         }
     }
 }
@@ -198,6 +207,6 @@ pub fn decode(text: &str) -> Result<ActionSettings, LoadError> {
         bring_in,
         engines,
         terminal,
-        disabled: raw.disabled.iter().filter_map(|id| Builtin::from_id(id)).collect(),
+        disabled: raw.disabled.iter().filter_map(|id| Builtin::from_id(id)).filter(|b| *b != SETTINGS).collect(),
     })
 }

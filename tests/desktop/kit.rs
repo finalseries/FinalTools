@@ -1817,6 +1817,20 @@ timeline:
         self.stop();
     }
 
+    /// Sends a test command to this test's own launcher (04-preferences' 10.2). Refuses a handle that is gone or
+    /// belongs to another process.
+    pub fn command(&self, msg: u32, wp: usize) -> isize {
+        // SAFETY: a plain query.
+        let alive = unsafe { ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(self.hwnd)).as_bool() };
+        assert!(alive && pid_of(self.hwnd) == self.pid(), "not this test's launcher");
+        send_to(self.hwnd, msg, wp)
+    }
+
+    /// Waits up to `within` for the launcher's process to end by itself; its exit code, or `None` while it runs.
+    pub fn wait_exit(&mut self, within: Duration) -> Option<i32> {
+        self.child.as_mut().and_then(|c| c.wait_for(within))
+    }
+
     fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
             if !self.hwnd.is_invalid() {

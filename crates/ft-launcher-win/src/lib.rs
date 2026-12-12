@@ -18,6 +18,7 @@ pub mod picker;
 pub mod memprobe;
 pub mod monitors;
 pub mod render;
+pub mod settings;
 pub mod sources;
 pub mod storage;
 pub mod theme;

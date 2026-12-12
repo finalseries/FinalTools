@@ -70,6 +70,12 @@ pub fn ours(hwnd: HWND) -> bool {
     }
 }
 
+/// A window of FinalTools that counts as this program for 01's REQ-02 and REQ-03 and as "not an origin": every
+/// window of the process except the settings window once it is up (04-preferences' D9).
+pub fn counts_as_ours(hwnd: HWND) -> bool {
+    ours(hwnd) && !crate::settings::is_other(hwnd)
+}
+
 /// Shows a popup menu at a screen point and returns the index of the chosen label.
 pub fn track_menu(owner: HWND, labels: &[String], at: POINT) -> Option<usize> {
     let _modal = Modal::enter();
@@ -108,7 +114,7 @@ pub fn pick_path(owner: HWND, folder: bool) -> Option<String> {
 
 unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !ours(HWND(lp.0 as *mut _)) => {
+        WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !counts_as_ours(HWND(lp.0 as *mut _)) => {
             PROMPT_DONE.with(|d| d.set(Some(false)));
         }
         WM_CLOSE => {

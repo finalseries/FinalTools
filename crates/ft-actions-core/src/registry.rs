@@ -20,6 +20,8 @@ pub enum Named {
     ClipboardHistory,
     Screenshot,
     ColorPicker,
+    /// 04-preferences' 设置 (its REQ-401 way 1): opens the settings window. Never switched off (its SAFE-401).
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +38,7 @@ pub struct NamedRow {
 }
 
 /// In the order of [`Named`].
-pub static NAMED: [NamedRow; 10] = [
+pub static NAMED: [NamedRow; 11] = [
     NamedRow {
         action: Named::Lock,
         id: "lock",
@@ -99,6 +101,13 @@ pub static NAMED: [NamedRow; 10] = [
         id: "color-picker",
         display: "取色",
         names: &["取色", "屏幕取色", "Color Picker", "螢幕取色"],
+        confirm: false,
+    },
+    NamedRow {
+        action: Named::Settings,
+        id: "settings",
+        display: "设置",
+        names: &["设置", "偏好设置", "Settings", "Preferences", "設定", "偏好設定", "設置", "偏好設置"],
         confirm: false,
     },
 ];
@@ -203,7 +212,12 @@ impl Named {
             Named::SignOut => Some(Power::SignOut),
             Named::Restart => Some(Power::Restart),
             Named::ShutDown => Some(Power::ShutDown),
-            Named::ClearUsageHistory | Named::WindowInfo | Named::ClipboardHistory | Named::Screenshot | Named::ColorPicker => None,
+            Named::ClearUsageHistory
+            | Named::WindowInfo
+            | Named::ClipboardHistory
+            | Named::Screenshot
+            | Named::ColorPicker
+            | Named::Settings => None,
         }
     }
 }

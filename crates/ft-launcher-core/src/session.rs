@@ -307,6 +307,8 @@ pub enum Tool {
     WindowInfo,
     ClipboardHistory,
     ColorPicker,
+    /// 04-preferences' settings window (its REQ-401 way 1).
+    Settings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -523,11 +525,15 @@ fn named_items() -> &'static [Arc<NamedItem>] {
 impl Session {
     /// `monitors` must not be empty. Every action is off: the session shows what 01 alone shows.
     pub fn new(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>) -> Session {
-        Session { attaches: false, ..Session::with_actions(settings, user, monitors, actions_off()) }
+        Session { attaches: false, ..Session::build(settings, user, monitors, actions_off()) }
     }
 
-    /// `monitors` must not be empty.
+    /// `monitors` must not be empty. 设置 is on whatever `actions` says (04-preferences' SAFE-401).
     pub fn with_actions(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>, actions: ActionSettings) -> Session {
+        Session::build(settings, user, monitors, actions.with_settings_on())
+    }
+
+    fn build(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>, actions: ActionSettings) -> Session {
         let catalog = Arc::new(CatalogSnapshot::default());
         let missing = HashSet::new();
         let set = SearchSet::new(&catalog, &user, &missing);
@@ -912,7 +918,8 @@ impl Session {
                 }
             }
             Event::ActionSettingsChanged(actions) => {
-                self.actions = actions;
+                // 设置 stays on (04-preferences' SAFE-401).
+                self.actions = actions.with_settings_on();
                 // A step for an action switched off goes with it (spec 2.8).
                 if self.asking.as_ref().is_some_and(|a| !self.actions.enabled(a.shown.action)) {
                     self.close_step(&mut out);
@@ -1580,6 +1587,7 @@ fn route(n: Named) -> Option<Route> {
         Named::WindowInfo => Some(Route::Tool(Tool::WindowInfo)),
         Named::ClipboardHistory => Some(Route::Tool(Tool::ClipboardHistory)),
         Named::ColorPicker => Some(Route::Tool(Tool::ColorPicker)),
+        Named::Settings => Some(Route::Tool(Tool::Settings)),
     }
 }
 
