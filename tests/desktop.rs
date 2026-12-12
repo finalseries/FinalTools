@@ -6307,13 +6307,39 @@ mod preferences {
             out as isize
         }
 
+        /// How long D9's outcome must still hold after it was first seen whole.
+        const D9_HOLD: Duration = Duration::from_millis(500);
+
+        /// D9's outcome as one observation: the launcher hidden and the settings window in front at the same moment
+        /// (the foreground read on both sides of the visibility read, all three agreeing), and still so [`D9_HOLD`]
+        /// later. The waits before it, one condition at a time, keep their own messages.
+        fn d9_outcome_holds(l: &Launcher, hwnd: HWND, what: &str, front: isize) {
+            let observe = || {
+                let before = foreground() == hwnd;
+                let hidden = !l.shown();
+                let after = foreground() == hwnd;
+                (before && hidden && after, format!("settings window in front before {before}, launcher hidden {hidden}, settings window in front after {after}"))
+            };
+            let (whole, seen) = observe();
+            assert!(whole, "D9 {what}: the launcher hidden and the settings window in front at one moment ({seen}); Front returned {front}; {}", desk_line(l.hwnd, l.pid()));
+            std::thread::sleep(D9_HOLD);
+            let (whole, seen) = observe();
+            assert!(
+                whole,
+                "D9 {what}: both still held {} ms later ({seen}); Front returned {front}; {}",
+                D9_HOLD.as_millis(),
+                desk_line(l.hwnd, l.pid())
+            );
+            eprintln!("D9 {what}: outcome held at one moment and {} ms later; {}", D9_HOLD.as_millis(), desk_line(l.hwnd, l.pid()));
+        }
+
         /// The Front command over a shown launcher: D9 is judged by its outcome, the launcher hidden and the settings
-        /// window in front. The command's answer is printed, not asserted.
+        /// window in front, seen together and held. The command's answer is printed, not asserted.
         fn front_hides(l: &Launcher, hwnd: HWND, what: &str) {
             let front = send_front(l, &format!("over {what}"));
             assert!(wait_until(WAIT, || !l.shown()), "{what} hid when the settings window came forward; Front returned {front}; {}", desk_line(l.hwnd, l.pid()));
             assert!(wait_until(WAIT, || foreground() == hwnd), "the settings window in front; Front returned {front}; {}", desk_line(l.hwnd, l.pid()));
-            eprintln!("D9 over {what}: outcome reached; {}", desk_line(l.hwnd, l.pid()));
+            d9_outcome_holds(l, hwnd, &format!("over {what}"), front);
         }
 
         /// D9: activating the settings window hides the input window, the history and the alias prompt.
@@ -6358,6 +6384,7 @@ mod preferences {
             );
             assert!(wait_until(WAIT, || !l.shown()), "the input window hid after the prompt; {}", desk_line(l.hwnd, l.pid()));
             assert!(wait_until(WAIT, || foreground() == hwnd), "the settings window in front; {}", desk_line(l.hwnd, l.pid()));
+            d9_outcome_holds(&l, hwnd, "with the prompt", front);
             l.quit();
         }
 
@@ -6513,12 +6540,24 @@ mod preferences {
             report.lines().filter_map(|l| l.strip_prefix("module ")).map(|m| m.rsplit(['\\', '/']).next().unwrap_or(m).to_lowercase()).collect()
         }
 
-        /// Saves a K-431 report under [`GATE`] and prints its digest.
-        fn keep_report(run: &str, label: &str, report: &str) {
+        /// Saves a K-431 report under [`GATE`] and prints its digest. A report that could not be saved is added to
+        /// `unsaved`, with the error, for the summary.
+        fn keep_report(run: &str, label: &str, report: &str, unsaved: &mut Vec<String>) {
             let to = Path::new(GATE).join(format!("k431-{run}-{label}.txt"));
             let _ = std::fs::create_dir_all(GATE);
-            let saved = std::fs::write(&to, report).map_or_else(|e| format!("not saved ({e})"), |_| to.display().to_string());
+            let saved = match std::fs::write(&to, report) {
+                Ok(()) => to.display().to_string(),
+                Err(e) => {
+                    unsaved.push(format!("{label} ({e})"));
+                    format!("not saved ({e})")
+                }
+            };
             eprintln!("K-431 {label}: {}; report {saved}", digest(report));
+        }
+
+        /// A figure as printed: its value, or `unavailable` with the reason the report gives.
+        fn figure<T: std::fmt::Display>(f: &Result<T, String>) -> String {
+            f.as_ref().map_or_else(|why| format!("unavailable ({why})"), ToString::to_string)
         }
 
         /// Waits, up to [`WAIT`], until the launcher's window has no update region left, so the frame showing what the
@@ -6537,14 +6576,23 @@ mod preferences {
             );
         }
 
-        /// The count and total bytes of a report's heap blocks of one size (`hblock <size> <count> <bytes>`).
-        fn bucket_of(report: &str, size: usize) -> (usize, usize) {
-            report
+        /// The count and total bytes of a report's heap blocks of one size (`hblock <size> <count> <bytes>`). The
+        /// blocks are counted in the default heap only, so they are known only when the report lists that heap as
+        /// walked; with no row for the size, it then has none. Otherwise the figure is unavailable, and the reason
+        /// quotes the heap's row (`default=1 walked=0`).
+        fn bucket_of(report: &str, size: usize) -> Result<(usize, usize), String> {
+            let default = report.lines().filter(|l| l.starts_with("heap ")).find(|l| l.split(' ').any(|f| f == "default=1"));
+            let Some(default) = default else { return Err("the report lists no default heap".to_string()) };
+            if !default.split(' ').any(|f| f == "walked=1") {
+                let flags: Vec<&str> = default.split(' ').filter(|f| f.starts_with("default=") || f.starts_with("walked=")).collect();
+                return Err(format!("the default heap was not walked: {}", flags.join(" ")));
+            }
+            Ok(report
                 .lines()
                 .filter_map(|l| l.strip_prefix("hblock "))
                 .map(|l| l.split(' ').filter_map(|f| f.parse::<usize>().ok()).collect::<Vec<_>>())
                 .find(|f| f.len() == 3 && f[0] == size)
-                .map_or((0, 0), |f| (f[1], f[2]))
+                .map_or((0, 0), |f| (f[1], f[2])))
         }
 
         /// A report's largest heap block size, with its count and total bytes.
@@ -6571,9 +6619,16 @@ mod preferences {
                 .collect()
         }
 
-        /// A report's thread count.
-        fn threads_of(report: &str) -> usize {
-            report.lines().find_map(|l| l.strip_prefix("threads ")).and_then(|n| n.parse().ok()).unwrap_or(0)
+        /// A report's thread count. The probe runs on one of the launcher's threads, so a count of 0 means the
+        /// report's thread list is empty, not that there were none; that, a missing row and an unreadable one make the
+        /// figure unavailable.
+        fn threads_of(report: &str) -> Result<usize, String> {
+            let Some(row) = report.lines().find_map(|l| l.strip_prefix("threads ")) else { return Err("the report has no threads row".to_string()) };
+            match row.parse::<usize>() {
+                Ok(0) => Err("threads 0: the report's thread list is empty".to_string()),
+                Ok(n) => Ok(n),
+                Err(_) => Err(format!("the threads row is unreadable: {row:?}")),
+            }
         }
 
         /// The launcher's GDI and USER object counts.
@@ -6594,9 +6649,11 @@ mod preferences {
         /// close. The window is then opened and closed until there have been five cycles; after each close a report is
         /// taken as long after it as sample one was after the first, with one line per cycle (private bytes, the heap
         /// blocks of the size that grew in evidence round 1, threads, the region outside the heaps that the open grew,
-        /// GDI and USER) and a summary of the changes from cycle to cycle. Those memory figures are printed, not
-        /// asserted; GDI and USER after every later cycle are no higher than after the first. Every report is saved
-        /// under [`GATE`], and every measurement is taken before the test fails.
+        /// GDI and USER) and a summary of the changes from cycle to cycle. GDI and USER are read at the cycle's time,
+        /// before the report; the report is saved after both. Those memory figures are printed, not asserted; one the
+        /// report does not give is printed as unavailable, with the reason, and named in the summary, as is a report
+        /// that could not be saved. GDI and USER after every later cycle are no higher than after the first. Every
+        /// report is saved under [`GATE`], and every measurement is taken before the test fails.
         #[test]
         fn k431_after_closing_settings_memory_falls_back() {
             let _one = serial();
@@ -6608,12 +6665,14 @@ mod preferences {
                 let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 format!("{secs}-{}", std::process::id())
             };
+            // The reports that could not be saved, for the summary.
+            let mut unsaved: Vec<String> = Vec::new();
             l.summon();
             press(VK_ESCAPE);
             l.wait_hidden("hidden");
             std::thread::sleep(Duration::from_millis(6500));
             let base_report = mem_report(&l, &setup);
-            keep_report(&run, "1-baseline", &base_report);
+            keep_report(&run, "1-baseline", &base_report, &mut unsaved);
             let base = private_of(&base_report);
             let base_objects = gui_objects(&l);
             // SAFETY: a plain query.
@@ -6639,7 +6698,7 @@ mod preferences {
             l.wait_hidden("hidden after the query");
             std::thread::sleep(Duration::from_millis(6500));
             let query_report = mem_report(&l, &setup);
-            keep_report(&run, "1b-after-query", &query_report);
+            keep_report(&run, "1b-after-query", &query_report, &mut unsaved);
             let after_query = private_of(&query_report);
             eprintln!("K-431 GDI, USER after the query {:?}", gui_objects(&l));
             // The line is the reference after the query plus 3 MB (the owner's ruling after evidence round 1).
@@ -6658,7 +6717,7 @@ mod preferences {
             press(VK_TAB);
             focus_on(&l, &setup, "position");
             let open_report = mem_report(&l, &setup);
-            keep_report(&run, "2-open", &open_report);
+            keep_report(&run, "2-open", &open_report, &mut unsaved);
             // The region outside the heaps that the open grew most, followed through every cycle by its base address.
             let region = {
                 let before = others_of(&query_report);
@@ -6675,50 +6734,54 @@ mod preferences {
             std::thread::sleep(FALLBACK);
             let mut failures = Vec::new();
             let mut first_at = Duration::ZERO;
-            /// One cycle's figures, for the summary.
+            /// One cycle's figures, for the summary. A figure the report did not give holds the reason.
             struct Cycle {
                 k: usize,
                 private: usize,
-                blocks: usize,
-                threads: usize,
+                blocks: Result<usize, String>,
+                threads: Result<usize, String>,
                 grown: usize,
                 objects: (u32, u32),
             }
             let mut cycles: Vec<Cycle> = Vec::new();
-            let cycle_line = |k: usize, report: &str, at: Duration, objects: (u32, u32), objects_at: Duration| {
+            // Prints one cycle's line from figures already read; nothing here touches the disk.
+            let cycle_line = |k: usize, report: &str, objects: (u32, u32), objects_at: Duration, report_at: Duration| {
                 let private = private_of(report);
                 let bucket = bucket_of(report, K431_BUCKET);
                 let largest = largest_bucket(report);
                 let threads = threads_of(report);
                 let grown = others_of(report).get(&region).copied().unwrap_or(0);
                 eprintln!(
-                    "K-431 cycle {k}: report at {} ms after close {k}: private {private}; {}; blocks of {K431_BUCKET} bytes: {} ({} bytes); \
-                     largest block size {} x {} ({} bytes); threads {threads}; region {region} {grown}; GDI, USER {objects:?} at {} ms",
-                    at.as_millis(),
+                    "K-431 cycle {k}: GDI, USER {objects:?} at {} ms after close {k}; report at {} ms: private {private}; {}; blocks of {K431_BUCKET} bytes: {}; \
+                     largest block size {} x {} ({} bytes); threads {}; region {region} {grown}",
+                    objects_at.as_millis(),
+                    report_at.as_millis(),
                     against(private),
-                    bucket.0,
-                    bucket.1,
+                    bucket.as_ref().map_or_else(|why| format!("unavailable ({why})"), |(n, bytes)| format!("{n} ({bytes} bytes)")),
                     largest.0,
                     largest.1,
                     largest.2,
-                    objects_at.as_millis()
+                    figure(&threads)
                 );
-                Cycle { k, private, blocks: bucket.0, threads, grown, objects }
+                Cycle { k, private, blocks: bucket.map(|(n, _)| n), threads, grown, objects }
             };
             for k in 1..=4 {
                 let sampled = t.elapsed();
-                if k == 1 {
+                // Cycle 1's GDI and USER counts at its time, before the report; the later cycles read theirs as long
+                // after their own close.
+                let objects = (k == 1).then(|| {
                     first_at = sampled;
-                }
-                let at = sampled.as_millis();
+                    (gui_objects(&l), sampled)
+                });
+                let report_at = t.elapsed();
+                let at = report_at.as_millis();
                 let report = mem_report(&l, &setup);
                 let now = private_of(&report);
                 eprintln!("K-431 {at} ms after closing: private {now}; {}", against(now));
-                keep_report(&run, &format!("3-sample{k}"), &report);
-                if k == 1 {
-                    let objects = gui_objects(&l);
-                    cycles.push(cycle_line(1, &report, sampled, objects, t.elapsed()));
+                if let Some((objects, objects_at)) = objects {
+                    cycles.push(cycle_line(1, &report, objects, objects_at, report_at));
                 }
+                keep_report(&run, &format!("3-sample{k}"), &report, &mut unsaved);
                 if now > K431_LIMIT {
                     failures.push(format!("K-431: {now} bytes {at} ms after closing, over 50 MB"));
                 }
@@ -6739,28 +6802,34 @@ mod preferences {
                 assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
                 assert!(wait_until(WAIT, || live(&l).is_empty()), "closed in cycle {k}");
                 let tk = Instant::now();
-                // As long after this close as sample one was after the first.
+                // As long after this close as sample one was after the first: GDI and USER at that time, then the
+                // report, then the line; the report is saved only after both readings.
                 std::thread::sleep(first_at.saturating_sub(tk.elapsed()));
-                let at = tk.elapsed();
-                let report = mem_report(&l, &setup);
-                keep_report(&run, &format!("4-cycle{k}"), &report);
+                let objects_at = tk.elapsed();
                 let objects = gui_objects(&l);
-                cycles.push(cycle_line(k, &report, at, objects, tk.elapsed()));
+                let report_at = tk.elapsed();
+                let report = mem_report(&l, &setup);
+                cycles.push(cycle_line(k, &report, objects, objects_at, report_at));
+                keep_report(&run, &format!("4-cycle{k}"), &report, &mut unsaved);
                 if objects.0 > first.0 || objects.1 > first.1 {
                     failures.push(format!("K-431: cycle {k} added objects: {objects:?} against {first:?} after the first"));
                 }
             }
+            let change = |a: &Result<usize, String>, b: &Result<usize, String>| match (a, b) {
+                (Ok(a), Ok(b)) => format!("{:+}", *b as i64 - *a as i64),
+                _ => "unavailable".to_string(),
+            };
             let summary: Vec<String> = cycles
                 .windows(2)
                 .map(|w| {
                     let (a, b) = (&w[0], &w[1]);
                     format!(
-                        "cycle {} - {}: private {:+}, blocks of {K431_BUCKET} {:+}, threads {:+}, region {:+}, GDI {:+}, USER {:+}",
+                        "cycle {} - {}: private {:+}, blocks of {K431_BUCKET} {}, threads {}, region {:+}, GDI {:+}, USER {:+}",
                         b.k,
                         a.k,
                         b.private as i64 - a.private as i64,
-                        b.blocks as i64 - a.blocks as i64,
-                        b.threads as i64 - a.threads as i64,
+                        change(&a.blocks, &b.blocks),
+                        change(&a.threads, &b.threads),
                         b.grown as i64 - a.grown as i64,
                         b.objects.0 as i64 - a.objects.0 as i64,
                         b.objects.1 as i64 - a.objects.1 as i64
@@ -6768,6 +6837,17 @@ mod preferences {
                 })
                 .collect();
             eprintln!("K-431 summary, each cycle against the one before (memory printed, not asserted):\n  {}", summary.join("\n  "));
+            let unavailable: Vec<String> = cycles
+                .iter()
+                .flat_map(|c| {
+                    let blocks = c.blocks.as_ref().err().map(|why| format!("cycle {} blocks of {K431_BUCKET} ({why})", c.k));
+                    let threads = c.threads.as_ref().err().map(|why| format!("cycle {} threads ({why})", c.k));
+                    [blocks, threads].into_iter().flatten()
+                })
+                .collect();
+            let named = |v: &[String]| if v.is_empty() { "none".to_string() } else { v.join("; ") };
+            eprintln!("K-431 figures unavailable: {}", named(&unavailable));
+            eprintln!("K-431 reports not saved: {}", named(&unsaved));
             assert!(failures.is_empty(), "{}", failures.join("\n"));
             l.quit();
         }

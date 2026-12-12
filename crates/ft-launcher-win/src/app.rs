@@ -346,7 +346,8 @@ fn settle_hides(n: SettleNow) -> bool {
 }
 
 /// Puts the deactivation of `mode` off until the activation under way has finished (04's D9). If the message
-/// cannot be posted, the deactivation is handled at once, as every other one is.
+/// cannot be posted, the deactivation is handled at once, as every other one is, and the log names the error: the
+/// window then hides inside its own deactivation, the order D9 avoids, rather than staying shown and inactive.
 fn defer_deactivation(mode: Mode) {
     let id = SETTLE_SEQ.with(|n| {
         let id = n.get().wrapping_add(1);
@@ -355,12 +356,15 @@ fn defer_deactivation(mode: Mode) {
     });
     let Some(showings) = with(|a| a.showings) else { return };
     SETTLING.with(|s| s.set(Some(Settling { id, mode, showings })));
-    trace(|| format!("deactivation {id}: toward the settings window, settled once its activation has finished"));
     // SAFETY: posting to our own window.
-    let posted = unsafe { PostMessageW(Some(handles().hwnd), WM_SETTLE_DEACTIVATION, WPARAM(id), LPARAM(0)) }.is_ok();
-    if !posted {
-        SETTLING.with(|s| s.set(None));
-        deactivated(mode);
+    match unsafe { PostMessageW(Some(handles().hwnd), WM_SETTLE_DEACTIVATION, WPARAM(id), LPARAM(0)) } {
+        Ok(()) => trace(|| format!("deactivation {id}: toward the settings window, settled once its activation has finished")),
+        Err(e) => {
+            // Handled at once, inside the deactivation: the order D9 avoids, kept over leaving the window shown.
+            log(&format!("deactivation {id}: toward the settings window, not deferred (post failed, {:#010x}); handled at once", e.code().0));
+            SETTLING.with(|s| s.set(None));
+            deactivated(mode);
+        }
     }
 }
 
