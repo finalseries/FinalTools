@@ -64,5 +64,6 @@ The desktop test `k431_after_closing_settings_memory_falls_back` measures both: 
 closes it, waits the fallback time, then samples the private bytes four times, 1 s apart. It then opens and closes the
 window once more and checks that the GDI and USER counts are no higher than after the first close. Every sample is taken before the test fails, and the memory probe's full report at each step is saved
 outside the repository, so a failing run names what holds the bytes. After the baseline the test also runs the open's
-own warm-up (the query `shezhi` with its rows and icons, then hidden) and takes a second reference 6.5 s later; each
-sample is printed against both, and the 1.5 MB line uses the hidden baseline until the owner decides otherwise.
+own warm-up (the query `shezhi`, which in the test's empty index shows action lines only, drawn and then hidden) and
+takes a second reference 6.5 s later; each sample is printed against both, and the 1.5 MB line uses the hidden
+baseline. After the second close, the report and the GDI and USER counts are taken at the same times as after the first.

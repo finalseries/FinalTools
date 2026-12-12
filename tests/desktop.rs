@@ -5870,6 +5870,7 @@ mod preferences {
         use ft_launcher_win::app::WM_TEST_SETTINGS;
         use ft_launcher_win::windows::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, ERROR_SUCCESS, ERROR_TIMEOUT, LPARAM, WPARAM};
         use ft_launcher_win::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+        use ft_launcher_win::windows::Win32::Graphics::Gdi::GetUpdateRect;
         use ft_launcher_win::windows::Win32::System::Threading::{GetGuiResources, OpenProcess, GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION};
         use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DOWN, VK_F4, VK_MENU, VK_TAB};
         use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -6261,9 +6262,6 @@ mod preferences {
             l.quit();
         }
 
-        /// The Front command over a shown launcher: D9 is judged by its outcome, the launcher hidden and the settings
-        /// window in front. The command's own answer is `SetForegroundWindow`'s, which the system may deny even when
-        /// its conditions hold; it is printed, not asserted.
         /// D9's Front command, sent by the test itself so that a failed send and the launcher's answer are told apart.
         /// A failed send fails the test, with its error code and the time it took. An answer is printed as it came:
         /// Front answers what `SetForegroundWindow` returned, or 0 with no settings window, and that call returns 0
@@ -6304,6 +6302,8 @@ mod preferences {
             out as isize
         }
 
+        /// The Front command over a shown launcher: D9 is judged by its outcome, the launcher hidden and the settings
+        /// window in front. The command's answer is printed, not asserted.
         fn front_hides(l: &Launcher, hwnd: HWND, what: &str) {
             let front = send_front(l, &format!("over {what}"));
             assert!(wait_until(WAIT, || !l.shown()), "{what} hid when the settings window came forward; Front returned {front}; {}", desk_line(l.hwnd, l.pid()));
@@ -6516,30 +6516,20 @@ mod preferences {
             eprintln!("K-431 {label}: {}; report {saved}", digest(report));
         }
 
-        /// Waits, up to 10 s, until three reports 500 ms apart list the same modules and the same thread count, and
-        /// returns the last report. The launcher records no icon's arrival, and the icon thread loads the shell's
-        /// modules to make them, so a module set that holds still for a second is the sign the icons are done. Not
-        /// reaching it is printed, not failed.
-        fn icons_settled(l: &Launcher, setup: &Setup, base_report: &str) -> String {
-            let threads = |r: &str| r.lines().find_map(|line| line.strip_prefix("threads ")).unwrap_or("").to_string();
+        /// Waits, up to [`WAIT`], until the launcher's window has no update region left, so the frame showing what the
+        /// state file reports has been drawn; prints what it saw and fails nothing. The state file is written when an
+        /// event is handled, before the window paints, and records no drawn frame of these lines. `GetUpdateRect`
+        /// reads another thread's window as well (checked on the private station across threads; across processes it
+        /// is not checked).
+        fn frame_drawn(l: &Launcher, what: &str) {
             let started = Instant::now();
-            let mut last = mem_report(l, setup);
-            let mut same = 0;
-            while same < 2 && started.elapsed() < Duration::from_secs(10) {
-                std::thread::sleep(Duration::from_millis(500));
-                let next = mem_report(l, setup);
-                same = if modules_of(&next) == modules_of(&last) && threads(&next) == threads(&last) { same + 1 } else { 0 };
-                last = next;
-            }
-            let added: Vec<String> = modules_of(&last).difference(&modules_of(base_report)).cloned().collect();
+            // SAFETY: a plain query on the launcher's window; with no rectangle and no erase, nothing is sent to it.
+            let drawn = wait_until(WAIT, || !unsafe { GetUpdateRect(l.hwnd, None, false) }.as_bool());
             eprintln!(
-                "K-431 the query's icons: modules and threads {} after {} ms; {} modules added since the baseline {added:?}; threads {}",
-                if same >= 2 { "held still for 1 s" } else { "still changing at the 10 s bound" },
-                started.elapsed().as_millis(),
-                added.len(),
-                threads(&last)
+                "K-431 {what}: {} after {} ms",
+                if drawn { "no update region left, the frame is drawn" } else { "an update region still pending at the bound" },
+                started.elapsed().as_millis()
             );
-            last
         }
 
         /// The launcher's GDI and USER object counts.
@@ -6556,8 +6546,10 @@ mod preferences {
         /// K-431 (section 9): after browsing every page and closing, the private bytes fall back within the declared
         /// 10 s to at most 50 MB and the baseline plus 1.5 MB, the baseline taken before the first open. A leak of GDI
         /// or USER objects would grow with each open: a second open and close adds none to the counts after the first.
-        /// A second reference, after the open's own warm-up (the query `shezhi` with its rows and icons, hidden as a
-        /// user would), is measured and printed beside the baseline, not asserted. The memory probe's full report is
+        /// A second reference, after the open's own warm-up (the query `shezhi` shown and drawn, hidden as a user
+        /// would; in this setup it shows action lines only), is measured and printed beside the baseline, not asserted.
+        /// After the second close the memory report and the GDI and USER counts are taken at the same times after it
+        /// as sample four and the first counts were after the first close, and printed beside them. The memory probe's full report is
         /// saved under [`GATE`] at both references, with the window open, at each of the four samples and after a
         /// second open and close, each printed in one line; every measurement is taken before the test fails.
         #[test]
@@ -6579,13 +6571,23 @@ mod preferences {
             keep_report(&run, "1-baseline", &base_report);
             let base = private_of(&base_report);
             let base_objects = gui_objects(&l);
-            // The open's warm-up: the query every open through 设置 runs, its rows and their icons shown, then hidden as
-            // a user would. With text in the input the first Esc only clears it; the second hides. The retention
-            // setting (Immediately) keeps no text for the next summon either way.
+            // SAFETY: a plain query.
+            eprintln!("K-431 the launcher's window DPI {}", unsafe { GetDpiForWindow(l.hwnd) });
+            // The open's warm-up: the query every open through 设置 runs, shown and drawn, then hidden as a user would.
+            // This setup's index is empty, so `shezhi` shows action lines only (设置 and the web searches): no entry
+            // row and no icon request. With text in the input the first Esc only clears it; the second hides. The
+            // retention setting (Immediately) keeps no text for the next summon either way.
             l.summon();
             l.search("shezhi");
-            l.wait("the rows for shezhi", |s| s.text == "shezhi" && !s.rows.is_empty());
-            icons_settled(&l, &setup, &base_report);
+            let shown = l.wait("the 设置 action line for shezhi", |s| s.text == "shezhi" && s.actions.iter().any(|a| a.kind == "settings"));
+            eprintln!(
+                "K-431 the query shows lines {:?}: actions {:?}, entry rows {}, index entries {}",
+                shown.lines,
+                shown.actions.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>(),
+                shown.rows.len(),
+                shown.entries
+            );
+            frame_drawn(&l, "the query's frame");
             press(VK_ESCAPE);
             l.wait("the query cleared", |s| s.text.is_empty());
             press(VK_ESCAPE);
@@ -6619,6 +6621,8 @@ mod preferences {
             let mut failures = Vec::new();
             let mut last = String::new();
             let mut fourth = Duration::ZERO;
+            let mut first = (0, 0);
+            let mut first_at = Duration::ZERO;
             for k in 1..=4 {
                 fourth = t.elapsed();
                 let at = fourth.as_millis();
@@ -6626,6 +6630,10 @@ mod preferences {
                 let now = private_of(&report);
                 eprintln!("K-431 {at} ms after closing: private {now}; {}", against(now));
                 keep_report(&run, &format!("3-sample{k}"), &report);
+                if k == 4 {
+                    first = gui_objects(&l);
+                    first_at = t.elapsed();
+                }
                 if now > K431_LIMIT {
                     failures.push(format!("K-431: {now} bytes {at} ms after closing, over 50 MB"));
                 }
@@ -6638,34 +6646,36 @@ mod preferences {
             let loaded: Vec<String> = modules_of(&last).difference(&modules_of(&base_report)).cloned().collect();
             let unloaded: Vec<String> = modules_of(&base_report).difference(&modules_of(&last)).cloned().collect();
             eprintln!("K-431 modules loaded since the baseline {loaded:?}; unloaded {unloaded:?}");
-            let first = gui_objects(&l);
-            eprintln!("K-431 GDI, USER: before the first open {base_objects:?}, after it closed {first:?}");
+            eprintln!(
+                "K-431 GDI, USER: before the first open {base_objects:?}, {} ms after the first close {first:?}",
+                first_at.as_millis()
+            );
             open_settings(&l, &setup);
             assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
             assert!(wait_until(WAIT, || live(&l).is_empty()), "closed again");
             let t2 = Instant::now();
-            let mut second = (0, 0);
-            let none_added = wait_until(WAIT, || {
-                second = gui_objects(&l);
-                second.0 <= first.0 && second.1 <= first.1
-            });
-            eprintln!("K-431 GDI, USER after the second close {second:?}");
-            if !none_added {
-                failures.push(format!("K-431: a second open and close added objects: {second:?} against {first:?}"));
-            }
-            // The report is taken as long after the second close as sample four was after the first.
+            // The report and the counts are taken as long after the second close as sample four and the first counts
+            // were after the first, so the two closes compare at the same time points.
             std::thread::sleep(fourth.saturating_sub(t2.elapsed()));
             let again_at = t2.elapsed();
             let again = mem_report(&l, &setup);
             keep_report(&run, "4-second-close", &again);
+            let second = gui_objects(&l);
+            let second_at = t2.elapsed();
             eprintln!(
-                "K-431 {} ms after the second close (sample four: {} ms after the first): private {} against {} at sample four; {} (not asserted)",
-                again_at.as_millis(),
-                fourth.as_millis(),
+                "K-431 after the second close: private {} at {} ms against {} at {} ms after the first close (not asserted); {}; \
+                 GDI, USER {second:?} at {} ms against {first:?} at {} ms after the first close",
                 private_of(&again),
+                again_at.as_millis(),
                 private_of(&last),
-                against(private_of(&again))
+                fourth.as_millis(),
+                against(private_of(&again)),
+                second_at.as_millis(),
+                first_at.as_millis()
             );
+            if second.0 > first.0 || second.1 > first.1 {
+                failures.push(format!("K-431: a second open and close added objects: {second:?} against {first:?}"));
+            }
             assert!(failures.is_empty(), "{}", failures.join("\n"));
             l.quit();
         }
