@@ -896,6 +896,31 @@ isolated! {
         assert_eq!((now().pinned_limit, t.reasons[0].as_str()), (9, ""), "the next commit of the field clears it");
     }
 
+    /// Review (fix-codex 5): an outside change of a field's value clears its reason even while its typed text is
+    /// kept, and Esc then shows the new value with no reason. A change of another field leaves the reason.
+    fn an_outside_change_clears_the_reason_and_keeps_the_typed_text() {
+        let s = open();
+        // SAFETY: our own control.
+        unsafe {
+            let _ = SetFocus(Some(s.pinned_field));
+        }
+        type_over("51");
+        key(VK_RETURN.0);
+        let why = "「51」超出范围，请填 1～50 的整数";
+        assert_eq!(snap().reasons[0], why);
+        type_over("20");
+        hand_edit(|n| n.recents_limit = 7);
+        let t = snap();
+        assert_eq!((t.pinned_text.as_str(), t.reasons[0].as_str()), ("20", why), "another field's change leaves the reason");
+        hand_edit(|n| n.pinned_limit = 12);
+        let t = snap();
+        assert_eq!((t.pinned_text.as_str(), t.reasons[0].as_str()), ("20", ""), "the typed text kept, the reason gone");
+        key(VK_ESCAPE.0);
+        let t = snap();
+        assert_eq!((t.pinned_text.as_str(), t.reasons[0].as_str()), ("12", ""), "Esc shows the new value with no reason");
+        assert_eq!(APPLIED.with(Cell::get), 0, "nothing was applied");
+    }
+
     /// Review (gemini 5): a refusal never shown, because newer text of the same field took its place, keeps nothing
     /// open: the close applies the newer value and closes.
     fn a_superseded_refusal_does_not_hold_the_close() {

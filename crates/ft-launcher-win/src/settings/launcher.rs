@@ -293,11 +293,16 @@ impl Page {
         self.position
     }
 
-    /// The fields whose values differ between `before` and `now`, and that `keep` does not protect, show `now`; a
-    /// field changed from outside loses its reason (4.3).
+    /// The fields whose values differ between `before` and `now`, and that `keep` does not protect, show `now`. A
+    /// field whose value changed loses its reason (4.3), protected or not: a protected field keeps only its text.
     pub fn refresh(&self, before: &Settings, now: &Settings, keep: impl Fn(LauncherField) -> bool) {
         for f in ALL {
-            if !keep(f) && differs(f, before, now) {
+            if !differs(f, before, now) {
+                continue;
+            }
+            if keep(f) {
+                self.clear_reason(f);
+            } else {
                 self.show(f, now, Reason::Clear);
             }
         }
@@ -306,21 +311,29 @@ impl Page {
     /// Field `f` shows the value in effect, and its reason line does as `reason` says.
     pub fn show(&self, f: LauncherField, now: &Settings, reason: Reason) {
         self.write(f, now);
-        let side = side_of(f);
-        let line = self.reason_line(f);
-        let mut owners = REASON_OF.with(|r| r.get());
         match reason {
             Reason::Say(text) => {
-                owners[side] = Some(f);
-                controls::set_label(line, text);
+                REASON_OF.with(|r| {
+                    let mut owners = r.get();
+                    owners[side_of(f)] = Some(f);
+                    r.set(owners);
+                });
+                controls::set_label(self.reason_line(f), text);
             }
-            Reason::Clear if owners[side] == Some(f) => {
-                owners[side] = None;
-                controls::set_label(line, "");
-            }
-            Reason::Clear | Reason::Keep => {}
+            Reason::Clear => self.clear_reason(f),
+            Reason::Keep => {}
         }
-        REASON_OF.with(|r| r.set(owners));
+    }
+
+    /// Field `f`'s reason line goes blank if it holds `f`'s reason; the field's text is left as it is.
+    fn clear_reason(&self, f: LauncherField) {
+        let side = side_of(f);
+        let mut owners = REASON_OF.with(|r| r.get());
+        if owners[side] == Some(f) {
+            owners[side] = None;
+            REASON_OF.with(|r| r.set(owners));
+            controls::set_label(self.reason_line(f), "");
+        }
     }
 
     /// The line under field `f`'s column that says why its value was refused.

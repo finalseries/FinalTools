@@ -719,7 +719,7 @@ pub fn is_other(hwnd: HWND) -> bool {
 }
 
 /// The values in effect changed (a commit, a hand edit): every field with no typed text and no waiting change shows
-/// them.
+/// them, and every field whose value changed loses its reason, its typed text kept.
 pub fn changed(now: &Current) {
     let Some(w) = slot() else { return };
     let before = SHOWN.with(|s| s.borrow_mut().replace(now.clone()));
@@ -1154,7 +1154,8 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
 }
 
 /// Test builds only: what the window shows, for the state file: its handle, the page, each field as shown, the
-/// reason lines, the DPI and font size, the rectangle of the last DPI command, and whether it is minimized.
+/// reason lines, the DPI and font size, the rectangle of the last DPI command, whether it is minimized, and which of
+/// its controls has the focus (`none` when none of them has it).
 #[cfg(feature = "desktop-tests")]
 pub fn test_lines() -> String {
     let Some(s) = snapshot() else { return String::new() };
@@ -1175,6 +1176,19 @@ pub fn test_lines() -> String {
         out.push_str(&format!("settings_dpi_rect\t{}\t{}\t{}\t{}\n", r.left, r.top, r.right, r.bottom));
     }
     out.push_str(&format!("settings_iconic\t{}\n", s.iconic));
+    // SAFETY: a plain query of this thread's focus.
+    let focus = unsafe { GetFocus() };
+    let named = [
+        (s.pages, "pages"),
+        (s.position_list, "position"),
+        (s.retention_list, "retention"),
+        (s.search_check, "search_apps"),
+        (s.recents_check, "show_recents"),
+        (s.pinned_field, "pinned"),
+        (s.recents_field, "recents"),
+    ];
+    let name = named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n);
+    out.push_str(&format!("settings_focus\t{name}\n"));
     out
 }
 

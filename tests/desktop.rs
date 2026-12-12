@@ -5862,7 +5862,8 @@ mod preferences {
     /// while a window it drives is in front, and reaches the live window through the launcher's test command
     /// (`WM_TEST_SETTINGS`), never through a handle of its own. Every test sets the input retention to 立即清空, so each
     /// summon starts with an empty input at any pace; every wait on the window asks the launcher to write the window's
-    /// controls as they stand now.
+    /// controls as they stand now. Before a test command or a file read that depends on keys sent, the test has seen
+    /// those keys arrive: the text in the field, or the focus where they put it.
     mod settings_window {
         use super::*;
         use ft_launcher_core::persist::decode_settings;
@@ -5934,6 +5935,29 @@ mod preferences {
             m.get(key).map_or("", String::as_str)
         }
 
+        /// The launcher's settings in effect, from its `settings` line.
+        fn in_effect(m: &BTreeMap<String, String>) -> Settings {
+            match decode(Group::Launcher, line(m, "in_effect")) {
+                Ok(Value::Launcher(s)) => s,
+                other => panic!("the launcher's settings line does not decode: {other:?}"),
+            }
+        }
+
+        /// Waits until the settings window reports the focus on control `name` (`settings_focus`).
+        fn focus_on(l: &Launcher, setup: &Setup, name: &str) -> BTreeMap<String, String> {
+            query(l, setup, &format!("the focus on {name}"), |m| line(m, "focus") == name)
+        }
+
+        /// The ids of the pinned named actions the launcher reports, in order (`action` lines of section Pinned).
+        fn pinned_ids(s: &kit::State) -> Vec<&str> {
+            s.actions.iter().filter(|a| a.section == "Pinned").map(|a| a.kind.as_str()).collect()
+        }
+
+        /// This test's launcher's alias prompt, if it shows one.
+        fn own_prompt(l: &Launcher) -> Option<HWND> {
+            windows_of_process(ft_launcher_win::dialogs::PROMPT_CLASS, l.pid()).into_iter().find(|h| is_shown(*h))
+        }
+
         fn live(l: &Launcher) -> Vec<HWND> {
             windows_of_process(CLASS, l.pid())
         }
@@ -5964,11 +5988,13 @@ mod preferences {
             hwnd
         }
 
-        /// From the first control (呼出位置), Tab to 固定区显示数量, which selects its text.
-        fn to_pinned_field() {
+        /// From the first control (呼出位置), Tab to 固定区显示数量, which selects its text; returns once the window
+        /// reports the focus there, so the Tabs have arrived.
+        fn to_pinned_field(l: &Launcher, setup: &Setup) {
             for _ in 0..4 {
                 press(VK_TAB);
             }
+            focus_on(l, setup, "pinned");
         }
 
         fn file_text(setup: &Setup) -> String {
@@ -6008,12 +6034,13 @@ mod preferences {
             let setup = setup("settings-restore");
             let l = setup.start_test_build();
             let hwnd = open_settings(&l, &setup);
-            to_pinned_field();
+            to_pinned_field(&l, &setup);
             assert_eq!(l.command(WM_TEST_SETTINGS, MINIMIZE), 1);
             query(&l, &setup, "minimized", |m| line(m, "iconic") == "true");
             // `summon` brings the desk's editor back first: the minimized window left nothing driven in front.
             assert_eq!(open_settings(&l, &setup), hwnd);
             query(&l, &setup, "restored", |m| line(m, "iconic") == "false");
+            focus_on(&l, &setup, "pinned");
             type_text("3");
             query(&l, &setup, "the key went to 固定区显示数量", |m| line(m, "pinned_text").contains('3'));
             press(VK_ESCAPE);
@@ -6021,6 +6048,8 @@ mod preferences {
             l.quit();
         }
 
+        /// 固定区显示数量 at 3 shows the first three of five pins. The pins are named actions, which the launcher reports
+        /// as `action` lines, not entry rows; each count is read from the view of an empty input.
         #[test]
         fn settings_a_pinned_limit_shows_in_the_launcher() {
             let _one = serial();
@@ -6028,19 +6057,19 @@ mod preferences {
             let setup = setup("settings-pinned");
             setup.write_user_data(&five_pins());
             let l = setup.start_test_build();
-            let before = l.summon();
-            assert_eq!(before.section("Pinned").len(), 5, "five pins show at first: {:?}", before.section("Pinned"));
+            let ids = ["lock", "sleep", "window-info", "screenshot", "color-picker"];
+            l.summon();
+            l.wait("five pins in an empty view", |s| s.text.is_empty() && pinned_ids(s) == ids);
             press(VK_ESCAPE);
             l.wait_hidden("hidden");
             open_settings(&l, &setup);
-            to_pinned_field();
+            to_pinned_field(&l, &setup);
             type_text("3");
             press(VK_RETURN);
             assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.pinned_limit == 3)), "settings.json holds 3: {}", file_text(&setup));
-            query(&l, &setup, "the field shows 3", |m| line(m, "pinned_text") == "3");
-            let s = l.summon();
-            assert!(s.text.is_empty(), "the summon starts with an empty input: {:?}", s.text);
-            assert_eq!(s.section("Pinned").len(), 3, "at most 3 pinned rows: {:?}", s.section("Pinned"));
+            query(&l, &setup, "the field shows 3", |m| line(m, "pinned_text") == "3" && in_effect(m).pinned_limit == 3);
+            l.summon();
+            l.wait("the first three pins in an empty view", |s| s.text.is_empty() && pinned_ids(s) == ids[..3]);
             l.quit();
         }
 
@@ -6057,7 +6086,7 @@ mod preferences {
             open_settings(&l, &setup);
             let bytes = file_text(&setup);
             let in_effect = query(&l, &setup, "the settings in effect", |m| m.contains_key("in_effect"))["in_effect"].clone();
-            to_pinned_field();
+            to_pinned_field(&l, &setup);
             let cases: [(&str, &str); 5] = [
                 ("", "不能为空，请填 1～50 的整数"),
                 ("abc", "「abc」不是整数，请填 1～50 的整数"),
@@ -6085,6 +6114,7 @@ mod preferences {
             l.quit();
         }
 
+        /// REQ-404: typed text is not a change; leaving the field makes it one.
         #[test]
         fn settings_a_number_commits_when_focus_leaves() {
             let _one = serial();
@@ -6092,9 +6122,15 @@ mod preferences {
             let setup = setup("settings-leave");
             let l = setup.start_test_build();
             open_settings(&l, &setup);
-            to_pinned_field();
+            to_pinned_field(&l, &setup);
             type_text("7");
+            let m = query(&l, &setup, "7 typed", |m| line(m, "pinned_text") == "7");
+            assert_eq!(in_effect(&m).pinned_limit, 10, "typing alone applies nothing");
+            assert_eq!(file_settings(&setup).map(|s| s.pinned_limit), Some(10), "typing alone saves nothing");
             press(VK_TAB);
+            query(&l, &setup, "the focus on the next field, 7 in effect", |m| {
+                line(m, "focus") == "recents" && line(m, "pinned_text") == "7" && in_effect(m).pinned_limit == 7
+            });
             assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.pinned_limit == 7)), "Tab committed 7: {}", file_text(&setup));
             l.quit();
         }
@@ -6110,8 +6146,8 @@ mod preferences {
             let l = setup.start_test_build();
             copy_text("settings over seed");
             let hwnd = open_settings(&l, &setup);
-            let s = l.summon();
-            assert!(s.text.is_empty(), "an empty input: one Esc hides it");
+            l.summon();
+            l.wait("an empty input: one Esc hides it", |s| s.text.is_empty());
             press(VK_ESCAPE);
             l.wait_hidden("the input window hid");
             assert!(wait_until(WAIT, || foreground() == hwnd), "Esc gave the foreground back to the settings window");
@@ -6144,18 +6180,25 @@ mod preferences {
             l.wait_hidden("the history hid");
             l.summon();
             let s = l.search("tool");
-            assert_eq!(s.rows.first().map(|r| r.name.as_str()), Some("Tool"), "Tool is the first row: {:?}", s.names());
+            let selected = match &s.pick {
+                Some((list, i)) if list == "row" => s.rows.get(*i).map(|r| r.name.as_str()),
+                _ => None,
+            };
+            assert_eq!(selected, Some("Tool"), "the selected pick is the Tool row: {:?}, {:?}", s.pick, s.names());
             l.choose("添加别名…");
             let mut prompt = HWND::default();
             assert!(
                 wait_until(WAIT, || {
-                    prompt = find(ft_launcher_win::dialogs::PROMPT_CLASS, "添加别名").unwrap_or_default();
+                    prompt = own_prompt(&l).unwrap_or_default();
                     !prompt.is_invalid() && foreground() == prompt
                 }),
-                "the alias prompt"
+                "this launcher's alias prompt in front"
             );
             assert_eq!(l.command(WM_TEST_SETTINGS, FRONT), 1);
-            assert!(wait_until(WAIT, || find(ft_launcher_win::dialogs::PROMPT_CLASS, "添加别名").is_none()), "the prompt was cancelled");
+            assert!(
+                wait_until(WAIT, || !windows_of_process(ft_launcher_win::dialogs::PROMPT_CLASS, l.pid()).contains(&prompt)),
+                "this launcher's prompt was cancelled"
+            );
             l.wait_hidden("the input window hid after the prompt");
             assert!(wait_until(WAIT, || foreground() == hwnd));
             l.quit();
@@ -6176,8 +6219,8 @@ mod preferences {
             chord(VK_MENU, VK_F4);
             assert!(wait_until(WAIT, || live(&l).is_empty()), "Alt+F4 closed the window");
             assert!(l.alive(), "the program runs on");
-            let s = l.summon();
-            assert!(s.text.is_empty(), "an empty input: one Esc hides it");
+            l.summon();
+            l.wait("an empty input: one Esc hides it", |s| s.text.is_empty());
             press(VK_ESCAPE);
             l.wait_hidden("hidden");
             open_settings(&l, &setup);
@@ -6196,8 +6239,9 @@ mod preferences {
             let l = setup.start_test_build();
             let hwnd = open_settings(&l, &setup);
             let bytes = file_text(&setup);
-            to_pinned_field();
+            to_pinned_field(&l, &setup);
             type_text("51");
+            query(&l, &setup, "51 typed", |m| line(m, "pinned_text") == "51");
             assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
             let m = query(&l, &setup, "the reason shown", |m| refusal(m) == "「51」超出范围，请填 1～50 的整数");
             assert_eq!(m["pinned_text"], "10", "the field shows the value in effect");
@@ -6217,7 +6261,7 @@ mod preferences {
             let setup = setup("settings-req406");
             let l = setup.start_test_build();
             open_settings(&l, &setup);
-            to_pinned_field();
+            to_pinned_field(&l, &setup);
             type_text("20");
             query(&l, &setup, "typed", |m| line(m, "pinned_text") == "20");
             let edited = Settings { show_recents: !setup.settings.show_recents, ..setup.settings.clone() };
@@ -6243,15 +6287,27 @@ mod preferences {
             let setup = setup("settings-unusable");
             let l = setup.start_test_build();
             open_settings(&l, &setup);
-            std::fs::write(setup.data.join(SETTINGS_FILE), "这不是设置 {").unwrap();
-            std::thread::sleep(Duration::from_millis(1500));
-            to_pinned_field();
+            // The watcher's record of an unusable launcher settings file: after the time, its line starts so; the other
+            // groups' lines start with their own names.
+            let seen = |l: &Launcher| {
+                let text = l.log_text();
+                text.lines().filter(|t| t.split_once(' ').is_some_and(|(_, r)| r.starts_with("settings file changed but could not be used"))).count()
+            };
+            let before = seen(&l);
+            let bad = "这不是设置 {";
+            std::fs::write(setup.data.join(SETTINGS_FILE), bad).unwrap();
+            assert!(wait_until(WAIT, || seen(&l) > before), "the launcher saw the unusable file\n{}", l.log_text());
+            to_pinned_field(&l, &setup);
             type_text("9");
             press(VK_RETURN);
             let s = l.wait("the kept-file notice", |s| s.notice.as_deref().is_some_and(|n| n.contains("设置文件的内容无法使用")));
             let notice = s.notice.unwrap();
-            assert!(notice.contains("「输入窗」") && notice.contains("settings.json.unreadable-"), "{notice}");
-            assert!(wait_until(WAIT, || kept(&setup.data).iter().any(|n| n.starts_with("settings.json.unreadable-"))), "the file is kept");
+            let names: Vec<String> = kept(&setup.data).into_iter().filter(|n| n.starts_with("settings.json.unreadable-")).collect();
+            assert_eq!(names.len(), 1, "one kept file: {names:?}");
+            assert_eq!(std::fs::read_to_string(setup.data.join(&names[0])).unwrap(), bad, "the kept file holds the bad bytes");
+            assert_eq!(file_settings(&setup).map(|s| s.pinned_limit), Some(9), "settings.json holds the saved replacement: {}", file_text(&setup));
+            let want = ft_prefs_core::notice::kept_notice(ft_prefs_core::groups::Holder::Group(Group::Launcher), &names[0], false, true);
+            assert!(notice.contains(&want), "the notice for a saved replacement: {notice:?}, want {want:?}");
             l.quit();
         }
 
@@ -6291,13 +6347,17 @@ mod preferences {
             let base = private_bytes(&l, &setup);
             let base_objects = gui_objects(&l);
             open_settings(&l, &setup);
-            // From 呼出位置, Tab six times to the page list, then Down through every page.
+            // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
+            // lands on 呼出位置 only once they are handled, so the close comes after them.
             for _ in 0..6 {
                 press(VK_TAB);
             }
+            focus_on(&l, &setup, "pages");
             for _ in 0..ft_launcher_win::settings::PageId::ALL.len() {
                 press(VK_DOWN);
             }
+            press(VK_TAB);
+            focus_on(&l, &setup, "position");
             assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
             assert!(wait_until(WAIT, || live(&l).is_empty()), "closed");
             let t = Instant::now();
@@ -6335,7 +6395,7 @@ mod preferences {
             let mut l = setup.start_test_build();
             open_settings(&l, &setup);
             let bytes = file_text(&setup);
-            to_pinned_field();
+            to_pinned_field(&l, &setup);
             type_text("7");
             query(&l, &setup, "typed", |m| line(m, "pinned_text") == "7");
             let pid = l.pid();
