@@ -20,6 +20,8 @@ pub enum Named {
     ClipboardHistory,
     Screenshot,
     ColorPicker,
+    /// 04-preferences' 退出 (its REQ-407): the one close path of the program.
+    Quit,
     /// 04-preferences' 设置 (its REQ-401 way 1): opens the settings window. Never switched off (its SAFE-401).
     Settings,
 }
@@ -38,7 +40,7 @@ pub struct NamedRow {
 }
 
 /// In the order of [`Named`].
-pub static NAMED: [NamedRow; 11] = [
+pub static NAMED: [NamedRow; 12] = [
     NamedRow {
         action: Named::Lock,
         id: "lock",
@@ -103,6 +105,7 @@ pub static NAMED: [NamedRow; 11] = [
         names: &["取色", "屏幕取色", "Color Picker", "螢幕取色"],
         confirm: false,
     },
+    NamedRow { action: Named::Quit, id: "quit", display: "退出", names: &["退出", "退出 FinalTools", "Quit", "Exit"], confirm: false },
     NamedRow {
         action: Named::Settings,
         id: "settings",
@@ -217,6 +220,7 @@ impl Named {
             | Named::ClipboardHistory
             | Named::Screenshot
             | Named::ColorPicker
+            | Named::Quit
             | Named::Settings => None,
         }
     }

@@ -2,7 +2,8 @@
 
 This document records the design of 04-preferences as it is built, PR by PR. Requirements are named by the ids
 `specs/04-preferences.md` gives them. PR 1 built the settings store; PR 2 adds the settings window, the named action
-设置 that opens it, and the page for 01's settings.
+设置 that opens it, and the page for 01's settings; PR 3 adds the tray icon and its menu, the named action 退出, the
+startup entry and the 常规 page (section 5).
 
 ## 1. The settings window (PR 2)
 
@@ -165,7 +166,7 @@ against `1c`: sample 1 +2,273,280, samples 2 and 3 +212,992 and +192,512, sample
 +2,494,464, +2,498,560 and +2,510,848, each 54 to 64 ms after its first reading. Threads 30 to 33, GDI and USER (17, 18)
 in every cycle, no report retried, no figure unavailable, no cycle without blocks.
 
-Seen in one run only (evidence round 3): `d3d10warp.dll` was absent from every reading taken after a replacement before
+Seen in evidence round 3 and in all four runs of the third gate: `d3d10warp.dll` was absent from every reading taken after a replacement before
 the next frame, and the test lists it as unloaded at sample 4. At sample 4, 13.3 s after the first close and with no
 frame since sample 1's replacement, the private region of about 3.4 MB outside the heaps (3,395,584 bytes after each
 close, at the same base as the baseline's 1,802,240) was gone as well, and the private bytes fell to 5,353,472, below
@@ -194,3 +195,109 @@ the reference plus 1.61 to 2.06 MiB. About 1.45 to 1.50 MiB of that is one priva
 from start (1,802,240 bytes), grows while the settings window is open (9,252,864) and keeps 3,395,584 bytes after every
 close, in every cycle of the runs that recorded it; what owns it is not known. The rest is heap slack, the stacks of new
 pool threads and small heap blocks.
+
+## 5. The tray icon, 退出, autostart and the 常规 page (PR 3)
+
+PR 3 builds the design of `pr3-sketch-v5.md` as the owner approved it on 2026-12-13, every owner question at its first
+option.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The icon | `ft-launcher-win/src/tray.rs`, `tray_icon.rs` | One notification icon (`Shell_NotifyIconW`, version 4, `hWnd` plus `uID` 1, tip `FinalTools`), owned by the input window, added at start when 托盘图标 is on and kept in step with the preference by one rule in `tray.rs` (`sync`, `resync`, `refresh_icon`, `close`), which `tray_sync`, `TaskbarCreated`, a display change and the close path all go through; while the shell has not taken a wanted icon a timer tries again every 5 s, and a failed add is logged at most once a minute. The image is drawn at run time: a rounded tile in the fixed accent with a white F, its mask computed from the alpha, at `SM_CXSMICON` for the primary monitor's DPI (remade when the side differs, a first reveal after a DPI change included); a brand `.ico` replaces it later (the owner's note on Q1). |
+| The menu | `tray.rs`, `dialogs.rs` | Four items: 显示输入窗 (the default), 剪贴板历史, a separator, 设置, 退出. Tracked by `track_menu_entries`, which takes the foreground first and shows no menu when it cannot (D8). Anchored at the icon's rectangle (`Shell_NotifyIconGetRect`), the pointer when that fails. |
+| The click | `tray.rs`, `app.rs` | A left click toggles the input window (REQ-411): the press marks whether the window was shown, the select acts on that mark; a hover never replaces the mark; the keyboard's select acts on the state now. A hide from the tray runs the deactivation path, so the text is kept and the retention stamp moves. A show runs the second start's summon, which asks no gate (REQ-423). |
+| 退出 | `ft-actions-core/src/registry.rs`, `ft-launcher-core/src/session.rs`, `app.rs` | The twelfth named action, id `quit`, names 退出, 退出 FinalTools, Quit, Exit; no Traditional names, no confirm step; it can be switched off like any action. Its route hides, saves and asks the program to end (`Effect::Quit`); nothing is recorded in the recents or the learning. The one close path is `WM_CLOSE` on the input window: the icon is deleted and its remakes destroyed, both hot keys freed, the notice and the window destroyed; then the loop ends as before. |
+| Nested loops | `app.rs` | While a prompt, menu or dialog of ours runs, or the settings window is in its system menu or a move or size loop (`GetGUIThreadInfo`), the tray does nothing and 退出 posts nothing; both log the refusal. Read at `on_tray`'s first line and `request_quit`'s, nowhere else. |
+| Alt+F4 and `SC_CLOSE` | `app.rs` | `SC_CLOSE` on the input window is Esc for the shown mode; other system commands go to `DefWindowProcW`. `WM_CLOSE` to the notice hides it instead of destroying it. |
+| Autostart | `ft-prefs-core/src/startup.rs`, `ft-launcher-win/src/startup.rs`, `src/autostart.rs`, `src/main.rs` | The Run value `FinalTools` with the data `"<exe>" --autostart`, at most 260 characters; the approval value of `StartupApproved\Run` read and never written. The pure crate classifies; the seam `StartupEntry` has two implementations: the registry in a normal build only, behind 03's power wall and its gate, and a file in the data folder in every test build. `--autostart` makes a second start hand over silently. |
+| The 常规 page | `settings/general.rs`, `settings/page.rs`, `settings/mod.rs` | The first page (REQ-403): two switches, 开机启动 with a line under it and 托盘图标. The page shows what the system and the preferences hold, read again on entering the page, on returning to the window and after every click; no copy in `preferences.json`. |
+
+### 5.1 Choices and their reasons
+
+- **No state is borrowed across a shell call.** Whether `Shell_NotifyIconW` lets sent messages into the window
+  procedure while it waits is not stated on its page (opened 2026-12-13, which says only "Sends a message to the
+  taskbar's status area."), and is treated as possible; so is the same for `Shell_NotifyIconGetRect`. The tray lives
+  beside the app state in its own cell, and that cell is never borrowed across a call either: the data a call needs
+  is copied out, the call is made with the cell free, and the outcome is applied after. The registered
+  `TaskbarCreated` id is kept in a plain `Cell`, so the window procedure's test for it borrows nothing. A sync, resync,
+  icon refresh or close asked while a call is in flight (the rectangle query for the menu included) only sets a flag;
+  when the outermost call returns the flags are carried out against the state then: the last 托盘图标 asked and whether
+  the icon is shown, never arguments recorded earlier. A close wins over the rest, still deletes the icon, then
+  destroys the windows, and is terminal: from its first moment every later request is ignored, so its rest runs once.
+  The retry timer is decided once, by the outermost caller after the drain, and not at all after a close; a menu whose
+  owner closed or whose icon went during the rectangle query is not shown. The test state line reads the tray without a
+  panicking borrow. Unit tests replace the shell's two calls with stand-ins that call back into these entry points
+  from inside the call.
+- **One generation for the preferences.** A click on the 常规 page is applied against the values the page showed. The
+  store counts the files it has accepted; a save asks for the generation it read, and a save over a later generation is
+  refused (`SaveRefusal::Stale`). An outside edit of `preferences.json` accepted between the read and the save is
+  applied first and the click merged once more; a second refusal shows 设置已被文件更改，请重试。 and writes nothing.
+  Values that changed before the click (the entry rewritten under the open page) show the same line and write nothing.
+- **The startup entry is read every time it is shown or acted on** (REQ-410): on entering the page, on returning to
+  the window, before and after every click. Nothing is cached, so Task Manager's switch is seen on the next look; a
+  click on values that changed meanwhile writes nothing and shows them as they are now.
+- **Three startup states beyond the switch.** `Absent` (a Run value with no approval twin) shows as enabled; `Unknown`
+  (approval bytes off the observed rule) shows as enabled with 无法识别系统的启动开关状态，按已启用显示。 and logs the
+  bytes in hex, once per distinct value; `NotProvided` (no entry seam handed to the program) shows the switch off with
+  此版本不提供开机启动。. A click on the switch of an entry the system disabled is refused with its note and writes
+  nothing (Q6 a), decided on the entry as read at the click; an entry at another path shows on with its note (Q7 a).
+- **The icon's handles.** The process-life pair (32 px and the small size) is drawn once at the program's start and
+  never destroyed: the settings window class holds it and the shell may hold the small one. A settings window made
+  with no program start (the headless harness) finds no pair and takes the system's shared icons, as in PR 2, so its
+  first open adds no USER object. A remake after a DPI change is retired, and
+  the retired ones are destroyed on the close path after `NIM_DELETE` returned, when the shell holds none of them.
+- **A silent start is still a start.** `--autostart` changes only the hand-over of a second start; notices due at a
+  start (REQ-408's reset report among them) show as at any start (Q8 a).
+- **Tests never reach the machine's registry.** `src/autostart.rs` is compiled only into a normal build; every test
+  build uses the file `startup-entry.json` in the data folder. A scan test in `src/gate.rs` holds every other file of
+  the workspace to naming neither the two key paths nor a registry function that writes, and `src/main.rs` to declaring
+  the writer's module once, under the cfg that keeps it out of every test build. A release proof kept with the plans,
+  outside the repository, checks the import tables and the bytes of the release and the test build, each first proven
+  to be the build it claims to be.
+
+### 5.2 Limits
+
+- **The approval format is observed, not documented.** No Microsoft page documents `StartupApproved\Run`; the rule
+  (12 bytes, tag `02` enabled, `03` disabled, bytes 1 to 3 zero, the rest free) comes from community observation and is
+  stated once, in `ft-prefs-core/src/startup.rs`. A value off the rule is `Unknown`, shown as enabled with its note, and
+  the bytes are logged so the constants can be corrected from the owner's Task Manager check (the hand checks replace
+  probe P5, which the owner cancelled).
+- **The toggle's order of messages.** No page says whether a click on a notification icon deactivates the owner before
+  the forwarded press arrives. If the deactivation comes first, the press marks the window hidden and one click hides
+  and shows; the owner's hand check decides, and Q14 (b) is the fallback. The foreground after a summon from the tray
+  is likewise not granted by any page: the window may be shown and not in front, as 01's fallback.
+- **The tray is inert during our nested loops** (the owner accepted this residual): a left or right click on the icon
+  while a prompt, menu or dialog is open, or while the settings window is in its system menu or being moved or sized,
+  does nothing; 退出 chosen then posts nothing and logs it.
+- **The tests' residuals** (sketch 7.6): the kit's `stop` checks the window handle's process and the child's state in
+  two calls, between which the child can destroy its window while its pid lives on; the one real-key test (Alt+F4)
+  checks the launcher in front after the desk is seen quiet, right before the chord, and the kit's own check before
+  the key then accepts any window the test drives (the desk's editor among them). Both were accepted at PR 2's
+  standard.
+- **Two tests rest on behaviour no Microsoft page states:** that Alt+F4 becomes `SC_CLOSE` on the input window, and
+  that a posted `SC_KEYMENU` opens the settings window's system menu with no key held. Each test prints one
+  `PR3-OPEN-CLAIM` line with what it saw; when the system did not do it, the test passes without the claim (Alt+F4
+  still fails if the program ends), and the claim stays unverified.
+- **The startup entry's value types.** `RegGetValueW`'s page says "If the data type of the value does not meet this
+  criteria, the function fails." So a `FinalTools` Run value that is not `REG_SZ`, or an approval value that is not
+  `REG_BINARY`, reads as 无法读取开机启动状态。; a click on then writes `REG_SZ` over it. Whether `RRF_RT_REG_SZ` alone
+  takes a `REG_EXPAND_SZ` value the page does not say, and nothing in this work probes the registry. With no Run value
+  the approval value is not read. A value that grows between the size query and the read is read again at the size
+  the call returns ("the function returns ERROR_MORE_DATA and stores the required buffer size in the variable pointed
+  to by pcbData"), four times at most.
+- **The scan is a tripwire, with known blind spots** (the owner's accepted residual): a test-only `cfg_attr` path to a
+  module outside the scanned roots, and a writer in a root example, are not seen, and neither launcher binary the
+  release proof reads shows what a separate test harness or example links.
+- **The icon mask's bit order within a byte** (the leftmost pixel in the most significant bit) is not settled by the
+  pages read; it is unverified, and the owner's look check covers the icon.
+- **A summon from the tray and 03's bring-in.** A tray summon reaches 03's bring-in like a second start's, whose moment
+  is `GetMessageTime()`, "the message time for the last message retrieved by the GetMessage function". The icon's
+  callback is "sent" by the system (NOTIFYICONDATAW's page) and the page does not say whether it goes through the
+  queue; if it does not, the time is that of an earlier message, so a copy made after it is not brought in and an
+  older one can look younger by that gap.
+- **A stale icon.** A process the kit kills after 5 s, or a shell that refuses `NIM_DELETE`, leaves an icon that
+  vanishes when hovered (a refused delete is counted as a failure; the icon is taken as gone); a shell that refuses
+  `NIM_ADD` and `NIM_MODIFY` is retried every 5 s while the preference is on.
+- **The seam's quit skips a focus transfer.** 退出 through the test seam with a settings field still focused drops
+  the typed text with one log line; the real menu takes the foreground first, which commits the field. The real menu's
+  outcome is the owner's hand check.

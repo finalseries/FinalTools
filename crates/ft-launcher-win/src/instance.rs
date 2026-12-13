@@ -70,7 +70,17 @@ pub fn mutex_name(data_dir: &Path) -> String {
     format!(r"Local\FinalTools.launcher.{}", tag(data_dir))
 }
 
-pub fn acquire(data_dir: &Path) -> Acquired {
+/// What a second start asks of the first (04-preferences' REQ-410).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handover {
+    /// Bring the input window to the front (REQ-07).
+    Summon,
+    /// A start from the system's startup entry (`--autostart`): the first keeps running, nothing is posted, its window
+    /// is not waited for and no dialog can show.
+    Silent,
+}
+
+pub fn acquire(data_dir: &Path, handover: Handover) -> Acquired {
     let name = HSTRING::from(mutex_name(data_dir));
     // SAFETY: creating or opening a named mutex; the handle is closed by `Instance` or right here.
     unsafe {
@@ -82,6 +92,9 @@ pub fn acquire(data_dir: &Path) -> Acquired {
             return Acquired::First(Instance(handle));
         }
         let _ = CloseHandle(handle);
+        if handover == Handover::Silent {
+            return Acquired::HandedOver;
+        }
         let title = HSTRING::from(window_title(data_dir));
         let class = HSTRING::from(CLASS);
         // The first instance may still be creating its window.

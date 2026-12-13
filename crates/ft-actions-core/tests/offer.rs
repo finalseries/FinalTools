@@ -357,7 +357,7 @@ fn spec_2_8_switched_off_actions_appear_nowhere() {
 #[test]
 fn k25_a_switched_off_named_action_is_not_offered() {
     let all: Vec<Named> = named_actions(&ActionSettings::default()).map(|r| r.action).collect();
-    assert_eq!(all.len(), 11);
+    assert_eq!(all.len(), 12);
     let mut settings = ActionSettings::default();
     settings.disabled.insert(Named::ShutDown.into());
     let left: Vec<Named> = named_actions(&settings).map(|r| r.action).collect();

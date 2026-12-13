@@ -413,6 +413,8 @@ pub enum Effect {
     RegisterHotkey(Hotkey),
     SaveSettings,
     SaveUserData,
+    /// Ask the program to end (04-preferences' REQ-407). The last effect of its step.
+    Quit,
 }
 
 /// The item menu last shown, bound to its entry.
@@ -1150,6 +1152,13 @@ impl Session {
                 self.running.insert(ticket, Running { ran: Ran::Action(Action::Named(n)), query });
                 out.push(Effect::Tool { ticket, tool });
             }
+            // 04-preferences' REQ-407: the focus goes back (REQ-306), the user data is saved, the program ends. Nothing
+            // is recorded: a quit in the recents would quit again on Enter at the next start.
+            Some(Route::Quit) => {
+                self.hide(now, true, out);
+                out.push(Effect::SaveUserData);
+                out.push(Effect::Quit);
+            }
             None => {}
         }
     }
@@ -1562,6 +1571,8 @@ enum Route {
     ClearUsageHistory,
     /// A window of the launcher's own (REQ-334, REQ-335, REQ-337).
     Tool(Tool),
+    /// 04-preferences' 退出 (REQ-407): the program ends.
+    Quit,
 }
 
 /// The confirm step's room on the screen: one place for the rule, so it is easy to change.
@@ -1587,6 +1598,7 @@ fn route(n: Named) -> Option<Route> {
         Named::WindowInfo => Some(Route::Tool(Tool::WindowInfo)),
         Named::ClipboardHistory => Some(Route::Tool(Tool::ClipboardHistory)),
         Named::ColorPicker => Some(Route::Tool(Tool::ColorPicker)),
+        Named::Quit => Some(Route::Quit),
         Named::Settings => Some(Route::Tool(Tool::Settings)),
     }
 }

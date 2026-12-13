@@ -16,7 +16,7 @@ ft-prefs-core = { path = "crates/ft-prefs-core", version = "0.0.0" }
 
 [dependencies.windows]
 version = "0.101"
-features = ["Win32_Foundation", "Win32_Security", "Win32_System_Power", "Win32_System_Shutdown", "Win32_System_Threading"]
+features = ["Win32_Foundation", "Win32_Security", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Shutdown", "Win32_System_Threading"]
 
 [features]
 # Test-only switches of the launcher binary and the desktop tests. Release builds do not enable it.

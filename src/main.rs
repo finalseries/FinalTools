@@ -1,11 +1,14 @@
 //! FinalTools launcher. `--data-dir <folder>` chooses where settings, user data and the log live; the default
-//! is `%LOCALAPPDATA%\FinalTools\launcher`.
+//! is `%LOCALAPPDATA%\FinalTools\launcher`. `--autostart` marks a start from the system's startup entry
+//! (04-preferences' REQ-410): a second start then hands over silently.
 #![windows_subsystem = "windows"]
 
 use std::path::PathBuf;
 
 use ft_launcher_win::app::{run, Options};
 use ft_launcher_win::sources::SourceDirs;
+#[cfg(not(feature = "desktop-tests"))]
+use ft_launcher_win::startup::StartupEntry;
 use ft_launcher_win::storage::default_data_dir;
 
 /// The second layer in front of the power calls; a `desktop-tests` build has no power calls to guard.
@@ -14,12 +17,41 @@ mod gate;
 /// The power calls: in a normal build of the program only, never in a test build (03's power wall).
 #[cfg(all(not(test), not(feature = "desktop-tests")))]
 mod power;
+/// The system's startup entry (04's REQ-410): behind the same wall, so no test build names the registry's writers.
+#[cfg(all(not(test), not(feature = "desktop-tests")))]
+mod autostart;
 
 /// The power calls handed to the launcher: a normal build hands over its own; a test build of this binary has none.
 #[cfg(all(not(test), not(feature = "desktop-tests")))]
 const POWER: Option<fn(ft_launcher_core::session::Power) -> ft_launcher_core::session::ActionOutcome> = Some(power::run);
 #[cfg(all(test, not(feature = "desktop-tests")))]
 const POWER: Option<fn(ft_launcher_core::session::Power) -> ft_launcher_core::session::ActionOutcome> = None;
+
+/// The startup entry handed to the launcher: a normal build hands over the registry's; a test build of this binary
+/// has none (the library's test builds use their fake whatever is handed over).
+#[cfg(all(not(test), not(feature = "desktop-tests")))]
+const STARTUP: Option<&'static dyn StartupEntry> = Some(&autostart::Registry);
+#[cfg(all(test, not(feature = "desktop-tests")))]
+const STARTUP: Option<&'static dyn StartupEntry> = None;
+
+/// What the command line says about the data folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DataDirArg {
+    Given(PathBuf),
+    Absent,
+    /// `--data-dir` with no value, an empty one, or another flag in its place: the process ends with code 5 in every
+    /// build, since every later path would be relative to the working directory.
+    MissingValue,
+}
+
+/// `--data-dir X` is `Given(X)` unless `X` is empty or starts with `--`, which is `MissingValue`; no flag is `Absent`.
+pub(crate) fn data_dir_arg(args: &[String]) -> DataDirArg {
+    let Some(i) = args.iter().position(|a| a == "--data-dir") else { return DataDirArg::Absent };
+    match args.get(i + 1) {
+        Some(v) if !v.is_empty() && !v.starts_with("--") => DataDirArg::Given(PathBuf::from(v)),
+        _ => DataDirArg::MissingValue,
+    }
+}
 
 /// Test builds only: the allocator that counts what Rust code holds, for the memory probe.
 #[cfg(feature = "desktop-tests")]
@@ -39,8 +71,12 @@ impl ft_launcher_core::session::SummonGate for FileGate {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let data_dir = value("--data-dir").map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let (data_dir, data_dir_given) = match data_dir_arg(&args) {
+        DataDirArg::Given(p) => (p, true),
+        DataDirArg::Absent => (default_data_dir(), false),
+        DataDirArg::MissingValue => std::process::exit(5),
+    };
+    let autostart = args.iter().any(|a| a == ft_launcher_win::startup::ARG);
     #[cfg_attr(not(feature = "desktop-tests"), allow(unused_mut))]
     let mut sources = SourceDirs::system();
     #[cfg(feature = "desktop-tests")]
@@ -49,6 +85,7 @@ fn main() {
         // method on the input boxes, a state file for the desktop tests, a gate they control, and smaller work
         // areas.
         use ft_launcher_core::catalog::SourceId;
+        let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
         use ft_launcher_win::sources::Folder;
         for (name, s) in [
             ("--start-menu-user", SourceId::StartMenuUser),
@@ -64,6 +101,8 @@ fn main() {
             sources.packaged = false;
         }
         let mut opts = Options::new(data_dir, sources);
+        opts.autostart = autostart;
+        opts.data_dir_given = data_dir_given;
         opts.detach_input_method = args.iter().any(|a| a == "--no-ime");
         opts.state_file = value("--state-file").map(PathBuf::from);
         // The summon gate refuses while this file exists: the do-not-disturb case of WIN-204 and CW-14.
@@ -78,6 +117,25 @@ fn main() {
         opts
     };
     #[cfg(not(feature = "desktop-tests"))]
-    let opts = Options { power: POWER, ..Options::new(data_dir, sources) };
+    let opts = Options { power: POWER, startup: STARTUP, autostart, data_dir_given, ..Options::new(data_dir, sources) };
     std::process::exit(run(opts));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn data_dir_arg_reads_the_four_cases() {
+        assert_eq!(data_dir_arg(&args(&["--data-dir", r"C:\x\data", "--no-ime"])), DataDirArg::Given(PathBuf::from(r"C:\x\data")));
+        assert_eq!(data_dir_arg(&args(&["--no-ime"])), DataDirArg::Absent);
+        assert_eq!(data_dir_arg(&args(&[])), DataDirArg::Absent);
+        assert_eq!(data_dir_arg(&args(&["--data-dir", "--autostart"])), DataDirArg::MissingValue);
+        assert_eq!(data_dir_arg(&args(&["--data-dir", ""])), DataDirArg::MissingValue);
+        assert_eq!(data_dir_arg(&args(&["--data-dir"])), DataDirArg::MissingValue);
+    }
 }

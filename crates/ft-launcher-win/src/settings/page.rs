@@ -6,19 +6,24 @@ use ft_prefs_core::fields::{LauncherField, LimitField};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
+use super::general::{self, GeneralEdit, GeneralNow};
 use super::launcher::{self, Reason, Said};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageId {
+    /// 04's own general page (REQ-403): 开机启动 and 托盘图标.
+    General,
     Launcher,
 }
 
 impl PageId {
-    /// The page list's order; the first shows when the window opens (REQ-403).
-    pub const ALL: &'static [PageId] = &[PageId::Launcher];
+    /// The page list's order; the first shows when the window opens (REQ-403). The window lists 常规 only when the
+    /// app installed its hooks ([`super::pages_shown`]).
+    pub const ALL: &'static [PageId] = &[PageId::General, PageId::Launcher];
 
     pub fn title(self) -> &'static str {
         match self {
+            PageId::General => "常规",
             PageId::Launcher => "输入窗",
         }
     }
@@ -33,114 +38,150 @@ pub struct Current {
 /// The page shown now: its controls.
 #[derive(Clone, Copy, Debug)]
 pub enum Page {
+    General(general::Page),
     Launcher(launcher::Page),
 }
 
 impl Page {
-    pub fn create(id: PageId, host: HWND, now: &Current) -> Option<Page> {
+    /// `general` is what the 常规 page shows; `None` when the app installed no hooks, and then that page is not made.
+    pub fn create(id: PageId, host: HWND, now: &Current, general: Option<&GeneralNow>) -> Option<Page> {
         match id {
+            PageId::General => general::Page::create(host, general?).map(Page::General),
             PageId::Launcher => launcher::Page::create(host, &now.launcher).map(Page::Launcher),
         }
     }
 
     pub fn id(&self) -> PageId {
         match self {
+            Page::General(_) => PageId::General,
             Page::Launcher(_) => PageId::Launcher,
         }
     }
 
     pub fn all(&self) -> Vec<HWND> {
         match self {
+            Page::General(p) => p.all().to_vec(),
             Page::Launcher(p) => p.all().to_vec(),
         }
     }
 
     pub fn framed(&self) -> Vec<HWND> {
         match self {
+            Page::General(_) => Vec::new(),
             Page::Launcher(p) => p.framed().to_vec(),
         }
     }
 
     pub fn set_font(&self, font: HFONT, dpi: u32) {
         match self {
+            Page::General(p) => p.set_font(font),
             Page::Launcher(p) => p.set_font(font, dpi),
         }
     }
 
     pub fn layout(&self, dpi: u32, width: i32, scroll: i32) -> i32 {
         match self {
+            Page::General(p) => p.layout(dpi, width, scroll),
             Page::Launcher(p) => p.layout(dpi, width, scroll),
         }
     }
 
+    /// What a notification means for the 输入窗 page's waiting changes; nothing from the 常规 page.
     pub fn command(&self, id: u16, code: u32) -> Said {
         match self {
+            Page::General(_) => Said::Nothing,
             Page::Launcher(p) => p.command(id, code),
+        }
+    }
+
+    /// A click on one of the 常规 page's switches; `None` from the 输入窗 page.
+    pub fn general_command(&self, id: u16, code: u32) -> Option<GeneralEdit> {
+        match self {
+            Page::General(p) => p.command(id, code),
+            Page::Launcher(_) => None,
+        }
+    }
+
+    /// The 常规 page shows `now`; the 输入窗 page is left alone.
+    pub fn refresh_general(&self, now: &GeneralNow) {
+        if let Page::General(p) = self {
+            p.refresh(now);
         }
     }
 
     pub fn number_field(&self, hwnd: HWND) -> Option<LimitField> {
         match self {
+            Page::General(_) => None,
             Page::Launcher(p) => p.number_field(hwnd),
         }
     }
 
     pub fn field_control(&self, f: LimitField) -> HWND {
         match self {
+            Page::General(_) => HWND::default(),
             Page::Launcher(p) => p.field_control(f),
         }
     }
 
     pub fn text(&self, f: LimitField) -> String {
         match self {
+            Page::General(_) => String::new(),
             Page::Launcher(p) => p.text(f),
         }
     }
 
     pub fn role(&self, h: HWND) -> launcher::Role {
         match self {
+            Page::General(p) => p.role(h),
             Page::Launcher(p) => p.role(h),
         }
     }
 
     pub fn first_focus(&self) -> HWND {
         match self {
+            Page::General(p) => p.first_focus(),
             Page::Launcher(p) => p.first_focus(),
         }
     }
 
     pub fn refresh(&self, before: &Current, now: &Current, keep: impl Fn(LauncherField) -> bool) {
         match self {
+            Page::General(_) => {}
             Page::Launcher(p) => p.refresh(&before.launcher, &now.launcher, keep),
         }
     }
 
     pub fn show(&self, f: LauncherField, now: &Current, reason: Reason) {
         match self {
+            Page::General(_) => {}
             Page::Launcher(p) => p.show(f, &now.launcher, reason),
         }
     }
 
     pub fn shows_reason(&self, f: LauncherField) -> bool {
         match self {
+            Page::General(_) => false,
             Page::Launcher(p) => p.shows_reason(f),
         }
     }
 
     pub fn control(&self, f: LauncherField) -> HWND {
         match self {
+            Page::General(_) => HWND::default(),
             Page::Launcher(p) => p.control(f),
         }
     }
 
     pub fn reason_line(&self, f: LauncherField) -> HWND {
         match self {
+            Page::General(_) => HWND::default(),
             Page::Launcher(p) => p.reason_line(f),
         }
     }
 
     pub fn destroy(&self) {
         match self {
+            Page::General(p) => p.destroy(),
             Page::Launcher(p) => p.destroy(),
         }
     }

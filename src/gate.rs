@@ -442,6 +442,212 @@ mod tests {
         assert!(std::fs::read_to_string(&manifest).expect("Cargo.toml").contains(feature.as_str()));
     }
 
+    /// 04-preferences' REQ-410 (the sketch's 7.3): a registry function that writes, the Run key's path and the
+    /// approval key's path are named in `src/autostart.rs` only, whatever a file's extension; the `windows`
+    /// feature that declares them is on in three manifests only; and every inclusion by path or by macro names a
+    /// literal on the list of the ones that exist today, so no file is read in under another name. The needles are
+    /// built by concatenation, so this file does not match itself. A tripwire against an accidental second writer,
+    /// not a defence against a concealed one: the release proof covers what reaches the executable.
+    #[test]
+    fn only_autostart_rs_names_a_startup_write() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let own = root.join("src").join(["auto", "start.rs"].concat());
+        let manifest = root.join("Cargo.toml");
+        let prefixes = [
+            "CopyTree",
+            "CreateKey",
+            "DeleteKey",
+            "DeleteTree",
+            "DeleteValue",
+            "LoadAppKey",
+            "LoadKey",
+            "OverridePredefKey",
+            "RenameKey",
+            "ReplaceKey",
+            "RestoreKey",
+            "SaveKey",
+            "SetKey",
+            "SetValue",
+            "UnLoadKey",
+            "DisableReflectionKey",
+            "EnableReflectionKey",
+        ];
+        let writes: Vec<String> = prefixes.iter().map(|p| ["Reg", p].concat()).collect();
+        let run_path = ["currentversion", "\\run"].concat();
+        let approved_path = ["startup", "approved"].concat();
+        let feature = ["Win32_System_", "Registry"].concat();
+        let feature_allowed = [manifest.clone(), root.join("crates/ft-launcher-win/Cargo.toml"), root.join("crates/ft-actions-win/Cargo.toml")];
+        // Each inclusion as it stands today: the file (relative, `/` separators) and the literal it names.
+        let includes_allowed: [(&str, &str); 13] = [
+            ("crates/ft-clip-core/tests/common/mod.rs", "../../../../specs/02-clipboard.md"),
+            ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/02-clipboard.md"),
+            ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/01-launcher.md"),
+            ("crates/ft-clip-core/tests/vectors.rs", "../Cargo.toml"),
+            ("crates/ft-clip-core/tests/window/mod.rs", "../../../../specs/01-launcher.md"),
+            ("crates/ft-clip-win/tests/clip_thread.rs", "../../../specs/02-clipboard.md"),
+            ("crates/ft-clip-win/tests/h_vectors.rs", "../../../docs/02-clipboard/plan.md"),
+            ("crates/ft-clip-win/tests/h_vectors.rs", "h_vectors.rs"),
+            ("crates/ft-launcher-core/tests/common/mod.rs", "../../../../specs/01-launcher.md"),
+            ("crates/ft-clip-win/src/lib.rs", "diag_off.rs"),
+            ("crates/ft-clip-win/tests/h_vectors.rs", "../../ft-clip-core/tests/common/mod.rs"),
+            ("tests/desktop.rs", "desktop/kit.rs"),
+            ("tests/perf.rs", "desktop/kit.rs"),
+        ];
+        let inclusions = inclusion_needles();
+        let mut files = vec![manifest.clone(), root.join("build.rs")];
+        for dir in ["crates", "src", "tests"] {
+            collect_all(&root.join(dir), &mut files);
+        }
+        assert!(files.len() > 150, "the sources are found: {}", files.len());
+        let mut found = Vec::new();
+        for f in &files {
+            let bytes = std::fs::read(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+            let text = String::from_utf8_lossy(&bytes);
+            let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
+            if *f != own {
+                for w in &writes {
+                    if text.contains(w.as_str()) {
+                        found.push(format!("{rel}: {w}"));
+                    }
+                }
+                let folded = text.to_lowercase().replace('/', "\\").replace("\\\\", "\\");
+                for p in [&run_path, &approved_path] {
+                    if folded.contains(p.as_str()) {
+                        found.push(format!("{rel}: {p}"));
+                    }
+                }
+            }
+            if text.contains(feature.as_str()) && !feature_allowed.contains(f) {
+                found.push(format!("{rel}: {feature}"));
+            }
+            found.extend(inclusions_off_list(&rel, &text, &inclusions, &includes_allowed));
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        // The one declaration of the writer's module, under the one cfg that keeps it out of every test build.
+        let main = std::fs::read_to_string(root.join("src/main.rs")).expect("src/main.rs");
+        assert_eq!(writer_declarations(&main), Ok(()), "src/main.rs");
+        // The search finds what it looks for: the one file that may name them does.
+        let own_text = std::fs::read_to_string(&own).expect("src/autostart.rs");
+        for w in ["CreateKey", "SetValue", "DeleteValue"] {
+            assert!(own_text.contains(&["Reg", w].concat()), "{w}");
+        }
+        let folded = own_text.to_lowercase().replace('/', "\\").replace("\\\\", "\\");
+        assert!(folded.contains(run_path.as_str()) && folded.contains(approved_path.as_str()));
+        assert!(std::fs::read_to_string(&manifest).expect("Cargo.toml").contains(feature.as_str()));
+    }
+
+    /// The inclusion forms, lower case and without whitespace: the three macros with each of their three delimiters,
+    /// and the path attribute. Built by concatenation, so this file does not match itself.
+    fn inclusion_needles() -> Vec<String> {
+        let mut out = Vec::new();
+        for name in ["include", "include_str", "include_bytes"] {
+            for open in ["(", "{", "["] {
+                out.push([name, "!", open].concat());
+            }
+        }
+        out.push(["#[", "path="].concat());
+        out
+    }
+
+    /// Each inclusion in `text` (the file at `rel`) whose literal is not on `allowed` for that file.
+    fn inclusions_off_list(rel: &str, text: &str, needles: &[String], allowed: &[(&str, &str)]) -> Vec<String> {
+        let mut found = Vec::new();
+        let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+        for needle in needles {
+            let mut from = 0;
+            while let Some(i) = stripped[from..].find(needle.as_str()) {
+                let start = from + i + needle.len();
+                from = start;
+                let literal = stripped[start..].strip_prefix('"').and_then(|r| r.split('"').next());
+                let ok = literal.is_some_and(|l| allowed.iter().any(|(file, lit)| rel.eq_ignore_ascii_case(file) && l == lit.to_lowercase()));
+                if !ok {
+                    found.push(format!("{rel}: {needle}{}", literal.map_or("<not a literal>".to_string(), |l| format!("{l:?}"))));
+                }
+            }
+        }
+        found
+    }
+
+    /// The cfg the writer's module is declared under today: never in a unit-test build, never in a desktop-tests
+    /// build.
+    const WRITER_CFG: &str = r#"#[cfg(all(not(test), not(feature = "desktop-tests")))]"#;
+
+    /// `main` declares the writer's module exactly once, as `mod autostart;` on its own line, with [`WRITER_CFG`] as
+    /// the nearest line above it that is not a doc comment.
+    fn writer_declarations(main: &str) -> Result<(), String> {
+        let name = ["auto", "start"].concat();
+        let decl = ["mod ", &name, ";"].concat();
+        let stripped: String = main.chars().filter(|c| !c.is_whitespace()).collect();
+        let mentions = stripped.matches(&["mod", &name].concat()).count();
+        if mentions != 1 {
+            return Err(format!("the module is declared {mentions} times"));
+        }
+        let lines: Vec<&str> = main.lines().map(str::trim).collect();
+        let Some(at) = lines.iter().position(|l| *l == decl) else { return Err(format!("no line `{decl}`")) };
+        let above = lines[..at].iter().rev().find(|l| !l.starts_with("///"));
+        match above {
+            Some(&cfg) if cfg == WRITER_CFG => Ok(()),
+            other => Err(format!("the cfg above `{decl}` is {other:?}")),
+        }
+    }
+
+    /// The scan's own forms: each macro with each delimiter, and the path attribute, is found when its literal is
+    /// off the list, and let through when it is on it; a non-literal is always found. The texts are built here, so
+    /// this file holds none of them.
+    #[test]
+    fn the_inclusion_scan_finds_every_form() {
+        let needles = inclusion_needles();
+        let allowed = [("a/b.rs", "kept.rs")];
+        for name in ["include", "include_str", "include_bytes"] {
+            for (open, close) in [("(", ")"), ("{", "}"), ("[", "]")] {
+                let off = format!("let x = {name}! {open} \"other.rs\" {close};");
+                assert_eq!(inclusions_off_list("a/b.rs", &off, &needles, &allowed).len(), 1, "{off}");
+                let on = format!("let x = {name}!{open}\"kept.rs\"{close};");
+                assert!(inclusions_off_list("a/b.rs", &on, &needles, &allowed).is_empty(), "{on}");
+                assert_eq!(inclusions_off_list("c/d.rs", &on, &needles, &allowed).len(), 1, "another file: {on}");
+                let computed = format!("let x = {name}!{open}concat!(\"kept\", \".rs\"){close};");
+                assert_eq!(inclusions_off_list("a/b.rs", &computed, &needles, &allowed).len(), 1, "{computed}");
+            }
+        }
+        let path = format!("#[{} = \"other.rs\"]\nmod m;", "path");
+        assert_eq!(inclusions_off_list("a/b.rs", &path, &needles, &allowed).len(), 1);
+        assert!(inclusions_off_list("a/b.rs", "nothing included here", &needles, &allowed).is_empty());
+    }
+
+    /// The declaration check: today's form passes; a wider cfg, a second declaration, an inline module and a missing
+    /// one fail.
+    #[test]
+    fn the_writer_declaration_check_fails_on_a_change() {
+        let name = ["auto", "start"].concat();
+        let ok = format!("/// doc\n{WRITER_CFG}\nmod {name};\n");
+        assert_eq!(writer_declarations(&ok), Ok(()));
+        let wider = format!("#[cfg(not(feature = \"desktop-tests\"))]\nmod {name};\n");
+        assert!(writer_declarations(&wider).is_err());
+        let none = "#[cfg(test)]\nmod other;\n".to_string();
+        assert!(writer_declarations(&none).is_err());
+        let twice = format!("{ok}#[cfg(test)]\nmod {name};\n");
+        assert!(writer_declarations(&twice).is_err());
+        let inline = format!("{WRITER_CFG}\nmod {name} {{}}\n");
+        assert!(writer_declarations(&inline).is_err());
+        let public = format!("{WRITER_CFG}\npub mod {name};\n");
+        assert!(writer_declarations(&public).is_err());
+    }
+
+    /// Every file under `dir`, whatever its extension, skipping build output.
+    fn collect_all(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "target") {
+                    collect_all(&p, out);
+                }
+            } else {
+                out.push(p);
+            }
+        }
+    }
+
     /// Every `.rs` file and `Cargo.toml` under `dir`, skipping build output.
     fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };

@@ -6,6 +6,7 @@
 //! - [`prefs`]: this module's own settings in `preferences.json` (spec 2.9).
 //! - [`hotkey`]: the form a stored hotkey must have to be registered (REQ-414, REQ-416 ③).
 //! - [`notice`]: the store's notices, and how notices placed close together are held and joined.
+//! - [`startup`]: 开机启动 (REQ-410): the Run value's text, the approval states and the test builds' fake entry.
 //!
 //! A type that holds an ft-common [`Hotkey`](ft_common::summon::Hotkey) derives at most `Clone, Copy, Debug,
 //! PartialEq, Eq`, the derives `Hotkey` itself has:
@@ -26,3 +27,4 @@ pub mod groups;
 pub mod hotkey;
 pub mod notice;
 pub mod prefs;
+pub mod startup;
