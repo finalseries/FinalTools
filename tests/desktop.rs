@@ -5857,4 +5857,1460 @@ mod preferences {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, out).unwrap();
     }
+
+    /// 04-preferences PR 2: the settings window in the real program. Each test starts with the desk, sends keys only
+    /// while a window it drives is in front, and reaches the live window through the launcher's test command
+    /// (`WM_TEST_SETTINGS`), never through a handle of its own. Every test sets the input retention to 立即清空, so each
+    /// summon starts with an empty input at any pace; every wait on the window asks the launcher to write the window's
+    /// controls as they stand now. Before a test command or a file read that depends on keys sent, the test has seen
+    /// those keys arrive: the text in the field, or the focus where they put it.
+    mod settings_window {
+        use super::*;
+        use ft_launcher_core::persist::decode_settings;
+        use ft_launcher_win::app::WM_TEST_SETTINGS;
+        use ft_launcher_win::windows::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, ERROR_SUCCESS, ERROR_TIMEOUT, LPARAM, WPARAM};
+        use ft_launcher_win::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+        use ft_launcher_win::windows::Win32::Graphics::Gdi::GetUpdateRect;
+        use ft_launcher_win::windows::Win32::System::Threading::{GetGuiResources, OpenProcess, GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION};
+        use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DOWN, VK_F4, VK_MENU, VK_TAB};
+        use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetClientRect, IsWindow, SendMessageTimeoutW, SetWindowPos, ShowWindowAsync, GA_ROOT, HWND_TOPMOST, SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_CLOSE,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::io::Write as _;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        const CLASS: &str = ft_launcher_win::settings::CLASS;
+        const FRONT: usize = 1;
+        const MINIMIZE: usize = 2;
+        const CLOSE: usize = 3;
+        const DPI: usize = 4;
+        const QUERY: usize = 5;
+        /// K-431's declared values: the fallback time after closing; the line for the second readings, taken after the
+        /// drawing factory is replaced, above the reference after the query read the same way (4 MiB, the owner's
+        /// ruling after evidence round 3); and the total limit for the first readings.
+        const FALLBACK: Duration = Duration::from_secs(10);
+        const K431_LINE: usize = 4 * 1024 * 1024;
+        const K431_LIMIT: usize = 50 * 1024 * 1024;
+        /// K-431's open and close cycles in one run, the first included.
+        const K431_CYCLES: usize = 5;
+        /// The size of the software rasteriser's per-worker text scratch blocks (`docs/02-clipboard/design.md:211-230`).
+        /// It is the system's implementation, so it only counts blocks for diagnostics and is in no pass condition.
+        const K431_BUCKET: usize = 932_576;
+        /// Where the capture goes: outside the repository, never committed.
+        const CAPTURES: &str = "C:/dev/ft-plans/04-preferences/captures";
+        /// The capture's covering check: a point every this many pixels of the visible bounds, both ways.
+        const GRID: usize = 4;
+        /// Where a failing test's evidence and K-431's memory reports go: outside the repository, never committed.
+        const GATE: &str = "C:/dev/ft-plans/04-preferences/gate-pr2";
+
+        /// The foreground window by class and process (never its title), whether the input window is shown, and each
+        /// settings window of the launcher with its rectangle, DPI and whether it is shown.
+        fn desk_line(launcher: HWND, pid: u32) -> String {
+            let fg = foreground();
+            let image = image_of(pid_of(fg)).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+            let settings: Vec<String> = windows_of_process(CLASS, pid)
+                .into_iter()
+                .map(|w| {
+                    let r = rect_of(w);
+                    // SAFETY: a plain query.
+                    let dpi = unsafe { GetDpiForWindow(w) };
+                    let front = if w == fg { ", in front" } else { "" };
+                    format!("({}, {}, {}, {}) dpi {dpi} shown {}{front}", r.left, r.top, r.right, r.bottom, is_shown(w))
+                })
+                .collect();
+            format!(
+                "foreground: class {:?} process {image}; input window shown {}; settings windows {settings:?}",
+                if fg.is_invalid() { String::new() } else { class_of(fg) },
+                is_shown(launcher)
+            )
+        }
+
+        /// A file under [`GATE`] for this run: `<what>-<time>-<pid>.<ext>`.
+        fn gate_file(what: &str, ext: &str) -> PathBuf {
+            let _ = std::fs::create_dir_all(GATE);
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            Path::new(GATE).join(format!("{what}-{secs}-{}.{ext}", std::process::id()))
+        }
+
+        /// A failing test's evidence. Made after the launcher starts, it drops before the launcher and the data
+        /// folder do; when the test is failing it saves the launcher's log and its last state file under [`GATE`],
+        /// named by the test, and prints and saves the desk as it stands.
+        struct Evidence {
+            name: &'static str,
+            log: PathBuf,
+            state: PathBuf,
+            launcher: HWND,
+            pid: u32,
+        }
+
+        impl Evidence {
+            fn new(name: &'static str, setup: &Setup, l: &Launcher) -> Evidence {
+                EDITOR.store(EDITOR_UNTOUCHED, Ordering::SeqCst);
+                Evidence { name, log: setup.data.join("launcher.log"), state: setup.state_file(), launcher: l.hwnd, pid: l.pid() }
+            }
+        }
+
+        impl Drop for Evidence {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    return;
+                }
+                // The test is unwinding, so nothing here may panic: every write may fail and a failed one is let go,
+                // and each file is tried on its own.
+                let mut err = std::io::stderr();
+                let desk = desk_line(self.launcher, self.pid);
+                let when = match EDITOR.load(Ordering::SeqCst) {
+                    EDITOR_ASIDE => " (taken with the desk's editor hidden, before it came back)",
+                    EDITOR_BACK => " (taken after the desk's editor came back)",
+                    EDITOR_NOT_BACK => " (taken after the desk's editor was asked back; it did not come back)",
+                    _ => "",
+                };
+                let _ = writeln!(err, "{}: at the failure{when}, {desk}", self.name);
+                for (what, from, ext) in [("launcher-log", &self.log, "log"), ("state", &self.state, "txt")] {
+                    let to = gate_file(&format!("{}-{what}", self.name), ext);
+                    let _ = match std::fs::copy(from, &to) {
+                        Ok(_) => writeln!(err, "{}: {what} saved as {}", self.name, to.display()),
+                        Err(e) => writeln!(err, "{}: {what} not saved ({e})", self.name),
+                    };
+                }
+                let to = gate_file(&format!("{}-desk", self.name), "txt");
+                let _ = match std::fs::write(&to, format!("at the failure{when}, {desk}")) {
+                    Ok(()) => writeln!(err, "{}: desk saved as {}", self.name, to.display()),
+                    Err(e) => writeln!(err, "{}: desk not saved ({e})", self.name),
+                };
+            }
+        }
+
+        /// What became of the desk's editor in the capture test, so a failure's desk line says whether it was taken
+        /// before or after the editor came back. Every test resets it when its evidence guard is made; the tests run
+        /// one at a time.
+        static EDITOR: AtomicU8 = AtomicU8::new(EDITOR_UNTOUCHED);
+        const EDITOR_UNTOUCHED: u8 = 0;
+        const EDITOR_ASIDE: u8 = 1;
+        const EDITOR_BACK: u8 = 2;
+        const EDITOR_NOT_BACK: u8 = 3;
+
+        /// A setup whose input window keeps no text across a hide: 设置 leaves `shezhi` in it otherwise, and the next
+        /// summon within the default 30 s would show it.
+        fn setup(name: &str) -> Setup {
+            let mut s = Setup::new(name);
+            s.settings.input_retention = InputRetention::Immediately;
+            s
+        }
+
+        /// The settings window's lines of a complete state file, by key without the `settings_` prefix, and the
+        /// launcher's settings in effect as `in_effect`.
+        fn lines_of(setup: &Setup) -> Option<BTreeMap<String, String>> {
+            let text = std::fs::read_to_string(setup.state_file()).ok()?;
+            if !text.lines().any(|l| l.starts_with("catalog\t")) {
+                return None;
+            }
+            let mut m: BTreeMap<String, String> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("settings_"))
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            if let Some(v) = text.lines().find_map(|l| l.strip_prefix("settings\tlauncher\t")) {
+                m.insert("in_effect".to_string(), v.to_string());
+            }
+            Some(m)
+        }
+
+        /// Asks the launcher to write the settings window's controls as they stand, until they pass `pred`; panics
+        /// with the last ones seen. The launcher writes them once the command is handled, so a change made only
+        /// inside the window is seen without any other event.
+        fn query(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
+            let mut last = None;
+            let ok = wait_until(WAIT, || {
+                assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                last = lines_of(setup);
+                last.as_ref().is_some_and(&pred)
+            });
+            assert!(ok, "{what}: not reached; last settings lines {last:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report());
+            last.unwrap()
+        }
+
+        fn line<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+            m.get(key).map_or("", String::as_str)
+        }
+
+        /// The launcher's settings in effect, from its `settings` line.
+        fn in_effect(m: &BTreeMap<String, String>) -> Settings {
+            match decode(Group::Launcher, line(m, "in_effect")) {
+                Ok(Value::Launcher(s)) => s,
+                other => panic!("the launcher's settings line does not decode: {other:?}"),
+            }
+        }
+
+        /// Waits until the settings window reports the focus on control `name` (`settings_focus`).
+        fn focus_on(l: &Launcher, setup: &Setup, name: &str) -> BTreeMap<String, String> {
+            query(l, setup, &format!("the focus on {name}"), |m| line(m, "focus") == name)
+        }
+
+        /// The ids of the pinned named actions the launcher reports, in order (`action` lines of section Pinned).
+        fn pinned_ids(s: &kit::State) -> Vec<&str> {
+            s.actions.iter().filter(|a| a.section == "Pinned").map(|a| a.kind.as_str()).collect()
+        }
+
+        /// This test's launcher's alias prompt, if it shows one.
+        fn own_prompt(l: &Launcher) -> Option<HWND> {
+            windows_of_process(ft_launcher_win::dialogs::PROMPT_CLASS, l.pid()).into_iter().find(|h| is_shown(*h))
+        }
+
+        fn live(l: &Launcher) -> Vec<HWND> {
+            windows_of_process(CLASS, l.pid())
+        }
+
+        /// The number of pins seeded, all named actions, none of which asks before running.
+        fn five_pins() -> UserData {
+            let ids = ["lock", "sleep", "window-info", "screenshot", "color-picker"];
+            UserData { pinned: ids.iter().map(|id| EntryKey::new(format!("action|{id}"))).collect(), ..UserData::default() }
+        }
+
+        /// Runs 设置 from a summon: the input window hides and the settings window is in front on its first page.
+        fn open_settings(l: &Launcher, setup: &Setup) -> HWND {
+            l.summon();
+            l.search("shezhi");
+            press(VK_RETURN);
+            let mut hwnd = HWND::default();
+            assert!(
+                wait_until(WAIT, || {
+                    hwnd = live(l).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
+                    !hwnd.is_invalid() && foreground() == hwnd && !l.shown()
+                }),
+                "the settings window in front and the input window hidden\n{}\n{}",
+                desk_line(l.hwnd, l.pid()),
+                desk_report()
+            );
+            let lines = query(l, setup, "the settings window's state", |m| m.contains_key("hwnd"));
+            assert_eq!(lines["hwnd"], (hwnd.0 as usize).to_string());
+            assert_eq!(lines["page"], "输入窗");
+            hwnd
+        }
+
+        /// From the first control (呼出位置), Tab to 固定区显示数量, which selects its text; returns once the window
+        /// reports the focus there, so the Tabs have arrived.
+        fn to_pinned_field(l: &Launcher, setup: &Setup) {
+            for _ in 0..4 {
+                press(VK_TAB);
+            }
+            focus_on(l, setup, "pinned");
+        }
+
+        fn file_text(setup: &Setup) -> String {
+            std::fs::read_to_string(setup.data.join(SETTINGS_FILE)).unwrap_or_default()
+        }
+
+        fn file_settings(setup: &Setup) -> Option<Settings> {
+            decode_settings(&file_text(setup)).ok()
+        }
+
+        /// The reason line under 固定区显示数量.
+        fn refusal(m: &BTreeMap<String, String>) -> String {
+            m.get("refusal").and_then(|r| r.split('\t').next()).unwrap_or("").to_string()
+        }
+
+        /// K-401: `shezhi` then Enter opens the window on 输入窗 and hides the input window; a second run brings the
+        /// same window, and there is one.
+        #[test]
+        fn k401_shezhi_opens_settings_and_a_second_run_brings_the_same_window() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("k401");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("k401_shezhi_opens_settings_and_a_second_run_brings_the_same_window", &setup, &l);
+            let first = open_settings(&l, &setup);
+            let second = open_settings(&l, &setup);
+            assert_eq!(first, second, "the same window");
+            assert_eq!(live(&l).len(), 1, "one window of the class");
+            l.quit();
+        }
+
+        /// 1.3: a second run restores the window from minimized, and the focus comes back to the control that had it
+        /// at the minimize: a key typed then goes to 固定区显示数量.
+        #[test]
+        fn settings_a_second_run_restores_it_from_minimized() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-restore");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_a_second_run_restores_it_from_minimized", &setup, &l);
+            let hwnd = open_settings(&l, &setup);
+            to_pinned_field(&l, &setup);
+            assert_eq!(l.command(WM_TEST_SETTINGS, MINIMIZE), 1);
+            query(&l, &setup, "minimized", |m| line(m, "iconic") == "true");
+            // `summon` brings the desk's editor back first: the minimized window left nothing driven in front.
+            assert_eq!(open_settings(&l, &setup), hwnd);
+            query(&l, &setup, "restored", |m| line(m, "iconic") == "false");
+            focus_on(&l, &setup, "pinned");
+            type_text("3");
+            query(&l, &setup, "the key went to 固定区显示数量", |m| line(m, "pinned_text").contains('3'));
+            press(VK_ESCAPE);
+            query(&l, &setup, "Esc put the value in effect back", |m| line(m, "pinned_text") == "10");
+            l.quit();
+        }
+
+        /// 固定区显示数量 at 3 shows the first three of five pins. The pins are named actions, which the launcher reports
+        /// as `action` lines, not entry rows; each count is read from the view of an empty input.
+        #[test]
+        fn settings_a_pinned_limit_shows_in_the_launcher() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-pinned");
+            setup.write_user_data(&five_pins());
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_a_pinned_limit_shows_in_the_launcher", &setup, &l);
+            let ids = ["lock", "sleep", "window-info", "screenshot", "color-picker"];
+            l.summon();
+            l.wait("five pins in an empty view", |s| s.text.is_empty() && pinned_ids(s) == ids);
+            press(VK_ESCAPE);
+            l.wait_hidden("hidden");
+            open_settings(&l, &setup);
+            to_pinned_field(&l, &setup);
+            type_text("3");
+            press(VK_RETURN);
+            assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.pinned_limit == 3)), "settings.json holds 3: {}", file_text(&setup));
+            query(&l, &setup, "the field shows 3", |m| line(m, "pinned_text") == "3" && in_effect(m).pinned_limit == 3);
+            l.summon();
+            l.wait("the first three pins in an empty view", |s| s.text.is_empty() && pinned_ids(s) == ids[..3]);
+            l.quit();
+        }
+
+        /// REQ-405: each refused text, the 17-digit number among them, leaves the field showing the value in effect,
+        /// the file's bytes alone and the launcher's settings unchanged, with its reason beside the field; ` 12 ` is
+        /// saved as 12. Typed, not pasted: the clipboard is not touched.
+        #[test]
+        fn settings_bad_numbers_keep_the_old_value_and_say_why() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-bad");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_bad_numbers_keep_the_old_value_and_say_why", &setup, &l);
+            let old = setup.settings.pinned_limit.to_string();
+            open_settings(&l, &setup);
+            let bytes = file_text(&setup);
+            let in_effect = query(&l, &setup, "the settings in effect", |m| m.contains_key("in_effect"))["in_effect"].clone();
+            to_pinned_field(&l, &setup);
+            let cases: [(&str, &str); 5] = [
+                ("", "不能为空，请填 1～50 的整数"),
+                ("abc", "「abc」不是整数，请填 1～50 的整数"),
+                ("0", "「0」超出范围，请填 1～50 的整数"),
+                ("51", "「51」超出范围，请填 1～50 的整数"),
+                ("00000000000000123", "「0000000000…」超出范围，请填 1～50 的整数"),
+            ];
+            for (typed, why) in cases {
+                // After Tab or a refused Enter the field's text is selected: typing replaces it.
+                if typed.is_empty() {
+                    press(VK_BACK);
+                } else {
+                    type_text(typed);
+                }
+                press(VK_RETURN);
+                let m = query(&l, &setup, &format!("refused {typed:?}"), |m| refusal(m) == why);
+                assert_eq!(m["pinned_text"], old, "{typed:?}: the field shows the value in effect");
+                assert_eq!(m["in_effect"], in_effect, "{typed:?}: the launcher's settings are unchanged");
+                assert_eq!(file_text(&setup), bytes, "{typed:?}: settings.json is unchanged");
+            }
+            type_text(" 12 ");
+            press(VK_RETURN);
+            query(&l, &setup, "12 saved", |m| line(m, "pinned_text") == "12" && refusal(m).is_empty());
+            assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.pinned_limit == 12)));
+            l.quit();
+        }
+
+        /// REQ-404: typed text is not a change; leaving the field makes it one.
+        #[test]
+        fn settings_a_number_commits_when_focus_leaves() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-leave");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_a_number_commits_when_focus_leaves", &setup, &l);
+            open_settings(&l, &setup);
+            to_pinned_field(&l, &setup);
+            type_text("7");
+            let m = query(&l, &setup, "7 typed", |m| line(m, "pinned_text") == "7");
+            assert_eq!(in_effect(&m).pinned_limit, 10, "typing alone applies nothing");
+            assert_eq!(file_settings(&setup).map(|s| s.pinned_limit), Some(10), "typing alone saves nothing");
+            press(VK_TAB);
+            query(&l, &setup, "the focus on the next field, 7 in effect", |m| {
+                line(m, "focus") == "recents" && line(m, "pinned_text") == "7" && in_effect(m).pinned_limit == 7
+            });
+            assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.pinned_limit == 7)), "Tab committed 7: {}", file_text(&setup));
+            l.quit();
+        }
+
+        /// REQ-402: the input window and the history summon over it; Esc gives the foreground back to it (D9: it is
+        /// the origin of those summons).
+        #[test]
+        fn settings_the_input_window_and_history_summon_over_it() {
+            let _one = serial();
+            let _clip = Clipboard::save();
+            let _desk = Desk::new();
+            let setup = setup("settings-over");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_the_input_window_and_history_summon_over_it", &setup, &l);
+            copy_text("settings over seed");
+            let hwnd = open_settings(&l, &setup);
+            l.summon();
+            l.wait("an empty input: one Esc hides it", |s| s.text.is_empty());
+            press(VK_ESCAPE);
+            l.wait_hidden("the input window hid");
+            assert!(wait_until(WAIT, || foreground() == hwnd), "Esc gave the foreground back to the settings window; {}", desk_line(l.hwnd, l.pid()));
+            l.history();
+            press(VK_ESCAPE);
+            l.wait_hidden("the history hid");
+            assert!(wait_until(WAIT, || foreground() == hwnd), "Esc gave the foreground back to the settings window; {}", desk_line(l.hwnd, l.pid()));
+            l.quit();
+        }
+
+        /// Sends a test command to this test's launcher and returns its answer and the milliseconds the send took. The
+        /// send's own status is checked, so a failed or timed-out send fails the test, with its error code and time,
+        /// and is never read as an answer. `what` names the send in that message.
+        fn send_checked(l: &Launcher, msg: u32, wp: usize, what: &str) -> (usize, u128) {
+            // SAFETY: a plain query.
+            let alive = unsafe { IsWindow(Some(l.hwnd)) }.as_bool();
+            assert!(alive && pid_of(l.hwnd) == l.pid(), "not this test's launcher");
+            let mut out = 0usize;
+            let started = Instant::now();
+            // SAFETY: a message to the window of a process this test started, its result written to a local. The last
+            // error is cleared first, as the SendMessageTimeout page asks when the reason for a failure matters.
+            let (sent, code) = unsafe {
+                SetLastError(ERROR_SUCCESS);
+                let sent = SendMessageTimeoutW(l.hwnd, msg, WPARAM(wp), LPARAM(0), SMTO_ABORTIFHUNG, 5_000, Some(&mut out));
+                (sent.0 != 0, GetLastError())
+            };
+            let took = started.elapsed().as_millis();
+            assert!(
+                sent,
+                "{what} failed after {took} ms with error {} ({}); {}",
+                code.0,
+                if code == ERROR_TIMEOUT {
+                    "timed out"
+                } else if code == ERROR_SUCCESS {
+                    "no code: a generic failure"
+                } else {
+                    "the send's own error"
+                },
+                desk_line(l.hwnd, l.pid())
+            );
+            (out, took)
+        }
+
+        /// D9's Front command, sent by the test itself so that a failed send and the launcher's answer are told apart.
+        /// A failed send fails the test, with its error code and the time it took. An answer is printed as it came:
+        /// Front answers what `SetForegroundWindow` returned, or 0 with no settings window, and that call returns 0
+        /// when the window was not brought to the foreground, so nothing leans on a 0 being harmless.
+        fn send_front(l: &Launcher, what: &str) -> isize {
+            let (out, took) = send_checked(l, WM_TEST_SETTINGS, FRONT, &format!("D9 {what}: the Front command's send"));
+            let meaning = if out == 0 { "0: SetForegroundWindow returned false, or there was no settings window" } else { "SetForegroundWindow returned true" };
+            eprintln!(
+                "D9 {what}: the launcher answered the Front command after {took} ms with {out} ({meaning}); settings windows {}; right after it, {}",
+                live(l).len(),
+                desk_line(l.hwnd, l.pid())
+            );
+            out as isize
+        }
+
+        /// How long D9's outcome must still hold after it was first seen whole.
+        const D9_HOLD: Duration = Duration::from_millis(500);
+
+        /// D9's outcome as one observation: the launcher hidden and the settings window in front at the same moment
+        /// (the foreground read on both sides of the visibility read, all three agreeing), and still so [`D9_HOLD`]
+        /// later. The waits before it, one condition at a time, keep their own messages.
+        fn d9_outcome_holds(l: &Launcher, hwnd: HWND, what: &str, front: isize) {
+            let observe = || {
+                let before = foreground() == hwnd;
+                let hidden = !l.shown();
+                let after = foreground() == hwnd;
+                (before && hidden && after, format!("settings window in front before {before}, launcher hidden {hidden}, settings window in front after {after}"))
+            };
+            let (whole, seen) = observe();
+            assert!(whole, "D9 {what}: the launcher hidden and the settings window in front at one moment ({seen}); Front returned {front}; {}", desk_line(l.hwnd, l.pid()));
+            std::thread::sleep(D9_HOLD);
+            let (whole, seen) = observe();
+            assert!(
+                whole,
+                "D9 {what}: both still held {} ms later ({seen}); Front returned {front}; {}",
+                D9_HOLD.as_millis(),
+                desk_line(l.hwnd, l.pid())
+            );
+            eprintln!("D9 {what}: outcome held at one moment and {} ms later; {}", D9_HOLD.as_millis(), desk_line(l.hwnd, l.pid()));
+        }
+
+        /// The Front command over a shown launcher: D9 is judged by its outcome, the launcher hidden and the settings
+        /// window in front, seen together and held. The command's answer is printed, not asserted.
+        fn front_hides(l: &Launcher, hwnd: HWND, what: &str) {
+            let front = send_front(l, &format!("over {what}"));
+            assert!(wait_until(WAIT, || !l.shown()), "{what} hid when the settings window came forward; Front returned {front}; {}", desk_line(l.hwnd, l.pid()));
+            assert!(wait_until(WAIT, || foreground() == hwnd), "the settings window in front; Front returned {front}; {}", desk_line(l.hwnd, l.pid()));
+            d9_outcome_holds(l, hwnd, &format!("over {what}"), front);
+        }
+
+        /// D9: activating the settings window hides the input window, the history and the alias prompt.
+        #[test]
+        fn settings_d9_activating_it_hides_the_input_window_history_and_prompt() {
+            let _one = serial();
+            let _clip = Clipboard::save();
+            let _desk = Desk::new();
+            let setup = setup("settings-d9");
+            let exe = setup.root.0.join("Apps").join("Tool").join("tool.exe");
+            probe_copy(&exe);
+            make_lnk(&setup.start_menu.join("Tool.lnk"), &exe, "", None);
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_d9_activating_it_hides_the_input_window_history_and_prompt", &setup, &l);
+            copy_text("settings d9 seed");
+            let hwnd = open_settings(&l, &setup);
+            l.summon();
+            front_hides(&l, hwnd, "the input window");
+            l.history();
+            front_hides(&l, hwnd, "the history");
+            l.summon();
+            let s = l.search("tool");
+            let selected = match &s.pick {
+                Some((list, i)) if list == "row" => s.rows.get(*i).map(|r| r.name.as_str()),
+                _ => None,
+            };
+            assert_eq!(selected, Some("Tool"), "the selected pick is the Tool row: {:?}, {:?}", s.pick, s.names());
+            l.choose("添加别名…");
+            let mut prompt = HWND::default();
+            assert!(
+                wait_until(WAIT, || {
+                    prompt = own_prompt(&l).unwrap_or_default();
+                    !prompt.is_invalid() && foreground() == prompt
+                }),
+                "this launcher's alias prompt in front"
+            );
+            let front = send_front(&l, "with the prompt");
+            assert!(
+                wait_until(WAIT, || !windows_of_process(ft_launcher_win::dialogs::PROMPT_CLASS, l.pid()).contains(&prompt)),
+                "this launcher's prompt was cancelled; Front returned {front}; {}",
+                desk_line(l.hwnd, l.pid())
+            );
+            assert!(wait_until(WAIT, || !l.shown()), "the input window hid after the prompt; {}", desk_line(l.hwnd, l.pid()));
+            assert!(wait_until(WAIT, || foreground() == hwnd), "the settings window in front; {}", desk_line(l.hwnd, l.pid()));
+            d9_outcome_holds(&l, hwnd, "with the prompt", front);
+            l.quit();
+        }
+
+        /// 1.6 and Q6: Esc does not close; Alt+F4 and the close command end only the window; the program and its
+        /// hotkey stay.
+        #[test]
+        fn settings_esc_alt_f4_and_close_end_only_the_window() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-close");
+            let mut l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_esc_alt_f4_and_close_end_only_the_window", &setup, &l);
+            let hwnd = open_settings(&l, &setup);
+            press(VK_ESCAPE);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(is_shown(hwnd) && foreground() == hwnd, "Esc closes nothing");
+            chord(VK_MENU, VK_F4);
+            assert!(wait_until(WAIT, || live(&l).is_empty()), "Alt+F4 closed the window");
+            assert!(l.alive(), "the program runs on");
+            l.summon();
+            l.wait("an empty input: one Esc hides it", |s| s.text.is_empty());
+            press(VK_ESCAPE);
+            l.wait_hidden("hidden");
+            open_settings(&l, &setup);
+            assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+            assert!(wait_until(WAIT, || live(&l).is_empty()), "the close command closed the window");
+            assert!(l.alive(), "the program runs on");
+            l.summon();
+            l.quit();
+        }
+
+        #[test]
+        fn settings_close_with_a_refused_value_stays_open() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-close-refused");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_close_with_a_refused_value_stays_open", &setup, &l);
+            let hwnd = open_settings(&l, &setup);
+            let bytes = file_text(&setup);
+            to_pinned_field(&l, &setup);
+            type_text("51");
+            query(&l, &setup, "51 typed", |m| line(m, "pinned_text") == "51");
+            assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+            let m = query(&l, &setup, "the reason shown", |m| refusal(m) == "「51」超出范围，请填 1～50 的整数");
+            assert_eq!(m["pinned_text"], "10", "the field shows the value in effect");
+            assert!(is_shown(hwnd), "the window stays open");
+            assert_eq!(file_text(&setup), bytes);
+            assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+            assert!(wait_until(WAIT, || live(&l).is_empty()), "a second close closes");
+            l.quit();
+        }
+
+        /// REQ-406 (5.5 row 1): a hand edit while 固定区显示数量 holds typed text refreshes the other fields and keeps
+        /// the typed text; Enter then commits it over the hand edit.
+        #[test]
+        fn settings_req406_a_hand_edit_while_typing_keeps_the_typed_field() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-req406");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_req406_a_hand_edit_while_typing_keeps_the_typed_field", &setup, &l);
+            open_settings(&l, &setup);
+            to_pinned_field(&l, &setup);
+            type_text("20");
+            query(&l, &setup, "typed", |m| line(m, "pinned_text") == "20");
+            let edited = Settings { show_recents: !setup.settings.show_recents, ..setup.settings.clone() };
+            std::fs::write(setup.data.join(SETTINGS_FILE), encode_settings(&edited)).unwrap();
+            let want = edited.show_recents.to_string();
+            let m = query(&l, &setup, "the hand edit shown", |m| line(m, "show_recents") == want);
+            assert_eq!(m["pinned_text"], "20", "the typed text stays");
+            press(VK_RETURN);
+            assert!(
+                wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.pinned_limit == 20 && s.show_recents == edited.show_recents)),
+                "the commit landed over the hand edit: {}",
+                file_text(&setup)
+            );
+            l.quit();
+        }
+
+        /// 5.5 row 4: a hand edit that makes settings.json unusable; the next commit keeps it under another name and
+        /// says so.
+        #[test]
+        fn settings_an_unusable_file_is_kept_at_the_next_commit() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-unusable");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_an_unusable_file_is_kept_at_the_next_commit", &setup, &l);
+            open_settings(&l, &setup);
+            // The watcher's record of an unusable launcher settings file: after the time, its line starts so; the other
+            // groups' lines start with their own names.
+            let seen = |l: &Launcher| {
+                let text = l.log_text();
+                text.lines().filter(|t| t.split_once(' ').is_some_and(|(_, r)| r.starts_with("settings file changed but could not be used"))).count()
+            };
+            let before = seen(&l);
+            let bad = "这不是设置 {";
+            std::fs::write(setup.data.join(SETTINGS_FILE), bad).unwrap();
+            assert!(wait_until(WAIT, || seen(&l) > before), "the launcher saw the unusable file\n{}", l.log_text());
+            to_pinned_field(&l, &setup);
+            type_text("9");
+            press(VK_RETURN);
+            let s = l.wait("the kept-file notice", |s| s.notice.as_deref().is_some_and(|n| n.contains("设置文件的内容无法使用")));
+            let notice = s.notice.unwrap();
+            let names: Vec<String> = kept(&setup.data).into_iter().filter(|n| n.starts_with("settings.json.unreadable-")).collect();
+            assert_eq!(names.len(), 1, "one kept file: {names:?}");
+            assert_eq!(std::fs::read_to_string(setup.data.join(&names[0])).unwrap(), bad, "the kept file holds the bad bytes");
+            assert_eq!(file_settings(&setup).map(|s| s.pinned_limit), Some(9), "settings.json holds the saved replacement: {}", file_text(&setup));
+            let want = ft_prefs_core::notice::kept_notice(ft_prefs_core::groups::Holder::Group(Group::Launcher), &names[0], false, true);
+            assert!(notice.contains(&want), "the notice for a saved replacement: {notice:?}, want {want:?}");
+            l.quit();
+        }
+
+        /// Replaces the launcher's drawing factory through the test build's command (K-431's seam, which calls 01's own
+        /// `Renderer::release_at_history_hide`): the software rasteriser's per-worker scratch goes with it. A positive
+        /// answer means the factory is a new object afterwards. Fails the test, saying only what is known, when the
+        /// send failed or timed out, when the launcher had no renderer, or when the factory was not replaced. Returns
+        /// the time the launcher reported for the replacement and the send's round trip.
+        fn release_renderer(l: &Launcher, what: &str) -> (Duration, Duration) {
+            use ft_launcher_win::memprobe::{RELEASE_FACTORY_KEPT, RELEASE_NO_RENDERER, WM_RENDERER_RELEASE};
+            let started = Instant::now();
+            let (out, _) = send_checked(l, WM_RENDERER_RELEASE, 0, &format!("K-431 {what}: the drawing factory's replacement command's send"));
+            let round = started.elapsed();
+            let answer = out as isize;
+            assert!(answer != RELEASE_NO_RENDERER, "K-431 {what}: the drawing factory was not replaced: the launcher had no renderer (answer {answer})");
+            assert!(
+                answer != RELEASE_FACTORY_KEPT,
+                "K-431 {what}: the drawing factory was not replaced: it was the same object after the release, the old one kept (answer {answer}; the launcher's log has the renderer's error)"
+            );
+            assert!(answer > 0, "K-431 {what}: the replacement command answered {answer}, an answer it never gives");
+            (Duration::from_micros(answer as u64 - 1), round)
+        }
+
+        /// The test build's memory probe report: heaps, blocks outside them, stacks, images, threads and modules, and
+        /// when the accepted attempt's send began (the reading's time). Each attempt removes the last report, checks
+        /// that it is gone and sends with the send itself checked, so a report there afterwards was written by that
+        /// send: a report that was not rewritten is never read as a new reading. 02's probe answers 1 whether or not
+        /// it wrote, and discards a write's error. Another program briefly holding the file can leave the removal
+        /// pending and the write failing, so a failed step (removal, absence, a missing, unreadable or incomplete
+        /// report) is printed and the attempt repeated, up to four attempts 30 ms apart; then the test fails, naming
+        /// the reading and the last failed step. Why a write failed is not known to the test. A failed send fails at
+        /// once.
+        fn mem_report(l: &Launcher, setup: &Setup, what: &str) -> (String, Instant) {
+            const ATTEMPTS: u32 = 4;
+            const PAUSE: Duration = Duration::from_millis(30);
+            let file = setup.data.join("memprobe.txt");
+            let mut failed = String::new();
+            for attempt in 1..=ATTEMPTS {
+                if attempt > 1 {
+                    eprintln!("K-431 {what}: attempt {} of {ATTEMPTS} for the report failed: {failed}; again in {} ms", attempt - 1, PAUSE.as_millis());
+                    std::thread::sleep(PAUSE);
+                }
+                match std::fs::remove_file(&file) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        failed = format!("the last report could not be removed ({e})");
+                        continue;
+                    }
+                }
+                if file.exists() {
+                    failed = "the last report is still there after its removal".to_string();
+                    continue;
+                }
+                let sent = Instant::now();
+                let (out, _) = send_checked(l, ft_launcher_win::memprobe::WM_MEMPROBE, 0, &format!("K-431 {what}: the memory probe's send"));
+                match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|r| report_whole(&r).map(|()| r)) {
+                    Ok(report) => {
+                        if attempt > 1 {
+                            eprintln!("K-431 {what}: the report of attempt {attempt} accepted; the reading's time is that attempt's");
+                        }
+                        return (report, sent);
+                    }
+                    Err(why) => failed = format!("no new whole report after the probe's send (answer {}): {why}", out as isize),
+                }
+            }
+            panic!("K-431 {what}: no new whole report in {ATTEMPTS} attempts {} ms apart; the last: {failed} (why a write failed is not known to the test)", PAUSE.as_millis())
+        }
+
+        /// Whether a report is whole: it ends with a whole line, starts with the private row, and its last row before
+        /// the module rows is the `mapped` row, which the probe writes after every row the test reads. A report cut
+        /// off between two module rows passes; the module list is a diagnostic only.
+        fn report_whole(report: &str) -> Result<(), String> {
+            if !report.ends_with('\n') {
+                return Err(format!("the report does not end with a whole line ({} bytes)", report.len()));
+            }
+            if !report.starts_with("private ") {
+                return Err("the report's first row is not the private row".to_string());
+            }
+            match report.lines().rev().find(|l| !l.starts_with("module ")) {
+                Some(l) if l.starts_with("mapped ") => Ok(()),
+                Some(l) => Err(format!("the report's last row before the modules is not the mapped row: {l:?}")),
+                None => Err("the report has no mapped row".to_string()),
+            }
+        }
+
+        /// The private bytes of a report (the probe's `private <before> <after>` row; the figure is `after`, read when
+        /// the probe has walked the process), or why they are unavailable. The probe writes 0 when
+        /// `GetProcessMemoryInfo` fails, and a running process always has private bytes, so 0 is unavailable too.
+        fn private_of(report: &str) -> Result<usize, String> {
+            let Some(row) = report.lines().find_map(|l| l.strip_prefix("private ")) else { return Err("the report has no private row".to_string()) };
+            match row.split(' ').nth(1).map(str::parse::<usize>) {
+                Some(Ok(0)) => Err("private 0: the probe could not read the process's memory counters".to_string()),
+                Some(Ok(n)) => Ok(n),
+                _ => Err(format!("the private row is unreadable: {row:?}")),
+            }
+        }
+
+        /// A report in one line: the private bytes, the heaps' committed total, the blocks outside the heaps (their
+        /// total, and those of 1 MB or more, the largest first), the threads' stacks, the images' writable pages,
+        /// threads and modules.
+        fn digest(report: &str) -> String {
+            let field = |l: &str, key: &str| l.split(' ').find_map(|f| f.strip_prefix(key)).and_then(|v| v.parse::<usize>().ok());
+            let rows: Vec<&str> = report.lines().filter(|l| l.starts_with("heap ")).collect();
+            let heaps: Result<usize, String> = if rows.is_empty() {
+                Err("the report lists no heap".to_string())
+            } else {
+                rows.iter().map(|l| field(l, "committed_regions=").ok_or_else(|| format!("a heap row without its committed size: {l:?}"))).sum()
+            };
+            let mut others: Vec<usize> = report.lines().filter_map(|l| l.strip_prefix("other ")).filter_map(|l| l.split(' ').nth(1)?.parse().ok()).collect();
+            others.sort_unstable_by(|a, b| b.cmp(a));
+            let stacks: Vec<usize> = report.lines().filter_map(|l| l.strip_prefix("stack ")).filter_map(|l| l.split(' ').nth(1)?.parse().ok()).collect();
+            let large: Vec<usize> = others.iter().copied().filter(|b| *b >= 1 << 20).collect();
+            let images: usize = report.lines().filter_map(|l| l.strip_prefix("image ")).filter_map(|l| l.split(' ').next()?.parse::<usize>().ok()).sum();
+            let modules = report.lines().filter(|l| l.starts_with("module ")).count();
+            let modules: Result<usize, String> = if modules == 0 { Err("the report lists no module".to_string()) } else { Ok(modules) };
+            format!(
+                "private {}; heaps {}; outside the heaps {} in {} blocks, of 1 MB or more {large:?}; stacks {} in {}; images {images}; threads {}; modules {}",
+                figure(&private_of(report)),
+                figure(&heaps),
+                others.iter().sum::<usize>(),
+                others.len(),
+                stacks.iter().sum::<usize>(),
+                stacks.len(),
+                figure(&threads_of(report)),
+                figure(&modules)
+            )
+        }
+
+        /// The file names of the modules a report lists.
+        fn modules_of(report: &str) -> BTreeSet<String> {
+            report.lines().filter_map(|l| l.strip_prefix("module ")).map(|m| m.rsplit(['\\', '/']).next().unwrap_or(m).to_lowercase()).collect()
+        }
+
+        /// Saves a K-431 report under [`GATE`] and prints its digest. A report that could not be saved is added to
+        /// `unsaved`, with the error, for the summary.
+        fn keep_report(run: &str, label: &str, report: &str, unsaved: &mut Vec<String>) {
+            let to = Path::new(GATE).join(format!("k431-{run}-{label}.txt"));
+            let _ = std::fs::create_dir_all(GATE);
+            let saved = match std::fs::write(&to, report) {
+                Ok(()) => to.display().to_string(),
+                Err(e) => {
+                    unsaved.push(format!("{label} ({e})"));
+                    format!("not saved ({e})")
+                }
+            };
+            eprintln!("K-431 {label}: {}; report {saved}", digest(report));
+        }
+
+        /// A figure as printed: its value, or `unavailable` with the reason the report gives.
+        fn figure<T: std::fmt::Display>(f: &Result<T, String>) -> String {
+            f.as_ref().map_or_else(|why| format!("unavailable ({why})"), ToString::to_string)
+        }
+
+        /// Waits, up to [`WAIT`], until the launcher's window has no update region left, so painting the frame showing
+        /// what the state file reports has begun (`BeginPaint` validates the region before the frame is drawn, so this
+        /// does not prove it was drawn); prints what it saw and fails nothing. The state file is written when an
+        /// event is handled, before the window paints, and records no drawn frame of these lines. `GetUpdateRect`
+        /// reads another thread's window as well (checked on the private station across threads; across processes it
+        /// is not checked).
+        fn frame_drawn(l: &Launcher, what: &str) {
+            let started = Instant::now();
+            // SAFETY: a plain query on the launcher's window; with no rectangle and no erase, nothing is sent to it.
+            let drawn = wait_until(WAIT, || !unsafe { GetUpdateRect(l.hwnd, None, false) }.as_bool());
+            eprintln!(
+                "K-431 {what}: {} after {} ms",
+                if drawn { "no update region left, its painting has begun" } else { "an update region still pending at the bound" },
+                started.elapsed().as_millis()
+            );
+        }
+
+        /// The count and total bytes of a report's heap blocks of one size (`hblock <size> <count> <bytes>`). The
+        /// blocks are counted in the default heap only, so they are known only when the report lists that heap as
+        /// walked; with no row for the size, it then has none. Otherwise the figure is unavailable, and the reason
+        /// quotes the heap's row (`default=1 walked=0`).
+        fn bucket_of(report: &str, size: usize) -> Result<(usize, usize), String> {
+            let default = report.lines().filter(|l| l.starts_with("heap ")).find(|l| l.split(' ').any(|f| f == "default=1"));
+            let Some(default) = default else { return Err("the report lists no default heap".to_string()) };
+            if !default.split(' ').any(|f| f == "walked=1") {
+                let flags: Vec<&str> = default.split(' ').filter(|f| f.starts_with("default=") || f.starts_with("walked=")).collect();
+                return Err(format!("the default heap was not walked: {}", flags.join(" ")));
+            }
+            Ok(report
+                .lines()
+                .filter_map(|l| l.strip_prefix("hblock "))
+                .map(|l| l.split(' ').filter_map(|f| f.parse::<usize>().ok()).collect::<Vec<_>>())
+                .find(|f| f.len() == 3 && f[0] == size)
+                .map_or((0, 0), |f| (f[1], f[2])))
+        }
+
+        /// A report's largest heap block size, with its count and total bytes.
+        fn largest_bucket(report: &str) -> (usize, usize, usize) {
+            report
+                .lines()
+                .filter_map(|l| l.strip_prefix("hblock "))
+                .map(|l| l.split(' ').filter_map(|f| f.parse::<usize>().ok()).collect::<Vec<_>>())
+                .filter(|f| f.len() == 3)
+                .map(|f| (f[0], f[1], f[2]))
+                .max()
+                .unwrap_or_default()
+        }
+
+        /// A report's blocks outside the heaps, by base address.
+        fn others_of(report: &str) -> BTreeMap<String, usize> {
+            report
+                .lines()
+                .filter_map(|l| l.strip_prefix("other "))
+                .filter_map(|l| {
+                    let mut f = l.split(' ');
+                    Some((f.next()?.to_string(), f.next()?.parse().ok()?))
+                })
+                .collect()
+        }
+
+        /// A report's thread count. The probe runs on one of the launcher's threads, so a count of 0 means the
+        /// report's thread list is empty, not that there were none; that, a missing row and an unreadable one make the
+        /// figure unavailable.
+        fn threads_of(report: &str) -> Result<usize, String> {
+            let Some(row) = report.lines().find_map(|l| l.strip_prefix("threads ")) else { return Err("the report has no threads row".to_string()) };
+            match row.parse::<usize>() {
+                Ok(0) => Err("threads 0: the report's thread list is empty".to_string()),
+                Ok(n) => Ok(n),
+                Err(_) => Err(format!("the threads row is unreadable: {row:?}")),
+            }
+        }
+
+        /// The launcher's GDI and USER object counts.
+        fn gui_objects(l: &Launcher) -> (u32, u32) {
+            // SAFETY: a query handle on the launcher's process, closed here.
+            unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, l.pid()).expect("the launcher's process");
+                let counts = (GetGuiResources(h, GR_GDIOBJECTS), GetGuiResources(h, GR_USEROBJECTS));
+                let _ = CloseHandle(h);
+                counts
+            }
+        }
+
+        /// K-431 (section 9): after browsing every page and closing, the private bytes fall back within the declared
+        /// 10 s. Every point is read twice (the owner's ruling after the stopped gate). Each reading is the probe's
+        /// private bytes (the commit charge, `PrivateUsage`), printed and saved. The first reading is the process at
+        /// that time, asserted against 50 MiB only. The second follows after the input window's drawing factory is
+        /// replaced through the test build's command: that lets go of the software rasteriser's per-worker text
+        /// scratch, whose number changes frame by frame with no bound found (`docs/02-clipboard/design.md:211-230`,
+        /// design.md section 4). It is compared with the reference after the query read the same way, at most 4 MiB
+        /// above it.
+        ///
+        /// The reference is taken after the open's own warm-up: the query `shezhi` shown and drawn, cleared, hidden
+        /// as a user would, 6.5 s; in this setup it shows action lines only. Its first reading is checked against
+        /// 50 MiB like every later first reading. The empty baseline before it and the open window (`2-open`) are
+        /// printed only: the baseline was below the reference in every run, and the scenario bounds the window
+        /// once it is closed, not while it is open. Four samples follow the first close, the first at 10 s and then
+        /// about 1.2 s apart; the window is then opened and closed until there have been five cycles, each read as long
+        /// after its close as sample one was. The 10 s fall-back is judged on the first reading's time; the second is
+        /// later by the delay printed per reading, measured from the first report's return to the second's.
+        ///
+        /// What each first reading is: sample 1's and each later cycle's are the process as the close leaves it.
+        /// Samples 2 to 4 follow the previous sample's replacement with no frame between, so their factory is cold and
+        /// holds no scratch; they are labelled so. This order keeps two readings at every point, as ruled: no order
+        /// gives both four untouched samples and four immediate second readings.
+        ///
+        /// Asserted, all collected before the test fails: the limit on the first readings of the reference, the four
+        /// samples and cycles 2 to 5; the line on the second readings of the samples and cycles 2 to 5; GDI and USER
+        /// after every later cycle no higher than after the first. A pass condition whose figure the report did not
+        /// give fails, naming why. A measurement that cannot be made stops the test at once, since nothing after it
+        /// could be compared: a send that failed or timed out, a report that was not rewritten, a replacement that the
+        /// launcher did not confirm. Printed, never compared: the count of the rasteriser's blocks before and after
+        /// each replacement and the time it took; per cycle the private bytes, threads, the region outside the heaps
+        /// that the open grew, GDI and USER; a summary from cycle to cycle. The private bytes, heap total, threads,
+        /// modules and block counts are printed as unavailable, with the reason, where the report does not give them.
+        /// The summary names those of the five cycle records (both readings' private bytes, the first reading's blocks
+        /// and threads) and every report that could not be saved. Every report is saved under [`GATE`]. Each reading
+        /// prints when its report was asked for and when it was back, and each second reading its delay after the
+        /// first's.
+        ///
+        /// A frame after a replacement: the test cannot see pixels. The rasteriser's blocks come only from a frame with
+        /// text, so a later cycle's first reading with none means no evidence that its open drew one after the last
+        /// replacement; that is printed as a warning and named in the summary, never a pass condition. A replacement
+        /// leaves the factory cold: the next summon's first frame makes the rasteriser's state again (02 measured
+        /// about 4 ms more).
+        #[test]
+        fn k431_after_closing_settings_memory_falls_back() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("k431");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("k431_after_closing_settings_memory_falls_back", &setup, &l);
+            let run = {
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                format!("{secs}-{}", std::process::id())
+            };
+            // The reports that could not be saved, for the summary.
+            let mut unsaved: Vec<String> = Vec::new();
+            // Every pass condition that failed, all printed before the test fails.
+            let mut failures: Vec<String> = Vec::new();
+            // The limit, for a first reading, and a pass condition whose figure is unavailable.
+            let over_limit = |now: usize, when: &str| (now > K431_LIMIT).then(|| format!("K-431: {now} bytes {when}, over 50 MiB"));
+            let missing = |why: &str, when: &str, check: &str| format!("K-431: the private bytes {when} are unavailable ({why}); not checked against {check}");
+            l.summon();
+            press(VK_ESCAPE);
+            l.wait_hidden("hidden");
+            std::thread::sleep(Duration::from_millis(6500));
+            let (base_report, _) = mem_report(&l, &setup, "1-baseline");
+            keep_report(&run, "1-baseline", &base_report, &mut unsaved);
+            let base = private_of(&base_report);
+            let base_objects = gui_objects(&l);
+            // SAFETY: a plain query.
+            eprintln!("K-431 the launcher's window DPI {}", unsafe { GetDpiForWindow(l.hwnd) });
+            // The open's warm-up: the query every open through 设置 runs, shown and drawn, then hidden as a user would.
+            // This setup's index is empty, so `shezhi` shows action lines only (设置 and the web searches): no entry
+            // row and no icon request. With text in the input the first Esc only clears it; the second hides. The
+            // retention setting (Immediately) keeps no text for the next summon either way.
+            l.summon();
+            l.search("shezhi");
+            let shown = l.wait("the 设置 action line for shezhi", |s| s.text == "shezhi" && s.actions.iter().any(|a| a.kind == "settings"));
+            eprintln!(
+                "K-431 the query shows lines {:?}: actions {:?}, entry rows {}, index entries {}",
+                shown.lines,
+                shown.actions.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>(),
+                shown.rows.len(),
+                shown.entries
+            );
+            frame_drawn(&l, "the query's frame");
+            press(VK_ESCAPE);
+            l.wait("the query cleared", |s| s.text.is_empty());
+            press(VK_ESCAPE);
+            l.wait_hidden("hidden after the query");
+            let hidden = Instant::now();
+            std::thread::sleep(Duration::from_millis(6500));
+            let (query_report, query_sent) = mem_report(&l, &setup, "1b-after-query");
+            let query_done = hidden.elapsed();
+            eprintln!(
+                "K-431 1b-after-query: report at {} ms after the hide, back at {} ms (the reference, first reading)",
+                query_sent.duration_since(hidden).as_millis(),
+                query_done.as_millis()
+            );
+            keep_report(&run, "1b-after-query", &query_report, &mut unsaved);
+            let after_query = private_of(&query_report);
+            eprintln!("K-431 GDI, USER after the query {:?}", gui_objects(&l));
+            let reference_when = "at 1b-after-query (the reference, first reading)";
+            match &after_query {
+                Ok(now) => failures.extend(over_limit(*now, reference_when)),
+                Err(why) => failures.push(missing(why, reference_when, "50 MiB")),
+            }
+            // The second reading of a point: the drawing factory replaced, then a report, timed when the report is
+            // back, before anything is printed or saved; printed with the rasteriser's blocks before and after (a
+            // diagnostic) and saved under its own label.
+            let released = |label: &str, first: &str, unsaved: &mut Vec<String>| {
+                let (took, round) = release_renderer(&l, label);
+                let (report, _) = mem_report(&l, &setup, label);
+                let done = Instant::now();
+                eprintln!(
+                    "K-431 {label}: the drawing factory replaced in {} us (round trip {} us); diagnostic, not compared: blocks of {K431_BUCKET} bytes {} before, {} after",
+                    took.as_micros(),
+                    round.as_micros(),
+                    figure(&bucket_of(first, K431_BUCKET).map(|b| b.0)),
+                    figure(&bucket_of(&report, K431_BUCKET).map(|b| b.0))
+                );
+                keep_report(&run, label, &report, unsaved);
+                (report, done)
+            };
+            // The line: the reference after the query with its factory replaced the same way, plus 4 MiB.
+            let (reference, reference_done) = released("1c-after-query-released", &query_report, &mut unsaved);
+            let reference_at = reference_done.duration_since(hidden);
+            eprintln!(
+                "K-431 1c-after-query-released: report back at {} ms after the hide, {} ms after the first's",
+                reference_at.as_millis(),
+                reference_at.saturating_sub(query_done).as_millis()
+            );
+            let line_base = private_of(&reference)
+                .unwrap_or_else(|why| panic!("K-431 1c-after-query-released: the reference's private bytes are unavailable ({why}); no second reading could be compared"));
+            eprintln!("K-431 the line: 1c-after-query-released {line_base} + 4 MiB = {}", line_base + K431_LINE);
+            // A difference between two figures, or unavailable when either is.
+            let diff = |now: &Result<usize, String>, then: &Result<usize, String>| match (now, then) {
+                (Ok(a), Ok(b)) => format!("{:+}", *a as i64 - *b as i64),
+                _ => "unavailable".to_string(),
+            };
+            let against = |now: &Result<usize, String>| format!("against 1b-after-query {}, against 1-baseline {}", diff(now, &after_query), diff(now, &base));
+            // A diagnostic, compared with nothing: the change against the reference with the change in the blocks of
+            // K431_BUCKET bytes taken out (their count swings from run to run and cycle to cycle).
+            let query_blocks = bucket_of(&query_report, K431_BUCKET);
+            let without_blocks = |report: &str| {
+                let shown = match (&query_blocks, bucket_of(report, K431_BUCKET), private_of(report), &after_query) {
+                    (Ok((then, _)), Ok((now, _)), Ok(private), Ok(reference)) => {
+                        let blocks = now as i64 - *then as i64;
+                        let rest = private as i64 - *reference as i64 - blocks * K431_BUCKET as i64;
+                        format!("{rest:+} ({blocks:+} blocks)")
+                    }
+                    (Err(why), ..) => format!("unavailable (at 1b-after-query: {why})"),
+                    (_, Err(why), ..) => format!("unavailable ({why})"),
+                    (_, _, Err(why), _) => format!("unavailable ({why})"),
+                    (.., Err(why)) => format!("unavailable (at 1b-after-query: {why})"),
+                };
+                format!("diagnostic, not compared: against 1b-after-query without the blocks of {K431_BUCKET} bytes {shown}")
+            };
+            // The line, for a second reading.
+            let over_line = |now: usize, when: &str| {
+                (now > line_base + K431_LINE)
+                    .then(|| format!("K-431: {now} bytes {when}, factory replaced, more than 4 MiB above 1c-after-query-released {line_base}"))
+            };
+            let second_line = |now: &Result<usize, String>| {
+                format!("private {}; against 1c-after-query-released {}", figure(now), diff(now, &Ok(line_base)))
+            };
+            open_settings(&l, &setup);
+            // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
+            // lands on 呼出位置 only once they are handled, so the close comes after them.
+            for _ in 0..6 {
+                press(VK_TAB);
+            }
+            focus_on(&l, &setup, "pages");
+            for _ in 0..ft_launcher_win::settings::PageId::ALL.len() {
+                press(VK_DOWN);
+            }
+            press(VK_TAB);
+            focus_on(&l, &setup, "position");
+            // Printed only: the open window, which the scenario does not bound.
+            let (open_report, _) = mem_report(&l, &setup, "2-open");
+            keep_report(&run, "2-open", &open_report, &mut unsaved);
+            // The region outside the heaps that the open grew most, followed through every cycle by its base address.
+            let region = {
+                let before = others_of(&query_report);
+                others_of(&open_report)
+                    .into_iter()
+                    .max_by_key(|(base, size)| *size as i64 - before.get(base).copied().unwrap_or(0) as i64)
+                    .map(|(base, _)| base)
+                    .unwrap_or_default()
+            };
+            eprintln!("K-431 the region the open grew: {region}");
+            assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+            assert!(wait_until(WAIT, || live(&l).is_empty()), "closed");
+            let t = Instant::now();
+            std::thread::sleep(FALLBACK);
+            let mut first_at = Duration::ZERO;
+            /// One cycle's figures, for the summary. A figure the report did not give holds the reason.
+            struct Cycle {
+                k: usize,
+                private: Result<usize, String>,
+                /// The private bytes of the second reading, after the factory was replaced.
+                released: Result<usize, String>,
+                blocks: Result<usize, String>,
+                threads: Result<usize, String>,
+                grown: usize,
+                objects: (u32, u32),
+            }
+            let mut cycles: Vec<Cycle> = Vec::new();
+            // The later cycles whose first reading gives no evidence of a text frame after the last replacement.
+            let mut no_frame: Vec<String> = Vec::new();
+            // Prints one cycle's line from figures already read; nothing here touches the disk.
+            let cycle_line = |k: usize, report: &str, objects: (u32, u32), objects_at: Duration, report_at: Duration, report_back: Duration| {
+                let private = private_of(report);
+                let bucket = bucket_of(report, K431_BUCKET);
+                let largest = largest_bucket(report);
+                let threads = threads_of(report);
+                let grown = others_of(report).get(&region).copied().unwrap_or(0);
+                eprintln!(
+                    "K-431 cycle {k}: GDI, USER {objects:?} at {} ms after close {k}; report at {} ms, back at {} ms (first reading, as the close leaves it): private {}; {}; \
+                     blocks of {K431_BUCKET} bytes: {}; largest block size {} x {} ({} bytes); threads {}; region {region} {grown}; {}",
+                    objects_at.as_millis(),
+                    report_at.as_millis(),
+                    report_back.as_millis(),
+                    figure(&private),
+                    against(&private),
+                    bucket.as_ref().map_or_else(|why| format!("unavailable ({why})"), |(n, bytes)| format!("{n} ({bytes} bytes)")),
+                    largest.0,
+                    largest.1,
+                    largest.2,
+                    figure(&threads),
+                    without_blocks(report)
+                );
+                Cycle { k, private, released: Err("not read".to_string()), blocks: bucket.map(|(n, _)| n), threads, grown, objects }
+            };
+            for k in 1..=4 {
+                let sampled = t.elapsed();
+                // Cycle 1's GDI and USER counts at its time, before the report; the later cycles read theirs as long
+                // after their own close.
+                let objects = (k == 1).then(|| {
+                    first_at = sampled;
+                    (gui_objects(&l), sampled)
+                });
+                let (report, sent) = mem_report(&l, &setup, &format!("3-sample{k}"));
+                let first_done = t.elapsed();
+                let report_at = sent.duration_since(t);
+                let state = if k == 1 {
+                    "first reading, as the close leaves it".to_string()
+                } else {
+                    format!("first reading, the factory cold since sample {}'s replacement with no frame between", k - 1)
+                };
+                let now = private_of(&report);
+                eprintln!(
+                    "K-431 sample {k}, {} ms after closing ({state}; report back at {} ms): private {}; {}; {}",
+                    report_at.as_millis(),
+                    first_done.as_millis(),
+                    figure(&now),
+                    against(&now),
+                    without_blocks(&report)
+                );
+                if let Some((objects, objects_at)) = objects {
+                    cycles.push(cycle_line(1, &report, objects, objects_at, report_at, first_done));
+                }
+                keep_report(&run, &format!("3-sample{k}"), &report, &mut unsaved);
+                let when = format!("{} ms after closing (sample {k}, {state})", report_at.as_millis());
+                match &now {
+                    Ok(now) => failures.extend(over_limit(*now, &when)),
+                    Err(why) => failures.push(missing(why, &when, "50 MiB")),
+                }
+                let (second_report, second_done) = released(&format!("3-sample{k}-released"), &report, &mut unsaved);
+                let second_at = second_done.duration_since(t);
+                let second = private_of(&second_report);
+                eprintln!(
+                    "K-431 sample {k}, second reading (factory replaced), report back at {} ms, {} ms after the first's: {}",
+                    second_at.as_millis(),
+                    second_at.saturating_sub(first_done).as_millis(),
+                    second_line(&second)
+                );
+                let when = format!("{} ms after closing (sample {k}, second reading)", second_at.as_millis());
+                match &second {
+                    Ok(now) => failures.extend(over_line(*now, &when)),
+                    Err(why) => failures.push(missing(why, &when, "the line")),
+                }
+                if k == 1 {
+                    cycles[0].released = second;
+                }
+                if k == 4 {
+                    let loaded: Vec<String> = modules_of(&report).difference(&modules_of(&base_report)).cloned().collect();
+                    let unloaded: Vec<String> = modules_of(&base_report).difference(&modules_of(&report)).cloned().collect();
+                    eprintln!("K-431 modules loaded since the baseline {loaded:?}; unloaded {unloaded:?}");
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let first = cycles[0].objects;
+            eprintln!("K-431 GDI, USER: before the first open {base_objects:?}, after the first close {first:?}");
+            for k in 2..=K431_CYCLES {
+                open_settings(&l, &setup);
+                assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                assert!(wait_until(WAIT, || live(&l).is_empty()), "closed in cycle {k}");
+                let tk = Instant::now();
+                // As long after this close as sample one was after the first: GDI and USER at that time, then the
+                // first reading, then the second; each report is saved only after it is timed.
+                std::thread::sleep(first_at.saturating_sub(tk.elapsed()));
+                let objects_at = tk.elapsed();
+                let objects = gui_objects(&l);
+                let (report, sent) = mem_report(&l, &setup, &format!("4-cycle{k}"));
+                let first_done = tk.elapsed();
+                let report_at = sent.duration_since(tk);
+                let cycle = cycle_line(k, &report, objects, objects_at, report_at, first_done);
+                // The evidence that this cycle's open drew a text frame after the last replacement: the blocks come only
+                // from a frame with text. A diagnostic, never a pass condition.
+                match &cycle.blocks {
+                    Ok(0) => {
+                        eprintln!(
+                            "K-431 WARNING (diagnostic, not a pass condition): cycle {k}'s first reading holds no blocks of {K431_BUCKET} bytes: \
+                             no evidence that a text frame was drawn after the last replacement"
+                        );
+                        no_frame.push(format!("cycle {k} (no blocks)"));
+                    }
+                    Err(why) => no_frame.push(format!("cycle {k} (blocks unavailable: {why})")),
+                    Ok(_) => {}
+                }
+                let now = cycle.private.clone();
+                cycles.push(cycle);
+                keep_report(&run, &format!("4-cycle{k}"), &report, &mut unsaved);
+                let when = format!("{} ms after close {k} (cycle {k}, first reading, as the close leaves it)", report_at.as_millis());
+                match &now {
+                    Ok(now) => failures.extend(over_limit(*now, &when)),
+                    Err(why) => failures.push(missing(why, &when, "50 MiB")),
+                }
+                let (second_report, second_done) = released(&format!("4-cycle{k}-released"), &report, &mut unsaved);
+                let second_at = second_done.duration_since(tk);
+                let second = private_of(&second_report);
+                eprintln!(
+                    "K-431 cycle {k}, second reading (factory replaced), report back at {} ms after close {k}, {} ms after the first's: {}",
+                    second_at.as_millis(),
+                    second_at.saturating_sub(first_done).as_millis(),
+                    second_line(&second)
+                );
+                let when = format!("{} ms after close {k} (cycle {k}, second reading)", second_at.as_millis());
+                match &second {
+                    Ok(now) => failures.extend(over_line(*now, &when)),
+                    Err(why) => failures.push(missing(why, &when, "the line")),
+                }
+                if let Some(c) = cycles.last_mut() {
+                    c.released = second;
+                }
+                if objects.0 > first.0 || objects.1 > first.1 {
+                    failures.push(format!("K-431: cycle {k} added objects: {objects:?} against {first:?} after the first"));
+                }
+            }
+            let summary: Vec<String> = cycles
+                .windows(2)
+                .map(|w| {
+                    let (a, b) = (&w[0], &w[1]);
+                    format!(
+                        "cycle {} - {}: private {}, factory replaced {}, blocks of {K431_BUCKET} {}, threads {}, region {:+}, GDI {:+}, USER {:+}",
+                        b.k,
+                        a.k,
+                        diff(&b.private, &a.private),
+                        diff(&b.released, &a.released),
+                        diff(&b.blocks, &a.blocks),
+                        diff(&b.threads, &a.threads),
+                        b.grown as i64 - a.grown as i64,
+                        b.objects.0 as i64 - a.objects.0 as i64,
+                        b.objects.1 as i64 - a.objects.1 as i64
+                    )
+                })
+                .collect();
+            eprintln!("K-431 summary, each cycle against the one before (printed; the line and the limit are asserted per reading above):\n  {}", summary.join("\n  "));
+            let unavailable: Vec<String> = cycles
+                .iter()
+                .flat_map(|c| {
+                    let private = c.private.as_ref().err().map(|why| format!("cycle {} private, first reading ({why})", c.k));
+                    let released = c.released.as_ref().err().map(|why| format!("cycle {} private, second reading ({why})", c.k));
+                    let blocks = c.blocks.as_ref().err().map(|why| format!("cycle {} blocks of {K431_BUCKET} ({why})", c.k));
+                    let threads = c.threads.as_ref().err().map(|why| format!("cycle {} threads ({why})", c.k));
+                    [private, released, blocks, threads].into_iter().flatten()
+                })
+                .collect();
+            let named = |v: &[String]| if v.is_empty() { "none".to_string() } else { v.join("; ") };
+            eprintln!("K-431 figures unavailable: {}", named(&unavailable));
+            eprintln!("K-431 later cycles with no evidence of a text frame after a replacement (diagnostic): {}", named(&no_frame));
+            eprintln!("K-431 reports not saved: {}", named(&unsaved));
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            l.quit();
+        }
+
+        /// Q6: a quit with typed text and the window open ends the program cleanly, saves nothing, and logs the
+        /// field not committed.
+        #[test]
+        fn settings_quit_with_the_window_open_ends_cleanly() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-quit");
+            let mut l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_quit_with_the_window_open_ends_cleanly", &setup, &l);
+            open_settings(&l, &setup);
+            let bytes = file_text(&setup);
+            to_pinned_field(&l, &setup);
+            type_text("7");
+            query(&l, &setup, "typed", |m| line(m, "pinned_text") == "7");
+            let pid = l.pid();
+            l.command(WM_CLOSE, 0);
+            assert_eq!(l.wait_exit(WAIT), Some(0), "the program exits 0");
+            assert!(windows_of_process(CLASS, pid).is_empty(), "no window left");
+            assert_eq!(file_text(&setup), bytes, "settings.json is unchanged");
+            assert!(l.log_text().contains("settings: not committed at close: PinnedLimit"), "{}", l.log_text());
+        }
+
+        /// 1.5: the DPI command applies the suggested rectangle, and the controls hold a font at the new DPI; then back
+        /// again. The machine's monitor may be at 144, so the first change goes to 96 there and to 144 elsewhere.
+        #[test]
+        fn settings_dpi_change_applies_the_suggested_rectangle() {
+            let _one = serial();
+            let _desk = Desk::new();
+            let setup = setup("settings-dpi");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_dpi_change_applies_the_suggested_rectangle", &setup, &l);
+            let hwnd = open_settings(&l, &setup);
+            let m = query(&l, &setup, "the DPI", |m| m.contains_key("dpi"));
+            let from: u32 = m["dpi"].parse().unwrap();
+            let mut last_rect = m.get("dpi_rect").cloned();
+            for to in [if from == 144 { 96 } else { 144 }, from] {
+                assert_eq!(l.command(WM_TEST_SETTINGS, DPI | ((to as usize) << 16)), 1);
+                let m = query(&l, &setup, &format!("DPI {to}"), |m| line(m, "dpi") == to.to_string() && m.get("dpi_rect") != last_rect.as_ref());
+                assert_eq!(m["font_px"], Dpi(to).px(15).to_string(), "the font the controls hold at {to}");
+                let r: Vec<i32> = m["dpi_rect"].split('\t').map(|v| v.parse().unwrap()).collect();
+                let got = rect_of(hwnd);
+                assert_eq!((got.left, got.top, got.right, got.bottom), (r[0], r[1], r[2], r[3]), "at {to}: the window took the suggested rectangle");
+                last_rect = m.get("dpi_rect").cloned();
+            }
+            l.quit();
+        }
+
+        /// The visible bounds of a window: its rectangle without the invisible resize borders `GetWindowRect` may
+        /// include (`DWMWA_EXTENDED_FRAME_BOUNDS`; not adjusted for DPI, and this process is per-monitor aware).
+        fn visible_bounds(hwnd: HWND) -> RECT {
+            let mut r = RECT::default();
+            // SAFETY: a documented attribute read into a local rectangle of its size.
+            unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32) }
+                .expect("the visible bounds");
+            r
+        }
+
+        /// The points of a grid `GRID` pixels apart over `r`, its last column and row included, where the top window is
+        /// not `window`.
+        fn covered_points(window: HWND, r: RECT) -> Vec<(i32, i32)> {
+            let xs: Vec<i32> = (r.left..r.right).step_by(GRID).chain([r.right - 1]).collect();
+            let ys: Vec<i32> = (r.top..r.bottom).step_by(GRID).chain([r.bottom - 1]).collect();
+            let mut covered = Vec::new();
+            for &y in &ys {
+                for &x in &xs {
+                    let at = window_at(x, y);
+                    // SAFETY: a plain query.
+                    let root = if at.is_invalid() { at } else { unsafe { GetAncestor(at, GA_ROOT) } };
+                    if root != window {
+                        covered.push((x, y));
+                    }
+                }
+            }
+            covered
+        }
+
+        /// Fails, saving nothing, when any point of the grid over `r` shows a window other than `window`.
+        fn assert_all_its_own(window: HWND, r: RECT, when: &str) {
+            let covered = covered_points(window, r);
+            assert!(
+                covered.is_empty(),
+                "{when}: {} points of the settings window's visible bounds show another window, the first at {:?} ({}); nothing is saved",
+                covered.len(),
+                covered.first(),
+                covered.first().map_or(String::new(), |p| describe_window(window_at(p.0, p.1)))
+            );
+        }
+
+        /// The desk's editor, which is topmost (`ft-probe editor`), hidden while this lives and shown again where it
+        /// was, topmost, without activation, when it ends: the kit's desk as the kit made it. Both requests are the
+        /// asynchronous forms, posted to the probe's thread, so neither can block the test; each is followed by a
+        /// bounded wait for its effect. The guard exists before the hide, so a failure in that wait still restores.
+        struct EditorAside(HWND);
+
+        impl EditorAside {
+            fn new(editor: HWND) -> EditorAside {
+                let aside = EditorAside(editor);
+                EDITOR.store(EDITOR_ASIDE, Ordering::SeqCst);
+                // SAFETY: hiding the test's own probe window; the request is posted to its thread.
+                let started = unsafe { ShowWindowAsync(editor, SW_HIDE) }.as_bool();
+                assert!(started, "the desk's editor: the hide request was not posted");
+                assert!(wait_until(WAIT, || !is_shown(editor)), "the desk's editor hidden for the capture");
+                aside
+            }
+        }
+
+        impl Drop for EditorAside {
+            fn drop(&mut self) {
+                // SAFETY: showing the test's own probe window again, topmost, without activating it; the editor's
+                // thread is in another process, so SWP_ASYNCWINDOWPOS posts the request there and this does not wait.
+                let asked = unsafe {
+                    SetWindowPos(self.0, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                };
+                let back = wait_until(WAIT, || is_shown(self.0));
+                EDITOR.store(if back { EDITOR_BACK } else { EDITOR_NOT_BACK }, Ordering::SeqCst);
+                if !back {
+                    // Possibly while unwinding: printed, never a panic.
+                    let request = match &asked {
+                        Ok(()) => String::from("was accepted"),
+                        Err(e) => format!("failed ({e})"),
+                    };
+                    let _ = writeln!(std::io::stderr(), "the desk's editor was not shown again within {} ms; the request {request}", WAIT.as_millis());
+                }
+            }
+        }
+
+        /// The settings window's visible bounds, as the screen shows them, saved under the plans folder for the
+        /// owner's look review; never committed. The desk's editor is topmost and may overlap the window, so it is
+        /// set aside for the capture and put back after. Every point of a dense grid over the bounds must be the
+        /// window's, before and after the copy, or nothing is saved.
+        #[test]
+        fn settings_window_capture_is_saved() {
+            let _one = serial();
+            let desk = Desk::new();
+            let setup = setup("settings-capture");
+            let l = setup.start_test_build();
+            let _evidence = Evidence::new("settings_window_capture_is_saved", &setup, &l);
+            let hwnd = open_settings(&l, &setup);
+            let editor_rect = rect_of(desk.editor);
+            let aside = EditorAside::new(desk.editor);
+            assert_eq!(foreground(), hwnd, "the settings window stays in front with the editor aside; {}", desk_line(l.hwnd, l.pid()));
+            std::thread::sleep(Duration::from_millis(300));
+            let r = visible_bounds(hwnd);
+            let outer = rect_of(hwnd);
+            assert!(
+                r.left >= outer.left && r.top >= outer.top && r.right <= outer.right && r.bottom <= outer.bottom,
+                "the visible bounds {r:?} lie in the window's rectangle {outer:?}"
+            );
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let mut client = RECT::default();
+            // SAFETY: a plain query on the launcher's window.
+            unsafe { GetClientRect(hwnd, &mut client) }.expect("the client area");
+            let inner = RECT { left: 12, top: 40, right: (w - 12).max(13), bottom: (h - 12).max(41) };
+            let mut pixels = Vec::new();
+            let painted_now = wait_until(WAIT, || {
+                assert_all_its_own(hwnd, r, "before the capture");
+                pixels = window_pixels(r.left, r.top, w, h);
+                assert_all_its_own(hwnd, r, "after the capture");
+                painted(&pixels, w, inner)
+            });
+            assert!(painted_now, "the settings window was painted");
+            drop(aside);
+            assert!(wait_until(WAIT, || is_shown(desk.editor)), "the desk's editor shown again");
+            let back = rect_of(desk.editor);
+            assert_eq!(
+                (back.left, back.top, back.right, back.bottom),
+                (editor_rect.left, editor_rect.top, editor_rect.right, editor_rect.bottom),
+                "the desk's editor where it was"
+            );
+            assert_eq!(foreground(), hwnd, "the settings window still in front; {}", desk_line(l.hwnd, l.pid()));
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let path = Path::new(CAPTURES).join(format!("settings-window-{secs}-{}.bmp", std::process::id()));
+            save_bmp(&path, w, h, &pixels);
+            println!(
+                "the settings window's visible bounds, {w} x {h} (window {} x {}, client {} x {}), are saved as {}",
+                outer.right - outer.left,
+                outer.bottom - outer.top,
+                client.right,
+                client.bottom,
+                path.display()
+            );
+            l.quit();
+        }
+    }
 }

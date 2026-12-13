@@ -454,6 +454,14 @@ impl Renderer {
         }
     }
 
+    /// Test builds only (04's K-431): the Direct2D factory's identity, its interface pointer as a number, so the
+    /// harness's release can tell whether `release_at_history_hide` really made a new factory. That method makes
+    /// the new one while the old one is still held, so a replacement always shows a different number.
+    #[cfg(feature = "desktop-tests")]
+    pub fn factory_identity(&self) -> usize {
+        self.d2d.as_raw() as usize
+    }
+
     /// The width, in DIP, of a chip's label on one line, as the chip draws it.
     pub fn label_width(&self, text: &str) -> f32 {
         let wide: Vec<u16> = text.encode_utf16().collect();

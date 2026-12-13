@@ -53,19 +53,20 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    GetActiveWindow, GetDoubleClickTime, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_INSERT, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::copy::{EngineSlot, Slot, ThisRun, EXIT_WAIT, RUN_WITHIN, SHOWINGS};
-use crate::dialogs::{ask_alias, ask_clear, modal_open, ours, pick_path, text_of, track_menu};
+use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, text_of, track_menu};
 use crate::front::{classify, Classified, Give, OnSummon, Reads};
 use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::info;
 use crate::picker;
+use crate::settings;
 use crate::tool::Started;
 use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
@@ -105,6 +106,9 @@ const WM_FRONT_READ: u32 = WM_APP + 15;
 /// Front rows are painted and on the screen: `wParam` is their generation, `lParam` which rows. Posted, it is taken
 /// before any input already queued, and its message time is their shown moment (03's K-19).
 const WM_FRONT_SHOWN: u32 = WM_APP + 16;
+/// A deactivation toward this program's settings window, settled once that activation has finished (04's D9):
+/// `wParam` is its number, and only the latest one acts.
+const WM_SETTLE_DEACTIVATION: u32 = WM_APP + 22;
 /// Test builds only: a direct clipboard write saw something; the state file is written again.
 #[cfg(feature = "desktop-tests")]
 const WM_TEST_SEEN: u32 = WM_APP + 0x34;
@@ -114,6 +118,9 @@ pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
 /// Test builds only: a window of FinalTools comes to the front (CW-13); wParam 1 closes it again.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_FRONT: u32 = WM_APP + 0x32;
+/// Test builds only: a command for the live settings window (04-preferences' 10.2); wParam names it.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_SETTINGS: u32 = WM_APP + 0x35;
 /// Test builds only: the next clipboard write of a take fails after the clipboard was emptied (the way CP-17
 /// asks the implementation to give; the clipboard thread's `WriteFault`).
 #[cfg(feature = "desktop-tests")]
@@ -295,6 +302,98 @@ thread_local! {
     static SUPPRESS: Cell<bool> = const { Cell::new(false) };
     /// Set while the launcher itself places the window, so the system's suggested DPI rectangle is ignored.
     static POSITIONING: Cell<bool> = const { Cell::new(false) };
+    /// The deactivation toward the settings window waiting to be settled (04's D9), and the last number given.
+    static SETTLING: Cell<Option<Settling>> = const { Cell::new(None) };
+    static SETTLE_SEQ: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A deactivation toward this program's settings window, put off until that activation has finished (04's D9):
+/// with one input queue the window being deactivated is told first, before the other is active, and hiding it
+/// there makes the system activate yet another window, so the settings window's activation fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settling {
+    /// Its number, the `wParam` of its [`WM_SETTLE_DEACTIVATION`].
+    id: usize,
+    /// The mode that was shown and deactivated.
+    mode: Mode,
+    /// The surface's showings then: a summon since, in either mode, counts one more.
+    showings: u64,
+}
+
+/// What the settling step finds when its message arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettleNow {
+    /// The number the message carries.
+    arrived: usize,
+    /// The deactivation waiting, if any.
+    pending: Option<Settling>,
+    /// The mode shown now; `None` while hidden or once the app state is gone.
+    shown: Option<Mode>,
+    /// The surface's showings now.
+    showings: u64,
+    /// The foreground is one of this program's windows that count as it (the input window included), or the input
+    /// window is active again.
+    ours_in_front: bool,
+    /// A menu, prompt or dialog of the launcher is open.
+    modal: bool,
+}
+
+/// Whether the settling step tells the shown session it was deactivated: only for the latest deactivation, while
+/// the same mode is still shown with no summon since, the input window has not taken the foreground or the
+/// activation back, and no menu, prompt or dialog of the launcher is open.
+fn settle_hides(n: SettleNow) -> bool {
+    n.pending.is_some_and(|p| p.id == n.arrived && n.shown == Some(p.mode) && n.showings == p.showings) && !n.ours_in_front && !n.modal
+}
+
+/// Puts the deactivation of `mode` off until the activation under way has finished (04's D9). If the message
+/// cannot be posted, the deactivation is handled at once, as every other one is, and the log names the error: the
+/// window then hides inside its own deactivation, the order D9 avoids, rather than staying shown and inactive.
+fn defer_deactivation(mode: Mode) {
+    let id = SETTLE_SEQ.with(|n| {
+        let id = n.get().wrapping_add(1);
+        n.set(id);
+        id
+    });
+    let Some(showings) = with(|a| a.showings) else { return };
+    SETTLING.with(|s| s.set(Some(Settling { id, mode, showings })));
+    // SAFETY: posting to our own window.
+    match unsafe { PostMessageW(Some(handles().hwnd), WM_SETTLE_DEACTIVATION, WPARAM(id), LPARAM(0)) } {
+        Ok(()) => trace(|| format!("deactivation {id}: toward the settings window, settled once its activation has finished")),
+        Err(e) => {
+            // Handled at once, inside the deactivation: the order D9 avoids, kept over leaving the window shown.
+            log(&format!("deactivation {id}: toward the settings window, not deferred (post failed, {:#010x}); handled at once", e.code().0));
+            SETTLING.with(|s| s.set(None));
+            deactivated(mode);
+        }
+    }
+}
+
+/// The settling step: the deactivation `arrived` hides only if [`settle_hides`] says so.
+fn settle_deactivation(arrived: usize) {
+    let pending = SETTLING.with(|s| s.get());
+    if pending.is_some_and(|p| p.id == arrived) {
+        SETTLING.with(|s| s.set(None));
+    }
+    let h = handles();
+    // SAFETY: plain queries.
+    let (fg, active) = unsafe { (GetForegroundWindow(), GetActiveWindow()) };
+    let (shown, showings) = with(|a| (a.surface.shown(), a.showings)).unwrap_or((None, 0));
+    let now = SettleNow { arrived, pending, shown, showings, ours_in_front: counts_as_ours(fg) || active == h.hwnd, modal: modal_open() };
+    let hides = settle_hides(now);
+    trace(|| format!("deactivation {arrived}: settled, {}; foreground {}", if hides { "the window hides" } else { "nothing to do" }, describe(fg)));
+    if hides {
+        if let Some(p) = pending {
+            deactivated(p.mode);
+        }
+    }
+}
+
+/// Tells the session of `mode` it was deactivated.
+fn deactivated(mode: Mode) {
+    match mode {
+        Mode::Launcher => dispatch(Event::Deactivated),
+        Mode::History => history_dispatch(clip::Event::Deactivated),
+    }
 }
 
 /// Runs `f` on the app state. The borrow ends when `f` returns; `f` must not call anything that can send a
@@ -558,6 +657,9 @@ pub fn run(opts: Options) -> i32 {
             if guarded("window info keys", || info::pre_translate(&msg)).unwrap_or(false) {
                 continue;
             }
+            if guarded("settings keys", || settings::pre_translate(&msg)).unwrap_or(false) {
+                continue;
+            }
             if guarded("key handling", || pre_translate(&msg)).unwrap_or(false) {
                 continue;
             }
@@ -569,6 +671,7 @@ pub fn run(opts: Options) -> i32 {
     guarded("tools at exit", || {
         picker::finish_exit();
         info::close_exit();
+        settings::close_exit();
     });
     // Dropping the app finishes every pending write and stops its threads: the history's workers first, then the
     // engine. Copy path is refused from here on; a copy already handed to the engine is waited for, at most
@@ -802,7 +905,9 @@ fn action_finished(ticket: u64, outcome: ActionOutcome) {
     if let (ActionOutcome::Failed(_), Some((s, showings, hidden))) = (outcome, found) {
         // SAFETY: a plain query on a window handle.
         let exists = unsafe { IsWindow(Some(s.window)).as_bool() };
-        if gives_focus_back(s.showings, showings, hidden, exists) {
+        // SAFETY: a plain query.
+        let fg = unsafe { GetForegroundWindow() };
+        if gives_focus_back(s.showings, showings, hidden, exists) && !user_moved_to_settings(fg, s.window) {
             // SAFETY: handing the foreground to a window that exists.
             let back = unsafe { SetForegroundWindow(s.window).as_bool() };
             trace(|| format!("action {ticket} failed: {} given the foreground {back}", describe(s.window)));
@@ -817,6 +922,16 @@ fn action_finished(ticket: u64, outcome: ActionOutcome) {
 /// on.
 fn gives_focus_back(started: u64, now: u64, hidden: bool, window_exists: bool) -> bool {
     started == now && hidden && window_exists
+}
+
+/// Whether a late failure keeps the foreground where it is (04-preferences' D9): the settings window is in front and
+/// it is not the window in front at the summon, so the user went there after the action started.
+fn keeps_front(settings_in_front: bool, front_is_origin: bool) -> bool {
+    settings_in_front && !front_is_origin
+}
+
+fn user_moved_to_settings(fg: HWND, origin: HWND) -> bool {
+    keeps_front(settings::is_other(fg), fg == origin)
 }
 
 /// Whether a surface event is a showing; each one cancels the focus restore of the actions started before it.
@@ -844,6 +959,10 @@ fn apply_settings(mut s: ft_launcher_core::settings::Settings) {
     let changed = with(|a| *a.session.settings() != s).unwrap_or(false);
     if changed {
         dispatch(Event::SettingsChanged(s.clone()));
+        // The settings window shows the values in effect, in every field with nothing typed or waiting (REQ-406).
+        if let Some(now) = with(|a| a.session.settings().clone()) {
+            settings::changed(&settings::Current { launcher: now });
+        }
     }
     // The history follows the launcher's 呼出位置 (REQ-257).
     let history = with(|a| {
@@ -1357,7 +1476,7 @@ fn foreground() -> Foreground<HWND> {
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid() {
         Foreground::None
-    } else if ours(fg) {
+    } else if counts_as_ours(fg) {
         Foreground::Ours(fg)
     } else {
         Foreground::Other(fg)
@@ -1612,7 +1731,39 @@ fn run_tool(ticket: u64, tool: Tool) {
                 tool_not_started(ticket, started);
             }
         }
+        // 04-preferences' REQ-401 way 1: the window opens, or the open one comes forward; the start's answer
+        // completes the ticket, as window info's does.
+        Tool::Settings => {
+            let palette = with(|a| a.palette);
+            let started = match palette.and_then(|p| settings::Look::at(h.hwnd, p)) {
+                None => Started::Failed(Failure::Refused),
+                Some(look) => settings::open(
+                    settings::Entry::Action { launcher: h.hwnd },
+                    None,
+                    look,
+                    settings::Hooks { run: settings_run, current: settings_current },
+                    || tool_opened(showing, false),
+                ),
+            };
+            log(&format!("settings: {started:?}"));
+            match started {
+                Started::Up => action_finished(ticket, ActionOutcome::Done),
+                other => tool_not_started(ticket, other),
+            }
+        }
     }
+}
+
+/// The hub of the settings window (04-preferences' 5.1): its waiting changes in order, each over the values in
+/// effect when its turn comes. The link's value is taken before each; a value passes the store's own check before
+/// anything changes; the session's `SaveSettings` is its one save.
+fn settings_run() {
+    settings::run_queue(drain_mailboxes, || with(|a| a.session.settings().clone()), apply_settings);
+}
+
+/// The values the settings window shows.
+fn settings_current() -> Option<settings::Current> {
+    with(|a| settings::Current { launcher: a.session.settings().clone() })
 }
 
 /// Where window info goes: on the launcher's place, at its width, in its palette.
@@ -2140,7 +2291,7 @@ fn after_history_modal() {
     }
     // SAFETY: plain queries and focusing our own control.
     unsafe {
-        if ours(GetForegroundWindow()) {
+        if counts_as_ours(GetForegroundWindow()) {
             let _ = SetFocus(Some(h.edit));
         } else {
             history_dispatch(clip::Event::Deactivated);
@@ -2472,7 +2623,7 @@ fn after_modal() {
     }
     // SAFETY: plain queries and focusing our own control.
     unsafe {
-        if ours(GetForegroundWindow()) {
+        if counts_as_ours(GetForegroundWindow()) {
             let _ = SetFocus(Some(h.edit));
         } else {
             dispatch(Event::Deactivated);
@@ -2641,7 +2792,7 @@ fn tool_failed_text(n: Named, failure: Failure) -> Option<String> {
         (Named::ColorPicker, Failure::ClipboardEmptied) => "复制颜色值没有完成，剪贴板已被清空。".to_string(),
         (Named::ColorPicker, Failure::ClipboardLate) => "复制颜色值没有及时完成，剪贴板可能稍后改变。".to_string(),
         (Named::ColorPicker, Failure::TooLate) => "没有复制颜色值：已超时或已重新呼出。".to_string(),
-        (Named::WindowInfo | Named::ColorPicker, Failure::NoFocus) => {
+        (Named::WindowInfo | Named::ColorPicker | Named::Settings, Failure::NoFocus) => {
             format!("无法打开「{name}」：它的窗口没能取得键盘焦点。请再试一次。")
         }
         _ => return None,
@@ -2706,6 +2857,7 @@ fn named_glyph(n: Named) -> char {
         Named::ClipboardHistory => '\u{E77F}',
         Named::Screenshot => '\u{E722}',
         Named::ColorPicker => '\u{E790}',
+        Named::Settings => '\u{E713}',
     }
 }
 
@@ -2950,9 +3102,13 @@ fn confirm_prompt(n: Named) -> &'static str {
         Named::Restart => "重启：关闭所有程序并重新启动电脑。确定吗？",
         Named::ShutDown => "关机：关闭所有程序并关闭电脑。确定吗？",
         Named::ClearUsageHistory => "清空使用历史：清除最近使用和学到的排序，固定的条目保留。确定吗？",
-        Named::Lock | Named::Sleep | Named::WindowInfo | Named::ClipboardHistory | Named::Screenshot | Named::ColorPicker => {
-            "确定吗？"
-        }
+        Named::Lock
+        | Named::Sleep
+        | Named::WindowInfo
+        | Named::ClipboardHistory
+        | Named::Screenshot
+        | Named::ColorPicker
+        | Named::Settings => "确定吗？",
     }
 }
 
@@ -3284,7 +3440,7 @@ fn on_hotkey(id: i32) {
     let fg = unsafe { GetForegroundWindow() };
     let focused = match mode {
         // The launcher as 01 built it: any window of FinalTools in front.
-        Mode::Launcher => visible && ours(fg),
+        Mode::Launcher => visible && counts_as_ours(fg),
         // The history: the window itself in front. Another window of FinalTools in front leaves it without the
         // focus, so its hotkey brings it back (CW-13).
         Mode::History => shown == Some(Mode::History) && fg == handles().hwnd,
@@ -3434,6 +3590,7 @@ fn refresh_palette() {
             let _ = InvalidateRect(Some(h.hwnd), None, false);
             let _ = InvalidateRect(Some(h.edit), None, true);
         }
+        settings::palette_changed(palette);
     }
 }
 
@@ -3456,6 +3613,35 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 crate::memprobe::write(&dir.join("memprobe.txt"));
             }
             Some(LRESULT(1))
+        }
+        // Test builds only (04's K-431): the drawing factory replaced through 01's own release, as at a hide from
+        // the history mode; the next paint makes the target and the rasteriser's state again. The factory's identity
+        // before and after tells a replacement from a kept factory, which the release only logs.
+        #[cfg(feature = "desktop-tests")]
+        crate::memprobe::WM_RENDERER_RELEASE => {
+            let outcome = with(|a| {
+                a.renderer.as_mut().map(|r| {
+                    let before = r.factory_identity();
+                    let started = Instant::now();
+                    r.release_at_history_hide();
+                    (started.elapsed(), r.factory_identity() != before)
+                })
+            })
+            .flatten();
+            match outcome {
+                Some((d, true)) => {
+                    log(&format!("test: WM_RENDERER_RELEASE, the drawing factory replaced in {} us", d.as_micros()));
+                    Some(LRESULT(1 + d.as_micros().min(isize::MAX as u128 - 1) as isize))
+                }
+                Some((d, false)) => {
+                    log(&format!("test: WM_RENDERER_RELEASE, the drawing factory not replaced, the old one kept ({} us)", d.as_micros()));
+                    Some(LRESULT(crate::memprobe::RELEASE_FACTORY_KEPT))
+                }
+                None => {
+                    log("test: WM_RENDERER_RELEASE, no renderer to release");
+                    Some(LRESULT(crate::memprobe::RELEASE_NO_RENDERER))
+                }
+            }
         }
         WM_HOTKEY => {
             on_hotkey(wp.0 as i32);
@@ -3481,12 +3667,27 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if inactive {
                 trace(|| format!("deactivated: to {}", describe(other)));
             }
-            if inactive && !modal_open() && !ours(other) {
+            if inactive && !modal_open() && !counts_as_ours(other) {
+                // Toward this program's settings window, once it is up, the hide waits until that activation has
+                // finished (04's D9); every other deactivation is handled here, as before.
+                let toward_settings = crate::settings::is_other(other);
                 if !history_shown() {
-                    dispatch(Event::Deactivated);
+                    if toward_settings {
+                        defer_deactivation(Mode::Launcher);
+                    } else {
+                        dispatch(Event::Deactivated);
+                    }
                 } else if !with(|a| std::mem::take(&mut a.history.hold)).unwrap_or(false) {
-                    history_dispatch(clip::Event::Deactivated);
+                    if toward_settings {
+                        defer_deactivation(Mode::History);
+                    } else {
+                        history_dispatch(clip::Event::Deactivated);
+                    }
                 }
+            }
+            if !inactive {
+                // The input window is active again: a deactivation waiting to be settled has nothing left to do.
+                SETTLING.with(|s| s.set(None));
             }
             None
         }
@@ -3721,6 +3922,14 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(1))
         }
         #[cfg(feature = "desktop-tests")]
+        WM_TEST_SETTINGS => {
+            // The state is written once the command returns, from the controls as they stand then: a change made
+            // only inside the settings window reaches the file through no other event.
+            let done = settings::test_command(settings::TestCommand::from_wparam(wp.0));
+            write_test_state();
+            Some(LRESULT(done))
+        }
+        #[cfg(feature = "desktop-tests")]
         WM_TEST_WRITE_FAULT => {
             with(|a| a.write_fault.fail_next_at(0));
             Some(LRESULT(1))
@@ -3729,6 +3938,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // SAFETY: plain query; the time of the message being handled.
             let at = unsafe { GetMessageTime() } as u32;
             dispatch(Event::StepShown { step: wp.0 as u64, at });
+            Some(LRESULT(0))
+        }
+        WM_SETTLE_DEACTIVATION => {
+            settle_deactivation(wp.0);
             Some(LRESULT(0))
         }
         WM_FRONT_SHOWN => {
@@ -4026,6 +4239,7 @@ fn write_test_state() {
         }
         // 03's tools: window info's values while it is up, and the pick's phase.
         out.push_str(&info::test_lines());
+        out.push_str(&settings::test_lines());
         if let Some(phase) = picker::test_phase() {
             out.push_str(&format!("picker\t{phase}\n"));
         }
@@ -4086,6 +4300,46 @@ fn write_test_state() {}
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// D9's settling step as it finds things in the ordinary case: the latest deactivation of the launcher, still
+    /// shown with no summon since, the settings window in front, nothing modal open.
+    fn settle(edit: impl FnOnce(&mut SettleNow)) -> bool {
+        let p = Settling { id: 7, mode: Mode::Launcher, showings: 3 };
+        let mut n = SettleNow { arrived: 7, pending: Some(p), shown: Some(Mode::Launcher), showings: 3, ours_in_front: false, modal: false };
+        edit(&mut n);
+        settle_hides(n)
+    }
+
+    #[test]
+    fn d9_the_settling_step_hides_once_the_settings_window_has_the_activation() {
+        assert!(settle(|_| {}));
+        assert!(settle(|n| {
+            n.pending = Some(Settling { id: 7, mode: Mode::History, showings: 3 });
+            n.shown = Some(Mode::History);
+        }));
+    }
+
+    #[test]
+    fn d9_the_settling_step_leaves_a_window_shown_again_or_taken_back() {
+        // A new summon since, in either mode, even one that did not take the foreground.
+        assert!(!settle(|n| n.showings = 4));
+        // The input window took the foreground or the activation back (a quick switch back).
+        assert!(!settle(|n| n.ours_in_front = true));
+        // A menu, prompt or dialog of the launcher opened meanwhile.
+        assert!(!settle(|n| n.modal = true));
+    }
+
+    #[test]
+    fn d9_the_settling_step_acts_on_no_state_that_is_gone() {
+        // Hidden for another reason (an action's hide, Esc), or the app state gone while quitting.
+        assert!(!settle(|n| n.shown = None));
+        // The mode switched between the launcher and the history.
+        assert!(!settle(|n| n.shown = Some(Mode::History)));
+        // Settled already, or the input window was activated again.
+        assert!(!settle(|n| n.pending = None));
+        // An earlier deactivation's message: only the latest acts, and several pending are harmless.
+        assert!(!settle(|n| n.arrived = 6));
+    }
 
     /// What the action thread asked for, in order.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4190,6 +4444,16 @@ mod tests {
         assert!(!gives_focus_back(3, 4, true, true), "the surface was shown since");
         assert!(!gives_focus_back(3, 3, false, true), "the surface shows now");
         assert!(!gives_focus_back(3, 3, true, false), "the window is gone");
+    }
+
+    /// 04-preferences' 7.3: a late failure gives nothing back when the user went to the settings window after the
+    /// action started; when the settings window was the summon's own window, or is not in front, today's rule holds.
+    #[test]
+    fn a_late_failure_keeps_the_foreground_on_the_settings_window() {
+        assert!(keeps_front(true, false), "settings in front, not the origin");
+        assert!(!keeps_front(true, true), "settings was the origin: giving back changes nothing");
+        assert!(!keeps_front(false, false), "another window in front: today's rule");
+        assert!(!keeps_front(false, true));
     }
 
     /// Finding 3: a showing of the history counts as one of the launcher does, so an action that started before

@@ -8,7 +8,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, SetForegroundWindow};
 
-use crate::dialogs::ours;
+use crate::dialogs::counts_as_ours;
 
 /// How a tool's start ended. Only [`Started::Up`] leaves a window open; the start completes nothing itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,10 +60,17 @@ pub fn check(window: HWND, focus: HWND, lost: Lost) -> Result<(), Started> {
     if fg == window && has_focus == focus {
         return Ok(());
     }
-    if fg.is_invalid() || !ours(fg) {
-        Err(Started::WentElsewhere)
+    Err(missed(fg.is_invalid(), counts_as_ours(fg)))
+}
+
+/// The postcondition missed with no loss recorded: nothing in front, or a window that does not count as ours (another
+/// program's, or the settings window once it is up), is the user going elsewhere; one of ours in front is a focus
+/// that went wrong.
+fn missed(nothing_in_front: bool, counts_as_ours: bool) -> Started {
+    if nothing_in_front || !counts_as_ours {
+        Started::WentElsewhere
     } else {
-        Err(Started::Failed(Failure::NoFocus))
+        Started::Failed(Failure::NoFocus)
     }
 }
 
@@ -94,5 +101,20 @@ pub fn give_back(window: HWND, origin: Option<HWND>) -> bool {
     unsafe {
         let Some(origin) = origin else { return false };
         GetForegroundWindow() == window && IsWindow(Some(origin)).as_bool() && SetForegroundWindow(origin).as_bool()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 04-preferences' D9: a postcondition missed with the settings window in front once it is up (it does not count
+    /// as ours) is the user going elsewhere, as for another program; one of ours in front, the settings window
+    /// during its own open included, is a focus that went wrong.
+    #[test]
+    fn missed_reads_the_settings_window_as_another_window() {
+        assert_eq!(missed(true, false), Started::WentElsewhere, "nothing in front");
+        assert_eq!(missed(false, false), Started::WentElsewhere, "another program, or the settings window once up");
+        assert_eq!(missed(false, true), Started::Failed(Failure::NoFocus), "ours, or the settings window while it opens");
     }
 }
