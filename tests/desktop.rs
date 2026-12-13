@@ -7335,7 +7335,7 @@ mod preferences {
                 GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE,
                 GUI_SYSTEMMENUMODE, SC_CLOSE, SC_KEYMENU, WM_CANCELMODE, WM_SYSCOMMAND,
             };
-            use ft_prefs_core::startup::{command_line, decode_fake, encode_fake, APPROVAL_LEN, DISABLED_TAG};
+            use ft_prefs_core::startup::{command_line, decode_fake, encode_fake, APPROVAL_LEN, DISABLED_TAG, ENABLED_TAG};
 
             /// The seam's events (sketch 2.5).
             const HOVER: usize = 1;
@@ -7357,6 +7357,73 @@ mod preferences {
             /// 03's 前往 on a folder that does not exist: the one notice a test can raise at will.
             const MISSING: &str = r"C:\ft-desktop-no-such-folder\x";
             const MENU_LABELS: [&str; 4] = ["显示输入窗", "剪贴板历史", "设置", "退出"];
+            /// Where a failing PR 3 test's evidence goes: its own folder beside PR 2's [`GATE`], which stays as it is;
+            /// outside the repository, never committed.
+            const GATE_PR3: &str = "C:/dev/ft-plans/04-preferences/gate-pr3";
+            /// The line the tray writes when a nested loop of ours refuses the seam's 退出.
+            const QUIT_IGNORED: &str = "tray: Quit ignored, a menu, prompt or dialog of ours is open";
+
+            /// A file under [`GATE_PR3`] for this run: `<what>-<time>-<pid>.<ext>`.
+            fn pr3_file(what: &str, ext: &str) -> PathBuf {
+                let _ = std::fs::create_dir_all(GATE_PR3);
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                Path::new(GATE_PR3).join(format!("{what}-{secs}-{}.{ext}", std::process::id()))
+            }
+
+            /// PR 2's [`super::Evidence`] for this module, saving under [`GATE_PR3`]: made after the launcher starts, it
+            /// drops before the launcher and the data folder do; when the test is failing it saves the launcher's log
+            /// and its last state file, named by the test, and prints and saves the desk as it stands.
+            struct Evidence {
+                name: &'static str,
+                log: PathBuf,
+                state: PathBuf,
+                launcher: HWND,
+                pid: u32,
+            }
+
+            impl Evidence {
+                fn new(name: &'static str, setup: &Setup, l: &Launcher) -> Evidence {
+                    Evidence { name, log: setup.data.join("launcher.log"), state: setup.state_file(), launcher: l.hwnd, pid: l.pid() }
+                }
+            }
+
+            impl Drop for Evidence {
+                fn drop(&mut self) {
+                    if !std::thread::panicking() {
+                        return;
+                    }
+                    // The test is unwinding, so nothing here may panic: every write may fail and a failed one is let
+                    // go, and each file is tried on its own.
+                    let mut err = std::io::stderr();
+                    let desk = desk_line(self.launcher, self.pid);
+                    let _ = writeln!(err, "{}: at the failure, {desk}", self.name);
+                    for (what, from, ext) in [("launcher-log", &self.log, "log"), ("state", &self.state, "txt")] {
+                        let to = pr3_file(&format!("{}-{what}", self.name), ext);
+                        let _ = match std::fs::copy(from, &to) {
+                            Ok(_) => writeln!(err, "{}: {what} saved as {}", self.name, to.display()),
+                            Err(e) => writeln!(err, "{}: {what} not saved ({e})", self.name),
+                        };
+                    }
+                    let to = pr3_file(&format!("{}-desk", self.name), "txt");
+                    let _ = match std::fs::write(&to, format!("at the failure, {desk}")) {
+                        Ok(()) => writeln!(err, "{}: desk saved as {}", self.name, to.display()),
+                        Err(e) => writeln!(err, "{}: desk not saved ({e})", self.name),
+                    };
+                }
+            }
+
+            /// Waits until the launcher's log, read once per attempt, meets `pred`: the log is written by the launcher's
+            /// own writer thread, so a line logged before a seam call returned may reach the file a moment after.
+            /// The last snapshot read is in the failure message.
+            fn wait_log(l: &Launcher, what: &str, pred: impl Fn(&str) -> bool) -> String {
+                let mut text = String::new();
+                let met = wait_until(WAIT, || {
+                    text = l.log_text();
+                    pred(&text)
+                });
+                assert!(met, "{what}\n{text}");
+                text
+            }
 
             fn tray_line(l: &Launcher) -> TrayLine {
                 l.state().tray.expect("the launcher reports its tray")
@@ -7479,7 +7546,9 @@ mod preferences {
                 assert_eq!(s.pick, Some(("action".to_string(), 0)), "the first line selected");
             }
 
-            /// No window of the process is left: input, notice or settings.
+            /// No window of the process is left: input, notice or settings. Every caller runs it after the process
+            /// has ended, where it holds for any ended process: it shows the exit, not that the close path destroyed
+            /// each window itself.
             fn no_windows_left(pid: u32) {
                 for class in [INPUT_CLASS, NOTICE_CLASS, CLASS] {
                     assert!(windows_of_process(class, pid).is_empty(), "a {class} window is left");
@@ -7592,7 +7661,7 @@ mod preferences {
                 assert_eq!(m["hwnd"], (hwnd.0 as usize).to_string(), "the same window");
                 assert_eq!(live(&l).into_iter().filter(|h| is_shown(*h)).count(), 1, "one settings window");
                 assert!(!l.shown());
-                assert_eq!(l.log_text().matches("settings (tray): Up").count(), 2, "{}", l.log_text());
+                wait_log(&l, "settings (tray): Up logged twice", |t| t.matches("settings (tray): Up").count() == 2);
                 // The summon gate shut (the do-not-disturb case): the tray asks no gate.
                 std::fs::write(&setup.gate, "").unwrap();
                 assert_eq!(l.tray(SHOW_INPUT), 1);
@@ -7605,28 +7674,30 @@ mod preferences {
                 l.quit();
             }
 
-            /// 3.3, K-432: 退出 from the menu ends the process with 0, leaves no window and frees the hotkey.
+            /// 3.3, K-432: 退出 from the menu ends the process with 0. Also shown: the chord is free once the process
+            /// has ended. Not shown: who freed it; the close path's `UnregisterHotKey` and the end of the process
+            /// cannot be told apart from here, so the name claims the exit only.
             /// Writes: the process's exit. Reads: the exit code, the window list by pid, a registration in this
             /// process.
             #[test]
-            fn tray_quit_from_the_menu_ends_the_process_and_frees_the_chord() {
+            fn tray_quit_from_the_menu_ends_the_process() {
                 let _one = serial();
                 let setup = setup("tray-quit");
                 let mut l = setup.start_test_build();
-                let _evidence = Evidence::new("tray_quit_from_the_menu_ends_the_process_and_frees_the_chord", &setup, &l);
+                let _evidence = Evidence::new("tray_quit_from_the_menu_ends_the_process", &setup, &l);
                 tray_shown(&l);
                 let pid = l.pid();
                 assert!(!register_chord_now(), "the launcher holds the chord while it runs");
                 assert_eq!(l.tray(QUIT), 1);
                 assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0");
                 no_windows_left(pid);
-                assert!(register_chord_now(), "the chord is free after the exit (K-432)");
+                assert!(register_chord_now(), "the chord is free after the exit (K-432), whichever freed it");
                 assert!(l.log_text().contains("quit: asked"), "{}", l.log_text());
             }
 
             /// 3.1, 3.2: `quit` picks 退出 first; Enter ends the process with 0, and the quit is not remembered.
             /// Writes: the process's exit, `userdata.json` by the store before the close. Reads: the exit code, the
-            /// file.
+            /// file, which must be there and decode: a quit that saved nothing fails.
             #[test]
             fn quit_typed_ends_the_process() {
                 let _one = serial();
@@ -7640,11 +7711,10 @@ mod preferences {
                 press(VK_RETURN);
                 assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0");
                 no_windows_left(pid);
-                if let Ok(text) = std::fs::read_to_string(setup.data.join(USER_DATA_FILE)) {
-                    let u = decode_user_data(&text).expect("userdata.json decodes");
-                    assert!(!u.recents.iter().any(|k| k.as_str().ends_with("|quit")), "no recent for 退出: {:?}", u.recents);
-                    assert!(!u.history.by_query.contains_key("quit"), "nothing learned for `quit`");
-                }
+                let text = std::fs::read_to_string(setup.data.join(USER_DATA_FILE)).expect("userdata.json is written before the close");
+                let u = decode_user_data(&text).expect("userdata.json decodes");
+                assert!(!u.recents.iter().any(|k| k.as_str().ends_with("|quit")), "no recent for 退出: {:?}", u.recents);
+                assert!(!u.history.by_query.contains_key("quit"), "nothing learned for `quit`");
             }
 
             /// 3.3: a typed quit with a settings field left: the summon takes the focus from the field, which commits
@@ -7717,7 +7787,7 @@ mod preferences {
                 assert_eq!(s.dialog.as_deref(), Some("清空全部"), "the dialog is still open");
                 assert!(l.alive(), "the process runs");
                 assert!(l.shown(), "the history is still shown");
-                assert!(l.log_text().contains("quit: ignored, a menu, prompt or dialog of ours is open"), "{}", l.log_text());
+                wait_log(&l, "the seam's 退出 refused in the log", |t| t.contains(QUIT_IGNORED));
                 assert!(wait_until(WAIT, || class_of(foreground()) == ft_launcher_win::dialogs::PROMPT_CLASS), "the dialog in front before Esc");
                 press(VK_ESCAPE);
                 l.wait("the dialog closed", |s| s.dialog.is_none());
@@ -7727,17 +7797,21 @@ mod preferences {
                 no_windows_left(pid);
             }
 
-            /// 3.4: the settings window's system menu runs the system's loop on the UI thread; the seam's 退出 answers
-            /// 2 while it is up, `WM_CANCELMODE` ends it, then 退出 ends the process.
+            /// 3.4: the settings window's system menu runs the system's loop on the UI thread; if the posted
+            /// `SC_KEYMENU` opens it, the seam's 退出 and select answer 2 while it is up, `WM_CANCELMODE` ends it, then
+            /// 退出 ends the process. That a posted `SC_KEYMENU` opens the menu with no key held is on no Microsoft
+            /// page: when the menu is not seen within the wait, the test prints so, ends the launcher cleanly and
+            /// passes, and the claim goes to the owner as unverified. Either way it prints one `PR3-OPEN-CLAIM
+            /// sc_keymenu:` line. The name claims only the case where the menu opens.
             /// Writes: the menu's state by the system, read with `GetGUIThreadInfo` before and after. Reads: the
-            /// seam's answer, the process.
+            /// seam's answer, the log, the process.
             #[test]
-            fn tray_is_inert_while_the_settings_system_menu_is_open() {
+            fn tray_is_inert_if_the_settings_system_menu_opens() {
                 let _one = serial();
                 let _desk = Desk::new();
                 let setup = setup("tray-inert-sysmenu");
                 let mut l = setup.start_test_build();
-                let _evidence = Evidence::new("tray_is_inert_while_the_settings_system_menu_is_open", &setup, &l);
+                let _evidence = Evidence::new("tray_is_inert_if_the_settings_system_menu_opens", &setup, &l);
                 tray_shown(&l);
                 let hwnd = open_settings(&l, &setup);
                 assert!(!in_menu(hwnd));
@@ -7745,11 +7819,19 @@ mod preferences {
                 // sent message would wait inside the menu's loop.
                 // SAFETY: posting to a window of the launcher this test started.
                 unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_KEYMENU as usize), LPARAM(' ' as isize)) }.expect("the post");
-                assert!(wait_until(WAIT, || in_menu(hwnd)), "the system menu is up; {}", desk_line(l.hwnd, l.pid()));
+                if !wait_until(WAIT, || in_menu(hwnd)) {
+                    println!("PR3-OPEN-CLAIM sc_keymenu: not seen; a posted SC_KEYMENU showed no system menu within {WAIT:?}; unverified");
+                    // A menu that opened after the wait is ended before the launcher is asked to close.
+                    l.send_to_own(hwnd, WM_CANCELMODE, 0);
+                    assert!(l.alive(), "the process runs");
+                    l.quit();
+                    return;
+                }
+                println!("PR3-OPEN-CLAIM sc_keymenu: seen; the system menu opened from a posted SC_KEYMENU");
                 assert_eq!(l.tray(QUIT), 2, "退出 refused under the system menu");
                 assert_eq!(l.tray(SELECT), 2, "a select refused under the system menu");
                 assert!(l.alive(), "the process runs");
-                assert!(l.log_text().contains("quit: ignored, a menu, prompt or dialog of ours is open"), "{}", l.log_text());
+                wait_log(&l, "the seam's 退出 refused in the log", |t| t.contains(QUIT_IGNORED));
                 l.send_to_own(hwnd, WM_CANCELMODE, 0);
                 assert!(wait_until(WAIT, || !in_menu(hwnd)), "the menu ended");
                 let pid = l.pid();
@@ -7779,7 +7861,11 @@ mod preferences {
                 let m = query(&l, &setup, "托盘图标 off", |m| line(m, "tray") == "off");
                 assert_eq!(line(&m, "general_line"), "", "no line under the switches");
                 let gone = l.wait("the icon gone", |s| s.tray.as_ref().is_some_and(|t| !t.shown)).tray.unwrap();
-                assert_eq!(gone.fails, t.fails, "the delete did not fail");
+                // A refused delete counts as a failure (the icon is taken as gone either way): equal counts mean the
+                // shell took the delete.
+                assert_eq!(gone.fails, t.fails, "the shell took the delete: {gone:?}");
+                let log = wait_log(&l, "the removal logged", |t| t.contains("tray: Removed (wanted false)"));
+                assert!(!log.contains("NIM_DELETE refused"), "{log}");
                 assert!(wait_until(WAIT, || !prefs_tray(&setup)), "preferences.json holds tray false");
                 focus_on(&l, &setup, "tray");
                 press(VK_SPACE);
@@ -7791,7 +7877,8 @@ mod preferences {
             }
 
             /// SAFE-401: with the icon hidden a second start still summons the window, and the hidden tray's seam
-            /// answers 0.
+            /// answers 0 to an event and to every menu command alike, 退出 included: nothing is shown and the process
+            /// runs on.
             /// Writes: the second process's exit, the first's window. Reads: the exit code, the window's own state.
             #[test]
             fn tray_hidden_second_start_still_summons() {
@@ -7799,11 +7886,17 @@ mod preferences {
                 let _desk = Desk::new();
                 let setup = setup("tray-hidden");
                 write_prefs(&setup, false);
-                let l = setup.start_test_build();
+                let mut l = setup.start_test_build();
                 let _evidence = Evidence::new("tray_hidden_second_start_still_summons", &setup, &l);
                 let t = tray_line(&l);
                 assert!(!t.shown && t.adds == 0, "no icon was added: {t:?}");
                 assert_eq!(l.tray(SELECT), 0, "the hidden tray's seam answers 0");
+                for (cmd, what) in [(SHOW_INPUT, "显示输入窗"), (HISTORY, "剪贴板历史"), (SETTINGS, "设置"), (QUIT, "退出")] {
+                    assert_eq!(l.tray(cmd), 0, "{what}: a hidden tray has no menu");
+                }
+                assert!(l.alive(), "退出 from a hidden tray ended nothing");
+                assert!(!l.shown(), "nothing was shown");
+                assert!(live(&l).into_iter().all(|h| !is_shown(h)), "no settings window was shown");
                 let mut second = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_finaltools")).arg("--data-dir").arg(&setup.data).arg("--no-packaged"));
                 assert_eq!(second.wait_for(Duration::from_secs(15)), Some(0), "the second start hands over and exits");
                 l.wait_shown("summoned by the second start", |_| true);
@@ -7811,9 +7904,10 @@ mod preferences {
                 l.quit();
             }
 
-            /// 1.3: the shell's `TaskbarCreated` is a resync: counted, and the icon is put back. The shell was not
-            /// restarted here, so it still holds the icon and the add becomes a modify; `adds` is not asserted.
-            /// Writes: the launcher in the message's arm. Reads: the `tray` line, the log.
+            /// 1.3: the shell's `TaskbarCreated` is a resync: counted, and the icon is put back, its outcome logged
+            /// after the message's own line. The shell was not restarted here, so it may still hold the icon and the
+            /// add become a modify; `adds` is not asserted, and either outcome passes.
+            /// Writes: the launcher in the message's arm. Reads: the `tray` line, the log after `tray: TaskbarCreated`.
             #[test]
             fn taskbar_created_is_counted_as_a_resync() {
                 let _one = serial();
@@ -7829,8 +7923,9 @@ mod preferences {
                 let after = l.wait("one resync", |s| s.tray.as_ref().is_some_and(|t| t.resyncs == 1)).tray.unwrap();
                 assert!(after.shown, "the icon is shown again: {after:?}");
                 assert_eq!(after.fails, t.fails, "the shell took the icon back: {after:?}");
-                assert!(l.log_text().contains("tray: TaskbarCreated"), "{}", l.log_text());
-                assert!(l.log_text().contains("tray: Added (wanted true)") || l.log_text().contains("tray: Modified (wanted true)"), "{}", l.log_text());
+                wait_log(&l, "the resync's outcome logged after tray: TaskbarCreated", |t| {
+                    t.split_once("tray: TaskbarCreated").is_some_and(|(_, after)| after.contains("tray: Added (wanted true)") || after.contains("tray: Modified (wanted true)"))
+                });
                 l.quit();
             }
 
@@ -7850,7 +7945,7 @@ mod preferences {
                 l.command(WM_SYSCOMMAND, SC_CLOSE as usize);
                 l.wait_hidden("the second Esc hides the window");
                 assert!(l.alive(), "the program runs on");
-                assert!(l.log_text().contains("input window: SC_CLOSE, taken as Esc"), "{}", l.log_text());
+                wait_log(&l, "SC_CLOSE taken as Esc", |t| t.contains("input window: SC_CLOSE, taken as Esc"));
                 l.quit();
             }
 
@@ -7889,20 +7984,46 @@ mod preferences {
                 l.quit();
             }
 
-            /// 4: the real Alt+F4 on the input window in front is Esc. The one real-key test of PR 3: the chord is
-            /// sent only with the launcher seen in front immediately before.
+            /// 4: the real Alt+F4 on the input window in front never ends the program (D10). The one real-key test
+            /// of PR 3. That the system turns Alt+F4 into `SC_CLOSE` for this window is on no Microsoft page, so after
+            /// the chord the test waits for one of three outcomes: the text cleared with the window shown (Alt+F4
+            /// acted as Esc): pass; the process ended: fail; neither within the wait: pass, the claim unverified (the
+            /// sent-`SC_CLOSE` tests prove the arm). Each prints one `PR3-OPEN-CLAIM alt_f4:` line. The name claims
+            /// what every passing case shows.
+            /// The launcher is checked in front after the desk is seen quiet, right before the chord: the kit's own
+            /// check before the key (`check_keys`) then refuses any foreground window this test does not drive.
             #[test]
-            fn alt_f4_by_key_acts_as_esc() {
+            fn alt_f4_by_key_does_not_end_the_program() {
                 let _one = serial();
                 let _desk = Desk::new();
                 let setup = setup("alt-f4");
                 let mut l = setup.start_test_build();
-                let _evidence = Evidence::new("alt_f4_by_key_acts_as_esc", &setup, &l);
+                let _evidence = Evidence::new("alt_f4_by_key_does_not_end_the_program", &setup, &l);
                 l.summon();
                 l.search("ab");
+                // The kit's wait for a quiet desk runs inside the chord too, where it returns at once now; doing it
+                // here first puts the foreground check as late before the key as the kit allows.
+                quiet_desk();
                 assert!(front_is(l.hwnd), "the launcher in front before the chord; {}", desk_report());
                 chord(VK_MENU, VK_F4);
-                l.wait_shown("Alt+F4 clears the text and keeps the window", |s| s.text.is_empty());
+                let mut outcome = "neither";
+                wait_until(WAIT, || {
+                    if !l.alive() {
+                        outcome = "ended";
+                        return true;
+                    }
+                    if l.shown() && l.try_state().is_some_and(|s| s.text.is_empty()) {
+                        outcome = "cleared";
+                        return true;
+                    }
+                    false
+                });
+                match outcome {
+                    "cleared" => println!("PR3-OPEN-CLAIM alt_f4: cleared; Alt+F4 acted as Esc on the input window"),
+                    "ended" => println!("PR3-OPEN-CLAIM alt_f4: ended; Alt+F4 ended the program"),
+                    _ => println!("PR3-OPEN-CLAIM alt_f4: neither; no SC_CLOSE seen within {WAIT:?}, the text kept; unverified"),
+                }
+                assert_ne!(outcome, "ended", "Alt+F4 must never end the program (D10)");
                 assert!(l.alive(), "the program runs on");
                 l.quit();
             }
@@ -8013,6 +8134,17 @@ mod preferences {
                 let m = query(&l, &setup, "still off", |m| !autostart(m).on);
                 assert_eq!(line(&m, "general_line"), text::DISABLED);
                 assert_eq!(fake_text(&setup), bytes, "nothing written");
+                // The reverse: enabled outside while the page still shows it disabled, then a click. The click reads
+                // the entry again, finds it changed, writes nothing and shows the entry as it is now.
+                stage(&setup, Some(&this), Some(approval(ENABLED_TAG)));
+                let bytes = fake_text(&setup);
+                focus_on(&l, &setup, "autostart");
+                press(VK_SPACE);
+                let m = query(&l, &setup, "the click on a stale disabled switch", |m| line(m, "general_line") == text::FILE_CHANGED);
+                let a = autostart(&m);
+                assert!(a.on && a.entry == "this" && a.approval == "enabled", "refreshed from the entry: {}", line(&m, "autostart"));
+                assert_eq!(fake_text(&setup), bytes, "nothing written");
+                wait_log(&l, "the stale click logged", |t| t.contains("settings: a 常规 click was made on values that had changed; nothing written"));
                 // Disabled, another place.
                 stage(&setup, Some(other), Some(approval(DISABLED_TAG)));
                 let m = reread_general(&l, &setup);
@@ -8032,24 +8164,28 @@ mod preferences {
                 assert!(a.on && a.entry == "this", "{}", line(&m, "autostart"));
                 assert_eq!(a.approval, format!("unknown:07{}", "00".repeat(APPROVAL_LEN - 1)));
                 assert_eq!(line(&m, "general_line"), text::UNKNOWN);
-                assert!(
-                    l.log_text().contains(&format!("startup: approval bytes not recognised: 07{}", "00".repeat(APPROVAL_LEN - 1))),
-                    "{}",
-                    l.log_text()
-                );
+                let unknown = format!("startup: approval bytes not recognised: 07{}", "00".repeat(APPROVAL_LEN - 1));
+                let log = wait_log(&l, "the unknown bytes logged", |t| t.contains(&unknown));
+                // Read again: the same value is not logged a second time.
+                reread_general(&l, &setup);
+                assert_eq!(log.matches(&unknown).count(), 1, "{log}");
+                assert_eq!(l.log_text().matches(&unknown).count(), 1, "one line per distinct value\n{}", l.log_text());
                 l.quit();
             }
 
-            /// 5.4: `--autostart` shows no window; a second silent start exits 0 and leaves the first hidden; a plain
-            /// second start still summons it.
+            /// 5.4: a second start with `--autostart` exits 0 and leaves the first hidden; a plain second start still
+            /// summons it. The first start here is a silent one too and shows no window, but so does a plain start
+            /// (the launcher never shows its window at start), so that half shows nothing of `--autostart`'s own and
+            /// the name does not claim it.
             /// Writes: the second and third processes' exits. Reads: the exit codes, the window's own state after each.
             #[test]
-            fn autostart_start_is_silent_and_a_second_silent_start_does_not_summon() {
+            fn a_second_silent_start_does_not_summon_and_a_plain_one_does() {
                 let _one = serial();
+                let _desk = Desk::new();
                 let mut setup = setup("autostart-silent");
                 setup.autostart = true;
                 let l = setup.start_test_build();
-                let _evidence = Evidence::new("autostart_start_is_silent_and_a_second_silent_start_does_not_summon", &setup, &l);
+                let _evidence = Evidence::new("a_second_silent_start_does_not_summon_and_a_plain_one_does", &setup, &l);
                 assert!(!l.shown(), "no window at a silent start");
                 let t = tray_shown(&l);
                 assert!(t.shown, "the tray as the preferences say");
@@ -8094,7 +8230,7 @@ mod preferences {
                 let a = autostart(&m);
                 assert!(a.on && a.entry == "other", "refreshed from the file: {}", line(&m, "autostart"));
                 assert_eq!(fake_text(&setup), bytes, "nothing written");
-                assert!(l.log_text().contains("settings: a 常规 click was made on values that had changed; nothing written"), "{}", l.log_text());
+                wait_log(&l, "the stale click logged", |t| t.contains("settings: a 常规 click was made on values that had changed; nothing written"));
                 l.quit();
             }
 

@@ -75,7 +75,8 @@ pub fn mutex_name(data_dir: &Path) -> String {
 pub enum Handover {
     /// Bring the input window to the front (REQ-07).
     Summon,
-    /// A start from the system's startup entry (`--autostart`): the first keeps running and nothing is posted.
+    /// A start from the system's startup entry (`--autostart`): the first keeps running, nothing is posted, its window
+    /// is not waited for and no dialog can show.
     Silent,
 }
 
@@ -91,15 +92,15 @@ pub fn acquire(data_dir: &Path, handover: Handover) -> Acquired {
             return Acquired::First(Instance(handle));
         }
         let _ = CloseHandle(handle);
+        if handover == Handover::Silent {
+            return Acquired::HandedOver;
+        }
         let title = HSTRING::from(window_title(data_dir));
         let class = HSTRING::from(CLASS);
         // The first instance may still be creating its window.
         let end = std::time::Instant::now() + HANDOVER_WAIT;
         while std::time::Instant::now() < end {
             if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr())) {
-                if handover == Handover::Silent {
-                    return Acquired::HandedOver;
-                }
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 let _ = AllowSetForegroundWindow(pid);

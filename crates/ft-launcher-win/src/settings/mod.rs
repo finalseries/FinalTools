@@ -167,17 +167,13 @@ pub fn general_changed(now: &GeneralNow) {
     }
 }
 
-/// A click on one of the 常规 page's switches: refused with the note when the system has switched the entry off (Q6
-/// a), else applied by the app against the values the page showed, and the page shows the answer.
+/// A click on one of the 常规 page's switches: applied by the app against the values the page showed, after a fresh
+/// read of the entry (an entry the system has switched off is refused there with its note, Q6 a), and the page shows
+/// the answer.
 fn general_click(edit: GeneralEdit) {
     let Some(hooks) = GENERAL.with(|g| g.get()) else { return };
     let shown = SHOWN_GENERAL.with(|g| g.borrow().clone()).or_else(|| (hooks.current)());
     let Some(shown) = shown else { return };
-    if edit == GeneralEdit::Autostart(true) && general::system_disabled(&shown) {
-        log("settings: 开机启动 is switched off by the system; the click does nothing");
-        general_changed(&shown);
-        return;
-    }
     let done = (hooks.apply)(edit, &shown);
     let (now, line) = match &done {
         GeneralDone::Applied(now) => (now, None),
@@ -1327,7 +1323,8 @@ pub fn test_lines() -> String {
         (s.autostart_check, "autostart"),
         (s.tray_check, "tray"),
     ];
-    let name = named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n);
+    // No focus is `none` before the comparison: a page control that does not exist is a null handle too.
+    let name = if focus.is_invalid() { "none" } else { named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n) };
     out.push_str(&format!("settings_focus\t{name}\n"));
     out
 }

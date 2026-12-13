@@ -57,11 +57,29 @@ pub fn pixels(px: i32, fill: Rgb, glyph: Rgb) -> Vec<u32> {
     out
 }
 
+/// The icon's monochrome AND mask from the pixels' alpha: 1 where the pixel is transparent, 0 where it is drawn, each
+/// row padded to a 16-bit boundary as `CreateBitmap` lays a 1-bpp bitmap out. Pure, so the shape is testable.
+pub fn mask_bits(px: i32, src: &[u32]) -> Vec<u8> {
+    let n = px.max(1) as usize;
+    let stride = n.div_ceil(16) * 2;
+    let mut out = vec![0u8; stride * n];
+    for y in 0..n {
+        for x in 0..n {
+            if src.get(y * n + x).is_none_or(|&p| p >> 24 == 0) {
+                out[y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    out
+}
+
 /// A square icon at `px` pixels: a rounded rectangle in `fill` with a bold "F" in `glyph`, the rest transparent.
-/// 32-bit premultiplied BGRA through `CreateDIBSection`, then `CreateIconIndirect`. The HICON is the caller's.
+/// 32-bit premultiplied BGRA through `CreateDIBSection`, a mask from the alpha, then `CreateIconIndirect`. The HICON
+/// is the caller's.
 pub fn draw(px: i32, fill: Rgb, glyph: Rgb) -> Option<HICON> {
     let px = px.max(1);
     let src = pixels(px, fill, glyph);
+    let mask_bits = mask_bits(px, &src);
     let header = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: px,
@@ -75,7 +93,8 @@ pub fn draw(px: i32, fill: Rgb, glyph: Rgb) -> Option<HICON> {
     let info = BITMAPINFO { bmiHeader: header, ..Default::default() };
     let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
     // SAFETY: a DIB of `px` by `px` 32-bit pixels is made and its bits pointer filled; exactly that many pixels are
-    // written into it; the icon copies both bitmaps, which are then deleted here.
+    // written into it; the mask's bits are a buffer of the size `CreateBitmap` reads for `px` by `px` at 1 bpp; the
+    // icon copies both bitmaps, which are then deleted here.
     unsafe {
         let color: HBITMAP = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
         if bits.is_null() {
@@ -83,7 +102,11 @@ pub fn draw(px: i32, fill: Rgb, glyph: Rgb) -> Option<HICON> {
             return None;
         }
         std::ptr::copy_nonoverlapping(src.as_ptr(), bits.cast::<u32>(), src.len());
-        let mask = CreateBitmap(px, px, 1, 1, None);
+        let mask = CreateBitmap(px, px, 1, 1, Some(mask_bits.as_ptr().cast()));
+        if mask.is_invalid() {
+            let _ = DeleteObject(color.into());
+            return None;
+        }
         let ii = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
         let icon = CreateIconIndirect(&ii).ok();
         let _ = DeleteObject(mask.into());
@@ -109,16 +132,27 @@ pub fn small_px() -> i32 {
 }
 
 static LARGE: OnceLock<usize> = OnceLock::new();
-static SMALL: OnceLock<usize> = OnceLock::new();
+/// The small icon's handle and the side it was drawn at.
+static SMALL: OnceLock<(usize, i32)> = OnceLock::new();
 
 /// The process-life large icon (32 px), drawn at first use and never destroyed.
 pub fn large() -> HICON {
     HICON(*LARGE.get_or_init(|| draw(LARGE_PX, FILL, GLYPH).map_or(0, |h| h.0 as usize)) as *mut _)
 }
 
-/// The process-life small icon at the primary DPI of its first use, never destroyed.
+/// The process-life small icon at the primary DPI of its first use, never destroyed, with the side it was drawn at:
+/// a caller that needs another side remakes.
+pub fn small_with_side() -> (HICON, i32) {
+    let &(h, side) = SMALL.get_or_init(|| {
+        let px = small_px();
+        (draw(px, FILL, GLYPH).map_or(0, |h| h.0 as usize), px)
+    });
+    (HICON(h as *mut _), side)
+}
+
+/// The process-life small icon.
 pub fn small() -> HICON {
-    HICON(*SMALL.get_or_init(|| draw(small_px(), FILL, GLYPH).map_or(0, |h| h.0 as usize)) as *mut _)
+    small_with_side().0
 }
 
 /// Draws the pair now: the program calls this once at start, so every later user finds it made.
@@ -131,7 +165,7 @@ pub fn make_now() {
 /// whose first open a headless test counts) takes the system's icons instead when it is not.
 pub fn made() -> Option<(HICON, HICON)> {
     match (LARGE.get(), SMALL.get()) {
-        (Some(&l), Some(&s)) if l != 0 && s != 0 => Some((HICON(l as *mut _), HICON(s as *mut _))),
+        (Some(&l), Some(&(s, _))) if l != 0 && s != 0 => Some((HICON(l as *mut _), HICON(s as *mut _))),
         _ => None,
     }
 }
@@ -156,6 +190,29 @@ mod tests {
             assert!(p.contains(&glyph), "{px}: the glyph");
             assert_eq!(p[n * (n / 2) + 2], fill, "{px}: the left edge at mid height is fill");
             assert!(p.iter().all(|&v| v == 0 || v == fill || v == glyph), "{px}: three values only");
+        }
+    }
+
+    /// The mask is 1 exactly where the tile is transparent, with each row padded to a word.
+    #[test]
+    fn the_mask_follows_the_alpha() {
+        for px in [16, 20, 24, 32, 48] {
+            let n = px as usize;
+            let p = pixels(px, FILL, GLYPH);
+            let m = mask_bits(px, &p);
+            let stride = n.div_ceil(16) * 2;
+            assert_eq!(m.len(), stride * n, "{px}: one padded row per line");
+            for y in 0..n {
+                for x in 0..n {
+                    let bit = m[y * stride + x / 8] & (0x80 >> (x % 8)) != 0;
+                    assert_eq!(bit, p[y * n + x] == 0, "{px}: ({x}, {y})");
+                }
+                for x in n..stride * 8 {
+                    assert_eq!(m[y * stride + x / 8] & (0x80 >> (x % 8)), 0, "{px}: the padding is clear");
+                }
+            }
+            assert!(m[0] & 0x80 != 0, "{px}: the corner is masked out");
+            assert_eq!(m[(n / 2) * stride] & 0x80, 0, "{px}: the left edge at mid height is drawn");
         }
     }
 }

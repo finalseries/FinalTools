@@ -12,7 +12,12 @@
 //!   `RRF_RT_REG_SZ` "Restrict type to REG_SZ", `RRF_RT_REG_BINARY` "Restrict type to REG_BINARY"; with a null buffer
 //!   "the function returns ERROR_SUCCESS and stores the size of the data, in bytes, in the variable pointed to by
 //!   pcbData"; "If the data is a string, the function checks for a terminating null character. If one is not found, the
-//!   string is stored with a null terminator if the buffer is large enough".
+//!   string is stored with a null terminator if the buffer is large enough"; "If the pvData buffer is too small to
+//!   receive the value, the function returns ERROR_MORE_DATA", and it "stores the required buffer size in the variable
+//!   pointed to by pcbData", so the read is tried again at that size, a fixed number of times. "If the data type of the
+//!   value does not meet this criteria, the function fails": a `FinalTools` Run value that is not `REG_SZ`, or an
+//!   approval value that is not `REG_BINARY`, is a read failure (a limit; the page does not say whether
+//!   `RRF_RT_REG_SZ` alone takes a `REG_EXPAND_SZ` value, and nothing here probes it).
 //! - `RegCreateKeyExW` [D27]: "Creates the specified registry key. If the key already exists, the function opens it."
 //! - `RegSetValueExW` [D14]: "If the data is of type REG_SZ, REG_EXPAND_SZ, or REG_MULTI_SZ, cbData must include the
 //!   size of the terminating null character or characters." "If a value with this name is not already present in the
@@ -26,7 +31,7 @@
 use ft_launcher_win::startup::{RawEntry, StartupEntry, StartupError, VALUE_NAME};
 use ft_launcher_win::util::log;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
@@ -36,6 +41,9 @@ use windows::Win32::System::Registry::{
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// Where Task Manager records the user's switch for each Run value (observed, not documented; the sketch's section 6).
 const APPROVED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+
+/// How many reads a value gets after its size query when each answers `ERROR_MORE_DATA` (the value grew meanwhile).
+const READ_TRIES: usize = 4;
 
 /// The real entry under `HKEY_CURRENT_USER`. Writes pass 03's gate first: a cargo-built copy never writes.
 pub(crate) struct Registry;
@@ -76,7 +84,8 @@ fn name() -> HSTRING {
 fn value_bytes(key: &Key, flags: REG_ROUTINE_FLAGS) -> Result<Option<Vec<u8>>, StartupError> {
     let name = name();
     let mut size = 0u32;
-    // SAFETY: a size query with no buffer, then a read into a buffer of exactly that size; both on an open handle.
+    // SAFETY: a size query with no buffer, then reads into a buffer whose length is passed as its size each time;
+    // all on an open handle.
     unsafe {
         let r = RegGetValueW(key.0, PCWSTR::null(), PCWSTR(name.as_ptr()), flags, None, None, Some(&mut size));
         if r == ERROR_FILE_NOT_FOUND {
@@ -86,15 +95,26 @@ fn value_bytes(key: &Key, flags: REG_ROUTINE_FLAGS) -> Result<Option<Vec<u8>>, S
             return Err(failed("RegGetValueW (size)", r));
         }
         let mut data = vec![0u8; size as usize];
-        let r = RegGetValueW(key.0, PCWSTR::null(), PCWSTR(name.as_ptr()), flags, None, Some(data.as_mut_ptr().cast()), Some(&mut size));
-        if r == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
+        for _ in 0..READ_TRIES {
+            let mut got = data.len() as u32;
+            let r = RegGetValueW(key.0, PCWSTR::null(), PCWSTR(name.as_ptr()), flags, None, Some(data.as_mut_ptr().cast()), Some(&mut got));
+            if r == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if r == ERROR_MORE_DATA {
+                // The size the call returned, and never the same size twice (a string stored without its
+                // terminator needs two bytes more than it holds).
+                let next = (got as usize).max(data.len() + 2);
+                data.resize(next, 0);
+                continue;
+            }
+            if r != ERROR_SUCCESS {
+                return Err(failed("RegGetValueW", r));
+            }
+            data.truncate(got as usize);
+            return Ok(Some(data));
         }
-        if r != ERROR_SUCCESS {
-            return Err(failed("RegGetValueW", r));
-        }
-        data.truncate(size as usize);
-        Ok(Some(data))
+        Err(failed("RegGetValueW (the value kept growing)", ERROR_MORE_DATA))
     }
 }
 
@@ -116,6 +136,11 @@ impl StartupEntry for Registry {
             None => None,
             Some(key) => value_bytes(&key, RRF_RT_REG_SZ)?.map(|b| text_of(&b)),
         };
+        // With no Run value the approval decides nothing (`classify` ignores it), so it is not read: an unreadable
+        // approval value cannot turn an absent entry into a read failure.
+        if command.is_none() {
+            return Ok(RawEntry { command: None, approved: None });
+        }
         let approved = match open(APPROVED, KEY_QUERY_VALUE)? {
             None => None,
             Some(key) => value_bytes(&key, RRF_RT_REG_BINARY)?,

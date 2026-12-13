@@ -62,7 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::copy::{EngineSlot, Slot, ThisRun, EXIT_WAIT, RUN_WITHIN, SHOWINGS};
 use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, text_of, track_menu, track_menu_entries, MenuResult};
 use crate::startup::{StartupEntry, StartupError};
-use crate::tray::{self, SelectAction, Tray, TrayCommand, TrayEvent};
+use crate::tray::{self, SelectAction, TrayCommand, TrayEvent};
 use crate::front::{classify, Classified, Give, OnSummon, Reads};
 use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
@@ -324,9 +324,8 @@ struct Summoner {
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static H: Cell<Handles> = Cell::new(Handles::default());
-    /// The tray icon (04's REQ-411), outside the app state: the shell's calls can let sent messages in, and none of
-    /// them finds the app borrowed.
-    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+    /// Approval bytes off the observed rule that were logged already, so one value is logged once, not at every read.
+    static UNKNOWN_APPROVAL_LOGGED: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     /// Test builds only: the tray menu's labels after a context-menu seam call.
     #[cfg(feature = "desktop-tests")]
     static TRAY_MENU: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
@@ -682,7 +681,7 @@ pub fn run(opts: Options) -> i32 {
     // and shared by the tray and the settings window's class; the page's hooks; then the icon as the preferences say.
     crate::tray_icon::make_now();
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
-    TRAY.with(|t| *t.borrow_mut() = Some(Tray::new(h.hwnd)));
+    tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     start_engine(&opts.data_dir, clip_settings, h.hwnd);
     links.clip.attach(h.hwnd, WM_CLIP_SETTINGS);
@@ -900,28 +899,40 @@ fn apply_prefs(p: Prefs) {
 
 // -------------------------------------------------------------------------------------------- 04's tray
 
-/// The tray icon as 托盘图标 says, through the one function that calls the shell; while the shell has not taken a
-/// wanted icon, a timer tries again.
+/// The tray icon as 托盘图标 says, through the tray module's one rule (which logs every change), then the retry timer.
 fn tray_sync() {
-    let h = handles();
     let wanted = with(|a| a.prefs.tray).unwrap_or(true);
-    let shown = TRAY.with(|t| {
-        let mut t = t.borrow_mut();
-        let t = t.as_mut()?;
-        let outcome = tray::sync(t, wanted, WM_TRAY);
-        if outcome != tray::SyncOutcome::Unchanged {
-            log(&format!("tray: {outcome:?} (wanted {wanted})"));
-        }
-        Some(t.shown())
-    });
+    let asked = tray::sync(wanted);
+    settle_tray_timer(wanted, asked);
+}
+
+/// While the shell has not taken a wanted icon, a timer tries again every 5 s (sketch 1.3); it stops once the icon is
+/// there or unwanted. Read after every sync or resync. A request deferred behind a shell call in flight runs when that
+/// call returns, after this function: the timer is then set either way, and its tick settles it.
+fn settle_tray_timer(wanted: bool, asked: tray::Asked) {
+    let h = handles();
+    let retry = asked == tray::Asked::Deferred || (wanted && !tray::shown());
     // SAFETY: a timer on our own window.
     unsafe {
-        if wanted && shown == Some(false) {
+        if retry {
             SetTimer(Some(h.hwnd), TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
         } else {
             let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
         }
     }
+}
+
+/// The two checks every tray event and every seam command passes first, in this order: 2 while a nested loop of ours
+/// runs (logged), 0 while the icon is not shown; `None` lets it through.
+fn tray_gate(hwnd: HWND, what: &dyn std::fmt::Debug) -> Option<isize> {
+    if nested_loop_running(hwnd) {
+        log(&format!("tray: {what:?} ignored, a menu, prompt or dialog of ours is open"));
+        return Some(2);
+    }
+    if !tray::shown() {
+        return Some(0);
+    }
+    None
 }
 
 /// Whether a nested message loop of ours runs: a tracked menu, the file picker, a prompt, 02's clear dialog, or the
@@ -969,24 +980,15 @@ fn summon_from_tray(mode: Mode) {
 /// shown. `menu` shows the menu and runs the chosen command; the test seam passes `false` and only records the labels.
 fn on_tray(ev: TrayEvent, menu: bool) -> isize {
     let h = handles();
-    if nested_loop_running(h.hwnd) {
-        log(&format!("tray: {ev:?} ignored, a menu, prompt or dialog of ours is open"));
-        return 2;
+    if let Some(answer) = tray_gate(h.hwnd, &ev) {
+        return answer;
     }
     let shown_now = with(|a| a.surface.shown()).flatten();
-    let shown_tray = TRAY.with(|t| t.borrow().as_ref().map(Tray::shown)).unwrap_or(false);
-    if !shown_tray {
-        return 0;
-    }
-    TRAY.with(|t| {
-        if let Some(t) = t.borrow_mut().as_mut() {
-            tray::note(t, ev, shown_now);
-        }
-    });
+    tray::note(ev, shown_now);
     match ev {
         TrayEvent::Hover | TrayEvent::Press | TrayEvent::Other(_) => {}
         TrayEvent::Select { keyboard, .. } => {
-            let mark = TRAY.with(|t| t.borrow_mut().as_mut().and_then(tray::take_mark));
+            let mark = tray::take_mark();
             let action = tray::on_select(mark, keyboard, shown_now);
             trace(|| format!("tray: select (keyboard {keyboard}), mark {mark:?}, shown {shown_now:?}: {action:?}"));
             match action {
@@ -1011,7 +1013,7 @@ fn on_tray(ev: TrayEvent, menu: bool) -> isize {
             if !menu {
                 return 1;
             }
-            let at = TRAY.with(|t| t.borrow().as_ref().map(tray::anchor)).unwrap_or_default();
+            let at = tray::anchor();
             match track_menu_entries(h.hwnd, &entries, at) {
                 MenuResult::Chosen(i) => {
                     if let Some(c) = tray::command_of(i) {
@@ -1067,16 +1069,17 @@ fn request_quit() {
     }
 }
 
-/// `WM_CLOSE`'s body (REQ-407): the icon goes and its remakes are destroyed, the hot keys are freed, then the notice
-/// and the launcher window are destroyed; the loop then ends. Safe to run twice: each step tolerates its object being
-/// gone already.
-fn close_all(h: Handles) {
-    TRAY.with(|t| {
-        if let Some(t) = t.borrow_mut().as_mut() {
-            tray::sync(t, false, WM_TRAY);
-            tray::destroy_retired(t);
-        }
-    });
+/// `WM_CLOSE`'s body (REQ-407): the icon goes and its remakes are destroyed, then [`finish_close`]. A close asked
+/// while a shell call is in flight runs whole once the call has returned, so the icon is deleted from a window that
+/// still exists. Safe to run twice: each step tolerates its object being gone already.
+fn close_all() {
+    tray::close(finish_close);
+}
+
+/// The rest of the close, after the icon: the retry timer stopped, the hot keys freed, then the notice and the launcher
+/// window destroyed; the loop then ends.
+fn finish_close() {
+    let h = handles();
     // SAFETY: freeing our own hot keys, then destroying our own windows.
     unsafe {
         let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
@@ -1096,7 +1099,7 @@ fn general_current() -> Option<settings::GeneralNow> {
 }
 
 /// The startup entry as the system holds it, classified against this executable; approval bytes off the observed
-/// rule are logged in hex once per read.
+/// rule are logged in hex once per distinct value (the settings window reads at every activation).
 fn read_startup(seam: Option<&'static dyn StartupEntry>) -> Result<ft_prefs_core::startup::StartupState, StartupError> {
     let Some(seam) = seam else { return Err(StartupError::NotProvided) };
     let raw = seam.read()?;
@@ -1106,7 +1109,17 @@ fn read_startup(seam: Option<&'static dyn StartupEntry>) -> Result<ft_prefs_core
     })?;
     let state = ft_prefs_core::startup::classify(&raw, &exe);
     if let Some(ft_prefs_core::startup::Entry { approval: ft_prefs_core::startup::Approval::Unknown(bytes), .. }) = &state.entry {
-        log(&format!("startup: approval bytes not recognised: {}", ft_prefs_core::startup::hex(bytes)));
+        let first_time = UNKNOWN_APPROVAL_LOGGED.with(|seen| {
+            let mut seen = seen.borrow_mut();
+            let new = !seen.contains(bytes);
+            if new {
+                seen.push(bytes.clone());
+            }
+            new
+        });
+        if first_time {
+            log(&format!("startup: approval bytes not recognised: {}", ft_prefs_core::startup::hex(bytes)));
+        }
     }
     Ok(state)
 }
@@ -1123,6 +1136,11 @@ fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> s
     if now != *shown {
         log("settings: a 常规 click was made on values that had changed; nothing written");
         return GeneralDone::Stale(now);
+    }
+    // Q6 a, against the entry as read now: an entry the system switched off is not switched on from here.
+    if edit == GeneralEdit::Autostart(true) && settings::general::system_disabled(&now) {
+        log("settings: 开机启动 is switched off by the system; the click does nothing");
+        return GeneralDone::Refused { reason: settings::general::note(&now).1.to_string(), now };
     }
     match edit {
         GeneralEdit::Tray(on) => {
@@ -4008,21 +4026,19 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             on_tray(tray::decode(wp, lp), true);
             Some(LRESULT(0))
         }
-        // The shell restarted: it lost the icon, so it is added again (the icon remade if the primary DPI changed).
-        _ if TRAY.with(|t| t.borrow().as_ref().is_some_and(|t| t.is_taskbar_created(msg))) => {
+        // The shell restarted: it lost the icon, so it is added again once (the icon remade if the primary DPI
+        // changed), its outcome logged by the tray module; a failed add is retried by the timer, not here.
+        _ if tray::is_taskbar_created(msg) => {
             log("tray: TaskbarCreated");
             let wanted = with(|a| a.prefs.tray).unwrap_or(true);
-            TRAY.with(|t| {
-                if let Some(t) = t.borrow_mut().as_mut() {
-                    tray::resync(t, wanted, WM_TRAY);
-                }
-            });
-            tray_sync();
+            let asked = tray::resync(wanted);
+            settle_tray_timer(wanted, asked);
             write_test_state();
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TRAY_RETRY_TIMER => {
             tray_sync();
+            write_test_state();
             Some(LRESULT(0))
         }
         // D10: Alt+F4 or a close asked of the input window as a window acts as Esc on the shown mode; the program ends
@@ -4046,17 +4062,16 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 5 => Some(TrayEvent::ContextMenu { at: POINT::default(), keyboard: true }),
                 _ => None,
             };
+            // A command passes the gate an event passes: a real menu only opens from a shown icon outside a nested loop.
             let done = match (ev, wp.0.checked_sub(10).and_then(tray::command_of)) {
                 (Some(ev), _) => on_tray(ev, false),
-                (None, Some(c)) => {
-                    if nested_loop_running(hwnd) {
-                        log(&format!("tray: {c:?} ignored, a menu, prompt or dialog of ours is open"));
-                        2
-                    } else {
+                (None, Some(c)) => match tray_gate(hwnd, &c) {
+                    Some(answer) => answer,
+                    None => {
                         run_tray_command(c);
                         1
                     }
-                }
+                },
                 (None, None) => 0,
             };
             write_test_state();
@@ -4257,11 +4272,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_DISPLAYCHANGE => {
             log("display: changed");
             refresh_monitors();
-            TRAY.with(|t| {
-                if let Some(t) = t.borrow_mut().as_mut() {
-                    tray::refresh_icon(t, WM_TRAY);
-                }
-            });
+            tray::refresh_icon();
             None
         }
         WM_SETTINGCHANGE => {
@@ -4395,7 +4406,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_CLOSE => {
-            close_all(h);
+            close_all();
             Some(LRESULT(0))
         }
         WM_DESTROY => {
@@ -4691,7 +4702,7 @@ fn write_test_state() {
         out.push_str(&format!("mode\t{mode}\n"));
         out.push_str(&format!("origin\t{}\n", a.surface.origin().map_or("-".to_string(), |w| (w.0 as isize).to_string())));
         // 04's tray: shown, adds, resyncs, fails, and what the last press saw.
-        if let Some((shown, adds, resyncs, fails, mark)) = TRAY.with(|t| t.borrow().as_ref().map(|t| (t.shown(), t.adds, t.resyncs, t.fails, t.mark()))) {
+        if let Some(tray::Counts { shown, adds, resyncs, fails, mark }) = tray::state() {
             let mark = match mark {
                 Some(tray::ClickMark { shown_at_press: Some(_) }) => "shown",
                 Some(tray::ClickMark { shown_at_press: None }) => "hidden",

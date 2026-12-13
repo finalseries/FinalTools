@@ -493,7 +493,7 @@ mod tests {
             ("tests/desktop.rs", "desktop/kit.rs"),
             ("tests/perf.rs", "desktop/kit.rs"),
         ];
-        let inclusions = [["include", "!("].concat(), ["include_str", "!("].concat(), ["include_bytes", "!("].concat(), ["#[", "path="].concat()];
+        let inclusions = inclusion_needles();
         let mut files = vec![manifest.clone(), root.join("build.rs")];
         for dir in ["crates", "src", "tests"] {
             collect_all(&root.join(dir), &mut files);
@@ -520,21 +520,12 @@ mod tests {
             if text.contains(feature.as_str()) && !feature_allowed.contains(f) {
                 found.push(format!("{rel}: {feature}"));
             }
-            let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
-            for needle in &inclusions {
-                let mut from = 0;
-                while let Some(i) = stripped[from..].find(needle.as_str()) {
-                    let start = from + i + needle.len();
-                    from = start;
-                    let literal = stripped[start..].strip_prefix('"').and_then(|r| r.split('"').next());
-                    let allowed = literal.is_some_and(|l| includes_allowed.iter().any(|(file, lit)| rel.eq_ignore_ascii_case(file) && l == lit.to_lowercase()));
-                    if !allowed {
-                        found.push(format!("{rel}: {needle}{}", literal.map_or("<not a literal>".to_string(), |l| format!("{l:?}"))));
-                    }
-                }
-            }
+            found.extend(inclusions_off_list(&rel, &text, &inclusions, &includes_allowed));
         }
         assert!(found.is_empty(), "{found:#?}");
+        // The one declaration of the writer's module, under the one cfg that keeps it out of every test build.
+        let main = std::fs::read_to_string(root.join("src/main.rs")).expect("src/main.rs");
+        assert_eq!(writer_declarations(&main), Ok(()), "src/main.rs");
         // The search finds what it looks for: the one file that may name them does.
         let own_text = std::fs::read_to_string(&own).expect("src/autostart.rs");
         for w in ["CreateKey", "SetValue", "DeleteValue"] {
@@ -543,6 +534,103 @@ mod tests {
         let folded = own_text.to_lowercase().replace('/', "\\").replace("\\\\", "\\");
         assert!(folded.contains(run_path.as_str()) && folded.contains(approved_path.as_str()));
         assert!(std::fs::read_to_string(&manifest).expect("Cargo.toml").contains(feature.as_str()));
+    }
+
+    /// The inclusion forms, lower case and without whitespace: the three macros with each of their three delimiters,
+    /// and the path attribute. Built by concatenation, so this file does not match itself.
+    fn inclusion_needles() -> Vec<String> {
+        let mut out = Vec::new();
+        for name in ["include", "include_str", "include_bytes"] {
+            for open in ["(", "{", "["] {
+                out.push([name, "!", open].concat());
+            }
+        }
+        out.push(["#[", "path="].concat());
+        out
+    }
+
+    /// Each inclusion in `text` (the file at `rel`) whose literal is not on `allowed` for that file.
+    fn inclusions_off_list(rel: &str, text: &str, needles: &[String], allowed: &[(&str, &str)]) -> Vec<String> {
+        let mut found = Vec::new();
+        let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+        for needle in needles {
+            let mut from = 0;
+            while let Some(i) = stripped[from..].find(needle.as_str()) {
+                let start = from + i + needle.len();
+                from = start;
+                let literal = stripped[start..].strip_prefix('"').and_then(|r| r.split('"').next());
+                let ok = literal.is_some_and(|l| allowed.iter().any(|(file, lit)| rel.eq_ignore_ascii_case(file) && l == lit.to_lowercase()));
+                if !ok {
+                    found.push(format!("{rel}: {needle}{}", literal.map_or("<not a literal>".to_string(), |l| format!("{l:?}"))));
+                }
+            }
+        }
+        found
+    }
+
+    /// The cfg the writer's module is declared under today: never in a unit-test build, never in a desktop-tests
+    /// build.
+    const WRITER_CFG: &str = r#"#[cfg(all(not(test), not(feature = "desktop-tests")))]"#;
+
+    /// `main` declares the writer's module exactly once, as `mod autostart;` on its own line, with [`WRITER_CFG`] as
+    /// the nearest line above it that is not a doc comment.
+    fn writer_declarations(main: &str) -> Result<(), String> {
+        let name = ["auto", "start"].concat();
+        let decl = ["mod ", &name, ";"].concat();
+        let stripped: String = main.chars().filter(|c| !c.is_whitespace()).collect();
+        let mentions = stripped.matches(&["mod", &name].concat()).count();
+        if mentions != 1 {
+            return Err(format!("the module is declared {mentions} times"));
+        }
+        let lines: Vec<&str> = main.lines().map(str::trim).collect();
+        let Some(at) = lines.iter().position(|l| *l == decl) else { return Err(format!("no line `{decl}`")) };
+        let above = lines[..at].iter().rev().find(|l| !l.starts_with("///"));
+        match above {
+            Some(&cfg) if cfg == WRITER_CFG => Ok(()),
+            other => Err(format!("the cfg above `{decl}` is {other:?}")),
+        }
+    }
+
+    /// The scan's own forms: each macro with each delimiter, and the path attribute, is found when its literal is
+    /// off the list, and let through when it is on it; a non-literal is always found. The texts are built here, so
+    /// this file holds none of them.
+    #[test]
+    fn the_inclusion_scan_finds_every_form() {
+        let needles = inclusion_needles();
+        let allowed = [("a/b.rs", "kept.rs")];
+        for name in ["include", "include_str", "include_bytes"] {
+            for (open, close) in [("(", ")"), ("{", "}"), ("[", "]")] {
+                let off = format!("let x = {name}! {open} \"other.rs\" {close};");
+                assert_eq!(inclusions_off_list("a/b.rs", &off, &needles, &allowed).len(), 1, "{off}");
+                let on = format!("let x = {name}!{open}\"kept.rs\"{close};");
+                assert!(inclusions_off_list("a/b.rs", &on, &needles, &allowed).is_empty(), "{on}");
+                assert_eq!(inclusions_off_list("c/d.rs", &on, &needles, &allowed).len(), 1, "another file: {on}");
+                let computed = format!("let x = {name}!{open}concat!(\"kept\", \".rs\"){close};");
+                assert_eq!(inclusions_off_list("a/b.rs", &computed, &needles, &allowed).len(), 1, "{computed}");
+            }
+        }
+        let path = format!("#[{} = \"other.rs\"]\nmod m;", "path");
+        assert_eq!(inclusions_off_list("a/b.rs", &path, &needles, &allowed).len(), 1);
+        assert!(inclusions_off_list("a/b.rs", "nothing included here", &needles, &allowed).is_empty());
+    }
+
+    /// The declaration check: today's form passes; a wider cfg, a second declaration, an inline module and a missing
+    /// one fail.
+    #[test]
+    fn the_writer_declaration_check_fails_on_a_change() {
+        let name = ["auto", "start"].concat();
+        let ok = format!("/// doc\n{WRITER_CFG}\nmod {name};\n");
+        assert_eq!(writer_declarations(&ok), Ok(()));
+        let wider = format!("#[cfg(not(feature = \"desktop-tests\"))]\nmod {name};\n");
+        assert!(writer_declarations(&wider).is_err());
+        let none = "#[cfg(test)]\nmod other;\n".to_string();
+        assert!(writer_declarations(&none).is_err());
+        let twice = format!("{ok}#[cfg(test)]\nmod {name};\n");
+        assert!(writer_declarations(&twice).is_err());
+        let inline = format!("{WRITER_CFG}\nmod {name} {{}}\n");
+        assert!(writer_declarations(&inline).is_err());
+        let public = format!("{WRITER_CFG}\npub mod {name};\n");
+        assert!(writer_declarations(&public).is_err());
     }
 
     /// Every file under `dir`, whatever its extension, skipping build output.

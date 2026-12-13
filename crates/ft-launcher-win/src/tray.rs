@@ -1,7 +1,16 @@
 //! The notification-area icon (04-preferences' REQ-411): one icon on the launcher window, its menu, and the rule that
-//! turns a click into a show or a hide. The shell is called from [`sync`] alone, so the start, the switch, a hand edit
-//! of `preferences.json`, the retry timer and `TaskbarCreated` all go through one idempotent function.
+//! turns a click into a show or a hide. The shell is reached from this module alone: [`sync`], [`resync`], [`close`]
+//! and [`refresh_icon`] send `Shell_NotifyIconW`; [`anchor`] asks `Shell_NotifyIconGetRect`. The start, the switch, a
+//! hand edit of `preferences.json`, the retry timer, `TaskbarCreated`, a display change and the close path all go
+//! through them, so one idempotent rule decides every call.
+//!
+//! The shell's call is a cross-process send. Whether it lets sent messages into the window procedure while it waits is
+//! not stated on the `Shell_NotifyIconW` page and is treated as possible. So the tray's state is never borrowed across
+//! a call: the data the call needs is copied out first, the call is made with the cell free, and the outcome is applied
+//! after. A sync, resync, refresh or close asked while a call is in flight is recorded and carried out once the call has
+//! returned (a close wins over the rest), and a state read answers at any time.
 
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use ft_launcher_core::surface::Mode;
@@ -9,7 +18,7 @@ use windows::core::{w, GUID};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
+    NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4, NOTIFY_ICON_MESSAGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetCursorPos, RegisterWindowMessageW, HICON, WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_MOUSEMOVE,
@@ -23,11 +32,36 @@ pub const UID: u32 = 1;
 pub const TIP: &str = "FinalTools";
 /// `NIN_KEYSELECT` is a macro in the SDK (`NIN_SELECT | NINF_KEY`) with no binding in `windows` 0.101.
 pub const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
-/// How long a failure is kept out of the log after one was written.
+/// How long a failed add is kept out of the log after one was written (sketch 1.3: once a minute at most).
 const FAIL_LOG_GAP: Duration = Duration::from_secs(60);
+
+/// The shell's notification call, as a function a unit test can replace.
+type Notify = fn(NOTIFY_ICON_MESSAGE, &NOTIFYICONDATAW) -> bool;
+
+thread_local! {
+    /// The tray, outside the app state: a shell call may let sent messages in, and none of them finds a cell borrowed.
+    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+    /// The registered `TaskbarCreated` id, read by the window procedure for every message without borrowing the tray;
+    /// 0 before [`install`] or when registration failed: then no message matches.
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// What [`notify`] calls: the shell, or a unit test's stand-in.
+    static NOTIFY: Cell<Notify> = Cell::new(shell_notify);
+}
+
+fn shell_notify(action: NOTIFY_ICON_MESSAGE, nid: &NOTIFYICONDATAW) -> bool {
+    // SAFETY: the structure is sized and filled; the window is ours.
+    unsafe { Shell_NotifyIconW(action, nid) }.as_bool()
+}
+
+/// One shell call. Made with the tray's cell free: the caller has copied `nid` out and set `in_flight`.
+fn notify(action: NOTIFY_ICON_MESSAGE, nid: &NOTIFYICONDATAW) -> bool {
+    NOTIFY.with(|n| n.get())(action, nid)
+}
 
 pub struct Tray {
     hwnd: HWND,
+    /// The message the icon's events arrive as (`uCallbackMessage`).
+    callback: u32,
     /// The icon the shell holds now: one of `tray_icon`'s process-life icons, or a remake after a DPI change.
     icon: HICON,
     /// `icon` is a remake, this module's to destroy once the shell has let go of it.
@@ -37,14 +71,50 @@ pub struct Tray {
     /// Remade icons the shell has been told to drop; destroyed on the close path after `NIM_DELETE`.
     retired: Vec<HICON>,
     shown: bool,
-    pub adds: u32,
-    pub resyncs: u32,
-    pub fails: u32,
-    /// The registered `TaskbarCreated` id; 0 when registration failed: then no message matches.
-    pub taskbar_created: u32,
+    adds: u32,
+    resyncs: u32,
+    /// Shell calls that were refused: an add the modify did not rescue, or a delete.
+    fails: u32,
     /// What the icon's last press saw.
     mark: Option<ClickMark>,
     last_fail_log: Option<Instant>,
+    /// A shell call is in flight with the cell free; what is asked meanwhile waits in `deferred`.
+    in_flight: bool,
+    deferred: Deferred,
+}
+
+/// What was asked while a shell call was in flight, carried out once it has returned.
+#[derive(Default)]
+struct Deferred {
+    /// The close path's rest, run once the icon is deleted.
+    close: Option<fn()>,
+    resync: bool,
+    /// The last 托盘图标 asked.
+    wanted: Option<bool>,
+    refresh: bool,
+}
+
+impl Deferred {
+    fn is_empty(&self) -> bool {
+        self.close.is_none() && !self.resync && self.wanted.is_none() && !self.refresh
+    }
+
+    fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.close.is_some() {
+            parts.push("close".to_string());
+        }
+        if self.resync {
+            parts.push("resync".to_string());
+        }
+        if let Some(w) = self.wanted {
+            parts.push(format!("sync (wanted {w})"));
+        }
+        if self.refresh {
+            parts.push("refresh".to_string());
+        }
+        parts.join(", ")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +124,24 @@ pub enum SyncOutcome {
     Removed,
     Unchanged,
     Failed,
+}
+
+/// How a request to this module ended: run now, recorded for the end of the shell call in flight, or no tray installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Done(SyncOutcome),
+    Deferred,
+    NoTray,
+}
+
+/// The counters and the mark, for the test state line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub shown: bool,
+    pub adds: u32,
+    pub resyncs: u32,
+    pub fails: u32,
+    pub mark: Option<ClickMark>,
 }
 
 /// The event a `WM_TRAY` message carries, decoded from version 4's packing.
@@ -92,12 +180,10 @@ pub enum TrayCommand {
 }
 
 impl Tray {
-    /// Registers `TaskbarCreated`; the shell is not called until [`sync`].
-    pub fn new(hwnd: HWND) -> Tray {
-        // SAFETY: registering a well-known message name.
-        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    fn new(hwnd: HWND, callback: u32) -> Tray {
         Tray {
             hwnd,
+            callback,
             icon: HICON::default(),
             icon_is_remake: false,
             px: 0,
@@ -106,33 +192,20 @@ impl Tray {
             adds: 0,
             resyncs: 0,
             fails: 0,
-            taskbar_created,
             mark: None,
             last_fail_log: None,
+            in_flight: false,
+            deferred: Deferred::default(),
         }
     }
 
-    pub fn shown(&self) -> bool {
-        self.shown
-    }
-
-    pub fn mark(&self) -> Option<ClickMark> {
-        self.mark
-    }
-
-    /// Whether `msg` is the shell's `TaskbarCreated`. A failed registration is 0, and so is `WM_NULL`, which every
-    /// tracked menu posts: without the first test every menu would count as a shell restart.
-    pub fn is_taskbar_created(&self, msg: u32) -> bool {
-        self.taskbar_created != 0 && msg == self.taskbar_created
-    }
-
-    fn data(&self, msg: u32) -> NOTIFYICONDATAW {
+    fn data(&self) -> NOTIFYICONDATAW {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: UID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
-            uCallbackMessage: msg,
+            uCallbackMessage: self.callback,
             hIcon: self.icon,
             ..Default::default()
         };
@@ -142,14 +215,18 @@ impl Tray {
         nid
     }
 
-    /// The icon for the primary DPI now: the process-life small icon the first time, a remake when the side changed.
+    /// The icon for the primary DPI now: the process-life small icon while its side is the one asked, else a remake.
+    /// The process-life icon keeps the side it was drawn at, so a first reveal after a DPI change while hidden is
+    /// remade too.
     fn ensure_icon(&mut self) {
         let px = tray_icon::small_px();
         if self.icon.is_invalid() {
-            self.icon = tray_icon::small();
+            let (icon, side) = tray_icon::small_with_side();
+            self.icon = icon;
             self.icon_is_remake = false;
-            self.px = px;
-        } else if px != self.px {
+            self.px = side;
+        }
+        if self.icon.is_invalid() || px != self.px {
             if let Some(h) = tray_icon::draw(px, tray_icon::FILL, tray_icon::GLYPH) {
                 if self.icon_is_remake {
                     self.retired.push(self.icon);
@@ -170,78 +247,272 @@ impl Tray {
     }
 }
 
-/// The only function that calls the shell. `wanted` is 托盘图标; `msg` the callback message.
-pub fn sync(t: &mut Tray, wanted: bool, msg: u32) -> SyncOutcome {
-    match (wanted, t.shown) {
-        (true, false) => {
-            t.ensure_icon();
-            let mut nid = t.data(msg);
-            // SAFETY: the structure is sized and filled; the window is ours.
-            let (ok, outcome) = unsafe {
-                if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                    (true, SyncOutcome::Added)
-                } else if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
-                    // The icon may still exist from a previous process of ours.
-                    (true, SyncOutcome::Modified)
-                } else {
-                    (false, SyncOutcome::Failed)
-                }
-            };
-            if !ok {
-                t.fails += 1;
-                t.log_failure("the icon could not be added; it is tried again");
-                return SyncOutcome::Failed;
-            }
-            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            // SAFETY: as above.
-            if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid) }.as_bool() {
-                log("tray: NIM_SETVERSION refused; the icon's events keep the old packing");
-            }
-            t.shown = true;
-            if outcome == SyncOutcome::Added {
-                t.adds += 1;
-            }
-            outcome
+// ------------------------------------------------------------------------------------------------ the cell
+
+/// Registers `TaskbarCreated` and installs the tray for this window; the shell is not called until [`sync`].
+pub fn install(hwnd: HWND, callback: u32) {
+    // SAFETY: registering a well-known message name.
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED.with(|c| c.set(taskbar_created));
+    TRAY.with(|t| *t.borrow_mut() = Some(Tray::new(hwnd, callback)));
+}
+
+/// Whether `msg` is the shell's `TaskbarCreated`, read without the tray borrowed. A failed registration is 0, and so
+/// is `WM_NULL`, which every tracked menu posts: without the first test every menu would count as a shell restart.
+pub fn is_taskbar_created(msg: u32) -> bool {
+    let id = TASKBAR_CREATED.with(|c| c.get());
+    id != 0 && msg == id
+}
+
+/// A borrow for the step before or after a shell call, never across one.
+fn with<R>(f: impl FnOnce(&mut Tray) -> R) -> Option<R> {
+    TRAY.with(|t| t.borrow_mut().as_mut().map(f))
+}
+
+/// Whether the shell holds the icon (as this module last saw it).
+pub fn shown() -> bool {
+    with(|t| t.shown).unwrap_or(false)
+}
+
+/// The counters and the mark; `None` with no tray, or while the cell is borrowed, which no shell call makes it.
+pub fn state() -> Option<Counts> {
+    TRAY.with(|t| {
+        let t = t.try_borrow().ok()?;
+        let t = t.as_ref()?;
+        Some(Counts { shown: t.shown, adds: t.adds, resyncs: t.resyncs, fails: t.fails, mark: t.mark })
+    })
+}
+
+/// A press records what the input window was doing; a hover changes nothing, so the pointer moving inside the icon
+/// between the press and the select cannot overwrite what the press saw.
+pub fn note(ev: TrayEvent, shown_now: Option<Mode>) {
+    if ev == TrayEvent::Press {
+        with(|t| t.mark = Some(ClickMark { shown_at_press: shown_now }));
+    }
+}
+
+/// Every select consumes the mark.
+pub fn take_mark() -> Option<ClickMark> {
+    with(|t| t.mark.take()).flatten()
+}
+
+// ------------------------------------------------------------------------------------------- the shell
+
+/// What one shell call does, decided under the borrow and run with the cell free.
+enum Plan {
+    Nothing,
+    Add(NOTIFYICONDATAW),
+    Delete(NOTIFYICONDATAW),
+}
+
+/// The icon as 托盘图标 says: added (or modified, when a previous process of ours left it) while wanted and not shown,
+/// deleted while shown and not wanted, else nothing. Deferred while a shell call is in flight.
+pub fn sync(wanted: bool) -> Asked {
+    match with(|t| {
+        if t.in_flight {
+            t.deferred.wanted = Some(wanted);
         }
-        (false, true) => {
-            let nid = t.data(msg);
-            // SAFETY: as above.
-            if !unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) }.as_bool() {
-                log("tray: NIM_DELETE refused; a stale icon vanishes when hovered");
-            }
-            t.shown = false;
-            SyncOutcome::Removed
-        }
-        _ => SyncOutcome::Unchanged,
+        t.in_flight
+    }) {
+        None => Asked::NoTray,
+        Some(true) => Asked::Deferred,
+        Some(false) => Asked::Done(run_sync(wanted)),
     }
 }
 
 /// After `TaskbarCreated`: the shell lost the icon, so it is added again (the icon remade if the primary DPI changed).
-pub fn resync(t: &mut Tray, wanted: bool, msg: u32) -> SyncOutcome {
-    t.shown = false;
-    t.resyncs += 1;
-    sync(t, wanted, msg)
+/// Counted once; deferred while a shell call is in flight.
+pub fn resync(wanted: bool) -> Asked {
+    match with(|t| {
+        if t.in_flight {
+            t.deferred.resync = true;
+            t.deferred.wanted = Some(wanted);
+        } else {
+            t.shown = false;
+            t.resyncs += 1;
+        }
+        t.in_flight
+    }) {
+        None => Asked::NoTray,
+        Some(true) => Asked::Deferred,
+        Some(false) => Asked::Done(run_sync(wanted)),
+    }
 }
 
 /// After a display change while shown: a remake for the new primary DPI goes to the shell with `NIM_MODIFY`.
-pub fn refresh_icon(t: &mut Tray, msg: u32) {
-    if !t.shown {
+/// Deferred while a shell call is in flight.
+pub fn refresh_icon() -> Asked {
+    let plan = with(|t| {
+        if t.in_flight {
+            t.deferred.refresh = true;
+            return None;
+        }
+        if !t.shown {
+            return Some(Plan::Nothing);
+        }
+        let before = t.icon;
+        t.ensure_icon();
+        if t.icon == before {
+            return Some(Plan::Nothing);
+        }
+        t.in_flight = true;
+        Some(Plan::Add(t.data()))
+    });
+    match plan {
+        None => Asked::NoTray,
+        Some(None) => Asked::Deferred,
+        Some(Some(Plan::Nothing)) => Asked::Done(SyncOutcome::Unchanged),
+        Some(Some(Plan::Add(nid))) => {
+            let ok = notify(NIM_MODIFY, &nid);
+            with(|t| t.in_flight = false);
+            if !ok {
+                log("tray: NIM_MODIFY refused after a display change");
+            }
+            carry_out();
+            Asked::Done(if ok { SyncOutcome::Modified } else { SyncOutcome::Failed })
+        }
+        Some(Some(Plan::Delete(_))) => unreachable!("a refresh never deletes"),
+    }
+}
+
+/// The close path's start: the icon is deleted (whatever is asked during that call is dropped, since the program is
+/// ending), the remakes are destroyed, then `after` runs the rest of the close. With no tray `after` runs at once;
+/// while a shell call is in flight the whole of it waits for the call's return.
+pub fn close(after: fn()) -> Asked {
+    match with(|t| {
+        if t.in_flight {
+            t.deferred.close = Some(after);
+        }
+        t.in_flight
+    }) {
+        None => {
+            after();
+            Asked::NoTray
+        }
+        Some(true) => Asked::Deferred,
+        Some(false) => Asked::Done(finish_close(after)),
+    }
+}
+
+fn finish_close(after: fn()) -> SyncOutcome {
+    let outcome = run_call(false);
+    with(|t| {
+        let dropped = std::mem::take(&mut t.deferred);
+        if !dropped.is_empty() {
+            log(&format!("tray: asked during the close's delete and dropped: {}", dropped.describe()));
+        }
+        destroy_retired(t);
+    });
+    after();
+    outcome
+}
+
+/// One sync, then whatever was asked while its call was in flight.
+fn run_sync(wanted: bool) -> SyncOutcome {
+    let outcome = run_call(wanted);
+    carry_out();
+    outcome
+}
+
+/// The shell call for `wanted` against the state now, in three steps: the plan under the borrow, the call with the
+/// cell free, the outcome under the borrow again. Logs every change and, throttled, every failed add.
+fn run_call(wanted: bool) -> SyncOutcome {
+    let Some(plan) = with(|t| match (wanted, t.shown) {
+        (true, false) => {
+            t.ensure_icon();
+            t.in_flight = true;
+            Plan::Add(t.data())
+        }
+        (false, true) => {
+            t.in_flight = true;
+            Plan::Delete(t.data())
+        }
+        _ => Plan::Nothing,
+    }) else {
+        return SyncOutcome::Unchanged;
+    };
+    match plan {
+        Plan::Nothing => SyncOutcome::Unchanged,
+        Plan::Add(mut nid) => {
+            let outcome = if notify(NIM_ADD, &nid) {
+                SyncOutcome::Added
+            } else if notify(NIM_MODIFY, &nid) {
+                // The icon may still exist from a previous process of ours.
+                SyncOutcome::Modified
+            } else {
+                SyncOutcome::Failed
+            };
+            let version_ok = outcome == SyncOutcome::Failed || {
+                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                notify(NIM_SETVERSION, &nid)
+            };
+            with(|t| {
+                t.in_flight = false;
+                match outcome {
+                    SyncOutcome::Failed => {
+                        t.fails += 1;
+                        t.log_failure("the icon could not be added; it is tried again");
+                    }
+                    _ => {
+                        t.shown = true;
+                        if outcome == SyncOutcome::Added {
+                            t.adds += 1;
+                        }
+                        log(&format!("tray: {outcome:?} (wanted {wanted})"));
+                        if !version_ok {
+                            log("tray: NIM_SETVERSION refused; the icon's events keep the old packing");
+                        }
+                    }
+                }
+            });
+            outcome
+        }
+        Plan::Delete(nid) => {
+            let ok = notify(NIM_DELETE, &nid);
+            with(|t| {
+                t.in_flight = false;
+                // Best effort: the icon counts as gone either way, and a refused delete is counted.
+                t.shown = false;
+                if !ok {
+                    t.fails += 1;
+                    log("tray: NIM_DELETE refused; a stale icon vanishes when hovered");
+                }
+                log(&format!("tray: Removed (wanted {wanted})"));
+            });
+            SyncOutcome::Removed
+        }
+    }
+}
+
+/// What was asked while the last call was in flight, in order of precedence: a close ends it; else a resync or a sync
+/// with the last 托盘图标 asked, then a refresh. Each of these may defer more, which the call it makes carries out.
+fn carry_out() {
+    let Some(d) = with(|t| std::mem::take(&mut t.deferred)) else { return };
+    if d.is_empty() {
         return;
     }
-    let before = t.icon;
-    t.ensure_icon();
-    if t.icon != before {
-        let nid = t.data(msg);
-        // SAFETY: as above.
-        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
-            log("tray: NIM_MODIFY refused after a display change");
-        }
+    log(&format!("tray: asked during a shell call, run after it: {}", d.describe()));
+    if let Some(after) = d.close {
+        finish_close(after);
+        return;
+    }
+    if d.resync {
+        with(|t| {
+            t.shown = false;
+            t.resyncs += 1;
+        });
+        run_sync(d.wanted.unwrap_or(true));
+    } else if let Some(wanted) = d.wanted {
+        run_sync(wanted);
+    }
+    if d.refresh {
+        refresh_icon();
     }
 }
 
 /// The close path's end for the icons: every retired remake, and the current remake, are destroyed once the shell
 /// holds none of them (after `NIM_DELETE`).
-pub fn destroy_retired(t: &mut Tray) {
+fn destroy_retired(t: &mut Tray) {
     debug_assert!(!t.shown);
     if t.icon_is_remake {
         t.retired.push(t.icon);
@@ -253,6 +524,24 @@ pub fn destroy_retired(t: &mut Tray) {
         let _ = unsafe { DestroyIcon(h) };
     }
 }
+
+/// One anchor for mouse and keyboard: the icon's rectangle from the shell, else the pointer. The window handle is
+/// copied out first, so the shell is asked with the cell free.
+pub fn anchor() -> POINT {
+    let Some(hwnd) = with(|t| t.hwnd) else { return POINT::default() };
+    let id = NOTIFYICONIDENTIFIER { cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: hwnd, uID: UID, guidItem: GUID::zeroed() };
+    // SAFETY: plain queries.
+    unsafe {
+        if let Ok(r) = Shell_NotifyIconGetRect(&id) {
+            return POINT { x: r.left, y: r.top };
+        }
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        p
+    }
+}
+
+// ------------------------------------------------------------------------------------------- pure rules
 
 /// Version 4's packing: `LOWORD(lParam)` the event, `HIWORD(lParam)` the icon id, `wParam` the anchor point.
 pub fn decode(wp: WPARAM, lp: LPARAM) -> TrayEvent {
@@ -268,19 +557,6 @@ pub fn decode(wp: WPARAM, lp: LPARAM) -> TrayEvent {
         WM_CONTEXTMENU => TrayEvent::ContextMenu { at, keyboard: x == -1 && y == -1 },
         other => TrayEvent::Other(other),
     }
-}
-
-/// A press records what the input window was doing; a hover changes nothing, so the pointer moving inside the icon
-/// between the press and the select cannot overwrite what the press saw.
-pub fn note(t: &mut Tray, ev: TrayEvent, shown_now: Option<Mode>) {
-    if ev == TrayEvent::Press {
-        t.mark = Some(ClickMark { shown_at_press: shown_now });
-    }
-}
-
-/// Every select consumes the mark.
-pub fn take_mark(t: &mut Tray) -> Option<ClickMark> {
-    t.mark.take()
 }
 
 /// The toggle: a mouse select acts on what its press saw (the deactivation a click on the taskbar may cause can hide
@@ -318,24 +594,10 @@ pub fn command_of(index: usize) -> Option<TrayCommand> {
     }
 }
 
-/// One anchor for mouse and keyboard: the icon's rectangle from the shell, else the pointer.
-pub fn anchor(t: &Tray) -> POINT {
-    let id = NOTIFYICONIDENTIFIER { cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: t.hwnd, uID: UID, guidItem: GUID::zeroed() };
-    // SAFETY: plain queries.
-    unsafe {
-        if let Ok(r) = Shell_NotifyIconGetRect(&id) {
-            return POINT { x: r.left, y: r.top };
-        }
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
-        p
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_RBUTTONUP};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_APP, WM_LBUTTONUP, WM_RBUTTONUP};
 
     #[test]
     fn menu_items_texts_and_order() {
@@ -394,20 +656,192 @@ mod tests {
         assert_eq!(on_select(shown, true, None), SelectAction::Summon, "the keyboard ignores the mark");
         assert_eq!(on_select(hidden, true, Some(Mode::Launcher)), SelectAction::Hide(Mode::Launcher));
 
-        let mut t = Tray::new(HWND::default());
-        assert!(!t.is_taskbar_created(0), "0 never matches: WM_NULL follows every menu");
-        assert_eq!(t.mark(), None);
-        note(&mut t, TrayEvent::Hover, Some(Mode::Launcher));
-        assert_eq!(t.mark(), None, "a hover writes no mark");
-        note(&mut t, TrayEvent::Press, Some(Mode::Launcher));
-        note(&mut t, TrayEvent::Hover, None);
-        assert_eq!(t.mark(), shown, "a hover after a press leaves the mark");
-        note(&mut t, TrayEvent::Press, None);
-        assert_eq!(t.mark(), hidden, "a second press replaces it");
-        assert_eq!(take_mark(&mut t), hidden);
-        assert_eq!(take_mark(&mut t), None, "consumed");
-        note(&mut t, TrayEvent::Select { at: POINT::default(), keyboard: false }, Some(Mode::Launcher));
-        note(&mut t, TrayEvent::Other(WM_LBUTTONUP), Some(Mode::Launcher));
-        assert_eq!(t.mark(), None, "only a press writes");
+        assert!(!is_taskbar_created(0), "before the install nothing matches");
+        assert_eq!(state(), None);
+        assert_eq!(take_mark(), None, "no tray: no mark");
+        install(HWND::default(), WM_APP + 23);
+        assert!(!is_taskbar_created(0), "0 never matches: WM_NULL follows every menu");
+        assert_eq!(state().unwrap().mark, None);
+        note(TrayEvent::Hover, Some(Mode::Launcher));
+        assert_eq!(state().unwrap().mark, None, "a hover writes no mark");
+        note(TrayEvent::Press, Some(Mode::Launcher));
+        note(TrayEvent::Hover, None);
+        assert_eq!(state().unwrap().mark, shown, "a hover after a press leaves the mark");
+        note(TrayEvent::Press, None);
+        assert_eq!(state().unwrap().mark, hidden, "a second press replaces it");
+        assert_eq!(take_mark(), hidden);
+        assert_eq!(take_mark(), None, "consumed");
+        note(TrayEvent::Select { at: POINT::default(), keyboard: false }, Some(Mode::Launcher));
+        note(TrayEvent::Other(WM_LBUTTONUP), Some(Mode::Launcher));
+        assert_eq!(state().unwrap().mark, None, "only a press writes");
+    }
+
+    // ------------------------------------------------------------------- the shell's re-entry, with a stand-in
+
+    thread_local! {
+        /// Every action the stand-in was called with, in order.
+        static CALLS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        /// What the stand-in saw when it called back into the module from inside the call.
+        static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static AFTER_RAN: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn calls() -> Vec<u32> {
+        CALLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+
+    fn seen() -> Vec<String> {
+        SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    fn after() {
+        AFTER_RAN.with(|a| a.set(a.get() + 1));
+    }
+
+    /// A shell that takes every call and asks nothing back.
+    fn quiet(action: NOTIFY_ICON_MESSAGE, _: &NOTIFYICONDATAW) -> bool {
+        CALLS.with(|c| c.borrow_mut().push(action.0));
+        true
+    }
+
+    /// A shell that, during the add, asks a sync, reads the state and asks the close: the three entry points the
+    /// window procedure reaches for a sent message.
+    fn closes_during_add(action: NOTIFY_ICON_MESSAGE, nid: &NOTIFYICONDATAW) -> bool {
+        CALLS.with(|c| c.borrow_mut().push(action.0));
+        if action == NIM_ADD {
+            let s = sync(true);
+            let st = state();
+            let c = close(after);
+            SEEN.with(|v| v.borrow_mut().push(format!("sync {s:?}; state {st:?}; close {c:?}")));
+        }
+        assert_eq!(nid.uID, UID);
+        true
+    }
+
+    /// A shell that, during the delete, asks a sync back on and reads the state.
+    fn syncs_during_delete(action: NOTIFY_ICON_MESSAGE, _: &NOTIFYICONDATAW) -> bool {
+        CALLS.with(|c| c.borrow_mut().push(action.0));
+        if action == NIM_DELETE {
+            let s = sync(true);
+            let st = state();
+            SEEN.with(|v| v.borrow_mut().push(format!("sync {s:?}; state {st:?}")));
+        }
+        true
+    }
+
+    /// A shell that refuses the add and the modify.
+    fn refuses(action: NOTIFY_ICON_MESSAGE, _: &NOTIFYICONDATAW) -> bool {
+        CALLS.with(|c| c.borrow_mut().push(action.0));
+        action == NIM_DELETE || action == NIM_SETVERSION
+    }
+
+    fn counts() -> Counts {
+        state().expect("the tray is installed and not borrowed")
+    }
+
+    /// A close asked from inside the add's call: nothing panics, the state read answers, the add completes, then the
+    /// close deletes the icon and runs the rest of the close; the sync asked meanwhile is dropped by the close.
+    #[test]
+    fn a_close_asked_during_a_shell_call_runs_after_it_and_deletes_the_icon() {
+        install(HWND::default(), WM_APP + 23);
+        NOTIFY.with(|n| n.set(closes_during_add));
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
+        assert_eq!(calls(), [NIM_ADD.0, NIM_SETVERSION.0, NIM_DELETE.0], "the add completes before the close's delete");
+        assert_eq!(seen(), ["sync Deferred; state Some(Counts { shown: false, adds: 0, resyncs: 0, fails: 0, mark: None }); close Deferred"]);
+        let c = counts();
+        assert_eq!((c.shown, c.adds, c.fails), (false, 1, 0), "{c:?}");
+        assert_eq!(AFTER_RAN.with(|a| a.get()), 1, "the rest of the close ran once, after the delete");
+        // Nothing is left waiting.
+        NOTIFY.with(|n| n.set(quiet));
+        assert_eq!(sync(false), Asked::Done(SyncOutcome::Unchanged));
+        assert!(calls().is_empty());
+    }
+
+    /// A sync asked from inside the delete's call runs once the delete has returned: one more add.
+    #[test]
+    fn a_sync_asked_during_a_shell_call_runs_once_after_it() {
+        install(HWND::default(), WM_APP + 23);
+        NOTIFY.with(|n| n.set(quiet));
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
+        assert_eq!(calls(), [NIM_ADD.0, NIM_SETVERSION.0]);
+        NOTIFY.with(|n| n.set(syncs_during_delete));
+        assert_eq!(sync(false), Asked::Done(SyncOutcome::Removed));
+        assert_eq!(calls(), [NIM_DELETE.0, NIM_ADD.0, NIM_SETVERSION.0], "the deferred sync adds once the delete has returned");
+        assert_eq!(seen(), ["sync Deferred; state Some(Counts { shown: true, adds: 1, resyncs: 0, fails: 0, mark: None })"]);
+        let c = counts();
+        assert_eq!((c.shown, c.adds, c.resyncs, c.fails), (true, 2, 0, 0), "{c:?}");
+        // The same sync asked with no call in flight runs at once.
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Unchanged));
+        assert!(calls().is_empty());
+    }
+
+    /// The counters: a refused add is a failure and the icon stays unshown; a resync is counted once and its modify
+    /// (the shell still holding the icon) is logged as such; a refused delete is a failure too, and the icon counts
+    /// as gone.
+    #[test]
+    fn the_counters_follow_the_shells_answers() {
+        install(HWND::default(), WM_APP + 23);
+        NOTIFY.with(|n| n.set(refuses));
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Failed));
+        assert_eq!(calls(), [NIM_ADD.0, NIM_MODIFY.0], "no version is set on a failed add");
+        let c = counts();
+        assert_eq!((c.shown, c.adds, c.fails), (false, 0, 1), "{c:?}");
+        NOTIFY.with(|n| n.set(quiet));
+        assert_eq!(resync(true), Asked::Done(SyncOutcome::Added));
+        assert_eq!(resync(true), Asked::Done(SyncOutcome::Added), "a resync adds again whatever the state said");
+        assert_eq!(calls(), [NIM_ADD.0, NIM_SETVERSION.0, NIM_ADD.0, NIM_SETVERSION.0]);
+        let c = counts();
+        assert_eq!((c.shown, c.adds, c.resyncs, c.fails), (true, 2, 2, 1), "{c:?}");
+        NOTIFY.with(|n| n.set(|a, _| {
+            CALLS.with(|c| c.borrow_mut().push(a.0));
+            a != NIM_DELETE
+        }));
+        assert_eq!(sync(false), Asked::Done(SyncOutcome::Removed), "a refused delete still counts the icon as gone");
+        assert_eq!(calls(), [NIM_DELETE.0]);
+        let c = counts();
+        assert_eq!((c.shown, c.fails), (false, 2), "{c:?}");
+        assert_eq!(close(after), Asked::Done(SyncOutcome::Unchanged), "nothing to delete at the close");
+        assert_eq!(AFTER_RAN.with(|a| a.get()), 1);
+    }
+
+    thread_local! {
+        static ASKED_ONCE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// A shell that, during the first add only, asks a resync and a refresh: what `TaskbarCreated` and a display
+    /// change ask when they arrive inside a call.
+    fn resyncs_during_add(action: NOTIFY_ICON_MESSAGE, _: &NOTIFYICONDATAW) -> bool {
+        CALLS.with(|c| c.borrow_mut().push(action.0));
+        if action == NIM_ADD && !ASKED_ONCE.with(|a| a.replace(true)) {
+            let r = resync(true);
+            let f = refresh_icon();
+            let st = state().map(|c| (c.shown, c.adds, c.resyncs));
+            SEEN.with(|v| v.borrow_mut().push(format!("resync {r:?}; refresh {f:?}; state {st:?}")));
+        }
+        true
+    }
+
+    /// A resync asked from inside a call is counted once and adds once the call has returned; a refresh asked there
+    /// runs after it and, at the same side, asks the shell nothing.
+    #[test]
+    fn a_resync_asked_during_a_shell_call_runs_once_after_it() {
+        install(HWND::default(), WM_APP + 23);
+        NOTIFY.with(|n| n.set(resyncs_during_add));
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
+        assert_eq!(seen(), ["resync Deferred; refresh Deferred; state Some((false, 0, 0))"]);
+        assert_eq!(calls(), [NIM_ADD.0, NIM_SETVERSION.0, NIM_ADD.0, NIM_SETVERSION.0], "the resync adds again after the first add");
+        let c = counts();
+        assert_eq!((c.shown, c.adds, c.resyncs, c.fails), (true, 2, 1, 0), "{c:?}");
+        assert_eq!(refresh_icon(), Asked::Done(SyncOutcome::Unchanged), "the same side: nothing to remake");
+        assert!(calls().is_empty());
+    }
+
+    /// With no tray installed the close still runs the rest of the close path.
+    #[test]
+    fn a_close_with_no_tray_runs_the_rest() {
+        assert_eq!(close(after), Asked::NoTray);
+        assert_eq!(AFTER_RAN.with(|a| a.get()), 1);
+        assert_eq!(sync(true), Asked::NoTray);
+        assert!(!shown());
     }
 }
