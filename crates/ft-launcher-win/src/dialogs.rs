@@ -21,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MF_STRING, MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MF_SEPARATOR, MF_STRING, MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TPM_TOPALIGN, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_NULL, WM_SETFONT,
     WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -91,6 +91,58 @@ pub fn track_menu(owner: HWND, labels: &[String], at: POINT) -> Option<usize> {
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= labels.len()).map(|c| c - 1)
+    }
+}
+
+/// An entry of the tray menu (04-preferences' REQ-411).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuEntry {
+    Item { label: String, default: bool },
+    Separator,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuResult {
+    /// The index of the chosen entry among `entries`, separators counted.
+    Chosen(usize),
+    Dismissed,
+    /// The owner could not be given the foreground, so no menu was tracked: it would stay up without input.
+    ForegroundRefused,
+}
+
+/// Shows a popup menu of items and separators at a screen point, the default item bold. The owner must be the
+/// foreground window first (the menu would not close on a click outside otherwise), so a refused foreground shows
+/// nothing and is logged.
+pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> MenuResult {
+    let _modal = Modal::enter();
+    // SAFETY: a menu created, shown and destroyed here; the owner is our window.
+    unsafe {
+        if !SetForegroundWindow(owner).as_bool() {
+            crate::util::log("tray: menu not shown, the foreground could not be taken");
+            return MenuResult::ForegroundRefused;
+        }
+        let Ok(menu) = CreatePopupMenu() else { return MenuResult::Dismissed };
+        for (i, e) in entries.iter().enumerate() {
+            match e {
+                MenuEntry::Item { label, default } => {
+                    let _ = AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(label.replace('&', "&&")));
+                    if *default {
+                        let _ = SetMenuDefaultItem(menu, (i + 1) as u32, 0);
+                    }
+                }
+                MenuEntry::Separator => {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+            }
+        }
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
+        let cmd = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0;
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= entries.len()) {
+            Some(c) => MenuResult::Chosen(c - 1),
+            None => MenuResult::Dismissed,
+        }
     }
 }
 

@@ -5889,6 +5889,8 @@ mod preferences {
         const CLOSE: usize = 3;
         const DPI: usize = 4;
         const QUERY: usize = 5;
+        /// `TestCommand::Page(PageId::Launcher)`: 6 with the page's row in the high word.
+        const PAGE_LAUNCHER: usize = 6 | (1 << 16);
         /// K-431's declared values: the fallback time after closing; the line for the second readings, taken after the
         /// drawing factory is replaced, above the reference after the query read the same way (4 MiB, the owner's
         /// ruling after evidence round 3); and the total limit for the first readings.
@@ -6087,6 +6089,8 @@ mod preferences {
                 desk_line(l.hwnd, l.pid()),
                 desk_report()
             );
+            // 04's PR 3 opens on 常规; these tests drive 输入窗, so the launcher is asked to show it first.
+            assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_LAUNCHER), 1);
             let lines = query(l, setup, "the settings window's state", |m| m.contains_key("hwnd"));
             assert_eq!(lines["hwnd"], (hwnd.0 as usize).to_string());
             assert_eq!(lines["page"], "输入窗");
@@ -7311,6 +7315,835 @@ mod preferences {
                 path.display()
             );
             l.quit();
+        }
+
+        /// 04-preferences PR 3: the tray icon, 退出, Alt+F4 and `SC_CLOSE`, autostart and the 常规 page. The tray is
+        /// reached through its seam (`WM_TEST_TRAY`, the launcher's own `on_tray`), never through the shell's icon;
+        /// the startup entry is the test build's fake file under the data folder, never the machine's. Each
+        /// assertion reads an outcome the launcher wrote once a seam command returned, or a window state read from
+        /// the window itself; before a key is sent the focus or the foreground it needs has been seen. Nothing waits
+        /// to win a race. Where the window is summoned from the tray, whether it is in front is printed, not
+        /// asserted: no page grants the owner the foreground after a click on a notification icon (sketch 2.3).
+        mod pr3 {
+            use super::*;
+            use ft_launcher_core::persist::{decode_user_data, USER_DATA_FILE};
+            use ft_launcher_win::settings::general::text;
+            use ft_launcher_win::startup::RawEntry;
+            use ft_launcher_win::windows::core::w;
+            use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+            use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{
+                GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE,
+                GUI_SYSTEMMENUMODE, SC_CLOSE, SC_KEYMENU, WM_CANCELMODE, WM_SYSCOMMAND,
+            };
+            use ft_prefs_core::startup::{command_line, decode_fake, encode_fake, APPROVAL_LEN, DISABLED_TAG};
+
+            /// The seam's events (sketch 2.5).
+            const HOVER: usize = 1;
+            const PRESS: usize = 2;
+            const SELECT: usize = 3;
+            const KEYSELECT: usize = 4;
+            const MENU: usize = 5;
+            /// The seam's menu items: 10 + the entry's index in the menu, the separator counted.
+            const SHOW_INPUT: usize = 10;
+            const HISTORY: usize = 11;
+            const SETTINGS: usize = 13;
+            const QUIT: usize = 14;
+            /// `TestCommand::Page(PageId::General)`: 6 with row 0.
+            const PAGE_GENERAL: usize = 6;
+            const INPUT_CLASS: &str = ft_launcher_win::instance::CLASS;
+            const NOTICE_CLASS: &str = "FinalTools.Notice";
+            /// A startup entry that names a FinalTools somewhere else.
+            const OTHER_EXE: &str = r"C:\ft-desktop-other-place\FinalTools.exe";
+            /// 03's 前往 on a folder that does not exist: the one notice a test can raise at will.
+            const MISSING: &str = r"C:\ft-desktop-no-such-folder\x";
+            const MENU_LABELS: [&str; 4] = ["显示输入窗", "剪贴板历史", "设置", "退出"];
+
+            fn tray_line(l: &Launcher) -> TrayLine {
+                l.state().tray.expect("the launcher reports its tray")
+            }
+
+            /// Waits until the shell holds the icon: the add is retried while the shell is not ready.
+            fn tray_shown(l: &Launcher) -> TrayLine {
+                l.wait("the tray icon shown", |s| s.tray.as_ref().is_some_and(|t| t.shown)).tray.unwrap()
+            }
+
+            /// A mouse click on the icon with the window shown: the press marks it, the select hides it.
+            fn hide_by_click(l: &Launcher, what: &str) {
+                assert_eq!(l.tray(PRESS), 1, "{what}: the press");
+                assert_eq!(tray_line(l).mark, "shown", "{what}: the press saw the window shown");
+                assert_eq!(l.tray(SELECT), 1, "{what}: the select");
+                l.wait_hidden(what);
+            }
+
+            fn this_exe() -> PathBuf {
+                PathBuf::from(env!("CARGO_BIN_EXE_finaltools"))
+            }
+
+            fn fake_text(setup: &Setup) -> Option<String> {
+                std::fs::read_to_string(setup.startup_fake_path()).ok()
+            }
+
+            fn fake(setup: &Setup) -> Option<RawEntry> {
+                fake_text(setup).map(|t| decode_fake(&t).expect("the fake decodes"))
+            }
+
+            /// Writes the fake as the system would hold it: the command for `exe`, and the approval bytes.
+            fn stage(setup: &Setup, exe: Option<&Path>, approved: Option<Vec<u8>>) {
+                let raw = RawEntry { command: exe.map(|p| command_line(p).expect("a short path")), approved };
+                std::fs::write(setup.startup_fake_path(), encode_fake(&raw)).unwrap();
+            }
+
+            /// Twelve approval bytes with this tag: the rule of sketch 5.1.
+            fn approval(tag: u8) -> Vec<u8> {
+                let mut v = vec![0u8; APPROVAL_LEN];
+                v[0] = tag;
+                v
+            }
+
+            fn write_prefs(setup: &Setup, tray: bool) {
+                std::fs::write(setup.data.join(Group::Preferences.file()), format!(r#"{{"v":1,"data":{{"tray":{tray}}}}}"#)).unwrap();
+            }
+
+            /// 托盘图标 as `preferences.json` holds it; the default when the file is not there.
+            fn prefs_tray(setup: &Setup) -> bool {
+                match std::fs::read_to_string(setup.data.join(Group::Preferences.file())) {
+                    Ok(t) => match decode(Group::Preferences, &t) {
+                        Ok(Value::Preferences(p)) => p.tray,
+                        other => panic!("preferences.json does not decode: {other:?}"),
+                    },
+                    Err(_) => true,
+                }
+            }
+
+            /// The `settings_autostart` line: the switch, the entry (`this`, `other`, `none` or `error`), its path and
+            /// the approval.
+            struct Autostart {
+                on: bool,
+                entry: String,
+                exe: String,
+                approval: String,
+            }
+
+            fn autostart(m: &BTreeMap<String, String>) -> Autostart {
+                let f: Vec<&str> = line(m, "autostart").split('\t').collect();
+                match f.len() {
+                    4 => Autostart { on: f[0] == "on", entry: f[1].to_string(), exe: f[2].to_string(), approval: f[3].to_string() },
+                    3 => Autostart { on: f[0] == "on", entry: f[1].to_string(), exe: String::new(), approval: f[2].to_string() },
+                    _ => panic!("the autostart line: {f:?}"),
+                }
+            }
+
+            /// Runs 设置 from a summon as `open_settings` does, but leaves the window on the page it opens on and
+            /// asserts that page is 常规 (REQ-403).
+            fn open_on_general(l: &Launcher, setup: &Setup) -> HWND {
+                l.summon();
+                l.search("shezhi");
+                press(VK_RETURN);
+                let mut hwnd = HWND::default();
+                assert!(
+                    wait_until(WAIT, || {
+                        hwnd = live(l).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
+                        !hwnd.is_invalid() && foreground() == hwnd && !l.shown()
+                    }),
+                    "the settings window in front and the input window hidden\n{}\n{}",
+                    desk_line(l.hwnd, l.pid()),
+                    desk_report()
+                );
+                let lines = query(l, setup, "the settings window's state", |m| m.contains_key("hwnd"));
+                assert_eq!(lines["hwnd"], (hwnd.0 as usize).to_string());
+                assert_eq!(lines["page"], "常规", "the window opens on 常规");
+                hwnd
+            }
+
+            /// Leaves 常规 for 输入窗 and comes back, which reads the startup entry again (REQ-410); the lines after.
+            fn reread_general(l: &Launcher, setup: &Setup) -> BTreeMap<String, String> {
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_LAUNCHER), 1);
+                query(l, setup, "输入窗 shown", |m| line(m, "page") == "输入窗");
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_GENERAL), 1);
+                query(l, setup, "常规 shown again", |m| line(m, "page") == "常规" && m.contains_key("autostart"))
+            }
+
+            /// The UI thread of `hwnd` is in a menu, as the system reports it.
+            fn in_menu(hwnd: HWND) -> bool {
+                let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                // SAFETY: the structure is sized as the page requires; a query on a thread of a process this test started.
+                let ok = unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &mut info) }.is_ok();
+                ok && (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)).0 != 0
+            }
+
+            /// Types `quit` and checks 退出 is the first pick (REQ-407's Latin names).
+            fn quit_first(l: &Launcher) {
+                let s = l.search("quit");
+                let kinds: Vec<&str> = s.actions.iter().map(|a| a.kind.as_str()).collect();
+                assert_eq!(kinds.first().copied(), Some("quit"), "退出 first: {kinds:?}");
+                assert_eq!(s.pick, Some(("action".to_string(), 0)), "the first line selected");
+            }
+
+            /// No window of the process is left: input, notice or settings.
+            fn no_windows_left(pid: u32) {
+                for class in [INPUT_CLASS, NOTICE_CLASS, CLASS] {
+                    assert!(windows_of_process(class, pid).is_empty(), "a {class} window is left");
+                }
+            }
+
+            /// 1.4, 2.3: the icon is there at start; a click hides the shown window with its text kept, a click with
+            /// no mark shows it, and the keyboard's select shows it whatever the mark says.
+            /// Writes: the launcher, at each seam call's return. Reads: the `tray` line and the window's own state.
+            #[test]
+            fn tray_is_shown_at_start_and_select_toggles_the_input_window() {
+                let _one = serial();
+                let _desk = Desk::new();
+                // The default retention: the text must survive a hide.
+                let setup = Setup::new("tray-toggle");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("tray_is_shown_at_start_and_select_toggles_the_input_window", &setup, &l);
+                let t = tray_shown(&l);
+                assert_eq!((t.resyncs, t.fails, t.mark.as_str()), (0, 0, "none"), "{t:?}");
+                l.summon();
+                l.search("ab");
+                hide_by_click(&l, "the click hid the window");
+                let s = l.state();
+                assert_eq!(s.text, "ab", "the text is kept (REQ-411)");
+                assert_eq!(s.tray.unwrap().mark, "none", "the select consumed the mark");
+                // A select with no mark acts on the state now: hidden, so it shows.
+                assert_eq!(l.tray(SELECT), 1);
+                l.wait_shown("the select showed the window", |s| s.text == "ab");
+                println!("after the tray's summon the window is in front: {}", front_is(l.hwnd));
+                hide_by_click(&l, "hidden again");
+                // The keyboard's select ignores the mark (here: a press that saw it hidden) and acts on the state now.
+                assert_eq!(l.tray(PRESS), 1);
+                assert_eq!(tray_line(&l).mark, "hidden");
+                assert_eq!(l.tray(KEYSELECT), 1);
+                l.wait_shown("the keyboard select showed the window", |_| true);
+                assert_eq!(tray_line(&l).mark, "none");
+                l.quit();
+            }
+
+            /// 2.3: the select acts on what the press saw, not on the state now; a hover between them changes nothing;
+            /// a select without a press acts on the state now.
+            /// Writes: the launcher at each seam return. Reads: `mark` and the window's own state right after the
+            /// synchronous seam call.
+            #[test]
+            fn a_select_after_a_press_acts_on_the_state_at_the_press() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("tray-mark");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_select_after_a_press_acts_on_the_state_at_the_press", &setup, &l);
+                tray_shown(&l);
+                l.summon();
+                assert_eq!(l.tray(PRESS), 1);
+                assert_eq!(tray_line(&l).mark, "shown");
+                assert_eq!(l.tray(HOVER), 1);
+                assert_eq!(tray_line(&l).mark, "shown", "a hover never replaces the mark");
+                // The window hides by Esc meanwhile, as a deactivation would hide it before the select arrives.
+                press(VK_ESCAPE);
+                l.wait_hidden("Esc hid the window");
+                assert_eq!(l.tray(SELECT), 1);
+                // The seam is synchronous: once it returned, the select's action has run. It hid, which was nothing.
+                assert!(!l.shown(), "the select acted on the state at the press (shown): it hid, it did not summon");
+                assert_eq!(tray_line(&l).mark, "none");
+                assert_eq!(l.tray(SELECT), 1);
+                l.wait_shown("a select with no mark shows the hidden window", |_| true);
+                assert_eq!(tray_line(&l).mark, "none");
+                l.quit();
+            }
+
+            /// 2.1, 2.4: the four items in order; each runs through the seam; 设置 twice gives one window and logs `Up`
+            /// both times; with the summon gate shut the tray's shows still show (REQ-423).
+            /// Writes: the launcher at each seam return (`tray_menu`), the settings window on `QUERY`. Reads: the
+            /// state lines, the windows' own state, the log.
+            #[test]
+            fn tray_menu_items_in_order_and_each_runs() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("tray-menu");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("tray_menu_items_in_order_and_each_runs", &setup, &l);
+                tray_shown(&l);
+                assert_eq!(l.tray(MENU), 1);
+                let labels: Vec<String> = MENU_LABELS.iter().map(|s| s.to_string()).collect();
+                assert_eq!(l.state().tray_menu, Some(labels), "the menu's items in order");
+                assert!(!l.shown(), "the seam's menu shows nothing by itself");
+                assert_eq!(l.tray(SHOW_INPUT), 1);
+                l.wait_shown("显示输入窗", |s| s.mode == "launcher");
+                println!("after 显示输入窗 the window is in front: {}", front_is(l.hwnd));
+                hide_by_click(&l, "hidden after 显示输入窗");
+                assert_eq!(l.tray(HISTORY), 1);
+                l.wait_shown("剪贴板历史", |s| s.mode == "history");
+                hide_by_click(&l, "hidden after 剪贴板历史");
+                assert_eq!(l.tray(SETTINGS), 1);
+                let mut hwnd = HWND::default();
+                assert!(
+                    wait_until(WAIT, || {
+                        hwnd = live(&l).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
+                        !hwnd.is_invalid()
+                    }),
+                    "the settings window shown; {}",
+                    desk_line(l.hwnd, l.pid())
+                );
+                assert!(!l.shown(), "the input surface is hidden under the settings window");
+                let m = query(&l, &setup, "the settings window's state", |m| m.contains_key("hwnd"));
+                assert_eq!(m["hwnd"], (hwnd.0 as usize).to_string());
+                assert_eq!(m["page"], "常规");
+                println!("after 设置 from the tray the settings window is in front: {}", front_is(hwnd));
+                assert_eq!(l.tray(SETTINGS), 1);
+                let m = query(&l, &setup, "the settings window's state again", |m| m.contains_key("hwnd"));
+                assert_eq!(m["hwnd"], (hwnd.0 as usize).to_string(), "the same window");
+                assert_eq!(live(&l).into_iter().filter(|h| is_shown(*h)).count(), 1, "one settings window");
+                assert!(!l.shown());
+                assert_eq!(l.log_text().matches("settings (tray): Up").count(), 2, "{}", l.log_text());
+                // The summon gate shut (the do-not-disturb case): the tray asks no gate.
+                std::fs::write(&setup.gate, "").unwrap();
+                assert_eq!(l.tray(SHOW_INPUT), 1);
+                l.wait_shown("显示输入窗 with the gate shut", |s| s.mode == "launcher");
+                hide_by_click(&l, "hidden with the gate shut");
+                assert_eq!(l.tray(HISTORY), 1);
+                l.wait_shown("剪贴板历史 with the gate shut", |s| s.mode == "history");
+                hide_by_click(&l, "hidden again with the gate shut");
+                let _ = std::fs::remove_file(&setup.gate);
+                l.quit();
+            }
+
+            /// 3.3, K-432: 退出 from the menu ends the process with 0, leaves no window and frees the hotkey.
+            /// Writes: the process's exit. Reads: the exit code, the window list by pid, a registration in this
+            /// process.
+            #[test]
+            fn tray_quit_from_the_menu_ends_the_process_and_frees_the_chord() {
+                let _one = serial();
+                let setup = setup("tray-quit");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("tray_quit_from_the_menu_ends_the_process_and_frees_the_chord", &setup, &l);
+                tray_shown(&l);
+                let pid = l.pid();
+                assert!(!register_chord_now(), "the launcher holds the chord while it runs");
+                assert_eq!(l.tray(QUIT), 1);
+                assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0");
+                no_windows_left(pid);
+                assert!(register_chord_now(), "the chord is free after the exit (K-432)");
+                assert!(l.log_text().contains("quit: asked"), "{}", l.log_text());
+            }
+
+            /// 3.1, 3.2: `quit` picks 退出 first; Enter ends the process with 0, and the quit is not remembered.
+            /// Writes: the process's exit, `userdata.json` by the store before the close. Reads: the exit code, the
+            /// file.
+            #[test]
+            fn quit_typed_ends_the_process() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("quit-typed");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("quit_typed_ends_the_process", &setup, &l);
+                l.summon();
+                quit_first(&l);
+                let pid = l.pid();
+                press(VK_RETURN);
+                assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0");
+                no_windows_left(pid);
+                if let Ok(text) = std::fs::read_to_string(setup.data.join(USER_DATA_FILE)) {
+                    let u = decode_user_data(&text).expect("userdata.json decodes");
+                    assert!(!u.recents.iter().any(|k| k.as_str().ends_with("|quit")), "no recent for 退出: {:?}", u.recents);
+                    assert!(!u.history.by_query.contains_key("quit"), "nothing learned for `quit`");
+                }
+            }
+
+            /// 3.3: a typed quit with a settings field left: the summon takes the focus from the field, which commits
+            /// it, and the quit keeps it.
+            /// Writes: the settings window on `QUERY`, the store to `settings.json`. Reads: the lines, the file.
+            #[test]
+            fn quit_typed_with_settings_open_commits_the_left_field() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("quit-commit");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("quit_typed_with_settings_open_commits_the_left_field", &setup, &l);
+                open_settings(&l, &setup);
+                to_pinned_field(&l, &setup);
+                type_text("7");
+                query(&l, &setup, "typed", |m| line(m, "pinned_text") == "7");
+                l.summon();
+                assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.pinned_limit == 7)), "the left field is committed when the focus goes");
+                quit_first(&l);
+                let pid = l.pid();
+                press(VK_RETURN);
+                assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0");
+                no_windows_left(pid);
+                assert_eq!(file_settings(&setup).map(|s| s.pinned_limit), Some(7), "settings.json holds 7");
+            }
+
+            /// 3.3: 退出 through the seam with a field still focused drops the text with one log line; the real menu's
+            /// focus transfer is the owner's hand check.
+            /// Writes: the process's exit, the log. Reads: the exit code, `settings.json`, the log.
+            #[test]
+            fn quit_from_the_tray_with_a_focused_field_drops_it() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("tray-quit-field");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("quit_from_the_tray_with_a_focused_field_drops_it", &setup, &l);
+                open_settings(&l, &setup);
+                to_pinned_field(&l, &setup);
+                type_text("7");
+                query(&l, &setup, "typed", |m| line(m, "pinned_text") == "7");
+                let bytes = file_text(&setup);
+                let pid = l.pid();
+                assert_eq!(l.tray(QUIT), 1);
+                assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0");
+                no_windows_left(pid);
+                assert_eq!(file_text(&setup), bytes, "settings.json is unchanged");
+                assert!(l.log_text().contains("settings: not committed at close: PinnedLimit"), "{}", l.log_text());
+            }
+
+            /// 3.4: while 02's clear dialog runs its loop, the seam's 退出, select and menu answer 2 and change nothing;
+            /// Esc closes the dialog, then 退出 ends the process.
+            /// Writes: the launcher at each seam return. Reads: the `tray` line before and after, the process.
+            #[test]
+            fn tray_is_inert_while_the_clear_dialog_is_open() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("tray-inert-dialog");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("tray_is_inert_while_the_clear_dialog_is_open", &setup, &l);
+                tray_shown(&l);
+                l.history();
+                l.choose_clear("清空全部");
+                let before = tray_line(&l);
+                for (cmd, what) in [(QUIT, "退出"), (SELECT, "select"), (MENU, "context menu")] {
+                    assert_eq!(l.tray(cmd), 2, "{what} refused while the dialog is open");
+                }
+                let s = l.state();
+                assert_eq!(s.tray, Some(before), "the tray line is unchanged");
+                assert!(s.tray_menu.is_none(), "no menu was listed");
+                assert_eq!(s.dialog.as_deref(), Some("清空全部"), "the dialog is still open");
+                assert!(l.alive(), "the process runs");
+                assert!(l.shown(), "the history is still shown");
+                assert!(l.log_text().contains("quit: ignored, a menu, prompt or dialog of ours is open"), "{}", l.log_text());
+                assert!(wait_until(WAIT, || class_of(foreground()) == ft_launcher_win::dialogs::PROMPT_CLASS), "the dialog in front before Esc");
+                press(VK_ESCAPE);
+                l.wait("the dialog closed", |s| s.dialog.is_none());
+                let pid = l.pid();
+                assert_eq!(l.tray(QUIT), 1);
+                assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0 once the dialog is gone");
+                no_windows_left(pid);
+            }
+
+            /// 3.4: the settings window's system menu runs the system's loop on the UI thread; the seam's 退出 answers
+            /// 2 while it is up, `WM_CANCELMODE` ends it, then 退出 ends the process.
+            /// Writes: the menu's state by the system, read with `GetGUIThreadInfo` before and after. Reads: the
+            /// seam's answer, the process.
+            #[test]
+            fn tray_is_inert_while_the_settings_system_menu_is_open() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("tray-inert-sysmenu");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("tray_is_inert_while_the_settings_system_menu_is_open", &setup, &l);
+                tray_shown(&l);
+                let hwnd = open_settings(&l, &setup);
+                assert!(!in_menu(hwnd));
+                // Alt+Space's form: the window menu by a keystroke, the space as the character (D35). Posted, since a
+                // sent message would wait inside the menu's loop.
+                // SAFETY: posting to a window of the launcher this test started.
+                unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_KEYMENU as usize), LPARAM(' ' as isize)) }.expect("the post");
+                assert!(wait_until(WAIT, || in_menu(hwnd)), "the system menu is up; {}", desk_line(l.hwnd, l.pid()));
+                assert_eq!(l.tray(QUIT), 2, "退出 refused under the system menu");
+                assert_eq!(l.tray(SELECT), 2, "a select refused under the system menu");
+                assert!(l.alive(), "the process runs");
+                assert!(l.log_text().contains("quit: ignored, a menu, prompt or dialog of ours is open"), "{}", l.log_text());
+                l.send_to_own(hwnd, WM_CANCELMODE, 0);
+                assert!(wait_until(WAIT, || !in_menu(hwnd)), "the menu ended");
+                let pid = l.pid();
+                assert_eq!(l.tray(QUIT), 1);
+                assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0 once the menu is gone");
+                no_windows_left(pid);
+            }
+
+            /// 8.1: 托盘图标 off hides the icon and writes `preferences.json`; on shows it again.
+            /// Writes: the launcher after the click (`tray` and settings lines), the store to the file. Reads: the
+            /// lines, the file. The key is sent once the focus is seen on the switch.
+            #[test]
+            fn tray_switch_hides_and_shows_the_icon() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("tray-switch");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("tray_switch_hides_and_shows_the_icon", &setup, &l);
+                let t = tray_shown(&l);
+                open_on_general(&l, &setup);
+                let m = query(&l, &setup, "the 常规 lines", |m| m.contains_key("tray"));
+                assert_eq!(line(&m, "tray"), "on");
+                assert!(prefs_tray(&setup));
+                press(VK_TAB);
+                focus_on(&l, &setup, "tray");
+                press(VK_SPACE);
+                let m = query(&l, &setup, "托盘图标 off", |m| line(m, "tray") == "off");
+                assert_eq!(line(&m, "general_line"), "", "no line under the switches");
+                let gone = l.wait("the icon gone", |s| s.tray.as_ref().is_some_and(|t| !t.shown)).tray.unwrap();
+                assert_eq!(gone.fails, t.fails, "the delete did not fail");
+                assert!(wait_until(WAIT, || !prefs_tray(&setup)), "preferences.json holds tray false");
+                focus_on(&l, &setup, "tray");
+                press(VK_SPACE);
+                query(&l, &setup, "托盘图标 on", |m| line(m, "tray") == "on");
+                let back = l.wait("the icon back", |s| s.tray.as_ref().is_some_and(|t| t.shown)).tray.unwrap();
+                assert_eq!(back.adds, gone.adds + 1, "one more add: {back:?}");
+                assert!(wait_until(WAIT, || prefs_tray(&setup)), "preferences.json holds tray true");
+                l.quit();
+            }
+
+            /// SAFE-401: with the icon hidden a second start still summons the window, and the hidden tray's seam
+            /// answers 0.
+            /// Writes: the second process's exit, the first's window. Reads: the exit code, the window's own state.
+            #[test]
+            fn tray_hidden_second_start_still_summons() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("tray-hidden");
+                write_prefs(&setup, false);
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("tray_hidden_second_start_still_summons", &setup, &l);
+                let t = tray_line(&l);
+                assert!(!t.shown && t.adds == 0, "no icon was added: {t:?}");
+                assert_eq!(l.tray(SELECT), 0, "the hidden tray's seam answers 0");
+                let mut second = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_finaltools")).arg("--data-dir").arg(&setup.data).arg("--no-packaged"));
+                assert_eq!(second.wait_for(Duration::from_secs(15)), Some(0), "the second start hands over and exits");
+                l.wait_shown("summoned by the second start", |_| true);
+                assert!(wait_until(WAIT, || front_is(l.hwnd)), "the window has the focus; {}", desk_report());
+                l.quit();
+            }
+
+            /// 1.3: the shell's `TaskbarCreated` is a resync: counted, and the icon is put back. The shell was not
+            /// restarted here, so it still holds the icon and the add becomes a modify; `adds` is not asserted.
+            /// Writes: the launcher in the message's arm. Reads: the `tray` line, the log.
+            #[test]
+            fn taskbar_created_is_counted_as_a_resync() {
+                let _one = serial();
+                let setup = setup("tray-taskbar");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("taskbar_created_is_counted_as_a_resync", &setup, &l);
+                let t = tray_shown(&l);
+                assert_eq!(t.resyncs, 0);
+                // SAFETY: registering a well-known message name.
+                let msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+                assert_ne!(msg, 0);
+                l.command(msg, 0);
+                let after = l.wait("one resync", |s| s.tray.as_ref().is_some_and(|t| t.resyncs == 1)).tray.unwrap();
+                assert!(after.shown, "the icon is shown again: {after:?}");
+                assert_eq!(after.fails, t.fails, "the shell took the icon back: {after:?}");
+                assert!(l.log_text().contains("tray: TaskbarCreated"), "{}", l.log_text());
+                assert!(l.log_text().contains("tray: Added (wanted true)") || l.log_text().contains("tray: Modified (wanted true)"), "{}", l.log_text());
+                l.quit();
+            }
+
+            /// 4: `SC_CLOSE` on the input window is Esc: text cleared, then hidden; the program runs on.
+            /// Writes: the launcher after the dispatched Esc. Reads: the state, the window's own state.
+            #[test]
+            fn sc_close_on_the_input_window_acts_as_esc() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("sc-close-input");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("sc_close_on_the_input_window_acts_as_esc", &setup, &l);
+                l.summon();
+                l.search("ab");
+                l.command(WM_SYSCOMMAND, SC_CLOSE as usize);
+                l.wait_shown("the first Esc clears the text and keeps the window", |s| s.text.is_empty());
+                l.command(WM_SYSCOMMAND, SC_CLOSE as usize);
+                l.wait_hidden("the second Esc hides the window");
+                assert!(l.alive(), "the program runs on");
+                assert!(l.log_text().contains("input window: SC_CLOSE, taken as Esc"), "{}", l.log_text());
+                l.quit();
+            }
+
+            /// 4: `SC_CLOSE` on the shown history is Esc (02's REQ-253): hidden with an empty query.
+            #[test]
+            fn sc_close_on_the_history_acts_as_esc() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("sc-close-history");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("sc_close_on_the_history_acts_as_esc", &setup, &l);
+                l.history();
+                l.command(WM_SYSCOMMAND, SC_CLOSE as usize);
+                l.wait_hidden("Esc hides the history");
+                assert!(l.alive(), "the program runs on");
+                l.quit();
+            }
+
+            /// 4: `SC_CLOSE` during a confirm step is Esc: the step closes, nothing runs, the text is cleared (K-02).
+            #[test]
+            fn sc_close_cancels_a_confirm_step() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("sc-close-confirm");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("sc_close_cancels_a_confirm_step", &setup, &l);
+                l.summon();
+                l.search("关机");
+                press(VK_RETURN);
+                let s = l.wait_step("the step");
+                assert_eq!(s.confirm, Some(("shut-down".to_string(), "cancel".to_string())));
+                l.command(WM_SYSCOMMAND, SC_CLOSE as usize);
+                let s = l.wait_shown("the step closed and the text cleared", |s| s.confirm.is_none() && s.text.is_empty());
+                assert!(s.ran.is_empty(), "nothing ran");
+                assert!(l.alive());
+                l.quit();
+            }
+
+            /// 4: the real Alt+F4 on the input window in front is Esc. The one real-key test of PR 3: the chord is
+            /// sent only with the launcher seen in front immediately before.
+            #[test]
+            fn alt_f4_by_key_acts_as_esc() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("alt-f4");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("alt_f4_by_key_acts_as_esc", &setup, &l);
+                l.summon();
+                l.search("ab");
+                assert!(front_is(l.hwnd), "the launcher in front before the chord; {}", desk_report());
+                chord(VK_MENU, VK_F4);
+                l.wait_shown("Alt+F4 clears the text and keeps the window", |s| s.text.is_empty());
+                assert!(l.alive(), "the program runs on");
+                l.quit();
+            }
+
+            /// 3.4: `WM_CLOSE` sent to the notice hides it instead of destroying it, so a later notice shows again.
+            /// Writes: the launcher's notice window. Reads: the notice window's own state, the same handle twice.
+            #[test]
+            fn a_close_sent_to_the_notice_hides_it() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("notice-close");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_close_sent_to_the_notice_hides_it", &setup, &l);
+                let raise = |what: &str| {
+                    l.summon();
+                    let s = l.search(MISSING);
+                    assert_eq!(s.actions.first().map(|a| a.kind.as_str()), Some("go-to-path"), "{what}: 前往 first");
+                    press(VK_RETURN);
+                    l.wait_hidden(what);
+                    l.wait_notice(what, "无法前往");
+                    let mut notice = HWND::default();
+                    assert!(
+                        wait_until(WAIT, || {
+                            notice = windows_of_process(NOTICE_CLASS, l.pid()).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
+                            !notice.is_invalid()
+                        }),
+                        "{what}: the notice window shown"
+                    );
+                    notice
+                };
+                let notice = raise("the first notice");
+                assert_eq!(l.send_to_own(notice, WM_CLOSE, 0), 0);
+                assert!(wait_until(WAIT, || !is_shown(notice)), "the close hid the notice");
+                // SAFETY: a plain query.
+                assert!(unsafe { IsWindow(Some(notice)) }.as_bool(), "the notice window still exists");
+                assert_eq!(raise("the second notice"), notice, "the later notice shows in the same window");
+                l.quit();
+            }
+
+            /// 5.2, 5.3: the switch writes the fake with this program's command and removes it again.
+            /// Writes: the launcher after the click (settings lines), the fake by the seam. Reads: the lines, the
+            /// file. The key is sent once the focus is seen on the switch.
+            #[test]
+            fn autostart_switch_writes_and_removes_the_fake() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("autostart-switch");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("autostart_switch_writes_and_removes_the_fake", &setup, &l);
+                assert!(fake(&setup).is_none(), "no entry before the first click");
+                open_on_general(&l, &setup);
+                let m = query(&l, &setup, "the 常规 lines", |m| m.contains_key("autostart"));
+                let a = autostart(&m);
+                assert!(!a.on && a.entry == "none", "{}", line(&m, "autostart"));
+                focus_on(&l, &setup, "autostart");
+                press(VK_SPACE);
+                let m = query(&l, &setup, "开机启动 on", |m| autostart(m).on);
+                let a = autostart(&m);
+                assert_eq!((a.entry.as_str(), a.approval.as_str()), ("this", "absent"), "{}", line(&m, "autostart"));
+                assert_eq!(line(&m, "general_line"), "");
+                let raw = fake(&setup).expect("the fake written");
+                let command = raw.command.expect("a command");
+                assert_eq!(command, command_line(Path::new(&a.exe)).unwrap(), "the command names the running program with the flag");
+                assert!(command.ends_with(" --autostart"), "{command}");
+                assert_eq!(Path::new(&a.exe).file_name().map(|n| n.to_string_lossy().to_lowercase()), Some("finaltools.exe".to_string()), "{}", a.exe);
+                assert!(raw.approved.is_none(), "a fresh entry has no approval bytes");
+                focus_on(&l, &setup, "autostart");
+                press(VK_SPACE);
+                let m = query(&l, &setup, "开机启动 off", |m| !autostart(m).on);
+                assert_eq!(autostart(&m).entry, "none", "{}", line(&m, "autostart"));
+                assert_eq!(fake(&setup).expect("the fake").command, None, "the command is gone");
+                l.quit();
+            }
+
+            /// 5.3: each staged state shows its switch and line; a click on a switch the system disabled writes nothing;
+            /// unknown approval bytes show as enabled with the note and are logged in hex.
+            /// Writes: the fake by the test, the lines by the launcher after a page switch reads it again. Reads: the
+            /// lines, the file, the log.
+            #[test]
+            fn autostart_states_show_their_lines() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("autostart-states");
+                let other = Path::new(OTHER_EXE);
+                let this = this_exe();
+                stage(&setup, Some(other), None);
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("autostart_states_show_their_lines", &setup, &l);
+                open_on_general(&l, &setup);
+                let m = query(&l, &setup, "the 常规 lines", |m| m.contains_key("autostart"));
+                let a = autostart(&m);
+                assert!(a.on && a.entry == "other" && a.approval == "absent", "{}", line(&m, "autostart"));
+                assert_eq!(line(&m, "general_line"), text::OTHER_PATH);
+                // Disabled by the system, this program.
+                stage(&setup, Some(&this), Some(approval(DISABLED_TAG)));
+                let m = reread_general(&l, &setup);
+                let a = autostart(&m);
+                assert!(!a.on && a.entry == "this" && a.approval == "disabled", "{}", line(&m, "autostart"));
+                assert_eq!(line(&m, "general_line"), text::DISABLED);
+                let bytes = fake_text(&setup);
+                focus_on(&l, &setup, "autostart");
+                press(VK_SPACE);
+                assert!(
+                    wait_until(WAIT, || l.log_text().contains("settings: 开机启动 is switched off by the system; the click does nothing")),
+                    "the refusal is logged\n{}",
+                    l.log_text()
+                );
+                let m = query(&l, &setup, "still off", |m| !autostart(m).on);
+                assert_eq!(line(&m, "general_line"), text::DISABLED);
+                assert_eq!(fake_text(&setup), bytes, "nothing written");
+                // Disabled, another place.
+                stage(&setup, Some(other), Some(approval(DISABLED_TAG)));
+                let m = reread_general(&l, &setup);
+                let a = autostart(&m);
+                assert!(!a.on && a.entry == "other" && a.approval == "disabled", "{}", line(&m, "autostart"));
+                assert_eq!(line(&m, "general_line"), text::DISABLED_OTHER_PATH);
+                // No entry.
+                std::fs::remove_file(setup.startup_fake_path()).unwrap();
+                let m = reread_general(&l, &setup);
+                let a = autostart(&m);
+                assert!(!a.on && a.entry == "none", "{}", line(&m, "autostart"));
+                assert_eq!(line(&m, "general_line"), "");
+                // Approval bytes off the rule: shown as enabled, with the note, the bytes in the log.
+                stage(&setup, Some(&this), Some(approval(0x07)));
+                let m = reread_general(&l, &setup);
+                let a = autostart(&m);
+                assert!(a.on && a.entry == "this", "{}", line(&m, "autostart"));
+                assert_eq!(a.approval, format!("unknown:07{}", "00".repeat(APPROVAL_LEN - 1)));
+                assert_eq!(line(&m, "general_line"), text::UNKNOWN);
+                assert!(
+                    l.log_text().contains(&format!("startup: approval bytes not recognised: 07{}", "00".repeat(APPROVAL_LEN - 1))),
+                    "{}",
+                    l.log_text()
+                );
+                l.quit();
+            }
+
+            /// 5.4: `--autostart` shows no window; a second silent start exits 0 and leaves the first hidden; a plain
+            /// second start still summons it.
+            /// Writes: the second and third processes' exits. Reads: the exit codes, the window's own state after each.
+            #[test]
+            fn autostart_start_is_silent_and_a_second_silent_start_does_not_summon() {
+                let _one = serial();
+                let mut setup = setup("autostart-silent");
+                setup.autostart = true;
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("autostart_start_is_silent_and_a_second_silent_start_does_not_summon", &setup, &l);
+                assert!(!l.shown(), "no window at a silent start");
+                let t = tray_shown(&l);
+                assert!(t.shown, "the tray as the preferences say");
+                assert!(!l.notice_shown(), "no notice is due");
+                let silent = || {
+                    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_finaltools"));
+                    c.arg("--data-dir").arg(&setup.data).arg("--no-packaged").arg(ft_launcher_win::startup::ARG);
+                    c
+                };
+                let mut second = ChildGuard::spawn(&mut silent());
+                assert_eq!(second.wait_for(Duration::from_secs(15)), Some(0), "the silent second start hands over and exits");
+                assert!(!l.shown(), "the first stays hidden after a silent hand-over");
+                let mut third = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_finaltools")).arg("--data-dir").arg(&setup.data).arg("--no-packaged"));
+                assert_eq!(third.wait_for(Duration::from_secs(15)), Some(0), "a plain second start hands over and exits");
+                l.wait_shown("summoned by the plain second start", |_| true);
+                l.quit();
+            }
+
+            /// 8.1 to 8.3: the window opens on 常规 with the focus on 开机启动 and both switches reported; a click made
+            /// on values that changed under the page writes nothing, and the page shows the fresh values with the line.
+            /// Writes: the fake by the test, the lines by the launcher after the click. Reads: the lines, the file,
+            /// the log. The key is sent once the focus is seen on the switch.
+            #[test]
+            fn general_page_is_first_with_two_switches_and_a_stale_click_acts_on_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("general-first");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("general_page_is_first_with_two_switches_and_a_stale_click_acts_on_nothing", &setup, &l);
+                open_on_general(&l, &setup);
+                let m = query(&l, &setup, "the 常规 lines", |m| m.contains_key("autostart") && m.contains_key("tray"));
+                let a = autostart(&m);
+                assert!(!a.on && a.entry == "none", "{}", line(&m, "autostart"));
+                assert_eq!(line(&m, "tray"), "on");
+                assert_eq!(line(&m, "general_line"), "");
+                assert_eq!(line(&m, "focus"), "autostart", "the first control has the focus");
+                // The entry changes under the open page.
+                stage(&setup, Some(Path::new(OTHER_EXE)), None);
+                let bytes = fake_text(&setup);
+                press(VK_SPACE);
+                let m = query(&l, &setup, "the stale click", |m| line(m, "general_line") == text::FILE_CHANGED);
+                let a = autostart(&m);
+                assert!(a.on && a.entry == "other", "refreshed from the file: {}", line(&m, "autostart"));
+                assert_eq!(fake_text(&setup), bytes, "nothing written");
+                assert!(l.log_text().contains("settings: a 常规 click was made on values that had changed; nothing written"), "{}", l.log_text());
+                l.quit();
+            }
+
+            /// The settings window's visible bounds with 常规 shown, saved under the plans folder for the owner's look
+            /// review as PR 2's capture is; never committed. The same means: the desk's editor set aside, every point of
+            /// a dense grid over the bounds the window's own before and after the copy, or nothing is saved.
+            #[test]
+            fn settings_general_capture_is_saved() {
+                let _one = serial();
+                let desk = Desk::new();
+                let setup = setup("settings-general-capture");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("settings_general_capture_is_saved", &setup, &l);
+                let hwnd = open_on_general(&l, &setup);
+                let editor_rect = rect_of(desk.editor);
+                let aside = EditorAside::new(desk.editor);
+                assert_eq!(foreground(), hwnd, "the settings window stays in front with the editor aside; {}", desk_line(l.hwnd, l.pid()));
+                std::thread::sleep(Duration::from_millis(300));
+                let r = visible_bounds(hwnd);
+                let outer = rect_of(hwnd);
+                assert!(
+                    r.left >= outer.left && r.top >= outer.top && r.right <= outer.right && r.bottom <= outer.bottom,
+                    "the visible bounds {r:?} lie in the window's rectangle {outer:?}"
+                );
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                let inner = RECT { left: 12, top: 40, right: (w - 12).max(13), bottom: (h - 12).max(41) };
+                let mut pixels = Vec::new();
+                let painted_now = wait_until(WAIT, || {
+                    assert_all_its_own(hwnd, r, "before the capture");
+                    pixels = window_pixels(r.left, r.top, w, h);
+                    assert_all_its_own(hwnd, r, "after the capture");
+                    painted(&pixels, w, inner)
+                });
+                assert!(painted_now, "the settings window was painted");
+                drop(aside);
+                assert!(wait_until(WAIT, || is_shown(desk.editor)), "the desk's editor shown again");
+                let back = rect_of(desk.editor);
+                assert_eq!(
+                    (back.left, back.top, back.right, back.bottom),
+                    (editor_rect.left, editor_rect.top, editor_rect.right, editor_rect.bottom),
+                    "the desk's editor where it was"
+                );
+                assert_eq!(foreground(), hwnd, "the settings window still in front; {}", desk_line(l.hwnd, l.pid()));
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let path = Path::new(CAPTURES).join(format!("settings-general-{secs}-{}.bmp", std::process::id()));
+                save_bmp(&path, w, h, &pixels);
+                println!("the settings window with 常规, {w} x {h}, is saved as {}", path.display());
+                l.quit();
+            }
         }
     }
 }

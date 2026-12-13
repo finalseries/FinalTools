@@ -442,6 +442,124 @@ mod tests {
         assert!(std::fs::read_to_string(&manifest).expect("Cargo.toml").contains(feature.as_str()));
     }
 
+    /// 04-preferences' REQ-410 (the sketch's 7.3): a registry function that writes, the Run key's path and the
+    /// approval key's path are named in `src/autostart.rs` only, whatever a file's extension; the `windows`
+    /// feature that declares them is on in three manifests only; and every inclusion by path or by macro names a
+    /// literal on the list of the ones that exist today, so no file is read in under another name. The needles are
+    /// built by concatenation, so this file does not match itself. A tripwire against an accidental second writer,
+    /// not a defence against a concealed one: the release proof covers what reaches the executable.
+    #[test]
+    fn only_autostart_rs_names_a_startup_write() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let own = root.join("src").join(["auto", "start.rs"].concat());
+        let manifest = root.join("Cargo.toml");
+        let prefixes = [
+            "CopyTree",
+            "CreateKey",
+            "DeleteKey",
+            "DeleteTree",
+            "DeleteValue",
+            "LoadAppKey",
+            "LoadKey",
+            "OverridePredefKey",
+            "RenameKey",
+            "ReplaceKey",
+            "RestoreKey",
+            "SaveKey",
+            "SetKey",
+            "SetValue",
+            "UnLoadKey",
+            "DisableReflectionKey",
+            "EnableReflectionKey",
+        ];
+        let writes: Vec<String> = prefixes.iter().map(|p| ["Reg", p].concat()).collect();
+        let run_path = ["currentversion", "\\run"].concat();
+        let approved_path = ["startup", "approved"].concat();
+        let feature = ["Win32_System_", "Registry"].concat();
+        let feature_allowed = [manifest.clone(), root.join("crates/ft-launcher-win/Cargo.toml"), root.join("crates/ft-actions-win/Cargo.toml")];
+        // Each inclusion as it stands today: the file (relative, `/` separators) and the literal it names.
+        let includes_allowed: [(&str, &str); 13] = [
+            ("crates/ft-clip-core/tests/common/mod.rs", "../../../../specs/02-clipboard.md"),
+            ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/02-clipboard.md"),
+            ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/01-launcher.md"),
+            ("crates/ft-clip-core/tests/vectors.rs", "../Cargo.toml"),
+            ("crates/ft-clip-core/tests/window/mod.rs", "../../../../specs/01-launcher.md"),
+            ("crates/ft-clip-win/tests/clip_thread.rs", "../../../specs/02-clipboard.md"),
+            ("crates/ft-clip-win/tests/h_vectors.rs", "../../../docs/02-clipboard/plan.md"),
+            ("crates/ft-clip-win/tests/h_vectors.rs", "h_vectors.rs"),
+            ("crates/ft-launcher-core/tests/common/mod.rs", "../../../../specs/01-launcher.md"),
+            ("crates/ft-clip-win/src/lib.rs", "diag_off.rs"),
+            ("crates/ft-clip-win/tests/h_vectors.rs", "../../ft-clip-core/tests/common/mod.rs"),
+            ("tests/desktop.rs", "desktop/kit.rs"),
+            ("tests/perf.rs", "desktop/kit.rs"),
+        ];
+        let inclusions = [["include", "!("].concat(), ["include_str", "!("].concat(), ["include_bytes", "!("].concat(), ["#[", "path="].concat()];
+        let mut files = vec![manifest.clone(), root.join("build.rs")];
+        for dir in ["crates", "src", "tests"] {
+            collect_all(&root.join(dir), &mut files);
+        }
+        assert!(files.len() > 150, "the sources are found: {}", files.len());
+        let mut found = Vec::new();
+        for f in &files {
+            let bytes = std::fs::read(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+            let text = String::from_utf8_lossy(&bytes);
+            let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
+            if *f != own {
+                for w in &writes {
+                    if text.contains(w.as_str()) {
+                        found.push(format!("{rel}: {w}"));
+                    }
+                }
+                let folded = text.to_lowercase().replace('/', "\\").replace("\\\\", "\\");
+                for p in [&run_path, &approved_path] {
+                    if folded.contains(p.as_str()) {
+                        found.push(format!("{rel}: {p}"));
+                    }
+                }
+            }
+            if text.contains(feature.as_str()) && !feature_allowed.contains(f) {
+                found.push(format!("{rel}: {feature}"));
+            }
+            let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+            for needle in &inclusions {
+                let mut from = 0;
+                while let Some(i) = stripped[from..].find(needle.as_str()) {
+                    let start = from + i + needle.len();
+                    from = start;
+                    let literal = stripped[start..].strip_prefix('"').and_then(|r| r.split('"').next());
+                    let allowed = literal.is_some_and(|l| includes_allowed.iter().any(|(file, lit)| rel.eq_ignore_ascii_case(file) && l == lit.to_lowercase()));
+                    if !allowed {
+                        found.push(format!("{rel}: {needle}{}", literal.map_or("<not a literal>".to_string(), |l| format!("{l:?}"))));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        // The search finds what it looks for: the one file that may name them does.
+        let own_text = std::fs::read_to_string(&own).expect("src/autostart.rs");
+        for w in ["CreateKey", "SetValue", "DeleteValue"] {
+            assert!(own_text.contains(&["Reg", w].concat()), "{w}");
+        }
+        let folded = own_text.to_lowercase().replace('/', "\\").replace("\\\\", "\\");
+        assert!(folded.contains(run_path.as_str()) && folded.contains(approved_path.as_str()));
+        assert!(std::fs::read_to_string(&manifest).expect("Cargo.toml").contains(feature.as_str()));
+    }
+
+    /// Every file under `dir`, whatever its extension, skipping build output.
+    fn collect_all(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "target") {
+                    collect_all(&p, out);
+                }
+            } else {
+                out.push(p);
+            }
+        }
+    }
+
     /// Every `.rs` file and `Cargo.toml` under `dir`, skipping build output.
     fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };

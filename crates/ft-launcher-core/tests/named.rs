@@ -570,6 +570,63 @@ fn a_named_pin_survives_a_restart() {
     assert_eq!(h.named(), [(Named::Restart, Section::Pinned)]);
 }
 
+// --------------------------------------------------------------------------------------------- 04's 退出
+
+/// 04-preferences' REQ-407: Enter on 退出 hides with the focus given back, saves the user data and asks the program to
+/// end, in that order and with nothing else.
+#[test]
+fn quit_hides_saves_and_asks_to_end() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("退出");
+    let fx = h.enter_on(Named::Quit);
+    assert_eq!(fx, [Effect::Hide { restore_previous: true }, Effect::SaveUserData, Effect::Quit]);
+    assert!(!h.s.visible());
+}
+
+/// A quit is never a recent and never learned: a quit in the recents would quit again on Enter at the next start.
+#[test]
+fn quit_records_nothing() {
+    let mut h = H::new(UserData::default(), &[]);
+    let before = h.user_bytes();
+    h.type_text("quit");
+    h.enter_on(Named::Quit);
+    assert_eq!(h.user_bytes(), before, "the user data is as it was");
+    assert!(h.s.user().recents.is_empty());
+    assert_eq!(h.s.user().history.total(&key(Named::Quit)), 0);
+    assert!(h.s.user().history.by_query.is_empty(), "nothing learned");
+}
+
+/// REQ-305 still holds for 退出: it can be pinned, and the pin comes back after a restart.
+#[test]
+fn quit_can_be_pinned() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.type_text("Exit");
+    h.ev(Event::RowMenu(h.pick_of(Named::Quit)));
+    h.ev(Event::MenuChosen { key: key(Named::Quit), item: MenuItem::Pin });
+    let stored = decode_user_data(&h.user_bytes()).expect("reads back");
+    let mut h = H::new(stored, &[]);
+    assert_eq!(h.named(), [(Named::Quit, Section::Pinned)]);
+    h.type_text("");
+    let fx = h.key(Key::Enter);
+    assert_eq!(fx, [Effect::Hide { restore_previous: true }, Effect::SaveUserData, Effect::Quit], "from the pinned area");
+}
+
+/// Its Latin names pick 退出 first with no learning; `tuichu` and the shorter readings stay with 注销, whose synonym
+/// 退出登录 matches at the same class (the owner's decision, the sketch's Q12).
+#[test]
+fn quit_is_the_first_pick_for_its_latin_names() {
+    let mut h = H::new(UserData::default(), &[]);
+    for q in ["quit", "exit", "Quit", "Exit", "退出"] {
+        h.type_text(q);
+        assert_eq!(h.named().first(), Some(&(Named::Quit, Section::Results)), "{q}");
+    }
+    for q in ["tuichu", "tc", "tui", "退"] {
+        h.type_text(q);
+        assert_eq!(h.named().first(), Some(&(Named::SignOut, Section::Results)), "{q}");
+        assert!(h.named().contains(&(Named::Quit, Section::Results)), "{q} still lists 退出");
+    }
+}
+
 // ------------------------------------------------------------------------------------------------- clicks
 
 /// A shown session with 重启 and 关机 pinned: pick 0 is 重启, pick 1 is 关机.

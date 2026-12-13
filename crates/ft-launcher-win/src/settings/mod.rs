@@ -12,6 +12,7 @@
 //! `RefCell` borrowed only for pure work.
 
 mod controls;
+pub mod general;
 mod launcher;
 pub mod layout;
 pub mod page;
@@ -41,6 +42,7 @@ use crate::tool::{after_hide, check, Lost, Started};
 use crate::util::{guarded, log};
 
 pub use fields::{Change, Done};
+pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use page::{Current, PageId};
 use launcher::Reason;
 use page::Page;
@@ -64,6 +66,9 @@ const WHEEL_DIP: i32 = 48;
 pub enum Entry {
     /// The 设置 action, run from the input window, which holds the foreground.
     Action { launcher: HWND },
+    /// The tray menu's 设置 (04's REQ-411): no foreground precondition, no focus check after; `Up` unless the window
+    /// could not be made.
+    Tray { launcher: HWND },
 }
 
 /// What the window needs from the app.
@@ -128,6 +133,64 @@ thread_local! {
     static REGISTERED: Cell<[bool; 2]> = const { Cell::new([false, false]) };
     #[cfg(feature = "desktop-tests")]
     static DPI_RECT: Cell<Option<RECT>> = const { Cell::new(None) };
+    /// The 常规 page's hooks, installed once by the app; without them the page is not listed.
+    static GENERAL: Cell<Option<GeneralHooks>> = const { Cell::new(None) };
+    /// The values the 常规 page last took from the app: what a click is applied against.
+    static SHOWN_GENERAL: RefCell<Option<GeneralNow>> = const { RefCell::new(None) };
+}
+
+/// Installs the 常规 page's hooks; from then on the window lists 常规 first. Called once, before the message loop.
+pub fn install_general(hooks: GeneralHooks) {
+    GENERAL.with(|g| g.set(Some(hooks)));
+}
+
+fn general_now() -> Option<GeneralNow> {
+    GENERAL.with(|g| g.get()).and_then(|h| (h.current)())
+}
+
+/// The pages the window lists: every page with the app's hooks installed, else without 常规 (the window's own tests
+/// install none and see 输入窗 alone).
+pub fn pages_shown() -> &'static [PageId] {
+    if GENERAL.with(|g| g.get().is_some()) {
+        PageId::ALL
+    } else {
+        &PageId::ALL[1..]
+    }
+}
+
+/// The app's publish after any accepted change of what 常规 shows (a click, a hand edit of `preferences.json`, a
+/// change the system made): the page shows `now`.
+pub fn general_changed(now: &GeneralNow) {
+    SHOWN_GENERAL.with(|g| *g.borrow_mut() = Some(now.clone()));
+    if let Some(w) = slot() {
+        w.page.refresh_general(now);
+    }
+}
+
+/// A click on one of the 常规 page's switches: refused with the note when the system has switched the entry off (Q6
+/// a), else applied by the app against the values the page showed, and the page shows the answer.
+fn general_click(edit: GeneralEdit) {
+    let Some(hooks) = GENERAL.with(|g| g.get()) else { return };
+    let shown = SHOWN_GENERAL.with(|g| g.borrow().clone()).or_else(|| (hooks.current)());
+    let Some(shown) = shown else { return };
+    if edit == GeneralEdit::Autostart(true) && general::system_disabled(&shown) {
+        log("settings: 开机启动 is switched off by the system; the click does nothing");
+        general_changed(&shown);
+        return;
+    }
+    let done = (hooks.apply)(edit, &shown);
+    let (now, line) = match &done {
+        GeneralDone::Applied(now) => (now, None),
+        GeneralDone::Stale(now) => (now, Some(general::text::FILE_CHANGED.to_string())),
+        GeneralDone::Refused { reason, now } => (now, Some(reason.clone())),
+    };
+    general_changed(now);
+    if let (Some(text), Some(w)) = (line, slot()) {
+        log(&format!("settings: 常规 click refused: {text}"));
+        if let Page::General(p) = w.page {
+            p.say(&text);
+        }
+    }
 }
 
 fn slot() -> Option<Window> {
@@ -254,17 +317,24 @@ fn register() -> bool {
         let Ok(module) = GetModuleHandleW(None) else { return false };
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let top = HSTRING::from(CLASS);
+        // The program's own icon, drawn once at the program's start (04's REQ-411), the small one too, so the class
+        // makes no copy of its own (K-431's object counts). When the pair was not made (a test with no program start),
+        // the system's shared icons as before, with the small one given, for the same reason.
+        let (icon, icon_small) = crate::tray_icon::made().unwrap_or_else(|| {
+            (
+                LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                LoadImageW(None, IDI_APPLICATION, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED)
+                    .map(|h| HICON(h.0))
+                    .unwrap_or_default(),
+            )
+        });
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(settings_proc),
             hInstance: module.into(),
             hCursor: cursor,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
-            // The small icon too, the system's shared one: left empty, the class makes a small copy of `hIcon` that it
-            // holds until it is unregistered (K-431's object counts).
-            hIconSm: LoadImageW(None, IDI_APPLICATION, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED)
-                .map(|h| HICON(h.0))
-                .unwrap_or_default(),
+            hIcon: icon,
+            hIconSm: icon_small,
             lpszClassName: PCWSTR(top.as_ptr()),
             ..Default::default()
         };
@@ -286,7 +356,10 @@ fn register() -> bool {
 /// Opens the window, or brings the open one forward, while `entry`'s window holds the foreground. `opened` runs
 /// once the window holds the foreground and the focus. A first open that does not come up destroys its window.
 pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened: impl FnOnce()) -> Started {
-    let Entry::Action { launcher } = entry;
+    let launcher = match entry {
+        Entry::Action { launcher } => launcher,
+        Entry::Tray { .. } => return open_from_tray(page, look, hooks),
+    };
     // SAFETY: a plain query.
     if unsafe { GetForegroundWindow() } != launcher {
         return Started::WentElsewhere;
@@ -311,6 +384,36 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
     }
     opened();
     finish_first_open(check(w.hwnd, focus, LOST.with(|l| l.get())))
+}
+
+/// The tray menu's 设置 (04's REQ-411): the input window is hidden already, so there is no foreground precondition and
+/// no check after. An existing window is restored, given the foreground and switched to the asked page; a new one is
+/// made through [`start_inner`]. `Up` unless the window could not be made.
+fn open_from_tray(page: Option<PageId>, look: Look, hooks: Hooks) -> Started {
+    let _opening = Opening::enter();
+    LOST.with(|l| l.set(Lost::Nothing));
+    if let Some(w) = slot() {
+        // SAFETY: plain queries, then restoring and activating our own window.
+        unsafe {
+            if IsWindow(Some(w.hwnd)).as_bool() {
+                if IsIconic(w.hwnd).as_bool() {
+                    let _ = ShowWindow(w.hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(w.hwnd);
+                if let Some(id) = page {
+                    if id != w.page.id() {
+                        switch_to(id);
+                    }
+                }
+                return Started::Up;
+            }
+        }
+        SLOT.with(|s| s.set(None));
+    }
+    match start_inner(page, look, hooks) {
+        Ok(_) => Started::Up,
+        Err(s) => s,
+    }
 }
 
 /// The end of a first open once `opened` ran and the launcher hid: up, or the window goes. What was lost is read
@@ -386,8 +489,10 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
     CLOSE_WAITS.with(|c| c.set(false));
     REFUSED.with(|r| r.borrow_mut().clear());
     pending(|p| *p = Pending::default());
-    let w = create(page.unwrap_or(PageId::ALL[0]), look, &now).ok_or(refused)?;
+    let general = general_now();
+    let w = create(page.unwrap_or(pages_shown()[0]), look, &now, general.as_ref()).ok_or(refused)?;
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
+    SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SLOT.with(|s| s.set(Some(w)));
     layout_all(w.hwnd);
     // SAFETY: showing, activating and focusing our own window.
@@ -400,7 +505,7 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
 }
 
 /// Creates the window, the page list, the page host and the page, hidden. A partial creation is destroyed.
-fn create(id: PageId, look: Look, now: &Current) -> Option<Window> {
+fn create(id: PageId, look: Look, now: &Current, general: Option<&GeneralNow>) -> Option<Window> {
     let r = layout::place(look.work, look.dpi, |c| frame(c, look.dpi));
     // SAFETY: creating our own windows; a failure destroys what was made.
     unsafe {
@@ -421,7 +526,7 @@ fn create(id: PageId, look: Look, now: &Current) -> Option<Window> {
         )
         .ok()?;
         let made = (|| {
-            let titles: Vec<&str> = PageId::ALL.iter().map(|p| p.title()).collect();
+            let titles: Vec<&str> = pages_shown().iter().map(|p| p.title()).collect();
             let pages = controls::choice_list(hwnd, &titles, ID_PAGES)?;
             let host = CreateWindowExW(
                 WS_EX_CONTROLPARENT,
@@ -438,7 +543,7 @@ fn create(id: PageId, look: Look, now: &Current) -> Option<Window> {
                 None,
             )
             .ok()?;
-            let page = Page::create(id, host, now)?;
+            let page = Page::create(id, host, now, general)?;
             Some((pages, host, page))
         })();
         let Some((pages, host, page)) = made else {
@@ -452,7 +557,7 @@ fn create(id: PageId, look: Look, now: &Current) -> Option<Window> {
         let brush = CreateSolidBrush(look.palette.background.colorref());
         let w = Window { hwnd, pages, host, page, font, brush, palette: look.palette, dpi, scroll: 0, content: 0, focus: page.first_focus() };
         apply_font(&w);
-        controls::select_row(pages, PageId::ALL.iter().position(|p| *p == id));
+        controls::select_row(pages, pages_shown().iter().position(|p| *p == id));
         set_title_bar(hwnd, &look.palette);
         Some(w)
     }
@@ -782,18 +887,20 @@ fn switch_to(id: PageId) {
     pending(|p| p.left());
     run_hub();
     let Some(w) = slot() else { return };
-    let row = |p: PageId| PageId::ALL.iter().position(|q| *q == p);
+    let row = |p: PageId| pages_shown().iter().position(|q| *q == p);
     let now = current();
     let (Some(now), false, true) = (now, refusal_shown(), pending(|p| p.is_empty())) else {
         controls::select_row(w.pages, row(w.page.id()));
         return;
     };
+    // The 常规 page is read again on entering it (REQ-410).
+    let general = general_now();
     w.page.destroy();
-    let page = match Page::create(id, w.host, &now) {
+    let page = match Page::create(id, w.host, &now, general.as_ref()) {
         Some(p) => p,
         None => {
             log("settings: a page could not be created");
-            match Page::create(w.page.id(), w.host, &now) {
+            match Page::create(w.page.id(), w.host, &now, general.as_ref()) {
                 Some(p) => p,
                 None => return,
             }
@@ -807,6 +914,7 @@ fn switch_to(id: PageId) {
     page.set_font(w.font, w.dpi);
     controls::select_row(w.pages, row(page.id()));
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
+    SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     layout_page();
 }
 
@@ -824,6 +932,10 @@ fn on_command(id: u16, code: u32, ctl: HWND) {
         return;
     }
     let Some(w) = slot() else { return };
+    if let Some(edit) = w.page.general_command(id, code) {
+        general_click(edit);
+        return;
+    }
     match w.page.command(id, code) {
         launcher::Said::Nothing => {}
         launcher::Said::Typed(f) => {
@@ -932,7 +1044,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_COMMAND if low(wp.0) as u16 == ID_PAGES && high(wp.0) == LBN_SELCHANGE => {
             let w = w?;
             if !CLOSING.with(|c| c.get()) {
-                if let Some(id) = controls::selected_row(w.pages).and_then(|r| PageId::ALL.get(r)) {
+                if let Some(id) = controls::selected_row(w.pages).and_then(|r| pages_shown().get(r)) {
                     if *id != w.page.id() {
                         switch_to(*id);
                     }
@@ -1005,6 +1117,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // SAFETY: focusing our own control.
             unsafe {
                 let _ = SetFocus(Some(focus_target(&w)));
+            }
+            // Back from elsewhere (Task Manager, say): the 常规 page is read again (REQ-410).
+            if let Some(now) = general_now() {
+                general_changed(&now);
             }
             Some(LRESULT(0))
         }
@@ -1176,6 +1292,28 @@ pub fn test_lines() -> String {
         out.push_str(&format!("settings_dpi_rect\t{}\t{}\t{}\t{}\n", r.left, r.top, r.right, r.bottom));
     }
     out.push_str(&format!("settings_iconic\t{}\n", s.iconic));
+    if let Some((autostart, tray)) = s.general {
+        let on_off = |b: bool| if b { "on" } else { "off" };
+        let (entry, approval) = match SHOWN_GENERAL.with(|g| g.borrow().clone()).map(|g| g.startup) {
+            Some(Ok(st)) => match st.entry {
+                Some(e) => (
+                    format!("{}\t{}", if e.matches_this { "this" } else { "other" }, e.exe.display()),
+                    match e.approval {
+                        ft_prefs_core::startup::Approval::Absent => "absent".to_string(),
+                        ft_prefs_core::startup::Approval::Enabled => "enabled".to_string(),
+                        ft_prefs_core::startup::Approval::Disabled => "disabled".to_string(),
+                        ft_prefs_core::startup::Approval::Unknown(b) => format!("unknown:{}", ft_prefs_core::startup::hex(&b)),
+                    },
+                ),
+                None => ("none".to_string(), "-".to_string()),
+            },
+            Some(Err(e)) => ("error".to_string(), format!("{e:?}")),
+            None => ("-".to_string(), "-".to_string()),
+        };
+        out.push_str(&format!("settings_autostart\t{}\t{entry}\t{approval}\n", on_off(autostart)));
+        out.push_str(&format!("settings_tray\t{}\n", on_off(tray)));
+        out.push_str(&format!("settings_general_line\t{}\n", esc(&s.general_line)));
+    }
     // SAFETY: a plain query of this thread's focus.
     let focus = unsafe { GetFocus() };
     let named = [
@@ -1186,6 +1324,8 @@ pub fn test_lines() -> String {
         (s.recents_check, "show_recents"),
         (s.pinned_field, "pinned"),
         (s.recents_field, "recents"),
+        (s.autostart_check, "autostart"),
+        (s.tray_check, "tray"),
     ];
     let name = named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n);
     out.push_str(&format!("settings_focus\t{name}\n"));
@@ -1206,6 +1346,8 @@ pub enum TestCommand {
     Dpi(u32),
     /// Does nothing: the launcher writes its state after every command, so this asks for the controls as they are.
     Query,
+    /// Shows this page, if it is not the one shown, and puts the focus on its first control.
+    Page(PageId),
     Unknown,
 }
 
@@ -1222,6 +1364,10 @@ impl TestCommand {
                 d => d,
             }),
             5 => TestCommand::Query,
+            6 => match pages_shown().get((wp >> 16) & 0xFFFF) {
+                Some(id) => TestCommand::Page(*id),
+                None => TestCommand::Unknown,
+            },
             _ => TestCommand::Unknown,
         }
     }
@@ -1264,6 +1410,20 @@ pub fn test_command(c: TestCommand) -> isize {
             }
             1
         }
+        TestCommand::Page(id) => {
+            if id != w.page.id() {
+                switch_to(id);
+                if let Some(n) = slot() {
+                    let first = n.page.first_focus();
+                    // SAFETY: focusing our own control.
+                    unsafe {
+                        let _ = SetFocus(Some(first));
+                    }
+                    modify(n.hwnd, |s| s.focus = first);
+                }
+            }
+            1
+        }
         TestCommand::Query | TestCommand::Unknown => 0,
     }
 }
@@ -1290,6 +1450,12 @@ pub struct Snapshot {
     pub pinned_text: String,
     pub recents_text: String,
     pub reasons: [String; 2],
+    /// The 常规 page's switches, 开机启动 then 托盘图标, when it is the page shown.
+    pub general: Option<(bool, bool)>,
+    pub autostart_check: HWND,
+    pub tray_check: HWND,
+    /// The line under 开机启动.
+    pub general_line: String,
     /// Text typed and changes waiting, by field.
     pub waiting: Vec<LauncherField>,
     pub dpi: u32,
@@ -1322,7 +1488,39 @@ fn font_px_held(w: &Window) -> i32 {
 #[doc(hidden)]
 pub fn snapshot() -> Option<Snapshot> {
     let w = slot()?;
-    let Page::Launcher(p) = w.page;
+    let Page::Launcher(p) = w.page else {
+        let Page::General(g) = w.page else { return None };
+        return Some(Snapshot {
+            hwnd: w.hwnd,
+            pages: w.pages,
+            host: w.host,
+            page: w.page.id(),
+            position_list: HWND::default(),
+            retention_list: HWND::default(),
+            search_check: HWND::default(),
+            recents_check: HWND::default(),
+            pinned_field: HWND::default(),
+            recents_field: HWND::default(),
+            position: None,
+            retention: None,
+            search_apps: false,
+            show_recents: false,
+            pinned_text: String::new(),
+            recents_text: String::new(),
+            reasons: [String::new(), String::new()],
+            general: Some((controls::checked(g.autostart), controls::checked(g.tray))),
+            autostart_check: g.autostart,
+            tray_check: g.tray,
+            general_line: g.line(),
+            waiting: pending(|q| q.fields()),
+            dpi: w.dpi,
+            font_px: font_px_held(&w),
+            scroll: w.scroll,
+            content: w.content,
+            // SAFETY: a plain query.
+            iconic: unsafe { IsIconic(w.hwnd).as_bool() },
+        });
+    };
     Some(Snapshot {
         hwnd: w.hwnd,
         pages: w.pages,
@@ -1341,6 +1539,10 @@ pub fn snapshot() -> Option<Snapshot> {
         pinned_text: crate::dialogs::text_of(p.pinned),
         recents_text: crate::dialogs::text_of(p.recents_limit),
         reasons: p.reasons(),
+        general: None,
+        autostart_check: HWND::default(),
+        tray_check: HWND::default(),
+        general_line: String::new(),
         waiting: pending(|q| q.fields()),
         dpi: w.dpi,
         font_px: font_px_held(&w),

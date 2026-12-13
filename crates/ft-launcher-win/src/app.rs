@@ -60,7 +60,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::copy::{EngineSlot, Slot, ThisRun, EXIT_WAIT, RUN_WITHIN, SHOWINGS};
-use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, text_of, track_menu};
+use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, text_of, track_menu, track_menu_entries, MenuResult};
+use crate::startup::{StartupEntry, StartupError};
+use crate::tray::{self, SelectAction, Tray, TrayCommand, TrayEvent};
 use crate::front::{classify, Classified, Give, OnSummon, Reads};
 use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
@@ -68,7 +70,7 @@ use crate::info;
 use crate::picker;
 use crate::settings;
 use crate::tool::Started;
-use crate::instance::{self, Acquired, WM_SECOND_INSTANCE};
+use crate::instance::{self, Acquired, Handover, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
 use crate::live::{
     ActionMailbox, ActionSettingsLink, ClipSettingsLink, LaunchMailbox, Links, PrefsLink, SettingsFileWatch, SettingsLink,
@@ -109,6 +111,14 @@ const WM_FRONT_SHOWN: u32 = WM_APP + 16;
 /// A deactivation toward this program's settings window, settled once that activation has finished (04's D9):
 /// `wParam` is its number, and only the latest one acts.
 const WM_SETTLE_DEACTIVATION: u32 = WM_APP + 22;
+/// The tray icon's callback (04's REQ-411), under `NOTIFYICON_VERSION_4`.
+const WM_TRAY: u32 = WM_APP + 23;
+/// Test builds only: a tray event or a tray menu command, as if the icon had been used (04's PR 3, 2.5). wParam: 1
+/// hover, 2 press, 3 select, 4 keyboard select, 5 context menu (the menu is not shown; the state reports its labels),
+/// 10 + i runs menu item i. Returns 1 when handled, 2 when refused because a nested loop of ours runs, 0 when the
+/// tray is not shown.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_TRAY: u32 = WM_APP + 0x37;
 /// Test builds only: a direct clipboard write saw something; the state file is written again.
 #[cfg(feature = "desktop-tests")]
 const WM_TEST_SEEN: u32 = WM_APP + 0x34;
@@ -134,6 +144,9 @@ const STEP_PAINT_TIMER: usize = 2;
 const STEP_PAINT_MS: u32 = 100;
 /// The running read of File Explorer's folder reached its deadline.
 const FRONT_READ_TIMER: usize = 3;
+/// While the tray icon is wanted and the shell has not taken it: try again (04's PR 3, 1.3).
+const TRAY_RETRY_TIMER: usize = 4;
+const TRAY_RETRY_MS: u32 = 5_000;
 const NOTICE_MS: u32 = 8000;
 /// Where the input box sits inside the input row, in DIP.
 const EDIT_LEFT: u32 = 16;
@@ -149,6 +162,14 @@ pub struct Options {
     /// Lock, sleep, sign out, restart and shut down (03's REQ-312 to REQ-314), handed over by the program's binary.
     /// `None`: each fails with a notice. A `desktop-tests` build ignores it and records what it would have run.
     pub power: Option<fn(Power) -> ActionOutcome>,
+    /// The system's startup entry (04's REQ-410), handed over by the program's binary. `None`: the 常规 page says this
+    /// build does not provide it. A `desktop-tests` build ignores it and uses the fake in the data folder.
+    pub startup: Option<&'static dyn StartupEntry>,
+    /// Started from the system's startup entry (`--autostart`): a second start then hands over silently.
+    pub autostart: bool,
+    /// `--data-dir` was given on the command line. A test build refuses to run without it, so no test build ever
+    /// touches the real data folder.
+    pub data_dir_given: bool,
     /// Test builds only: detach the input method from the input boxes, so injected letters are not composed.
     #[cfg(feature = "desktop-tests")]
     pub detach_input_method: bool,
@@ -168,6 +189,9 @@ impl Options {
             sources,
             gate: Box::new(AllowAll),
             power: None,
+            startup: None,
+            autostart: false,
+            data_dir_given: false,
             #[cfg(feature = "desktop-tests")]
             detach_input_method: false,
             #[cfg(feature = "desktop-tests")]
@@ -207,6 +231,8 @@ struct App {
     _actions_watch: Option<SettingsFileWatch>,
     /// 04's settings now in force (spec 2.9).
     prefs: Prefs,
+    /// The system's startup entry, through the seam (04's REQ-410).
+    startup: Option<&'static dyn StartupEntry>,
     prefs_link: PrefsLink,
     _prefs_watch: Option<SettingsFileWatch>,
     /// While notices are held (at start, and while the mailboxes are drained), the hold.
@@ -298,6 +324,12 @@ struct Summoner {
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static H: Cell<Handles> = Cell::new(Handles::default());
+    /// The tray icon (04's REQ-411), outside the app state: the shell's calls can let sent messages in, and none of
+    /// them finds the app borrowed.
+    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+    /// Test builds only: the tray menu's labels after a context-menu seam call.
+    #[cfg(feature = "desktop-tests")]
+    static TRAY_MENU: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     /// Set while the launcher itself changes the input text, so the change is not reported back.
     static SUPPRESS: Cell<bool> = const { Cell::new(false) };
     /// Set while the launcher itself places the window, so the system's suggested DPI rectangle is ignored.
@@ -460,6 +492,11 @@ pub fn run(opts: Options) -> i32 {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let _apartment = Apartment::enter();
+    // 04's PR 3 (7.1): a test build never runs on the real data folder.
+    #[cfg(feature = "desktop-tests")]
+    if !opts.data_dir_given {
+        return 5;
+    }
     let Ok(store) = Store::open(&opts.data_dir) else {
         refuse(&format!("无法使用数据文件夹 {}。", opts.data_dir.display()));
         return 2;
@@ -470,10 +507,11 @@ pub fn run(opts: Options) -> i32 {
     if std::env::var_os("FT_TRACE_CLIPBOARD").is_some() {
         ft_clip_win::diag::switch_on();
     }
-    let _instance = match instance::acquire(&opts.data_dir) {
+    let handover = if opts.autostart { Handover::Silent } else { Handover::Summon };
+    let _instance = match instance::acquire(&opts.data_dir, handover) {
         Acquired::First(i) => i,
         Acquired::HandedOver => {
-            log("another launcher runs on this data folder; handed over");
+            log(&format!("another launcher runs on this data folder; handed over ({handover:?})"));
             flush_log(Duration::from_secs(2));
             return 0;
         }
@@ -547,6 +585,14 @@ pub fn run(opts: Options) -> i32 {
     let _ = opts.power;
     #[cfg(not(feature = "desktop-tests"))]
     let system: Arc<dyn System> = Arc::new(Desk { power: opts.power });
+    // A test build reaches no real startup entry: the fake in the data folder stands in, whatever was handed over.
+    #[cfg(feature = "desktop-tests")]
+    let startup: Option<&'static dyn StartupEntry> = {
+        let _ = opts.startup;
+        Some(Box::leak(Box::new(crate::startup::FileEntry::in_dir(&opts.data_dir))))
+    };
+    #[cfg(not(feature = "desktop-tests"))]
+    let startup = opts.startup;
     let app = App {
         session,
         history,
@@ -564,6 +610,7 @@ pub fn run(opts: Options) -> i32 {
         actions_link: links.actions.clone(),
         _actions_watch: actions_watch,
         prefs,
+        startup,
         prefs_link: links.prefs.clone(),
         _prefs_watch: prefs_watch,
         // The startup hold: released once start is over, just before the message loop.
@@ -631,6 +678,12 @@ pub fn run(opts: Options) -> i32 {
     if unsafe { SetWindowTextW(h.hwnd, &HSTRING::from(instance::window_title(&opts.data_dir))) }.is_err() {
         log("the launcher window could not be named; a second start will not find it");
     }
+    // 04's 常规 page and the tray icon (REQ-410, REQ-411): the program's icon pair, drawn once for the process's life
+    // and shared by the tray and the settings window's class; the page's hooks; then the icon as the preferences say.
+    crate::tray_icon::make_now();
+    settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
+    TRAY.with(|t| *t.borrow_mut() = Some(Tray::new(h.hwnd)));
+    tray_sync();
     start_engine(&opts.data_dir, clip_settings, h.hwnd);
     links.clip.attach(h.hwnd, WM_CLIP_SETTINGS);
     links.actions.attach(h.hwnd, WM_ACTION_SETTINGS);
@@ -834,10 +887,310 @@ fn drain_mailboxes_held() {
     drain_history_ops();
 }
 
-/// 04's settings, from `preferences.json`, applied without a restart. Nothing reads them yet but the test state.
+/// 04's settings, from `preferences.json`, applied without a restart: the tray icon follows 托盘图标, and the 常规 page
+/// shows the values as they stand (REQ-406).
 fn apply_prefs(p: Prefs) {
     with(|a| a.prefs = p);
+    tray_sync();
+    if let Some(now) = general_current() {
+        settings::general_changed(&now);
+    }
     write_test_state();
+}
+
+// -------------------------------------------------------------------------------------------- 04's tray
+
+/// The tray icon as 托盘图标 says, through the one function that calls the shell; while the shell has not taken a
+/// wanted icon, a timer tries again.
+fn tray_sync() {
+    let h = handles();
+    let wanted = with(|a| a.prefs.tray).unwrap_or(true);
+    let shown = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let t = t.as_mut()?;
+        let outcome = tray::sync(t, wanted, WM_TRAY);
+        if outcome != tray::SyncOutcome::Unchanged {
+            log(&format!("tray: {outcome:?} (wanted {wanted})"));
+        }
+        Some(t.shown())
+    });
+    // SAFETY: a timer on our own window.
+    unsafe {
+        if wanted && shown == Some(false) {
+            SetTimer(Some(h.hwnd), TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
+        } else {
+            let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
+        }
+    }
+}
+
+/// Whether a nested message loop of ours runs: a tracked menu, the file picker, a prompt, 02's clear dialog, or the
+/// settings window's own menu, move or size loop, which the system runs on this thread. Read at the tray's first
+/// line and the quit's, nowhere else.
+fn nested_loop_running(hwnd: HWND) -> bool {
+    modal_open() || gui_thread_in_loop(hwnd)
+}
+
+/// The UI thread is in a menu, a pop-up menu, the system menu or a move-size loop, as the system reports it.
+fn gui_thread_in_loop(hwnd: HWND) -> bool {
+    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: the structure is sized as the page requires and outlives the call.
+    let ok = unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &mut info) }.is_ok();
+    ok && (info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)).0 != 0
+}
+
+/// A hide asked from outside the window (the tray): the path a deactivation runs, so a shown surface hides with its
+/// text kept and its retention stamp moved, and nothing happens when nothing is shown.
+fn hide_from_outside() {
+    match with(|a| a.surface.shown()).flatten() {
+        Some(Mode::Launcher) => dispatch(Event::Deactivated),
+        Some(Mode::History) => history_dispatch(clip::Event::Deactivated),
+        None => {}
+    }
+}
+
+/// A summon from the tray (REQ-411): the second start's path, at the pointer's monitor, asking no gate and never a
+/// focused hotkey; the history through the same summon with its mode.
+fn summon_from_tray(mode: Mode) {
+    refresh_monitors();
+    let pointer = Monitors::pointer_now();
+    match with(|a| (!a.monitors.infos.is_empty()).then(|| a.monitors.place_input(pointer))).flatten() {
+        Some(at) => {
+            let ending = (picker::take_for_summon(), info::take_for_summon());
+            surface_step(surface::Event::Summon { mode }, Some(at));
+            surface_step(surface::Event::StepEnded, Some(at));
+            drop(ending);
+        }
+        None => log("tray: no monitor is known; the window is not shown"),
+    }
+}
+
+/// What the tray does with an event: 1 handled, 2 refused because a nested loop of ours runs, 0 when the tray is not
+/// shown. `menu` shows the menu and runs the chosen command; the test seam passes `false` and only records the labels.
+fn on_tray(ev: TrayEvent, menu: bool) -> isize {
+    let h = handles();
+    if nested_loop_running(h.hwnd) {
+        log(&format!("tray: {ev:?} ignored, a menu, prompt or dialog of ours is open"));
+        return 2;
+    }
+    let shown_now = with(|a| a.surface.shown()).flatten();
+    let shown_tray = TRAY.with(|t| t.borrow().as_ref().map(Tray::shown)).unwrap_or(false);
+    if !shown_tray {
+        return 0;
+    }
+    TRAY.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut() {
+            tray::note(t, ev, shown_now);
+        }
+    });
+    match ev {
+        TrayEvent::Hover | TrayEvent::Press | TrayEvent::Other(_) => {}
+        TrayEvent::Select { keyboard, .. } => {
+            let mark = TRAY.with(|t| t.borrow_mut().as_mut().and_then(tray::take_mark));
+            let action = tray::on_select(mark, keyboard, shown_now);
+            trace(|| format!("tray: select (keyboard {keyboard}), mark {mark:?}, shown {shown_now:?}: {action:?}"));
+            match action {
+                SelectAction::Hide(_) => hide_from_outside(),
+                SelectAction::Summon => summon_from_tray(Mode::Launcher),
+                SelectAction::Nothing => {}
+            }
+        }
+        TrayEvent::ContextMenu { .. } => {
+            let entries = tray::menu_items();
+            #[cfg(feature = "desktop-tests")]
+            TRAY_MENU.with(|m| {
+                let labels = entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        crate::dialogs::MenuEntry::Item { label, .. } => Some(label.clone()),
+                        crate::dialogs::MenuEntry::Separator => None,
+                    })
+                    .collect();
+                *m.borrow_mut() = Some(labels);
+            });
+            if !menu {
+                return 1;
+            }
+            let at = TRAY.with(|t| t.borrow().as_ref().map(tray::anchor)).unwrap_or_default();
+            match track_menu_entries(h.hwnd, &entries, at) {
+                MenuResult::Chosen(i) => {
+                    if let Some(c) = tray::command_of(i) {
+                        run_tray_command(c);
+                    }
+                }
+                MenuResult::Dismissed | MenuResult::ForegroundRefused => {}
+            }
+        }
+    }
+    write_test_state();
+    1
+}
+
+/// A command chosen in the tray menu, run on the UI thread once the menu's loop has ended.
+fn run_tray_command(c: TrayCommand) {
+    log(&format!("tray: {c:?}"));
+    match c {
+        TrayCommand::ShowInput => summon_from_tray(Mode::Launcher),
+        TrayCommand::ClipboardHistory => summon_from_tray(Mode::History),
+        TrayCommand::Settings => {
+            let h = handles();
+            hide_from_outside();
+            let palette = with(|a| a.palette);
+            let started = match palette.and_then(|p| settings::Look::at(h.hwnd, p)) {
+                None => Started::Failed(Failure::Refused),
+                Some(look) => settings::open(
+                    settings::Entry::Tray { launcher: h.hwnd },
+                    None,
+                    look,
+                    settings::Hooks { run: settings_run, current: settings_current },
+                    || {},
+                ),
+            };
+            log(&format!("settings (tray): {started:?}"));
+        }
+        TrayCommand::Quit => request_quit(),
+    }
+}
+
+/// 退出 (REQ-407): posts `WM_CLOSE` to the launcher window, whose arm is the one close path. While a nested loop of
+/// ours runs nothing is posted; a failed post closes nothing, and the program keeps running.
+fn request_quit() {
+    let h = handles();
+    if nested_loop_running(h.hwnd) {
+        log("quit: ignored, a menu, prompt or dialog of ours is open");
+        return;
+    }
+    // SAFETY: posting to our own window.
+    match unsafe { PostMessageW(Some(h.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+        Ok(()) => log("quit: asked"),
+        Err(e) => log(&format!("quit: the close could not be posted ({}); the program keeps running", e.code().0)),
+    }
+}
+
+/// `WM_CLOSE`'s body (REQ-407): the icon goes and its remakes are destroyed, the hot keys are freed, then the notice
+/// and the launcher window are destroyed; the loop then ends. Safe to run twice: each step tolerates its object being
+/// gone already.
+fn close_all(h: Handles) {
+    TRAY.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut() {
+            tray::sync(t, false, WM_TRAY);
+            tray::destroy_retired(t);
+        }
+    });
+    // SAFETY: freeing our own hot keys, then destroying our own windows.
+    unsafe {
+        let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
+        let _ = UnregisterHotKey(Some(h.hwnd), HOTKEY_ID);
+        let _ = UnregisterHotKey(Some(h.hwnd), HISTORY_HOTKEY_ID);
+        let _ = DestroyWindow(h.notice);
+        let _ = DestroyWindow(h.hwnd);
+    }
+}
+
+// ------------------------------------------------------------------------------------- 04's 常规 page
+
+/// The values the 常规 page shows: 托盘图标 from the preferences, the startup entry read now through the seam.
+fn general_current() -> Option<settings::GeneralNow> {
+    let (tray, startup) = with(|a| (a.prefs.tray, a.startup))?;
+    Some(settings::GeneralNow { tray, startup: read_startup(startup) })
+}
+
+/// The startup entry as the system holds it, classified against this executable; approval bytes off the observed
+/// rule are logged in hex once per read.
+fn read_startup(seam: Option<&'static dyn StartupEntry>) -> Result<ft_prefs_core::startup::StartupState, StartupError> {
+    let Some(seam) = seam else { return Err(StartupError::NotProvided) };
+    let raw = seam.read()?;
+    let exe = std::env::current_exe().map_err(|e| {
+        log(&format!("startup: the program's own path is unknown ({e})"));
+        StartupError::Unavailable
+    })?;
+    let state = ft_prefs_core::startup::classify(&raw, &exe);
+    if let Some(ft_prefs_core::startup::Entry { approval: ft_prefs_core::startup::Approval::Unknown(bytes), .. }) = &state.entry {
+        log(&format!("startup: approval bytes not recognised: {}", ft_prefs_core::startup::hex(bytes)));
+    }
+    Ok(state)
+}
+
+/// The hub of the 常规 page (04's PR 3, 8.2): one click, applied against the values the page showed, under the
+/// store's generation so an outside edit of `preferences.json` is never overwritten; the answer is what the page
+/// shows next.
+fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> settings::GeneralDone {
+    use settings::{GeneralDone, GeneralEdit};
+    let refused = |reason: String| GeneralDone::Refused { reason, now: general_current().unwrap_or_else(|| shown.clone()) };
+    let Some(seen) = with(|a| a.store.accepted(Group::Preferences)) else { return refused(settings::general::text::NOT_SAVED.to_string()) };
+    drain_mailboxes();
+    let Some(now) = general_current() else { return refused(settings::general::text::NOT_SAVED.to_string()) };
+    if now != *shown {
+        log("settings: a 常规 click was made on values that had changed; nothing written");
+        return GeneralDone::Stale(now);
+    }
+    match edit {
+        GeneralEdit::Tray(on) => {
+            let mut seen = seen;
+            for attempt in 0..2 {
+                let Some(saved) = with(|a| {
+                    let mut p = a.prefs.clone();
+                    p.tray = on;
+                    a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| p)
+                }) else {
+                    return refused(settings::general::text::NOT_SAVED.to_string());
+                };
+                match saved {
+                    Ok(p) => {
+                        with(|a| a.prefs = p);
+                        tray_sync();
+                        break;
+                    }
+                    Err(crate::storage::SaveRefusal::Stale { now: fresh }) if attempt == 0 => {
+                        // An outside edit was accepted after the generation was read: it is applied first, then the
+                        // click is merged onto it once more.
+                        log("settings: preferences.json changed under the 常规 click; merged again");
+                        seen = fresh;
+                        drain_mailboxes();
+                    }
+                    Err(crate::storage::SaveRefusal::Stale { .. }) => {
+                        drain_mailboxes();
+                        return GeneralDone::Stale(general_current().unwrap_or_else(|| shown.clone()));
+                    }
+                    Err(crate::storage::SaveRefusal::Refused(e)) => {
+                        log(&format!("settings: preferences not saved ({e:?})"));
+                        return refused(settings::general::text::NOT_SAVED.to_string());
+                    }
+                }
+            }
+        }
+        GeneralEdit::Autostart(on) => {
+            let Some(seam) = with(|a| a.startup).flatten() else { return refused(settings::general::text::NOT_PROVIDED.to_string()) };
+            let result = if on {
+                match std::env::current_exe() {
+                    Err(e) => {
+                        log(&format!("startup: the program's own path is unknown ({e})"));
+                        Err(StartupError::Unavailable)
+                    }
+                    Ok(exe) => match ft_prefs_core::startup::command_line(&exe) {
+                        Err(ft_prefs_core::startup::TooLong) => return refused(settings::general::text::TOO_LONG.to_string()),
+                        Ok(command) => seam.write(&command),
+                    },
+                }
+            } else {
+                seam.remove()
+            };
+            log(&format!("startup: {} -> {result:?}", if on { "write" } else { "remove" }));
+            if let Err(e) = result {
+                let reason = match e {
+                    StartupError::Refused(code) => settings::general::text::write_refused(code),
+                    StartupError::DevelopmentBuild => settings::general::text::DEVELOPMENT_BUILD.to_string(),
+                    StartupError::Unavailable => settings::general::text::write_refused(0),
+                    StartupError::NotProvided => settings::general::text::NOT_PROVIDED.to_string(),
+                };
+                return refused(reason);
+            }
+        }
+    }
+    let now = general_current().unwrap_or_else(|| shown.clone());
+    settings::general_changed(&now);
+    write_test_state();
+    GeneralDone::Applied(now)
 }
 
 /// At the end of the Windows session: only what the save needs, and nothing whose wait has no bound, until `until`.
@@ -1665,6 +2018,8 @@ fn apply(effect: Effect) {
         Effect::SaveUserData => {
             with(|a| a.store.save_user_data(a.session.user()));
         }
+        // 04's REQ-407: the program ends through the one close path.
+        Effect::Quit => request_quit(),
     }
 }
 
@@ -2857,6 +3212,7 @@ fn named_glyph(n: Named) -> char {
         Named::ClipboardHistory => '\u{E77F}',
         Named::Screenshot => '\u{E722}',
         Named::ColorPicker => '\u{E790}',
+        Named::Quit => '\u{E8BB}',
         Named::Settings => '\u{E713}',
     }
 }
@@ -3108,6 +3464,7 @@ fn confirm_prompt(n: Named) -> &'static str {
         | Named::ClipboardHistory
         | Named::Screenshot
         | Named::ColorPicker
+        | Named::Quit
         | Named::Settings => "确定吗？",
     }
 }
@@ -3647,6 +4004,64 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             on_hotkey(wp.0 as i32);
             Some(LRESULT(0))
         }
+        WM_TRAY => {
+            on_tray(tray::decode(wp, lp), true);
+            Some(LRESULT(0))
+        }
+        // The shell restarted: it lost the icon, so it is added again (the icon remade if the primary DPI changed).
+        _ if TRAY.with(|t| t.borrow().as_ref().is_some_and(|t| t.is_taskbar_created(msg))) => {
+            log("tray: TaskbarCreated");
+            let wanted = with(|a| a.prefs.tray).unwrap_or(true);
+            TRAY.with(|t| {
+                if let Some(t) = t.borrow_mut().as_mut() {
+                    tray::resync(t, wanted, WM_TRAY);
+                }
+            });
+            tray_sync();
+            write_test_state();
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == TRAY_RETRY_TIMER => {
+            tray_sync();
+            Some(LRESULT(0))
+        }
+        // D10: Alt+F4 or a close asked of the input window as a window acts as Esc on the shown mode; the program ends
+        // through 退出 and `WM_CLOSE` alone.
+        WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
+            log("input window: SC_CLOSE, taken as Esc");
+            if history_shown() {
+                history_dispatch(clip::Event::Key { key: clip::Key::Escape, mods: clip::Mods::NONE, composing: false });
+            } else {
+                dispatch(Event::Key { key: Key::Escape, composing: false });
+            }
+            Some(LRESULT(0))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_TRAY => {
+            let ev = match wp.0 {
+                1 => Some(TrayEvent::Hover),
+                2 => Some(TrayEvent::Press),
+                3 => Some(TrayEvent::Select { at: POINT::default(), keyboard: false }),
+                4 => Some(TrayEvent::Select { at: POINT::default(), keyboard: true }),
+                5 => Some(TrayEvent::ContextMenu { at: POINT::default(), keyboard: true }),
+                _ => None,
+            };
+            let done = match (ev, wp.0.checked_sub(10).and_then(tray::command_of)) {
+                (Some(ev), _) => on_tray(ev, false),
+                (None, Some(c)) => {
+                    if nested_loop_running(hwnd) {
+                        log(&format!("tray: {c:?} ignored, a menu, prompt or dialog of ours is open"));
+                        2
+                    } else {
+                        run_tray_command(c);
+                        1
+                    }
+                }
+                (None, None) => 0,
+            };
+            write_test_state();
+            Some(LRESULT(done))
+        }
         WM_SECOND_INSTANCE => {
             refresh_monitors();
             let pointer = Monitors::pointer_now();
@@ -3842,6 +4257,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_DISPLAYCHANGE => {
             log("display: changed");
             refresh_monitors();
+            TRAY.with(|t| {
+                if let Some(t) = t.borrow_mut().as_mut() {
+                    tray::refresh_icon(t, WM_TRAY);
+                }
+            });
             None
         }
         WM_SETTINGCHANGE => {
@@ -3975,11 +4395,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_CLOSE => {
-            // SAFETY: destroying our own windows on request.
-            unsafe {
-                let _ = DestroyWindow(h.notice);
-                let _ = DestroyWindow(hwnd);
-            }
+            close_all(h);
             Some(LRESULT(0))
         }
         WM_DESTROY => {
@@ -4097,6 +4513,11 @@ fn on_notice(hwnd: HWND, msg: u32) -> Option<LRESULT> {
     match msg {
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
         WM_TIMER | WM_LBUTTONUP => {
+            hide_notice(hwnd);
+            Some(LRESULT(0))
+        }
+        // A close from outside hides it: the default would destroy it, and every later notice would use a dead handle.
+        WM_CLOSE => {
             hide_notice(hwnd);
             Some(LRESULT(0))
         }
@@ -4269,6 +4690,18 @@ fn write_test_state() {
         };
         out.push_str(&format!("mode\t{mode}\n"));
         out.push_str(&format!("origin\t{}\n", a.surface.origin().map_or("-".to_string(), |w| (w.0 as isize).to_string())));
+        // 04's tray: shown, adds, resyncs, fails, and what the last press saw.
+        if let Some((shown, adds, resyncs, fails, mark)) = TRAY.with(|t| t.borrow().as_ref().map(|t| (t.shown(), t.adds, t.resyncs, t.fails, t.mark()))) {
+            let mark = match mark {
+                Some(tray::ClickMark { shown_at_press: Some(_) }) => "shown",
+                Some(tray::ClickMark { shown_at_press: None }) => "hidden",
+                None => "none",
+            };
+            out.push_str(&format!("tray\t{}\t{adds}\t{resyncs}\t{fails}\t{mark}\n", u8::from(shown)));
+        }
+        if let Some(labels) = TRAY_MENU.with(|m| m.borrow().clone()) {
+            out.push_str(&format!("tray_menu\t{}\n", labels.join("\t")));
+        }
         if a.history.session.visible() {
             out.push_str(&a.history.test_lines());
         }

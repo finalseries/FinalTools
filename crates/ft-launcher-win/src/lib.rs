@@ -20,9 +20,12 @@ pub mod monitors;
 pub mod render;
 pub mod settings;
 pub mod sources;
+pub mod startup;
 pub mod storage;
 pub mod theme;
 pub mod tool;
+pub mod tray;
+pub mod tray_icon;
 
 pub use ft_win_common::util;
 

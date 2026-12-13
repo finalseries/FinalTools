@@ -159,6 +159,9 @@ struct GroupFile {
     /// The value the program starts on: the load's (the default when the file did not decode), then each accepted
     /// one's. Only the cutoff reads it.
     start: Value,
+    /// Values accepted from outside since the start: the generation a save is checked against
+    /// ([`Store::save_unless_accepted_since`]).
+    accepted: u64,
 }
 
 /// What the files lock guards.
@@ -175,7 +178,7 @@ impl Files {
     fn new() -> Files {
         Files {
             // Never loaded: a save writes without reading, as before.
-            groups: Group::ALL.map(|g| GroupFile { known: Known::Missing, startup: Startup::Missing, start: Value::default_for(g) }),
+            groups: Group::ALL.map(|g| GroupFile { known: Known::Missing, startup: Startup::Missing, start: Value::default_for(g), accepted: 0 }),
             user: Startup::Missing,
             links: None,
         }
@@ -321,6 +324,19 @@ impl Store {
         queue_save(&self.shared, v)
     }
 
+    /// How many values of group `g` were accepted from outside so far: the generation a save of a merged value is
+    /// checked against.
+    pub fn accepted(&self, g: Group) -> u64 {
+        accepted_of(&self.files, g)
+    }
+
+    /// Saves `v` through the save boundary unless a value of its group was accepted since `seen` (04-preferences'
+    /// REQ-406): the check and the queueing run under the files lock, the lock `accept` runs under, so an outside
+    /// edit accepted between the caller's read and this save is never overwritten by it.
+    pub fn save_unless_accepted_since(&self, v: Value, seen: u64) -> Result<(), SaveRefusal> {
+        save_unless_accepted_since(&self.files, &self.shared, v, seen)
+    }
+
     /// The links accepted changes are delivered to. Called before the watches start.
     pub fn connect(&self, links: Links) {
         lock(&self.files).links = Some(links);
@@ -464,6 +480,7 @@ fn accept(f: &mut Files, shared: &Shared, g: Group, v: Value) {
     let gf = f.group(g);
     gf.known = Known::Value(v.clone());
     gf.start = v.clone();
+    gf.accepted += 1;
     gf.startup = match std::mem::replace(&mut gf.startup, Startup::Loaded) {
         Startup::InPlace => Startup::Loaded,
         Startup::Kept(name) => Startup::Recovered(name),
@@ -478,6 +495,29 @@ fn accept(f: &mut Files, shared: &Shared, g: Group, v: Value) {
     if let Some(links) = &f.links {
         links.deliver(v);
     }
+}
+
+/// Why a generation-checked save was not queued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveRefusal {
+    /// The save boundary refused the value.
+    Refused(Refused),
+    /// A value of the group was accepted from outside after the generation the caller saw; `now` is the generation
+    /// as it stands.
+    Stale { now: u64 },
+}
+
+fn accepted_of(files: &Mutex<Files>, g: Group) -> u64 {
+    lock(files).group(g).accepted
+}
+
+fn save_unless_accepted_since(files: &Mutex<Files>, shared: &Shared, v: Value, seen: u64) -> Result<(), SaveRefusal> {
+    let mut f = lock(files);
+    let now = f.group(v.group()).accepted;
+    if now != seen {
+        return Err(SaveRefusal::Stale { now });
+    }
+    queue_save(shared, v).map_err(SaveRefusal::Refused)
 }
 
 /// The save boundary: the value's text must decode under the group's own decoder to be queued.
@@ -1232,7 +1272,7 @@ mod tests {
                 Group::Clipboard => Value::Clipboard(ClipSettings { max_items: u32::from(n), ..ClipSettings::default() }),
                 Group::Actions => {
                     let ids = NAMED.iter().map(|r| r.id).chain(CONTENT.iter().map(|r| r.id));
-                    let disabled = ids.enumerate().filter(|(i, _)| n & (1 << i) != 0).filter_map(|(_, id)| Builtin::from_id(id)).collect();
+                    let disabled = ids.enumerate().filter(|(i, _)| u32::from(n) & (1 << i) != 0).filter_map(|(_, id)| Builtin::from_id(id)).collect();
                     Value::Actions(ActionSettings { disabled, ..ActionSettings::default() })
                 }
                 Group::Preferences => {
@@ -1464,6 +1504,31 @@ mod tests {
             assert_eq!(h.flush(), Vec::<Step>::new());
             assert_eq!(h.text(g), h2);
             assert_eq!(h.link(g), Some(pinned(30)));
+        }
+
+        /// 04-preferences' REQ-406 for the general page: a save checked against the generation it was read at is
+        /// refused once an outside edit was accepted in between, and the fresh generation's save is written.
+        #[test]
+        fn case4d_a_save_from_a_stale_generation_is_refused_and_a_fresh_one_passes() {
+            let g = Group::Preferences;
+            let h = Hand::started("case4d", &val(g, 1));
+            assert_eq!(accepted_of(&h.files, g), 0, "nothing accepted at start");
+            let seen = accepted_of(&h.files, g);
+            std::fs::write(h.path(g), hand_text(&val(g, 2))).unwrap();
+            h.check(g).unwrap();
+            assert_eq!(h.link(g), Some(val(g, 2)), "the outside edit reached the link");
+            assert_eq!(accepted_of(&h.files, g), 1);
+            let refused = save_unless_accepted_since(&h.files, &h.shared, val(g, 3), seen);
+            assert_eq!(refused, Err(SaveRefusal::Stale { now: 1 }));
+            assert_eq!(h.pending(g), None, "nothing queued");
+            assert_eq!(h.flush(), Vec::<Step>::new());
+            assert_eq!(h.on_disk(g), val(g, 2), "the outside edit stands");
+            assert_eq!(save_unless_accepted_since(&h.files, &h.shared, val(g, 3), 1), Ok(()));
+            assert_eq!(h.flush(), vec![Step::Written]);
+            assert_eq!(h.on_disk(g), val(g, 3));
+            assert_eq!(accepted_of(&h.files, g), 1, "the store's own write is not an accept");
+            h.check(g).unwrap();
+            assert_eq!(h.link(g), None);
         }
 
         #[test]

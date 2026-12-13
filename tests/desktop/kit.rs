@@ -1130,6 +1130,8 @@ pub struct Setup {
     pub helpers: Vec<PathBuf>,
     /// 03: the clipboard history's engine never starts (`FT_TEST_ENGINE_FAIL`), so copy path writes directly.
     pub engine_fail: bool,
+    /// 04: started as the system's startup entry starts it (`--autostart`): no window shown, a silent hand-over.
+    pub autostart: bool,
 }
 
 impl Setup {
@@ -1158,6 +1160,7 @@ impl Setup {
             recording_off: false,
             helpers: Vec::new(),
             engine_fail: false,
+            autostart: false,
         }
     }
 
@@ -1193,6 +1196,11 @@ impl Setup {
         self.data.join("test-state.txt")
     }
 
+    /// 04: the file a test build keeps its startup entry in, instead of the machine's (PR 3, 7.2).
+    pub fn startup_fake_path(&self) -> PathBuf {
+        self.data.join(ft_launcher_win::startup::FAKE_FILE)
+    }
+
     /// The launcher command for this setup.
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_finaltools"));
@@ -1210,6 +1218,9 @@ impl Setup {
         }
         if self.detach_input_method {
             cmd.arg("--no-ime");
+        }
+        if self.autostart {
+            cmd.arg(ft_launcher_win::startup::ARG);
         }
         cmd.arg("--gate-file").arg(&self.gate);
         if let Some((w, h)) = self.work_area {
@@ -1309,6 +1320,17 @@ impl Drop for HeldChord {
     }
 }
 
+/// Whether the test hotkey (Ctrl+Alt+Shift+F9) can be registered by this process right now, so no other process
+/// holds it; it is released at once (04-preferences PR 3, K-432).
+pub fn register_chord_now() -> bool {
+    hold_chord(HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0), u32::from(HOTKEY.virtual_key)).granted
+}
+
+/// Whether `hwnd` is the foreground window now.
+pub fn front_is(hwnd: HWND) -> bool {
+    foreground() == hwnd
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     pub section: String,
@@ -1394,6 +1416,21 @@ pub struct State {
     /// 04: what each settings group runs, by group (`launcher`, `clipboard`, `actions`, `preferences`), as compact
     /// JSON.
     pub settings: BTreeMap<String, String>,
+    /// 04: the tray icon's line (PR 3, 2.5), once the launcher has a tray.
+    pub tray: Option<TrayLine>,
+    /// 04: the labels of the tray menu, after the seam asked for the context menu.
+    pub tray_menu: Option<Vec<String>>,
+}
+
+/// 04: the tray icon as the launcher reports it: shown, the shell adds, the resyncs after `TaskbarCreated`, the
+/// failed shell calls, and what the last press saw (`shown`, `hidden` or `none`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayLine {
+    pub shown: bool,
+    pub adds: u32,
+    pub resyncs: u32,
+    pub fails: u32,
+    pub mark: String,
 }
 
 /// 03's colour notice begins with this; the value after it is a picked colour.
@@ -1664,6 +1701,16 @@ fn parse(text: &str) -> Option<State> {
             "settings" if f.len() >= 3 => {
                 s.settings.insert(f[1].to_string(), f[2..].join("\t"));
             }
+            "tray" if f.len() >= 6 => {
+                s.tray = Some(TrayLine {
+                    shown: f[1] == "1",
+                    adds: f[2].parse().unwrap_or(0),
+                    resyncs: f[3].parse().unwrap_or(0),
+                    fails: f[4].parse().unwrap_or(0),
+                    mark: f[5].to_string(),
+                })
+            }
+            "tray_menu" => s.tray_menu = Some(f[1..].iter().map(|x| x.to_string()).collect()),
             "catalog" => {
                 s.entries = f[1].parse().unwrap_or(0);
                 s.all_scanned = f.get(2) == Some(&"1");
@@ -1795,8 +1842,14 @@ timeline:
         }
     }
 
+    /// Whether the launcher's process still runs; once it does not, the window handle is retired (04-preferences PR
+    /// 3, 7.6), and the child stays so `pid` still answers. A poll that errs counts as not running.
     pub fn alive(&mut self) -> bool {
-        self.child.as_mut().is_some_and(|c| c.0.try_wait().ok().flatten().is_none())
+        let running = self.child.as_mut().is_some_and(|c| matches!(c.0.try_wait(), Ok(None)));
+        if !running {
+            self.hwnd = HWND::default();
+        }
+        running
     }
 
     /// Opens the item menu of the selected row from the keyboard, chooses the item with this label and
@@ -1828,17 +1881,41 @@ timeline:
 
     /// Waits up to `within` for the launcher's process to end by itself; its exit code, or `None` while it runs.
     pub fn wait_exit(&mut self, within: Duration) -> Option<i32> {
-        self.child.as_mut().and_then(|c| c.wait_for(within))
+        let code = self.child.as_mut().and_then(|c| c.wait_for(within));
+        if code.is_some() {
+            self.hwnd = HWND::default();
+        }
+        code
     }
 
+    /// Sends a message to a window of this test's launcher other than its input window (its notice, its settings
+    /// window), with `command`'s check: the handle is a window of the launcher's process now.
+    pub fn send_to_own(&self, hwnd: HWND, msg: u32, wp: usize) -> isize {
+        // SAFETY: a plain query.
+        let alive = unsafe { IsWindow(Some(hwnd)).as_bool() };
+        assert!(alive && pid_of(hwnd) == self.pid(), "not a window of this test's launcher");
+        send_to(hwnd, msg, wp)
+    }
+
+    /// The tray seam (04-preferences PR 3, 2.5): `cmd` is 1 hover, 2 press, 3 select, 4 keyselect, 5 context menu,
+    /// or 10 + i for menu item i; the answer is 1 handled, 2 refused because a nested loop of ours runs, 0 when the
+    /// tray is not shown.
+    pub fn tray(&self, cmd: usize) -> isize {
+        self.command(ft_launcher_win::app::WM_TEST_TRAY, cmd)
+    }
+
+    /// Posts `WM_CLOSE` to the input window only while the child was just polled as running and the handle is a
+    /// window of that very process (04-preferences PR 3, 7.6); otherwise only the child is waited for.
     fn stop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            if !self.hwnd.is_invalid() {
-                close(self.hwnd);
-            }
-            // The guard kills it when it has not ended by then.
-            c.wait_for(Duration::from_secs(5));
+        let Some(mut c) = self.child.take() else { return };
+        let running = matches!(c.0.try_wait(), Ok(None));
+        let hwnd = std::mem::take(&mut self.hwnd);
+        // SAFETY: a plain query.
+        if running && !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)) }.as_bool() && pid_of(hwnd) == c.0.id() {
+            close(hwnd);
         }
+        // The guard kills it when it has not ended by then.
+        c.wait_for(Duration::from_secs(5));
     }
 }
 
