@@ -296,6 +296,16 @@ pub fn shown() -> bool {
     with(|t| t.shown).unwrap_or(false)
 }
 
+/// Whether the icon may act on a click, a select or a menu: shown, wanted and no close started. During a hide's or a
+/// close's own delete the icon is still shown (the delete relies on that) but may not act.
+pub fn may_act() -> bool {
+    with(|t| acts(t)).unwrap_or(false)
+}
+
+fn acts(t: &Tray) -> bool {
+    t.shown && t.wanted && !t.closing
+}
+
 /// The counters and the mark; `None` with no tray, or while the cell is borrowed, which no shell call makes it.
 pub fn state() -> Option<Counts> {
     TRAY.with(|t| {
@@ -570,8 +580,8 @@ fn destroy_retired(t: &mut Tray) {
 
 /// One anchor for mouse and keyboard: the icon's rectangle from the shell, else the pointer. The query is a shell call
 /// like the others: made with the cell free and under the in-flight flag (an outer call's flag kept), and what it let
-/// in is carried out when the outermost call returns. `None` when a close has started or the icon went meanwhile: the
-/// caller then shows no menu.
+/// in is carried out when the outermost call returns. `None` when the icon may not act then (`may_act`: a close has
+/// started, or the icon went or is being hidden): the caller then shows no menu.
 pub fn anchor() -> Option<POINT> {
     let (hwnd, outer) = with(|t| {
         if t.closing {
@@ -587,7 +597,7 @@ pub fn anchor() -> Option<POINT> {
         with(|t| t.in_flight = false);
         carry_out();
     }
-    if !with(|t| !t.closing && t.shown).unwrap_or(false) {
+    if !with(|t| acts(t)).unwrap_or(false) {
         return None;
     }
     Some(rect.map_or_else(
@@ -966,6 +976,44 @@ mod tests {
         assert_eq!(calls(), [NIM_DELETE.0]);
         assert_eq!(AFTER_RAN.with(|a| a.get()), 1);
         assert!(!shown());
+    }
+
+    /// A shell that, during a delete, asks for the anchor and for the event predicate: what a click or a select that
+    /// arrives inside a hide's or a close's own delete asks first.
+    fn asks_during_delete(action: NOTIFY_ICON_MESSAGE, _: &NOTIFYICONDATAW) -> bool {
+        CALLS.with(|c| c.borrow_mut().push(action.0));
+        if action == NIM_DELETE {
+            let a = anchor();
+            let m = may_act();
+            SEEN.with(|v| v.borrow_mut().push(format!("anchor {a:?}; may act {m}")));
+        }
+        true
+    }
+
+    /// During a hide's or a close's own delete the icon is still shown but may not act (T1): the anchor answers `None`
+    /// (no menu) and the event predicate refuses (no select summons); the delete itself still runs.
+    #[test]
+    fn during_a_hides_or_a_closes_delete_the_icon_does_not_act() {
+        install(HWND::default(), WM_APP + 23);
+        NOTIFY.with(|n| n.set(quiet));
+        RECT_QUERY.with(|q| q.set(|_| Some(RECT { left: 5, top: 6, right: 7, bottom: 8 })));
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
+        assert!(may_act());
+        calls();
+        NOTIFY.with(|n| n.set(asks_during_delete));
+        assert_eq!(sync(false), Asked::Done(SyncOutcome::Removed));
+        assert_eq!(seen(), ["anchor None; may act false"], "inside the hide's delete");
+        assert_eq!(calls(), [NIM_DELETE.0]);
+        assert!(!may_act());
+        NOTIFY.with(|n| n.set(quiet));
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
+        calls();
+        NOTIFY.with(|n| n.set(asks_during_delete));
+        assert_eq!(close(after), Asked::Done(SyncOutcome::Removed));
+        assert_eq!(seen(), ["anchor None; may act false"], "inside the close's delete");
+        assert_eq!(calls(), [NIM_DELETE.0]);
+        assert_eq!(AFTER_RAN.with(|a| a.get()), 1);
+        assert!(!may_act());
     }
 
     /// With no tray installed the close still runs the rest of the close path.

@@ -8031,17 +8031,22 @@ mod preferences {
                     }
                     false
                 });
-                // Before the third case is called, a state written now: the last file could be an old one.
-                if outcome == "neither" && l.alive() {
-                    assert_eq!(send_checked(&l, WM_TEST_SETTINGS, QUERY, "the fresh state").0, 1);
-                    if l.shown() && l.try_state().is_some_and(|s| s.text.is_empty()) {
-                        outcome = "cleared";
+                // Before the third case is called, a state requested now: the last file could be an old one. An exit
+                // first seen here is an exit like any other.
+                if outcome == "neither" {
+                    if !l.alive() {
+                        outcome = "ended";
+                    } else {
+                        assert_eq!(send_checked(&l, WM_TEST_SETTINGS, QUERY, "the fresh state").0, 1);
+                        if l.shown() && l.try_state().is_some_and(|s| s.text.is_empty()) {
+                            outcome = "cleared";
+                        }
                     }
                 }
                 match outcome {
                     "cleared" => println!("PR3-OPEN-CLAIM alt_f4: cleared; Alt+F4 acted as Esc on the input window"),
                     "ended" => println!("PR3-OPEN-CLAIM alt_f4: ended; Alt+F4 ended the program"),
-                    _ => println!("PR3-OPEN-CLAIM alt_f4: neither; within {WAIT:?} and after a fresh state, no shown-and-cleared state and no exit were observed; unverified"),
+                    _ => println!("PR3-OPEN-CLAIM alt_f4: neither; within {WAIT:?} and after requesting a fresh state, no shown-and-cleared state and no exit were observed; unverified"),
                 }
                 assert_ne!(outcome, "ended", "Alt+F4 must never end the program (D10)");
                 assert!(l.alive(), "the program runs on");
@@ -8186,8 +8191,9 @@ mod preferences {
                 assert_eq!(line(&m, "general_line"), text::UNKNOWN);
                 let unknown = format!("startup: approval bytes not recognised: 07{}", "00".repeat(APPROVAL_LEN - 1));
                 wait_log(&l, "the unknown bytes logged", |t| t.contains(&unknown));
-                // Read again: the same value is not logged a second time. Counted in the final log, which the
-                // launcher flushes before it exits, so a second line still queued cannot be missed.
+                // Read again: the same value is not logged a second time. Counted in the final log: at exit the
+                // launcher waits up to two seconds for its queued lines to reach the file and does not report a
+                // timeout, so a second line is missed only if that wait runs out.
                 reread_general(&l, &setup);
                 let pid = l.pid();
                 l.command(WM_CLOSE, 0);

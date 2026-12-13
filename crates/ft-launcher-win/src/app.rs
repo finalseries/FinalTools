@@ -926,13 +926,14 @@ fn settle_tray_timer() {
 }
 
 /// The two checks every tray event and every seam command passes first, in this order: 2 while a nested loop of ours
-/// runs (logged), 0 while the icon is not shown; `None` lets it through.
+/// runs (logged), 0 while the icon may not act (not shown, not wanted, or a close started: `tray::may_act`); `None`
+/// lets it through.
 fn tray_gate(hwnd: HWND, what: &dyn std::fmt::Debug) -> Option<isize> {
     if nested_loop_running(hwnd) {
         log(&format!("tray: {what:?} ignored, a menu, prompt or dialog of ours is open"));
         return Some(2);
     }
-    if !tray::shown() {
+    if !tray::may_act() {
         return Some(0);
     }
     None
