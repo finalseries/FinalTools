@@ -42,7 +42,8 @@ const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// Where Task Manager records the user's switch for each Run value (observed, not documented; the sketch's section 6).
 const APPROVED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 
-/// How many reads a value gets after its size query when each answers `ERROR_MORE_DATA` (the value grew meanwhile).
+/// How many reads a value gets after its size query when each answers `ERROR_MORE_DATA` (the value grew meanwhile);
+/// the buffer is grown between reads only, never after the last.
 const READ_TRIES: usize = 4;
 
 /// The real entry under `HKEY_CURRENT_USER`. Writes pass 03's gate first: a cargo-built copy never writes.
@@ -95,18 +96,21 @@ fn value_bytes(key: &Key, flags: REG_ROUTINE_FLAGS) -> Result<Option<Vec<u8>>, S
             return Err(failed("RegGetValueW (size)", r));
         }
         let mut data = vec![0u8; size as usize];
-        for _ in 0..READ_TRIES {
+        for attempt in 1..=READ_TRIES {
             let mut got = data.len() as u32;
             let r = RegGetValueW(key.0, PCWSTR::null(), PCWSTR(name.as_ptr()), flags, None, Some(data.as_mut_ptr().cast()), Some(&mut got));
             if r == ERROR_FILE_NOT_FOUND {
                 return Ok(None);
             }
-            if r == ERROR_MORE_DATA {
+            if r == ERROR_MORE_DATA && attempt < READ_TRIES {
                 // The size the call returned, and never the same size twice (a string stored without its
                 // terminator needs two bytes more than it holds).
                 let next = (got as usize).max(data.len() + 2);
                 data.resize(next, 0);
                 continue;
+            }
+            if r == ERROR_MORE_DATA {
+                break;
             }
             if r != ERROR_SUCCESS {
                 return Err(failed("RegGetValueW", r));

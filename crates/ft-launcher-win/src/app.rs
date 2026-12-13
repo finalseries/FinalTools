@@ -902,22 +902,25 @@ fn apply_prefs(p: Prefs) {
 /// The tray icon as 托盘图标 says, through the tray module's one rule (which logs every change), then the retry timer.
 fn tray_sync() {
     let wanted = with(|a| a.prefs.tray).unwrap_or(true);
-    let asked = tray::sync(wanted);
-    settle_tray_timer(wanted, asked);
+    tray::sync(wanted);
+    settle_tray_timer();
 }
 
 /// While the shell has not taken a wanted icon, a timer tries again every 5 s (sketch 1.3); it stops once the icon is
-/// there or unwanted. Read after every sync or resync. A request deferred behind a shell call in flight runs when that
-/// call returns, after this function: the timer is then set either way, and its tick settles it.
-fn settle_tray_timer(wanted: bool, asked: tray::Asked) {
+/// there or unwanted. Run after every call into the tray; only the outermost one decides, once whatever its shell call
+/// let in has run, from the tray as it is then (`tray::retry`); nothing is decided once a close has started.
+fn settle_tray_timer() {
     let h = handles();
-    let retry = asked == tray::Asked::Deferred || (wanted && !tray::shown());
     // SAFETY: a timer on our own window.
     unsafe {
-        if retry {
-            SetTimer(Some(h.hwnd), TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
-        } else {
-            let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
+        match tray::retry() {
+            Some(true) => {
+                SetTimer(Some(h.hwnd), TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
+            }
+            Some(false) => {
+                let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
+            }
+            None => {}
         }
     }
 }
@@ -1014,6 +1017,11 @@ fn on_tray(ev: TrayEvent, menu: bool) -> isize {
                 return 1;
             }
             let at = tray::anchor();
+            settle_tray_timer();
+            let Some(at) = at else {
+                log("tray: menu not shown, the program is closing or the icon went");
+                return 1;
+            };
             match track_menu_entries(h.hwnd, &entries, at) {
                 MenuResult::Chosen(i) => {
                     if let Some(c) = tray::command_of(i) {
@@ -1071,7 +1079,8 @@ fn request_quit() {
 
 /// `WM_CLOSE`'s body (REQ-407): the icon goes and its remakes are destroyed, then [`finish_close`]. A close asked
 /// while a shell call is in flight runs whole once the call has returned, so the icon is deleted from a window that
-/// still exists. Safe to run twice: each step tolerates its object being gone already.
+/// still exists. The close is terminal in the tray: a second close, before or during [`finish_close`], is ignored, so
+/// [`finish_close`] runs once.
 fn close_all() {
     tray::close(finish_close);
 }
@@ -4031,8 +4040,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         _ if tray::is_taskbar_created(msg) => {
             log("tray: TaskbarCreated");
             let wanted = with(|a| a.prefs.tray).unwrap_or(true);
-            let asked = tray::resync(wanted);
-            settle_tray_timer(wanted, asked);
+            tray::resync(wanted);
+            settle_tray_timer();
             write_test_state();
             Some(LRESULT(0))
         }
@@ -4273,6 +4282,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             log("display: changed");
             refresh_monitors();
             tray::refresh_icon();
+            settle_tray_timer();
             None
         }
         WM_SETTINGCHANGE => {

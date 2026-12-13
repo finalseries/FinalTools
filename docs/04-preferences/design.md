@@ -220,10 +220,14 @@ option.
   beside the app state in its own cell, and that cell is never borrowed across a call either: the data a call needs
   is copied out, the call is made with the cell free, and the outcome is applied after. The registered
   `TaskbarCreated` id is kept in a plain `Cell`, so the window procedure's test for it borrows nothing. A sync, resync,
-  icon refresh or close asked while a call is in flight is recorded and carried out once that call has returned; a
-  close wins over the rest and still deletes the icon, then destroys the windows. The test state line reads the tray
-  without a panicking borrow. A unit test replaces the shell call with a stand-in that calls back into these entry
-  points from inside the call.
+  icon refresh or close asked while a call is in flight (the rectangle query for the menu included) only sets a flag;
+  when the outermost call returns the flags are carried out against the state then: the last 托盘图标 asked and whether
+  the icon is shown, never arguments recorded earlier. A close wins over the rest, still deletes the icon, then
+  destroys the windows, and is terminal: from its first moment every later request is ignored, so its rest runs once.
+  The retry timer is decided once, by the outermost caller after the drain, and not at all after a close; a menu whose
+  owner closed or whose icon went during the rectangle query is not shown. The test state line reads the tray without a
+  panicking borrow. Unit tests replace the shell's two calls with stand-ins that call back into these entry points
+  from inside the call.
 - **One generation for the preferences.** A click on the 常规 page is applied against the values the page showed. The
   store counts the files it has accepted; a save asks for the generation it read, and a save over a later generation is
   refused (`SaveRefusal::Stale`). An outside edit of `preferences.json` accepted between the read and the save is
@@ -281,6 +285,11 @@ option.
   the approval value is not read. A value that grows between the size query and the read is read again at the size
   the call returns ("the function returns ERROR_MORE_DATA and stores the required buffer size in the variable pointed
   to by pcbData"), four times at most.
+- **The scan is a tripwire, with known blind spots** (the owner's accepted residual): a test-only `cfg_attr` path to a
+  module outside the scanned roots, and a writer in a root example, are not seen, and neither launcher binary the
+  release proof reads shows what a separate test harness or example links.
+- **The icon mask's bit order within a byte** (the leftmost pixel in the most significant bit) is not settled by the
+  pages read; it is unverified, and the owner's look check covers the icon.
 - **A summon from the tray and 03's bring-in.** A tray summon reaches 03's bring-in like a second start's, whose moment
   is `GetMessageTime()`, "the message time for the last message retrieved by the GetMessage function". The icon's
   callback is "sent" by the system (NOTIFYICONDATAW's page) and the page does not say whether it goes through the

@@ -7,15 +7,17 @@
 //! The shell's call is a cross-process send. Whether it lets sent messages into the window procedure while it waits is
 //! not stated on the `Shell_NotifyIconW` page and is treated as possible. So the tray's state is never borrowed across
 //! a call: the data the call needs is copied out first, the call is made with the cell free, and the outcome is applied
-//! after. A sync, resync, refresh or close asked while a call is in flight is recorded and carried out once the call has
-//! returned (a close wins over the rest), and a state read answers at any time.
+//! after. A request made while a call is in flight only sets a flag; when the outermost call returns, the flags are
+//! carried out against the state then (the last 托盘图标 asked, whether the icon is shown), never against arguments
+//! recorded earlier, and a close wins over the rest. A close is terminal: from its first moment until a new install,
+//! every request is ignored. A state read answers at any time.
 
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use ft_launcher_core::surface::Mode;
 use windows::core::{w, GUID};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4, NOTIFY_ICON_MESSAGE,
@@ -37,6 +39,8 @@ const FAIL_LOG_GAP: Duration = Duration::from_secs(60);
 
 /// The shell's notification call, as a function a unit test can replace.
 type Notify = fn(NOTIFY_ICON_MESSAGE, &NOTIFYICONDATAW) -> bool;
+/// The shell's rectangle query for the icon of a window, as a function a unit test can replace.
+type RectQuery = fn(HWND) -> Option<RECT>;
 
 thread_local! {
     /// The tray, outside the app state: a shell call may let sent messages in, and none of them finds a cell borrowed.
@@ -46,6 +50,14 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// What [`notify`] calls: the shell, or a unit test's stand-in.
     static NOTIFY: Cell<Notify> = Cell::new(shell_notify);
+    /// What [`anchor`] asks: the shell, or a unit test's stand-in.
+    static RECT_QUERY: Cell<RectQuery> = Cell::new(shell_rect);
+}
+
+fn shell_rect(hwnd: HWND) -> Option<RECT> {
+    let id = NOTIFYICONIDENTIFIER { cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: hwnd, uID: UID, guidItem: GUID::zeroed() };
+    // SAFETY: a plain query with a sized identifier.
+    unsafe { Shell_NotifyIconGetRect(&id) }.ok()
 }
 
 fn shell_notify(action: NOTIFY_ICON_MESSAGE, nid: &NOTIFYICONDATAW) -> bool {
@@ -78,25 +90,30 @@ pub struct Tray {
     /// What the icon's last press saw.
     mark: Option<ClickMark>,
     last_fail_log: Option<Instant>,
-    /// A shell call is in flight with the cell free; what is asked meanwhile waits in `deferred`.
+    /// The last 托盘图标 asked (every change of the preference asks a sync); what a carried-out request acts on.
+    wanted: bool,
+    /// A shell call is in flight with the cell free; what is asked meanwhile is flagged in `deferred`.
     in_flight: bool,
     deferred: Deferred,
+    /// A close has started: every later request is ignored until a new install.
+    closing: bool,
+    /// A request ignored while closing was logged already.
+    closing_noted: bool,
 }
 
-/// What was asked while a shell call was in flight, carried out once it has returned.
+/// What was asked while a shell call was in flight, as flags only, carried out once it has returned.
 #[derive(Default)]
 struct Deferred {
     /// The close path's rest, run once the icon is deleted.
     close: Option<fn()>,
     resync: bool,
-    /// The last 托盘图标 asked.
-    wanted: Option<bool>,
+    sync: bool,
     refresh: bool,
 }
 
 impl Deferred {
     fn is_empty(&self) -> bool {
-        self.close.is_none() && !self.resync && self.wanted.is_none() && !self.refresh
+        self.close.is_none() && !self.resync && !self.sync && !self.refresh
     }
 
     fn describe(&self) -> String {
@@ -107,8 +124,8 @@ impl Deferred {
         if self.resync {
             parts.push("resync".to_string());
         }
-        if let Some(w) = self.wanted {
-            parts.push(format!("sync (wanted {w})"));
+        if self.sync {
+            parts.push("sync".to_string());
         }
         if self.refresh {
             parts.push("refresh".to_string());
@@ -126,11 +143,13 @@ pub enum SyncOutcome {
     Failed,
 }
 
-/// How a request to this module ended: run now, recorded for the end of the shell call in flight, or no tray installed.
+/// How a request to this module ended: run now, recorded for the end of the shell call in flight, ignored because a
+/// close has started, or no tray installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
     Done(SyncOutcome),
     Deferred,
+    Ignored,
     NoTray,
 }
 
@@ -194,8 +213,11 @@ impl Tray {
             fails: 0,
             mark: None,
             last_fail_log: None,
+            wanted: false,
             in_flight: false,
             deferred: Deferred::default(),
+            closing: false,
+            closing_noted: false,
         }
     }
 
@@ -305,64 +327,72 @@ enum Plan {
     Delete(NOTIFYICONDATAW),
 }
 
+/// The front every request passes: ignored while closing (logged once), flagged with `mark` while a call is in
+/// flight; `None` lets it run now.
+fn admit(t: &mut Tray, what: &str, mark: impl FnOnce(&mut Deferred)) -> Option<Asked> {
+    if t.closing {
+        if !t.closing_noted {
+            t.closing_noted = true;
+            log(&format!("tray: {what} asked while closing; ignored, as is every later request"));
+        }
+        return Some(Asked::Ignored);
+    }
+    if t.in_flight {
+        mark(&mut t.deferred);
+        return Some(Asked::Deferred);
+    }
+    None
+}
+
 /// The icon as 托盘图标 says: added (or modified, when a previous process of ours left it) while wanted and not shown,
-/// deleted while shown and not wanted, else nothing. Deferred while a shell call is in flight.
+/// deleted while shown and not wanted, else nothing. Flagged while a shell call is in flight; ignored while closing.
 pub fn sync(wanted: bool) -> Asked {
     match with(|t| {
-        if t.in_flight {
-            t.deferred.wanted = Some(wanted);
-        }
-        t.in_flight
+        t.wanted = wanted;
+        admit(t, "a sync", |d| d.sync = true)
     }) {
         None => Asked::NoTray,
-        Some(true) => Asked::Deferred,
-        Some(false) => Asked::Done(run_sync(wanted)),
+        Some(Some(a)) => a,
+        Some(None) => Asked::Done(run_sync()),
     }
 }
 
-/// After `TaskbarCreated`: the shell lost the icon, so it is added again (the icon remade if the primary DPI changed).
-/// Counted once; deferred while a shell call is in flight.
+/// After `TaskbarCreated`: the shell lost the icon, so while it is wanted it is added again (the icon remade if the
+/// primary DPI changed). Counted once; flagged while a shell call is in flight; ignored while closing.
 pub fn resync(wanted: bool) -> Asked {
     match with(|t| {
-        if t.in_flight {
-            t.deferred.resync = true;
-            t.deferred.wanted = Some(wanted);
-        } else {
-            t.shown = false;
-            t.resyncs += 1;
-        }
-        t.in_flight
+        t.wanted = wanted;
+        admit(t, "a resync", |d| d.resync = true)
     }) {
         None => Asked::NoTray,
-        Some(true) => Asked::Deferred,
-        Some(false) => Asked::Done(run_sync(wanted)),
+        Some(Some(a)) => a,
+        Some(None) => Asked::Done(run_resync()),
     }
 }
 
 /// After a display change while shown: a remake for the new primary DPI goes to the shell with `NIM_MODIFY`.
-/// Deferred while a shell call is in flight.
+/// Flagged while a shell call is in flight; ignored while closing.
 pub fn refresh_icon() -> Asked {
     let plan = with(|t| {
-        if t.in_flight {
-            t.deferred.refresh = true;
-            return None;
+        if let Some(a) = admit(t, "a refresh", |d| d.refresh = true) {
+            return Err(a);
         }
         if !t.shown {
-            return Some(Plan::Nothing);
+            return Ok(None);
         }
         let before = t.icon;
         t.ensure_icon();
         if t.icon == before {
-            return Some(Plan::Nothing);
+            return Ok(None);
         }
         t.in_flight = true;
-        Some(Plan::Add(t.data()))
+        Ok(Some(t.data()))
     });
     match plan {
         None => Asked::NoTray,
-        Some(None) => Asked::Deferred,
-        Some(Some(Plan::Nothing)) => Asked::Done(SyncOutcome::Unchanged),
-        Some(Some(Plan::Add(nid))) => {
+        Some(Err(a)) => a,
+        Some(Ok(None)) => Asked::Done(SyncOutcome::Unchanged),
+        Some(Ok(Some(nid))) => {
             let ok = notify(NIM_MODIFY, &nid);
             with(|t| t.in_flight = false);
             if !ok {
@@ -371,63 +401,80 @@ pub fn refresh_icon() -> Asked {
             carry_out();
             Asked::Done(if ok { SyncOutcome::Modified } else { SyncOutcome::Failed })
         }
-        Some(Some(Plan::Delete(_))) => unreachable!("a refresh never deletes"),
     }
 }
 
-/// The close path's start: the icon is deleted (whatever is asked during that call is dropped, since the program is
-/// ending), the remakes are destroyed, then `after` runs the rest of the close. With no tray `after` runs at once;
-/// while a shell call is in flight the whole of it waits for the call's return.
+/// The close path's start, terminal: from here on every request is ignored. The icon is deleted, the remakes are
+/// destroyed, then `after` runs the rest of the close, exactly once. With no tray `after` runs at once; while a shell
+/// call is in flight the whole of it waits for the call's return.
 pub fn close(after: fn()) -> Asked {
     match with(|t| {
-        if t.in_flight {
-            t.deferred.close = Some(after);
+        let a = admit(t, "a close", |d| d.close = Some(after));
+        if a != Some(Asked::Ignored) {
+            t.closing = true;
         }
-        t.in_flight
+        a
     }) {
         None => {
             after();
             Asked::NoTray
         }
-        Some(true) => Asked::Deferred,
-        Some(false) => Asked::Done(finish_close(after)),
+        Some(Some(a)) => a,
+        Some(None) => Asked::Done(finish_close(after)),
     }
 }
 
 fn finish_close(after: fn()) -> SyncOutcome {
-    let outcome = run_call(false);
-    with(|t| {
-        let dropped = std::mem::take(&mut t.deferred);
-        if !dropped.is_empty() {
-            log(&format!("tray: asked during the close's delete and dropped: {}", dropped.describe()));
-        }
-        destroy_retired(t);
-    });
+    with(|t| t.wanted = false);
+    let outcome = run_call();
+    with(destroy_retired);
     after();
     outcome
 }
 
-/// One sync, then whatever was asked while its call was in flight.
-fn run_sync(wanted: bool) -> SyncOutcome {
-    let outcome = run_call(wanted);
+/// Whether the retry timer should run, asked by the outermost caller once its call has drained: `None` while a shell
+/// call is in flight (the caller of that call decides once it has returned), once a close has started, or with no
+/// tray; else whether the icon is wanted and not shown.
+pub fn retry() -> Option<bool> {
+    with(|t| (!t.in_flight && !t.closing).then_some(t.wanted && !t.shown)).flatten()
+}
+
+/// One sync against the state now, then whatever was flagged while its call was in flight.
+fn run_sync() -> SyncOutcome {
+    let outcome = run_call();
     carry_out();
     outcome
 }
 
-/// The shell call for `wanted` against the state now, in three steps: the plan under the borrow, the call with the
-/// cell free, the outcome under the borrow again. Logs every change and, throttled, every failed add.
-fn run_call(wanted: bool) -> SyncOutcome {
-    let Some(plan) = with(|t| match (wanted, t.shown) {
-        (true, false) => {
-            t.ensure_icon();
-            t.in_flight = true;
-            Plan::Add(t.data())
+/// A resync, counted: while the icon is wanted it is taken as lost and added again; while it is not, the icon is left
+/// as the tray last saw it, so one the shell just took is deleted, best effort.
+fn run_resync() -> SyncOutcome {
+    with(|t| {
+        t.resyncs += 1;
+        if t.wanted {
+            t.shown = false;
         }
-        (false, true) => {
-            t.in_flight = true;
-            Plan::Delete(t.data())
-        }
-        _ => Plan::Nothing,
+    });
+    run_sync()
+}
+
+/// The shell call for the last 托盘图标 asked against the state now, in three steps: the plan under the borrow, the
+/// call with the cell free, the outcome under the borrow again. Logs every change and, throttled, every failed add.
+fn run_call() -> SyncOutcome {
+    let Some((wanted, plan)) = with(|t| {
+        let plan = match (t.wanted, t.shown) {
+            (true, false) => {
+                t.ensure_icon();
+                t.in_flight = true;
+                Plan::Add(t.data())
+            }
+            (false, true) => {
+                t.in_flight = true;
+                Plan::Delete(t.data())
+            }
+            _ => Plan::Nothing,
+        };
+        (t.wanted, plan)
     }) else {
         return SyncOutcome::Unchanged;
     };
@@ -484,8 +531,8 @@ fn run_call(wanted: bool) -> SyncOutcome {
     }
 }
 
-/// What was asked while the last call was in flight, in order of precedence: a close ends it; else a resync or a sync
-/// with the last 托盘图标 asked, then a refresh. Each of these may defer more, which the call it makes carries out.
+/// What was flagged while the last call was in flight, against the state now: a close ends it; else a resync or a
+/// sync, then a refresh. Each of these may flag more, which the call it makes carries out.
 fn carry_out() {
     let Some(d) = with(|t| std::mem::take(&mut t.deferred)) else { return };
     if d.is_empty() {
@@ -497,13 +544,9 @@ fn carry_out() {
         return;
     }
     if d.resync {
-        with(|t| {
-            t.shown = false;
-            t.resyncs += 1;
-        });
-        run_sync(d.wanted.unwrap_or(true));
-    } else if let Some(wanted) = d.wanted {
-        run_sync(wanted);
+        run_resync();
+    } else if d.sync {
+        run_sync();
     }
     if d.refresh {
         refresh_icon();
@@ -525,20 +568,37 @@ fn destroy_retired(t: &mut Tray) {
     }
 }
 
-/// One anchor for mouse and keyboard: the icon's rectangle from the shell, else the pointer. The window handle is
-/// copied out first, so the shell is asked with the cell free.
-pub fn anchor() -> POINT {
-    let Some(hwnd) = with(|t| t.hwnd) else { return POINT::default() };
-    let id = NOTIFYICONIDENTIFIER { cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: hwnd, uID: UID, guidItem: GUID::zeroed() };
-    // SAFETY: plain queries.
-    unsafe {
-        if let Ok(r) = Shell_NotifyIconGetRect(&id) {
-            return POINT { x: r.left, y: r.top };
+/// One anchor for mouse and keyboard: the icon's rectangle from the shell, else the pointer. The query is a shell call
+/// like the others: made with the cell free and under the in-flight flag (an outer call's flag kept), and what it let
+/// in is carried out when the outermost call returns. `None` when a close has started or the icon went meanwhile: the
+/// caller then shows no menu.
+pub fn anchor() -> Option<POINT> {
+    let (hwnd, outer) = with(|t| {
+        if t.closing {
+            return None;
         }
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
-        p
+        let outer = t.in_flight;
+        t.in_flight = true;
+        Some((t.hwnd, outer))
+    })
+    .flatten()?;
+    let rect = RECT_QUERY.with(|q| q.get())(hwnd);
+    if !outer {
+        with(|t| t.in_flight = false);
+        carry_out();
     }
+    if !with(|t| !t.closing && t.shown).unwrap_or(false) {
+        return None;
+    }
+    Some(rect.map_or_else(
+        || {
+            let mut p = POINT::default();
+            // SAFETY: a plain query into a local.
+            let _ = unsafe { GetCursorPos(&mut p) };
+            p
+        },
+        |r| POINT { x: r.left, y: r.top },
+    ))
 }
 
 // ------------------------------------------------------------------------------------------- pure rules
@@ -718,15 +778,18 @@ mod tests {
         true
     }
 
-    /// A shell that, during the delete, asks a sync back on and reads the state.
+    /// A shell that takes the delete and, during it, asks a sync back on, reads the timer's decision and the state;
+    /// then it refuses the add and the modify that sync makes.
     fn syncs_during_delete(action: NOTIFY_ICON_MESSAGE, _: &NOTIFYICONDATAW) -> bool {
         CALLS.with(|c| c.borrow_mut().push(action.0));
         if action == NIM_DELETE {
             let s = sync(true);
+            let r = retry();
             let st = state();
-            SEEN.with(|v| v.borrow_mut().push(format!("sync {s:?}; state {st:?}")));
+            SEEN.with(|v| v.borrow_mut().push(format!("sync {s:?}; retry {r:?}; state {st:?}")));
+            return true;
         }
-        true
+        false
     }
 
     /// A shell that refuses the add and the modify.
@@ -751,33 +814,39 @@ mod tests {
         let c = counts();
         assert_eq!((c.shown, c.adds, c.fails), (false, 1, 0), "{c:?}");
         assert_eq!(AFTER_RAN.with(|a| a.get()), 1, "the rest of the close ran once, after the delete");
-        // Nothing is left waiting.
+        // Nothing is left waiting, and the closed tray takes no more requests.
         NOTIFY.with(|n| n.set(quiet));
-        assert_eq!(sync(false), Asked::Done(SyncOutcome::Unchanged));
+        assert_eq!(sync(false), Asked::Ignored);
+        assert_eq!(retry(), None, "no timer decision after a close");
         assert!(calls().is_empty());
     }
 
-    /// A sync asked from inside the delete's call runs once the delete has returned: one more add.
+    /// A sync asked from inside the delete's call runs once the delete has returned: one more add. That add fails, and
+    /// the timer's decision, taken once by the outermost caller after the drain, is to retry: the outer hide's own
+    /// `wanted` (false) no longer decides it (F1). Inside the call there is no decision.
     #[test]
     fn a_sync_asked_during_a_shell_call_runs_once_after_it() {
         install(HWND::default(), WM_APP + 23);
         NOTIFY.with(|n| n.set(quiet));
         assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
         assert_eq!(calls(), [NIM_ADD.0, NIM_SETVERSION.0]);
+        assert_eq!(retry(), Some(false));
         NOTIFY.with(|n| n.set(syncs_during_delete));
         assert_eq!(sync(false), Asked::Done(SyncOutcome::Removed));
-        assert_eq!(calls(), [NIM_DELETE.0, NIM_ADD.0, NIM_SETVERSION.0], "the deferred sync adds once the delete has returned");
-        assert_eq!(seen(), ["sync Deferred; state Some(Counts { shown: true, adds: 1, resyncs: 0, fails: 0, mark: None })"]);
+        assert_eq!(calls(), [NIM_DELETE.0, NIM_ADD.0, NIM_MODIFY.0], "the deferred sync tries to add once the delete has returned");
+        assert_eq!(seen(), ["sync Deferred; retry None; state Some(Counts { shown: true, adds: 1, resyncs: 0, fails: 0, mark: None })"]);
         let c = counts();
-        assert_eq!((c.shown, c.adds, c.resyncs, c.fails), (true, 2, 0, 0), "{c:?}");
-        // The same sync asked with no call in flight runs at once.
-        assert_eq!(sync(true), Asked::Done(SyncOutcome::Unchanged));
-        assert!(calls().is_empty());
+        assert_eq!((c.shown, c.adds, c.resyncs, c.fails), (false, 1, 0, 1), "{c:?}");
+        assert_eq!(retry(), Some(true), "the icon is wanted and missing: the timer retries");
+        // The retry, with a shell that takes it.
+        NOTIFY.with(|n| n.set(quiet));
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
+        assert_eq!(calls(), [NIM_ADD.0, NIM_SETVERSION.0]);
+        assert_eq!(retry(), Some(false));
     }
 
-    /// The counters: a refused add is a failure and the icon stays unshown; a resync is counted once and its modify
-    /// (the shell still holding the icon) is logged as such; a refused delete is a failure too, and the icon counts
-    /// as gone.
+    /// The counters: a refused add is a failure and the icon stays unshown; each resync is counted and adds again; a
+    /// refused delete is a failure too, and the icon counts as gone.
     #[test]
     fn the_counters_follow_the_shells_answers() {
         install(HWND::default(), WM_APP + 23);
@@ -808,32 +877,95 @@ mod tests {
         static ASKED_ONCE: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// A shell that, during the first add only, asks a resync and a refresh: what `TaskbarCreated` and a display
-    /// change ask when they arrive inside a call.
+    /// A shell that, during the first add only, asks a resync, a refresh and then a hide: what `TaskbarCreated`, a
+    /// display change and 托盘图标 switched off ask when they arrive inside a call.
     fn resyncs_during_add(action: NOTIFY_ICON_MESSAGE, _: &NOTIFYICONDATAW) -> bool {
         CALLS.with(|c| c.borrow_mut().push(action.0));
         if action == NIM_ADD && !ASKED_ONCE.with(|a| a.replace(true)) {
             let r = resync(true);
             let f = refresh_icon();
+            let h = sync(false);
             let st = state().map(|c| (c.shown, c.adds, c.resyncs));
-            SEEN.with(|v| v.borrow_mut().push(format!("resync {r:?}; refresh {f:?}; state {st:?}")));
+            SEEN.with(|v| v.borrow_mut().push(format!("resync {r:?}; refresh {f:?}; hide {h:?}; state {st:?}")));
         }
         true
     }
 
-    /// A resync asked from inside a call is counted once and adds once the call has returned; a refresh asked there
-    /// runs after it and, at the same side, asks the shell nothing.
+    /// A resync and a hide asked from inside an add that the shell then takes: the resync is counted once, and since
+    /// the preference is off by then the registration the shell just took is deleted, once (F3), not forgotten; the
+    /// refresh asked there runs after it and asks the shell nothing for a hidden icon.
     #[test]
     fn a_resync_asked_during_a_shell_call_runs_once_after_it() {
         install(HWND::default(), WM_APP + 23);
         NOTIFY.with(|n| n.set(resyncs_during_add));
         assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
-        assert_eq!(seen(), ["resync Deferred; refresh Deferred; state Some((false, 0, 0))"]);
-        assert_eq!(calls(), [NIM_ADD.0, NIM_SETVERSION.0, NIM_ADD.0, NIM_SETVERSION.0], "the resync adds again after the first add");
+        assert_eq!(seen(), ["resync Deferred; refresh Deferred; hide Deferred; state Some((false, 0, 0))"]);
+        assert_eq!(calls(), [NIM_ADD.0, NIM_SETVERSION.0, NIM_DELETE.0], "the icon the shell took is deleted once");
         let c = counts();
-        assert_eq!((c.shown, c.adds, c.resyncs, c.fails), (true, 2, 1, 0), "{c:?}");
-        assert_eq!(refresh_icon(), Asked::Done(SyncOutcome::Unchanged), "the same side: nothing to remake");
+        assert_eq!((c.shown, c.adds, c.resyncs, c.fails), (false, 1, 1, 0), "{c:?}");
+        assert_eq!(retry(), Some(false), "unwanted: no retry");
+        assert_eq!(refresh_icon(), Asked::Done(SyncOutcome::Unchanged), "hidden: nothing to remake");
         assert!(calls().is_empty());
+    }
+
+    /// The rest of a close that asks a second close and a resync: what a message sent while the windows are destroyed
+    /// can ask.
+    fn after_asking_more() {
+        let n = AFTER_RAN.with(|a| {
+            a.set(a.get() + 1);
+            a.get()
+        });
+        if n == 1 {
+            let c = close(after_asking_more);
+            let r = resync(true);
+            SEEN.with(|v| v.borrow_mut().push(format!("close {c:?}; resync {r:?}")));
+        }
+    }
+
+    /// A close is terminal (F4): a second close and a resync asked from inside its rest are ignored, so the rest runs
+    /// once and nothing is added again; so are requests after it.
+    #[test]
+    fn a_close_is_terminal_and_its_rest_runs_once() {
+        install(HWND::default(), WM_APP + 23);
+        NOTIFY.with(|n| n.set(quiet));
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
+        calls();
+        assert_eq!(close(after_asking_more), Asked::Done(SyncOutcome::Removed));
+        assert_eq!(AFTER_RAN.with(|a| a.get()), 1, "the rest of the close ran once");
+        assert_eq!(seen(), ["close Ignored; resync Ignored"]);
+        assert_eq!(calls(), [NIM_DELETE.0], "nothing is added again");
+        assert_eq!(close(after), Asked::Ignored);
+        assert_eq!(sync(true), Asked::Ignored);
+        assert_eq!(refresh_icon(), Asked::Ignored);
+        assert_eq!(anchor(), None);
+        assert_eq!(AFTER_RAN.with(|a| a.get()), 1);
+        assert!(calls().is_empty());
+        assert_eq!(retry(), None);
+    }
+
+    /// A rectangle query that asks the close from inside: what a close sent while the shell answers can do.
+    fn closes_during_rect(_: HWND) -> Option<RECT> {
+        let c = close(after);
+        SEEN.with(|v| v.borrow_mut().push(format!("close {c:?}")));
+        Some(RECT { left: 5, top: 6, right: 7, bottom: 8 })
+    }
+
+    /// The anchor's query is a shell call like the others (F2): a close asked inside it waits for its return, then
+    /// deletes the icon and runs the rest once, and the anchor answers `None`, so no menu is tracked on a closed owner.
+    #[test]
+    fn a_close_asked_during_the_rectangle_query_runs_after_it_and_no_menu_follows() {
+        install(HWND::default(), WM_APP + 23);
+        NOTIFY.with(|n| n.set(quiet));
+        assert_eq!(sync(true), Asked::Done(SyncOutcome::Added));
+        calls();
+        RECT_QUERY.with(|q| q.set(|_| Some(RECT { left: 5, top: 6, right: 7, bottom: 8 })));
+        assert_eq!(anchor(), Some(POINT { x: 5, y: 6 }), "the icon's corner");
+        RECT_QUERY.with(|q| q.set(closes_during_rect));
+        assert_eq!(anchor(), None, "the owner closed meanwhile: no menu");
+        assert_eq!(seen(), ["close Deferred"], "the close waited for the query");
+        assert_eq!(calls(), [NIM_DELETE.0]);
+        assert_eq!(AFTER_RAN.with(|a| a.get()), 1);
+        assert!(!shown());
     }
 
     /// With no tray installed the close still runs the rest of the close path.

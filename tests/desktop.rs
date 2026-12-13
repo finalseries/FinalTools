@@ -7821,10 +7821,20 @@ mod preferences {
                 unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_KEYMENU as usize), LPARAM(' ' as isize)) }.expect("the post");
                 if !wait_until(WAIT, || in_menu(hwnd)) {
                     println!("PR3-OPEN-CLAIM sc_keymenu: not seen; a posted SC_KEYMENU showed no system menu within {WAIT:?}; unverified");
-                    // A menu that opened after the wait is ended before the launcher is asked to close.
+                    // A menu that opened after the wait is ended; then one more look for a menu that opened later
+                    // still, cancelled the same way.
                     l.send_to_own(hwnd, WM_CANCELMODE, 0);
+                    if wait_until(Duration::from_millis(500), || in_menu(hwnd)) {
+                        println!("sc_keymenu: a system menu opened late; cancelled");
+                        l.send_to_own(hwnd, WM_CANCELMODE, 0);
+                        assert!(wait_until(WAIT, || !in_menu(hwnd)), "the late menu ended");
+                    }
                     assert!(l.alive(), "the process runs");
-                    l.quit();
+                    // A normal end, as on the path where the menu is seen: the kit's kill stays failure cleanup only.
+                    let pid = l.pid();
+                    assert_eq!(l.tray(QUIT), 1, "退出 with no menu open");
+                    assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0");
+                    no_windows_left(pid);
                     return;
                 }
                 println!("PR3-OPEN-CLAIM sc_keymenu: seen; the system menu opened from a posted SC_KEYMENU");
@@ -7890,9 +7900,12 @@ mod preferences {
                 let _evidence = Evidence::new("tray_hidden_second_start_still_summons", &setup, &l);
                 let t = tray_line(&l);
                 assert!(!t.shown && t.adds == 0, "no icon was added: {t:?}");
-                assert_eq!(l.tray(SELECT), 0, "the hidden tray's seam answers 0");
+                // Each answer 0 is read through a checked send: a failed send fails the test instead of looking like the
+                // gate's 0.
+                let tray0 = |cmd: usize, what: &str| send_checked(&l, ft_launcher_win::app::WM_TEST_TRAY, cmd, what).0;
+                assert_eq!(tray0(SELECT, "the select"), 0, "the hidden tray's seam answers 0");
                 for (cmd, what) in [(SHOW_INPUT, "显示输入窗"), (HISTORY, "剪贴板历史"), (SETTINGS, "设置"), (QUIT, "退出")] {
-                    assert_eq!(l.tray(cmd), 0, "{what}: a hidden tray has no menu");
+                    assert_eq!(tray0(cmd, what), 0, "{what}: a hidden tray has no menu");
                 }
                 assert!(l.alive(), "退出 from a hidden tray ended nothing");
                 assert!(!l.shown(), "nothing was shown");
@@ -7990,8 +8003,8 @@ mod preferences {
             /// acted as Esc): pass; the process ended: fail; neither within the wait: pass, the claim unverified (the
             /// sent-`SC_CLOSE` tests prove the arm). Each prints one `PR3-OPEN-CLAIM alt_f4:` line. The name claims
             /// what every passing case shows.
-            /// The launcher is checked in front after the desk is seen quiet, right before the chord: the kit's own
-            /// check before the key (`check_keys`) then refuses any foreground window this test does not drive.
+            /// The launcher is checked in front after the desk is seen quiet, right before the chord; the kit then checks,
+            /// at one instant before the key, that the foreground window is one this test drives (`check_keys`).
             #[test]
             fn alt_f4_by_key_does_not_end_the_program() {
                 let _one = serial();
@@ -8018,10 +8031,17 @@ mod preferences {
                     }
                     false
                 });
+                // Before the third case is called, a state written now: the last file could be an old one.
+                if outcome == "neither" && l.alive() {
+                    assert_eq!(send_checked(&l, WM_TEST_SETTINGS, QUERY, "the fresh state").0, 1);
+                    if l.shown() && l.try_state().is_some_and(|s| s.text.is_empty()) {
+                        outcome = "cleared";
+                    }
+                }
                 match outcome {
                     "cleared" => println!("PR3-OPEN-CLAIM alt_f4: cleared; Alt+F4 acted as Esc on the input window"),
                     "ended" => println!("PR3-OPEN-CLAIM alt_f4: ended; Alt+F4 ended the program"),
-                    _ => println!("PR3-OPEN-CLAIM alt_f4: neither; no SC_CLOSE seen within {WAIT:?}, the text kept; unverified"),
+                    _ => println!("PR3-OPEN-CLAIM alt_f4: neither; within {WAIT:?} and after a fresh state, no shown-and-cleared state and no exit were observed; unverified"),
                 }
                 assert_ne!(outcome, "ended", "Alt+F4 must never end the program (D10)");
                 assert!(l.alive(), "the program runs on");
@@ -8099,9 +8119,9 @@ mod preferences {
             }
 
             /// 5.3: each staged state shows its switch and line; a click on a switch the system disabled writes nothing;
-            /// unknown approval bytes show as enabled with the note and are logged in hex.
+            /// unknown approval bytes show as enabled with the note and are logged in hex, once for a value read twice.
             /// Writes: the fake by the test, the lines by the launcher after a page switch reads it again. Reads: the
-            /// lines, the file, the log.
+            /// lines, the file, the log (the count in the final log after a normal exit).
             #[test]
             fn autostart_states_show_their_lines() {
                 let _one = serial();
@@ -8110,7 +8130,7 @@ mod preferences {
                 let other = Path::new(OTHER_EXE);
                 let this = this_exe();
                 stage(&setup, Some(other), None);
-                let l = setup.start_test_build();
+                let mut l = setup.start_test_build();
                 let _evidence = Evidence::new("autostart_states_show_their_lines", &setup, &l);
                 open_on_general(&l, &setup);
                 let m = query(&l, &setup, "the 常规 lines", |m| m.contains_key("autostart"));
@@ -8165,12 +8185,16 @@ mod preferences {
                 assert_eq!(a.approval, format!("unknown:07{}", "00".repeat(APPROVAL_LEN - 1)));
                 assert_eq!(line(&m, "general_line"), text::UNKNOWN);
                 let unknown = format!("startup: approval bytes not recognised: 07{}", "00".repeat(APPROVAL_LEN - 1));
-                let log = wait_log(&l, "the unknown bytes logged", |t| t.contains(&unknown));
-                // Read again: the same value is not logged a second time.
+                wait_log(&l, "the unknown bytes logged", |t| t.contains(&unknown));
+                // Read again: the same value is not logged a second time. Counted in the final log, which the
+                // launcher flushes before it exits, so a second line still queued cannot be missed.
                 reread_general(&l, &setup);
-                assert_eq!(log.matches(&unknown).count(), 1, "{log}");
-                assert_eq!(l.log_text().matches(&unknown).count(), 1, "one line per distinct value\n{}", l.log_text());
-                l.quit();
+                let pid = l.pid();
+                l.command(WM_CLOSE, 0);
+                assert_eq!(l.wait_exit(WAIT), Some(0), "the launcher ends normally");
+                no_windows_left(pid);
+                let log = l.log_text();
+                assert_eq!(log.matches(&unknown).count(), 1, "one line per distinct value\n{log}");
             }
 
             /// 5.4: a second start with `--autostart` exits 0 and leaves the first hidden; a plain second start still
