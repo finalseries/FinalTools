@@ -371,13 +371,17 @@ option: Q5 (b), the other fourteen (a).
   naming what it sampled. The menu test decides on one complete state at the end of its wait. No menu and the dark
   palette: it checks the one `EndMenu` by the palette path. The menu still listed in the dark palette: it waits once
   more for the menu to end and then checks the same, and fails if the menu stays. The menu still listed in the light
-  palette is the claim path: Esc ends the menu and the dark palette must come; `menu_ended` unchanged passes with a
-  `not seen` line, exactly one more passes with a `late` line and the `(done)` log line, any other count fails. The
-  menu gone in the light palette fails. When the capture is not accepted, the item menu's colours are checked only by
-  hand check 6.
+  palette is the claim path: the test sends Esc, waits for the menu to go and requires the dark palette; `menu_ended`
+  unchanged passes with a `not seen` line, exactly one more passes with a `late` line and the `(done)` log line (the
+  palette path ended the menu before Esc did), any other count fails. The menu gone in the light palette fails. When
+  the capture is not accepted, the item menu's colours are checked only by hand check 6.
 - **The order of a click's notifications is a hand check.** That a list box notifies its selection inside the
   button-down message, before a message posted during that message is read, is on no Microsoft page read. Hand check
   11 watches for it: a page switched at the first click with refused text means the other order.
+- **The note in the smallest window.** At 144 DPI, in a client area 480 DIP wide with the scroll bar (one column), a
+  custom colour such as `#DB0DAE` gives a note 420 px wide in a control of 418 px: it takes two lines, both inside its
+  two-line control, so nothing is cut. At the default size and in any window of two columns, at 96 to 192 DPI, the
+  note stands on one line.
 - **A hand edit and a 外观 save that collide.** The store's watch reads a changed file after a 200 ms settle time;
   a 外观 save inside that window can replace a hand edit not yet read. This is PR 1's accepted limit: when a hand
   edit and a program save collide within a very short time, which one wins is not promised and the loser gets no
