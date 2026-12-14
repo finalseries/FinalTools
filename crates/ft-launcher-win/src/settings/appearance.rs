@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::controls;
 use super::launcher::Role;
-use super::layout::{flow, scale as s};
+use super::layout::{flow, scale as s, BLOCK_GAP_DIP, INSET_DIP};
 use crate::theme::Rgb;
 
 const ID_THEME_LABEL: u16 = 140;
@@ -36,6 +36,8 @@ const ROW_DIP: i32 = 24;
 const FIELD_DIP: i32 = 24;
 /// Two lines, so the longest reason fits a narrow column and nothing moves when it shows.
 const LINE_DIP: i32 = 40;
+/// The high-contrast line in a column of two: three lines, as the narrowest column of two takes it.
+const HIGH_CONTRAST_DIP: i32 = 60;
 const FIELD_WIDTH_DIP: i32 = 96;
 const BUTTON_WIDTH_DIP: i32 = 96;
 const BUTTON_GAP_DIP: i32 = 8;
@@ -447,23 +449,10 @@ impl Page {
 
     /// Places the controls in a page `width` wide, scrolled down by `scroll`. Returns the content's height.
     pub fn layout(&self, dpi: u32, width: i32, scroll: i32) -> i32 {
-        let label = s(LABEL_DIP, dpi);
-        let row = s(ROW_DIP, dpi);
-        let list = |n: usize| n as i32 * row + 2;
-        let field = s(FIELD_DIP, dpi);
-        let line = s(LINE_DIP, dpi);
-        let f = flow(
-            width,
-            dpi,
-            &[
-                (&[label, list(THEMES.len())], &[label, list(CUSTOM_ROW + 1)]),
-                (&[label, field, line], &[line, line]),
-            ],
-        );
+        let (items, height) = places(dpi, width);
         let at = |r: RECT| RECT { left: r.left, top: r.top - scroll, right: r.right, bottom: r.bottom - scroll };
         let inset = |r: RECT| RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
-        let items: Vec<RECT> = f.items.iter().map(|r| at(*r)).collect();
-        let [tl, t, al, a, cl, field_row, reason, note, hc] = items[..] else { return f.height };
+        let [tl, t, al, a, cl, field_row, reason, note, hc] = items.map(at);
         place(self.theme_label, tl);
         place(self.theme, inset(t));
         place(self.accent_label, al);
@@ -477,7 +466,7 @@ impl Page {
         place(self.reason, reason);
         place(self.note, note);
         place(self.high_contrast, hc);
-        f.height
+        height
     }
 
     /// What a notification from control `id` means, on values `now`.
@@ -556,6 +545,35 @@ impl Page {
     }
 }
 
+/// Where the page's items go in a page `width` wide, before scrolling, and the content's height. In order: the
+/// 主题模式 label and list, the 主题色 label and list, the 自定义颜色 label, the field's row, the reason line, the note and
+/// the high-contrast line.
+///
+/// In two columns a column is too narrow for the note with a wide colour (it broke before its `。` at 144 DPI), so the
+/// note is a row of its own across the page under the field's block, and the high-contrast line beside that block has
+/// three lines, as many as it takes in the narrowest column. The page then still fits the window's default size. In
+/// one column the column is already the page's width and nothing moves.
+fn places(dpi: u32, width: i32) -> ([RECT; 9], i32) {
+    let label = s(LABEL_DIP, dpi);
+    let row = s(ROW_DIP, dpi);
+    let list = |n: usize| n as i32 * row + 2;
+    let field = s(FIELD_DIP, dpi);
+    let line = s(LINE_DIP, dpi);
+    let lists: (&[i32], &[i32]) = (&[label, list(THEMES.len())], &[label, list(CUSTOM_ROW + 1)]);
+    let empty = RECT::default();
+    if !flow(width, dpi, &[]).two_columns {
+        let f = flow(width, dpi, &[lists, (&[label, field, line], &[line, line])]);
+        let item = |i: usize| f.items.get(i).copied().unwrap_or(empty);
+        return (std::array::from_fn(item), f.height);
+    }
+    let f = flow(width, dpi, &[lists, (&[label, field, line], &[s(HIGH_CONTRAST_DIP, dpi)])]);
+    let item = |i: usize| f.items.get(i).copied().unwrap_or(empty);
+    let inset = s(INSET_DIP, dpi);
+    let top = f.height - inset + s(BLOCK_GAP_DIP, dpi);
+    let note = RECT { left: inset, top, right: inset + (width - 2 * inset).max(1), bottom: top + line };
+    ([item(0), item(1), item(2), item(3), item(4), item(5), item(6), note, item(7)], note.bottom + inset)
+}
+
 fn place(h: HWND, r: RECT) {
     // SAFETY: moving our own control.
     unsafe {
@@ -575,6 +593,47 @@ fn destroy_all(controls: &[HWND]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overlap(a: RECT, b: RECT) -> bool {
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
+    /// In two columns the note is a row across the page under the field's block and the high-contrast line, three
+    /// lines high, sits beside that block; the page still fits the default window. In one column nothing moves.
+    #[test]
+    fn the_note_runs_across_the_page_in_two_columns() {
+        for dpi in [96, 120, 144, 192] {
+            for (width_dip, two) in [(544, true), (504 + 2 * INSET_DIP, true), (304, false)] {
+                let width = s(width_dip, dpi);
+                let (r, height) = places(dpi, width);
+                let inset = s(INSET_DIP, dpi);
+                let (label, field, line) = (s(LABEL_DIP, dpi), s(FIELD_DIP, dpi), s(LINE_DIP, dpi));
+                let list = |n: usize| n as i32 * s(ROW_DIP, dpi) + 2;
+                let before = flow(width, dpi, &[(&[label, list(THEMES.len())], &[label, list(CUSTOM_ROW + 1)]), (&[label, field, line], &[line, line])]);
+                assert_eq!(before.two_columns, two, "{width_dip} DIP at {dpi}");
+                for a in 0..9 {
+                    assert!(r[a].left >= inset && r[a].right <= width - inset, "item {a} inside the page, {width_dip} DIP at {dpi}: {r:?}");
+                    for b in a + 1..9 {
+                        assert!(!overlap(r[a], r[b]), "items {a} and {b} overlap, {width_dip} DIP at {dpi}: {r:?}");
+                    }
+                }
+                if two {
+                    assert_eq!((r[7].left, r[7].right, r[7].bottom - r[7].top), (inset, width - inset, line), "the note across, {width_dip} DIP at {dpi}");
+                    let lowest = r[..7].iter().chain([&r[8]]).map(|x| x.bottom).max().unwrap_or(0);
+                    assert!(r[7].top > lowest, "the note under the rest, {width_dip} DIP at {dpi}: {r:?}");
+                    let hc = (r[8].top, r[8].bottom - r[8].top);
+                    assert_eq!(hc, (before.items[7].top, s(HIGH_CONTRAST_DIP, dpi)), "the high-contrast line where the note was");
+                    assert_eq!(height, r[7].bottom + inset);
+                    // The default client area (720 by 460) leaves a page host of 460 less two margins.
+                    if width_dip == 544 {
+                        assert!(height <= s(460 - 24, dpi), "the page fits the default window at {dpi}: {height}");
+                    }
+                } else {
+                    assert_eq!((r.to_vec(), height), (before.items, before.height), "one column: nothing moves");
+                }
+            }
+        }
+    }
 
     fn now(theme: ThemeMode, accent: Accent, shade: Shade, high_contrast: bool) -> AppearanceNow {
         AppearanceNow { theme, accent, shade, high_contrast }

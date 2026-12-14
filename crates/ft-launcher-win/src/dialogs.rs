@@ -346,7 +346,8 @@ pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool
         register_prompt_class(instance);
         let mut owner_rect = RECT::default();
         let _ = GetWindowRect(owner, &mut owner_rect);
-        let (w, h) = (px(380), px(156));
+        // 400 wide, so the sentence (18 characters of the 20 DIP font, 360 DIP) stands on the label's one line.
+        let (w, h) = (px(400), px(156));
         let x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
         let dialog = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
