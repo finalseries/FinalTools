@@ -190,6 +190,58 @@ pub enum Commit {
     Apply(ft_actions_core::tools::Rgb, Stored),
 }
 
+/// What a row chosen in 主题模式 or 主题色 came to, with the field's typed text committed first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chose {
+    /// The typed text was refused: the choice is held, and the next choice goes through.
+    Held,
+    /// The typed colour was not applied (stale, a conflict, a failed save): the list action stops and the apply's
+    /// reason stays shown.
+    Stopped,
+    /// The list's edit equals the value now stored: nothing more is applied.
+    Skipped,
+    /// The list's edit was handed to the apply; true when it was applied.
+    Applied(bool),
+}
+
+/// The list path (R12, R13, sketch 5.2): a row chosen while the field may hold typed text. `edit` is the list's edit,
+/// worked out against `shown`, the pair shown when the row was chosen; `typed` is the field's commit decision
+/// ([`commit`]); `last_custom` the last custom colour of this opening. `apply` hands one edit and its base to the app
+/// and returns the stored pair after it when it was applied, `None` otherwise.
+///
+/// The typed text goes first. A refusal holds the choice. A typed colour that is not applied stops the list action.
+/// Only a typed colour applied advances the base the list's edit is made on; otherwise it is `shown`. 自定义 takes the
+/// last custom colour, the typed one once applied. A list edit equal to the value then stored is skipped, so 自定义
+/// after a typed colour saves once.
+pub fn choose(
+    typed: Commit,
+    edit: AppearanceEdit,
+    shown: Stored,
+    last_custom: Option<ft_actions_core::tools::Rgb>,
+    apply: &mut dyn FnMut(AppearanceEdit, Stored) -> Option<Stored>,
+) -> Chose {
+    let (base, last_custom) = match typed {
+        Commit::Refuse(_) => return Chose::Held,
+        Commit::Nothing | Commit::Keep => (shown, last_custom),
+        Commit::Apply(c, typed_base) => match apply(AppearanceEdit::Accent(Accent::Custom(c)), typed_base) {
+            Some(now) => (now, Some(c)),
+            None => return Chose::Stopped,
+        },
+    };
+    let edit = match edit {
+        AppearanceEdit::Accent(Accent::Custom(c)) => AppearanceEdit::Accent(Accent::Custom(last_custom.unwrap_or(c))),
+        e => e,
+    };
+    let stored_already = match edit {
+        AppearanceEdit::Theme(t) => t == base.0,
+        AppearanceEdit::Accent(a) => a == base.1,
+    };
+    if stored_already {
+        return Chose::Skipped;
+    }
+    Chose::Applied(apply(edit, base).is_some())
+}
+
 /// Ends the typed edit in `cell` and decides its commit: `text` is the field's text, `shown` the values the page
 /// shows. A cut insertion (S6) is refused as not a colour whatever is left of it; text that is no colour is refused;
 /// a colour equal to the shown colour on the base pair is kept; any other colour is applied against the base pair
@@ -659,6 +711,85 @@ mod tests {
         let c = commit(&cell_with(&[typed], &shown), "#005FB8", Some(&file));
         assert_eq!(c, Commit::Apply(ft_actions_core::tools::Rgb(0x00, 0x5F, 0xB8), base));
         assert_eq!(after_drain(base, &file), AfterDrain::Conflict);
+    }
+
+    /// A stand-in for the app's apply: records each call and answers from `answers` in turn (`None`: not applied).
+    struct FakeApply {
+        calls: Vec<(AppearanceEdit, Stored)>,
+        answers: Vec<Option<Stored>>,
+    }
+
+    impl FakeApply {
+        fn new(answers: &[Option<Stored>]) -> FakeApply {
+            FakeApply { calls: Vec::new(), answers: answers.iter().rev().copied().collect() }
+        }
+
+        fn run(&mut self, typed: Commit, edit: AppearanceEdit, shown: Stored, last: Option<ft_actions_core::tools::Rgb>) -> Chose {
+            let calls = &mut self.calls;
+            let answers = &mut self.answers;
+            choose(typed, edit, shown, last, &mut |e, b| {
+                calls.push((e, b));
+                answers.pop().expect("an answer for each apply")
+            })
+        }
+    }
+
+    /// T2: a typed colour that meets a file change (stale) stops the list action: the list's edit is never applied, so
+    /// nothing replaces the reason the stale apply showed; on the file's values it would have been made over the change.
+    #[test]
+    fn a_stale_typed_colour_stops_the_list_action() {
+        let shown = (ThemeMode::Light, BLUE);
+        let c = ft_actions_core::tools::Rgb(0x12, 0x34, 0x56);
+        let mut f = FakeApply::new(&[None]);
+        let orange = AppearanceEdit::Accent(Accent::Preset(Preset::Orange));
+        assert_eq!(f.run(Commit::Apply(c, shown), orange, shown, None), Chose::Stopped);
+        assert_eq!(f.calls, [(AppearanceEdit::Accent(Accent::Custom(c)), shown)], "the typed apply alone, on its base");
+    }
+
+    /// T2: 自定义 chosen after typing a new colour: the typed apply stores it, and the row's edit (now that colour) is
+    /// the value stored, so it is skipped: one apply, one save.
+    #[test]
+    fn custom_after_a_typed_colour_applies_once() {
+        let shown = (ThemeMode::Light, BLUE);
+        let c = ft_actions_core::tools::Rgb(0x12, 0x34, 0x56);
+        let after = (ThemeMode::Light, Accent::Custom(c));
+        let mut f = FakeApply::new(&[Some(after)]);
+        // The row's edit as `command` works it out on the shown preset: its colour, replaced by the last custom one.
+        let row = AppearanceEdit::Accent(Accent::Custom(ft_actions_core::tools::Rgb(0x00, 0x5F, 0xB8)));
+        assert_eq!(f.run(Commit::Apply(c, shown), row, shown, None), Chose::Skipped);
+        assert_eq!(f.calls.len(), 1, "one apply: {:?}", f.calls);
+    }
+
+    /// T2: a typed colour and a different theme are two edits: the theme goes on the pair the typed apply left.
+    #[test]
+    fn a_typed_colour_and_a_theme_apply_twice() {
+        let shown = (ThemeMode::Light, BLUE);
+        let c = ft_actions_core::tools::Rgb(0x12, 0x34, 0x56);
+        let after = (ThemeMode::Light, Accent::Custom(c));
+        let mut f = FakeApply::new(&[Some(after), Some((ThemeMode::Dark, Accent::Custom(c)))]);
+        let dark = AppearanceEdit::Theme(ThemeMode::Dark);
+        assert_eq!(f.run(Commit::Apply(c, shown), dark, shown, None), Chose::Applied(true));
+        assert_eq!(f.calls, [(AppearanceEdit::Accent(Accent::Custom(c)), shown), (dark, after)]);
+    }
+
+    /// T2: a refused text holds the choice with no apply; nothing typed, or the shown colour kept, applies the
+    /// list's edit on the pair shown; 自定义 from a preset takes the last custom colour.
+    #[test]
+    fn the_list_path_without_a_typed_apply() {
+        let shown = (ThemeMode::Light, BLUE);
+        let mut f = FakeApply::new(&[]);
+        assert_eq!(f.run(Commit::Refuse("「abc」不是颜色，请填 #RRGGBB 形式的颜色".to_string()), AppearanceEdit::Theme(ThemeMode::Dark), shown, None), Chose::Held);
+        assert!(f.calls.is_empty());
+        for typed in [Commit::Nothing, Commit::Keep] {
+            let mut f = FakeApply::new(&[None]);
+            assert_eq!(f.run(typed, AppearanceEdit::Accent(GREEN), shown, None), Chose::Applied(false));
+            assert_eq!(f.calls, [(AppearanceEdit::Accent(GREEN), shown)]);
+        }
+        let last = ft_actions_core::tools::Rgb(0x3A, 0x7B, 0xD5);
+        let mut f = FakeApply::new(&[Some((ThemeMode::Light, Accent::Custom(last)))]);
+        let row = AppearanceEdit::Accent(Accent::Custom(ft_actions_core::tools::Rgb(0x00, 0x5F, 0xB8)));
+        assert_eq!(f.run(Commit::Nothing, row, shown, Some(last)), Chose::Applied(true));
+        assert_eq!(f.calls, [(AppearanceEdit::Accent(Accent::Custom(last)), shown)]);
     }
 
     /// The focus-loss mark: set only with typed text, cleared by more typing and by the take.

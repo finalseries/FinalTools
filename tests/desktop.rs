@@ -8845,8 +8845,10 @@ mod preferences {
 
             /// REQ-405, R11: `abc` in 自定义颜色 is refused at the close: nothing is written, the field shows the value
             /// in effect, the line says why, and the window stays; a second close closes it.
-            /// Writes: the window's lines (`settings_close_seq` once each close returns). Reads: those, the file's bytes
-            /// (absent kept as a value), the window. The close goes once `abc` is seen in the field.
+            /// Writes: the window's lines (`settings_close_seq` once each close returns), the launcher's
+            /// `appearance_saves`. Reads: those, the file's bytes (absent kept as a value; once more after the launcher
+            /// quit, so a queued save would have been written), the window. The close goes once `abc` is seen in the
+            /// field.
             #[test]
             fn a_refused_colour_keeps_the_value_and_holds_the_close() {
                 let _one = serial();
@@ -8856,28 +8858,36 @@ mod preferences {
                 let _evidence = Evidence::new("a_refused_colour_keeps_the_value_and_holds_the_close", &setup, &l);
                 let hwnd = open_settings(&l, &setup);
                 to_appearance(&l, &setup);
-                to_field(&l, &setup);
+                let m = to_field(&l, &setup);
+                let saves = count(&m, "appearance_saves");
                 let bytes = prefs_bytes(&setup);
-                println!("premise: the close commits and refuses; a second close closes (preferences.json {} before)", if bytes.is_some() { "present" } else { "absent" });
+                println!(
+                    "premise: the close commits and refuses; a second close closes (preferences.json {} before, appearance_saves {saves})",
+                    if bytes.is_some() { "present" } else { "absent" }
+                );
                 let m = type_colour(&l, &setup, "abc");
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save while typing");
                 let seq = count(&m, "settings_close_seq");
                 assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
                 let m = raw_query(&l, &setup, "the first close returned", |m| count_of(m, "settings_close_seq") == Some(seq + 1));
                 assert_eq!(need(&m, "settings_appearance_reason"), "「abc」不是颜色，请填 #RRGGBB 形式的颜色");
                 assert_eq!(need(&m, "settings_custom_text"), "#005FB8", "the field shows the value in effect");
                 assert_eq!(need(&m, "settings_hwnd"), (hwnd.0 as usize).to_string(), "the same window");
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save request for the refused text");
                 assert!(is_shown(hwnd), "the window stays open");
                 assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged");
                 assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
                 assert!(wait_until(WAIT, || live(&l).is_empty()), "a second close closes");
                 l.quit();
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged after the launcher quit");
             }
 
             /// REQ-405, R11: `abc` in 自定义颜色 is refused at a page switch: the window stays on 外观, nothing is
             /// written, the field shows the value in effect and the line says why; the same page command again switches.
-            /// Writes: the window's lines, by the launcher at each `QUERY`. Reads: those and the file's bytes (absent
-            /// kept as a value). Each page command goes once `abc` is seen in the field with the focus there, or once the
-            /// refusal is seen.
+            /// Writes: the window's lines and the launcher's `appearance_saves`, by the launcher at each `QUERY`. Reads:
+            /// those and the file's bytes (absent kept as a value; once more after the launcher quit, so a queued save
+            /// would have been written). Each page command goes once `abc` is seen in the field with the focus there, or
+            /// once the refusal is seen.
             #[test]
             fn a_refused_colour_holds_a_page_switch() {
                 let _one = serial();
@@ -8887,20 +8897,28 @@ mod preferences {
                 let _evidence = Evidence::new("a_refused_colour_holds_a_page_switch", &setup, &l);
                 open_settings(&l, &setup);
                 to_appearance(&l, &setup);
-                to_field(&l, &setup);
+                let m = to_field(&l, &setup);
+                let saves = count(&m, "appearance_saves");
                 let bytes = prefs_bytes(&setup);
-                println!("premise: the page switch commits and refuses; the next one switches (preferences.json {} before)", if bytes.is_some() { "present" } else { "absent" });
-                type_colour(&l, &setup, "abc");
+                println!(
+                    "premise: the page switch commits and refuses; the next one switches (preferences.json {} before, appearance_saves {saves})",
+                    if bytes.is_some() { "present" } else { "absent" }
+                );
+                let m = type_colour(&l, &setup, "abc");
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save while typing");
                 assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_LAUNCHER), 1);
                 let m = raw_query(&l, &setup, "the refusal shown", |m| m.get("settings_appearance_reason").is_some_and(|r| !r.is_empty()));
                 assert_eq!(need(&m, "settings_page"), "外观", "the switch is held");
                 assert_eq!(need(&m, "settings_appearance_reason"), "「abc」不是颜色，请填 #RRGGBB 形式的颜色");
                 assert_eq!(need(&m, "settings_custom_text"), "#005FB8", "the field shows the value in effect");
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save request for the refused text");
                 assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged");
                 assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_LAUNCHER), 1);
-                raw_query(&l, &setup, "输入窗 shown by the second page command", |m| is(m, "settings_page", "输入窗"));
+                let m = raw_query(&l, &setup, "输入窗 shown by the second page command", |m| is(m, "settings_page", "输入窗"));
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save request at the second page command");
                 assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is still unchanged");
                 l.quit();
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged after the launcher quit");
             }
 
             /// 4: 选择颜色… with the stand-in armed OK commits its colour as the custom accent with one save; armed
@@ -9068,16 +9086,17 @@ mod preferences {
             }
 
             /// R6, T1: a change of the look while the item menu is tracked ends it through `EndMenu`, once, with
-            /// nothing chosen; the launcher stays shown in the new palette. First, the first refresh after the start
-            /// with the look unchanged (a document that changes only 托盘图标) ends nothing and leaves both palettes.
-            /// That the store's message reaches the window while the menu's loop runs is on no Microsoft page read:
-            /// when the dark palette is never seen while the menu is listed, the test prints `PR4-OPEN-CLAIM
-            /// menu_end:`, ends the menu with Esc, waits for the dark palette to arrive after it and passes. When the
-            /// dark palette was seen while the menu was listed and the menu did not end, it fails after the clean-up.
-            /// Writes: the test (the documents), the launcher (the `menu` line while tracked, `menu_drawn`, `menu_ended`,
-            /// `palette`, `settings_palette`, the tray line, the view). Reads: those; the pin and `ran` once the view is
-            /// empty and nothing is attached (T2). The Apps key goes once the results and the tray icon are seen; each
-            /// document is written once the one-item menu (固定) is seen drawn.
+            /// nothing chosen; the launcher stays shown in the new palette. After a bounded wait for that, one more
+            /// complete state decides alone: no menu and dark is the normal path; the menu and dark fails after Esc (the
+            /// change arrived and the menu stayed); no menu and light fails (the menu went for a reason the test did not
+            /// cause). The menu and light is the claim path: that the store's message reaches the window while the
+            /// menu's loop runs is on no Microsoft page read, so the test prints `PR4-OPEN-CLAIM menu_end:` with what it
+            /// sampled, ends the menu with Esc, waits for the dark palette, and fails if it never comes or if
+            /// `menu_ended` moved. Esc goes only when that state lists the expected menu (固定).
+            /// Writes: the test (the document), the launcher (the `menu` line while tracked, `menu_drawn`, `menu_ended`,
+            /// `palette`, the view). Reads: those, each from one complete state; the pin and `ran` once the view is
+            /// empty and nothing is attached (T2). The Apps key goes once the results are seen; the document is written
+            /// once the one-item menu (固定) is seen drawn.
             #[test]
             fn a_look_change_ends_an_open_menu() {
                 let _one = serial();
@@ -9094,53 +9113,61 @@ mod preferences {
                     "premise: EndMenu on a palette change (R6); the store's message reaches the window while the menu is tracked [I], shown here (menu_drawn {drawn}, menu_ended {ended}, palette {})",
                     need(&m, "palette")
                 );
-                tray_shown(&l);
                 press(VK_APPS);
                 l.wait("item menu shown", |s| s.menu.is_some());
                 // T1: a fresh draw, so the menu is on the screen and not only listed; the one-item menu of 锁屏.
                 let m = raw_query(&l, &setup, "the menu 固定 drawn", |m| is(m, "menu", "固定") && count_of(m, "menu_drawn").is_some_and(|n| n > drawn));
-                let before = (need(&m, "palette").to_string(), m.get("settings_palette").cloned());
-                // The first refresh since the start, the look unchanged: nothing ends and nothing changes colour.
-                write(&setup, "preferences.json", r#"{"v":1,"data":{"tray":false}}"#);
-                l.wait("the tray document applied", |s| s.tray.as_ref().is_some_and(|t| !t.shown));
-                let m = raw_query(&l, &setup, "the state after the tray document", |m| m.contains_key("menu_ended"));
-                assert_eq!(need(&m, "menu"), "固定", "the menu is still tracked after an unchanged look");
-                assert_eq!(count(&m, "menu_ended"), ended, "no EndMenu for an unchanged look");
-                assert_eq!((need(&m, "palette").to_string(), m.get("settings_palette").cloned()), before, "both palettes as they were");
+                let light_now = need(&m, "palette").to_string();
                 write(&setup, "preferences.json", DARK);
                 let want = five(&Palette::resolve(ThemeMode::Dark, Accent::Preset(Preset::Blue), light()));
-                let mut last = None;
-                // Whether the dark palette was seen while the menu was still listed: the store's message was delivered
-                // during tracking, so the menu must end.
-                let mut dark_while_tracked = false;
-                let gone = wait_until(WAIT, || {
+                // The bounded wait for the normal end; what each complete state sampled showed is kept for the claim.
+                let (mut sampled, mut light_listed) = (0u32, 0u32);
+                let _ = wait_until(WAIT, || {
                     assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
-                    last = raw_state(&setup);
-                    dark_while_tracked |= last.as_ref().is_some_and(|m| m.contains_key("menu") && is(m, "palette", &want));
-                    last.as_ref().is_some_and(|m| !m.contains_key("menu") && is(m, "palette", &want))
-                });
-                if !gone {
-                    // The menu was seen open, so Esc ends it; then the launcher ends cleanly.
-                    if last.as_ref().is_some_and(|m| m.contains_key("menu")) {
-                        press(VK_ESCAPE);
+                    let Some(m) = raw_state(&setup) else { return false };
+                    sampled += 1;
+                    if is(&m, "menu", "固定") && is(&m, "palette", &light_now) {
+                        light_listed += 1;
                     }
+                    !m.contains_key("menu") && is(&m, "palette", &want)
+                });
+                // One more complete state decides alone; an unreadable one is read again inside the bounded query.
+                let m = raw_query(&l, &setup, "one complete state at the deadline", |_| true);
+                let (listed, has_menu) = (is(&m, "menu", "固定"), m.contains_key("menu"));
+                let (dark, light_still) = (is(&m, "palette", &want), is(&m, "palette", &light_now));
+                if has_menu {
+                    if !listed {
+                        l.quit();
+                        panic!("the menu line at the deadline is not the expected menu (固定): {m:?}");
+                    }
+                    press(VK_ESCAPE);
                     raw_query(&l, &setup, "the menu gone after Esc", |m| !m.contains_key("menu"));
+                    if dark || !light_still {
+                        l.quit();
+                        panic!("the menu stayed listed with the palette {:?} (dark {want}): the change arrived during tracking and the menu did not end; state {m:?}", m.get("palette"));
+                    }
+                    // The claim path: the menu listed and the light palette at the deadline.
+                    let mut last = None;
                     let arrived = wait_until(WAIT, || {
                         assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
                         last = raw_state(&setup);
                         last.as_ref().is_some_and(|m| is(m, "palette", &want))
                     });
                     l.quit();
-                    assert!(!dark_while_tracked, "the dark palette was seen while the menu was tracked and the menu did not end; last state {last:?}");
                     assert!(arrived, "the dark palette never came, after the menu ended either; last state {last:?}");
+                    let after = last.unwrap();
+                    assert_eq!(count(&after, "menu_ended"), ended, "menu_ended moved without the menu ending by the palette path: {after:?}");
                     println!(
-                        "PR4-OPEN-CLAIM menu_end: not seen; the dark palette was never seen while the menu was listed (within {} ms of the document) and arrived only after Esc ended the menu, so the store's message was not delivered during tracking",
+                        "PR4-OPEN-CLAIM menu_end: not seen; sampled: the light palette with 固定 listed in {light_listed} of {sampled} complete states during the {} ms wait and in the state at the deadline; the dark palette after Esc ended the menu; menu_ended unchanged ({ended})",
                         WAIT.as_millis()
                     );
                     return;
                 }
-                let m = last.unwrap();
-                println!("PR4-OPEN-CLAIM menu_end: seen; the menu line went and the dark palette is shown after the document (dark seen while still listed: {dark_while_tracked}); the EndMenu count is checked next");
+                if !dark {
+                    l.quit();
+                    panic!("the menu went with the palette still {:?}, for a reason the test did not cause; state {m:?}", m.get("palette"));
+                }
+                println!("PR4-OPEN-CLAIM menu_end: seen; the state at the deadline shows no menu and the dark palette; the EndMenu count is checked next");
                 assert_eq!(count(&m, "menu_ended"), ended + 1, "one EndMenu by the palette path");
                 assert!(!m.contains_key("menu"), "no menu line");
                 assert_eq!(need(&m, "palette"), want, "the dark palette");
@@ -9156,8 +9183,12 @@ mod preferences {
             }
 
             /// REQ-406: a hand edit of the theme repaints the open window and the launcher with no restart and no click,
-            /// and saves nothing.
-            /// Writes: the test (the documents), the launcher and the window at each `QUERY`. Reads: those. No key.
+            /// and saves nothing. Before it, `refresh_palette` has taken its changed branch no time since the start
+            /// (`palette_changes` 0), and a document that changes only 托盘图标 does not make it (still 0, both palettes as
+            /// they were); the dark document does (1).
+            /// Writes: the test (the documents), the launcher (`palette_changes`, `palette`, the `tray` line, written on
+            /// the store's path through `apply_prefs`) and the window at each `QUERY`. Reads: those. No key; each document
+            /// goes once the state before it is seen, the tray one once the icon is seen shown.
             #[test]
             fn a_hand_edit_of_the_theme_repaints_without_a_restart() {
                 let _one = serial();
@@ -9168,11 +9199,21 @@ mod preferences {
                 open_settings(&l, &setup);
                 let m = to_appearance(&l, &setup);
                 let saves = count(&m, "appearance_saves");
-                println!("premise: REQ-406 path, no settings click (appearance_saves {saves})");
+                println!("premise: REQ-406 path, no settings click (appearance_saves {saves}, palette_changes {})", need(&m, "palette_changes"));
+                assert_eq!(count(&m, "palette_changes"), 0, "no changed palette since the start");
+                // The first refresh since the start, with the look unchanged: a document that changes only 托盘图标.
+                tray_shown(&l);
+                let m = raw_query(&l, &setup, "the tray icon shown in the state", |m| m.get("tray").is_some_and(|t| t.starts_with("1\t")));
+                let before = (need(&m, "palette").to_string(), need(&m, "settings_palette").to_string());
+                write(&setup, "preferences.json", r#"{"v":1,"data":{"tray":false}}"#);
+                let m = raw_query(&l, &setup, "the tray document applied", |m| m.get("tray").is_some_and(|t| t.starts_with("0\t")));
+                assert_eq!(count(&m, "palette_changes"), 0, "an unchanged look takes no changed branch");
+                assert_eq!((need(&m, "palette").to_string(), need(&m, "settings_palette").to_string()), before, "both palettes as they were");
                 let blue = Accent::Preset(Preset::Blue);
                 write(&setup, "preferences.json", DARK);
                 let dark = five(&Palette::resolve(ThemeMode::Dark, blue, light()));
-                raw_query(&l, &setup, "the dark document shown", |m| is(m, "settings_theme", "2") && both_palettes(m, &dark));
+                let m = raw_query(&l, &setup, "the dark document shown", |m| is(m, "settings_theme", "2") && both_palettes(m, &dark));
+                assert_eq!(count(&m, "palette_changes"), 1, "one changed branch for the dark document");
                 write(&setup, "preferences.json", LIGHT);
                 let light_now = five(&Palette::resolve(ThemeMode::Light, blue, light()));
                 let m = raw_query(&l, &setup, "the light document shown", |m| is(m, "settings_theme", "1") && both_palettes(m, &light_now));

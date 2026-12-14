@@ -4103,6 +4103,8 @@ fn refresh_palette() {
     // The look and the disabled colour live outside the nine roles: a change of either alone counts too.
     let changed = LAST_RESOLVED.with(|l| l.replace(Some(resolved))) != Some(resolved) || changed;
     if changed {
+        #[cfg(feature = "desktop-tests")]
+        PALETTE_CHANGES.with(|c| c.set(c.get() + 1));
         let h = handles();
         // SAFETY: invalidating our own windows.
         unsafe {
@@ -4121,6 +4123,13 @@ fn refresh_palette() {
 thread_local! {
     /// The palette `refresh_palette` resolved last, its look and disabled colour included.
     static LAST_RESOLVED: std::cell::Cell<Option<ft_prefs_core::palette::Palette>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// Test builds only: the times `refresh_palette` took its changed branch (the repaint, the menu's end, window
+    /// info's close), for the `palette_changes` state line.
+    static PALETTE_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Test builds only: the stand-in system for [`WM_TEST_LOOK`]'s wParam. High contrast is a fixed pair of ours
@@ -4149,9 +4158,10 @@ fn summon_refused_by_dialog(what: &str) -> bool {
 }
 
 /// Test builds only (R18): `palette` (the launcher's: background, text, mark, selected background, selected text),
-/// `appearance_saves`, `menu_drawn` (count, background, text), `menu_selected` (the last selected item's draw: its own
-/// count, background, text; S7) and `colour_pick` (count, `unarmed`, `cancel` or `#RRGGBB`). Not `pick`: 03 writes
-/// `pick` for the selected result and the kit parses it (S1).
+/// `appearance_saves`, `palette_changes` (the changed branches `refresh_palette` took), `menu_drawn` (count,
+/// background, text), `menu_selected` (the last selected item's draw: its own count, background, text; S7) and
+/// `colour_pick` (count, `unarmed`, `cancel` or `#RRGGBB`). Not `pick`: 03 writes `pick` for the selected result and the
+/// kit parses it (S1).
 #[cfg(feature = "desktop-tests")]
 fn appearance_test_lines(p: theme::Palette) -> String {
     let hex = |c: theme::Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
@@ -4164,6 +4174,7 @@ fn appearance_test_lines(p: theme::Palette) -> String {
         hex(p.selected_text)
     );
     out.push_str(&format!("appearance_saves\t{}\n", APPEARANCE_SAVES.with(|c| c.get())));
+    out.push_str(&format!("palette_changes\t{}\n", PALETTE_CHANGES.with(|c| c.get())));
     let (n, back, fore) = crate::dialogs::menu_drawn();
     out.push_str(&format!("menu_drawn\t{n}\t{}\t{}\n", hex(back), hex(fore)));
     let (n, back, fore) = crate::dialogs::menu_selected();

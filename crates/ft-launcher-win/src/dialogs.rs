@@ -158,7 +158,6 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
         let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
         let cmd = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0;
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        drop(guard);
         match usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= entries.len()) {
             Some(c) => MenuResult::Chosen(c - 1),
             None => MenuResult::Dismissed,

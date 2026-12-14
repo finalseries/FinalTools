@@ -317,7 +317,7 @@ option: Q5 (b), the other fourteen (a).
 | One repaint path | `app.rs` (`refresh_palette`) | Every change reaches every window by one path: an edit on 外观, a hand edit of `preferences.json`, the system's messages (`WM_SETTINGCHANGE`, `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`) and the test seam. It reads the system once, resolves, updates the 外观 page, and only when the palette changed repaints the input window and the history, the settings window and its title bar, an open prompt and the notice, ends a tracked menu and closes 03's window info. |
 | Menus | `dialogs.rs` | Every popup menu of ours is owner-drawn from one snapshot of the palette, two fonts and a brush taken when it opens, at the DPI of the monitor that holds it. Selected items take the selected pair, the default item is bold, a label's key after a tab is right-aligned, separators are lines and cannot be selected. Each item's data starts with `MSAAMENUINFO`, so a screen reader reads its label. A change of the look while a menu is tracked ends it (`EndMenu`); the next one opens in the new look. |
 | Prompts | `dialogs.rs` | The alias prompt and the clear dialog answer `WM_CTLCOLOR*` and paint their background in the palette; an open one is redrawn when the palette changes. The clear dialog's classic push buttons and its check box's square stay light. |
-| The 外观 page | `settings/appearance.rs`, `settings/mod.rs`, `settings/controls.rs` | The third page (Q12): 主题模式 (跟随系统 / 浅色 / 深色), 主题色 (the eight presets and 自定义, each row with a square in the colour drawn; while a preset is chosen, 自定义's square shows the colour choosing it would apply, the last custom colour of this opening or else the preset's colour, drawn adjusted like the other rows), 自定义颜色 with its field and 选择颜色…, then a reason line, the adjusted note and the high-contrast line. List edits apply at once. The field commits at Enter, by a commit posted when it loses the focus (as the number fields), at a page switch, before a list edit, at close and before the dialog opens; Esc puts back the value in effect. The button is owner-drawn from the palette's pairs. |
+| The 外观 page | `settings/appearance.rs`, `settings/mod.rs`, `settings/controls.rs` | The third page (Q12): 主题模式 (跟随系统 / 浅色 / 深色), 主题色 (the eight presets and 自定义, each row with a square in the colour drawn; while a preset is chosen, 自定义's square shows the colour choosing it would apply, the last custom colour of this opening or else the preset's colour, drawn adjusted like the other rows), 自定义颜色 with its field and 选择颜色…, then a reason line, the adjusted note and the high-contrast line. List edits apply at once. The field follows PR 2's fields: it commits at Enter, by a commit posted when it loses the focus, and at a page switch, a list edit, close and 选择颜色… when its text is still uncommitted; Esc puts back the value in effect. The button is owner-drawn from the palette's pairs. |
 | The colour dialog | `dialogs.rs` | `ChooseColorW`, full, starting on the field's colour; the custom colours made in it last until the program ends. While it is open the summon hotkey, the history hotkey, a second start and the tray do nothing and each logs one line (Q15 a). Its own look is the system's (Q6). |
 
 ### 6.1 Choices and their reasons
@@ -341,12 +341,17 @@ option: Q5 (b), the other fourteen (a).
   of the system alone (the shade, high contrast) is not a conflict.
 - **A refused colour holds the close.** Text that is not a colour is refused with `「…」不是颜色，请填 #RRGGBB 形式的颜色`
   (or the empty form); the field shows the value in effect, the reason is scrolled into view with the field, and the
-  close or the page switch waits, as for the number fields. Leaving the field posts the commit, as the number fields
-  do. A click that leaves it for a page, a row of 主题模式 or 主题色, or 选择颜色… commits the text itself first, in
-  whichever order the field's focus loss and the click's notification come, so that first click is held with the
-  reason (no switch, no list edit, no dialog) and the next one goes through; the posted commit waits while the mouse
-  button that made the click is down. A cut insertion (`EN_MAXTEXT`) is refused whatever is left. Typed text left at
-  exit is dropped and the log names `CustomColour`, never the text.
+  close or the page switch waits, as for the number fields. The field follows PR 2's fields exactly: leaving it marks
+  the text and posts the commit, which runs for text still marked. A page switch, a list edit, the close and 选择颜色…
+  commit text still uncommitted first. So a control that acts inside its button-down message (the page list, the two
+  lists) holds that first attempt with the reason and the next one goes through, while 选择颜色…, which acts at its
+  release, finds the text already committed: refused, the reason stays on the page and the dialog opens on the colour
+  in effect; valid, saved, and the dialog opens on it. A cut insertion (`EN_MAXTEXT`) is refused whatever is left.
+  Typed text left at exit is dropped and the log names `CustomColour`, never the text.
+- **A list edit after typed text.** The list's edit is made on the rows shown when the row was chosen. The typed text
+  goes first: a refusal holds the choice; a typed colour that is not applied (a file change, a failed save) stops the
+  choice and its reason stays; only a typed colour applied moves the values the list's edit is made on. An edit equal
+  to the value then stored is skipped, so 自定义 chosen after a typed colour saves once.
 - **自定义 remembers the last custom colour of this opening.** Choosing 自定义 in the list applies the last custom
   colour stored or applied since the window opened, else the colour chosen now.
 - **Menus end on a change of the look.** `EndMenu` "Ends the calling thread's active menu." Our menus are tracked on
@@ -363,9 +368,13 @@ option: Q5 (b), the other fourteen (a).
   system's.
 - **Two tests rest on behaviour no page states:** that the store's message reaches the window while a menu's loop
   runs, and that the grid check accepts the item menu's window for a capture. Each prints one `PR4-OPEN-CLAIM` line
-  naming the observation it rests on. The menu test passes on the claim path only when the dark palette was never
-  seen while the menu was listed and arrives after Esc ends it; seen while listed with the menu not ended, it fails.
-  When the capture is not accepted, the item menu's colours are checked only by hand check 6.
+  naming what it sampled. The menu test decides on one complete state at the end of its wait: the claim path is the
+  menu still listed in the light palette, and it passes only if the dark palette comes after Esc ends the menu with
+  `menu_ended` unchanged; the menu listed in the dark palette, or the menu gone in the light one, fails. When the
+  capture is not accepted, the item menu's colours are checked only by hand check 6.
+- **The order of a click's notifications is a hand check.** That a list box notifies its selection inside the
+  button-down message, before a message posted during that message is read, is on no Microsoft page read. Hand check
+  11 watches for it: a page switched at the first click with refused text means the other order.
 - **A hand edit and a 外观 save that collide.** The store's watch reads a changed file after a 200 ms settle time;
   a 外观 save inside that window can replace a hand edit not yet read. This is PR 1's accepted limit: when a hand
   edit and a program save collide within a very short time, which one wins is not promised and the loser gets no
