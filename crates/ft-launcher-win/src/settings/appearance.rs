@@ -2,7 +2,9 @@
 //! 自定义颜色 field with 选择颜色…, and the lines under them. As the 常规 page, it holds no value of its own: what it
 //! shows comes from the app through [`AppearanceHooks`], and an edit goes back through them.
 
-use ft_prefs_core::palette::{AccentUse, Shade};
+use std::cell::Cell;
+
+use ft_prefs_core::palette::{colour_refusal_text, parse_colour_text, AccentUse, BadColour, Shade};
 use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, HFONT};
@@ -105,23 +107,32 @@ pub fn after_drain(base: Stored, now: &AppearanceNow) -> AfterDrain {
 /// refreshes, so a file change shown while the user types still conflicts at commit and at retry. The cut marker
 /// is PR 2's (`EN_MAXTEXT`, either order of the two notifications, as `fields::Pending` keeps it): a cut insertion is
 /// refused with the not-a-colour reason even when what remains parses. Every path that ends the edit (commit,
-/// refusal, Esc, page switch, close, destruction) calls [`TypedEdit::end`].
+/// refusal, Esc, page switch, close, destruction) goes through [`TypedEdit::take`], which leaves nothing behind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypedEdit {
     base: Option<Stored>,
     cut: bool,
     /// A cut reported before the text it cut: it marks the next text change.
     cut_next: bool,
+    /// The field lost the focus with this text: a commit is posted for it (as PR 2's `left()` queues the text).
+    left: bool,
 }
 
 impl TypedEdit {
     /// Nothing typed.
     pub const fn new() -> TypedEdit {
-        TypedEdit { base: None, cut: false, cut_next: false }
+        TypedEdit { base: None, cut: false, cut_next: false, left: false }
+    }
+
+    /// The edit in `cell`, which holds nothing afterwards: the one way an edit ends, used by the commit
+    /// ([`commit`]), Esc, a page switch and the window's destruction.
+    pub fn take(cell: &Cell<TypedEdit>) -> TypedEdit {
+        cell.replace(TypedEdit::new())
     }
 
     /// The user changed the field's text (`EN_CHANGE`): the first change takes `shown`'s stored pair as the base,
-    /// later ones keep it; a cut reported just before marks the edit.
+    /// later ones keep it; a cut reported just before marks the edit. Text typed after the field was left is being
+    /// edited again: the posted commit leaves it to the next focus loss.
     pub fn typed(&mut self, shown: &AppearanceNow) {
         if self.base.is_none() {
             self.base = Some(shown.stored());
@@ -130,6 +141,20 @@ impl TypedEdit {
             self.cut = true;
             self.cut_next = false;
         }
+        self.left = false;
+    }
+
+    /// The field lost the focus (`EN_KILLFOCUS`): typed text is marked for the posted commit. True if there was any,
+    /// so the caller posts the commit (as `fields::Pending::left`).
+    pub fn leave(&mut self) -> bool {
+        self.cut_next = false;
+        self.left = self.base.is_some();
+        self.left
+    }
+
+    /// Whether typed text waits for the commit posted at focus loss.
+    pub fn is_left(&self) -> bool {
+        self.left
     }
 
     /// The control cut an insertion (`EN_MAXTEXT`): marks the edit, or the next text change when none is typed yet.
@@ -149,10 +174,34 @@ impl TypedEdit {
     pub fn is_cut(&self) -> bool {
         self.cut
     }
+}
 
-    /// The edit ended: its base and both marks go.
-    pub fn end(&mut self) {
-        *self = TypedEdit::default();
+/// What committing the typed text comes to (R12, REQ-405, S5, S6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Commit {
+    /// Nothing was typed: nothing to do, nothing refused.
+    Nothing,
+    /// Refused: nothing is saved, the field shows the value in effect and the reason line says this.
+    Refuse(String),
+    /// The colour already shown, on the values the text was typed on: the field shows it again and the reason line
+    /// clears; nothing is saved.
+    Keep,
+    /// The custom colour, applied against the pair the text was typed on.
+    Apply(ft_actions_core::tools::Rgb, Stored),
+}
+
+/// Ends the typed edit in `cell` and decides its commit: `text` is the field's text, `shown` the values the page
+/// shows. A cut insertion (S6) is refused as not a colour whatever is left of it; text that is no colour is refused;
+/// a colour equal to the shown colour on the base pair is kept; any other colour is applied against the base pair
+/// (S5). The window and the unit tests both commit through this.
+pub fn commit(cell: &Cell<TypedEdit>, text: &str, shown: Option<&AppearanceNow>) -> Commit {
+    let typed = TypedEdit::take(cell);
+    let Some(base) = typed.base() else { return Commit::Nothing };
+    let parsed = if typed.is_cut() { Err(BadColour::NotColour) } else { parse_colour_text(text) };
+    match parsed {
+        Err(why) => Commit::Refuse(colour_refusal_text(text, why)),
+        Ok(c) if shown.is_some_and(|n| n.stored() == base && n.accent_use().chosen == c) => Commit::Keep,
+        Ok(c) => Commit::Apply(c, base),
     }
 }
 
@@ -209,15 +258,16 @@ pub fn theme_row(t: ThemeMode) -> usize {
     THEMES.iter().position(|m| *m == t).unwrap_or(0)
 }
 
-/// The swatch drawn in accent row `row`: the colour drawn for that preset in the page's shade; the 自定义 row shows
-/// the custom colour drawn, or none while a preset is chosen.
-pub fn swatch(row: usize, now: &AppearanceNow) -> Option<Rgb> {
+/// The swatch drawn in accent row `row`: the colour drawn for that preset in the page's shade. The 自定义 row shows
+/// the custom colour drawn; while a preset is chosen, the colour choosing 自定义 would apply, drawn: `last_custom`
+/// (the last custom colour of this opening, R12), or the shown preset's colour when there is none.
+pub fn swatch(row: usize, now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rgb>) -> Option<Rgb> {
     let drawn = |a: Accent| ft_prefs_core::palette::accent_use(a, now.shade).drawn.into();
     match Preset::ALL.get(row) {
         Some(p) => Some(drawn(Accent::Preset(*p))),
         None if row == CUSTOM_ROW => match now.accent {
             Accent::Custom(_) => Some(drawn(now.accent)),
-            Accent::Preset(_) => None,
+            Accent::Preset(_) => Some(drawn(Accent::Custom(last_custom.unwrap_or(now.accent_use().chosen)))),
         },
         None => None,
     }
@@ -250,7 +300,8 @@ pub enum AppearanceSaid {
     Typed,
     /// The field cut an insertion (`EN_MAXTEXT`, S6).
     Cut,
-    /// The field lost the focus: typed text, and only typed text, is committed (R12, as PR 2's `left()`).
+    /// The field lost the focus: typed text, and only typed text, is committed by a posted commit (R12, as PR 2's
+    /// `left()`).
     Left,
     /// 选择颜色… was pressed.
     Pick,
@@ -516,41 +567,111 @@ mod tests {
         assert_eq!(after_drain(refreshed.stored(), &refreshed), AfterDrain::Retry);
     }
 
-    /// S5: commit, refusal, Esc, page switch, close and destruction all clear the base and the cut marks.
+    fn cell_with(steps: &[fn(&mut TypedEdit, &AppearanceNow)], shown: &AppearanceNow) -> Cell<TypedEdit> {
+        let cell = Cell::new(TypedEdit::new());
+        for step in steps {
+            let mut e = cell.get();
+            step(&mut e, shown);
+            cell.set(e);
+        }
+        cell
+    }
+
+    fn typed(e: &mut TypedEdit, shown: &AppearanceNow) {
+        e.typed(shown);
+    }
+
+    fn cut(e: &mut TypedEdit, _: &AppearanceNow) {
+        e.cut();
+    }
+
+    fn leave(e: &mut TypedEdit, _: &AppearanceNow) {
+        let _ = e.leave();
+    }
+
+    /// S5: the shared take ends the edit: its base, both cut marks and the focus-loss mark go, so the next edit takes
+    /// its own base and no mark carries over. Esc, a page switch and the window's destruction end the edit with it.
     #[test]
-    fn ending_a_typed_edit_clears_its_base_and_marks() {
-        let mut e = TypedEdit::new();
-        e.typed(&now(ThemeMode::Dark, BLUE, Shade::Dark, false));
-        e.cut();
-        assert!(e.is_cut());
-        e.end();
-        assert_eq!(e, TypedEdit::default());
+    fn taking_a_typed_edit_leaves_nothing_behind() {
+        let shown = now(ThemeMode::Dark, BLUE, Shade::Dark, false);
+        let cell = cell_with(&[typed, cut, leave], &shown);
+        let taken = TypedEdit::take(&cell);
+        assert_eq!(taken.base(), Some((ThemeMode::Dark, BLUE)));
+        assert!(taken.is_cut() && taken.is_left());
+        assert_eq!(cell.get(), TypedEdit::default(), "the cell holds nothing after the take");
         // A cut waiting for its text goes too.
-        e.cut();
-        e.end();
+        let cell = cell_with(&[cut], &shown);
+        let _ = TypedEdit::take(&cell);
+        let mut e = cell.get();
         e.typed(&now(ThemeMode::Light, GREEN, Shade::Light, false));
-        assert!(!e.is_cut(), "no mark survives the end");
+        assert!(!e.is_cut(), "no mark survives the take");
         assert_eq!(e.base(), Some((ThemeMode::Light, GREEN)), "the next edit takes its own base");
         assert_eq!(TypedEdit::new(), TypedEdit::default());
     }
 
-    /// S6: `EN_MAXTEXT` before or after the text change marks the edit; a marked edit is cut even when its text parses.
+    /// S5: every commit decision ends the edit, refused or not.
     #[test]
-    fn a_cut_in_either_order_marks_the_edit() {
+    fn every_commit_ends_the_edit() {
+        let shown = now(ThemeMode::Light, BLUE, Shade::Light, false);
+        for text in ["", "abc", "#005FB8", "#123456"] {
+            let cell = cell_with(&[typed, cut, leave], &shown);
+            let _ = commit(&cell, text, Some(&shown));
+            assert_eq!(cell.get(), TypedEdit::default(), "after a cut commit of {text:?}");
+            let cell = cell_with(&[typed], &shown);
+            let _ = commit(&cell, text, Some(&shown));
+            assert_eq!(cell.get(), TypedEdit::default(), "after a commit of {text:?}");
+        }
+    }
+
+    /// S6: `EN_MAXTEXT` before or after the text change marks the edit, and the commit then refuses it as not a
+    /// colour even though what is left (`#123456`) parses.
+    #[test]
+    fn a_cut_in_either_order_is_refused_even_when_the_rest_parses() {
         let shown = now(ThemeMode::System, BLUE, Shade::Light, false);
-        let mut before = TypedEdit::new();
-        before.cut();
-        assert!(!before.is_cut() && before.base().is_none(), "the mark waits for the text");
-        before.typed(&shown);
-        assert!(before.is_cut());
-        let mut after = TypedEdit::new();
-        after.typed(&shown);
-        after.cut();
-        assert!(after.is_cut());
-        let mut none = TypedEdit::new();
-        none.typed(&shown);
-        none.typed(&shown);
-        assert!(!none.is_cut());
+        let refused = Commit::Refuse("「#123456」不是颜色，请填 #RRGGBB 形式的颜色".to_string());
+        let before = cell_with(&[cut], &shown);
+        assert!(!before.get().is_cut() && before.get().base().is_none(), "the mark waits for the text");
+        let before = cell_with(&[cut, typed], &shown);
+        assert!(before.get().is_cut());
+        assert_eq!(commit(&before, "#123456", Some(&shown)), refused, "EN_MAXTEXT before EN_CHANGE");
+        let after = cell_with(&[typed, cut], &shown);
+        assert_eq!(commit(&after, "#123456", Some(&shown)), refused, "EN_MAXTEXT after EN_CHANGE");
+        let none = cell_with(&[typed, typed], &shown);
+        assert_eq!(commit(&none, "#123456", Some(&shown)), Commit::Apply(ft_actions_core::tools::Rgb(0x12, 0x34, 0x56), shown.stored()));
+        // A cut reported and then left before any text: the next text is not marked.
+        let left_first = cell_with(&[cut, leave, typed], &shown);
+        assert_eq!(commit(&left_first, "#123456", Some(&shown)), Commit::Apply(ft_actions_core::tools::Rgb(0x12, 0x34, 0x56), shown.stored()));
+    }
+
+    /// R12, REQ-405, S5: nothing typed commits nothing; text that is no colour, or none, is refused with its reason;
+    /// the colour shown on the base pair is kept; another colour, or the shown one after a file changed the pair, is
+    /// applied against the base pair, so the apply's stale check sees the change.
+    #[test]
+    fn the_commit_decision() {
+        let shown = now(ThemeMode::Light, BLUE, Shade::Light, false);
+        assert_eq!(commit(&Cell::new(TypedEdit::new()), "abc", Some(&shown)), Commit::Nothing);
+        assert_eq!(commit(&cell_with(&[typed], &shown), "abc", Some(&shown)), Commit::Refuse("「abc」不是颜色，请填 #RRGGBB 形式的颜色".to_string()));
+        assert_eq!(commit(&cell_with(&[typed], &shown), " ", Some(&shown)), Commit::Refuse("不能为空，请填 #RRGGBB 形式的颜色".to_string()));
+        assert_eq!(commit(&cell_with(&[typed], &shown), "#005fb8", Some(&shown)), Commit::Keep);
+        let base = shown.stored();
+        assert_eq!(commit(&cell_with(&[typed], &shown), "#005FB8", None), Commit::Apply(ft_actions_core::tools::Rgb(0x00, 0x5F, 0xB8), base));
+        let file = now(ThemeMode::Dark, BLUE, Shade::Dark, false);
+        let c = commit(&cell_with(&[typed], &shown), "#005FB8", Some(&file));
+        assert_eq!(c, Commit::Apply(ft_actions_core::tools::Rgb(0x00, 0x5F, 0xB8), base));
+        assert_eq!(after_drain(base, &file), AfterDrain::Conflict);
+    }
+
+    /// The focus-loss mark: set only with typed text, cleared by more typing and by the take.
+    #[test]
+    fn leaving_marks_only_typed_text() {
+        let shown = now(ThemeMode::Light, BLUE, Shade::Light, false);
+        let mut e = TypedEdit::new();
+        assert!(!e.leave() && !e.is_left(), "nothing typed: no commit is posted");
+        e.typed(&shown);
+        assert!(e.leave() && e.is_left());
+        e.typed(&shown);
+        assert!(!e.is_left(), "typing again: the field is being edited");
+        assert_eq!(e.base(), Some(shown.stored()), "the base stays");
     }
 
     #[test]
@@ -565,12 +686,16 @@ mod tests {
             assert_eq!(theme_row(*t), i);
         }
         let light = now(ThemeMode::Light, BLUE, Shade::Light, false);
-        assert_eq!(swatch(0, &light), Some(Rgb(0x00, 0x5F, 0xB8)));
-        assert_eq!(swatch(0, &AppearanceNow { shade: Shade::Dark, ..light }), Some(Rgb(0x60, 0xCD, 0xFF)));
-        assert_eq!(swatch(CUSTOM_ROW, &light), None, "自定义 shows no colour while a preset is chosen");
+        assert_eq!(swatch(0, &light, None), Some(Rgb(0x00, 0x5F, 0xB8)));
+        assert_eq!(swatch(0, &AppearanceNow { shade: Shade::Dark, ..light }, None), Some(Rgb(0x60, 0xCD, 0xFF)));
+        // While a preset is chosen, 自定义 shows the colour choosing it would apply, drawn: the shown preset's colour
+        // with no last custom colour, else the last custom colour, adjusted as any custom colour is.
+        assert_eq!(swatch(CUSTOM_ROW, &light, None), Some(Rgb(0x00, 0x5F, 0xB8)));
+        let white = ft_actions_core::tools::Rgb(0xFF, 0xFF, 0xFF);
+        assert_eq!(swatch(CUSTOM_ROW, &light, Some(white)), Some(Rgb(0x76, 0x76, 0x76)), "the last custom colour, drawn");
         let k404 = now(ThemeMode::Light, custom, Shade::Light, false);
-        assert_eq!(swatch(CUSTOM_ROW, &k404), Some(Rgb(0x76, 0x76, 0x76)), "the colour drawn");
-        assert_eq!(swatch(CUSTOM_ROW + 1, &k404), None);
+        assert_eq!(swatch(CUSTOM_ROW, &k404, None), Some(Rgb(0x76, 0x76, 0x76)), "the colour drawn");
+        assert_eq!(swatch(CUSTOM_ROW + 1, &k404, None), None);
         assert_eq!(field_text(&k404), "#FFFFFF", "the colour chosen");
         assert_eq!(note_text(&k404), "为保证文字清晰，实际使用 #767676。");
         assert_eq!(note_text(&AppearanceNow { high_contrast: true, ..k404 }), "", "the note hides under high contrast");

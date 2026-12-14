@@ -8873,6 +8873,36 @@ mod preferences {
                 l.quit();
             }
 
+            /// REQ-405, R11: `abc` in 自定义颜色 is refused at a page switch: the window stays on 外观, nothing is
+            /// written, the field shows the value in effect and the line says why; the same page command again switches.
+            /// Writes: the window's lines, by the launcher at each `QUERY`. Reads: those and the file's bytes (absent
+            /// kept as a value). Each page command goes once `abc` is seen in the field with the focus there, or once the
+            /// refusal is seen.
+            #[test]
+            fn a_refused_colour_holds_a_page_switch() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("appearance-refused-switch");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_refused_colour_holds_a_page_switch", &setup, &l);
+                open_settings(&l, &setup);
+                to_appearance(&l, &setup);
+                to_field(&l, &setup);
+                let bytes = prefs_bytes(&setup);
+                println!("premise: the page switch commits and refuses; the next one switches (preferences.json {} before)", if bytes.is_some() { "present" } else { "absent" });
+                type_colour(&l, &setup, "abc");
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_LAUNCHER), 1);
+                let m = raw_query(&l, &setup, "the refusal shown", |m| m.get("settings_appearance_reason").is_some_and(|r| !r.is_empty()));
+                assert_eq!(need(&m, "settings_page"), "外观", "the switch is held");
+                assert_eq!(need(&m, "settings_appearance_reason"), "「abc」不是颜色，请填 #RRGGBB 形式的颜色");
+                assert_eq!(need(&m, "settings_custom_text"), "#005FB8", "the field shows the value in effect");
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged");
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_LAUNCHER), 1);
+                raw_query(&l, &setup, "输入窗 shown by the second page command", |m| is(m, "settings_page", "输入窗"));
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is still unchanged");
+                l.quit();
+            }
+
             /// 4: 选择颜色… with the stand-in armed OK commits its colour as the custom accent with one save; armed
             /// cancel, it changes nothing. No system dialog opens.
             /// Writes: the stand-in (`colour_pick`), the store, the launcher's `appearance_saves`, the window's lines.
@@ -8980,8 +9010,8 @@ mod preferences {
                 let hc = Palette::resolve(ThemeMode::Dark, green, System { dark: false, high_contrast: Some(set) });
                 assert_eq!(
                     five(&hc),
-                    [set.window, set.window_text, set.highlight, set.highlight, set.highlight_text].map(|c| c.hex()).join("\t"),
-                    "Q14 (a): the single pair and the highlight pair"
+                    [set.window, set.window_text, set.window_text, set.highlight, set.highlight_text].map(|c| c.hex()).join("\t"),
+                    "Q14 (a): the single pair, the mark in its text colour too, and the highlight pair"
                 );
                 assert_eq!(l.command(WM_TEST_LOOK, 2), 1);
                 let m = raw_query(&l, &setup, "high contrast applied", |m| both_palettes(m, &five(&hc)) && is(m, "settings_high_contrast_line", HIGH_CONTRAST_LINE));
@@ -9038,12 +9068,16 @@ mod preferences {
             }
 
             /// R6, T1: a change of the look while the item menu is tracked ends it through `EndMenu`, once, with
-            /// nothing chosen; the launcher stays shown in the new palette. That the store's message reaches the window
-            /// while the menu's loop runs is on no Microsoft page read: when the menu is not seen to end within the
-            /// wait, the test prints `PR4-OPEN-CLAIM menu_end:`, ends the menu it saw open with Esc and passes.
-            /// Writes: the test (the document), the launcher (the `menu` line while tracked, `menu_drawn`, `menu_ended`,
-            /// `palette`, the view). Reads: those; the pin and `ran` once the view is empty and nothing is attached (T2).
-            /// The Apps key goes once the results are seen; the document is written once a fresh draw of the menu is.
+            /// nothing chosen; the launcher stays shown in the new palette. First, the first refresh after the start
+            /// with the look unchanged (a document that changes only 托盘图标) ends nothing and leaves both palettes.
+            /// That the store's message reaches the window while the menu's loop runs is on no Microsoft page read:
+            /// when the dark palette is never seen while the menu is listed, the test prints `PR4-OPEN-CLAIM
+            /// menu_end:`, ends the menu with Esc, waits for the dark palette to arrive after it and passes. When the
+            /// dark palette was seen while the menu was listed and the menu did not end, it fails after the clean-up.
+            /// Writes: the test (the documents), the launcher (the `menu` line while tracked, `menu_drawn`, `menu_ended`,
+            /// `palette`, `settings_palette`, the tray line, the view). Reads: those; the pin and `ran` once the view is
+            /// empty and nothing is attached (T2). The Apps key goes once the results and the tray icon are seen; each
+            /// document is written once the one-item menu (固定) is seen drawn.
             #[test]
             fn a_look_change_ends_an_open_menu() {
                 let _one = serial();
@@ -9060,30 +9094,53 @@ mod preferences {
                     "premise: EndMenu on a palette change (R6); the store's message reaches the window while the menu is tracked [I], shown here (menu_drawn {drawn}, menu_ended {ended}, palette {})",
                     need(&m, "palette")
                 );
+                tray_shown(&l);
                 press(VK_APPS);
                 l.wait("item menu shown", |s| s.menu.is_some());
-                // T1: a fresh draw, so the menu is on the screen and not only listed.
-                raw_query(&l, &setup, "the menu drawn", |m| m.contains_key("menu") && count_of(m, "menu_drawn").is_some_and(|n| n > drawn));
+                // T1: a fresh draw, so the menu is on the screen and not only listed; the one-item menu of 锁屏.
+                let m = raw_query(&l, &setup, "the menu 固定 drawn", |m| is(m, "menu", "固定") && count_of(m, "menu_drawn").is_some_and(|n| n > drawn));
+                let before = (need(&m, "palette").to_string(), m.get("settings_palette").cloned());
+                // The first refresh since the start, the look unchanged: nothing ends and nothing changes colour.
+                write(&setup, "preferences.json", r#"{"v":1,"data":{"tray":false}}"#);
+                l.wait("the tray document applied", |s| s.tray.as_ref().is_some_and(|t| !t.shown));
+                let m = raw_query(&l, &setup, "the state after the tray document", |m| m.contains_key("menu_ended"));
+                assert_eq!(need(&m, "menu"), "固定", "the menu is still tracked after an unchanged look");
+                assert_eq!(count(&m, "menu_ended"), ended, "no EndMenu for an unchanged look");
+                assert_eq!((need(&m, "palette").to_string(), m.get("settings_palette").cloned()), before, "both palettes as they were");
                 write(&setup, "preferences.json", DARK);
                 let want = five(&Palette::resolve(ThemeMode::Dark, Accent::Preset(Preset::Blue), light()));
                 let mut last = None;
+                // Whether the dark palette was seen while the menu was still listed: the store's message was delivered
+                // during tracking, so the menu must end.
+                let mut dark_while_tracked = false;
                 let gone = wait_until(WAIT, || {
                     assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
                     last = raw_state(&setup);
+                    dark_while_tracked |= last.as_ref().is_some_and(|m| m.contains_key("menu") && is(m, "palette", &want));
                     last.as_ref().is_some_and(|m| !m.contains_key("menu") && is(m, "palette", &want))
                 });
                 if !gone {
-                    println!("PR4-OPEN-CLAIM menu_end: the item menu was not seen to end within {} ms of the document; last state {last:?}", WAIT.as_millis());
                     // The menu was seen open, so Esc ends it; then the launcher ends cleanly.
                     if last.as_ref().is_some_and(|m| m.contains_key("menu")) {
                         press(VK_ESCAPE);
                     }
                     raw_query(&l, &setup, "the menu gone after Esc", |m| !m.contains_key("menu"));
+                    let arrived = wait_until(WAIT, || {
+                        assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                        last = raw_state(&setup);
+                        last.as_ref().is_some_and(|m| is(m, "palette", &want))
+                    });
                     l.quit();
+                    assert!(!dark_while_tracked, "the dark palette was seen while the menu was tracked and the menu did not end; last state {last:?}");
+                    assert!(arrived, "the dark palette never came, after the menu ended either; last state {last:?}");
+                    println!(
+                        "PR4-OPEN-CLAIM menu_end: not seen; the dark palette was never seen while the menu was listed (within {} ms of the document) and arrived only after Esc ended the menu, so the store's message was not delivered during tracking",
+                        WAIT.as_millis()
+                    );
                     return;
                 }
                 let m = last.unwrap();
-                println!("PR4-OPEN-CLAIM menu_end: seen; the menu ended while tracked");
+                println!("PR4-OPEN-CLAIM menu_end: seen; the menu line went and the dark palette is shown after the document (dark seen while still listed: {dark_while_tracked}); the EndMenu count is checked next");
                 assert_eq!(count(&m, "menu_ended"), ended + 1, "one EndMenu by the palette path");
                 assert!(!m.contains_key("menu"), "no menu line");
                 assert_eq!(need(&m, "palette"), want, "the dark palette");
@@ -9263,7 +9320,7 @@ mod preferences {
                     capture(menu, rect_of(menu), "item-menu-dark", &p.background.hex(), |_, _| Ok(()));
                 } else {
                     println!(
-                        "PR4-OPEN-CLAIM item_menu_capture: the grid check did not accept the menu's window ({}, {} points another window's); left to hand check 6",
+                        "PR4-OPEN-CLAIM item_menu_capture: the grid check did not accept the menu's window ({}, {} points another window's); no capture, so the item menu's colours are then checked only by hand check 6",
                         if menu.is_invalid() { "no shown #32768 window of the launcher".to_string() } else { describe_window(menu) },
                         covered.len()
                     );

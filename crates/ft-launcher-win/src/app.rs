@@ -582,6 +582,9 @@ pub fn run(opts: Options) -> i32 {
     let palette: theme::Palette = resolved.into();
     crate::dialogs::palette_changed(palette, resolved.disabled.into());
     settings::palette_changed(palette, resolved.look == ft_prefs_core::palette::Look::HighContrast);
+    // The palette installed now is the one `refresh_palette` compares with: a first refresh that resolves the same look
+    // ends no menu, closes no window info and repaints nothing.
+    LAST_RESOLVED.with(|l| l.set(Some(resolved)));
     // A build with the desktop tests has no real system: nothing reaches a browser or a separate Explorer.
     // Terminal starts reach only the test's own helper copies, named by the desktop tests at spawn.
     #[cfg(feature = "desktop-tests")]

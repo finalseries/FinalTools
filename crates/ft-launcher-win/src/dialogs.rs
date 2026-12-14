@@ -33,7 +33,7 @@ use windows::core::PWSTR;
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, MonitorFromPoint, RedrawWindow, ReleaseDC, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, LOGFONTW,
+    SetBkColor, SetBkMode, SetTextColor, BACKGROUND_MODE, CLR_INVALID, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, LOGFONTW,
     MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT,
 };
 use windows::Win32::UI::Accessibility::{MSAAMENUINFO, MSAA_MENU_SIG};
@@ -97,16 +97,17 @@ pub fn track_menu(owner: HWND, labels: &[String], at: POINT) -> Option<usize> {
     let _modal = Modal::enter();
     // SAFETY: a menu created, shown and destroyed here; the owner is our window.
     unsafe {
+        // The item data is declared before the guard, so it is dropped after it: it outlives the menu that points
+        // into it on every way out.
+        let mut items: Vec<MenuItemData> = labels.iter().map(|l| MenuItemData::item(l, false)).collect();
         // R14: the guard owns the menu from its creation, so every early return destroys it.
         let mut guard = MenuGuard::new(CreatePopupMenu().ok()?);
-        let mut items: Vec<MenuItemData> = labels.iter().map(|l| MenuItemData::item(l, false)).collect();
         guard.fill(&mut items, menu_look(at)?);
         let menu = guard.menu;
         let _ = SetForegroundWindow(owner);
         let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
         let cmd = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0;
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        drop(guard);
         usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= labels.len()).map(|c| c - 1)
     }
 }
@@ -138,9 +139,8 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
             crate::util::log("tray: menu not shown, the foreground could not be taken");
             return MenuResult::ForegroundRefused;
         }
-        let Ok(menu) = CreatePopupMenu() else { return MenuResult::Dismissed };
-        let mut guard = MenuGuard::new(menu);
-        let Some(look) = menu_look(at) else { return MenuResult::Dismissed };
+        // The item data is declared before the guard, so it is dropped after it: it outlives the menu that points
+        // into it on every way out.
         let mut items: Vec<MenuItemData> = entries
             .iter()
             .map(|e| match e {
@@ -148,6 +148,9 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
                 MenuEntry::Separator => MenuItemData::separator(),
             })
             .collect();
+        let Ok(menu) = CreatePopupMenu() else { return MenuResult::Dismissed };
+        let mut guard = MenuGuard::new(menu);
+        let Some(look) = menu_look(at) else { return MenuResult::Dismissed };
         guard.fill(&mut items, look);
         if let Some(i) = entries.iter().position(|e| matches!(e, MenuEntry::Item { default: true, .. })) {
             let _ = SetMenuDefaultItem(menu, (i + 1) as u32, 0);
@@ -628,7 +631,7 @@ impl MenuGuard {
                     ..Default::default()
                 }
             };
-            // SAFETY: our own menu; the item data outlives the menu (the caller drops the guard first).
+            // SAFETY: our own menu; the item data outlives the menu (the caller declares it before the guard).
             unsafe {
                 let _ = InsertMenuItemW(self.menu, u32::try_from(i).unwrap_or(u32::MAX), true, &info);
             }
@@ -745,11 +748,12 @@ pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
     let mut key_rect = name_rect;
     let mut name = data.name.clone();
     let mut key = data.shortcut.clone();
-    // SAFETY: drawing into the device context the menu handed us, with the look's font, selected and restored.
+    // SAFETY: drawing into the device context the menu handed us, with the look's font, background mode and text
+    // colour, each put back as it was.
     unsafe {
         let old = SelectObject(d.hDC, font.into());
-        SetBkMode(d.hDC, TRANSPARENT);
-        SetTextColor(d.hDC, fore.colorref());
+        let old_mode = SetBkMode(d.hDC, TRANSPARENT);
+        let old_colour = SetTextColor(d.hDC, fore.colorref());
         if !name.is_empty() {
             DrawTextW(d.hDC, &mut name, &mut name_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
@@ -757,6 +761,13 @@ pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
             DrawTextW(d.hDC, &mut key, &mut key_rect, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
         SelectObject(d.hDC, old);
+        if old_colour != COLORREF(CLR_INVALID) {
+            SetTextColor(d.hDC, old_colour);
+        }
+        // Zero: the mode could not be read, so there is nothing to put back.
+        if let Ok(mode @ 1..) = u32::try_from(old_mode) {
+            SetBkMode(d.hDC, BACKGROUND_MODE(mode));
+        }
     }
     #[cfg(feature = "desktop-tests")]
     {
@@ -852,6 +863,15 @@ pub fn pick_colour(owner: HWND, start: Rgb) -> Option<Rgb> {
     let mut params = choose_colour_params(owner, start, &mut custom);
     // SAFETY: the structure and the custom colours it points at outlive the call.
     let ok = unsafe { windows::Win32::UI::Controls::Dialogs::ChooseColorW(&mut params) }.as_bool();
+    if !ok {
+        // FALSE is a cancel, a close or an error: `CommDlgExtendedError` gives zero for the first two and the error's
+        // code otherwise. An error is logged; the page shows nothing new, as for a cancel.
+        // SAFETY: a plain query, right after the call that failed.
+        let code = unsafe { windows::Win32::UI::Controls::Dialogs::CommDlgExtendedError() }.0;
+        if code != 0 {
+            crate::util::log(&format!("settings: error: the colour dialog failed (CommDlgExtendedError {code:#06X})"));
+        }
+    }
     CUSTOM_COLOURS.with(|c| c.set(custom));
     ok.then(|| {
         let c = params.rgbResult.0;

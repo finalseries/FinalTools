@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{SetScrollInfo, DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT, ODT_BUTTON};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_ESCAPE, VK_LBUTTON, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::render::FONT;
@@ -240,6 +240,8 @@ fn appearance_apply(edit: AppearanceEdit, base: appearance::Stored) -> bool {
                 Some(text) => {
                     log(&format!("settings: 外观 edit not written: {text}"));
                     p.say(text);
+                    // The field and the reason under it, both in view (as a refused number field's).
+                    ensure_visible(&[p.custom, p.reason]);
                 }
                 // The reason line speaks for the colour: a colour applied clears it, a theme leaves it.
                 None if matches!(edit, AppearanceEdit::Accent(_)) => p.say(""),
@@ -250,47 +252,85 @@ fn appearance_apply(edit: AppearanceEdit, base: appearance::Stored) -> bool {
     applied
 }
 
-/// The field's typed text, at Enter, when it loses the focus, at a page switch and at close; nothing when no text was
-/// typed (R12). A colour equal to the shown preset's leaves the preset; another colour becomes `Custom` and
-/// [`LAST_CUSTOM`]. Anything else is refused (REQ-405): nothing is saved, the field shows the value in effect and the
-/// reason line says why (R11, as PR 2's field); at a close or a page switch the refusal sets [`APPEARANCE_REFUSED`].
-/// True when nothing was refused.
+/// The field's typed text, at Enter, at the commit posted when it loses the focus, at a page switch, a list choice,
+/// 选择颜色… and close; nothing when no text was typed (R12). The decision is [`appearance::commit`]'s: a colour equal
+/// to the shown one stays; another colour becomes `Custom` and [`LAST_CUSTOM`]. Anything else is refused (REQ-405):
+/// nothing is saved, the field shows the value in effect and the reason line says why, both scrolled into view (R11,
+/// as PR 2's field); at a close or a page switch the refusal sets [`APPEARANCE_REFUSED`]. True when nothing was
+/// refused.
 fn appearance_commit_typed() -> bool {
-    let typed = APPEARANCE_TYPED.with(|t| t.replace(appearance::TypedEdit::default()));
-    let Some(base) = typed.base() else { return true };
-    let Some(w) = slot() else { return true };
-    let Page::Appearance(p) = w.page else { return true };
-    let text = p.typed();
-    // S6: a cut insertion is refused as not a colour, whatever is left.
-    let parsed = if typed.is_cut() { Err(ft_prefs_core::palette::BadColour::NotColour) } else { ft_prefs_core::palette::parse_colour_text(&text) };
-    match parsed {
-        Err(why) => {
+    let page = slot().and_then(|w| match w.page {
+        Page::Appearance(p) => Some(p),
+        _ => None,
+    });
+    let text = page.map(|p| p.typed()).unwrap_or_default();
+    let shown = SHOWN_APPEARANCE.with(|s| s.get()).or_else(appearance_now);
+    let decision = APPEARANCE_TYPED.with(|t| appearance::commit(t, &text, shown.as_ref()));
+    let Some(p) = page else { return true };
+    match decision {
+        appearance::Commit::Nothing => true,
+        appearance::Commit::Refuse(reason) => {
             // REQ-405: nothing saved; the field shows the value in effect and the line says why. No user text is logged.
             log("settings: 自定义颜色 refused: not a colour");
-            if let Some(now) = SHOWN_APPEARANCE.with(|s| s.get()).or_else(appearance_now) {
+            if let Some(now) = shown {
                 p.refresh(&now, false);
             }
-            p.say(&ft_prefs_core::palette::colour_refusal_text(&text, why));
+            p.say(&reason);
+            ensure_visible(&[p.custom, p.reason]);
             false
         }
-        Ok(c) => {
-            let shown = SHOWN_APPEARANCE.with(|s| s.get());
+        appearance::Commit::Keep => {
             // The colour shown already, on the values the text was typed on: the preset (or the custom colour) stays.
-            if let Some(now) = shown.filter(|n| n.stored() == base && n.accent_use().chosen == c) {
+            if let Some(now) = shown {
                 p.refresh(&now, false);
-                p.say("");
-                return true;
             }
+            p.say("");
+            true
+        }
+        appearance::Commit::Apply(c, base) => {
             let _ = appearance_apply(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c)), base);
             true
         }
     }
 }
 
+/// The commit posted when the field lost the focus (as PR 2's number fields): the typed text it was posted for, if
+/// it still waits. While the left mouse button is down, the click that took the focus is still going on: its own
+/// notification (a page, a list row, 选择颜色…) commits the text first and takes its own decision, in whichever order
+/// the field's focus loss and that notification come; the button's release posts the commit again for a click that
+/// has none.
+fn appearance_commit_left() {
+    if !APPEARANCE_TYPED.with(|t| t.get().is_left()) {
+        return;
+    }
+    // SAFETY: a plain query of this thread's input state.
+    if unsafe { GetKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
+        return;
+    }
+    let _ = appearance_commit_typed();
+}
+
+/// A row chosen in 主题模式 or 主题色: text typed in the field and not yet committed goes first, as at a page switch,
+/// so the commit posted at its focus loss cannot come after this edit and undo it. A refusal holds the choice: the
+/// rows show the values in effect again beside the reason, and the next choice goes through. Choosing 自定义 commits
+/// the last custom colour of this opening when there is one (R12).
+fn appearance_choose(edit: AppearanceEdit) {
+    if !appearance_commit_typed() {
+        return;
+    }
+    let edit = match edit {
+        AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c)) => {
+            AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(LAST_CUSTOM.with(|l| l.get()).map_or(c, Into::into)))
+        }
+        e => e,
+    };
+    appearance_edit(edit);
+}
+
 /// Esc in the field: with typed text, the text goes and the field shows the colour in effect; the reason line stays
 /// (R11, as PR 2's `revert`). Without typed text, nothing.
 fn appearance_revert() {
-    let typed = APPEARANCE_TYPED.with(|t| t.replace(appearance::TypedEdit::default()));
+    let typed = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     if typed.base().is_none() {
         return;
     }
@@ -652,7 +692,7 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
-    APPEARANCE_TYPED.with(|t| t.set(appearance::TypedEdit::default()));
+    let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     APPEARANCE_REFUSED.with(|r| r.set(false));
     LAST_CUSTOM.with(|l| {
         l.set(match appearance.map(|a| a.accent) {
@@ -869,6 +909,11 @@ pub fn pre_translate(msg: &MSG) -> bool {
     let mine = msg.hwnd == w.hwnd || unsafe { IsChild(w.hwnd, msg.hwnd).as_bool() };
     if !mine {
         return false;
+    }
+    // The release of the click that took the focus from 自定义颜色 posts its commit again, for a click whose control
+    // had nothing to commit it (see `appearance_commit_left`).
+    if matches!(msg.message, WM_LBUTTONUP | WM_NCLBUTTONUP) && APPEARANCE_TYPED.with(|t| t.get().is_left()) {
+        post_commit(w.hwnd);
     }
     if let Page::Appearance(p) = w.page {
         if msg.message == WM_KEYDOWN && msg.hwnd == p.custom && msg.wParam.0 == usize::from(VK_RETURN.0) {
@@ -1104,7 +1149,7 @@ fn switch_to(id: PageId) {
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
-    APPEARANCE_TYPED.with(|t| t.set(appearance::TypedEdit::default()));
+    let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     layout_page();
 }
 
@@ -1142,11 +1187,7 @@ fn on_command(id: u16, code: u32, ctl: HWND) {
     if let Some(now) = SHOWN_APPEARANCE.with(|s| s.get()) {
         match w.page.appearance_command(id, code, &now) {
             None | Some(appearance::AppearanceSaid::Nothing) => {}
-            Some(appearance::AppearanceSaid::Edit(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c)))) => {
-                let last = LAST_CUSTOM.with(|l| l.get()).map_or(c, Into::into);
-                return appearance_edit(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(last)));
-            }
-            Some(appearance::AppearanceSaid::Edit(e)) => return appearance_edit(e),
+            Some(appearance::AppearanceSaid::Edit(e)) => return appearance_choose(e),
             Some(appearance::AppearanceSaid::Typed) => {
                 return APPEARANCE_TYPED.with(|t| {
                     let mut e = t.get();
@@ -1162,7 +1203,15 @@ fn on_command(id: u16, code: u32, ctl: HWND) {
                 })
             }
             Some(appearance::AppearanceSaid::Left) => {
-                let _ = appearance_commit_typed();
+                // As PR 2's `launcher::Said::Left`: the text is marked and its commit posted.
+                if APPEARANCE_TYPED.with(|t| {
+                    let mut e = t.get();
+                    let left = e.leave();
+                    t.set(e);
+                    left
+                }) {
+                    post_commit(w.hwnd);
+                }
                 return;
             }
             Some(appearance::AppearanceSaid::Pick) => return appearance_pick(),
@@ -1365,6 +1414,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_SETTINGS_COMMIT => {
             if !CLOSING.with(|c| c.get()) {
+                appearance_commit_left();
                 run_hub();
             }
             Some(LRESULT(0))
@@ -1383,7 +1433,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if OPENING.with(|o| o.get()) {
                 Lost::record(&LOST, Lost::Destroyed);
             }
-            let typed = APPEARANCE_TYPED.with(|t| t.replace(appearance::TypedEdit::default()).base().is_some());
+            let typed = APPEARANCE_TYPED.with(appearance::TypedEdit::take).base().is_some();
             let left = names_left(&pending(std::mem::take).fields(), typed);
             if !left.is_empty() {
                 log(&format!("settings: not committed at close: {left}"));
@@ -1461,7 +1511,8 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                 }
                 Page::Appearance(p) if d.hwndItem == p.accent => {
                     let now = SHOWN_APPEARANCE.with(|s| s.get());
-                    let swatch = now.and_then(|n| appearance::swatch(d.itemID as usize, &n));
+                    let last = LAST_CUSTOM.with(|l| l.get()).map(Into::into);
+                    let swatch = now.and_then(|n| appearance::swatch(d.itemID as usize, &n, last));
                     let text = if d.itemID == u32::MAX { String::new() } else { controls::row_text(d.hwndItem, d.itemID as usize) };
                     controls::draw_swatch_row(d, &text, swatch, &w.palette, w.font, layout::scale(ROW_PAD_DIP, w.dpi), w.dpi);
                 }
