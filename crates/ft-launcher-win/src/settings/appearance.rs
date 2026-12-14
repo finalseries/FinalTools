@@ -1,0 +1,580 @@
+//! The 外观 page (04-preferences' REQ-412, REQ-413): 主题模式, 主题色 with its eight presets and 自定义, the
+//! 自定义颜色 field with 选择颜色…, and the lines under them. As the 常规 page, it holds no value of its own: what it
+//! shows comes from the app through [`AppearanceHooks`], and an edit goes back through them.
+
+use ft_prefs_core::palette::{AccentUse, Shade};
+use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, HFONT};
+use windows::Win32::UI::Controls::EM_SETMARGINS;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, SendMessageW, SetWindowPos, BN_CLICKED, BN_DOUBLECLICKED, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_CHANGE, EN_KILLFOCUS, EN_MAXTEXT,
+    LBN_SELCHANGE, SWP_NOACTIVATE, SWP_NOZORDER,
+};
+
+use super::controls;
+use super::launcher::Role;
+use super::layout::{flow, scale as s};
+use crate::theme::Rgb;
+
+const ID_THEME_LABEL: u16 = 140;
+const ID_THEME: u16 = 141;
+const ID_ACCENT_LABEL: u16 = 142;
+const ID_ACCENT: u16 = 143;
+const ID_CUSTOM_LABEL: u16 = 144;
+const ID_CUSTOM: u16 = 145;
+const ID_PICK: u16 = 146;
+const ID_REASON: u16 = 147;
+const ID_NOTE: u16 = 148;
+const ID_HIGH_CONTRAST: u16 = 149;
+
+/// Heights and widths in logical pixels, as the 输入窗 page's.
+const LABEL_DIP: i32 = 20;
+const ROW_DIP: i32 = 24;
+const FIELD_DIP: i32 = 24;
+/// Two lines, so the longest reason fits a narrow column and nothing moves when it shows.
+const LINE_DIP: i32 = 40;
+const FIELD_WIDTH_DIP: i32 = 96;
+const BUTTON_WIDTH_DIP: i32 = 96;
+const BUTTON_GAP_DIP: i32 = 8;
+const FIELD_MARGIN_DIP: i32 = 4;
+
+/// What the page shows: the two settings as the preferences hold them, the shade the theme mode gives on this
+/// system, and whether high contrast is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppearanceNow {
+    pub theme: ThemeMode,
+    pub accent: Accent,
+    pub shade: Shade,
+    pub high_contrast: bool,
+}
+
+/// The stored part of what the page shows: the theme mode and the accent. An edit is applied against the pair it was
+/// made on (R13, S5).
+pub type Stored = (ThemeMode, Accent);
+
+impl AppearanceNow {
+    /// R13: what the preferences store, the only part a stale check compares. `shade` and `high_contrast` follow
+    /// the system and never make an edit stale.
+    pub fn stored(&self) -> Stored {
+        (self.theme, self.accent)
+    }
+
+    /// The accent chosen and drawn in [`Self::shade`].
+    pub fn accent_use(&self) -> AccentUse {
+        ft_prefs_core::palette::accent_use(self.accent, self.shade)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppearanceEdit {
+    Theme(ThemeMode),
+    Accent(Accent),
+}
+
+/// How the app answered an edit; the same three answers as the 常规 page's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppearanceDone {
+    Applied(AppearanceNow),
+    Stale(AppearanceNow),
+    Refused { reason: String, now: AppearanceNow },
+}
+
+/// R13: after a stale drain, what the apply does with the edit made on `base` (a list edit: the pair shown; the
+/// picker: the pair when the dialog opened; typed text: the pair at its first change, S5), now that the values are
+/// `now`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterDrain {
+    /// The stored theme and accent are as the edit saw them: only unrelated settings changed, so the edit is made
+    /// again on the fresh preferences.
+    Retry,
+    /// The theme or the accent changed under the edit: `Stale`, the rows and the field refreshed, the pending edit
+    /// cleared so losing the focus cannot replay it.
+    Conflict,
+}
+
+pub fn after_drain(base: Stored, now: &AppearanceNow) -> AfterDrain {
+    if base == now.stored() {
+        AfterDrain::Retry
+    } else {
+        AfterDrain::Conflict
+    }
+}
+
+/// S5 and S6: the colour field's typed edit. The stored pair is taken at the first text change and kept across
+/// refreshes, so a file change shown while the user types still conflicts at commit and at retry. The cut marker
+/// is PR 2's (`EN_MAXTEXT`, either order of the two notifications, as `fields::Pending` keeps it): a cut insertion is
+/// refused with the not-a-colour reason even when what remains parses. Every path that ends the edit (commit,
+/// refusal, Esc, page switch, close, destruction) calls [`TypedEdit::end`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TypedEdit {
+    base: Option<Stored>,
+    cut: bool,
+    /// A cut reported before the text it cut: it marks the next text change.
+    cut_next: bool,
+}
+
+impl TypedEdit {
+    /// Nothing typed.
+    pub const fn new() -> TypedEdit {
+        TypedEdit { base: None, cut: false, cut_next: false }
+    }
+
+    /// The user changed the field's text (`EN_CHANGE`): the first change takes `shown`'s stored pair as the base,
+    /// later ones keep it; a cut reported just before marks the edit.
+    pub fn typed(&mut self, shown: &AppearanceNow) {
+        if self.base.is_none() {
+            self.base = Some(shown.stored());
+        }
+        if self.cut_next {
+            self.cut = true;
+            self.cut_next = false;
+        }
+    }
+
+    /// The control cut an insertion (`EN_MAXTEXT`): marks the edit, or the next text change when none is typed yet.
+    pub fn cut(&mut self) {
+        if self.base.is_some() {
+            self.cut = true;
+        } else {
+            self.cut_next = true;
+        }
+    }
+
+    /// The pair the typed text was made on; `None` while nothing is typed.
+    pub fn base(&self) -> Option<Stored> {
+        self.base
+    }
+
+    pub fn is_cut(&self) -> bool {
+        self.cut
+    }
+
+    /// The edit ended: its base and both marks go.
+    pub fn end(&mut self) {
+        *self = TypedEdit::default();
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct AppearanceHooks {
+    /// The values the page shows now; `None` if the app state is in use.
+    pub current: fn() -> Option<AppearanceNow>,
+    /// Applies one edit against the values the page showed, saves it under the store's generation and repaints
+    /// every window of the program in the new palette before it returns (K-402).
+    pub apply: fn(AppearanceEdit, Stored) -> AppearanceDone,
+}
+
+/// The texts of the sketch's section 15.
+pub mod text {
+    pub const THEME: &str = "主题模式";
+    pub const THEME_ROWS: [&str; 3] = ["跟随系统", "浅色", "深色"];
+    pub const ACCENT: &str = "主题色";
+    pub const CUSTOM_ROW: &str = "自定义";
+    pub const CUSTOM: &str = "自定义颜色";
+    pub const PICK: &str = "选择颜色…";
+    pub const HIGH_CONTRAST: &str = "系统已开启高对比度，主题模式与主题色暂不生效；关闭高对比度后恢复。";
+
+    pub fn preset_label(p: ft_prefs_core::prefs::Preset) -> &'static str {
+        use ft_prefs_core::prefs::Preset;
+        match p {
+            Preset::Blue => "蓝色",
+            Preset::Teal => "青色",
+            Preset::Green => "绿色",
+            Preset::Purple => "紫色",
+            Preset::Pink => "粉色",
+            Preset::Red => "红色",
+            Preset::Orange => "橙色",
+            Preset::Graphite => "石墨",
+        }
+    }
+}
+
+/// The list rows' theme modes, in order.
+pub const THEMES: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+
+/// The 自定义 row: the last of the accent list.
+pub const CUSTOM_ROW: usize = Preset::ALL.len();
+
+/// The accent list's row for an accent: a preset's place in [`Preset::ALL`], or the last row for 自定义.
+pub fn accent_row(a: Accent) -> usize {
+    match a {
+        Accent::Preset(p) => Preset::ALL.iter().position(|q| *q == p).unwrap_or(0),
+        Accent::Custom(_) => CUSTOM_ROW,
+    }
+}
+
+/// The theme list's row for a theme mode.
+pub fn theme_row(t: ThemeMode) -> usize {
+    THEMES.iter().position(|m| *m == t).unwrap_or(0)
+}
+
+/// The swatch drawn in accent row `row`: the colour drawn for that preset in the page's shade; the 自定义 row shows
+/// the custom colour drawn, or none while a preset is chosen.
+pub fn swatch(row: usize, now: &AppearanceNow) -> Option<Rgb> {
+    let drawn = |a: Accent| ft_prefs_core::palette::accent_use(a, now.shade).drawn.into();
+    match Preset::ALL.get(row) {
+        Some(p) => Some(drawn(Accent::Preset(*p))),
+        None if row == CUSTOM_ROW => match now.accent {
+            Accent::Custom(_) => Some(drawn(now.accent)),
+            Accent::Preset(_) => None,
+        },
+        None => None,
+    }
+}
+
+/// The text the field shows for `now`: the colour chosen, as `#RRGGBB` (a preset's colour in the page's shade).
+pub fn field_text(now: &AppearanceNow) -> String {
+    now.accent_use().chosen.hex()
+}
+
+/// The note under the field (Q3 a): only while the colour drawn differs from the colour chosen and high contrast is
+/// off; presets never need it.
+pub fn note_text(now: &AppearanceNow) -> String {
+    let u = now.accent_use();
+    if u.adjusted() && !now.high_contrast {
+        ft_prefs_core::palette::adjusted_note(u.drawn)
+    } else {
+        String::new()
+    }
+}
+
+/// What a notification on the page asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppearanceSaid {
+    Nothing,
+    /// A list row chosen: one edit, made at once. Choosing 自定义 commits the last custom colour of this opening of
+    /// the window, or the shown preset's colour when there is none (R12).
+    Edit(AppearanceEdit),
+    /// The field's text changed.
+    Typed,
+    /// The field cut an insertion (`EN_MAXTEXT`, S6).
+    Cut,
+    /// The field lost the focus: typed text, and only typed text, is committed (R12, as PR 2's `left()`).
+    Left,
+    /// 选择颜色… was pressed.
+    Pick,
+}
+
+/// The page's controls, in tab order after the page list.
+#[derive(Clone, Copy, Debug)]
+pub struct Page {
+    pub theme_label: HWND,
+    pub theme: HWND,
+    pub accent_label: HWND,
+    pub accent: HWND,
+    pub custom_label: HWND,
+    pub custom: HWND,
+    pub pick: HWND,
+    /// Why typed text was refused (Warning).
+    pub reason: HWND,
+    /// That the colour drawn differs from the colour chosen (Secondary, Q3 a).
+    pub note: HWND,
+    pub high_contrast: HWND,
+}
+
+impl Page {
+    /// Creates the page's controls in `host`, showing `now`. On any failure the ones made go and `None` returns.
+    pub fn create(host: HWND, now: &AppearanceNow) -> Option<Page> {
+        let mut made: Vec<HWND> = Vec::new();
+        let mut add = |h: Option<HWND>| -> Option<HWND> {
+            let h = h?;
+            made.push(h);
+            Some(h)
+        };
+        let build = |add: &mut dyn FnMut(Option<HWND>) -> Option<HWND>| -> Option<Page> {
+            let mut accents: Vec<&str> = Preset::ALL.iter().map(|p| text::preset_label(*p)).collect();
+            accents.push(text::CUSTOM_ROW);
+            Some(Page {
+                theme_label: add(controls::label(host, text::THEME, ID_THEME_LABEL))?,
+                theme: add(controls::choice_list(host, &text::THEME_ROWS, ID_THEME))?,
+                accent_label: add(controls::label(host, text::ACCENT, ID_ACCENT_LABEL))?,
+                accent: add(controls::choice_list(host, &accents, ID_ACCENT))?,
+                custom_label: add(controls::label(host, text::CUSTOM, ID_CUSTOM_LABEL))?,
+                // S6: PR 2's field, with the limit raised to the largest a one-line edit takes.
+                custom: add(controls::number_field(host, ID_CUSTOM))?,
+                pick: add(controls::push_button(host, text::PICK, ID_PICK))?,
+                reason: add(controls::label(host, "", ID_REASON))?,
+                note: add(controls::label(host, "", ID_NOTE))?,
+                high_contrast: add(controls::label(host, "", ID_HIGH_CONTRAST))?,
+            })
+        };
+        let page = build(&mut add);
+        let Some(page) = page else {
+            destroy_all(&made);
+            return None;
+        };
+        page.refresh(now, false);
+        Some(page)
+    }
+
+    pub fn all(&self) -> [HWND; 10] {
+        [
+            self.theme_label,
+            self.theme,
+            self.accent_label,
+            self.accent,
+            self.custom_label,
+            self.custom,
+            self.pick,
+            self.reason,
+            self.note,
+            self.high_contrast,
+        ]
+    }
+
+    /// The controls whose frame the page host paints: the lists and the field, as on the 输入窗 page.
+    pub fn framed(&self) -> [HWND; 3] {
+        [self.theme, self.accent, self.custom]
+    }
+
+    /// The font at `dpi`, and what follows from it: the lists' row height and the field's margins.
+    pub fn set_font(&self, font: HFONT, dpi: u32) {
+        for c in self.all() {
+            controls::set_font(c, font);
+        }
+        controls::set_row_height(self.theme, s(ROW_DIP, dpi));
+        controls::set_row_height(self.accent, s(ROW_DIP, dpi));
+        let m = s(FIELD_MARGIN_DIP, dpi) as usize & 0xFFFF;
+        // SAFETY: a message to our own field.
+        unsafe {
+            SendMessageW(self.custom, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), Some(LPARAM((m | (m << 16)) as isize)));
+        }
+    }
+
+    /// Places the controls in a page `width` wide, scrolled down by `scroll`. Returns the content's height.
+    pub fn layout(&self, dpi: u32, width: i32, scroll: i32) -> i32 {
+        let label = s(LABEL_DIP, dpi);
+        let row = s(ROW_DIP, dpi);
+        let list = |n: usize| n as i32 * row + 2;
+        let field = s(FIELD_DIP, dpi);
+        let line = s(LINE_DIP, dpi);
+        let f = flow(
+            width,
+            dpi,
+            &[
+                (&[label, list(THEMES.len())], &[label, list(CUSTOM_ROW + 1)]),
+                (&[label, field, line], &[line, line]),
+            ],
+        );
+        let at = |r: RECT| RECT { left: r.left, top: r.top - scroll, right: r.right, bottom: r.bottom - scroll };
+        let inset = |r: RECT| RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
+        let items: Vec<RECT> = f.items.iter().map(|r| at(*r)).collect();
+        let [tl, t, al, a, cl, field_row, reason, note, hc] = items[..] else { return f.height };
+        place(self.theme_label, tl);
+        place(self.theme, inset(t));
+        place(self.accent_label, al);
+        place(self.accent, inset(a));
+        place(self.custom_label, cl);
+        let fw = s(FIELD_WIDTH_DIP, dpi).min(field_row.right - field_row.left);
+        place(self.custom, inset(RECT { right: field_row.left + fw, ..field_row }));
+        let bl = field_row.left + fw + s(BUTTON_GAP_DIP, dpi);
+        let br = (bl + s(BUTTON_WIDTH_DIP, dpi)).min(field_row.right.max(bl));
+        place(self.pick, RECT { left: bl, right: br, ..field_row });
+        place(self.reason, reason);
+        place(self.note, note);
+        place(self.high_contrast, hc);
+        f.height
+    }
+
+    /// What a notification from control `id` means, on values `now`.
+    pub fn command(&self, id: u16, code: u32, now: &AppearanceNow) -> AppearanceSaid {
+        match (id, code) {
+            (ID_THEME, LBN_SELCHANGE) => match controls::selected_row(self.theme).and_then(|r| THEMES.get(r)) {
+                Some(t) if *t != now.theme => AppearanceSaid::Edit(AppearanceEdit::Theme(*t)),
+                _ => AppearanceSaid::Nothing,
+            },
+            (ID_ACCENT, LBN_SELCHANGE) => match controls::selected_row(self.accent) {
+                Some(r) if r == accent_row(now.accent) => AppearanceSaid::Nothing,
+                Some(r) => match Preset::ALL.get(r) {
+                    Some(p) => AppearanceSaid::Edit(AppearanceEdit::Accent(Accent::Preset(*p))),
+                    // 自定义 from a preset: the shown preset's colour, which the window replaces with its last custom
+                    // colour when it has one (R12).
+                    None if r == CUSTOM_ROW => AppearanceSaid::Edit(AppearanceEdit::Accent(Accent::Custom(now.accent_use().chosen))),
+                    None => AppearanceSaid::Nothing,
+                },
+                None => AppearanceSaid::Nothing,
+            },
+            (ID_CUSTOM, EN_CHANGE) if !controls::own_text() => AppearanceSaid::Typed,
+            (ID_CUSTOM, EN_MAXTEXT) => AppearanceSaid::Cut,
+            (ID_CUSTOM, EN_KILLFOCUS) => AppearanceSaid::Left,
+            (ID_PICK, BN_CLICKED | BN_DOUBLECLICKED) => AppearanceSaid::Pick,
+            _ => AppearanceSaid::Nothing,
+        }
+    }
+
+    pub fn role(&self, h: HWND) -> Role {
+        if h == self.reason {
+            Role::Warning
+        } else if h == self.note || h == self.high_contrast {
+            Role::Secondary
+        } else {
+            Role::Text
+        }
+    }
+
+    pub fn first_focus(&self) -> HWND {
+        self.theme
+    }
+
+    /// Both lists, the note and the high-contrast line show `now`; the field shows the colour chosen unless
+    /// `keep_typed` (text typed and not yet committed stays, REQ-406).
+    pub fn refresh(&self, now: &AppearanceNow, keep_typed: bool) {
+        controls::select_row(self.theme, Some(theme_row(now.theme)));
+        controls::select_row(self.accent, Some(accent_row(now.accent)));
+        // The swatches follow the shade and the custom colour.
+        // SAFETY: repainting our own list.
+        unsafe {
+            let _ = InvalidateRect(Some(self.accent), None, false);
+        }
+        if !keep_typed {
+            controls::set_own_text(self.custom, &field_text(now));
+        }
+        controls::set_label(self.note, &note_text(now));
+        controls::set_label(self.high_contrast, if now.high_contrast { text::HIGH_CONTRAST } else { "" });
+    }
+
+    /// The field's text as typed.
+    pub fn typed(&self) -> String {
+        crate::dialogs::text_of(self.custom)
+    }
+
+    /// Sets the reason line; empty clears it.
+    pub fn say(&self, text: &str) {
+        controls::set_label(self.reason, text);
+    }
+
+    pub fn reason_text(&self) -> String {
+        controls::label_text(self.reason)
+    }
+
+    pub fn destroy(&self) {
+        destroy_all(&self.all());
+    }
+}
+
+fn place(h: HWND, r: RECT) {
+    // SAFETY: moving our own control.
+    unsafe {
+        let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(0), (r.bottom - r.top).max(0), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+fn destroy_all(controls: &[HWND]) {
+    for c in controls {
+        // SAFETY: destroying our own controls.
+        unsafe {
+            let _ = DestroyWindow(*c);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now(theme: ThemeMode, accent: Accent, shade: Shade, high_contrast: bool) -> AppearanceNow {
+        AppearanceNow { theme, accent, shade, high_contrast }
+    }
+
+    const BLUE: Accent = Accent::Preset(Preset::Blue);
+    const GREEN: Accent = Accent::Preset(Preset::Green);
+
+    /// R13: a change of the system's shade or of high contrast alone leaves the stored values: retry.
+    #[test]
+    fn a_system_change_alone_retries() {
+        let base = now(ThemeMode::System, BLUE, Shade::Light, false).stored();
+        assert_eq!(after_drain(base, &now(ThemeMode::System, BLUE, Shade::Dark, false)), AfterDrain::Retry);
+        assert_eq!(after_drain(base, &now(ThemeMode::System, BLUE, Shade::Light, true)), AfterDrain::Retry);
+        assert_eq!(after_drain(base, &now(ThemeMode::System, BLUE, Shade::Dark, true)), AfterDrain::Retry);
+    }
+
+    /// R13: a file change of the theme or the accent under the edit is a conflict, never a retry over it.
+    #[test]
+    fn a_stored_change_is_a_conflict() {
+        let base = now(ThemeMode::System, BLUE, Shade::Light, false).stored();
+        assert_eq!(after_drain(base, &now(ThemeMode::Dark, BLUE, Shade::Dark, false)), AfterDrain::Conflict);
+        assert_eq!(after_drain(base, &now(ThemeMode::System, GREEN, Shade::Light, false)), AfterDrain::Conflict);
+        let custom = Accent::Custom(ft_actions_core::tools::Rgb(0x3A, 0x7B, 0xD5));
+        let other = Accent::Custom(ft_actions_core::tools::Rgb(0x3A, 0x7B, 0xD6));
+        assert_eq!(after_drain((ThemeMode::Light, custom), &now(ThemeMode::Light, other, Shade::Light, false)), AfterDrain::Conflict);
+    }
+
+    /// S5: typed on (system, blue), a refresh shows a file's (system, green), more typing, then the commit: the base
+    /// is still (system, blue), so `after_drain` gives `Conflict`.
+    #[test]
+    fn a_typed_edit_keeps_its_first_base_across_a_refresh() {
+        let mut e = TypedEdit::new();
+        assert_eq!(e.base(), None);
+        let shown = now(ThemeMode::System, BLUE, Shade::Light, false);
+        e.typed(&shown);
+        let refreshed = now(ThemeMode::System, GREEN, Shade::Light, false);
+        e.typed(&refreshed);
+        assert_eq!(e.base(), Some((ThemeMode::System, BLUE)));
+        assert_eq!(after_drain(e.base().unwrap(), &refreshed), AfterDrain::Conflict);
+        // Against the rows shown it would have been a retry over the file's change (V-B2).
+        assert_eq!(after_drain(refreshed.stored(), &refreshed), AfterDrain::Retry);
+    }
+
+    /// S5: commit, refusal, Esc, page switch, close and destruction all clear the base and the cut marks.
+    #[test]
+    fn ending_a_typed_edit_clears_its_base_and_marks() {
+        let mut e = TypedEdit::new();
+        e.typed(&now(ThemeMode::Dark, BLUE, Shade::Dark, false));
+        e.cut();
+        assert!(e.is_cut());
+        e.end();
+        assert_eq!(e, TypedEdit::default());
+        // A cut waiting for its text goes too.
+        e.cut();
+        e.end();
+        e.typed(&now(ThemeMode::Light, GREEN, Shade::Light, false));
+        assert!(!e.is_cut(), "no mark survives the end");
+        assert_eq!(e.base(), Some((ThemeMode::Light, GREEN)), "the next edit takes its own base");
+        assert_eq!(TypedEdit::new(), TypedEdit::default());
+    }
+
+    /// S6: `EN_MAXTEXT` before or after the text change marks the edit; a marked edit is cut even when its text parses.
+    #[test]
+    fn a_cut_in_either_order_marks_the_edit() {
+        let shown = now(ThemeMode::System, BLUE, Shade::Light, false);
+        let mut before = TypedEdit::new();
+        before.cut();
+        assert!(!before.is_cut() && before.base().is_none(), "the mark waits for the text");
+        before.typed(&shown);
+        assert!(before.is_cut());
+        let mut after = TypedEdit::new();
+        after.typed(&shown);
+        after.cut();
+        assert!(after.is_cut());
+        let mut none = TypedEdit::new();
+        none.typed(&shown);
+        none.typed(&shown);
+        assert!(!none.is_cut());
+    }
+
+    #[test]
+    fn rows_and_swatches() {
+        for (i, p) in Preset::ALL.iter().enumerate() {
+            assert_eq!(accent_row(Accent::Preset(*p)), i);
+            assert!(!text::preset_label(*p).is_empty());
+        }
+        let custom = Accent::Custom(ft_actions_core::tools::Rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(accent_row(custom), 8);
+        for (i, t) in THEMES.iter().enumerate() {
+            assert_eq!(theme_row(*t), i);
+        }
+        let light = now(ThemeMode::Light, BLUE, Shade::Light, false);
+        assert_eq!(swatch(0, &light), Some(Rgb(0x00, 0x5F, 0xB8)));
+        assert_eq!(swatch(0, &AppearanceNow { shade: Shade::Dark, ..light }), Some(Rgb(0x60, 0xCD, 0xFF)));
+        assert_eq!(swatch(CUSTOM_ROW, &light), None, "自定义 shows no colour while a preset is chosen");
+        let k404 = now(ThemeMode::Light, custom, Shade::Light, false);
+        assert_eq!(swatch(CUSTOM_ROW, &k404), Some(Rgb(0x76, 0x76, 0x76)), "the colour drawn");
+        assert_eq!(swatch(CUSTOM_ROW + 1, &k404), None);
+        assert_eq!(field_text(&k404), "#FFFFFF", "the colour chosen");
+        assert_eq!(note_text(&k404), "为保证文字清晰，实际使用 #767676。");
+        assert_eq!(note_text(&AppearanceNow { high_contrast: true, ..k404 }), "", "the note hides under high contrast");
+        assert_eq!(note_text(&light), "", "presets never need it");
+        assert_eq!(field_text(&light), "#005FB8");
+    }
+}

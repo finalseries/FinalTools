@@ -7,7 +7,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, FillRect, FrameRect, InvalidateRect, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
+    SelectObject, SetBkMode, SetTextColor, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC,
+    HFONT,
     PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -256,8 +257,9 @@ pub fn draw_row(d: &DRAWITEMSTRUCT, text: &str, palette: &Palette, font: HFONT, 
     let focused = d.itemState.0 & ODS_FOCUS.0 != 0;
     let (back, fore) = if selected { (palette.selected_background, palette.selected_text) } else { (palette.background, palette.text) };
     fill(d.hDC, &d.rcItem, back);
+    // Q1 (a): on a selected row the fill is the accent, so the frame takes the row's own text colour to stay visible.
     if focused {
-        frame(d.hDC, &d.rcItem, palette.text);
+        frame(d.hDC, &d.rcItem, fore);
     }
     let mut r = RECT { left: d.rcItem.left + pad, top: d.rcItem.top, right: d.rcItem.right - pad, bottom: d.rcItem.bottom };
     let mut wide: Vec<u16> = text.encode_utf16().collect();
@@ -270,3 +272,55 @@ pub fn draw_row(d: &DRAWITEMSTRUCT, text: &str, palette: &Palette, font: HFONT, 
         SelectObject(d.hDC, old);
     }
 }
+
+/// An owner-drawn push button (选择颜色…): a classic push button keeps the system's light face in dark mode.
+pub fn push_button(parent: HWND, text: &str, id: u16) -> Option<HWND> {
+    child(parent, w!("BUTTON"), text, WS_TABSTOP | WS_GROUP | WINDOW_STYLE((BS_OWNERDRAW | BS_NOTIFY) as u32), id)
+}
+
+/// Draws a push button in `palette` from the guaranteed pairs (R16): normal, `text` on `background` with an edge in
+/// `secondary` under Q2 (a) (`border` under Q2 b); pressed (`ODS_SELECTED`), `selected_text` on `selected_background`;
+/// the focus by `DrawFocusRect`, as `draw_switch` does.
+pub fn draw_button(d: &DRAWITEMSTRUCT, text: &str, palette: &Palette, font: HFONT, dpi: u32) {
+    let pressed = d.itemState.0 & ODS_SELECTED.0 != 0;
+    let (back, fore) = if pressed { (palette.selected_background, palette.selected_text) } else { (palette.background, palette.text) };
+    let r = d.rcItem;
+    fill(d.hDC, &r, back);
+    frame(d.hDC, &r, if pressed { palette.selected_text } else { palette.secondary });
+    let mut tr = RECT { left: r.left + scale(6, dpi), top: r.top, right: r.right - scale(6, dpi), bottom: r.bottom };
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: drawing into the device context the button handed us, with our own font.
+    unsafe {
+        let old = SelectObject(d.hDC, font.into());
+        SetBkMode(d.hDC, TRANSPARENT);
+        SetTextColor(d.hDC, fore.colorref());
+        DrawTextW(d.hDC, &mut wide, &mut tr, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if d.itemState.0 & ODS_FOCUS.0 != 0 {
+            let inset = scale(3, dpi);
+            let f = RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset };
+            let _ = DrawFocusRect(d.hDC, &f);
+        }
+        SelectObject(d.hDC, old);
+    }
+}
+
+/// A list row with a colour square before its text: [`draw_row`]'s colours and focus frame, the square edged in the
+/// row's foreground (R16: `selected_text` on a selected row, `text` otherwise) so a colour equal to the fill shows.
+pub fn draw_swatch_row(d: &DRAWITEMSTRUCT, text: &str, swatch: Option<Rgb>, palette: &Palette, font: HFONT, pad: i32, dpi: u32) {
+    let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
+    let fore = if selected { palette.selected_text } else { palette.text };
+    let side = scale(SWATCH_DIP, dpi);
+    let gap = scale(8, dpi);
+    let text_pad = pad + side + gap;
+    draw_row(d, text, palette, font, text_pad);
+    if let Some(c) = swatch {
+        let r = d.rcItem;
+        let top = r.top + (r.bottom - r.top - side) / 2;
+        let sq = RECT { left: r.left + pad, top, right: r.left + pad + side, bottom: top + side };
+        fill(d.hDC, &sq, c);
+        frame(d.hDC, &sq, fore);
+    }
+}
+
+/// The colour square before an accent row's text, in logical pixels (8.1).
+const SWATCH_DIP: i32 = 14;

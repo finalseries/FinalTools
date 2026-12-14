@@ -83,14 +83,29 @@ pub enum Accent {
 pub enum Preset {
     /// The accent drawn before this module: `#005FB8` light and `#60CDFF` dark.
     Blue,
+    Teal,
+    Green,
+    Purple,
+    Pink,
+    Red,
+    Orange,
+    Graphite,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 1] = [Preset::Blue];
+    pub const ALL: [Preset; 8] =
+        [Preset::Blue, Preset::Teal, Preset::Green, Preset::Purple, Preset::Pink, Preset::Red, Preset::Orange, Preset::Graphite];
 
     pub fn name(self) -> &'static str {
         match self {
             Preset::Blue => "blue",
+            Preset::Teal => "teal",
+            Preset::Green => "green",
+            Preset::Purple => "purple",
+            Preset::Pink => "pink",
+            Preset::Red => "red",
+            Preset::Orange => "orange",
+            Preset::Graphite => "graphite",
         }
     }
 

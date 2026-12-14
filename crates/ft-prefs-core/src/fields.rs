@@ -193,7 +193,7 @@ pub fn parse_limit(text: &str, range: RangeInclusive<u16>) -> Result<u16, BadLim
 }
 
 /// The text in 「」: the trimmed input, cut past 10 characters with an ellipsis.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let t = text.trim();
     match t.char_indices().nth(10) {
         Some((at, _)) => format!("{}…", &t[..at]),

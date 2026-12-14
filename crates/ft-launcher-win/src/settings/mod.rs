@@ -11,6 +11,7 @@
 //! send a message, so every message that arrives inside one of its own calls finds the state free. `PENDING` is a
 //! `RefCell` borrowed only for pure work.
 
+pub mod appearance;
 mod controls;
 pub mod general;
 mod launcher;
@@ -30,7 +31,6 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{SetScrollInfo, DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT, ODT_BUTTON};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
@@ -42,6 +42,7 @@ use crate::tool::{after_hide, check, Lost, Started};
 use crate::util::{guarded, log};
 
 pub use fields::{Change, Done};
+pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use page::{Current, PageId};
 use launcher::Reason;
@@ -137,6 +138,33 @@ thread_local! {
     static GENERAL: Cell<Option<GeneralHooks>> = const { Cell::new(None) };
     /// The values the 常规 page last took from the app: what a click is applied against.
     static SHOWN_GENERAL: RefCell<Option<GeneralNow>> = const { RefCell::new(None) };
+    /// The 外观 page's hooks, installed once by the app; without them the page is not listed.
+    static APPEARANCE: Cell<Option<AppearanceHooks>> = const { Cell::new(None) };
+    /// The values the 外观 page last took from the app: what an edit is applied against.
+    static SHOWN_APPEARANCE: Cell<Option<AppearanceNow>> = const { Cell::new(None) };
+    /// The typed edit of 自定义颜色 (S5, S6): its base pair and cut marker while text is typed and not committed;
+    /// ended by a commit, a refusal, Esc, a page switch, a close or the window's destruction.
+    static APPEARANCE_TYPED: Cell<appearance::TypedEdit> = const { Cell::new(appearance::TypedEdit::new()) };
+    /// R11: the commit made by this close or page switch refused the typed colour. Cleared at the top of
+    /// `close_asked` and `switch_to`, as `REFUSED` is; a reason line on show (a `Stale` line included) holds nothing.
+    static APPEARANCE_REFUSED: Cell<bool> = const { Cell::new(false) };
+    /// R12: the last custom colour of this opening of the window, which the 自定义 row commits; cleared when the
+    /// window is destroyed.
+    static LAST_CUSTOM: Cell<Option<Rgb>> = const { Cell::new(None) };
+    /// R1: high contrast as the app resolved it, for the title bar; `false` until the app says otherwise.
+    static HIGH_CONTRAST: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// R18: advanced each time `close_asked` returns, so a test knows its close was handled.
+    static CLOSE_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Test builds only (R18): one more close handled.
+fn close_handled() {
+    #[cfg(feature = "desktop-tests")]
+    CLOSE_SEQ.with(|c| c.set(c.get() + 1));
 }
 
 /// Installs the 常规 page's hooks; from then on the window lists 常规 first. Called once, before the message loop.
@@ -148,14 +176,155 @@ fn general_now() -> Option<GeneralNow> {
     GENERAL.with(|g| g.get()).and_then(|h| (h.current)())
 }
 
-/// The pages the window lists: every page with the app's hooks installed, else without 常规 (the window's own tests
-/// install none and see 输入窗 alone).
+/// The pages the window lists: 输入窗, with 常规 and 外观 each when the app installed its hooks (the window's own
+/// tests install none and see 输入窗 alone).
 pub fn pages_shown() -> &'static [PageId] {
-    if GENERAL.with(|g| g.get().is_some()) {
-        PageId::ALL
-    } else {
-        &PageId::ALL[1..]
+    use PageId::{Appearance, General, Launcher};
+    match (GENERAL.with(|g| g.get().is_some()), APPEARANCE.with(|a| a.get().is_some())) {
+        (true, true) => PageId::ALL,
+        (true, false) => &[General, Launcher],
+        (false, true) => &[Launcher, Appearance],
+        (false, false) => &[Launcher],
     }
+}
+
+/// Installs the 外观 page's hooks; from then on the window lists 外观. Called once, before the message loop.
+pub fn install_appearance(hooks: AppearanceHooks) {
+    APPEARANCE.with(|a| a.set(Some(hooks)));
+}
+
+fn appearance_now() -> Option<AppearanceNow> {
+    APPEARANCE.with(|a| a.get()).and_then(|h| (h.current)())
+}
+
+/// The app's publish after any accepted change of what 外观 shows (an edit, a hand edit of `preferences.json`, a
+/// change of the system's mode or high contrast): the page shows `now`. A refresh never overwrites typed text: the
+/// field changes only while nothing is typed (R18, as PR 2's `changed`).
+pub fn appearance_changed(now: &AppearanceNow) {
+    SHOWN_APPEARANCE.with(|s| s.set(Some(*now)));
+    let Some(w) = slot() else { return };
+    // R12: a stored custom colour is this opening's last custom colour too.
+    if let ft_prefs_core::prefs::Accent::Custom(c) = now.accent {
+        LAST_CUSTOM.with(|l| l.set(Some(c.into())));
+    }
+    if let Page::Appearance(p) = w.page {
+        p.refresh(now, APPEARANCE_TYPED.with(|t| t.get()).base().is_some());
+    }
+}
+
+/// One edit on the 外观 page: applied by the app against the values the page showed, and the page shows the answer;
+/// a stale or refused answer says why on the reason line.
+fn appearance_edit(edit: AppearanceEdit) {
+    let Some(shown) = SHOWN_APPEARANCE.with(|s| s.get()).or_else(appearance_now) else { return };
+    let _ = appearance_apply(edit, shown.stored());
+}
+
+/// Hands one edit to the app, made on `base`, and shows the answer: the values as they stand after it, and on the
+/// reason line why nothing was written. A custom colour applied becomes [`LAST_CUSTOM`]. True when it was applied.
+fn appearance_apply(edit: AppearanceEdit, base: appearance::Stored) -> bool {
+    let Some(hooks) = APPEARANCE.with(|a| a.get()) else { return false };
+    let done = (hooks.apply)(edit, base);
+    let (now, line) = match &done {
+        AppearanceDone::Applied(now) => (now, None),
+        AppearanceDone::Stale(now) => (now, Some(general::text::FILE_CHANGED.to_string())),
+        AppearanceDone::Refused { reason, now } => (now, Some(reason.clone())),
+    };
+    let applied = matches!(done, AppearanceDone::Applied(_));
+    if let (true, AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c))) = (applied, edit) {
+        LAST_CUSTOM.with(|l| l.set(Some(c.into())));
+    }
+    appearance_changed(now);
+    if let Some(w) = slot() {
+        if let Page::Appearance(p) = w.page {
+            match &line {
+                Some(text) => {
+                    log(&format!("settings: 外观 edit not written: {text}"));
+                    p.say(text);
+                }
+                // The reason line speaks for the colour: a colour applied clears it, a theme leaves it.
+                None if matches!(edit, AppearanceEdit::Accent(_)) => p.say(""),
+                None => {}
+            }
+        }
+    }
+    applied
+}
+
+/// The field's typed text, at Enter, when it loses the focus, at a page switch and at close; nothing when no text was
+/// typed (R12). A colour equal to the shown preset's leaves the preset; another colour becomes `Custom` and
+/// [`LAST_CUSTOM`]. Anything else is refused (REQ-405): nothing is saved, the field shows the value in effect and the
+/// reason line says why (R11, as PR 2's field); at a close or a page switch the refusal sets [`APPEARANCE_REFUSED`].
+/// True when nothing was refused.
+fn appearance_commit_typed() -> bool {
+    let typed = APPEARANCE_TYPED.with(|t| t.replace(appearance::TypedEdit::default()));
+    let Some(base) = typed.base() else { return true };
+    let Some(w) = slot() else { return true };
+    let Page::Appearance(p) = w.page else { return true };
+    let text = p.typed();
+    // S6: a cut insertion is refused as not a colour, whatever is left.
+    let parsed = if typed.is_cut() { Err(ft_prefs_core::palette::BadColour::NotColour) } else { ft_prefs_core::palette::parse_colour_text(&text) };
+    match parsed {
+        Err(why) => {
+            // REQ-405: nothing saved; the field shows the value in effect and the line says why. No user text is logged.
+            log("settings: 自定义颜色 refused: not a colour");
+            if let Some(now) = SHOWN_APPEARANCE.with(|s| s.get()).or_else(appearance_now) {
+                p.refresh(&now, false);
+            }
+            p.say(&ft_prefs_core::palette::colour_refusal_text(&text, why));
+            false
+        }
+        Ok(c) => {
+            let shown = SHOWN_APPEARANCE.with(|s| s.get());
+            // The colour shown already, on the values the text was typed on: the preset (or the custom colour) stays.
+            if let Some(now) = shown.filter(|n| n.stored() == base && n.accent_use().chosen == c) {
+                p.refresh(&now, false);
+                p.say("");
+                return true;
+            }
+            let _ = appearance_apply(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c)), base);
+            true
+        }
+    }
+}
+
+/// Esc in the field: with typed text, the text goes and the field shows the colour in effect; the reason line stays
+/// (R11, as PR 2's `revert`). Without typed text, nothing.
+fn appearance_revert() {
+    let typed = APPEARANCE_TYPED.with(|t| t.replace(appearance::TypedEdit::default()));
+    if typed.base().is_none() {
+        return;
+    }
+    let Some(w) = slot() else { return };
+    let Page::Appearance(p) = w.page else { return };
+    if let Some(now) = SHOWN_APPEARANCE.with(|s| s.get()).or_else(appearance_now) {
+        p.refresh(&now, false);
+    }
+    // SAFETY: a message to our own field.
+    unsafe {
+        SendMessageW(p.custom, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+    }
+}
+
+/// 选择颜色…: the colour dialog over this window, starting at the colour the field shows; OK commits the colour picked
+/// against the values shown when the dialog opened. Only a change of the stored theme or accent meanwhile makes the
+/// answer stale (R13); a change of the system's mode or of high contrast does not.
+fn appearance_pick() {
+    // Text typed and not yet committed goes first, as at a page switch.
+    if !appearance_commit_typed() {
+        return;
+    }
+    let Some(w) = slot() else { return };
+    let Page::Appearance(p) = w.page else { return };
+    let Some(opened) = SHOWN_APPEARANCE.with(|s| s.get()).or_else(appearance_now) else { return };
+    let start = ft_prefs_core::palette::parse_colour_text(&p.typed()).unwrap_or_else(|_| opened.accent_use().chosen);
+    let Some(c) = crate::dialogs::pick_colour(w.hwnd, start.into()) else {
+        log("settings: the colour dialog was closed with no colour");
+        return;
+    };
+    if slot().is_none() {
+        return;
+    }
+    let _ = appearance_apply(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c.into())), opened.stored());
 }
 
 /// The app's publish after any accepted change of what 常规 shows (a click, a hand edit of `preferences.json`, a
@@ -277,24 +446,16 @@ fn make_font(dpi: u32) -> HFONT {
     }
 }
 
-fn high_contrast() -> bool {
-    let mut hc = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
-    // SAFETY: the structure is sized and outlives the call.
-    let ok = unsafe {
-        SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
-    }
-    .is_ok();
-    ok && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
-}
-
 /// Whether a background is dark: its luminance below the middle.
 fn is_dark(c: Rgb) -> bool {
     299 * u32::from(c.0) + 587 * u32::from(c.1) + 114 * u32::from(c.2) < 128_000
 }
 
-/// The title bar follows the palette: dark when the background is dark and high contrast is off.
-fn set_title_bar(hwnd: HWND, p: &Palette) {
-    let dark = BOOL::from(is_dark(p.background) && !high_contrast());
+/// The title bar follows the palette: dark when the background is dark and high contrast is off. R1: the bit is the
+/// one the app resolved in `theme.rs` and handed over ([`palette_changed`]); with no app, as in the window's own
+/// tests, it is `false`. This file reads no system state.
+fn set_title_bar(hwnd: HWND, p: &Palette, high_contrast: bool) {
+    let dark = BOOL::from(is_dark(p.background) && !high_contrast);
     // SAFETY: a documented attribute of our own window, from a local value.
     let _ = unsafe {
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, std::mem::size_of::<BOOL>() as u32)
@@ -486,9 +647,19 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
     REFUSED.with(|r| r.borrow_mut().clear());
     pending(|p| *p = Pending::default());
     let general = general_now();
-    let w = create(page.unwrap_or(pages_shown()[0]), look, &now, general.as_ref()).ok_or(refused)?;
+    let appearance = appearance_now();
+    let w = create(page.unwrap_or(pages_shown()[0]), look, &now, general.as_ref(), appearance.as_ref()).ok_or(refused)?;
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
+    SHOWN_APPEARANCE.with(|s| s.set(appearance));
+    APPEARANCE_TYPED.with(|t| t.set(appearance::TypedEdit::default()));
+    APPEARANCE_REFUSED.with(|r| r.set(false));
+    LAST_CUSTOM.with(|l| {
+        l.set(match appearance.map(|a| a.accent) {
+            Some(ft_prefs_core::prefs::Accent::Custom(c)) => Some(c.into()),
+            _ => None,
+        })
+    });
     SLOT.with(|s| s.set(Some(w)));
     layout_all(w.hwnd);
     // SAFETY: showing, activating and focusing our own window.
@@ -501,7 +672,7 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
 }
 
 /// Creates the window, the page list, the page host and the page, hidden. A partial creation is destroyed.
-fn create(id: PageId, look: Look, now: &Current, general: Option<&GeneralNow>) -> Option<Window> {
+fn create(id: PageId, look: Look, now: &Current, general: Option<&GeneralNow>, appearance: Option<&AppearanceNow>) -> Option<Window> {
     let r = layout::place(look.work, look.dpi, |c| frame(c, look.dpi));
     // SAFETY: creating our own windows; a failure destroys what was made.
     unsafe {
@@ -539,7 +710,7 @@ fn create(id: PageId, look: Look, now: &Current, general: Option<&GeneralNow>) -
                 None,
             )
             .ok()?;
-            let page = Page::create(id, host, now, general)?;
+            let page = Page::create(id, host, now, general, appearance)?;
             Some((pages, host, page))
         })();
         let Some((pages, host, page)) = made else {
@@ -554,7 +725,7 @@ fn create(id: PageId, look: Look, now: &Current, general: Option<&GeneralNow>) -
         let w = Window { hwnd, pages, host, page, font, brush, palette: look.palette, dpi, scroll: 0, content: 0, focus: page.first_focus() };
         apply_font(&w);
         controls::select_row(pages, pages_shown().iter().position(|p| *p == id));
-        set_title_bar(hwnd, &look.palette);
+        set_title_bar(hwnd, &look.palette, HIGH_CONTRAST.with(|h| h.get()));
         Some(w)
     }
 }
@@ -699,6 +870,20 @@ pub fn pre_translate(msg: &MSG) -> bool {
     if !mine {
         return false;
     }
+    if let Page::Appearance(p) = w.page {
+        if msg.message == WM_KEYDOWN && msg.hwnd == p.custom && msg.wParam.0 == usize::from(VK_RETURN.0) {
+            let _ = appearance_commit_typed();
+            return true;
+        }
+        if msg.message == WM_KEYDOWN && msg.hwnd == p.custom && msg.wParam.0 == usize::from(VK_ESCAPE.0) {
+            appearance_revert();
+            return true;
+        }
+        if msg.message == WM_KEYDOWN && msg.hwnd == p.pick && msg.wParam.0 == usize::from(VK_RETURN.0) {
+            appearance_pick();
+            return true;
+        }
+    }
     if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) {
         if let Some(f) = w.page.number_field(msg.hwnd) {
             pending(|p| p.left());
@@ -769,7 +954,7 @@ pub fn finish_front(done: Done) {
 fn refusal_shown() -> bool {
     let Some(w) = slot() else { return false };
     let refused = REFUSED.with(|r| r.borrow().clone());
-    refused.iter().any(|f| w.page.shows_reason(*f))
+    refused.iter().any(|f| w.page.shows_reason(*f)) || APPEARANCE_REFUSED.with(|r| r.get())
 }
 
 /// The hub: the waiting changes in order, front first, each resolved over the values in effect when its turn comes.
@@ -828,8 +1013,10 @@ pub fn changed(now: &Current) {
     w.page.refresh(&before, now, |f| pending(|p| p.protects(f)));
 }
 
-/// The palette changed: the window repaints in it, title bar included.
-pub fn palette_changed(p: Palette) {
+/// The palette changed: the window repaints in it, title bar included. `high_contrast` is the app's resolved bit
+/// (R1); it is kept for the next window's title bar too.
+pub fn palette_changed(p: Palette, high_contrast: bool) {
+    HIGH_CONTRAST.with(|h| h.set(high_contrast));
     let Some(w) = slot() else { return };
     // SAFETY: a brush this window owns; the old one is deleted once the new one is in place.
     let brush = unsafe { CreateSolidBrush(p.background.colorref()) };
@@ -840,7 +1027,7 @@ pub fn palette_changed(p: Palette) {
     // SAFETY: deleting the brush no longer in use, and repainting our own window.
     unsafe {
         let _ = DeleteObject(w.brush.into());
-        set_title_bar(w.hwnd, &p);
+        set_title_bar(w.hwnd, &p, high_contrast);
         let _ = RedrawWindow(Some(w.hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
 }
@@ -855,13 +1042,16 @@ pub fn close_exit() {
 /// run (a message one of its calls dispatched) is carried out by that run when it ends.
 fn close_asked(hwnd: HWND) {
     REFUSED.with(|r| r.borrow_mut().clear());
+    APPEARANCE_REFUSED.with(|r| r.set(!appearance_commit_typed()));
     pending(|p| p.left());
     if RUNNING.with(|r| r.get()) {
         CLOSE_WAITS.with(|c| c.set(true));
+        close_handled();
         return;
     }
     run_hub();
     close_if_done(hwnd);
+    close_handled();
 }
 
 /// Closes the window unless a refusal shows or a change still waits.
@@ -880,6 +1070,7 @@ fn close_if_done(hwnd: HWND) {
 /// shown page again.
 fn switch_to(id: PageId) {
     REFUSED.with(|r| r.borrow_mut().clear());
+    APPEARANCE_REFUSED.with(|r| r.set(!appearance_commit_typed()));
     pending(|p| p.left());
     run_hub();
     let Some(w) = slot() else { return };
@@ -891,12 +1082,13 @@ fn switch_to(id: PageId) {
     };
     // The 常规 page is read again on entering it (REQ-410).
     let general = general_now();
+    let appearance = appearance_now();
     w.page.destroy();
-    let page = match Page::create(id, w.host, &now, general.as_ref()) {
+    let page = match Page::create(id, w.host, &now, general.as_ref(), appearance.as_ref()) {
         Some(p) => p,
         None => {
             log("settings: a page could not be created");
-            match Page::create(w.page.id(), w.host, &now, general.as_ref()) {
+            match Page::create(w.page.id(), w.host, &now, general.as_ref(), appearance.as_ref()) {
                 Some(p) => p,
                 None => return,
             }
@@ -911,11 +1103,26 @@ fn switch_to(id: PageId) {
     controls::select_row(w.pages, row(page.id()));
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
+    SHOWN_APPEARANCE.with(|s| s.set(appearance));
+    APPEARANCE_TYPED.with(|t| t.set(appearance::TypedEdit::default()));
     layout_page();
 }
 
 fn names(fields: &[LauncherField]) -> String {
     fields.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join(", ")
+}
+
+/// R5: the exit diagnostic's names: the 输入窗 fields left, then `CustomColour` when 自定义颜色 holds typed text.
+/// Names only, never the text; empty when nothing is left.
+fn names_left(fields: &[LauncherField], custom_typed: bool) -> String {
+    let mut out = names(fields);
+    if custom_typed {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str("CustomColour");
+    }
+    out
 }
 
 /// What a control's notification asks of the waiting changes.
@@ -931,6 +1138,35 @@ fn on_command(id: u16, code: u32, ctl: HWND) {
     if let Some(edit) = w.page.general_command(id, code) {
         general_click(edit);
         return;
+    }
+    if let Some(now) = SHOWN_APPEARANCE.with(|s| s.get()) {
+        match w.page.appearance_command(id, code, &now) {
+            None | Some(appearance::AppearanceSaid::Nothing) => {}
+            Some(appearance::AppearanceSaid::Edit(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c)))) => {
+                let last = LAST_CUSTOM.with(|l| l.get()).map_or(c, Into::into);
+                return appearance_edit(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(last)));
+            }
+            Some(appearance::AppearanceSaid::Edit(e)) => return appearance_edit(e),
+            Some(appearance::AppearanceSaid::Typed) => {
+                return APPEARANCE_TYPED.with(|t| {
+                    let mut e = t.get();
+                    e.typed(&now);
+                    t.set(e);
+                })
+            }
+            Some(appearance::AppearanceSaid::Cut) => {
+                return APPEARANCE_TYPED.with(|t| {
+                    let mut e = t.get();
+                    e.cut();
+                    t.set(e);
+                })
+            }
+            Some(appearance::AppearanceSaid::Left) => {
+                let _ = appearance_commit_typed();
+                return;
+            }
+            Some(appearance::AppearanceSaid::Pick) => return appearance_pick(),
+        }
     }
     match w.page.command(id, code) {
         launcher::Said::Nothing => {}
@@ -995,7 +1231,8 @@ fn paint_frames(w: &Window, hwnd: HWND, framed: &[HWND]) {
             let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
             MapWindowPoints(None, Some(hwnd), &mut pts);
             let f = RECT { left: pts[0].x - 1, top: pts[0].y - 1, right: pts[1].x + 1, bottom: pts[1].y + 1 };
-            controls::frame(hdc, &f, w.palette.border);
+            // Q2 (a): 3:1 for what identifies a control, so the frames take `secondary`, not `border`.
+            controls::frame(hdc, &f, w.palette.secondary);
         }
         let _ = EndPaint(hwnd, &ps);
     }
@@ -1134,9 +1371,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_ENDSESSION => {
             if wp.0 != 0 {
-                let left = pending(|p| p.fields());
+                let left = names_left(&pending(|p| p.fields()), APPEARANCE_TYPED.with(|t| t.get().base().is_some()));
                 if !left.is_empty() {
-                    log(&format!("settings: not committed at close: {}", names(&left)));
+                    log(&format!("settings: not committed at close: {left}"));
                 }
             }
             Some(LRESULT(0))
@@ -1146,10 +1383,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if OPENING.with(|o| o.get()) {
                 Lost::record(&LOST, Lost::Destroyed);
             }
-            let left = pending(std::mem::take);
+            let typed = APPEARANCE_TYPED.with(|t| t.replace(appearance::TypedEdit::default()).base().is_some());
+            let left = names_left(&pending(std::mem::take).fields(), typed);
             if !left.is_empty() {
-                log(&format!("settings: not committed at close: {}", names(&left.fields())));
+                log(&format!("settings: not committed at close: {left}"));
             }
+            LAST_CUSTOM.with(|c| c.set(None));
             SHOWN.with(|s| *s.borrow_mut() = None);
             None
         }
@@ -1216,11 +1455,21 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
             let w = w?;
             // SAFETY: the structure the control handed us for this message.
             let d = unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) };
-            if d.CtlType == ODT_BUTTON {
-                let text = crate::dialogs::text_of(d.hwndItem);
-                controls::draw_switch(d, &text, controls::checked(d.hwndItem), &w.palette, w.font, w.dpi);
-            } else {
-                draw_list_row(&w, d);
+            match w.page {
+                Page::Appearance(p) if d.hwndItem == p.pick => {
+                    controls::draw_button(d, appearance::text::PICK, &w.palette, w.font, w.dpi);
+                }
+                Page::Appearance(p) if d.hwndItem == p.accent => {
+                    let now = SHOWN_APPEARANCE.with(|s| s.get());
+                    let swatch = now.and_then(|n| appearance::swatch(d.itemID as usize, &n));
+                    let text = if d.itemID == u32::MAX { String::new() } else { controls::row_text(d.hwndItem, d.itemID as usize) };
+                    controls::draw_swatch_row(d, &text, swatch, &w.palette, w.font, layout::scale(ROW_PAD_DIP, w.dpi), w.dpi);
+                }
+                _ if d.CtlType == ODT_BUTTON => {
+                    let text = crate::dialogs::text_of(d.hwndItem);
+                    controls::draw_switch(d, &text, controls::checked(d.hwndItem), &w.palette, w.font, w.dpi);
+                }
+                _ => draw_list_row(&w, d),
             }
             Some(LRESULT(1))
         }
@@ -1310,6 +1559,17 @@ pub fn test_lines() -> String {
         out.push_str(&format!("settings_tray\t{}\n", on_off(tray)));
         out.push_str(&format!("settings_general_line\t{}\n", esc(&s.general_line)));
     }
+    if let Some(a) = &s.appearance {
+        let row = |r: Option<usize>| r.map_or(-1, |r| r as i64);
+        out.push_str(&format!("settings_theme\t{}\n", row(a.theme)));
+        out.push_str(&format!("settings_accent\t{}\n", row(a.accent)));
+        out.push_str(&format!("settings_custom_text\t{}\n", esc(&a.custom_text)));
+        out.push_str(&format!("settings_appearance_reason\t{}\n", esc(&a.reason)));
+        out.push_str(&format!("settings_appearance_note\t{}\n", esc(&a.note)));
+        out.push_str(&format!("settings_high_contrast_line\t{}\n", esc(&a.high_contrast_line)));
+    }
+    out.push_str(&palette_line());
+    out.push_str(&format!("settings_close_seq\t{}\n", CLOSE_SEQ.with(|c| c.get())));
     // SAFETY: a plain query of this thread's focus.
     let focus = unsafe { GetFocus() };
     let named = [
@@ -1322,11 +1582,32 @@ pub fn test_lines() -> String {
         (s.recents_field, "recents"),
         (s.autostart_check, "autostart"),
         (s.tray_check, "tray"),
+        (s.appearance.as_ref().map_or(HWND::default(), |a| a.theme_list), "theme"),
+        (s.appearance.as_ref().map_or(HWND::default(), |a| a.accent_list), "accent"),
+        (s.appearance.as_ref().map_or(HWND::default(), |a| a.custom_field), "custom"),
+        (s.appearance.as_ref().map_or(HWND::default(), |a| a.pick_button), "pick"),
     ];
     // No focus is `none` before the comparison: a page control that does not exist is a null handle too.
     let name = if focus.is_invalid() { "none" } else { named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n) };
     out.push_str(&format!("settings_focus\t{name}\n"));
     out
+}
+
+/// Test builds only: `settings_palette\t<background>\t<text>\t<mark>\t<selected background>\t<selected text>`, the
+/// palette the window paints in now, each `#RRGGBB`.
+#[cfg(feature = "desktop-tests")]
+fn palette_line() -> String {
+    let Some(w) = slot() else { return String::new() };
+    let hex = |c: Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+    let p = w.palette;
+    format!(
+        "settings_palette\t{}\t{}\t{}\t{}\t{}\n",
+        hex(p.background),
+        hex(p.text),
+        hex(p.mark),
+        hex(p.selected_background),
+        hex(p.selected_text)
+    )
 }
 
 /// Test builds only: what the desktop tests ask of the live window, through the launcher's own window (10.2).
@@ -1453,6 +1734,8 @@ pub struct Snapshot {
     pub tray_check: HWND,
     /// The line under 开机启动.
     pub general_line: String,
+    /// The 外观 page's controls and what they show, when it is the page shown.
+    pub appearance: Option<AppearanceShown>,
     /// Text typed and changes waiting, by field.
     pub waiting: Vec<LauncherField>,
     pub dpi: u32,
@@ -1461,6 +1744,37 @@ pub struct Snapshot {
     pub scroll: i32,
     pub content: i32,
     pub iconic: bool,
+}
+
+/// The 外观 page as shown: its controls in tab order, the rows selected, the field's text and the three lines.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct AppearanceShown {
+    pub theme_list: HWND,
+    pub accent_list: HWND,
+    pub custom_field: HWND,
+    pub pick_button: HWND,
+    pub theme: Option<usize>,
+    pub accent: Option<usize>,
+    pub custom_text: String,
+    pub reason: String,
+    pub note: String,
+    pub high_contrast_line: String,
+}
+
+fn appearance_shown(p: &appearance::Page) -> AppearanceShown {
+    AppearanceShown {
+        theme_list: p.theme,
+        accent_list: p.accent,
+        custom_field: p.custom,
+        pick_button: p.pick,
+        theme: controls::selected_row(p.theme),
+        accent: controls::selected_row(p.accent),
+        custom_text: p.typed(),
+        reason: p.reason_text(),
+        note: controls::label_text(p.note),
+        high_contrast_line: controls::label_text(p.high_contrast),
+    }
 }
 
 /// The height in pixels of the font the window's controls hold, read from the controls; 0 unless all hold one font.
@@ -1486,7 +1800,12 @@ fn font_px_held(w: &Window) -> i32 {
 pub fn snapshot() -> Option<Snapshot> {
     let w = slot()?;
     let Page::Launcher(p) = w.page else {
-        let Page::General(g) = w.page else { return None };
+        let none = HWND::default();
+        let (general, autostart_check, tray_check, general_line, appearance) = match w.page {
+            Page::General(g) => (Some((controls::checked(g.autostart), controls::checked(g.tray))), g.autostart, g.tray, g.line(), None),
+            Page::Appearance(a) => (None, none, none, String::new(), Some(appearance_shown(&a))),
+            Page::Launcher(_) => return None,
+        };
         return Some(Snapshot {
             hwnd: w.hwnd,
             pages: w.pages,
@@ -1505,10 +1824,11 @@ pub fn snapshot() -> Option<Snapshot> {
             pinned_text: String::new(),
             recents_text: String::new(),
             reasons: [String::new(), String::new()],
-            general: Some((controls::checked(g.autostart), controls::checked(g.tray))),
-            autostart_check: g.autostart,
-            tray_check: g.tray,
-            general_line: g.line(),
+            general,
+            autostart_check,
+            tray_check,
+            general_line,
+            appearance,
             waiting: pending(|q| q.fields()),
             dpi: w.dpi,
             font_px: font_px_held(&w),
@@ -1540,6 +1860,7 @@ pub fn snapshot() -> Option<Snapshot> {
         autostart_check: HWND::default(),
         tray_check: HWND::default(),
         general_line: String::new(),
+        appearance: None,
         waiting: pending(|q| q.fields()),
         dpi: w.dpi,
         font_px: font_px_held(&w),

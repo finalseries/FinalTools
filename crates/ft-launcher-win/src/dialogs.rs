@@ -19,15 +19,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsDialogMessageW, BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, HMENU, WM_COMMAND, WS_TABSTOP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TrackPopupMenuEx, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MF_SEPARATOR, MF_STRING, MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_NULL, WM_SETFONT,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_NULL, WM_SETFONT,
     WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
-use crate::util::take_co_string;
+use crate::theme::{Palette, Rgb};
+use crate::util::{log, take_co_string};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, MonitorFromPoint, RedrawWindow, ReleaseDC, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, LOGFONTW,
+    MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT,
+};
+use windows::Win32::UI::Accessibility::{MSAAMENUINFO, MSAA_MENU_SIG};
+use windows::Win32::UI::Controls::Dialogs::CHOOSECOLORW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DEFAULT, ODS_DISABLED, ODS_GRAYED, ODS_SELECTED, ODT_MENU};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, SystemParametersInfoForDpi, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EndMenu, GetClientRect, InsertMenuItemW, SetMenuInfo, MENUINFO, MENUITEMINFOW, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA, MIIM_FTYPE,
+    MIIM_ID, MIM_BACKGROUND, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
+};
 
 pub const PROMPT_CLASS: &str = "FinalTools.Prompt";
 
@@ -81,15 +97,16 @@ pub fn track_menu(owner: HWND, labels: &[String], at: POINT) -> Option<usize> {
     let _modal = Modal::enter();
     // SAFETY: a menu created, shown and destroyed here; the owner is our window.
     unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for (i, label) in labels.iter().enumerate() {
-            let _ = AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(label.replace('&', "&&")));
-        }
+        // R14: the guard owns the menu from its creation, so every early return destroys it.
+        let mut guard = MenuGuard::new(CreatePopupMenu().ok()?);
+        let mut items: Vec<MenuItemData> = labels.iter().map(|l| MenuItemData::item(l, false)).collect();
+        guard.fill(&mut items, menu_look(at)?);
+        let menu = guard.menu;
         let _ = SetForegroundWindow(owner);
         let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
         let cmd = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0;
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
+        drop(guard);
         usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= labels.len()).map(|c| c - 1)
     }
 }
@@ -122,23 +139,23 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
             return MenuResult::ForegroundRefused;
         }
         let Ok(menu) = CreatePopupMenu() else { return MenuResult::Dismissed };
-        for (i, e) in entries.iter().enumerate() {
-            match e {
-                MenuEntry::Item { label, default } => {
-                    let _ = AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(label.replace('&', "&&")));
-                    if *default {
-                        let _ = SetMenuDefaultItem(menu, (i + 1) as u32, 0);
-                    }
-                }
-                MenuEntry::Separator => {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                }
-            }
+        let mut guard = MenuGuard::new(menu);
+        let Some(look) = menu_look(at) else { return MenuResult::Dismissed };
+        let mut items: Vec<MenuItemData> = entries
+            .iter()
+            .map(|e| match e {
+                MenuEntry::Item { label, default } => MenuItemData::item(label, *default),
+                MenuEntry::Separator => MenuItemData::separator(),
+            })
+            .collect();
+        guard.fill(&mut items, look);
+        if let Some(i) = entries.iter().position(|e| matches!(e, MenuEntry::Item { default: true, .. })) {
+            let _ = SetMenuDefaultItem(menu, (i + 1) as u32, 0);
         }
         let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
         let cmd = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0;
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
+        drop(guard);
         match usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= entries.len()) {
             Some(c) => MenuResult::Chosen(c - 1),
             None => MenuResult::Dismissed,
@@ -173,6 +190,16 @@ unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             PROMPT_DONE.with(|d| d.set(Some(false)));
             return LRESULT(0);
         }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            if let Some(r) = prompt_colour(HDC(wp.0 as *mut _)) {
+                return r;
+            }
+        }
+        WM_ERASEBKGND => {
+            if let Some(r) = prompt_erase(hwnd, HDC(wp.0 as *mut _)) {
+                return r;
+            }
+        }
         // The clear dialog's buttons; Enter and Esc arrive here the same way (`IsDialogMessageW`).
         WM_COMMAND if matches!(wp.0 & 0xFFFF, ID_OK | ID_CANCEL) => {
             PROMPT_DONE.with(|d| d.set(Some(wp.0 & 0xFFFF == ID_OK)));
@@ -193,7 +220,8 @@ fn register_prompt_class(instance: HINSTANCE) {
         hInstance: instance,
         // SAFETY: a system cursor.
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-        hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as usize as *mut _),
+        // The background is the palette's, painted on WM_ERASEBKGND.
+        hbrBackground: HBRUSH::default(),
         lpszClassName: PCWSTR(class.as_ptr()),
         ..Default::default()
     };
@@ -244,6 +272,7 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
         .ok()?;
         // Destroys the prompt and its children on every way out, early ones included.
         let _prompt_guard = DestroyOnDrop(prompt);
+        let _open = OpenPrompt::set(prompt);
         let label = HSTRING::from(format!("为「{name}」添加别名（Enter 确认，Esc 取消）"));
         let label_w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), &label, WS_CHILD | WS_VISIBLE, px(12), px(10), w - px(24), px(28), Some(prompt), None, Some(instance), None).ok();
         let edit = CreateWindowExW(
@@ -333,6 +362,7 @@ pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool
         )
         .ok()?;
         let _guard = DestroyOnDrop(dialog);
+        let _open = OpenPrompt::set(dialog);
         let child = |class: PCWSTR, text: &HSTRING, style: WINDOW_STYLE, x: i32, y: i32, cw: i32, ch: i32, id: usize| {
             CreateWindowExW(WINDOW_EX_STYLE(0), class, text, WS_CHILD | WS_VISIBLE | style, x, y, cw, ch, Some(dialog), Some(HMENU(id as *mut _)), Some(instance), None).ok()
         };
@@ -381,4 +411,495 @@ pub fn text_of(edit: HWND) -> String {
         let got = GetWindowTextW(edit, &mut buf).max(0) as usize;
         String::from_utf16_lossy(&buf[..got.min(n)])
     }
+}
+
+// ------------------------------------------------------------------------------------------- 04's PR 4: the look
+
+thread_local! {
+    /// The palette menus and prompts open in, and the colour of disabled menu items (R3: `secondary` in the two
+    /// shades, `COLOR_GRAYTEXT` under high contrast): set by the app before the message loop and on every change.
+    static LOOK: Cell<Option<(Palette, Rgb)>> = const { Cell::new(None) };
+    /// The prompts' background brush, made from [`LOOK`]; replaced with it.
+    static PROMPT_BRUSH: Cell<HBRUSH> = const { Cell::new(HBRUSH(std::ptr::null_mut())) };
+    /// R15: the prompt open now (the alias prompt or the clear dialog), so a palette change can redraw it.
+    static OPEN_PROMPT: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// The colour dialog's sixteen custom colours, kept for the run and never saved (Q7 a).
+    static CUSTOM_COLOURS: Cell<[COLORREF; 16]> = const { Cell::new([COLORREF(0x00FF_FFFF); 16]) };
+    /// R8: set while the system colour dialog is open. Not [`MODAL`]: our own prompts and menus are unchanged.
+    static SYSTEM_DIALOG: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The palette changed: a tracked menu of ours is ended (R6, `EndMenu`), later menus open in the new palette and an
+/// open prompt redraws in it (R15).
+pub fn palette_changed(p: Palette, disabled: Rgb) {
+    LOOK.with(|l| l.set(Some((p, disabled))));
+    // SAFETY: a brush the prompts use; the old one is deleted once the new one is in place.
+    unsafe {
+        let brush = CreateSolidBrush(p.background.colorref());
+        let old = PROMPT_BRUSH.with(|b| b.replace(brush));
+        if !old.is_invalid() {
+            let _ = DeleteObject(old.into());
+        }
+    }
+    // R6: a menu tracked now was opened in the old palette; it ends, and the next one opens in the new one.
+    if MENU_LOOK.with(|l| l.get()).is_some() {
+        // SAFETY: ends this thread's active menu, the one tracked by `track_menu` or `track_menu_entries`.
+        let ended = unsafe { EndMenu() }.is_ok();
+        log(&format!("menu: ended by a change of the look ({})", if ended { "done" } else { "refused" }));
+        #[cfg(feature = "desktop-tests")]
+        if ended {
+            MENU_ENDED.with(|c| c.set(c.get() + 1));
+        }
+    }
+    let prompt = OPEN_PROMPT.with(|o| o.get());
+    if !prompt.is_invalid() {
+        // SAFETY: repainting our own open prompt and its children.
+        unsafe {
+            let _ = RedrawWindow(Some(prompt), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
+    }
+}
+
+/// R8 (a): whether the system colour dialog is open; the summons are inert then, each with one log line.
+pub fn system_dialog_open() -> bool {
+    SYSTEM_DIALOG.with(|d| d.get())
+}
+
+/// Marks the prompt open now for [`palette_changed`]; clears the mark on every way out, before the window goes.
+struct OpenPrompt;
+
+impl OpenPrompt {
+    fn set(hwnd: HWND) -> OpenPrompt {
+        OPEN_PROMPT.with(|o| o.set(hwnd));
+        OpenPrompt
+    }
+}
+
+impl Drop for OpenPrompt {
+    fn drop(&mut self) {
+        OPEN_PROMPT.with(|o| o.set(HWND::default()));
+    }
+}
+
+/// What one owner-drawn menu item carries, pointed at by its item data. The accessibility block is first, as the
+/// MSAAMENUINFO page requires, so a screen reader reads the label without an IAccessible of ours. A separator has
+/// no item data at all (R14: `MFT_OWNERDRAW | MFT_SEPARATOR`, no command id, no accessible label).
+#[repr(C)]
+struct MenuItemData {
+    msaa: MSAAMENUINFO,
+    /// The whole label, NUL-terminated, tab included; `msaa.pszWText` points here.
+    label: Vec<u16>,
+    /// The label split at its tab (R14): the name, drawn left, and the shortcut, drawn right-aligned; the history's
+    /// item menu writes `"{name}\t{key}"` [app.rs:2694].
+    name: Vec<u16>,
+    shortcut: Vec<u16>,
+    /// Measured and drawn with the look's bold font (`MEASUREITEMSTRUCT` has no item state, so the measure reads it
+    /// here).
+    default: bool,
+    separator: bool,
+}
+
+/// The palette, the two fonts, the background brush and the DPI a menu was opened with: one snapshot for its life.
+/// The fonts come from `SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, …, dpi)` at `dpi` (R14, S8).
+#[derive(Clone, Copy)]
+struct MenuLook {
+    palette: Palette,
+    disabled: Rgb,
+    font: HFONT,
+    bold: HFONT,
+    brush: HBRUSH,
+    dpi: u32,
+}
+
+thread_local! {
+    /// The look of the menu tracked now; `None` outside a menu.
+    static MENU_LOOK: Cell<Option<MenuLook>> = const { Cell::new(None) };
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// R18: the last owner-draw of a menu item of ours, kept after the menu is dismissed: the number of items drawn
+    /// so far, and the background and text of the last one.
+    static MENU_DRAWN: Cell<(u64, Rgb, Rgb)> = const { Cell::new((0, Rgb(0, 0, 0), Rgb(0, 0, 0))) };
+    /// S7: the last draw of a selected item (`ODS_SELECTED`), with its own count, kept after dismissal: the kit's
+    /// `choose` ends on a selected item, so the last draw of all may be a selected one.
+    static MENU_SELECTED: Cell<(u64, Rgb, Rgb)> = const { Cell::new((0, Rgb(0, 0, 0), Rgb(0, 0, 0))) };
+    /// R18: the stand-in picker's armed answer: `None` unarmed, `Some(None)` 取消, `Some(Some(c))` OK with `c`.
+    static PICK_ANSWER: Cell<Option<Option<Rgb>>> = const { Cell::new(None) };
+    /// R18: how many times the stand-in was called, and what it answered the last time.
+    static PICKS: Cell<(u64, PickSeen)> = const { Cell::new((0, PickSeen::Unarmed)) };
+    /// T1: the menus the palette-change path ended (`EndMenu` succeeded while a menu of ours was tracked).
+    static MENU_ENDED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Test builds only (T1): how many tracked menus a change of the look ended, for the state file.
+#[cfg(feature = "desktop-tests")]
+pub fn menu_ended() -> u64 {
+    MENU_ENDED.with(|c| c.get())
+}
+
+impl MenuItemData {
+    fn item(label: &str, default: bool) -> MenuItemData {
+        let (name, shortcut) = split_label(label);
+        let mut whole: Vec<u16> = label.encode_utf16().collect();
+        let chars = u32::try_from(whole.len()).unwrap_or(0);
+        whole.push(0);
+        let mut data = MenuItemData {
+            msaa: MSAAMENUINFO { dwMSAASignature: MSAA_MENU_SIG as u32, cchWText: chars, pszWText: PWSTR::null() },
+            label: whole,
+            name: name.encode_utf16().collect(),
+            shortcut: shortcut.encode_utf16().collect(),
+            default,
+            separator: false,
+        };
+        // The vector's buffer stays where it is when the structure moves.
+        data.msaa.pszWText = PWSTR(data.label.as_mut_ptr());
+        data
+    }
+
+    fn separator() -> MenuItemData {
+        MenuItemData { msaa: MSAAMENUINFO::default(), label: Vec::new(), name: Vec::new(), shortcut: Vec::new(), default: false, separator: true }
+    }
+}
+
+/// A label split at its first tab: the name, and the shortcut drawn right-aligned (empty when there is no tab).
+fn split_label(label: &str) -> (&str, &str) {
+    label.split_once('\t').unwrap_or((label, ""))
+}
+
+/// The snapshot of [`LOOK`]: the system's menu font and its bold form made at the DPI of the monitor that holds `at`
+/// (the tray menu's owner, the hidden launcher window, may sit on another monitor), and the background brush.
+fn menu_look(at: POINT) -> Option<MenuLook> {
+    let (palette, disabled) = LOOK.with(|l| l.get())?;
+    // SAFETY: plain queries; the structure is sized and outlives the call; the objects made here are owned by the
+    // returned look and deleted by the menu's guard.
+    unsafe {
+        let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() { dx.max(96) } else { 96 };
+        let mut m = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+        let mut lf = if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, m.cbSize, Some(&mut m as *mut _ as *mut _), 0, dpi).is_ok() {
+            m.lfMenuFont
+        } else {
+            log("menu: the system's menu font could not be read; the default font is used");
+            LOGFONTW { lfHeight: -px_at(12, dpi), ..Default::default() }
+        };
+        let font = CreateFontIndirectW(&lf);
+        lf.lfWeight = 700;
+        let bold = CreateFontIndirectW(&lf);
+        let brush = CreateSolidBrush(palette.background.colorref());
+        Some(MenuLook { palette, disabled, font, bold, brush, dpi })
+    }
+}
+
+/// `v` logical pixels at `dpi`.
+fn px_at(v: i32, dpi: u32) -> i32 {
+    let v = i64::from(v) * i64::from(dpi.max(1));
+    i32::try_from(if v >= 0 { (v + 48) / 96 } else { (v - 48) / 96 }).unwrap_or(0)
+}
+
+/// R14: owns a popup menu from `CreatePopupMenu` on. Its drop destroys the menu, then deletes the look's three GDI
+/// objects (font, bold font, brush) and clears [`MENU_LOOK`]; the item data it holds outlives the menu.
+struct MenuGuard {
+    menu: HMENU,
+    look: Option<MenuLook>,
+}
+
+impl MenuGuard {
+    fn new(menu: HMENU) -> MenuGuard {
+        MenuGuard { menu, look: None }
+    }
+
+    /// Appends `items` as owner-drawn items pointing into `items` (ids from 1; separators with no id), sets the
+    /// menu's background brush (`MIM_BACKGROUND`) and holds `look` for the measure and draw calls.
+    fn fill(&mut self, items: &mut [MenuItemData], look: MenuLook) {
+        self.look = Some(look);
+        MENU_LOOK.with(|l| l.set(Some(look)));
+        for (i, item) in items.iter_mut().enumerate() {
+            let info = if item.separator {
+                MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, fType: MFT_OWNERDRAW | MFT_SEPARATOR, ..Default::default() }
+            } else {
+                MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_FTYPE | MIIM_ID | MIIM_DATA,
+                    fType: MFT_OWNERDRAW,
+                    wID: u32::try_from(i + 1).unwrap_or(0),
+                    dwItemData: item as *mut MenuItemData as usize,
+                    ..Default::default()
+                }
+            };
+            // SAFETY: our own menu; the item data outlives the menu (the caller drops the guard first).
+            unsafe {
+                let _ = InsertMenuItemW(self.menu, u32::try_from(i).unwrap_or(u32::MAX), true, &info);
+            }
+        }
+        let mi = MENUINFO { cbSize: std::mem::size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND, hbrBack: look.brush, ..Default::default() };
+        // SAFETY: our own menu; the brush lives as long as the guard.
+        unsafe {
+            let _ = SetMenuInfo(self.menu, &mi);
+        }
+    }
+}
+
+impl Drop for MenuGuard {
+    fn drop(&mut self) {
+        MENU_LOOK.with(|l| l.set(None));
+        // SAFETY: our own menu, destroyed once; then the objects only it used.
+        unsafe {
+            let _ = DestroyMenu(self.menu);
+            if let Some(l) = self.look {
+                let _ = DeleteObject(l.font.into());
+                let _ = DeleteObject(l.bold.into());
+                let _ = DeleteObject(l.brush.into());
+            }
+        }
+    }
+}
+
+/// `WM_MEASUREITEM` with `ODT_MENU`, sent to the menu's owner: the size of one of our items, the name and the
+/// shortcut column, in the bold font for the default item. False when the item is not one of ours.
+pub fn measure_menu_item(m: &mut MEASUREITEMSTRUCT) -> bool {
+    if m.CtlType != ODT_MENU {
+        return false;
+    }
+    let Some(look) = MENU_LOOK.with(|l| l.get()) else { return false };
+    let s = |v: i32| px_at(v, look.dpi);
+    if m.itemData == 0 {
+        m.itemWidth = 0;
+        m.itemHeight = s(SEPARATOR_DIP) as u32;
+        return true;
+    }
+    // SAFETY: our own item data, set by `MenuGuard::fill` and alive while the menu is tracked.
+    let data = unsafe { &*(m.itemData as *const MenuItemData) };
+    let font = if data.default { look.bold } else { look.font };
+    let (nw, nh) = text_size(&data.name, font);
+    let (sw, _) = if data.shortcut.is_empty() { (0, 0) } else { text_size(&data.shortcut, font) };
+    let gap = if data.shortcut.is_empty() { 0 } else { s(SHORTCUT_GAP_DIP) };
+    m.itemWidth = u32::try_from(2 * s(ITEM_PAD_DIP) + nw + gap + sw).unwrap_or(0);
+    m.itemHeight = u32::try_from((nh + 2 * s(ITEM_VPAD_DIP)).max(s(ITEM_MIN_DIP))).unwrap_or(0);
+    true
+}
+
+/// Logical pixels of the owner-drawn menu items.
+const ITEM_PAD_DIP: i32 = 12;
+const ITEM_VPAD_DIP: i32 = 4;
+const ITEM_MIN_DIP: i32 = 24;
+const SHORTCUT_GAP_DIP: i32 = 24;
+const SEPARATOR_DIP: i32 = 9;
+
+/// The width and height of `text` in `font`, on the screen.
+fn text_size(text: &[u16], font: HFONT) -> (i32, i32) {
+    let mut wide = text.to_vec();
+    if wide.is_empty() {
+        wide.push(u16::from(b' '));
+    }
+    let mut r = RECT::default();
+    // SAFETY: the screen's device context, released here; the font is selected and restored.
+    unsafe {
+        let hdc = GetDC(None);
+        let old = SelectObject(hdc, font.into());
+        DrawTextW(hdc, &mut wide, &mut r, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+        SelectObject(hdc, old);
+        ReleaseDC(None, hdc);
+    }
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// `WM_DRAWITEM` with `ODT_MENU`: draws one item in the menu's palette. Selected items take the selection colours,
+/// the default item is bold, `ODS_DISABLED` takes the disabled colour, the shortcut is right-aligned, separators are
+/// a line in the border colour. False when the item is not one of ours.
+pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
+    if d.CtlType != ODT_MENU {
+        return false;
+    }
+    let Some(look) = MENU_LOOK.with(|l| l.get()) else { return false };
+    let p = look.palette;
+    let s = |v: i32| px_at(v, look.dpi);
+    let r = d.rcItem;
+    // SAFETY: brushes made, used and deleted here, on the device context the menu handed us.
+    let fill = |c: Rgb, rect: &RECT| unsafe {
+        let b = CreateSolidBrush(c.colorref());
+        FillRect(d.hDC, rect, b);
+        let _ = DeleteObject(b.into());
+    };
+    if d.itemData == 0 {
+        fill(p.background, &r);
+        let mid = r.top + (r.bottom - r.top) / 2;
+        let line = RECT { left: r.left + s(ITEM_PAD_DIP), top: mid, right: r.right - s(ITEM_PAD_DIP), bottom: mid + s(1).max(1) };
+        fill(p.border, &line);
+        return true;
+    }
+    // SAFETY: our own item data, set by `MenuGuard::fill` and alive while the menu is tracked.
+    let data = unsafe { &*(d.itemData as *const MenuItemData) };
+    let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
+    let disabled = d.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
+    let (back, fore) = match (selected, disabled) {
+        (_, true) => (p.background, look.disabled),
+        (true, false) => (p.selected_background, p.selected_text),
+        (false, false) => (p.background, p.text),
+    };
+    fill(back, &r);
+    let bold = data.default || d.itemState.0 & ODS_DEFAULT.0 != 0;
+    let font = if bold { look.bold } else { look.font };
+    let mut name_rect = RECT { left: r.left + s(ITEM_PAD_DIP), top: r.top, right: r.right - s(ITEM_PAD_DIP), bottom: r.bottom };
+    let mut key_rect = name_rect;
+    let mut name = data.name.clone();
+    let mut key = data.shortcut.clone();
+    // SAFETY: drawing into the device context the menu handed us, with the look's font, selected and restored.
+    unsafe {
+        let old = SelectObject(d.hDC, font.into());
+        SetBkMode(d.hDC, TRANSPARENT);
+        SetTextColor(d.hDC, fore.colorref());
+        if !name.is_empty() {
+            DrawTextW(d.hDC, &mut name, &mut name_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
+        if !key.is_empty() {
+            DrawTextW(d.hDC, &mut key, &mut key_rect, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
+        SelectObject(d.hDC, old);
+    }
+    #[cfg(feature = "desktop-tests")]
+    {
+        MENU_DRAWN.with(|m| m.set((m.get().0 + 1, back, fore)));
+        if selected {
+            MENU_SELECTED.with(|m| m.set((m.get().0 + 1, back, fore)));
+        }
+    }
+    true
+}
+
+/// Test builds only (R18): the menu draw record, for the state file.
+#[cfg(feature = "desktop-tests")]
+pub fn menu_drawn() -> (u64, Rgb, Rgb) {
+    MENU_DRAWN.with(|m| m.get())
+}
+
+/// Test builds only (S7): the selected-draw record, for the state file.
+#[cfg(feature = "desktop-tests")]
+pub fn menu_selected() -> (u64, Rgb, Rgb) {
+    MENU_SELECTED.with(|m| m.get())
+}
+
+/// `WM_CTLCOLORSTATIC` and `WM_CTLCOLOREDIT` in a prompt: the palette's text on its background.
+fn prompt_colour(hdc: HDC) -> Option<LRESULT> {
+    let (p, _) = LOOK.with(|l| l.get())?;
+    let brush = PROMPT_BRUSH.with(|b| b.get());
+    if brush.is_invalid() {
+        return None;
+    }
+    // SAFETY: colours set on the device context the control handed us; the brush outlives the prompt's paint.
+    unsafe {
+        SetTextColor(hdc, p.text.colorref());
+        SetBkColor(hdc, p.background.colorref());
+    }
+    Some(LRESULT(brush.0 as isize))
+}
+
+/// `WM_ERASEBKGND` in a prompt.
+fn prompt_erase(hwnd: HWND, hdc: HDC) -> Option<LRESULT> {
+    let brush = PROMPT_BRUSH.with(|b| b.get());
+    if brush.is_invalid() {
+        return None;
+    }
+    let mut r = RECT::default();
+    // SAFETY: filling our own prompt's client area on the device context we were handed.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+        FillRect(hdc, &r, brush);
+    }
+    Some(LRESULT(1))
+}
+
+/// The structure for the colour dialog: our custom colours, the start colour selected, the full dialog shown and
+/// every colour allowed. No hook (R8 a).
+#[cfg_attr(feature = "desktop-tests", allow(dead_code))]
+fn choose_colour_params(owner: HWND, start: Rgb, custom: &mut [COLORREF; 16]) -> CHOOSECOLORW {
+    use windows::Win32::UI::Controls::Dialogs::{CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT};
+    CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: start.colorref(),
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        ..Default::default()
+    }
+}
+
+/// Holds [`SYSTEM_DIALOG`] for the colour dialog's life.
+struct SystemDialog;
+
+impl SystemDialog {
+    fn enter() -> SystemDialog {
+        SYSTEM_DIALOG.with(|d| d.set(true));
+        SystemDialog
+    }
+}
+
+impl Drop for SystemDialog {
+    fn drop(&mut self) {
+        SYSTEM_DIALOG.with(|d| d.set(false));
+    }
+}
+
+/// The system colour dialog (REQ-413's 取色控件) over `owner`, the settings window, which it disables while open;
+/// `None` when cancelled. Counts as a modal of ours (the tray is inert and 退出 does nothing until it closes) and as
+/// the system dialog (R8 a: the summons are inert too).
+#[cfg(not(feature = "desktop-tests"))]
+pub fn pick_colour(owner: HWND, start: Rgb) -> Option<Rgb> {
+    let _modal = Modal::enter();
+    let _dialog = SystemDialog::enter();
+    let mut custom = CUSTOM_COLOURS.with(|c| c.get());
+    let mut params = choose_colour_params(owner, start, &mut custom);
+    // SAFETY: the structure and the custom colours it points at outlive the call.
+    let ok = unsafe { windows::Win32::UI::Controls::Dialogs::ChooseColorW(&mut params) }.as_bool();
+    CUSTOM_COLOURS.with(|c| c.set(custom));
+    ok.then(|| {
+        let c = params.rgbResult.0;
+        Rgb((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8)
+    })
+}
+
+/// Test builds only (R18): what the stand-in answered.
+#[cfg(feature = "desktop-tests")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickSeen {
+    Unarmed,
+    Cancel,
+    Ok(Rgb),
+}
+
+/// The desktop tests' stand-in: the dialog is never opened; the answer is the one armed, once. Every call counts,
+/// an unarmed one included, so a test sees that its Space reached the button.
+#[cfg(feature = "desktop-tests")]
+pub fn pick_colour(owner: HWND, start: Rgb) -> Option<Rgb> {
+    let _modal = Modal::enter();
+    let _dialog = SystemDialog::enter();
+    let _ = (owner, start, CUSTOM_COLOURS.with(|c| c.get()));
+    let answer = PICK_ANSWER.with(|a| a.take());
+    let seen = match answer {
+        None => PickSeen::Unarmed,
+        Some(None) => PickSeen::Cancel,
+        Some(Some(c)) => PickSeen::Ok(c),
+    };
+    PICKS.with(|p| p.set((p.get().0 + 1, seen)));
+    answer.flatten()
+}
+
+/// Arms the stand-in's next answer from `WM_TEST_PICK`'s wParam: 0 is 取消, `0x0100_0000 | 0xRRGGBB` is OK with
+/// that colour; anything else is refused (false).
+#[cfg(feature = "desktop-tests")]
+pub fn arm_pick(wp: usize) -> bool {
+    let answer = match wp {
+        0 => None,
+        w if w & !0x00FF_FFFF == 0x0100_0000 => Some(Rgb(((w >> 16) & 0xFF) as u8, ((w >> 8) & 0xFF) as u8, (w & 0xFF) as u8)),
+        _ => return false,
+    };
+    PICK_ANSWER.with(|a| a.set(Some(answer)));
+    true
+}
+
+/// Test builds only (R18): the stand-in's call count and last answer, for the state file.
+#[cfg(feature = "desktop-tests")]
+pub fn picks() -> (u64, PickSeen) {
+    PICKS.with(|p| p.get())
 }
