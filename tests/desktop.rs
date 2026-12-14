@@ -8847,8 +8847,8 @@ mod preferences {
             /// in effect, the line says why, and the window stays; a second close closes it.
             /// Writes: the window's lines (`settings_close_seq` once each close returns), the launcher's
             /// `appearance_saves`. Reads: those, the file's bytes (absent kept as a value; once more after the launcher
-            /// quit, so a queued save would have been written), the window. The close goes once `abc` is seen in the
-            /// field.
+            /// quit, which catches a write flushed on a normal exit), the window. The close goes once `abc` is seen in
+            /// the field.
             #[test]
             fn a_refused_colour_keeps_the_value_and_holds_the_close() {
                 let _one = serial();
@@ -8885,9 +8885,9 @@ mod preferences {
             /// REQ-405, R11: `abc` in 自定义颜色 is refused at a page switch: the window stays on 外观, nothing is
             /// written, the field shows the value in effect and the line says why; the same page command again switches.
             /// Writes: the window's lines and the launcher's `appearance_saves`, by the launcher at each `QUERY`. Reads:
-            /// those and the file's bytes (absent kept as a value; once more after the launcher quit, so a queued save
-            /// would have been written). Each page command goes once `abc` is seen in the field with the focus there, or
-            /// once the refusal is seen.
+            /// those and the file's bytes (absent kept as a value; once more after the launcher quit, which catches a
+            /// write flushed on a normal exit). Each page command goes once `abc` is seen in the field with the focus
+            /// there, or once the refusal is seen.
             #[test]
             fn a_refused_colour_holds_a_page_switch() {
                 let _one = serial();
@@ -9087,12 +9087,11 @@ mod preferences {
 
             /// R6, T1: a change of the look while the item menu is tracked ends it through `EndMenu`, once, with
             /// nothing chosen; the launcher stays shown in the new palette. After a bounded wait for that, one more
-            /// complete state decides alone: no menu and dark is the normal path; the menu and dark fails after Esc (the
-            /// change arrived and the menu stayed); no menu and light fails (the menu went for a reason the test did not
-            /// cause). The menu and light is the claim path: that the store's message reaches the window while the
-            /// menu's loop runs is on no Microsoft page read, so the test prints `PR4-OPEN-CLAIM menu_end:` with what it
-            /// sampled, ends the menu with Esc, waits for the dark palette, and fails if it never comes or if
-            /// `menu_ended` moved. Esc goes only when that state lists the expected menu (固定).
+            /// complete state decides, as the comment above the decision says. That the store's message reaches the
+            /// window while the menu's loop runs is on no Microsoft page read: with the menu still listed in the light
+            /// palette at the deadline the test ends the menu with Esc and prints `PR4-OPEN-CLAIM menu_end:` with what
+            /// it sampled. Esc goes only when that state lists the expected menu (固定), and never while a listed menu in
+            /// the dark palette may still be ending.
             /// Writes: the test (the document), the launcher (the `menu` line while tracked, `menu_drawn`, `menu_ended`,
             /// `palette`, the view). Reads: those, each from one complete state; the pin and `ran` once the view is
             /// empty and nothing is attached (T2). The Apps key goes once the results are seen; the document is written
@@ -9135,39 +9134,73 @@ mod preferences {
                 let m = raw_query(&l, &setup, "one complete state at the deadline", |_| true);
                 let (listed, has_menu) = (is(&m, "menu", "固定"), m.contains_key("menu"));
                 let (dark, light_still) = (is(&m, "palette", &want), is(&m, "palette", &light_now));
-                if has_menu {
-                    if !listed {
+                // The deadline state decides (a `menu` line other than 固定 fails first, with no Esc):
+                // - 固定 and dark: the store's handler wrote dark (and the +1) while tracking had not returned yet. No
+                //   Esc: wait one more WAIT for no menu and dark, then the normal path; if it never comes, Esc and fail.
+                // - 固定 and light: Esc, the menu gone, a bounded wait for dark, then the final count: unchanged is the
+                //   claim, +1 is a late end by the palette path after the sample (passes, the log required), else fail.
+                // - no menu and dark: the normal path.
+                // - no menu and light: fail; the menu went for a reason the test did not cause.
+                if has_menu && !listed {
+                    l.quit();
+                    panic!("the menu line at the deadline is not the expected menu (固定): {m:?}");
+                }
+                let m = if listed && dark {
+                    let mut last = None;
+                    let ended_now = wait_until(WAIT, || {
+                        assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                        last = raw_state(&setup);
+                        last.as_ref().is_some_and(|m| !m.contains_key("menu") && is(m, "palette", &want))
+                    });
+                    if !ended_now {
+                        press(VK_ESCAPE);
+                        raw_query(&l, &setup, "the menu gone after Esc", |m| !m.contains_key("menu"));
                         l.quit();
-                        panic!("the menu line at the deadline is not the expected menu (固定): {m:?}");
+                        panic!("the menu stayed listed in the dark palette: the change arrived during tracking and the menu did not end; deadline state {m:?}, last state {last:?}");
                     }
+                    println!("PR4-OPEN-CLAIM menu_end: seen; the deadline state listed 固定 in the dark palette, and the menu ended within one more wait; the EndMenu count is checked next");
+                    last.unwrap()
+                } else if listed {
                     press(VK_ESCAPE);
                     raw_query(&l, &setup, "the menu gone after Esc", |m| !m.contains_key("menu"));
-                    if dark || !light_still {
+                    if !light_still {
                         l.quit();
-                        panic!("the menu stayed listed with the palette {:?} (dark {want}): the change arrived during tracking and the menu did not end; state {m:?}", m.get("palette"));
+                        panic!("the menu was listed with the palette {:?}, neither the light one nor the dark one; state {m:?}", m.get("palette"));
                     }
-                    // The claim path: the menu listed and the light palette at the deadline.
                     let mut last = None;
                     let arrived = wait_until(WAIT, || {
                         assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
                         last = raw_state(&setup);
                         last.as_ref().is_some_and(|m| is(m, "palette", &want))
                     });
+                    if !arrived {
+                        l.quit();
+                        panic!("the dark palette never came, after the menu ended either; last state {last:?}");
+                    }
+                    let after = count(last.as_ref().unwrap(), "menu_ended");
+                    if after == ended + 1 {
+                        // EndMenu wrote the log line before the count; the writer thread may put it in the file later.
+                        wait_log(&l, "the late end logged", |t| t.contains("menu: ended by a change of the look (done)"));
+                        l.quit();
+                        println!(
+                            "PR4-OPEN-CLAIM menu_end: late; the deadline state listed 固定 in the light palette, then the palette path ended the menu before Esc took effect (menu_ended {ended} before, {after} after, the done line logged); the launcher's visibility and the view were not asserted because Esc had been sent"
+                        );
+                        return;
+                    }
                     l.quit();
-                    assert!(arrived, "the dark palette never came, after the menu ended either; last state {last:?}");
-                    let after = last.unwrap();
-                    assert_eq!(count(&after, "menu_ended"), ended, "menu_ended moved without the menu ending by the palette path: {after:?}");
+                    assert_eq!(after, ended, "menu_ended moved by other than one: {last:?}");
                     println!(
                         "PR4-OPEN-CLAIM menu_end: not seen; sampled: the light palette with 固定 listed in {light_listed} of {sampled} complete states during the {} ms wait and in the state at the deadline; the dark palette after Esc ended the menu; menu_ended unchanged ({ended})",
                         WAIT.as_millis()
                     );
                     return;
-                }
-                if !dark {
+                } else if dark {
+                    println!("PR4-OPEN-CLAIM menu_end: seen; the state at the deadline shows no menu and the dark palette; the EndMenu count is checked next");
+                    m
+                } else {
                     l.quit();
                     panic!("the menu went with the palette still {:?}, for a reason the test did not cause; state {m:?}", m.get("palette"));
-                }
-                println!("PR4-OPEN-CLAIM menu_end: seen; the state at the deadline shows no menu and the dark palette; the EndMenu count is checked next");
+                };
                 assert_eq!(count(&m, "menu_ended"), ended + 1, "one EndMenu by the palette path");
                 assert!(!m.contains_key("menu"), "no menu line");
                 assert_eq!(need(&m, "palette"), want, "the dark palette");
