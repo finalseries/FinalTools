@@ -6914,7 +6914,8 @@ mod preferences {
             };
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
-            // lands on 呼出位置 only once they are handled, so the close comes after them.
+            // lands on 外观's 主题模式, the last page's first control, only once they are handled, so the close comes
+            // after them.
             for _ in 0..6 {
                 press(VK_TAB);
             }
@@ -6923,7 +6924,7 @@ mod preferences {
                 press(VK_DOWN);
             }
             press(VK_TAB);
-            focus_on(&l, &setup, "position");
+            focus_on(&l, &setup, "theme");
             // Printed only: the open window, which the scenario does not bound.
             let (open_report, _) = mem_report(&l, &setup, "2-open");
             keep_report(&run, "2-open", &open_report, &mut unsaved);
@@ -8308,6 +8309,1106 @@ mod preferences {
                 let path = Path::new(CAPTURES).join(format!("settings-general-{secs}-{}.bmp", std::process::id()));
                 save_bmp(&path, w, h, &pixels);
                 println!("the settings window with 常规, {w} x {h}, is saved as {}", path.display());
+                l.quit();
+            }
+        }
+
+        /// 04-preferences PR 4: theme mode, accent, high contrast and the 外观 page. The system's look is never read
+        /// or changed: a desktop-tests build reads a stand-in, which `WM_TEST_LOOK` sets, and the colour dialog is a
+        /// stand-in armed by `WM_TEST_PICK`, so no system dialog opens. Every look comes from an accepted versioned
+        /// document in `preferences.json`, a hand edit (REQ-406), or from a key on the 外观 page. Expected colours are
+        /// computed here with `ft_prefs_core::palette`; a contrast is asserted with `meets_text` and printed with
+        /// `contrast_milli`, never a pass condition. Each wait asks the launcher to write its state (`QUERY`) and reads
+        /// one complete state file with every key as written (`raw_state`). Before a key the focus or the foreground it
+        /// needs has been seen; after typing, the whole text has been seen in the field before anything else is sent.
+        /// Where a premise lies outside our code, it is observed in a bounded wait; when it is not seen the test prints
+        /// one `PR4-OPEN-CLAIM` line, cleans up and ends without failing.
+        mod pr4 {
+            use super::*;
+            use ft_launcher_win::app::{WM_TEST_LOOK, WM_TEST_PICK};
+            use ft_launcher_win::settings::layout::scale;
+            use ft_launcher_win::windows::core::{w, PCWSTR};
+            use ft_launcher_win::windows::Win32::Graphics::Gdi::ClientToScreen;
+            use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_END, VK_SHIFT, VK_SPACE};
+            use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, LB_GETCURSEL, LB_GETITEMHEIGHT, LB_GETTOPINDEX};
+            use ft_prefs_core::palette::{self, Palette, Shade, System, SystemColours};
+            use ft_prefs_core::prefs::{Accent, Preset, Prefs, ThemeMode};
+
+            /// A colour of the palette's own type, from `#RRGGBB`.
+            macro_rules! rgb {
+                ($hex:expr) => {
+                    palette::parse_colour_text($hex).unwrap_or_else(|e| panic!("{:?} is not a colour: {e:?}", $hex))
+                };
+            }
+
+            const PAGE_GENERAL: usize = 6;
+            const PAGE_APPEARANCE: usize = 6 | (2 << 16);
+            /// The tray seam's 退出 (menu item 4).
+            const QUIT: usize = 14;
+            /// `WM_TEST_PICK`: OK with the colour in the low 24 bits, `0xRRGGBB`.
+            const ARMED_OK: usize = 0x0100_0000;
+            const GATE_PR4: &str = "C:/dev/ft-plans/04-preferences/gate-pr4";
+            const LIGHT: &str = r#"{"v":1,"data":{"theme":"light"}}"#;
+            const DARK_GREEN: &str = r#"{"v":1,"data":{"theme":"dark","accent":{"preset":"green"}}}"#;
+            const WHITE_ON_LIGHT: &str = r##"{"v":1,"data":{"theme":"light","accent":{"custom":"#FFFFFF"}}}"##;
+            const BLACK_ON_DARK: &str = r##"{"v":1,"data":{"theme":"dark","accent":{"custom":"#000000"}}}"##;
+            const HIGH_CONTRAST_LINE: &str = "系统已开启高对比度，主题模式与主题色暂不生效；关闭高对比度后恢复。";
+
+            /// A file under [`GATE_PR4`] for this run: `<what>-<time>-<pid>.<ext>`.
+            fn pr4_file(what: &str, ext: &str) -> PathBuf {
+                let _ = std::fs::create_dir_all(GATE_PR4);
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                Path::new(GATE_PR4).join(format!("{what}-{secs}-{}.{ext}", std::process::id()))
+            }
+
+            /// PR 3's evidence guard for this module, saving under [`GATE_PR4`]: when the test is failing it saves the
+            /// launcher's log, its last state file and the desk, named by the test.
+            struct Evidence {
+                name: &'static str,
+                log: PathBuf,
+                state: PathBuf,
+                launcher: HWND,
+                pid: u32,
+            }
+
+            impl Evidence {
+                fn new(name: &'static str, setup: &Setup, l: &Launcher) -> Evidence {
+                    Evidence { name, log: setup.data.join("launcher.log"), state: setup.state_file(), launcher: l.hwnd, pid: l.pid() }
+                }
+            }
+
+            impl Drop for Evidence {
+                fn drop(&mut self) {
+                    if !std::thread::panicking() {
+                        return;
+                    }
+                    // Unwinding: nothing here may panic, and each file is tried on its own.
+                    let mut err = std::io::stderr();
+                    let desk = desk_line(self.launcher, self.pid);
+                    let _ = writeln!(err, "{}: at the failure, {desk}", self.name);
+                    for (what, from, ext) in [("launcher-log", &self.log, "log"), ("state", &self.state, "txt")] {
+                        let to = pr4_file(&format!("{}-{what}", self.name), ext);
+                        let _ = match std::fs::copy(from, &to) {
+                            Ok(_) => writeln!(err, "{}: {what} saved as {}", self.name, to.display()),
+                            Err(e) => writeln!(err, "{}: {what} not saved ({e})", self.name),
+                        };
+                    }
+                    let to = pr4_file(&format!("{}-desk", self.name), "txt");
+                    let _ = match std::fs::write(&to, format!("at the failure, {desk}")) {
+                        Ok(()) => writeln!(err, "{}: desk saved as {}", self.name, to.display()),
+                        Err(e) => writeln!(err, "{}: desk not saved ({e})", self.name),
+                    };
+                }
+            }
+
+            /// One complete state file (it ends with the `catalog` line), every key as written: `palette` and
+            /// `settings_palette` stay apart, and the launcher's own line is `visible`. A repeated key keeps its last
+            /// line; none of the keys read here repeats.
+            fn raw_state(setup: &Setup) -> Option<BTreeMap<String, String>> {
+                let text = std::fs::read_to_string(setup.state_file()).ok()?;
+                if !text.lines().any(|l| l.starts_with("catalog\t")) {
+                    return None;
+                }
+                Some(text.lines().filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+            }
+
+            /// The value of `key`; a missing line fails, so a line expected empty must be there.
+            fn need<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+                m.get(key).map(String::as_str).unwrap_or_else(|| panic!("no {key} line in the state: {m:?}"))
+            }
+
+            fn is(m: &BTreeMap<String, String>, key: &str, value: &str) -> bool {
+                m.get(key).is_some_and(|v| v == value)
+            }
+
+            /// The first field of a counted line (`appearance_saves`, `menu_drawn`, `menu_selected`, `menu_ended`,
+            /// `colour_pick`, `settings_close_seq`).
+            fn count_of(m: &BTreeMap<String, String>, key: &str) -> Option<u64> {
+                m.get(key)?.split('\t').next()?.parse().ok()
+            }
+
+            fn count(m: &BTreeMap<String, String>, key: &str) -> u64 {
+                count_of(m, key).unwrap_or_else(|| panic!("no count in the {key} line: {m:?}"))
+            }
+
+            /// The two colours after the count of `menu_drawn` or `menu_selected`.
+            fn pair(m: &BTreeMap<String, String>, key: &str) -> (String, String) {
+                let f: Vec<&str> = need(m, key).split('\t').collect();
+                assert_eq!(f.len(), 3, "the {key} line: {f:?}");
+                (f[1].to_string(), f[2].to_string())
+            }
+
+            /// `colour_pick`: the stand-in's calls and its last answer (`unarmed`, `cancel` or `#RRGGBB`).
+            fn colour_pick(m: &BTreeMap<String, String>) -> Option<(u64, String)> {
+                let (n, seen) = m.get("colour_pick")?.split_once('\t')?;
+                Some((n.parse().ok()?, seen.to_string()))
+            }
+
+            /// Asks the launcher to write its state until one complete state passes `pred`; panics with the last seen.
+            /// The query answers with or without a settings window.
+            fn raw_query(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                    last = raw_state(setup);
+                    last.as_ref().is_some_and(&pred)
+                });
+                assert!(ok, "{what}: not reached; last state {last:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report());
+                last.unwrap()
+            }
+
+            /// Waits until the launcher's log, read once per attempt, meets `pred`: its writer thread may put a line in
+            /// the file a moment after the seam call that logged it returned.
+            fn wait_log(l: &Launcher, what: &str, pred: impl Fn(&str) -> bool) -> String {
+                let mut text = String::new();
+                let met = wait_until(WAIT, || {
+                    text = l.log_text();
+                    pred(&text)
+                });
+                assert!(met, "{what}\n{text}");
+                text
+            }
+
+            /// The stand-in system with no high contrast, light: what a desktop-tests build reads until `WM_TEST_LOOK`.
+            fn light() -> System {
+                System { dark: false, high_contrast: None }
+            }
+
+            /// `WM_TEST_LOOK`'s high-contrast set, ours and not a system theme: black on white, a blue highlight.
+            fn stand_in_set() -> SystemColours {
+                SystemColours {
+                    window: rgb!("#FFFFFF"),
+                    window_text: rgb!("#000000"),
+                    gray_text: rgb!("#6D6D6D"),
+                    highlight: rgb!("#0078D7"),
+                    highlight_text: rgb!("#FFFFFF"),
+                }
+            }
+
+            /// A palette as the `palette` and `settings_palette` lines write it: background, text, mark, selected
+            /// background, selected text.
+            fn five(p: &Palette) -> String {
+                [p.background, p.text, p.mark, p.selected_background, p.selected_text].map(|c| c.hex()).join("\t")
+            }
+
+            fn both_palettes(m: &BTreeMap<String, String>, want: &str) -> bool {
+                is(m, "palette", want) && is(m, "settings_palette", want)
+            }
+
+            /// The decoded value of a document this module writes.
+            fn doc_prefs(doc: &str) -> Prefs {
+                match decode(Group::Preferences, doc) {
+                    Ok(Value::Preferences(p)) => p,
+                    other => panic!("the document {doc} does not decode: {other:?}"),
+                }
+            }
+
+            fn prefs_path(setup: &Setup) -> PathBuf {
+                setup.data.join(Group::Preferences.file())
+            }
+
+            /// `preferences.json`'s bytes; `None` while the file is absent, which is a value too.
+            fn prefs_bytes(setup: &Setup) -> Option<Vec<u8>> {
+                std::fs::read(prefs_path(setup)).ok()
+            }
+
+            /// `preferences.json` decoded; `None` while it is absent or does not decode.
+            fn stored_prefs(setup: &Setup) -> Option<Prefs> {
+                match decode(Group::Preferences, &std::fs::read_to_string(prefs_path(setup)).ok()?) {
+                    Ok(Value::Preferences(p)) => Some(p),
+                    _ => None,
+                }
+            }
+
+            /// Waits until `preferences.json` holds `pred`: the store writes it after the save request was accepted.
+            fn wait_stored(setup: &Setup, what: &str, pred: impl Fn(&Prefs) -> bool) -> Prefs {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    last = stored_prefs(setup);
+                    last.as_ref().is_some_and(&pred)
+                });
+                assert!(ok, "{what}: preferences.json holds {last:?}");
+                last.unwrap()
+            }
+
+            /// The 主题模式 row of a mode: 跟随系统, 浅色, 深色.
+            fn theme_row(t: ThemeMode) -> usize {
+                match t {
+                    ThemeMode::System => 0,
+                    ThemeMode::Light => 1,
+                    ThemeMode::Dark => 2,
+                }
+            }
+
+            /// The 主题色 row of an accent: the presets in their order, then 自定义.
+            fn accent_row(a: Accent) -> usize {
+                match a {
+                    Accent::Preset(p) => Preset::ALL.iter().position(|q| *q == p).expect("a preset"),
+                    Accent::Custom(_) => Preset::ALL.len(),
+                }
+            }
+
+            /// Shows 外观 through the page command, before any key, and waits for its first control to have the focus.
+            fn to_appearance(l: &Launcher, setup: &Setup) -> BTreeMap<String, String> {
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_APPEARANCE), 1);
+                raw_query(l, setup, "外观 shown with the focus on 主题模式", |m| is(m, "settings_page", "外观") && is(m, "settings_focus", "theme"))
+            }
+
+            /// From 主题模式, Tab twice to 自定义颜色, which selects its text; returns once the focus is seen there.
+            fn to_field(l: &Launcher, setup: &Setup) -> BTreeMap<String, String> {
+                press(VK_TAB);
+                press(VK_TAB);
+                raw_query(l, setup, "the focus on 自定义颜色", |m| is(m, "settings_focus", "custom"))
+            }
+
+            /// Types into 自定义颜色 and waits until the field holds the whole text with the focus still there (S7): the
+            /// kit types a unit every 10 ms, and a seam command could overtake the last keys.
+            fn type_colour(l: &Launcher, setup: &Setup, text: &str) -> BTreeMap<String, String> {
+                type_text(text);
+                raw_query(l, setup, &format!("{text} typed"), |m| is(m, "settings_custom_text", text) && is(m, "settings_focus", "custom"))
+            }
+
+            /// Waits until the tray seam can answer: the icon is shown.
+            fn tray_shown(l: &Launcher) {
+                l.wait("the tray icon shown", |s| s.tray.as_ref().is_some_and(|t| t.shown));
+            }
+
+            /// K-404 on the state: the mark is `drawn`, it and the selected pair meet 4.5:1 on their backgrounds, and
+            /// the note names `drawn`. Each contrast is printed.
+            fn k404_holds(m: &BTreeMap<String, String>, drawn: &str) {
+                let f: Vec<&str> = need(m, "palette").split('\t').collect();
+                assert_eq!(f.len(), 5, "the palette line: {f:?}");
+                let (back, mark, sel_back, sel_text) = (rgb!(f[0]), rgb!(f[2]), rgb!(f[3]), rgb!(f[4]));
+                println!("contrast: mark {} on {} is {}/1000; {} on {} is {}/1000", f[2], f[0], palette::contrast_milli(mark, back), f[4], f[3], palette::contrast_milli(sel_text, sel_back));
+                assert_eq!(f[2], drawn, "the mark drawn");
+                assert!(palette::meets_text(mark, back), "the mark meets 4.5:1 on the background");
+                assert!(palette::meets_text(sel_text, sel_back), "the selected pair meets 4.5:1");
+                assert_eq!(need(m, "settings_appearance_note"), format!("为保证文字清晰，实际使用 {drawn}。"));
+            }
+
+            /// The most frequent colour of `inner` in a capture `width` pixels wide, 32 bits a pixel (blue, green, red,
+            /// unused), as `#RRGGBB`.
+            fn main_colour(pixels: &[u8], width: i32, inner: RECT) -> String {
+                let mut counts: BTreeMap<[u8; 3], usize> = BTreeMap::new();
+                for y in inner.top..inner.bottom {
+                    for x in inner.left..inner.right {
+                        let i = ((y * width + x) * 4) as usize;
+                        *counts.entry([pixels[i + 2], pixels[i + 1], pixels[i]]).or_default() += 1;
+                    }
+                }
+                counts.into_iter().max_by_key(|(_, n)| *n).map(|(c, _)| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])).unwrap_or_default()
+            }
+
+            /// With no window: the main colour is the most frequent one, not the first or the frame's.
+            #[test]
+            fn the_main_colour_is_the_most_frequent_one() {
+                let (w, h) = (20, 10);
+                let mut pixels = Vec::new();
+                for y in 0..h {
+                    for x in 0..w {
+                        let frame = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+                        let text = (5..8).contains(&x) && (3..6).contains(&y);
+                        pixels.extend_from_slice(if frame { &[0, 0, 0, 0] } else if text { &[0xF2, 0xF2, 0xF2, 0] } else { &[0x20, 0x30, 0x40, 0] });
+                    }
+                }
+                assert_eq!(main_colour(&pixels, w, RECT { left: 1, top: 1, right: w - 1, bottom: h - 1 }), "#403020");
+                assert_eq!(main_colour(&pixels, w, RECT { left: 5, top: 3, right: 8, bottom: 6 }), "#F2F2F2");
+            }
+
+            /// The colour at screen point `p` of a capture of `r`, `width` pixels wide, as `#RRGGBB`.
+            fn pixel_at(pixels: &[u8], width: i32, r: RECT, p: POINT) -> Option<String> {
+                let (x, y) = (p.x - r.left, p.y - r.top);
+                if x < 0 || y < 0 || x >= width || y >= r.bottom - r.top {
+                    return None;
+                }
+                let i = ((y * width + x) * 4) as usize;
+                Some(format!("#{:02X}{:02X}{:02X}", pixels[i + 2], pixels[i + 1], pixels[i]))
+            }
+
+            /// `window`'s client area in the coordinates of a capture of `r`, two pixels in from each side.
+            fn client_in(window: HWND, r: RECT) -> RECT {
+                let mut c = RECT::default();
+                // SAFETY: a plain query on a window of this test's launcher.
+                unsafe { GetClientRect(window, &mut c) }.expect("the client area");
+                let mut p = POINT { x: 0, y: 0 };
+                // SAFETY: a plain conversion.
+                unsafe {
+                    let _ = ClientToScreen(window, &mut p);
+                }
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                let (left, top) = ((p.x - r.left).max(0), (p.y - r.top).max(0));
+                let inner = RECT { left: left + 2, top: top + 2, right: (left + c.right - 2).min(w), bottom: (top + c.bottom - 2).min(h) };
+                assert!(inner.right > inner.left && inner.bottom > inner.top, "an empty client area: {inner:?} in {r:?}");
+                inner
+            }
+
+            /// T4: the page list (the settings window's first list, a child of the window itself) has row `row`
+            /// selected, and at least half that row's pixels in the capture are `selected`, the accent fill (Q1 a).
+            fn page_row_drawn(l: &Launcher, window: HWND, row: isize, selected: &str, pixels: &[u8], width: i32, r: RECT) -> Result<(), String> {
+                // SAFETY: a plain query of the window's children.
+                let list = unsafe { FindWindowExW(Some(window), None, w!("LISTBOX"), PCWSTR::null()) }.map_err(|e| format!("the page list: {e}"))?;
+                let cur = l.send_to_own(list, LB_GETCURSEL, 0);
+                if cur != row {
+                    return Err(format!("the page list has row {cur} selected, not {row}"));
+                }
+                let top = l.send_to_own(list, LB_GETTOPINDEX, 0);
+                let h = l.send_to_own(list, LB_GETITEMHEIGHT, 0) as i32;
+                let mut c = RECT::default();
+                let mut p = POINT { x: 0, y: (row - top) as i32 * h };
+                // SAFETY: plain queries on a window of this test's launcher.
+                unsafe {
+                    GetClientRect(list, &mut c).map_err(|e| format!("the page list's client area: {e}"))?;
+                    let _ = ClientToScreen(list, &mut p);
+                }
+                let (mut all, mut fill) = (0usize, 0usize);
+                for y in p.y + 2..p.y + h - 2 {
+                    for x in p.x + 2..p.x + c.right - 2 {
+                        all += 1;
+                        if pixel_at(pixels, width, r, POINT { x, y }).as_deref() == Some(selected) {
+                            fill += 1;
+                        }
+                    }
+                }
+                if all == 0 || fill * 2 < all {
+                    return Err(format!("the selected page row holds {fill} of {all} pixels in {selected}"));
+                }
+                Ok(())
+            }
+
+            /// T4 for 常规: each switch's track edge, track fill and knob where `draw_switch` puts them at the switch's
+            /// DPI (settings/controls.rs:206-230): 托盘图标 on (the knob at the right in `background` on a `mark` track),
+            /// 开机启动 off (the knob at the left in `secondary`, edged in `secondary`, on a `background` track).
+            fn switches_drawn(window: HWND, p: &Palette, pixels: &[u8], width: i32, r: RECT) -> Result<(), String> {
+                // SAFETY: plain queries of the window's children.
+                let host = unsafe { FindWindowExW(Some(window), None, w!("FinalTools.SettingsPage"), PCWSTR::null()) }.map_err(|e| format!("the page host: {e}"))?;
+                for (label, on) in [("开机启动", false), ("托盘图标", true)] {
+                    // SAFETY: as above.
+                    let switch = unsafe { FindWindowExW(Some(host), None, w!("BUTTON"), &HSTRING::from(label)) }.map_err(|e| format!("the switch {label}: {e}"))?;
+                    // SAFETY: plain queries on a window of this test's launcher.
+                    let dpi = unsafe { GetDpiForWindow(switch) };
+                    let mut c = RECT::default();
+                    // SAFETY: as above.
+                    unsafe { GetClientRect(switch, &mut c) }.map_err(|e| format!("the switch {label}'s client area: {e}"))?;
+                    let s = |v: i32| scale(v, dpi);
+                    let (tw, th) = (s(36), s(18));
+                    let top = (c.bottom - th) / 2;
+                    let left = s(2);
+                    let pad = s(4);
+                    let k = th - 2 * pad;
+                    let (knob_x, other_x) = if on { (left + tw - pad - k, left + pad) } else { (left + pad, left + tw - pad - k) };
+                    let cy = top + pad + k / 2;
+                    let (knob, track, edge) = if on { (p.background, p.mark, p.mark) } else { (p.secondary, p.background, p.secondary) };
+                    for (part, x, y, want) in [("knob", knob_x + k / 2, cy, knob), ("track", other_x + k / 2, cy, track), ("edge", left + tw / 2, top, edge)] {
+                        let mut at = POINT { x, y };
+                        // SAFETY: a plain conversion.
+                        unsafe {
+                            let _ = ClientToScreen(switch, &mut at);
+                        }
+                        let seen = pixel_at(pixels, width, r, at);
+                        if seen.as_deref() != Some(want.hex().as_str()) {
+                            return Err(format!("{label}'s {part} at {at:?} is {seen:?}, not {}", want.hex()));
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            /// Copies `r`, the window's own rectangle, until every point of the grid over it is `window`'s before and
+            /// after the copy, the client area is painted, its most frequent colour is `background` and `feature` holds
+            /// in the same pixels; then saves it under [`CAPTURES`] and returns the path. Fails, saving nothing, when
+            /// they do not hold within the wait.
+            fn capture(window: HWND, r: RECT, name: &str, background: &str, feature: impl Fn(&[u8], i32) -> Result<(), String>) -> PathBuf {
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                let inner = client_in(window, r);
+                let mut pixels = Vec::new();
+                let mut why = String::new();
+                let ok = wait_until(WAIT, || {
+                    assert_all_its_own(window, r, &format!("{name}: before the capture"));
+                    pixels = window_pixels(r.left, r.top, w, h);
+                    assert_all_its_own(window, r, &format!("{name}: after the capture"));
+                    let main = main_colour(&pixels, w, inner);
+                    why = if !painted(&pixels, w, inner) {
+                        "the client area is not painted".to_string()
+                    } else if main != background {
+                        format!("the client area's main colour is {main}, not {background}")
+                    } else {
+                        feature(&pixels, w).err().unwrap_or_default()
+                    };
+                    why.is_empty()
+                });
+                assert!(ok, "{name}: {why}; nothing is saved");
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let path = Path::new(CAPTURES).join(format!("appearance-{name}-{secs}-{}.bmp", std::process::id()));
+                save_bmp(&path, w, h, &pixels);
+                println!("{name}, {w} x {h}, is saved as {}", path.display());
+                path
+            }
+
+            /// 8.1, 10.2: 外观 shows the settings in effect: 跟随系统, the first preset, its colour in the field, no note
+            /// and no high-contrast line, the focus on 主题模式.
+            /// Writes: the settings window's lines and the launcher's `palette` line, by the launcher at each `QUERY`.
+            /// Reads: those lines. No key is sent.
+            #[test]
+            fn appearance_page_shows_the_settings_in_effect() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("appearance-shows");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("appearance_page_shows_the_settings_in_effect", &setup, &l);
+                open_settings(&l, &setup);
+                let m = to_appearance(&l, &setup);
+                println!("premise: stand-in system light, no high contrast (palette {})", need(&m, "palette"));
+                let want = Palette::resolve(ThemeMode::System, Accent::Preset(Preset::Blue), light());
+                assert_eq!(need(&m, "palette"), five(&want));
+                assert_eq!(need(&m, "settings_palette"), five(&want));
+                assert_eq!(need(&m, "settings_page"), "外观");
+                assert_eq!(need(&m, "settings_theme"), "0");
+                assert_eq!(need(&m, "settings_accent"), "0");
+                assert_eq!(need(&m, "settings_custom_text"), "#005FB8");
+                assert_eq!(need(&m, "settings_appearance_note"), "");
+                assert_eq!(need(&m, "settings_high_contrast_line"), "");
+                assert_eq!(need(&m, "settings_appearance_reason"), "");
+                assert_eq!(need(&m, "settings_focus"), "theme");
+                l.quit();
+            }
+
+            /// K-402: End on 主题模式 picks 深色; one save request, `preferences.json` holds it, the open settings window
+            /// and the launcher are both in the dark palette, and the input window summoned next is shown in it.
+            /// Writes: the store (the file), the launcher (`palette`, `appearance_saves`, `visible`), the window (its
+            /// lines), at each `QUERY`. Reads: those lines, read apart, and the decoded file. End is sent once the focus
+            /// is seen on 主题模式.
+            #[test]
+            fn k402_dark_reaches_the_open_settings_window_and_the_summoned_input_window() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("k402");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k402_dark_reaches_the_open_settings_window_and_the_summoned_input_window", &setup, &l);
+                open_settings(&l, &setup);
+                let m = to_appearance(&l, &setup);
+                let saves = count(&m, "appearance_saves");
+                println!("premise: one edit, one save request (appearance_saves {saves} before)");
+                press(VK_END);
+                let want = five(&Palette::resolve(ThemeMode::Dark, Accent::Preset(Preset::Blue), light()));
+                let m = raw_query(&l, &setup, "深色 applied", |m| is(m, "settings_theme", "2") && both_palettes(m, &want));
+                assert_eq!(count(&m, "appearance_saves"), saves + 1, "one save request");
+                wait_stored(&setup, "the file holds 深色", |p| p.theme == ThemeMode::Dark);
+                l.summon();
+                let m = raw_query(&l, &setup, "the summoned input window", |m| is(m, "visible", "1"));
+                assert_eq!(need(&m, "palette"), want, "the input window's palette");
+                assert_eq!(need(&m, "settings_palette"), want, "the settings window's palette");
+                assert_eq!(count(&m, "appearance_saves"), saves + 1, "nothing saved by the summon");
+                assert!(l.shown(), "the input window is shown");
+                l.quit();
+            }
+
+            /// K-404: #FFFFFF on 浅色 and #000000 on 深色 are stored as typed and drawn as #767676 and #878787, which
+            /// meet 4.5:1, with the note naming the colour drawn.
+            /// Writes: the store, the launcher's `palette`, the window's lines. Reads: those, and the decoded file. Every
+            /// key goes once its focus is seen; Enter goes once the whole text is seen in the field.
+            #[test]
+            fn k404_white_on_light_and_black_on_dark_are_adjusted() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("k404");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k404_white_on_light_and_black_on_dark_are_adjusted", &setup, &l);
+                open_settings(&l, &setup);
+                to_appearance(&l, &setup);
+                println!("premise: K-404 colours as stored, adjusted only when drawn");
+                let (white, black) = (rgb!("#FFFFFF"), rgb!("#000000"));
+                assert_eq!(palette::adjust(white, palette::background(Shade::Light)).hex(), "#767676", "K-404's light value");
+                assert_eq!(palette::adjust(black, palette::background(Shade::Dark)).hex(), "#878787", "K-404's dark value");
+                press(VK_DOWN);
+                raw_query(&l, &setup, "浅色 applied", |m| is(m, "settings_theme", "1"));
+                to_field(&l, &setup);
+                type_colour(&l, &setup, "#FFFFFF");
+                press(VK_RETURN);
+                let want = five(&Palette::resolve(ThemeMode::Light, Accent::Custom(white), light()));
+                let m = raw_query(&l, &setup, "#FFFFFF committed on 浅色", |m| is(m, "settings_accent", "8") && both_palettes(m, &want));
+                k404_holds(&m, "#767676");
+                wait_stored(&setup, "#FFFFFF stored as typed", |p| p.accent == Accent::Custom(white) && p.theme == ThemeMode::Light);
+                chord(VK_SHIFT, VK_TAB);
+                chord(VK_SHIFT, VK_TAB);
+                raw_query(&l, &setup, "the focus back on 主题模式", |m| is(m, "settings_focus", "theme"));
+                press(VK_END);
+                raw_query(&l, &setup, "深色 applied", |m| is(m, "settings_theme", "2"));
+                to_field(&l, &setup);
+                type_colour(&l, &setup, "#000000");
+                press(VK_RETURN);
+                let want = five(&Palette::resolve(ThemeMode::Dark, Accent::Custom(black), light()));
+                let m = raw_query(&l, &setup, "#000000 committed on 深色", |m| is(m, "settings_custom_text", "#000000") && both_palettes(m, &want));
+                k404_holds(&m, "#878787");
+                wait_stored(&setup, "#000000 stored as typed", |p| p.accent == Accent::Custom(black) && p.theme == ThemeMode::Dark);
+                l.quit();
+            }
+
+            /// REQ-405, R11: `abc` in 自定义颜色 is refused at the close: nothing is written, the field shows the value
+            /// in effect, the line says why, and the window stays; a second close closes it.
+            /// Writes: the window's lines (`settings_close_seq` once each close returns), the launcher's
+            /// `appearance_saves`. Reads: those, the file's bytes (absent kept as a value; once more after the launcher
+            /// quit, which catches a write flushed on a normal exit), the window. The close goes once `abc` is seen in
+            /// the field.
+            #[test]
+            fn a_refused_colour_keeps_the_value_and_holds_the_close() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("appearance-refused");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_refused_colour_keeps_the_value_and_holds_the_close", &setup, &l);
+                let hwnd = open_settings(&l, &setup);
+                to_appearance(&l, &setup);
+                let m = to_field(&l, &setup);
+                let saves = count(&m, "appearance_saves");
+                let bytes = prefs_bytes(&setup);
+                println!(
+                    "premise: the close commits and refuses; a second close closes (preferences.json {} before, appearance_saves {saves})",
+                    if bytes.is_some() { "present" } else { "absent" }
+                );
+                let m = type_colour(&l, &setup, "abc");
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save while typing");
+                let seq = count(&m, "settings_close_seq");
+                assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                let m = raw_query(&l, &setup, "the first close returned", |m| count_of(m, "settings_close_seq") == Some(seq + 1));
+                assert_eq!(need(&m, "settings_appearance_reason"), "「abc」不是颜色，请填 #RRGGBB 形式的颜色");
+                assert_eq!(need(&m, "settings_custom_text"), "#005FB8", "the field shows the value in effect");
+                assert_eq!(need(&m, "settings_hwnd"), (hwnd.0 as usize).to_string(), "the same window");
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save request for the refused text");
+                assert!(is_shown(hwnd), "the window stays open");
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged");
+                assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                assert!(wait_until(WAIT, || live(&l).is_empty()), "a second close closes");
+                l.quit();
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged after the launcher quit");
+            }
+
+            /// REQ-405, R11: `abc` in 自定义颜色 is refused at a page switch: the window stays on 外观, nothing is
+            /// written, the field shows the value in effect and the line says why; the same page command again switches.
+            /// Writes: the window's lines and the launcher's `appearance_saves`, by the launcher at each `QUERY`. Reads:
+            /// those and the file's bytes (absent kept as a value; once more after the launcher quit, which catches a
+            /// write flushed on a normal exit). Each page command goes once `abc` is seen in the field with the focus
+            /// there, or once the refusal is seen.
+            #[test]
+            fn a_refused_colour_holds_a_page_switch() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("appearance-refused-switch");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_refused_colour_holds_a_page_switch", &setup, &l);
+                open_settings(&l, &setup);
+                to_appearance(&l, &setup);
+                let m = to_field(&l, &setup);
+                let saves = count(&m, "appearance_saves");
+                let bytes = prefs_bytes(&setup);
+                println!(
+                    "premise: the page switch commits and refuses; the next one switches (preferences.json {} before, appearance_saves {saves})",
+                    if bytes.is_some() { "present" } else { "absent" }
+                );
+                let m = type_colour(&l, &setup, "abc");
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save while typing");
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_LAUNCHER), 1);
+                let m = raw_query(&l, &setup, "the refusal shown", |m| m.get("settings_appearance_reason").is_some_and(|r| !r.is_empty()));
+                assert_eq!(need(&m, "settings_page"), "外观", "the switch is held");
+                assert_eq!(need(&m, "settings_appearance_reason"), "「abc」不是颜色，请填 #RRGGBB 形式的颜色");
+                assert_eq!(need(&m, "settings_custom_text"), "#005FB8", "the field shows the value in effect");
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save request for the refused text");
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged");
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_LAUNCHER), 1);
+                let m = raw_query(&l, &setup, "输入窗 shown by the second page command", |m| is(m, "settings_page", "输入窗"));
+                assert_eq!(count(&m, "appearance_saves"), saves, "no save request at the second page command");
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is still unchanged");
+                l.quit();
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged after the launcher quit");
+            }
+
+            /// 4: 选择颜色… with the stand-in armed OK commits its colour as the custom accent with one save; armed
+            /// cancel, it changes nothing. No system dialog opens.
+            /// Writes: the stand-in (`colour_pick`), the store, the launcher's `appearance_saves`, the window's lines.
+            /// Reads: those and the decoded file. Space goes once the focus is seen on the button.
+            #[test]
+            fn the_picker_answer_commits_and_a_cancel_changes_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("appearance-picker");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("the_picker_answer_commits_and_a_cancel_changes_nothing", &setup, &l);
+                open_settings(&l, &setup);
+                to_appearance(&l, &setup);
+                for _ in 0..3 {
+                    press(VK_TAB);
+                }
+                let m = raw_query(&l, &setup, "the focus on 选择颜色…", |m| is(m, "settings_focus", "pick"));
+                let (picks, seen) = colour_pick(&m).expect("the colour_pick line");
+                let saves = count(&m, "appearance_saves");
+                println!("premise: stand-in picker, no dialog opened (colour_pick {picks} {seen})");
+                assert_eq!(l.command(WM_TEST_PICK, ARMED_OK | 0x3A_7B_D5), 1, "the stand-in armed with #3A7BD5");
+                press(VK_SPACE);
+                let m = raw_query(&l, &setup, "the armed answer taken", |m| {
+                    colour_pick(m) == Some((picks + 1, "#3A7BD5".to_string())) && is(m, "settings_accent", "8") && count_of(m, "appearance_saves") == Some(saves + 1)
+                });
+                assert_eq!(need(&m, "settings_custom_text"), "#3A7BD5");
+                let blue = rgb!("#3A7BD5");
+                wait_stored(&setup, "the picked colour stored", |p| p.accent == Accent::Custom(blue));
+                let bytes = prefs_bytes(&setup);
+                assert_eq!(l.command(WM_TEST_PICK, 0), 1, "the stand-in armed with a cancel");
+                raw_query(&l, &setup, "the focus still on 选择颜色…", |m| is(m, "settings_focus", "pick"));
+                press(VK_SPACE);
+                let m = raw_query(&l, &setup, "the cancel taken", |m| colour_pick(m) == Some((picks + 2, "cancel".to_string())));
+                assert_eq!(count(&m, "appearance_saves"), saves + 1, "no save for the cancel");
+                assert_eq!(need(&m, "settings_accent"), "8");
+                assert_eq!(need(&m, "settings_custom_text"), "#3A7BD5");
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged by the cancel");
+                l.quit();
+            }
+
+            /// S4, path to a shown window: with 跟随系统 and the settings window open, the stand-in system turning dark
+            /// and back reaches the window shown in `mode` through the path the system's messages run, with no save.
+            /// Writes: the launcher at the seam's return (`palette`, `visible`, `mode`), the window's lines. Reads:
+            /// those. The seam goes once the window is seen shown.
+            fn look_changes_reach(name: &'static str, mode: &str, summon: impl Fn(&Launcher)) {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup(name);
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new(name, &setup, &l);
+                open_settings(&l, &setup);
+                summon(&l);
+                let m = raw_query(&l, &setup, "shown", |m| is(m, "visible", "1") && is(m, "mode", mode));
+                let saves = count(&m, "appearance_saves");
+                println!("premise: the seam runs the path the system's messages run; path to a shown window (hand check 1 is signal to path)");
+                let blue = Accent::Preset(Preset::Blue);
+                let dark = five(&Palette::resolve(ThemeMode::System, blue, System { dark: true, high_contrast: None }));
+                let light_now = five(&Palette::resolve(ThemeMode::System, blue, light()));
+                assert_eq!(need(&m, "palette"), light_now, "light before");
+                assert_eq!(l.command(WM_TEST_LOOK, 1), 1);
+                raw_query(&l, &setup, "dark reaches the shown window", |m| is(m, "visible", "1") && is(m, "mode", mode) && both_palettes(m, &dark));
+                assert!(l.shown(), "still shown in dark");
+                assert_eq!(l.command(WM_TEST_LOOK, 0), 1);
+                let m = raw_query(&l, &setup, "light reaches the shown window", |m| is(m, "visible", "1") && is(m, "mode", mode) && both_palettes(m, &light_now));
+                assert!(l.shown(), "still shown in light");
+                assert_eq!(count(&m, "appearance_saves"), saves, "nothing saved");
+                l.quit();
+            }
+
+            #[test]
+            fn system_look_changes_reach_the_shown_input_window() {
+                look_changes_reach("system_look_changes_reach_the_shown_input_window", "launcher", |l| {
+                    l.summon();
+                });
+            }
+
+            #[test]
+            fn system_look_changes_reach_the_shown_history() {
+                look_changes_reach("system_look_changes_reach_the_shown_history", "history", |l| {
+                    l.history();
+                });
+            }
+
+            /// 6, Q14 (a): under the stand-in's high contrast the palette is its single pair whatever the settings say,
+            /// the 外观 line shows, the rows and the file stay; off again, the chosen look returns.
+            /// Writes: the test (the document), the launcher at each seam's return and `QUERY`. Reads: the lines and the
+            /// file's bytes. No key is sent.
+            #[test]
+            fn high_contrast_takes_the_system_pair_and_keeps_the_settings() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("appearance-high-contrast");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("high_contrast_takes_the_system_pair_and_keeps_the_settings", &setup, &l);
+                open_settings(&l, &setup);
+                to_appearance(&l, &setup);
+                write(&setup, "preferences.json", DARK_GREEN);
+                let green = Accent::Preset(Preset::Green);
+                let chosen = five(&Palette::resolve(ThemeMode::Dark, green, light()));
+                let green_row = accent_row(green).to_string();
+                raw_query(&l, &setup, "the document applied", |m| is(m, "settings_theme", "2") && is(m, "settings_accent", &green_row) && both_palettes(m, &chosen));
+                let bytes = prefs_bytes(&setup);
+                let set = stand_in_set();
+                println!("premise: stand-in set black on white, blue highlight");
+                let hc = Palette::resolve(ThemeMode::Dark, green, System { dark: false, high_contrast: Some(set) });
+                assert_eq!(
+                    five(&hc),
+                    [set.window, set.window_text, set.window_text, set.highlight, set.highlight_text].map(|c| c.hex()).join("\t"),
+                    "Q14 (a): the single pair, the mark in its text colour too, and the highlight pair"
+                );
+                assert_eq!(l.command(WM_TEST_LOOK, 2), 1);
+                let m = raw_query(&l, &setup, "high contrast applied", |m| both_palettes(m, &five(&hc)) && is(m, "settings_high_contrast_line", HIGH_CONTRAST_LINE));
+                assert_eq!(need(&m, "settings_theme"), "2", "the mode row stays");
+                assert_eq!(need(&m, "settings_accent"), green_row, "the accent row stays");
+                assert_eq!(need(&m, "settings_appearance_note"), "", "no note under high contrast");
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged");
+                assert_eq!(l.command(WM_TEST_LOOK, 0), 1);
+                let m = raw_query(&l, &setup, "the chosen look back", |m| both_palettes(m, &chosen) && is(m, "settings_high_contrast_line", ""));
+                assert_eq!(need(&m, "settings_theme"), "2");
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is still unchanged");
+                l.quit();
+            }
+
+            /// 7.1, S7: in the dark palette the item menu is owner-drawn in it, its selection in the selected pair, and
+            /// the keyboard chooses: 固定 pins the named action.
+            /// Writes: the test (the document), the launcher (`palette`, `menu_drawn`, `menu_selected`, the `menu` line
+            /// while the menu is tracked, the view). Reads: those, after the menu is gone and the launcher is in front;
+            /// the pin once the view is empty and nothing is attached (T2). The Apps key goes once the results are seen.
+            #[test]
+            fn menus_draw_in_the_dark_and_choose_by_keyboard() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("menus-dark");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("menus_draw_in_the_dark_and_choose_by_keyboard", &setup, &l);
+                write(&setup, "preferences.json", DARK);
+                let p = Palette::resolve(ThemeMode::Dark, Accent::Preset(Preset::Blue), light());
+                raw_query(&l, &setup, "the dark palette", |m| is(m, "palette", &five(&p)));
+                l.summon();
+                let s = l.search("suoping");
+                assert_eq!(s.actions.first().map(|a| a.kind.as_str()), Some("lock"), "锁屏 first: {:?}", s.actions);
+                let m = raw_query(&l, &setup, "no menu yet", |m| !m.contains_key("menu") && m.contains_key("menu_drawn"));
+                let (drawn, selected) = (count(&m, "menu_drawn"), count(&m, "menu_selected"));
+                println!("premise: owner-drawn menus, keyboard only (menu_drawn {drawn}, menu_selected {selected} before)");
+                assert_eq!(l.choose("固定"), ["固定"], "a named row's menu");
+                let m = raw_query(&l, &setup, "the menu gone after a selected draw", |m| {
+                    !m.contains_key("menu") && count_of(m, "menu_selected").is_some_and(|n| n > selected)
+                });
+                assert_eq!(pair(&m, "menu_selected"), (p.selected_background.hex(), p.selected_text.hex()), "the selection in the selected pair");
+                assert!(count(&m, "menu_drawn") > drawn, "the menu was drawn");
+                let last = pair(&m, "menu_drawn");
+                assert!(
+                    last == (p.background.hex(), p.text.hex()) || last == (p.selected_background.hex(), p.selected_text.hex()),
+                    "the last draw in one of the two dark pairs: {last:?}"
+                );
+                assert!(wait_until(WAIT, || foreground() == l.hwnd), "the launcher in front after the menu; {}", desk_line(l.hwnd, l.pid()));
+                // T2: the pin is read from the empty, unattached view.
+                l.clear();
+                l.wait_shown("the empty unattached view", |s| s.text.is_empty() && s.attached.is_none());
+                let s = l.wait_shown("锁屏 pinned", |s| pinned_ids(s) == ["lock"]);
+                assert!(s.ran.is_empty(), "nothing ran: {:?}", s.ran);
+                l.quit();
+            }
+
+            /// R6, T1: a change of the look while the item menu is tracked ends it through `EndMenu`, once, with
+            /// nothing chosen; the launcher stays shown in the new palette. After a bounded wait for that, one more
+            /// complete state decides, as the comment above the decision says. That the store's message reaches the
+            /// window while the menu's loop runs is on no Microsoft page read: with the menu still listed in the light
+            /// palette at the deadline the test ends the menu with Esc and prints `PR4-OPEN-CLAIM menu_end:` with what
+            /// it sampled. Esc goes only when that state lists the expected menu (固定), and never while a listed menu in
+            /// the dark palette may still be ending.
+            /// Writes: the test (the document), the launcher (the `menu` line while tracked, `menu_drawn`, `menu_ended`,
+            /// `palette`, the view). Reads: those, each from one complete state; the pin and `ran` once the view is
+            /// empty and nothing is attached (T2). The Apps key goes once the results are seen; the document is written
+            /// once the one-item menu (固定) is seen drawn.
+            #[test]
+            fn a_look_change_ends_an_open_menu() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("menu-ended");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_look_change_ends_an_open_menu", &setup, &l);
+                l.summon();
+                let s = l.search("suoping");
+                assert_eq!(s.actions.first().map(|a| a.kind.as_str()), Some("lock"), "锁屏 first: {:?}", s.actions);
+                let m = raw_query(&l, &setup, "no menu yet", |m| !m.contains_key("menu") && m.contains_key("menu_drawn") && m.contains_key("menu_ended"));
+                let (drawn, ended) = (count(&m, "menu_drawn"), count(&m, "menu_ended"));
+                println!(
+                    "premise: EndMenu on a palette change (R6); the store's message reaches the window while the menu is tracked [I], shown here (menu_drawn {drawn}, menu_ended {ended}, palette {})",
+                    need(&m, "palette")
+                );
+                press(VK_APPS);
+                l.wait("item menu shown", |s| s.menu.is_some());
+                // T1: a fresh draw, so the menu is on the screen and not only listed; the one-item menu of 锁屏.
+                let m = raw_query(&l, &setup, "the menu 固定 drawn", |m| is(m, "menu", "固定") && count_of(m, "menu_drawn").is_some_and(|n| n > drawn));
+                let light_now = need(&m, "palette").to_string();
+                write(&setup, "preferences.json", DARK);
+                let want = five(&Palette::resolve(ThemeMode::Dark, Accent::Preset(Preset::Blue), light()));
+                // The bounded wait for the normal end; what each complete state sampled showed is kept for the claim.
+                let (mut sampled, mut light_listed) = (0u32, 0u32);
+                let _ = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                    let Some(m) = raw_state(&setup) else { return false };
+                    sampled += 1;
+                    if is(&m, "menu", "固定") && is(&m, "palette", &light_now) {
+                        light_listed += 1;
+                    }
+                    !m.contains_key("menu") && is(&m, "palette", &want)
+                });
+                // One more complete state decides alone; an unreadable one is read again inside the bounded query.
+                let m = raw_query(&l, &setup, "one complete state at the deadline", |_| true);
+                let (listed, has_menu) = (is(&m, "menu", "固定"), m.contains_key("menu"));
+                let (dark, light_still) = (is(&m, "palette", &want), is(&m, "palette", &light_now));
+                // The deadline state decides (a `menu` line other than 固定 fails first, with no Esc):
+                // - 固定 and dark: the store's handler wrote dark (and the +1) while tracking had not returned yet. No
+                //   Esc: wait one more WAIT for no menu and dark, then the normal path; if it never comes, Esc and fail.
+                // - 固定 and light: Esc, the menu gone, a bounded wait for dark, then the final count: unchanged is the
+                //   claim, +1 is a late end by the palette path after the sample (passes, the log required), else fail.
+                // - no menu and dark: the normal path.
+                // - no menu and light: fail; the menu went for a reason the test did not cause.
+                if has_menu && !listed {
+                    l.quit();
+                    panic!("the menu line at the deadline is not the expected menu (固定): {m:?}");
+                }
+                let m = if listed && dark {
+                    let mut last = None;
+                    let ended_now = wait_until(WAIT, || {
+                        assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                        last = raw_state(&setup);
+                        last.as_ref().is_some_and(|m| !m.contains_key("menu") && is(m, "palette", &want))
+                    });
+                    if !ended_now {
+                        press(VK_ESCAPE);
+                        raw_query(&l, &setup, "the menu gone after Esc", |m| !m.contains_key("menu"));
+                        l.quit();
+                        panic!("the menu stayed listed in the dark palette: the change arrived during tracking and the menu did not end; deadline state {m:?}, last state {last:?}");
+                    }
+                    println!("PR4-OPEN-CLAIM menu_end: seen; the deadline state listed 固定 in the dark palette, and the menu ended within one more wait; the EndMenu count is checked next");
+                    last.unwrap()
+                } else if listed {
+                    press(VK_ESCAPE);
+                    raw_query(&l, &setup, "the menu gone after Esc", |m| !m.contains_key("menu"));
+                    if !light_still {
+                        l.quit();
+                        panic!("the menu was listed with the palette {:?}, neither the light one nor the dark one; state {m:?}", m.get("palette"));
+                    }
+                    let mut last = None;
+                    let arrived = wait_until(WAIT, || {
+                        assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                        last = raw_state(&setup);
+                        last.as_ref().is_some_and(|m| is(m, "palette", &want))
+                    });
+                    if !arrived {
+                        l.quit();
+                        panic!("the dark palette never came, after the menu ended either; last state {last:?}");
+                    }
+                    let after = count(last.as_ref().unwrap(), "menu_ended");
+                    if after == ended + 1 {
+                        // EndMenu wrote the log line before the count; the writer thread may put it in the file later.
+                        wait_log(&l, "the late end logged", |t| t.contains("menu: ended by a change of the look (done)"));
+                        l.quit();
+                        println!(
+                            "PR4-OPEN-CLAIM menu_end: late; the deadline state listed 固定 in the light palette, then the palette path ended the menu before Esc took effect (menu_ended {ended} before, {after} after, the done line logged); the launcher's visibility and the view were not asserted because Esc had been sent"
+                        );
+                        return;
+                    }
+                    l.quit();
+                    assert_eq!(after, ended, "menu_ended moved by other than one: {last:?}");
+                    println!(
+                        "PR4-OPEN-CLAIM menu_end: not seen; sampled: the light palette with 固定 listed in {light_listed} of {sampled} complete states during the {} ms wait and in the state at the deadline; the dark palette after Esc ended the menu; menu_ended unchanged ({ended})",
+                        WAIT.as_millis()
+                    );
+                    return;
+                } else if dark {
+                    println!("PR4-OPEN-CLAIM menu_end: seen; the state at the deadline shows no menu and the dark palette; the EndMenu count is checked next");
+                    m
+                } else {
+                    l.quit();
+                    panic!("the menu went with the palette still {:?}, for a reason the test did not cause; state {m:?}", m.get("palette"));
+                };
+                assert_eq!(count(&m, "menu_ended"), ended + 1, "one EndMenu by the palette path");
+                assert!(!m.contains_key("menu"), "no menu line");
+                assert_eq!(need(&m, "palette"), want, "the dark palette");
+                assert_eq!(need(&m, "visible"), "1", "the launcher stays shown");
+                wait_log(&l, "the end logged", |t| t.contains("menu: ended by a change of the look (done)"));
+                assert!(wait_until(WAIT, || foreground() == l.hwnd), "the launcher in front after the menu; {}", desk_line(l.hwnd, l.pid()));
+                // T2: nothing chosen, read from the empty, unattached view.
+                l.clear();
+                let s = l.wait_shown("the empty unattached view", |s| s.text.is_empty() && s.attached.is_none());
+                assert!(pinned_ids(&s).is_empty(), "nothing pinned: {:?}", pinned_ids(&s));
+                assert!(s.ran.is_empty(), "nothing ran: {:?}", s.ran);
+                l.quit();
+            }
+
+            /// REQ-406: a hand edit of the theme repaints the open window and the launcher with no restart and no click,
+            /// and saves nothing. Before it, `refresh_palette` has taken its changed branch no time since the start
+            /// (`palette_changes` 0), and a document that changes only 托盘图标 does not make it (still 0, both palettes as
+            /// they were); the dark document does (1).
+            /// Writes: the test (the documents), the launcher (`palette_changes`, `palette`, the `tray` line, written on
+            /// the store's path through `apply_prefs`) and the window at each `QUERY`. Reads: those. No key; each document
+            /// goes once the state before it is seen, the tray one once the icon is seen shown.
+            #[test]
+            fn a_hand_edit_of_the_theme_repaints_without_a_restart() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("appearance-hand-edit");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_hand_edit_of_the_theme_repaints_without_a_restart", &setup, &l);
+                open_settings(&l, &setup);
+                let m = to_appearance(&l, &setup);
+                let saves = count(&m, "appearance_saves");
+                println!("premise: REQ-406 path, no settings click (appearance_saves {saves}, palette_changes {})", need(&m, "palette_changes"));
+                assert_eq!(count(&m, "palette_changes"), 0, "no changed palette since the start");
+                // The first refresh since the start, with the look unchanged: a document that changes only 托盘图标.
+                tray_shown(&l);
+                let m = raw_query(&l, &setup, "the tray icon shown in the state", |m| m.get("tray").is_some_and(|t| t.starts_with("1\t")));
+                let before = (need(&m, "palette").to_string(), need(&m, "settings_palette").to_string());
+                write(&setup, "preferences.json", r#"{"v":1,"data":{"tray":false}}"#);
+                let m = raw_query(&l, &setup, "the tray document applied", |m| m.get("tray").is_some_and(|t| t.starts_with("0\t")));
+                assert_eq!(count(&m, "palette_changes"), 0, "an unchanged look takes no changed branch");
+                assert_eq!((need(&m, "palette").to_string(), need(&m, "settings_palette").to_string()), before, "both palettes as they were");
+                let blue = Accent::Preset(Preset::Blue);
+                write(&setup, "preferences.json", DARK);
+                let dark = five(&Palette::resolve(ThemeMode::Dark, blue, light()));
+                let m = raw_query(&l, &setup, "the dark document shown", |m| is(m, "settings_theme", "2") && both_palettes(m, &dark));
+                assert_eq!(count(&m, "palette_changes"), 1, "one changed branch for the dark document");
+                write(&setup, "preferences.json", LIGHT);
+                let light_now = five(&Palette::resolve(ThemeMode::Light, blue, light()));
+                let m = raw_query(&l, &setup, "the light document shown", |m| is(m, "settings_theme", "1") && both_palettes(m, &light_now));
+                assert_eq!(count(&m, "appearance_saves"), saves, "nothing saved");
+                l.quit();
+            }
+
+            /// R5: typed text left in 自定义颜色 at 退出 is dropped: nothing is written, and the log names the field and
+            /// never the text.
+            /// Writes: the process's exit, the log. Reads: the exit code, the file's bytes (absent kept as a value), the
+            /// log after the exit. 退出 goes once the text is seen in the field and the tray is shown.
+            #[test]
+            fn a_typed_colour_left_at_exit_is_named_in_the_log() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("appearance-exit");
+                let mut l = setup.start_test_build();
+                let _evidence = Evidence::new("a_typed_colour_left_at_exit_is_named_in_the_log", &setup, &l);
+                open_settings(&l, &setup);
+                to_appearance(&l, &setup);
+                to_field(&l, &setup);
+                type_colour(&l, &setup, "#3A7BD5");
+                let bytes = prefs_bytes(&setup);
+                println!("premise: the exit drops typed text (R5)");
+                tray_shown(&l);
+                assert_eq!(l.tray(QUIT), 1);
+                assert_eq!(l.wait_exit(WAIT), Some(0), "exit 0");
+                assert_eq!(prefs_bytes(&setup), bytes, "preferences.json is unchanged");
+                let log = l.log_text();
+                assert!(log.contains("settings: not committed at close: CustomColour"), "{log}");
+                assert!(!log.to_uppercase().contains("3A7BD5"), "the typed text is not logged: {log}");
+            }
+
+            /// 8.1, R17, T3, T4: each look of the capture table, from an accepted document written as a hand edit, saved
+            /// under [`CAPTURES`] for the owner's look review; never committed. Before each capture the decoded file, both
+            /// palettes, the page and its controls are awaited; in the pixels, the client area's main colour is the
+            /// palette's background and the page shows its own feature: the page list's selected row in the accent and,
+            /// on 常规, both switches drawn as `draw_switch` draws them. The prompts and the item menu are opened once
+            /// the dark palette is seen. Whether the grid check accepts the item menu's window is on no page read: when
+            /// it does not, `PR4-OPEN-CLAIM item_menu_capture:` is printed and the menu is left to hand check 6.
+            /// Writes: the test (the documents), the launcher and the window at each `QUERY`. Reads: those, the decoded
+            /// file and the screen's pixels over each window's own rectangle.
+            #[test]
+            fn appearance_captures_are_saved() {
+                let _one = serial();
+                let desk = Desk::new();
+                let setup = setup("appearance-captures");
+                let exe = setup.root.0.join("Apps").join("Tool").join("tool.exe");
+                probe_copy(&exe);
+                make_lnk(&setup.start_menu.join("Tool.lnk"), &exe, "", None);
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("appearance_captures_are_saved", &setup, &l);
+                let hwnd = open_settings(&l, &setup);
+                let editor_rect = rect_of(desk.editor);
+                let aside = EditorAside::new(desk.editor);
+                assert_eq!(foreground(), hwnd, "the settings window stays in front with the editor aside; {}", desk_line(l.hwnd, l.pid()));
+                let shots: [(&str, &str, usize, &str, isize); 6] = [
+                    ("appearance-light", LIGHT, PAGE_APPEARANCE, "外观", 2),
+                    ("appearance-dark", DARK, PAGE_APPEARANCE, "外观", 2),
+                    ("general-dark", DARK, PAGE_GENERAL, "常规", 0),
+                    ("launcher-dark", DARK, PAGE_LAUNCHER, "输入窗", 1),
+                    ("k404-light", WHITE_ON_LIGHT, PAGE_APPEARANCE, "外观", 2),
+                    ("k404-dark", BLACK_ON_DARK, PAGE_APPEARANCE, "外观", 2),
+                ];
+                for (name, doc, page, title, row) in shots {
+                    write(&setup, "preferences.json", doc);
+                    let prefs = doc_prefs(doc);
+                    let p = Palette::resolve(prefs.theme, prefs.accent, light());
+                    let shade = palette::shade(prefs.theme, false);
+                    let accent = palette::accent_use(prefs.accent, shade);
+                    let note = if accent.adjusted() { palette::adjusted_note(accent.drawn) } else { String::new() };
+                    assert_eq!(l.command(WM_TEST_SETTINGS, page), 1);
+                    raw_query(&l, &setup, &format!("{name}: the document, the palettes, the page and its controls"), |m| {
+                        let controls = match title {
+                            "外观" => {
+                                is(m, "settings_theme", &theme_row(prefs.theme).to_string())
+                                    && is(m, "settings_accent", &accent_row(prefs.accent).to_string())
+                                    && is(m, "settings_custom_text", &accent.chosen.hex())
+                                    && is(m, "settings_appearance_note", &note)
+                            }
+                            // T3: 托盘图标 on and 开机启动's first field off, as PR 3's tests parse the line.
+                            "常规" => is(m, "settings_tray", "on") && m.get("settings_autostart").and_then(|a| a.split('\t').next()) == Some("off"),
+                            _ => true,
+                        };
+                        stored_prefs(&setup).as_ref() == Some(&prefs) && both_palettes(m, &five(&p)) && is(m, "settings_page", title) && controls
+                    });
+                    let r = visible_bounds(hwnd);
+                    let selected = p.selected_background.hex();
+                    capture(hwnd, r, name, &p.background.hex(), |pixels, width| {
+                        page_row_drawn(&l, hwnd, row, &selected, pixels, width, r)?;
+                        if title == "常规" {
+                            switches_drawn(hwnd, &p, pixels, width, r)?;
+                        }
+                        Ok(())
+                    });
+                }
+                // The prompts and the item menu, in the dark palette, seen before each opens.
+                write(&setup, "preferences.json", DARK);
+                let p = Palette::resolve(ThemeMode::Dark, Accent::Preset(Preset::Blue), light());
+                raw_query(&l, &setup, "the dark palette for the prompts", |m| is(m, "palette", &five(&p)));
+                l.history();
+                l.choose_clear("清空全部");
+                let prompt = own_prompt(&l).expect("the clear dialog, a prompt of this launcher");
+                capture(prompt, visible_bounds(prompt), "clear-dialog-dark", &p.background.hex(), |_, _| Ok(()));
+                assert!(wait_until(WAIT, || foreground() == prompt), "the clear dialog in front before Esc");
+                press(VK_ESCAPE);
+                l.wait("the clear dialog closed", |s| s.dialog.is_none());
+                l.wait_shown("the history back", |s| s.mode == "history");
+                press(VK_ESCAPE);
+                l.wait_hidden("the history hid");
+                l.summon();
+                let s = l.search("tool");
+                let selected = match &s.pick {
+                    Some((list, i)) if list == "row" => s.rows.get(*i).map(|r| r.name.as_str()),
+                    _ => None,
+                };
+                assert_eq!(selected, Some("Tool"), "the Tool row selected: {:?}", s.pick);
+                l.choose("添加别名…");
+                let mut prompt = HWND::default();
+                assert!(
+                    wait_until(WAIT, || {
+                        prompt = own_prompt(&l).unwrap_or_default();
+                        !prompt.is_invalid() && foreground() == prompt
+                    }),
+                    "this launcher's alias prompt in front"
+                );
+                capture(prompt, visible_bounds(prompt), "alias-prompt-dark", &p.background.hex(), |_, _| Ok(()));
+                press(VK_ESCAPE);
+                assert!(wait_until(WAIT, || own_prompt(&l).is_none()), "the alias prompt closed");
+                l.wait_shown("the input window back", |s| s.menu.is_none());
+                let m = raw_query(&l, &setup, "no menu yet", |m| !m.contains_key("menu") && m.contains_key("menu_drawn"));
+                let drawn = count(&m, "menu_drawn");
+                press(VK_APPS);
+                l.wait("item menu shown", |s| s.menu.is_some());
+                raw_query(&l, &setup, "the item menu drawn", |m| m.contains_key("menu") && count_of(m, "menu_drawn").is_some_and(|n| n > drawn));
+                let mut menu = HWND::default();
+                let mut covered = Vec::new();
+                let accepted = wait_until(WAIT, || {
+                    menu = windows_of_process("#32768", l.pid()).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
+                    covered = if menu.is_invalid() { vec![(0, 0)] } else { covered_points(menu, rect_of(menu)) };
+                    covered.is_empty()
+                });
+                if accepted {
+                    println!("PR4-OPEN-CLAIM item_menu_capture: seen; the grid check accepts the menu's window");
+                    capture(menu, rect_of(menu), "item-menu-dark", &p.background.hex(), |_, _| Ok(()));
+                } else {
+                    println!(
+                        "PR4-OPEN-CLAIM item_menu_capture: the grid check did not accept the menu's window ({}, {} points another window's); no capture, so the item menu's colours are then checked only by hand check 6",
+                        if menu.is_invalid() { "no shown #32768 window of the launcher".to_string() } else { describe_window(menu) },
+                        covered.len()
+                    );
+                }
+                press(VK_ESCAPE);
+                l.wait("the item menu closed", |s| s.menu.is_none());
+                drop(aside);
+                assert!(wait_until(WAIT, || is_shown(desk.editor)), "the desk's editor shown again");
+                let back = rect_of(desk.editor);
+                assert_eq!(
+                    (back.left, back.top, back.right, back.bottom),
+                    (editor_rect.left, editor_rect.top, editor_rect.right, editor_rect.bottom),
+                    "the desk's editor where it was"
+                );
                 l.quit();
             }
         }

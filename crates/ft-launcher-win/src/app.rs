@@ -135,6 +135,14 @@ pub const WM_TEST_SETTINGS: u32 = WM_APP + 0x35;
 /// asks the implementation to give; the clipboard thread's `WriteFault`).
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_WRITE_FAULT: u32 = WM_APP + 0x33;
+/// Test builds only: the stand-in for the system's look (04's PR 4, 5.3): wParam 0 light, 1 dark, 2 high contrast,
+/// 3 high contrast with dark; then the path the system's messages run. Returns 1.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_LOOK: u32 = WM_APP + 0x38;
+/// Test builds only: arms the colour dialog's stand-in (R18). wParam 0 arms 取消; `0x0100_0000 | 0xRRGGBB` arms OK
+/// with that colour, so the kit's own command (lParam 0) carries it. Returns 1, or 0 for any other wParam.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_PICK: u32 = WM_APP + 0x39;
 const HOTKEY_ID: i32 = 1;
 const HISTORY_HOTKEY_ID: i32 = 2;
 const NOTICE_CLASS: &str = "FinalTools.Notice";
@@ -570,7 +578,13 @@ pub fn run(opts: Options) -> i32 {
     }
     let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
-    let palette = theme::current();
+    let resolved = theme::current(prefs.theme, prefs.accent, theme::system());
+    let palette: theme::Palette = resolved.into();
+    crate::dialogs::palette_changed(palette, resolved.disabled.into());
+    settings::palette_changed(palette, resolved.look == ft_prefs_core::palette::Look::HighContrast);
+    // The palette installed now is the one `refresh_palette` compares with: a first refresh that resolves the same look
+    // ends no menu, closes no window info and repaints nothing.
+    LAST_RESOLVED.with(|l| l.set(Some(resolved)));
     // A build with the desktop tests has no real system: nothing reaches a browser or a separate Explorer.
     // Terminal starts reach only the test's own helper copies, named by the desktop tests at spawn.
     #[cfg(feature = "desktop-tests")]
@@ -681,6 +695,7 @@ pub fn run(opts: Options) -> i32 {
     // and shared by the tray and the settings window's class; the page's hooks; then the icon as the preferences say.
     crate::tray_icon::make_now();
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
+    settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     start_engine(&opts.data_dir, clip_settings, h.hwnd);
@@ -894,7 +909,112 @@ fn apply_prefs(p: Prefs) {
     if let Some(now) = general_current() {
         settings::general_changed(&now);
     }
+    refresh_palette();
     write_test_state();
+}
+
+/// What the 外观 page shows: the two settings, the shade the theme mode gives on the system as it is, and high
+/// contrast. The page's own reads (at opening, at a page switch) read the system once here.
+fn appearance_current() -> Option<settings::AppearanceNow> {
+    let prefs = with(|a| a.prefs.clone())?;
+    Some(appearance_now(&prefs, theme::system()))
+}
+
+/// The same from preferences and a system already read: [`refresh_palette`] reads the system once and hands it to
+/// both the palette and the page (R1, one reader, one read).
+fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System) -> settings::AppearanceNow {
+    settings::AppearanceNow {
+        theme: p.theme,
+        accent: p.accent,
+        shade: ft_prefs_core::palette::shade(p.theme, system.dark),
+        high_contrast: system.high_contrast.is_some(),
+    }
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// R18: appearance save requests the store accepted (`save_unless_accepted_since` returned Ok), counted in place
+    /// of the store's generation, which a local save does not advance [storage.rs:483, 516-520].
+    static APPEARANCE_SAVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test builds only (R18): one more appearance save request accepted.
+fn appearance_saved() {
+    #[cfg(feature = "desktop-tests")]
+    APPEARANCE_SAVES.with(|c| c.set(c.get() + 1));
+}
+
+/// The hub of the 外观 page: one edit, applied against the values the page showed under the store's generation
+/// (as [`general_apply`]), then the palette everywhere before it returns (K-402). R13: stale compares the stored
+/// theme and accent only ([`settings::AppearanceNow::stored`]); after each stale drain it compares again against
+/// `base` ([`settings::appearance::after_drain`]) and retries only over unrelated changes. `base` is the stored pair
+/// the edit was made on: the rows shown, the dialog's opening, or the first change of typed text (S5).
+fn appearance_apply(edit: settings::AppearanceEdit, base: settings::appearance::Stored) -> settings::AppearanceDone {
+    use settings::appearance::{after_drain, AfterDrain};
+    use settings::{AppearanceDone, AppearanceEdit};
+    // With the app state in use, the values the edit was made on, on the system as it is.
+    let fallback = || {
+        appearance_current().unwrap_or_else(|| {
+            let system = theme::system();
+            settings::AppearanceNow {
+                theme: base.0,
+                accent: base.1,
+                shade: ft_prefs_core::palette::shade(base.0, system.dark),
+                high_contrast: system.high_contrast.is_some(),
+            }
+        })
+    };
+    let refused = || AppearanceDone::Refused { reason: settings::general::text::NOT_SAVED.to_string(), now: fallback() };
+    let Some(seen) = with(|a| a.store.accepted(Group::Preferences)) else { return refused() };
+    drain_mailboxes();
+    let Some(now) = appearance_current() else { return refused() };
+    if now.stored() != base {
+        log("settings: a 外观 edit was made on values that had changed; nothing written");
+        return AppearanceDone::Stale(now);
+    }
+    let mut seen = seen;
+    for attempt in 0..2 {
+        let Some(saved) = with(|a| {
+            let mut p = a.prefs.clone();
+            match edit {
+                AppearanceEdit::Theme(t) => p.theme = t,
+                AppearanceEdit::Accent(c) => p.accent = c,
+            }
+            a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| p)
+        }) else {
+            return refused();
+        };
+        match saved {
+            Ok(p) => {
+                with(|a| a.prefs = p);
+                appearance_saved();
+                // K-402: every window of the program in the new palette before the page shows the answer.
+                refresh_palette();
+                return AppearanceDone::Applied(appearance_current().unwrap_or(now));
+            }
+            Err(crate::storage::SaveRefusal::Stale { now: fresh }) if attempt == 0 => {
+                // R13: an outside edit was accepted after the generation was read. It is applied first; the edit is
+                // made again only if the theme and the accent are still those it was made on.
+                seen = fresh;
+                drain_mailboxes();
+                let Some(after) = appearance_current() else { return refused() };
+                if after_drain(base, &after) == AfterDrain::Conflict {
+                    log("settings: preferences.json changed the theme or the accent under the 外观 edit; nothing written");
+                    return AppearanceDone::Stale(after);
+                }
+                log("settings: preferences.json changed under the 外观 edit; merged again");
+            }
+            Err(crate::storage::SaveRefusal::Stale { .. }) => {
+                drain_mailboxes();
+                return AppearanceDone::Stale(fallback());
+            }
+            Err(crate::storage::SaveRefusal::Refused(e)) => {
+                log(&format!("settings: preferences not saved ({e:?})"));
+                return refused();
+            }
+        }
+    }
+    AppearanceDone::Stale(fallback())
 }
 
 // -------------------------------------------------------------------------------------------- 04's tray
@@ -3817,6 +3937,9 @@ fn refresh_monitors() {
 }
 
 fn on_hotkey(id: i32) {
+    if summon_refused_by_dialog(if id == HISTORY_HOTKEY_ID { "the history hotkey" } else { "the summon hotkey" }) {
+        return;
+    }
     refresh_monitors();
     let mode = if id == HISTORY_HOTKEY_ID { Mode::History } else { Mode::Launcher };
     let shown = with(|a| a.surface.shown()).flatten();
@@ -3953,8 +4076,17 @@ fn drain_icons() {
     }
 }
 
+/// The palette for the preferences and the system as they are now, everywhere: the launcher and history window, the
+/// notice, the settings window, later menus and an open prompt; the 外观 page shows the system's part. Run by the
+/// system's messages, by every change of the preferences and by the test seam.
 fn refresh_palette() {
-    let palette = theme::current();
+    let Some(prefs) = with(|a| a.prefs.clone()) else { return };
+    // R1: the one read of the system for this refresh, for the palette and the page alike.
+    let system = theme::system();
+    let resolved = theme::current(prefs.theme, prefs.accent, system);
+    let palette: theme::Palette = resolved.into();
+    let high_contrast = resolved.look == ft_prefs_core::palette::Look::HighContrast;
+    settings::appearance_changed(&appearance_now(&prefs, system));
     let changed = with(|a| {
         if a.palette == palette {
             return false;
@@ -3968,14 +4100,104 @@ fn refresh_palette() {
         true
     })
     .unwrap_or(false);
+    // The look and the disabled colour live outside the nine roles: a change of either alone counts too.
+    let changed = LAST_RESOLVED.with(|l| l.replace(Some(resolved))) != Some(resolved) || changed;
     if changed {
+        #[cfg(feature = "desktop-tests")]
+        PALETTE_CHANGES.with(|c| c.set(c.get() + 1));
         let h = handles();
         // SAFETY: invalidating our own windows.
         unsafe {
             let _ = InvalidateRect(Some(h.hwnd), None, false);
             let _ = InvalidateRect(Some(h.edit), None, true);
         }
-        settings::palette_changed(palette);
+        settings::palette_changed(palette, high_contrast);
+        // Ends a tracked menu of ours (R6) and redraws an open prompt (R15).
+        crate::dialogs::palette_changed(palette, resolved.disabled.into());
+        invalidate_notice();
+        // R6 / Q13 (a): window info closes through the path a summon uses to end it; no edit of info.rs.
+        drop(info::take_for_summon());
+    }
+}
+
+thread_local! {
+    /// The palette `refresh_palette` resolved last, its look and disabled colour included.
+    static LAST_RESOLVED: std::cell::Cell<Option<ft_prefs_core::palette::Palette>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// Test builds only: the times `refresh_palette` took its changed branch (the repaint, the menu's end, window
+    /// info's close), for the `palette_changes` state line.
+    static PALETTE_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test builds only: the stand-in system for [`WM_TEST_LOOK`]'s wParam. High contrast is a fixed pair of ours
+/// (black on white, a blue highlight), not any theme of the system's.
+#[cfg(feature = "desktop-tests")]
+fn test_look(wp: usize) -> ft_prefs_core::palette::System {
+    use ft_actions_core::tools::Rgb as Colour;
+    let colours = ft_prefs_core::palette::SystemColours {
+        window: Colour(0xFF, 0xFF, 0xFF),
+        window_text: Colour(0, 0, 0),
+        gray_text: Colour(0x6D, 0x6D, 0x6D),
+        highlight: Colour(0x00, 0x78, 0xD7),
+        highlight_text: Colour(0xFF, 0xFF, 0xFF),
+    };
+    ft_prefs_core::palette::System { dark: wp == 1 || wp == 3, high_contrast: (wp == 2 || wp == 3).then_some(colours) }
+}
+
+/// R8 (a): while the system colour dialog is open a summon (`what`: a hot key or a second start) does nothing and
+/// logs one line, as PR 3 ruled for the tray and 退出 during a nested loop. True when the summon is refused.
+fn summon_refused_by_dialog(what: &str) -> bool {
+    if !crate::dialogs::system_dialog_open() {
+        return false;
+    }
+    log(&format!("summon: {what} ignored, the colour dialog is open"));
+    true
+}
+
+/// Test builds only (R18): `palette` (the launcher's: background, text, mark, selected background, selected text),
+/// `appearance_saves`, `palette_changes` (the changed branches `refresh_palette` took), `menu_drawn` (count,
+/// background, text), `menu_selected` (the last selected item's draw: its own count, background, text; S7) and
+/// `colour_pick` (count, `unarmed`, `cancel` or `#RRGGBB`). Not `pick`: 03 writes `pick` for the selected result and the
+/// kit parses it (S1).
+#[cfg(feature = "desktop-tests")]
+fn appearance_test_lines(p: theme::Palette) -> String {
+    let hex = |c: theme::Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+    let mut out = format!(
+        "palette\t{}\t{}\t{}\t{}\t{}\n",
+        hex(p.background),
+        hex(p.text),
+        hex(p.mark),
+        hex(p.selected_background),
+        hex(p.selected_text)
+    );
+    out.push_str(&format!("appearance_saves\t{}\n", APPEARANCE_SAVES.with(|c| c.get())));
+    out.push_str(&format!("palette_changes\t{}\n", PALETTE_CHANGES.with(|c| c.get())));
+    let (n, back, fore) = crate::dialogs::menu_drawn();
+    out.push_str(&format!("menu_drawn\t{n}\t{}\t{}\n", hex(back), hex(fore)));
+    let (n, back, fore) = crate::dialogs::menu_selected();
+    out.push_str(&format!("menu_selected\t{n}\t{}\t{}\n", hex(back), hex(fore)));
+    out.push_str(&format!("menu_ended\t{}\n", crate::dialogs::menu_ended()));
+    let (n, seen) = crate::dialogs::picks();
+    let seen = match seen {
+        crate::dialogs::PickSeen::Unarmed => "unarmed".to_string(),
+        crate::dialogs::PickSeen::Cancel => "cancel".to_string(),
+        crate::dialogs::PickSeen::Ok(c) => hex(c),
+    };
+    out.push_str(&format!("colour_pick\t{n}\t{seen}\n"));
+    out
+}
+
+/// Repaints the notice window if it shows.
+fn invalidate_notice() {
+    let h = handles();
+    // SAFETY: plain query and repaint of our own window.
+    unsafe {
+        if IsWindowVisible(h.notice).as_bool() {
+            let _ = InvalidateRect(Some(h.notice), None, true);
+        }
     }
 }
 
@@ -4088,6 +4310,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(done))
         }
         WM_SECOND_INSTANCE => {
+            if summon_refused_by_dialog("a second start") {
+                return Some(LRESULT(0));
+            }
             refresh_monitors();
             let pointer = Monitors::pointer_now();
             match with(|a| (!a.monitors.infos.is_empty()).then(|| a.monitors.place_input(pointer))).flatten() {
@@ -4141,6 +4366,17 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
             }
             Some(LRESULT(0))
+        }
+        // Our owner-drawn menu items (04's PR 4, 7): the launcher window owns every menu of ours.
+        WM_MEASUREITEM if wp.0 == 0 => {
+            // SAFETY: the structure the system handed us for this message.
+            let m = unsafe { &mut *(lp.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT) };
+            crate::dialogs::measure_menu_item(m).then_some(LRESULT(1))
+        }
+        WM_DRAWITEM if wp.0 == 0 => {
+            // SAFETY: the structure the system handed us for this message.
+            let d = unsafe { &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT) };
+            crate::dialogs::draw_menu_item(d).then_some(LRESULT(1))
         }
         WM_CTLCOLOREDIT => {
             let (palette, brush) = with(|a| (a.palette, a.edit_brush))?;
@@ -4362,6 +4598,17 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TEST_FRONT => {
             test_front(wp.0 == 1);
             Some(LRESULT(1))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_LOOK => {
+            theme::set_test_system(test_look(wp.0));
+            refresh_palette();
+            write_test_state();
+            Some(LRESULT(1))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_PICK => {
+            Some(LRESULT(isize::from(crate::dialogs::arm_pick(wp.0))))
         }
         #[cfg(feature = "desktop-tests")]
         WM_TEST_SETTINGS => {
@@ -4683,6 +4930,7 @@ fn write_test_state() {
         // 03's tools: window info's values while it is up, and the pick's phase.
         out.push_str(&info::test_lines());
         out.push_str(&settings::test_lines());
+        out.push_str(&appearance_test_lines(a.palette));
         if let Some(phase) = picker::test_phase() {
             out.push_str(&format!("picker\t{phase}\n"));
         }

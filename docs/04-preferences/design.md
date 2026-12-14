@@ -3,7 +3,8 @@
 This document records the design of 04-preferences as it is built, PR by PR. Requirements are named by the ids
 `specs/04-preferences.md` gives them. PR 1 built the settings store; PR 2 adds the settings window, the named action
 设置 that opens it, and the page for 01's settings; PR 3 adds the tray icon and its menu, the named action 退出, the
-startup entry and the 常规 page (section 5).
+startup entry and the 常规 page (section 5); PR 4 adds the theme mode, the accent, high contrast and the 外观 page
+(section 6).
 
 ## 1. The settings window (PR 2)
 
@@ -301,3 +302,90 @@ option.
 - **The seam's quit skips a focus transfer.** 退出 through the test seam with a settings field still focused drops
   the typed text with one log line; the real menu takes the foreground first, which commits the field. The real menu's
   outcome is the owner's hand check.
+
+## 6. Theme mode, accent, high contrast and the 外观 page (PR 4)
+
+PR 4 builds the design of `pr4-sketch-v3.md` as the owner approved it, every owner question at its recommended
+option: Q5 (b), the other fourteen (a).
+
+| Part | Where | What |
+| --- | --- | --- |
+| The palette | `ft-prefs-core/src/palette.rs` | Pure, integers only. `Palette::resolve(mode, accent, system)` gives every colour the program draws. High contrast first: the system's single pair for every text role, the highlight pair for the selection, `gray_text` only for disabled items (Q14 a). Otherwise the shade (`跟随系统` follows the system, `浅色` and `深色` do not), 01's colours for it, and the accent adjusted to meet 4.5:1 on the background, filling the selection (Q1 a) with black or white text on it. |
+| The contrast | `palette.rs` | A table of each channel's linear value sums them with WCAG's weights and compares a ratio by cross-multiplying, so no result depends on floating point. `adjust` blends the colour toward black or white, whichever reaches more contrast on the background, by the least step out of 256 that meets 4.5:1 (a binary search). K-404: #FFFFFF on light is drawn #767676, #000000 on dark #878787. |
+| Presets | `ft-prefs-core/src/prefs.rs`, `palette.rs` | Eight names: `blue` (01's accent, the default), `teal`, `green`, `purple`, `pink`, `red`, `orange`, `graphite`, each a light and a dark colour that meets 4.5:1 unadjusted; shown as 蓝色 青色 绿色 紫色 粉色 红色 橙色 石墨. A custom colour is stored as typed and adjusted only when drawn. |
+| The reader | `ft-launcher-win/src/theme.rs` | `theme::system()` is the one reader of the system's look: 01's registry value for the mode, re-read at `WM_SETTINGCHANGE` (Q5 b), `SPI_GETHIGHCONTRAST` and `GetSysColor` for high contrast. It lives in `mod real`, which a desktop-tests build does not compile; such a build reads a stand-in that `WM_TEST_LOOK` sets. The settings window's own high-contrast read is gone: it takes the bit the app resolved. |
+| One repaint path | `app.rs` (`refresh_palette`) | Every change reaches every window by one path: an edit on 外观, a hand edit of `preferences.json`, the system's messages (`WM_SETTINGCHANGE`, `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`) and the test seam. It reads the system once, resolves, updates the 外观 page, and only when the palette changed repaints the input window and the history, the settings window and its title bar, an open prompt and the notice, ends a tracked menu and closes 03's window info. |
+| Menus | `dialogs.rs` | Every popup menu of ours is owner-drawn from one snapshot of the palette, two fonts and a brush taken when it opens, at the DPI of the monitor that holds it. Selected items take the selected pair, the default item is bold, a label's key after a tab is right-aligned, separators are lines and cannot be selected. Each item's data starts with `MSAAMENUINFO`, so a screen reader reads its label. A change of the look while a menu is tracked ends it (`EndMenu`); the next one opens in the new look. |
+| Prompts | `dialogs.rs` | The alias prompt and the clear dialog answer `WM_CTLCOLOR*` and paint their background in the palette; an open one is redrawn when the palette changes. The clear dialog's classic push buttons and its check box's square stay light. By the owner's ruling the clear dialog is 400 DIP wide instead of 02's 380, so its sentence is not cut; no other part of it changes. |
+| The 外观 page | `settings/appearance.rs`, `settings/mod.rs`, `settings/controls.rs` | The third page (Q12): 主题模式 (跟随系统 / 浅色 / 深色), 主题色 (the eight presets and 自定义, each row with a square in the colour drawn; while a preset is chosen, 自定义's square shows the colour choosing it would apply, the last custom colour of this opening or else the preset's colour, drawn adjusted like the other rows), 自定义颜色 with its field and 选择颜色…, then a reason line, the adjusted note and the high-contrast line. In two columns the note is a row of its own across the page under the field's block, so it stands on one line with any colour, and the high-contrast line beside that block has three lines; in one column they follow the reason line in the column. List edits apply at once. The field follows PR 2's fields: it commits at Enter, by a commit posted when it loses the focus, and at a page switch, a list edit, close and 选择颜色… when its text is still uncommitted; Esc puts back the value in effect. The button is owner-drawn from the palette's pairs. |
+| The colour dialog | `dialogs.rs` | `ChooseColorW`, full, starting on the field's colour; the custom colours made in it last until the program ends. While it is open the summon hotkey, the history hotkey, a second start and the tray do nothing and each logs one line (Q15 a). Its own look is the system's (Q6). |
+
+### 6.1 Choices and their reasons
+
+- **One reader, compiled out of the tests.** No test reads or changes the machine's look. The release proof kept with
+  the plans checks that the release imports `ChooseColorW` and `GetSysColor` and holds the reader's two UTF-16 strings
+  (the registry path and `AppsUseLightTheme`), and that the desktop-tests build holds none of them. It cannot see the
+  reader's high-contrast read (`SPI_GETHIGHCONTRAST` goes through `SystemParametersInfoW`, imported for the work area
+  too); there the evidence is the `cfg` on `mod real`.
+- **The mode through 01's registry value (Q5 b).** The documented route (`UISettings`) needs the Windows Runtime on the
+  UI thread, a sealed change to initialise it, and costs about half a megabyte of private bytes at rest. The registry
+  value and `WM_SETTINGCHANGE` are named on no Microsoft page for this; hand check 1 is their proof.
+- **High contrast maps to one pair (Q14 a).** The high contrast parameter page says to "Map all colors to a single
+  pair of foreground and background colors" and to read the parameter "During initialization and when processing
+  WM_SYSCOLORCHANGE messages". Second lines, the chip and frames are the window pair; `gray_text` is kept for disabled
+  menu items. A system pair that falls short of 4.5:1 is used as it is. The settings are kept and the page stays
+  usable: an edit saves and applies once high contrast is off.
+- **Edits against the values they were made on.** An edit carries the theme and accent it was made on: the rows shown
+  for a list, the values when the dialog opened for the picker, the values at the first keystroke for typed text. If
+  `preferences.json` changed either of them first, nothing is written and the page says 设置已被文件更改，请重试。. A change
+  of the system alone (the shade, high contrast) is not a conflict.
+- **A refused colour holds the close.** Text that is not a colour is refused with `「…」不是颜色，请填 #RRGGBB 形式的颜色`
+  (or the empty form); the field shows the value in effect, the reason is scrolled into view with the field, and the
+  close or the page switch waits, as for the number fields. The field follows PR 2's fields exactly: leaving it marks
+  the text and posts the commit, which runs for text still marked. A page switch, a list edit, the close and 选择颜色…
+  commit text still uncommitted first. So a control that acts inside its button-down message (the page list, the two
+  lists) holds that first attempt with the reason and the next one goes through, while 选择颜色…, which acts at its
+  release, finds the text already committed: refused, the reason stays on the page and the dialog opens on the colour
+  in effect; valid, saved, and the dialog opens on it. A cut insertion (`EN_MAXTEXT`) is refused whatever is left.
+  Typed text left at exit is dropped and the log names `CustomColour`, never the text.
+- **A list edit after typed text.** The list's edit is made on the rows shown when the row was chosen. The typed text
+  goes first: a refusal holds the choice; a typed colour that is not applied (a file change, a failed save) stops the
+  choice and its reason stays; only a typed colour applied moves the values the list's edit is made on. An edit equal
+  to the value then stored is skipped, so 自定义 chosen after a typed colour saves once.
+- **自定义 remembers the last custom colour of this opening.** Choosing 自定义 in the list applies the last custom
+  colour stored or applied since the window opened, else the colour chosen now.
+- **Menus end on a change of the look.** `EndMenu` "Ends the calling thread's active menu." Our menus are tracked on
+  the UI thread, where the repaint runs, so no menu is drawn in two looks.
+
+### 6.2 Limits
+
+- **The scroll bar and the frame.** The page host's scroll bar is drawn by the system and stays light. The title bar
+  takes `DWMWA_USE_IMMERSIVE_DARK_MODE`, supported "starting with Windows 11 Build 22000"; whether it is dark with
+  深色 on a light system is hand check 9 (the caption-colour route is decided after it).
+- **Classic parts of the clear dialog.** Its push buttons and its check box's square and focus rectangle stay light
+  (Q8); PR 9 rewrites that dialog.
+- **The colour dialog is light in 深色** (Q6), and the edit controls' own context menus and the system menu are the
+  system's.
+- **Two tests rest on behaviour no page states:** that the store's message reaches the window while a menu's loop
+  runs, and that the grid check accepts the item menu's window for a capture. Each prints one `PR4-OPEN-CLAIM` line
+  naming what it sampled. The menu test decides on one complete state at the end of its wait. No menu and the dark
+  palette: it checks the one `EndMenu` by the palette path. The menu still listed in the dark palette: it waits once
+  more for the menu to end and then checks the same, and fails if the menu stays. The menu still listed in the light
+  palette is the claim path: the test sends Esc, waits for the menu to go and requires the dark palette; `menu_ended`
+  unchanged passes with a `not seen` line, exactly one more passes with a `late` line and the `(done)` log line (the
+  palette path ended the menu before Esc did), any other count fails. The menu gone in the light palette fails. When
+  the capture is not accepted, the item menu's colours are checked only by hand check 6.
+- **The order of a click's notifications is a hand check.** That a list box notifies its selection inside the
+  button-down message, before a message posted during that message is read, is on no Microsoft page read. Hand check
+  11 watches for it: a page switched at the first click with refused text means the other order.
+- **The note in the smallest window.** At 144 DPI, in a client area 480 DIP wide with the scroll bar (one column), a
+  custom colour such as `#DB0DAE` gives a note 420 px wide in a control of 418 px: it takes two lines, both inside its
+  two-line control, so nothing is cut. At the default size and in any window of two columns, at 96 to 192 DPI, the
+  note stands on one line.
+- **A hand edit and a 外观 save that collide.** The store's watch reads a changed file after a 200 ms settle time;
+  a 外观 save inside that window can replace a hand edit not yet read. This is PR 1's accepted limit: when a hand
+  edit and a program save collide within a very short time, which one wins is not promised and the loser gets no
+  notice.
+- **Signal to path is a hand check.** The input window and the history hide when they lose the activation, so the
+  desktop tests prove the path to a shown window through the test seam, and the owner's hand checks prove that the
+  system's own change reaches the path.
