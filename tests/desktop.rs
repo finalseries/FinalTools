@@ -6077,8 +6077,11 @@ mod preferences {
                     }
                     // While unwinding. `send_keys` panics only in its checks before a key (its injection and its list
                     // update do not panic), so a refusal means nothing was sent, and a success is never followed by a
-                    // second batch. Every refusal leaves the kit's REFUSED set, so no later input of this binary relies
-                    // on the list the direct path leaves behind.
+                    // second batch. A refusal leaves the kit's REFUSED set, which covers the rest of this test only:
+                    // the next `serial()` clears it while the kit's list of held keys stays stale after the direct
+                    // path, so a later test in this process could skip `quiet_desk`. After a direct release this
+                    // process must be stopped and a fresh one used; the gate stops at the first failure, which does
+                    // that (fix 3, T1).
                     use std::io::Write;
                     let kit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| send_keys(&ups)));
                     if kit.is_ok() {
@@ -6325,7 +6328,11 @@ mod preferences {
                     );
                     assert!(!font.is_invalid(), "a copy of the settings font at DPI {dpi}");
                     let dc = CreateCompatibleDC(None);
-                    assert!(!dc.is_invalid(), "a memory device context");
+                    if dc.is_invalid() {
+                        // Fix 3, T2: the font is freed on this branch too.
+                        let _ = DeleteObject(font.into());
+                        panic!("a memory device context");
+                    }
                     let old = SelectObject(dc, font.into());
                     let selected = !old.is_invalid();
                     let mut rc = RECT { left: 0, top: 0, right: client.right, bottom: 0 };
