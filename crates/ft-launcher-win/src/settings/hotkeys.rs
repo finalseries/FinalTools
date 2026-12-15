@@ -26,13 +26,19 @@ const ID_HISTORY: u16 = 166;
 const ID_HISTORY_DEFAULT: u16 = 167;
 const ID_HISTORY_REASON: u16 = 168;
 
-/// Two lines: the hint and each reason line wrap in a narrow column, as the 输入窗 page's reason lines do.
-const LINE_DIP: i32 = 40;
 const LABEL_DIP: i32 = 20;
 const FIELD_DIP: i32 = 28;
 const FIELD_WIDTH_DIP: i32 = 220;
-const BUTTON_WIDTH_DIP: i32 = 96;
+/// 恢复默认, four characters of 15 DIP, with 10 DIP on each side; the rest of the column goes to the field, so the
+/// prompt and a name such as `Ctrl+Alt+Shift+F16` fit it at the default width (fix 1, R3).
+const BUTTON_WIDTH_DIP: i32 = 80;
 const BUTTON_GAP_DIP: i32 = 8;
+/// One line of the page's font (Microsoft YaHei UI, 15 DIP): GDI gives 20 px at 96 DPI and 30 px at 144 DPI.
+const LINE_STEP_DIP: i32 = 20;
+/// Upper bounds of an advance in the page's font, for counting lines: a CJK or full-width character is one em; an
+/// ASCII character is taken at 9 DIP, above the 7.7 to 8 DIP average measured for hotkey names in that font.
+const WIDE_DIP: i32 = 15;
+const NARROW_DIP: i32 = 9;
 
 /// What the page shows: each slot's row from the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,13 +323,9 @@ impl Page {
             (self.history_label, self.history, self.history_default, self.history_reason, hl, hf, hr),
         ] {
             place(label, l);
-            let room = f.right - f.left;
-            let bw = s(BUTTON_WIDTH_DIP, dpi).min(room / 2);
-            let gap = s(BUTTON_GAP_DIP, dpi);
-            let fw = s(FIELD_WIDTH_DIP, dpi).min((room - bw - gap).max(0));
-            place(field, inset(RECT { right: f.left + fw, ..f }));
-            let bl = f.left + fw + gap;
-            place(default, RECT { left: bl, right: (bl + bw).min(f.right.max(bl)), ..f });
+            let (fr, br) = field_and_button(f, dpi);
+            place(field, inset(fr));
+            place(default, br);
             place(reason, r);
         }
         height
@@ -419,17 +421,123 @@ impl Page {
     }
 }
 
+/// The lines `text` takes in a column `column` DIP wide, counted as a word break wraps: a CJK or full-width character
+/// is a unit of its own; an ASCII run between spaces is a word, moved whole to the next line when it does not fit and
+/// broken by character when it is wider than the column. Advances are the upper bounds above.
+fn wrapped_lines(text: &str, column: i32) -> i32 {
+    let column = column.max(WIDE_DIP);
+    let (mut lines, mut x) = (1, 0);
+    let mut word = String::new();
+    let put = |w: &str, lines: &mut i32, x: &mut i32| {
+        let width: i32 = w.chars().map(|c| if c.is_ascii() { NARROW_DIP } else { WIDE_DIP }).sum();
+        if *x + width <= column {
+            *x += width;
+        } else if width <= column {
+            *lines += 1;
+            *x = width;
+        } else {
+            for c in w.chars() {
+                let a = if c.is_ascii() { NARROW_DIP } else { WIDE_DIP };
+                if *x + a > column {
+                    *lines += 1;
+                    *x = 0;
+                }
+                *x += a;
+            }
+        }
+    };
+    for c in text.chars() {
+        if c == ' ' {
+            put(&std::mem::take(&mut word), &mut lines, &mut x);
+            // A space at the end of a line hangs; otherwise it takes its room.
+            if x + NARROW_DIP <= column {
+                x += NARROW_DIP;
+            }
+        } else if c.is_ascii() {
+            word.push(c);
+        } else {
+            put(&std::mem::take(&mut word), &mut lines, &mut x);
+            put(&c.to_string(), &mut lines, &mut x);
+        }
+    }
+    put(&word, &mut lines, &mut x);
+    lines
+}
+
+/// The height, in DIP, that `text` needs in a column `column` DIP wide: its lines, and one line more as the margin for
+/// where the system's line breaking differs from the count.
+fn text_height_dip(text: &str, column: i32) -> i32 {
+    (wrapped_lines(text, column) + 1) * LINE_STEP_DIP
+}
+
+/// Every text a reason line can show, each with the longest name a hotkey can have (every modifier and the longest
+/// key name), and the longest key name alone where the text names a key.
+fn reason_texts() -> &'static [String] {
+    static TEXTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    TEXTS.get_or_init(|| {
+        use ft_prefs_core::keyname;
+        use ft_prefs_core::table::Why;
+        let none = keyname::OemNames::NONE;
+        let key = (0..=255u16).map(|vk| keyname::key_text(vk, &none)).max_by_key(|k| k.chars().count()).unwrap_or_default();
+        let name = keyname::text(Hotkey { ctrl: true, alt: true, shift: true, win: true, virtual_key: 0 }, &none).replace("0x00", &key);
+        let mut v = vec![
+            text::MODIFIERS_ONLY.to_string(),
+            text::no_modifier(&key),
+            text::F12_ALONE.to_string(),
+            text::NOT_A_KEY.to_string(),
+            text::TWO_MAIN_KEYS.to_string(),
+            text::taken(&name),
+            FILE_CHANGED.to_string(),
+            NOT_SAVED.to_string(),
+            text::unavailable(&name, Why::Taken),
+            text::unavailable(&name, Why::Form(FormError::NotAKey)),
+        ];
+        for slot in Slot::ALL {
+            v.push(text::same_as(&name, slot));
+            v.push(text::unavailable(&name, Why::SameAs(slot)));
+        }
+        v
+    })
+}
+
+/// The width of one column of the page's blocks, in physical pixels, as `flow` places them.
+fn column_px(dpi: u32, width: i32) -> i32 {
+    let one: &[i32] = &[0];
+    let f = flow(width, dpi, &[(one, one)]);
+    f.items.first().map_or(0, |r| r.right - r.left)
+}
+
+/// Physical pixels to DIP, rounded down, so a column counted in DIP is never wider than the one placed.
+fn dip_of(px: i32, dpi: u32) -> i32 {
+    (i64::from(px) * 96 / i64::from(dpi.max(1))) as i32
+}
+
+/// The field and 恢复默认 in a field row `f`: 恢复默认 at its width (at most half the row), the field at its width
+/// or what is left.
+fn field_and_button(f: RECT, dpi: u32) -> (RECT, RECT) {
+    let room = f.right - f.left;
+    let bw = s(BUTTON_WIDTH_DIP, dpi).min(room / 2);
+    let gap = s(BUTTON_GAP_DIP, dpi);
+    let fw = s(FIELD_WIDTH_DIP, dpi).min((room - bw - gap).max(0));
+    let bl = f.left + fw + gap;
+    (RECT { right: f.left + fw, ..f }, RECT { left: bl, right: (bl + bw).min(f.right.max(bl)), ..f })
+}
+
 /// Where the page's items go in a page `width` wide, before scrolling, and the content's height: the hint, then the
-/// summon's label, field row and reason line, then the history's.
+/// summon's label, field row and reason line, then the history's. The hint and the reason lines are as high as their
+/// longest text needs at the column's width (fix 1, R3).
 fn places(dpi: u32, width: i32) -> ([RECT; 7], i32) {
     let inset = s(INSET_DIP, dpi);
-    let line = s(LINE_DIP, dpi);
     let label = s(LABEL_DIP, dpi);
     let field = s(FIELD_DIP, dpi);
-    let below = line + s(ITEM_GAP_DIP, dpi);
-    let block: &[i32] = &[label, field, line];
+    let column = dip_of(column_px(dpi, width), dpi);
+    let reason = s(reason_texts().iter().map(|t| text_height_dip(t, column)).max().unwrap_or(LINE_STEP_DIP), dpi);
+    let hint_width = (width - 2 * inset).max(0);
+    let hint_height = s(text_height_dip(text::HINT, dip_of(hint_width, dpi)), dpi);
+    let below = hint_height + s(ITEM_GAP_DIP, dpi);
+    let block: &[i32] = &[label, field, reason];
     let f = flow(width, dpi, &[(block, block)]);
-    let hint = RECT { left: inset, top: inset, right: (width - inset).max(inset), bottom: inset + line };
+    let hint = RECT { left: inset, top: inset, right: (width - inset).max(inset), bottom: inset + hint_height };
     let down = |r: RECT| RECT { top: r.top + below, bottom: r.bottom + below, ..r };
     let mut items = [hint; 7];
     for (i, r) in f.items.iter().take(6).enumerate() {
@@ -458,6 +566,64 @@ fn destroy_all(controls: &[HWND]) {
 mod tests {
     use super::*;
     use ft_prefs_core::table::{HotkeyId, RegisterError, Why};
+
+    /// What GDI gave for the page's font, Microsoft YaHei UI at 15 DIP, measured in a memory device context
+    /// (`DrawTextW` with `DT_CALCRECT | DT_WORDBREAK`) for fix 1: at each DPI, for page widths (physical pixels) whose
+    /// column is 240 (the narrowest two-column page), 256 (the default size), 296 (the smallest window) and 279 DIP
+    /// (the smallest window with its scroll bar), the height of `MODIFIERS_ONLY`, the tallest reason text there, and
+    /// of the hint across the page; then the widths of the field's two longest texts that must not be cut.
+    struct Measured {
+        dpi: u32,
+        pages: [(i32, i32, i32, i32); 4],
+        prompt: i32,
+        f16_name: i32,
+    }
+
+    const MEASURED: [Measured; 2] = [
+        Measured { dpi: 96, pages: [(512, 240, 80, 20), (544, 256, 80, 20), (304, 296, 60, 40), (287, 279, 60, 40)], prompt: 132, f16_name: 139 },
+        Measured { dpi: 144, pages: [(768, 360, 120, 30), (816, 384, 120, 30), (456, 444, 90, 60), (430, 418, 90, 60)], prompt: 203, f16_name: 209 },
+    ];
+
+    #[test]
+    fn fix1_the_reason_line_and_the_hint_hold_their_longest_text_at_every_width() {
+        for m in MEASURED {
+            for (width, column, reason, hint) in m.pages {
+                let (items, height) = places(m.dpi, width);
+                assert_eq!(column_px(m.dpi, width), column, "the column at page width {width}, DPI {}", m.dpi);
+                for r in [items[3], items[6]] {
+                    assert!(r.bottom - r.top >= reason, "a reason line {} px high at column {column}, DPI {}: needs {reason}", r.bottom - r.top, m.dpi);
+                }
+                assert!(items[0].bottom - items[0].top >= hint, "the hint at page width {width}, DPI {}: needs {hint}", m.dpi);
+                assert!(items[0].bottom <= items[1].top, "the hint stays above the first block");
+                assert!(height >= items[3].bottom.max(items[6].bottom), "the content height holds both blocks");
+            }
+        }
+    }
+
+    #[test]
+    fn fix1_the_field_holds_the_prompt_and_a_name_at_the_default_width() {
+        for m in MEASURED {
+            let (width, ..) = m.pages[1];
+            let (items, _) = places(m.dpi, width);
+            let (field, button) = field_and_button(items[2], m.dpi);
+            // The field is placed 1 px inside its rectangle on each side, and draws its text 6 DIP inside that.
+            let room = field.right - field.left - 2 - 2 * s(6, m.dpi);
+            assert!(room >= m.prompt && room >= m.f16_name, "the field's text room {room} px at DPI {}: the prompt needs {}, Ctrl+Alt+Shift+F16 {}", m.dpi, m.prompt, m.f16_name);
+            assert!(button.right <= items[2].right && button.left > field.right, "恢复默认 beside the field, inside the column");
+        }
+    }
+
+    #[test]
+    fn fix1_lines_are_counted_as_a_word_break_wraps() {
+        assert_eq!(wrapped_lines("", 100), 1);
+        assert_eq!(wrapped_lines("恢复默认", 60), 1);
+        assert_eq!(wrapped_lines("恢复默认", 59), 2);
+        // A word that does not fit moves whole; one wider than the column breaks by character.
+        assert_eq!(wrapped_lines("ab cd", 4 * NARROW_DIP), 2);
+        assert_eq!(wrapped_lines("abcdefgh", 4 * NARROW_DIP), 2);
+        let name = reason_texts().iter().find(|t| t.starts_with("Ctrl+Alt+Shift+Win+PrintScreen ")).cloned();
+        assert!(name.is_some(), "the reason texts carry the longest name: {:?}", reason_texts());
+    }
 
     const K: Hotkey = Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x4B };
 
@@ -549,7 +715,7 @@ mod tests {
         assert_eq!(line_for(unavailable(Why::Taken), Some("x"), "Ctrl+Alt+K"), "x");
     }
 
-    /// The release build's 恢复默认 targets are Alt+Space and Alt+Shift+V (R13). Run by `release-proof-pr5.ps1`.
+    /// The release build's 恢复默认 targets are Alt+Space and Alt+Shift+V (R13). Listed (`--list`), not run, by `release-proof-pr5.ps1`.
     #[cfg(not(feature = "desktop-tests"))]
     #[test]
     fn the_release_build_restores_alt_space_and_alt_shift_v() {

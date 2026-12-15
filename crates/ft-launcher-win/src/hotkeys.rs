@@ -55,8 +55,27 @@ fn count(registered: u32, released: u32) {
     });
 }
 
+/// Desktop-test builds: the release defaults, Alt+Space and Alt+Shift+V, are answered "already registered" before
+/// any system call, so no test registers the person's own hotkeys by any path (a record, a hand edit, a start), as
+/// the F16 and F17 defaults keep 恢复默认 off them (fix 1, R2). Every other combination goes to the system.
+#[cfg(feature = "desktop-tests")]
+fn refused_before_the_system(hk: Hotkey) -> Option<RegisterError> {
+    let real = [Hotkey::DEFAULT, ft_clip_core::settings::ClipSettings::HOTKEY];
+    real.contains(&hk).then_some(RegisterError { code: windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED.0 })
+}
+
+/// The release build: no combination is refused before the system; this body exists so the unit test pair below
+/// shows it, as `default_of` has its two bodies.
+#[cfg(not(feature = "desktop-tests"))]
+fn refused_before_the_system(_: Hotkey) -> Option<RegisterError> {
+    None
+}
+
 impl Registrar for System {
     fn register(&mut self, id: HotkeyId, hk: Hotkey) -> Result<(), RegisterError> {
+        if let Some(e) = refused_before_the_system(hk) {
+            return Err(e);
+        }
         // SAFETY: registering our own hotkey on our own window, on its thread.
         let done = unsafe { RegisterHotKey(Some(self.hwnd), id.get(), modifiers(hk), u32::from(hk.virtual_key)) }.map_err(|_| last_error());
         #[cfg(feature = "desktop-tests")]
@@ -149,5 +168,38 @@ pub fn without_input_method(field: HWND) {
     // SAFETY: detaching the input method from our own control, as dialogs.rs does for the prompt's edit.
     unsafe {
         ImmAssociateContext(field, HIMC::default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_clip_core::settings::ClipSettings;
+
+    /// The release build sends every combination to the system, its own defaults included.
+    #[cfg(not(feature = "desktop-tests"))]
+    #[test]
+    fn the_release_build_refuses_no_combination_before_the_system() {
+        assert_eq!(refused_before_the_system(Hotkey::DEFAULT), None);
+        assert_eq!(refused_before_the_system(ClipSettings::HOTKEY), None);
+    }
+
+    /// The desktop-test build answers the two release defaults "already registered" (1409) and no neighbour.
+    #[cfg(feature = "desktop-tests")]
+    #[test]
+    fn the_desktop_test_build_refuses_alt_space_and_alt_shift_v() {
+        let taken = Some(RegisterError { code: 1409 });
+        assert_eq!(refused_before_the_system(Hotkey::DEFAULT), taken, "Alt+Space");
+        assert_eq!(refused_before_the_system(ClipSettings::HOTKEY), taken, "Alt+Shift+V");
+        let near = [
+            Hotkey { ctrl: true, ..Hotkey::DEFAULT },
+            Hotkey { shift: true, ..Hotkey::DEFAULT },
+            Hotkey { virtual_key: 0x42, ..ClipSettings::HOTKEY },
+            Hotkey { shift: false, ..ClipSettings::HOTKEY },
+            Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x7F },
+        ];
+        for hk in near {
+            assert_eq!(refused_before_the_system(hk), None, "{hk:?} goes to the system");
+        }
     }
 }

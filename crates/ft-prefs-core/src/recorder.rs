@@ -920,6 +920,8 @@ mod tests {
         fail_save: bool,
         /// The slot's line after the last answer.
         line: Line,
+        /// What the system held right after the last hand edit inside the hub, before the drop decision (fix 1, R4).
+        after_edit: Option<BTreeMap<u16, Hotkey>>,
     }
 
     impl Page {
@@ -929,7 +931,7 @@ mod tests {
         }
         fn with(mut sys: Sys, summon: Hotkey, history: Hotkey, slot: Slot) -> Page {
             let t = HotkeyTable::start(summon, history, &mut sys);
-            Page { t, sys, r: armed(), kb: Keys::default(), slot, saved: vec![], outcomes: vec![], summoned: 0, edits: 0, fail_save: false, line: Line::Clear }
+            Page { t, sys, r: armed(), kb: Keys::default(), slot, saved: vec![], outcomes: vec![], summoned: 0, edits: 0, fail_save: false, line: Line::Clear, after_edit: None }
         }
         fn holds(&self, k: Hotkey) -> bool {
             Slot::ALL.iter().any(|s| self.t.row(*s).holds(k))
@@ -994,8 +996,10 @@ mod tests {
         fn hub(&mut self, hk: Hotkey, during: Option<(Slot, Hotkey)>) -> Done {
             let base = self.t.row(self.slot).stored;
             let edits = self.edits;
+            self.after_edit = None;
             if let Some((slot, to)) = during {
                 self.edit(slot, to, false);
+                self.after_edit = Some(self.sys.ours.clone());
             }
             let done = if self.edits != edits {
                 Done::Dropped
@@ -1793,7 +1797,9 @@ mod tests {
                 self.seen[5] += 1;
                 assert_eq!(self.p.saved.len(), saves, "a dropped Record saved");
                 assert!(!self.p.r.recording(), "a dropped Record armed the field");
-                held = self.p.sys.ours.clone();
+                // The baseline is what the edit left, taken inside the hub before the drop was decided: a release on
+                // the way to `Dropped` shows as a missing id below (R4).
+                held = self.p.after_edit.clone().expect("the hub took a snapshot after its edit");
             }
             match out {
                 Done::Table(Outcome::Changed { .. }) => self.seen[3] += 1,
@@ -1906,7 +1912,9 @@ mod tests {
     #[test]
     fn never_2_nothing_saved_whose_main_key_was_not_pressed_in_that_gesture() {
         let seen = the_bar(0x5AFE_0002_0000_0002, 4_000);
-        assert!(seen[0] > 0 && seen[1] > 0 && seen[2] > 0, "saves from key messages and from WM_HOTKEY: {seen:?}");
+        // Counted: results the recorder gave on a key message (seen[0]) and on WM_HOTKEY (seen[1]), and combinations
+        // given to the save (seen[2]), whichever message gave them.
+        assert!(seen[0] > 0 && seen[1] > 0 && seen[2] > 0, "results from key messages and from WM_HOTKEY, and saves: {seen:?}");
         assert!(seen[8] > 0, "key-ups that never arrive: {seen:?}");
     }
 

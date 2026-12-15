@@ -233,11 +233,9 @@ fn hotkeys_show() {
     let Some(now) = SHOWN_HOTKEYS.with(|s| s.get()).or_else(hotkeys_now) else { return };
     let rec = RECORDING.with(|r| r.get());
     let recording = rec.slot.filter(|_| rec.recorder.recording());
-    HOTKEY_SAID.with(|said| {
-        let said = said.borrow();
-        let said = said.as_ref().filter(|(field, slot, _)| p.field(*slot) == *field).map(|(_, slot, text)| (*slot, text.as_str()));
-        p.refresh(&now, recording, said);
-    });
+    // Cloned first, so no borrow of HOTKEY_SAID is held while `refresh` sets the controls' texts.
+    let said = HOTKEY_SAID.with(|said| said.borrow().as_ref().filter(|(field, slot, _)| p.field(*slot) == *field).map(|(_, slot, text)| (*slot, text.clone())));
+    p.refresh(&now, recording, said.as_ref().map(|(slot, text)| (*slot, text.as_str())));
 }
 
 /// The slot's line says `text`, or nothing, until the next recording of that slot or a page switch.
@@ -399,20 +397,45 @@ fn record_key(w: &Window, msg: &MSG) -> Option<bool> {
     }
     IN_HAND.with(|i| i.set(false));
     let Page::Hotkeys(p) = w.page else { return None };
-    if swallowing() {
+    let answer = if swallowing() {
         let holds = |hk| hotkeys_now().is_some_and(|n| n.holds(hk));
         let input = crate::hotkeys::recorder_input(msg, holds)?;
         #[cfg(feature = "desktop-tests")]
         seen_key(input);
-        return recorder_step(input);
-    }
-    if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) {
-        if let Some(slot) = p.field_slot(msg.hwnd) {
+        Some(recorder_step(input))
+    } else {
+        None
+    };
+    let enter_on = if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) { p.field_slot(msg.hwnd) } else { None };
+    match key_route(answer, enter_on) {
+        KeyRoute::Answer(handled) => Some(handled),
+        KeyRoute::Arm(slot) => {
             hotkeys_arm(slot);
-            return Some(true);
+            Some(true)
         }
+        KeyRoute::Pass => None,
     }
-    None
+}
+
+/// Where a key message on 快捷键 goes once the recorder has had it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRoute {
+    /// The recorder's own answer: handled or swallowed.
+    Answer(bool),
+    /// Enter on a field: it starts recording.
+    Arm(ft_prefs_core::table::Slot),
+    Pass,
+}
+
+/// `recorder`: `None` when the recorder takes no key messages, else its answer. A recorder that passes the message
+/// (a quiet recorder going off, its message not in hand) lets Enter on a field arm it, as Enter does when nothing
+/// records (fix 1, R5); an answer of its own is final.
+fn key_route(recorder: Option<Option<bool>>, enter_on: Option<ft_prefs_core::table::Slot>) -> KeyRoute {
+    match (recorder, enter_on) {
+        (Some(Some(handled)), _) => KeyRoute::Answer(handled),
+        (_, Some(slot)) => KeyRoute::Arm(slot),
+        (_, None) => KeyRoute::Pass,
+    }
 }
 
 /// Test builds only: one key message the recorder took, counted in the current attempt.
@@ -539,6 +562,17 @@ fn cancel_recording(why: &str) {
     rec.slot = None;
     RECORDING.with(|r| r.set(rec));
     hotkeys_show();
+}
+
+/// The window is going (fix 1, R7): the recording ends without a repaint, and the 快捷键 page's state is cleared, so
+/// nothing of a window that no longer exists routes a key or WM_HOTKEY or names a field. True if a recording ended.
+fn end_hotkeys_page() -> bool {
+    let mut rec = RECORDING.with(|r| r.replace(hotkeys::Recording { slot: None, recorder: ft_prefs_core::recorder::Recorder::OFF }));
+    let ended = rec.slot.is_some() && rec.recorder.step(ft_prefs_core::recorder::Input::Cancel) == ft_prefs_core::recorder::Step::Cancelled;
+    IN_HAND.with(|i| i.set(false));
+    SHOWN_HOTKEYS.with(|s| s.set(None));
+    HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    ended
 }
 
 /// Installs the 外观 page's hooks; from then on the window lists 外观. Called once, before the message loop.
@@ -1819,6 +1853,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             LAST_CUSTOM.with(|c| c.set(None));
             SHOWN.with(|s| *s.borrow_mut() = None);
+            // Sketch 3.2: the window's destruction ends a recording, on every path, a close in progress too.
+            if end_hotkeys_page() {
+                log("settings: recording ended (window destroyed)");
+            }
             None
         }
         WM_NCDESTROY => {
@@ -2442,5 +2480,38 @@ mod tests {
         assert!(!holds(HWND(std::ptr::dangling_mut())));
         assert!(!is_other(HWND::default()));
         assert!(front_change().is_none());
+    }
+
+    #[test]
+    fn fix1_enter_after_a_passing_recorder_arms_the_field() {
+        use ft_prefs_core::table::Slot;
+        // R5: a hand edit left the recorder quiet with nothing in hand; it passes the plain Enter and goes off. That
+        // Enter arms the field, as when nothing records; ae7bdcc returned the recorder's pass and lost it.
+        assert_eq!(key_route(Some(None), Some(Slot::Summon)), KeyRoute::Arm(Slot::Summon));
+        assert_eq!(key_route(None, Some(Slot::History)), KeyRoute::Arm(Slot::History));
+        // The recorder's own answer is final, Enter or not: the consumed message in hand stays swallowed.
+        assert_eq!(key_route(Some(Some(true)), Some(Slot::Summon)), KeyRoute::Answer(true));
+        assert_eq!(key_route(Some(Some(false)), None), KeyRoute::Answer(false));
+        assert_eq!(key_route(Some(None), None), KeyRoute::Pass);
+        assert_eq!(key_route(None, None), KeyRoute::Pass);
+    }
+
+    #[test]
+    fn fix1_the_window_s_destruction_ends_the_recording_and_clears_the_page() {
+        use ft_prefs_core::recorder::{Input, Recorder, Step};
+        use ft_prefs_core::table::Slot;
+        // R7, sketch 3.2: whatever path destroyed the window, nothing of its page is left.
+        let mut recorder = Recorder::OFF;
+        assert_eq!(recorder.step(Input::Arm), Step::Armed);
+        RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(Slot::Summon), recorder }));
+        IN_HAND.with(|i| i.set(true));
+        HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((HWND(std::ptr::dangling_mut()), Slot::Summon, "x".to_string())));
+        assert!(end_hotkeys_page(), "the recording ended");
+        assert!(!recording() && !swallowing(), "nothing records or swallows after the window is gone");
+        assert!(RECORDING.with(|r| r.get()).slot.is_none());
+        assert!(!IN_HAND.with(|i| i.get()));
+        assert!(SHOWN_HOTKEYS.with(|s| s.get()).is_none());
+        assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()));
+        assert!(!end_hotkeys_page(), "a second end has nothing to end");
     }
 }

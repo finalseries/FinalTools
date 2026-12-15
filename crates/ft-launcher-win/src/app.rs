@@ -2595,6 +2595,17 @@ fn history_settings_saved(c: ClipSettings) {
     history_dispatch(clip::Event::SettingsChanged(settings));
 }
 
+/// The log line of a change the table made. A release that failed was logged once as kept aside (`log_failed`), so
+/// it is not said to be released (fix 1, R6).
+fn changed_line(slot: HotkeySlot, name: &str, id: HotkeyId, released: Option<HotkeyId>, failed: &[table::Failed]) -> String {
+    let old = match released {
+        None => ", nothing released".to_string(),
+        Some(r) if failed.iter().any(|f| f.id == r) => String::new(),
+        Some(r) => format!(", id {} released", r.get()),
+    };
+    format!("hotkeys: {} {name} held as id {}{old}", slot_name(slot), id.get())
+}
+
 /// How the hub's apply ended before its outcome is said (section 4).
 #[derive(Debug, PartialEq, Eq)]
 enum HubEnd {
@@ -2731,8 +2742,7 @@ fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::Hotkeys
     let name = hotkey_text(new);
     match outcome {
         table::Outcome::Changed { released, id, retried } => {
-            let old = released.map_or("nothing".to_string(), |r| format!("id {}", r.get()));
-            log(&format!("hotkeys: {} {name} held as id {}, {old} released", slot_name(slot), id.get()));
+            log(&changed_line(slot, &name, id, released, &failed));
             match slot {
                 HotkeySlot::Summon => {
                     if let Some(mut s) = with(|a| a.session.settings().clone()) {
@@ -5630,6 +5640,15 @@ mod tests {
                 assert_eq!(notice_click(true, nested, dialog), want, "entry, nested {nested}, dialog {dialog}");
             }
         }
+    }
+
+    #[test]
+    fn fix1_a_release_that_failed_is_not_said_to_be_released() {
+        let id = |n: i32| HotkeyId::from_message(n).expect("an id");
+        let failed = [table::Failed { id: id(1), error: ft_prefs_core::table::RegisterError { code: 5 } }];
+        assert_eq!(changed_line(HotkeySlot::Summon, "F13", id(3), Some(id(1)), &failed), "hotkeys: summon F13 held as id 3");
+        assert_eq!(changed_line(HotkeySlot::Summon, "F13", id(3), Some(id(1)), &[]), "hotkeys: summon F13 held as id 3, id 1 released");
+        assert_eq!(changed_line(HotkeySlot::History, "F14", id(4), None, &[]), "hotkeys: history F14 held as id 4, nothing released");
     }
 
     /// D9's settling step as it finds things in the ordinary case: the latest deactivation of the launcher, still

@@ -338,11 +338,13 @@ impl HotkeyTable {
 
     /// A value the file now holds (a hand edit, or the session's RegisterHotkey effect): it is stored whatever
     /// becomes of it; the old id is released once the new one is held, or when the new one cannot be. An equal
-    /// value is refused and the old one stays (REQ-249 as today). The same value again changes nothing.
+    /// value is refused and the old one stays (REQ-249 as today). The same value again changes nothing. The ids kept
+    /// aside are released again first, whatever the outcome, as `change` does (sketch 2.1's next attempt).
     pub fn adopt(&mut self, slot: Slot, hk: Hotkey, reg: &mut impl Registrar) -> Adopted {
         if self.closed {
             return Adopted::Closed;
         }
+        self.release_aside(reg);
         let row = self.row(slot);
         if hk == row.stored {
             return Adopted::Same;
@@ -350,7 +352,6 @@ impl HotkeyTable {
         if let Some(other) = self.refuses(slot, hk) {
             return Adopted::RefusedSameAs(other);
         }
-        self.release_aside(reg);
         let now = self.try_hold(hk, reg);
         let released = match row.status {
             Status::Registered(old) => {
@@ -628,6 +629,35 @@ mod tests {
         t.release_all(&mut sys);
         assert!(sys.ours.is_empty(), "{:?}", sys.ours);
         assert!(t.aside().is_empty() && t.take_failed().is_empty());
+    }
+
+    /// One release of F9 fails when the summon moves to F13: id 1 is kept aside, still held by us.
+    fn one_failed_release() -> (HotkeyTable, FakeSystem) {
+        let (mut t, mut sys) = started();
+        sys.stuck = 1;
+        assert!(matches!(t.change(Slot::Summon, k(F13), k(F9), &mut sys, |_| Ok(())), Outcome::Changed { .. }));
+        assert_eq!(t.aside(), [HotkeyId(1)]);
+        sys.log.clear();
+        (t, sys)
+    }
+
+    #[test]
+    fn fix1_an_adopt_of_the_same_value_releases_the_ids_kept_aside() {
+        // R6: the launcher's own echo of a saved value is a Same adopt; it is the next attempt sketch 2.1 promises.
+        let (mut t, mut sys) = one_failed_release();
+        assert_eq!(t.adopt(Slot::Summon, k(F13), &mut sys), Adopted::Same);
+        assert_eq!(sys.log, ["unregister 1"], "id 1 released again");
+        assert!(t.aside().is_empty());
+        assert!(!sys.holds(k(F9)), "F9 is free");
+    }
+
+    #[test]
+    fn fix1_an_adopt_refused_as_the_other_row_releases_the_ids_kept_aside() {
+        let (mut t, mut sys) = one_failed_release();
+        assert_eq!(t.adopt(Slot::History, k(F13), &mut sys), Adopted::RefusedSameAs(Slot::Summon));
+        assert_eq!(sys.log, ["unregister 1"], "id 1 released again");
+        assert!(t.aside().is_empty());
+        assert_eq!(t.row(Slot::History).stored, k(F11), "the refused edit changed nothing else");
     }
 
     #[test]

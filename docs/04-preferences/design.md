@@ -397,7 +397,7 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
 
 | Part | Where | What |
 | --- | --- | --- |
-| The table | `ft-prefs-core/src/table.rs` | Pure. Each slot (呼出, 剪贴板历史) has a stored value and a status, `Registered(id)` or `Unavailable(Form, Taken or SameAs)`. Every registration and release goes through it, so SAFE-402 is a property of one type. Ids come from a counter, never 0 and never above 0xBFFF. A change registers the new value under a fresh id before anything is saved, releases the new id if the save is refused, and releases the old id last, so there is no moment when neither works (REQ-416). An id whose release fails is kept aside, owned by no row, released again at the next change and at 退出, and logged once with the system's code. After 退出 (`release_all`) the table registers nothing. |
+| The table | `ft-prefs-core/src/table.rs` | Pure. Each slot (呼出, 剪贴板历史) has a stored value and a status, `Registered(id)` or `Unavailable(Form, Taken or SameAs)`. Every registration and release goes through it, so SAFE-402 is a property of one type. Ids come from a counter, never 0 and never above 0xBFFF. A change registers the new value under a fresh id before anything is saved, releases the new id if the save is refused, and releases the old id last, so there is no moment when neither works (REQ-416). An id whose release fails is kept aside, owned by no row, released again at the next change or hand edit and at 退出, and logged once with the system's code; the log does not call it released. After 退出 (`release_all`) the table registers nothing. |
 | The recorder | `ft-prefs-core/src/recorder.rs` | Pure, a phase and one modifier state (sketch 3.1). Each key message comes with the modifier state of that message (`GetKeyState`, read while it is handled), so no set of keys seen down is kept and a lost or renamed key-up cannot wedge it. A combination is taken at the first key-up after a main key went down. Esc cancels, Tab leaves, Enter starts over, a second main key is refused, Shift alone is refused as modifiers only. A key-down a row holds is marked `ours` and changes nothing; our own `WM_HOTKEY` is that press. |
 | Key names | `ft-prefs-core/src/keyname.rs`, `ft-launcher-win/src/hotkeys.rs` | The name every text gives a hotkey. An OEM key shows the current layout's character, read from the UI thread's layout when the name is made (Q4 a); a later key that repeats an earlier key's character keeps `0x..`. |
 | The system side | `ft-launcher-win/src/hotkeys.rs` | `RegisterHotKey` with `MOD_NOREPEAT` and `UnregisterHotKey` on the launcher's window, the modifier state of a key message, `ImmGetVirtualKey` for an input method's key-down, `WM_HOTKEY`'s combination, and the field's input context removed (`ImmAssociateContext` with none). |
@@ -442,7 +442,15 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
   activates may not count. If it is refused, the window still opens on 快捷键 and the system flashes its taskbar button.
 - **Defaults outside the tests' reach.** Desktop-test builds restore Ctrl+Alt+Shift+F16 and F17, so no test registers
   Alt+Space or Alt+Shift+V; a unit test compiled only without the feature pins the release targets to `Hotkey::DEFAULT`
-  and `ClipSettings::HOTKEY`.
+  and `ClipSettings::HOTKEY`. The desktop-test build's registrar also answers those two exact combinations "already
+  registered" (1409) before any system call, so no path of a test (a record, a hand edit, a start on a reset
+  `clipboard.json`) can register the person's own hotkeys; the release build has no such answer, which a unit test pair
+  gated on the feature shows. K-429, which holds Alt+Shift+V itself, gets the same taken notice either way.
+- **Line heights from the texts.** The hint and each reason line are as high as the longest text they can show needs
+  at the column's width: lines counted with each advance at an upper bound of the page's font (one em for a CJK
+  character, 9 DIP for an ASCII one, above the 8 DIP measured for hotkey names), plus one line of margin. A reason line
+  can show `只按了修饰键…`, which takes four lines in a column of 240 to 256 DIP. 恢复默认 is 80 DIP wide, so the field
+  holds the prompt and a name such as `Ctrl+Alt+Shift+F16` at the default size.
 - **PR 2's unguarded save stays as it is (the owner's ruling).** The 输入窗 page's one save of a launcher value has no
   generation check, so a hand edit accepted between its drain and its save can be written over until the next drain
   queues it again. PR 5's own path does not have this, since its one save is the guarded one and the echo's save is
@@ -471,12 +479,16 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
 whose main key was not pressed in that gesture (judged on the messages that reach the window), and Esc ends every
 state. Three properties over random sequences hold these on the page over the table and a fake system.
 1. A modifier of the chord let go just before the chord, its key-up still queued: the modifiers-only line where in
-   order the table's reason would stay, and the chord saves nothing.
+   order the table's reason would stay, and the chord saves nothing. A main key pressed after the tap and before the
+   chord's main key, overtaken with it, starts an attempt and is saved after the table's reason (Ctrl+K after the
+   summon's Ctrl+F5). After our own Shift+Tab left the field, its Tab key-down, if delivered, goes to the dialog
+   manager and the focus moves one more control back.
 2. A modifier of our own hotkey, held since before the click that armed the field, whose key-up is retrieved before
    that hotkey's notification: the modifiers-only line, then the table's reason; the next attempt is swallowed until
    that modifier's last key-up.
 3. A main key whose key-down our own hotkey with a modifier overtook: the table's reason where in order two main keys
-   would be refused, and the chord saves nothing.
+   would be refused, and the chord saves nothing. When a tapped modifier's queued key-up ended the drain first, the
+   overtaken key is saved after the reason (limit 1).
 4. A main key pressed while our own hotkey's modifiers are still held after its result: nothing; the field records
    again once the modifiers are let go.
 5. A main key whose key-down our own hotkey with no modifier overtook: that key, which the person pressed, is saved
@@ -489,14 +501,23 @@ state. Three properties over random sequences hold these on the page over the ta
 **What stays the system's.** Whether a killed process's hotkeys are freed at once is the system's: only the registering
 thread frees a hotkey, and a killed process runs no clean-up. A process that ends between a registration and the old
 release holds both until it exits, and the file still holds the old value (or the new one, if the save came first),
-which the next start uses. Whether a click on the notice lets the settings window take the foreground is the system's
+which the next start uses. At the end of a session the process ends without closing the table: the system frees its
+hotkeys when the process ends, and `WM_ENDSESSION` keeps PR 3's bounded save alone. Whether a click on the notice lets the settings window take the foreground is the system's
 decision. The name of an OEM key follows the layout of the program's own UI thread, which can differ from the layout of
 the program the person types in, and a page already shown re-reads names at its next refresh, not on a layout change.
 
 **Other limits.**
 - A notice clicked after its 8 s is gone; the second start, which the summon-taken notice names, is the other way in.
-- The longest joined notice at start, with the link sentence in its two hotkey parts, is about 384 characters. Its fit
-  on the monitor is asserted by a desktop test, which keeps a capture of it.
+- The longest start notice reachable is 445 characters: every file unreadable, so the defaults Alt+Space and
+  Alt+Shift+V run, and both taken by other programs (a kept file's `-n` suffix, given only to a second set-aside in the
+  same second, adds characters). A desktop test places a 384-character joined notice with the link sentence in two
+  parts and keeps a capture of it, and measures the 445-character text against the same window and work area. The
+  notice has a border, so its paint rectangle is 2 px lower than the text, as in PR 1's test; the arithmetic cannot
+  see those 2 px, and the capture is the evidence.
+- A name of 30 characters, such as `Ctrl+Alt+Shift+Win+PrintScreen`, is wider than the field at the default size and
+  ends in an ellipsis there; the window text and the reason line carry it whole.
+- The settings window's destruction ends a recording on every path, a close already in progress too, and clears the
+  page's state, so no key or `WM_HOTKEY` is routed to a window that is gone.
 - The guard that keeps a press from a recording field while a nested loop of ours runs cannot be reached on the
   desktop, since entering any such loop ends the recording first (a focus loss, a deactivation, the window's move,
   size or menu loop); a unit test covers its decision and a hand check its wiring.

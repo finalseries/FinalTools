@@ -5898,7 +5898,7 @@ mod preferences {
         mod hotkeys_page {
             use super::*;
             use ft_launcher_win::app::WM_TEST_RECORD;
-            use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_SHIFT};
+            use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, VIRTUAL_KEY, VK_SHIFT};
             use std::sync::atomic::AtomicI32;
             use std::sync::mpsc;
 
@@ -5987,7 +5987,15 @@ mod preferences {
                         }
                         let _ = done_tx.send(Err(code));
                     });
-                    let granted = granted_rx.recv_timeout(WAIT).unwrap_or(false);
+                    let Ok(granted) = granted_rx.recv_timeout(WAIT) else {
+                        // No answer in time: the thread is made to give up (the release asked at once, so a late grant
+                        // is let go on that thread) and joined before this returns, so nothing is registered after the
+                        // test believes it holds nothing (fix 1).
+                        drop(release_tx);
+                        let _ = thread.join();
+                        println!("rival: {} not answered in time; given up", name_of(vk));
+                        return Rival { granted: false, release: None, done: None, thread: None };
+                    };
                     println!("rival: {} granted {granted}", name_of(vk));
                     Rival { granted, release: Some(release_tx), done: Some(done_rx), thread: Some(thread) }
                 }
@@ -6029,6 +6037,46 @@ mod preferences {
                         } else {
                             panic!("rival: release failed ({code})");
                         }
+                    }
+                }
+            }
+
+            /// Keys this test holds down across waits and assertions (fix 1, R8; the pattern of the kit's `LeftHeld`, the
+            /// kit unedited): each is let go when the test lets it go, or when the guard drops on a failed path. While
+            /// unwinding, the key-ups go straight to SendInput, since the kit's checks before a key may panic a second
+            /// time; what was sent is reported by a fallible write to standard error, never by a panic.
+            struct KeysHeld {
+                down: Vec<VIRTUAL_KEY>,
+            }
+
+            impl KeysHeld {
+                fn press(keys: &[VIRTUAL_KEY]) -> KeysHeld {
+                    let inputs: Vec<INPUT> = keys.iter().map(|k| key_input(*k, false)).collect();
+                    send_keys(&inputs);
+                    KeysHeld { down: keys.to_vec() }
+                }
+
+                fn release(&mut self, keys: &[VIRTUAL_KEY]) {
+                    let inputs: Vec<INPUT> = keys.iter().map(|k| key_input(*k, true)).collect();
+                    send_keys(&inputs);
+                    self.down.retain(|k| !keys.contains(k));
+                }
+            }
+
+            impl Drop for KeysHeld {
+                fn drop(&mut self) {
+                    if self.down.is_empty() {
+                        return;
+                    }
+                    let ups: Vec<INPUT> = self.down.iter().rev().map(|k| key_input(*k, true)).collect();
+                    if std::thread::panicking() {
+                        use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::SendInput;
+                        // SAFETY: key-up inputs built by the kit, for keys this test pressed.
+                        let sent = unsafe { SendInput(&ups, std::mem::size_of::<INPUT>() as i32) };
+                        use std::io::Write;
+                        let _ = writeln!(std::io::stderr().lock(), "keys: {} key-ups sent while unwinding, {sent} accepted", ups.len());
+                    } else {
+                        send_keys(&ups);
                     }
                 }
             }
@@ -6198,10 +6246,56 @@ mod preferences {
                 h
             }
 
-            /// Clicks the middle of the notice window.
+            /// Clicks the middle of the notice window. The desk is quiet first, then the notice is checked still shown
+            /// right before the click: a notice hides after its 8 s, and a click after that is said so, not a later
+            /// time-out (fix 1).
             fn click_notice(notice: HWND) {
+                quiet_desk();
+                assert!(is_shown(notice), "the notice had gone before the click (a notice hides after 8 s)");
                 let r = rect_of(notice);
                 click_at((r.left + r.right) / 2, (r.top + r.bottom) / 2, false);
+            }
+
+            /// The shown control of the settings window whose dialog id is `id` (settings/hotkeys.rs: 162 the summon's
+            /// field, 164 its reason line).
+            fn control(settings: HWND, id: i32) -> HWND {
+                use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetDlgCtrlID};
+                unsafe extern "system" fn each(h: HWND, l: LPARAM) -> ft_launcher_win::windows::core::BOOL {
+                    // SAFETY: `l` is the vector below, alive for the whole enumeration.
+                    unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
+                    true.into()
+                }
+                let mut all: Vec<HWND> = Vec::new();
+                // SAFETY: an enumeration of a window of the launcher, collected into a vector of this frame.
+                unsafe {
+                    let _ = EnumChildWindows(Some(settings), Some(each), LPARAM(&mut all as *mut _ as isize));
+                }
+                // SAFETY: a plain query.
+                all.into_iter().find(|h| unsafe { GetDlgCtrlID(*h) } == id && is_shown(*h)).unwrap_or_default()
+            }
+
+            /// `text` measured in control `h`'s own font (WM_GETFONT) as N4 measures, with DrawTextW and DT_CALCRECT:
+            /// wrapped at the control's client width as a left-aligned static wraps, or on one line. Returns the text's
+            /// width and height and the control's client width and height, in physical pixels.
+            fn measured_in(h: HWND, text: &str, wrap: bool) -> (i32, i32, i32, i32) {
+                use ft_launcher_win::windows::Win32::Foundation::WPARAM;
+                use ft_launcher_win::windows::Win32::Graphics::Gdi::{DrawTextW, GetDC, ReleaseDC, SelectObject, DT_CALCRECT, DT_EXPANDTABS, DT_SINGLELINE, DT_WORDBREAK, HGDIOBJ};
+                use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_GETFONT};
+                // SAFETY: queries on a control of the launcher, and its own device context, released here.
+                unsafe {
+                    let mut client = RECT::default();
+                    GetClientRect(h, &mut client).expect("the control's client area");
+                    let font = HGDIOBJ(SendMessageW(h, WM_GETFONT, Some(WPARAM(0)), Some(LPARAM(0))).0 as *mut _);
+                    let dc = GetDC(Some(h));
+                    let old = SelectObject(dc, font);
+                    let mut rc = RECT { left: 0, top: 0, right: client.right, bottom: 0 };
+                    let mut wide: Vec<u16> = text.encode_utf16().collect();
+                    let flags = DT_CALCRECT | if wrap { DT_WORDBREAK | DT_EXPANDTABS } else { DT_SINGLELINE };
+                    DrawTextW(dc, &mut wide, &mut rc, flags);
+                    SelectObject(dc, old);
+                    ReleaseDC(Some(h), dc);
+                    (rc.right - rc.left, rc.bottom - rc.top, client.right, client.bottom)
+                }
             }
 
             /// The page: both stored names, both reason lines present and empty, the fields' window texts, nothing
@@ -6395,10 +6489,13 @@ mod preferences {
                 l.quit();
             }
 
-            /// K-408: Shift alone, then K alone, then Esc change nothing; each refusal is said, and Esc clears it.
+            /// K-408: Shift alone, then K alone, then Esc change nothing; each refusal is said, and Esc clears it. With
+            /// the modifiers-only line shown, the reason line and the field are measured in their own font and the page
+            /// is captured under [`CAPTURES`] as `pr5-hotkeys-refusal-<dpi>-<secs>-<pid>.bmp` (fix 1, R3).
             /// Writes: the window's reason and window lines as each key arrives, published at each `QUERY`. Reads: the
-            /// raw state, the file's bytes. Precondition: `recording summon` before Shift; each line seen before the
-            /// next key. Log: not read.
+            /// raw state, the file's bytes, the controls' rectangles and font, the window's pixels. Precondition:
+            /// `recording summon` before Shift; each line seen before the next key; the line seen before the
+            /// measure and the capture. Log: not read.
             #[test]
             fn k408_shift_k_and_esc_change_nothing() {
                 let _one = serial();
@@ -6415,6 +6512,34 @@ mod preferences {
                 press(VK_SHIFT);
                 let m = state(&l, &setup, "the modifiers-only line", |m| is(m, "settings_summon_reason", only));
                 assert!(need(&m, "settings_summon_window").ends_with(only), "{m:?}");
+                // R3: from the controls' own rectangles and their own font, the line shown, the longest line a row can
+                // show and the field's texts are not cut; then the page with the line is captured.
+                let window: HWND = HWND(need(&m, "settings_hwnd").parse::<usize>().expect("a handle") as *mut _);
+                let (reason, field) = (control(window, 164), control(window, 162));
+                assert!(!reason.is_invalid() && !field.is_invalid(), "the summon's reason line and field are shown");
+                let longest = "Ctrl+Alt+Shift+Win+PrintScreen 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。";
+                for text in [only, longest] {
+                    let (_, h, w, room) = measured_in(reason, text, true);
+                    println!("reason line {w} x {room} px: {text} takes {h} px");
+                    assert!(h <= room, "the reason line holds {text:?}: {h} px in {room}");
+                }
+                // SAFETY: a plain query.
+                let dpi = unsafe { ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow(field) }.max(96);
+                let pad = ft_launcher_win::settings::layout::scale(6, dpi);
+                for text in [ft_launcher_win::settings::hotkeys::text::RECORDING.to_string(), name_of(F16)] {
+                    let (wide, _, w, _) = measured_in(field, &text, false);
+                    println!("field {w} px wide at DPI {dpi}: {text} takes {wide} px");
+                    assert!(wide <= w - 2 * pad, "the field holds {text:?}: {wide} px in {}", w - 2 * pad);
+                }
+                let r = rect_of(window);
+                let (cw, ch) = (r.right - r.left, r.bottom - r.top);
+                assert_uncovered(window, r, "before the 快捷键 capture");
+                let pixels = window_pixels(r.left, r.top, cw, ch);
+                assert_uncovered(window, r, "after the 快捷键 capture");
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let path = Path::new(CAPTURES).join(format!("pr5-hotkeys-refusal-{dpi}-{secs}-{}.bmp", std::process::id()));
+                save_bmp(&path, cw, ch, &pixels);
+                println!("the 快捷键 page with the modifiers-only line, {cw} x {ch} at DPI {dpi}, is saved as {}", path.display());
                 press(VIRTUAL_KEY(0x4B));
                 let no_modifier = ft_launcher_win::settings::hotkeys::text::no_modifier("K");
                 state(&l, &setup, "the no-modifier line naming K", |m| is(m, "settings_summon_reason", &no_modifier));
@@ -6425,7 +6550,8 @@ mod preferences {
                 l.quit();
             }
 
-            /// A chord by keys is taken at its first key-up; the modifiers' key-ups drain; no menu mode follows.
+            /// A chord by keys is taken at its first key-up; the modifiers' key-ups drain; no menu mode follows. The
+            /// four keys are held through [`KeysHeld`], so a failed wait or assertion lets them go (fix 1, R8).
             /// Writes: the window's seen, recording and stored lines as the keys arrive, the store, published at each
             /// `QUERY`. Reads: the raw state, the decoded file. Precondition: F13's key-down counted before F13 goes
             /// up; three modifier key-ups counted before the menu state is read. Log: not read.
@@ -6440,14 +6566,14 @@ mod preferences {
                 open_settings(&l, &setup);
                 to_hotkeys(&l, &setup);
                 arm(&l, &setup, "summon");
-                send_keys(&[key_input(VK_CONTROL, false), key_input(VK_MENU, false), key_input(VK_SHIFT, false), key_input(VIRTUAL_KEY(F13), false)]);
+                let mut keys = KeysHeld::press(&[VK_CONTROL, VK_MENU, VK_SHIFT, VIRTUAL_KEY(F13)]);
                 let m = state(&l, &setup, "F13's key-down counted", |m| m.contains_key("settings_recorder_seen") && seen(m).0 >= 1);
                 assert_eq!(need(&m, "settings_recording"), "summon", "still recording while all four are held");
                 assert_eq!(hotkey_line(&m, "summon").0, name_of(F9), "nothing stored yet");
-                send_keys(&[key_input(VIRTUAL_KEY(F13), true)]);
+                keys.release(&[VIRTUAL_KEY(F13)]);
                 state(&l, &setup, "F13 stored at its key-up", |m| is(m, "settings_summon", &name_of(F13)));
                 assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.hotkey == chord_of(F13))), "settings.json holds F13");
-                send_keys(&[key_input(VK_CONTROL, true), key_input(VK_MENU, true), key_input(VK_SHIFT, true)]);
+                keys.release(&[VK_CONTROL, VK_MENU, VK_SHIFT]);
                 let m = state(&l, &setup, "three modifier key-ups counted", |m| modifier_ups(m) >= 3);
                 assert_eq!(need(&m, "settings_recording"), "none");
                 assert_eq!(need(&m, "settings_focus"), "summon");
@@ -6529,8 +6655,8 @@ mod preferences {
 
             /// An unavailable row (REQ-416 ③) is marked with its line, and a recording recovers it.
             /// Writes: the window's lines, the launcher's raw lines, published at each `QUERY`. Reads: the raw state.
-            /// Precondition: the tray shown before its 设置; the settings window in front before the page command.
-            /// Log: not read.
+            /// Precondition: the tray shown before its 设置; the settings window shown before the page command (its
+            /// foreground printed). Log: not read.
             #[test]
             fn an_unavailable_row_is_marked_and_a_recording_recovers_it() {
                 let _one = serial();
@@ -6546,11 +6672,14 @@ mod preferences {
                 assert!(
                     wait_until(WAIT, || {
                         hwnd = live(&l).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
-                        !hwnd.is_invalid() && foreground() == hwnd
+                        !hwnd.is_invalid()
                     }),
-                    "the settings window in front\n{}",
+                    "the settings window shown\n{}",
                     desk_line(l.hwnd, l.pid())
                 );
+                // Printed, as PR 3's tray test prints it: the system may deny the foreground. Nothing below needs it:
+                // the page command and the record seam are messages (fix 1).
+                println!("the settings window in front after the tray's 设置: {}", foreground() == hwnd);
                 let m = to_hotkeys(&l, &setup);
                 let line = format!("{BAD_TEXT} 不是可用的组合，现在不可用。请录制新的快捷键。");
                 assert_eq!(need(&m, "settings_summon_reason"), line);
@@ -6567,9 +6696,10 @@ mod preferences {
             /// 快捷键 with the taken line; a second start still summons; 设置 still reaches the window; once the other
             /// program lets go, the window's activation holds the hotkey again.
             /// Writes: the store (the record), the launcher's `notice_entry`, `hotkey` and window lines at each
-            /// `QUERY`, the second process's exit. Reads: the raw state, the kit state's notice, the exit code, the
-            /// foreground. Precondition: the rival granted before the restart; the notice and its entry seen before the
-            /// click; the input field's text seen before Enter. Log: not read.
+            /// `QUERY`, the second process's exit, the history shown by F11. Reads: the raw state, the kit state's
+            /// notice and mode, the exit code, the foreground. Precondition: the rival granted before the restart; the
+            /// notice and its entry seen before the click; the input field's text seen before Enter; the history shown
+            /// and the launcher in front before FRONT. Log: not read.
             #[test]
             fn k418_a_taken_hotkey_with_the_tray_hidden_and_the_notice_entry() {
                 let _one = serial();
@@ -6612,8 +6742,13 @@ mod preferences {
                 assert!(wait_until(WAIT, || foreground() == hwnd), "设置 brings the settings window forward; {}", desk_line(l.hwnd, l.pid()));
                 state(&l, &setup, "back on 快捷键", |m| is(m, "settings_page", "快捷键"));
                 assert_eq!(rival.release(), Ok(()));
-                // The window inactive, then active again on the page: the row is tried again.
-                l.summon();
+                // The window inactive, then active again on the page: the row is tried again. The history's chord,
+                // which the restart holds (F11, id 2), puts the launcher's own window in front, so the settings window
+                // goes inactive and FRONT may take the foreground back. Not the summon's chord (the row is F15 and not
+                // held) and not a second start, which retries by itself and would hide a broken retry (fix 1, R1).
+                history_hotkey();
+                l.wait_shown("the history shown over the settings window", |s| s.mode == "history");
+                assert!(wait_until(WAIT, || foreground() == l.hwnd), "the launcher in front before FRONT; {}", desk_report());
                 assert_eq!(l.command(WM_TEST_SETTINGS, FRONT), 1, "the window's front command");
                 let m = state(&l, &setup, "the summon held again", |m| is(m, "settings_summon_reason", "") && m.get("hotkey summon").is_some_and(|v| v.contains("\tregistered ")));
                 assert_eq!(hotkey_line(&m, "summon").0, name_of(F15));
@@ -6689,14 +6824,22 @@ mod preferences {
                 l.quit();
             }
 
-            /// N4: the longest joined notice, now with the link sentence in two of its parts, fits its monitor: from
-            /// the notice's own layout numbers no line is cut, and the window's own rectangle is saved under
-            /// [`CAPTURES`].
+            /// N4: a long joined start notice, 384 characters with the link sentence in two of its parts, is placed and
+            /// fits its monitor, and the window's own rectangle is saved under [`CAPTURES`]
+            /// (`C:/dev/ft-plans/04-preferences/captures`, outside the repository) as
+            /// `pr5-longest-notice-<chars>-<secs>-<pid>.bmp`. The longest start notice reachable, 445 characters (every
+            /// file unreadable, so the defaults Alt+Space and Alt+Shift+V run, both taken; pr5-fix1-report R9), is built
+            /// from the product's texts and measured against the same window and work area; nothing is held for it.
+            /// What the arithmetic proves, and what it does not (fix 1, R9): the window is as high as the program's
+            /// placement, no line break changes, and the window lies in its work area. The notice has a border
+            /// (WS_BORDER), so its paint rectangle is 2 px lower than the text, as in PR 1's
+            /// `the_longest_joined_notice_fits_its_monitor`; the check below cannot see those 2 px, and the capture is
+            /// the evidence for them.
             /// Writes: the launcher's notice and `notice_entry` at the start's hold release, published in the state.
             /// Reads: the kit state's notice, the raw state, the notice window's rectangle and this process's measure.
             /// Precondition: the joined notice and its window seen before it is measured. Log: not read.
             #[test]
-            fn the_longest_notice_with_the_link_fits_and_is_captured() {
+            fn a_long_joined_notice_with_the_link_fits_and_is_captured() {
                 let _one = serial();
                 let mut setup = Setup::new("pr5-longest-notice");
                 setup.settings.hotkey = BAD;
@@ -6716,7 +6859,7 @@ mod preferences {
                 let s = l.wait("the joined notice", |s| s.notice.as_deref().is_some_and(|n| parts.iter().all(|p| n.contains(p.as_str()))));
                 let notice = s.notice.unwrap();
                 let chars = notice.chars().count();
-                println!("the longest joined notice: {chars} characters");
+                println!("the placed joined notice: {chars} characters");
                 assert_eq!(notice.matches(LINK).count(), 2, "the two hotkey parts carry the link sentence: {notice}");
                 let m = state(&l, &setup, "the joined notice's entry", |m| m.contains_key("notice"));
                 assert!(notice_entry(&m), "the joined notice carries the entry of its hotkey parts");
@@ -6727,7 +6870,20 @@ mod preferences {
                 assert!(inside(fit.window), "the notice window lies inside its monitor's work area: {fit:?}");
                 assert_eq!(fit.window.bottom - fit.window.top, fit.place_height + 2 * fit.margin, "this process measures as the program does: {fit:?}");
                 assert_eq!(fit.paint_lines, fit.place_lines, "the frame changes no line break: {fit:?}");
-                assert!(fit.margin + fit.paint_height <= fit.client_height, "the client area holds every wrapped line: {fit:?}");
+                assert!(fit.margin + fit.paint_height <= fit.client_height, "the client area holds every wrapped line but the border's 2 px: {fit:?}");
+                // R9: the longest reachable start notice, from the product's texts, against the same window's width
+                // and work area.
+                let names = ["settings", "clipboard", "actions", "preferences", "userdata"].map(|f| format!("{f}.json.unreadable-1797016455")).join("、");
+                let longest = [
+                    format!("FinalTools：快捷键 Alt+Space 已被其他程序占用，暂时无法用它呼出输入窗。{LINK}更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。"),
+                    format!("FinalTools：快捷键 Alt+Shift+V 已被其他程序占用，暂时无法用它呼出剪贴板历史。{LINK}更换剪贴板历史的快捷键。"),
+                    format!("FinalTools：「输入窗」「剪贴板历史」「动作」「个性化」设置无法读取，已改用默认值，其他设置不受影响；「自添条目、别名、固定与使用历史」无法读取，现在是空的。原来的内容仍在数据文件夹中：{names}。"),
+                ]
+                .join(" ");
+                assert_eq!(longest.chars().count(), 445, "the longest reachable start notice: {longest}");
+                let long = measure(window, &longest);
+                println!("the longest reachable notice, 445 characters: {long:?}");
+                assert!(long.place_height + 2 * long.margin <= long.work.bottom - long.work.top, "the longest reachable notice fits its work area's height: {long:?}");
                 let (w, h) = (fit.window.right - fit.window.left, fit.window.bottom - fit.window.top);
                 let inner = RECT {
                     left: fit.client.left - fit.window.left + 2,
