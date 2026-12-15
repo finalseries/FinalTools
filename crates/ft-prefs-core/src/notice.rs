@@ -240,9 +240,9 @@ mod tests {
         assert!(one_line(&report_notice(&rec).unwrap()));
     }
 
-    const TAKEN: &str = "FinalTools：快捷键 Alt+Shift+V 已被其他程序占用，暂时无法用它呼出剪贴板历史。请在设置中更换剪贴板历史的快捷键。";
-    const LAUNCHER_TAKEN: &str = "FinalTools：快捷键 Ctrl+Alt+Shift+F9 已被其他程序占用，暂时无法用它呼出输入窗。请在设置中更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。";
-    const BAD_FORM: &str = "FinalTools：保存的呼出快捷键 K 不是可用的组合，没有启用。请在设置中更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。";
+    const TAKEN: &str = "FinalTools：快捷键 Alt+Shift+V 已被其他程序占用，暂时无法用它呼出剪贴板历史。点击此提示，打开设置更换剪贴板历史的快捷键。";
+    const LAUNCHER_TAKEN: &str = "FinalTools：快捷键 Ctrl+Alt+Shift+F9 已被其他程序占用，暂时无法用它呼出输入窗。点击此提示，打开设置更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。";
+    const BAD_FORM: &str = "FinalTools：保存的呼出快捷键 K 不是可用的组合，没有启用。点击此提示，打开设置更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。";
 
     #[test]
     fn held_notices() {

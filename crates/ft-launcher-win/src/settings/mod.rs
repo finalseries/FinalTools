@@ -14,6 +14,7 @@
 pub mod appearance;
 mod controls;
 pub mod general;
+pub mod hotkeys;
 mod launcher;
 pub mod layout;
 pub mod page;
@@ -44,6 +45,7 @@ use crate::util::{guarded, log};
 pub use fields::{Change, Done};
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
+pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow};
 pub use page::{Current, PageId};
 use launcher::Reason;
 use page::Page;
@@ -70,6 +72,9 @@ pub enum Entry {
     /// The tray menu's 设置 (04's REQ-411): no foreground precondition, no focus check after; `Up` unless the window
     /// could not be made.
     Tray { launcher: HWND },
+    /// A click on a hotkey notice (REQ-401 ③): input to our own process, so the window may take the foreground;
+    /// otherwise as `Tray`.
+    Notice { launcher: HWND },
 }
 
 /// What the window needs from the app.
@@ -153,6 +158,20 @@ thread_local! {
     static LAST_CUSTOM: Cell<Option<Rgb>> = const { Cell::new(None) };
     /// R1: high contrast as the app resolved it, for the title bar; `false` until the app says otherwise.
     static HIGH_CONTRAST: Cell<bool> = const { Cell::new(false) };
+    /// The 快捷键 page's hooks, installed once by the app; without them the page is not listed.
+    static HOTKEYS: Cell<Option<HotkeysHooks>> = const { Cell::new(None) };
+    /// The rows the 快捷键 page last took from the app: what a recording is applied against.
+    static SHOWN_HOTKEYS: Cell<Option<HotkeysNow>> = const { Cell::new(None) };
+    /// The field being recorded and its recorder; ended by a result, Esc, Tab, a focus loss, a page switch, a close.
+    static RECORDING: Cell<hotkeys::Recording> = const { Cell::new(hotkeys::Recording { slot: None, recorder: ft_prefs_core::recorder::Recorder::OFF }) };
+    /// A key message for the field was retrieved and `record_key` has not yet handed it to the recorder (V2): set by
+    /// [`key_retrieved`], cleared when `record_key` takes the message.
+    static IN_HAND: Cell<bool> = const { Cell::new(false) };
+    /// The refusal said on a slot's line, with the field it was said for, until the next recording of that slot or a
+    /// page switch: a page made again has another field, so a stale line is not shown there.
+    static HOTKEY_SAID: RefCell<Option<(HWND, ft_prefs_core::table::Slot, String)>> = const { RefCell::new(None) };
+    #[cfg(feature = "desktop-tests")]
+    static SEEN: Cell<Seen> = const { Cell::new(Seen { downs: 0, hotkeys: 0, ups: 0, modifier_ups: 0 }) };
 }
 
 #[cfg(feature = "desktop-tests")]
@@ -178,14 +197,348 @@ fn general_now() -> Option<GeneralNow> {
 
 /// The pages the window lists: 输入窗, with 常规 and 外观 each when the app installed its hooks (the window's own
 /// tests install none and see 输入窗 alone).
-pub fn pages_shown() -> &'static [PageId] {
-    use PageId::{Appearance, General, Launcher};
-    match (GENERAL.with(|g| g.get().is_some()), APPEARANCE.with(|a| a.get().is_some())) {
-        (true, true) => PageId::ALL,
-        (true, false) => &[General, Launcher],
-        (false, true) => &[Launcher, Appearance],
-        (false, false) => &[Launcher],
+pub fn pages_shown() -> Vec<PageId> {
+    PageId::ALL
+        .iter()
+        .copied()
+        .filter(|p| match p {
+            PageId::Launcher => true,
+            PageId::General => GENERAL.with(|g| g.get().is_some()),
+            PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
+            PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
+        })
+        .collect()
+}
+
+/// Installs the 快捷键 page's hooks; from then on the window lists 快捷键. Called once, before the message loop.
+pub fn install_hotkeys(hooks: HotkeysHooks) {
+    HOTKEYS.with(|h| h.set(Some(hooks)));
+}
+
+fn hotkeys_now() -> Option<HotkeysNow> {
+    HOTKEYS.with(|h| h.get()).and_then(|h| (h.current)())
+}
+
+/// The app's publish after any change of a hotkey row (a recording, 恢复默认, a hand edit, a retry): the page shows
+/// `now`; a field being recorded keeps its prompt.
+pub fn hotkeys_changed(now: &HotkeysNow) {
+    SHOWN_HOTKEYS.with(|s| s.set(Some(*now)));
+    hotkeys_show();
+}
+
+/// The 快捷键 page, if shown, as the rows last taken: the prompt in the recording field and the said line.
+fn hotkeys_show() {
+    let Some(w) = slot() else { return };
+    let Page::Hotkeys(p) = w.page else { return };
+    let Some(now) = SHOWN_HOTKEYS.with(|s| s.get()).or_else(hotkeys_now) else { return };
+    let rec = RECORDING.with(|r| r.get());
+    let recording = rec.slot.filter(|_| rec.recorder.recording());
+    HOTKEY_SAID.with(|said| {
+        let said = said.borrow();
+        let said = said.as_ref().filter(|(field, slot, _)| p.field(*slot) == *field).map(|(_, slot, text)| (*slot, text.as_str()));
+        p.refresh(&now, recording, said);
+    });
+}
+
+/// The slot's line says `text`, or nothing, until the next recording of that slot or a page switch.
+fn hotkeys_say(slot: ft_prefs_core::table::Slot, text: Option<String>) {
+    let field = match slot_page_hotkeys() {
+        Some(p) => p.field(slot),
+        None => HWND::default(),
+    };
+    HOTKEY_SAID.with(|said| {
+        let mut said = said.borrow_mut();
+        match text {
+            Some(t) => *said = Some((field, slot, t)),
+            None => {
+                if said.as_ref().is_some_and(|(_, s, _)| *s == slot) {
+                    *said = None;
+                }
+            }
+        }
+    });
+}
+
+fn slot_page_hotkeys() -> Option<hotkeys::Page> {
+    match slot()?.page {
+        Page::Hotkeys(p) => Some(p),
+        _ => None,
     }
+}
+
+/// A hand edit changed a row (`adopt` saw `Adopted::Held`, V2): a recording ends first, with no key state read
+/// (`Input::Edited` with `IN_HAND`: the key message in hand, if any, is consumed; what follows drains while a modifier
+/// is held), with `settings: recording ended (hotkeys changed by the file)`; then the page shows `now` as
+/// [`hotkeys_changed`] does.
+pub fn hotkeys_edited(now: &HotkeysNow) {
+    let in_hand = IN_HAND.with(|i| i.get());
+    let mut rec = RECORDING.with(|r| r.get());
+    if rec.slot.is_some() && rec.recorder.step(ft_prefs_core::recorder::Input::Edited { in_hand }) == ft_prefs_core::recorder::Step::Cancelled {
+        log("settings: recording ended (hotkeys changed by the file)");
+    }
+    if !rec.recorder.swallowing() {
+        rec.slot = None;
+    }
+    RECORDING.with(|r| r.set(rec));
+    hotkeys_changed(now);
+}
+
+/// The app loop's call after `GetMessageW`, before the mailboxes are drained: `IN_HAND` says whether `msg` is a key
+/// message `record_key` would hand to the recorder, so a hand edit applied in that drain consumes it (V2).
+pub fn key_retrieved(msg: &MSG) {
+    let key = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP);
+    // SAFETY: plain queries on our own window.
+    let mine = slot().is_some_and(|w| msg.hwnd == w.hwnd || unsafe { IsChild(w.hwnd, msg.hwnd).as_bool() });
+    IN_HAND.with(|i| i.set(key && mine && swallowing()));
+}
+
+/// Whether a hotkey field is recording (it shows the prompt): the launcher's WM_HOTKEY, once checked against the
+/// table, then goes to [`hotkey_pressed`]. Not the same as [`swallowing`]: after a result the key-ups still drain.
+pub fn recording() -> bool {
+    let rec = RECORDING.with(|r| r.get());
+    rec.slot.is_some() && rec.recorder.recording()
+}
+
+/// Whether key messages still go to the recorder: recording, or draining the key-ups after a result.
+pub fn swallowing() -> bool {
+    let rec = RECORDING.with(|r| r.get());
+    rec.slot.is_some() && rec.recorder.swallowing()
+}
+
+/// WM_HOTKEY while a field records, after `on_hotkey` checked its id and combination against the table: the
+/// combination is that field's result (a combination this program holds). With a modifier, the key messages that
+/// follow drain until its modifiers are let go (V1). `false` if nothing records.
+pub fn hotkey_pressed(hk: ft_common::summon::Hotkey) -> bool {
+    if !recording() {
+        return false;
+    }
+    #[cfg(feature = "desktop-tests")]
+    SEEN.with(|s| s.set(Seen { hotkeys: s.get().hotkeys + 1, ..s.get() }));
+    let _ = recorder_step(ft_prefs_core::recorder::Input::Hotkey(hk));
+    true
+}
+
+/// One input to the recorder of the field being recorded, and what its step means for the page: `Some(true)`
+/// swallowed, `Some(false)` for the dialog manager (Leave), `None` passed on as if the recorder were not there.
+fn recorder_step(input: ft_prefs_core::recorder::Input) -> Option<bool> {
+    use ft_prefs_core::recorder::Step;
+    let mut rec = RECORDING.with(|r| r.get());
+    let slot = rec.slot?;
+    let step = rec.recorder.step(input);
+    if !rec.recorder.swallowing() {
+        rec.slot = None;
+    }
+    // Written back before anything below can reach the recorder again (the hub's drains, a hand edit).
+    RECORDING.with(|r| r.set(rec));
+    match step {
+        Step::Pass => None,
+        Step::Swallow => Some(true),
+        Step::Armed => {
+            hotkeys_armed(slot);
+            Some(true)
+        }
+        Step::Leave => {
+            log("settings: recording ended (tab)");
+            hotkeys_show();
+            Some(false)
+        }
+        Step::Cancelled => {
+            log("settings: recording ended (esc)");
+            // Esc clears the line (K-408's third step).
+            hotkeys_say(slot, None);
+            hotkeys_show();
+            Some(true)
+        }
+        Step::Refused(r) => {
+            let text = hotkeys::refused_text(r);
+            log(&format!("settings: recording refused: {text}"));
+            hotkeys_say(slot, Some(text));
+            hotkeys_show();
+            hotkeys_in_view(slot);
+            Some(true)
+        }
+        Step::Recorded(hk) => {
+            hotkeys_apply(HotkeysEdit::Record(slot, hk));
+            Some(true)
+        }
+    }
+}
+
+/// A recording of `slot` starts, or starts over: its line clears and the test count restarts.
+fn hotkeys_armed(slot: ft_prefs_core::table::Slot) {
+    hotkeys_say(slot, None);
+    #[cfg(feature = "desktop-tests")]
+    SEEN.with(|s| s.set(Seen::default()));
+    hotkeys_show();
+}
+
+/// A click, Space or Enter on `slot`'s field: it records, or starts the attempt over.
+fn hotkeys_arm(slot: ft_prefs_core::table::Slot) {
+    let mut recorder = ft_prefs_core::recorder::Recorder::OFF;
+    let _ = recorder.step(ft_prefs_core::recorder::Input::Arm);
+    RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder }));
+    hotkeys_armed(slot);
+}
+
+/// The field and the line under it, both in view.
+fn hotkeys_in_view(slot: ft_prefs_core::table::Slot) {
+    if let Some(p) = slot_page_hotkeys() {
+        let reason = if slot == ft_prefs_core::table::Slot::Summon { p.summon_reason } else { p.history_reason };
+        ensure_visible(&[p.field(slot), reason]);
+    }
+}
+
+/// One key message while [`swallowing`], before the dialog manager, through `hotkeys::recorder_input` (the message's
+/// own modifier state, and `ours` from [`hotkeys_now`] read at this message, T1; `IN_HAND` cleared): `Some(true)`
+/// swallowed, `Some(false)` for the dialog manager (Tab), `None` not the recorder's, which includes a key passed on
+/// when a drain ends: it goes on through the rest of `pre_translate` as any key. Enter on a field that is not
+/// recording arms it.
+fn record_key(w: &Window, msg: &MSG) -> Option<bool> {
+    if !matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+        return None;
+    }
+    IN_HAND.with(|i| i.set(false));
+    let Page::Hotkeys(p) = w.page else { return None };
+    if swallowing() {
+        let holds = |hk| hotkeys_now().is_some_and(|n| n.holds(hk));
+        let input = crate::hotkeys::recorder_input(msg, holds)?;
+        #[cfg(feature = "desktop-tests")]
+        seen_key(input);
+        return recorder_step(input);
+    }
+    if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) {
+        if let Some(slot) = p.field_slot(msg.hwnd) {
+            hotkeys_arm(slot);
+            return Some(true);
+        }
+    }
+    None
+}
+
+/// Test builds only: one key message the recorder took, counted in the current attempt.
+#[cfg(feature = "desktop-tests")]
+fn seen_key(input: ft_prefs_core::recorder::Input) {
+    use ft_prefs_core::recorder::{is_modifier, Input};
+    let mut s = SEEN.with(|s| s.get());
+    match input {
+        Input::KeyDown { vk, repeat: false, .. } if !is_modifier(vk) => s.downs += 1,
+        Input::KeyUp { vk, .. } if is_modifier(vk) => s.modifier_ups += 1,
+        Input::KeyUp { .. } => s.ups += 1,
+        _ => {}
+    }
+    SEEN.with(|c| c.set(s));
+}
+
+/// What a hotkey field draws now: `hotkeys::field_part` for its slot's row, and whether it records (the accent frame).
+fn hotkeys_field_part(field: HWND) -> (String, bool) {
+    let Some(p) = slot_page_hotkeys() else { return (String::new(), false) };
+    let Some(slot) = p.field_slot(field) else { return (String::new(), false) };
+    let Some(now) = SHOWN_HOTKEYS.with(|s| s.get()).or_else(hotkeys_now) else { return (String::new(), false) };
+    let rec = RECORDING.with(|r| r.get());
+    let recording = rec.slot == Some(slot) && rec.recorder.recording();
+    let row = now.row(slot);
+    (hotkeys::field_part(row, recording, &crate::hotkeys::text(row.stored)), recording)
+}
+
+/// Enter on 恢复默认 (R16): handled here, as PR 4's 选择颜色, because the window-wide Enter swallow below would eat it.
+fn hotkeys_enter(w: &Window, msg: &MSG) -> bool {
+    let Page::Hotkeys(p) = w.page else { return false };
+    if msg.message != WM_KEYDOWN || msg.wParam.0 != usize::from(VK_RETURN.0) {
+        return false;
+    }
+    let Some(slot) = p.default_slot(msg.hwnd) else { return false };
+    hotkeys_apply(HotkeysEdit::Default(slot));
+    true
+}
+
+/// Test builds only: what the recorder saw in the current attempt (reset on each arm), printed and used as a barrier
+/// by the desktop tests, never as a pass condition for what no page settles.
+#[cfg(feature = "desktop-tests")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// Key-downs of a main key (not a modifier, not a repeat).
+    pub downs: u32,
+    pub hotkeys: u32,
+    /// Key-ups of keys that are not modifiers.
+    pub ups: u32,
+    /// Key-ups of modifiers, counted apart (S8): a test waits for the last one before it reads the menu state.
+    pub modifier_ups: u32,
+}
+
+/// A notification on the 快捷键 page.
+fn hotkeys_command(said: hotkeys::HotkeysSaid) {
+    use hotkeys::HotkeysSaid;
+    match said {
+        HotkeysSaid::Nothing => {}
+        HotkeysSaid::Arm(slot) => hotkeys_arm(slot),
+        HotkeysSaid::Default(slot) => hotkeys_apply(HotkeysEdit::Default(slot)),
+        HotkeysSaid::LostFocus(slot) => {
+            if RECORDING.with(|r| r.get()).slot == Some(slot) {
+                cancel_recording("focus lost");
+            }
+        }
+    }
+}
+
+/// Hands a recorded combination or 恢复默认 to the app and shows the answer. A refused recording keeps the field
+/// recording (`Recorder::rearm`); a refused 恢复默认 shows its reason and arms nothing. `Dropped` shows
+/// `general::text::FILE_CHANGED` on the slot's line and arms nothing (W3). The match names every case, with no
+/// wildcard.
+fn hotkeys_apply(edit: HotkeysEdit) {
+    let Some(hooks) = HOTKEYS.with(|h| h.get()) else { return };
+    let slot = match edit {
+        HotkeysEdit::Record(slot, _) | HotkeysEdit::Default(slot) => slot,
+    };
+    let Some(shown) = SHOWN_HOTKEYS.with(|s| s.get()).or_else(hotkeys_now) else { return };
+    let done = (hooks.apply)(edit, shown.row(slot).stored);
+    let (now, said, rearm) = match &done {
+        HotkeysDone::Applied(now) | HotkeysDone::Same(now) => (now, None, false),
+        // Q1 (a): a refused recording keeps the field recording; a refused 恢复默认 arms nothing (R16).
+        HotkeysDone::Refused { reason, now } => (now, Some(reason.clone()), matches!(edit, HotkeysEdit::Record(..))),
+        // W3: a Record dropped under a hand edit is no refusal; nothing is armed.
+        HotkeysDone::Dropped(now) => (now, Some(general::text::FILE_CHANGED.to_string()), false),
+    };
+    if rearm {
+        RECORDING.with(|r| {
+            let mut rec = r.get();
+            if rec.slot.is_none() || rec.slot == Some(slot) {
+                rec.slot = Some(slot);
+                rec.recorder.rearm();
+                r.set(rec);
+            }
+        });
+    }
+    if let Some(text) = &said {
+        log(&format!("settings: 快捷键 change not made: {text}"));
+    }
+    let shown_said = said.is_some();
+    hotkeys_say(slot, said);
+    hotkeys_changed(now);
+    if shown_said {
+        hotkeys_in_view(slot);
+    }
+}
+
+/// Page entry, or the window active again on the page: rows the system refused are tried again.
+fn hotkeys_retry() {
+    let Some(hooks) = HOTKEYS.with(|h| h.get()) else { return };
+    if let Some(now) = (hooks.retry)() {
+        hotkeys_changed(&now);
+    }
+}
+
+/// Recording ends without a word (focus lost, page switch, close).
+fn cancel_recording(why: &str) {
+    let mut rec = RECORDING.with(|r| r.get());
+    if rec.slot.is_none() {
+        return;
+    }
+    if rec.recorder.step(ft_prefs_core::recorder::Input::Cancel) == ft_prefs_core::recorder::Step::Cancelled {
+        log(&format!("settings: recording ended ({why})"));
+    }
+    rec.slot = None;
+    RECORDING.with(|r| r.set(rec));
+    hotkeys_show();
 }
 
 /// Installs the 外观 page's hooks; from then on the window lists 外观. Called once, before the message loop.
@@ -545,7 +898,7 @@ fn register() -> bool {
 pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened: impl FnOnce()) -> Started {
     let launcher = match entry {
         Entry::Action { launcher } => launcher,
-        Entry::Tray { .. } => return open_from_tray(page, look, hooks),
+        Entry::Tray { .. } | Entry::Notice { .. } => return open_from_tray(page, look, hooks),
     };
     // SAFETY: a plain query.
     if unsafe { GetForegroundWindow() } != launcher {
@@ -590,6 +943,10 @@ fn open_from_tray(page: Option<PageId>, look: Look, hooks: Hooks) -> Started {
                 if let Some(id) = page {
                     if id != w.page.id() {
                         switch_to(id);
+                        // The switch only stores the new page's first control; a notice's click puts the focus on it.
+                        if let Some(n) = slot().filter(|n| n.page.id() == id) {
+                            let _ = SetFocus(Some(n.page.first_focus()));
+                        }
                     }
                 }
                 return Started::Up;
@@ -678,7 +1035,9 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
     pending(|p| *p = Pending::default());
     let general = general_now();
     let appearance = appearance_now();
-    let w = create(page.unwrap_or(pages_shown()[0]), look, &now, general.as_ref(), appearance.as_ref()).ok_or(refused)?;
+    let hotkeys = hotkeys_now();
+    let w = create(page.unwrap_or(pages_shown()[0]), look, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref()).ok_or(refused)?;
+    SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
@@ -702,7 +1061,14 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
 }
 
 /// Creates the window, the page list, the page host and the page, hidden. A partial creation is destroyed.
-fn create(id: PageId, look: Look, now: &Current, general: Option<&GeneralNow>, appearance: Option<&AppearanceNow>) -> Option<Window> {
+fn create(
+    id: PageId,
+    look: Look,
+    now: &Current,
+    general: Option<&GeneralNow>,
+    appearance: Option<&AppearanceNow>,
+    hotkeys: Option<&HotkeysNow>,
+) -> Option<Window> {
     let r = layout::place(look.work, look.dpi, |c| frame(c, look.dpi));
     // SAFETY: creating our own windows; a failure destroys what was made.
     unsafe {
@@ -740,7 +1106,7 @@ fn create(id: PageId, look: Look, now: &Current, general: Option<&GeneralNow>, a
                 None,
             )
             .ok()?;
-            let page = Page::create(id, host, now, general, appearance)?;
+            let page = Page::create(id, host, now, general, appearance, hotkeys)?;
             Some((pages, host, page))
         })();
         let Some((pages, host, page)) = made else {
@@ -899,6 +1265,13 @@ pub fn pre_translate(msg: &MSG) -> bool {
     let mine = msg.hwnd == w.hwnd || unsafe { IsChild(w.hwnd, msg.hwnd).as_bool() };
     if !mine {
         return false;
+    }
+    if let Some(swallowed) = record_key(&w, msg) {
+        // SAFETY: the dialog manager on our own window with a message of this thread (Tab leaves the field).
+        return swallowed || unsafe { IsDialogMessageW(w.hwnd, msg).as_bool() };
+    }
+    if hotkeys_enter(&w, msg) {
+        return true;
     }
     if let Page::Appearance(p) = w.page {
         if msg.message == WM_KEYDOWN && msg.hwnd == p.custom && msg.wParam.0 == usize::from(VK_RETURN.0) {
@@ -1071,6 +1444,7 @@ pub fn close_exit() {
 /// a change still waiting keeps the window open, with the reason beside the field. A close that comes inside a hub
 /// run (a message one of its calls dispatched) is carried out by that run when it ends.
 fn close_asked(hwnd: HWND) {
+    cancel_recording("close");
     REFUSED.with(|r| r.borrow_mut().clear());
     APPEARANCE_REFUSED.with(|r| r.set(!appearance_commit_typed()));
     pending(|p| p.left());
@@ -1113,12 +1487,14 @@ fn switch_to(id: PageId) {
     // The 常规 page is read again on entering it (REQ-410).
     let general = general_now();
     let appearance = appearance_now();
+    let hotkeys = hotkeys_now();
+    cancel_recording("page switch");
     w.page.destroy();
-    let page = match Page::create(id, w.host, &now, general.as_ref(), appearance.as_ref()) {
+    let page = match Page::create(id, w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref()) {
         Some(p) => p,
         None => {
             log("settings: a page could not be created");
-            match Page::create(w.page.id(), w.host, &now, general.as_ref(), appearance.as_ref()) {
+            match Page::create(w.page.id(), w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref()) {
                 Some(p) => p,
                 None => return,
             }
@@ -1134,8 +1510,12 @@ fn switch_to(id: PageId) {
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
+    SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     layout_page();
+    if page.id() == PageId::Hotkeys {
+        hotkeys_retry();
+    }
 }
 
 fn names(fields: &[LauncherField]) -> String {
@@ -1165,6 +1545,9 @@ fn on_command(id: u16, code: u32, ctl: HWND) {
         return;
     }
     let Some(w) = slot() else { return };
+    if let Some(said) = w.page.hotkeys_command(id, code) {
+        return hotkeys_command(said);
+    }
     if let Some(edit) = w.page.general_command(id, code) {
         general_click(edit);
         return;
@@ -1311,9 +1694,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_COMMAND if low(wp.0) as u16 == ID_PAGES && high(wp.0) == LBN_SELCHANGE => {
             let w = w?;
             if !CLOSING.with(|c| c.get()) {
-                if let Some(id) = controls::selected_row(w.pages).and_then(|r| pages_shown().get(r)) {
-                    if *id != w.page.id() {
-                        switch_to(*id);
+                if let Some(id) = controls::selected_row(w.pages).and_then(|r| pages_shown().get(r).copied()) {
+                    if id != w.page.id() {
+                        switch_to(id);
                     }
                 }
             }
@@ -1364,9 +1747,16 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // SAFETY: forwarding to our own page host.
             Some(unsafe { SendMessageW(w.host, msg, Some(wp), Some(lp)) })
         }
+        // S3: the window's own move, size or menu loop runs with this window still active, so no deactivation
+        // ends a recording; it ends as the loop starts. The default handling goes on.
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+            cancel_recording(if msg == WM_ENTERSIZEMOVE { "move or size loop" } else { "menu loop" });
+            None
+        }
         WM_ACTIVATE => {
             let state = low(wp.0);
             if state == WA_INACTIVE {
+                cancel_recording("deactivated");
                 if OPENING.with(|o| o.get()) {
                     Lost::record(&LOST, Lost::Inactive);
                 }
@@ -1388,6 +1778,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // Back from elsewhere (Task Manager, say): the 常规 page is read again (REQ-410).
             if let Some(now) = general_now() {
                 general_changed(&now);
+            }
+            // And the 快捷键 page tries again what the system refused (section 5).
+            if w.page.id() == PageId::Hotkeys {
+                hotkeys_retry();
             }
             Some(LRESULT(0))
         }
@@ -1491,6 +1885,13 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
             // SAFETY: the structure the control handed us for this message.
             let d = unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) };
             match w.page {
+                Page::Hotkeys(p) if p.field_slot(d.hwndItem).is_some() => {
+                    let (text, recording) = hotkeys_field_part(d.hwndItem);
+                    controls::draw_hotkey_field(d, &text, recording, &w.palette, w.font, w.dpi);
+                }
+                Page::Hotkeys(p) if d.hwndItem == p.summon_default || d.hwndItem == p.history_default => {
+                    controls::draw_button(d, hotkeys::text::DEFAULT, &w.palette, w.font, w.dpi);
+                }
                 Page::Appearance(p) if d.hwndItem == p.pick => {
                     controls::draw_button(d, appearance::text::PICK, &w.palette, w.font, w.dpi);
                 }
@@ -1604,6 +2005,11 @@ pub fn test_lines() -> String {
         out.push_str(&format!("settings_appearance_note\t{}\n", esc(&a.note)));
         out.push_str(&format!("settings_high_contrast_line\t{}\n", esc(&a.high_contrast_line)));
     }
+    if let Some(h) = &s.hotkeys {
+        out.push_str(&hotkeys_lines(h));
+    }
+    // Every open page (S8): the recorder's lines are not the 快捷键 page's, so a page switch reads `none` there.
+    out.push_str(&recorder_lines());
     out.push_str(&palette_line());
     out.push_str(&format!("settings_close_seq\t{}\n", CLOSE_SEQ.with(|c| c.get())));
     // SAFETY: a plain query of this thread's focus.
@@ -1622,6 +2028,10 @@ pub fn test_lines() -> String {
         (s.appearance.as_ref().map_or(HWND::default(), |a| a.accent_list), "accent"),
         (s.appearance.as_ref().map_or(HWND::default(), |a| a.custom_field), "custom"),
         (s.appearance.as_ref().map_or(HWND::default(), |a| a.pick_button), "pick"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.summon_field), "summon"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.summon_default), "summon_default"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_field), "history"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_default), "history_default"),
     ];
     // No focus is `none` before the comparison: a page control that does not exist is a null handle too.
     let name = if focus.is_invalid() { "none" } else { named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n) };
@@ -1685,6 +2095,27 @@ impl TestCommand {
             _ => TestCommand::Unknown,
         }
     }
+}
+
+/// Test builds only (WM_TEST_RECORD): the page's path for a combination recorded in a slot, or 恢复默认, without key
+/// messages. `false` unless the 快捷键 page is shown.
+#[cfg(feature = "desktop-tests")]
+pub fn test_record(wp: usize) -> bool {
+    if slot_page_hotkeys().is_none() {
+        return false;
+    }
+    let slot = if wp & (1 << 16) != 0 { ft_prefs_core::table::Slot::History } else { ft_prefs_core::table::Slot::Summon };
+    if wp & (1 << 31) != 0 {
+        hotkeys_apply(HotkeysEdit::Default(slot));
+        return true;
+    }
+    let bit = |n: u32| wp & (1 << n) != 0;
+    let hk = ft_common::summon::Hotkey { ctrl: bit(8), alt: bit(9), shift: bit(10), win: bit(11), virtual_key: (wp & 0xFF) as u16 };
+    // The page's path from a result: the field recorded, the recorder ended with it (a refusal arms it again).
+    hotkeys_arm(slot);
+    RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder: ft_prefs_core::recorder::Recorder::OFF }));
+    hotkeys_apply(HotkeysEdit::Record(slot, hk));
+    true
 }
 
 /// Test builds only: carries out `c` on the live window. 1 if done (or posted), 0 otherwise.
@@ -1774,6 +2205,9 @@ pub struct Snapshot {
     pub general_line: String,
     /// The 外观 page's controls and what they show, when it is the page shown.
     pub appearance: Option<AppearanceShown>,
+    /// The 快捷键 page's controls and what they show, when it is the page shown. Test builds only (S7).
+    #[cfg(feature = "desktop-tests")]
+    pub hotkeys: Option<HotkeysShown>,
     /// Text typed and changes waiting, by field.
     pub waiting: Vec<LauncherField>,
     pub dpi: u32,
@@ -1798,6 +2232,83 @@ pub struct AppearanceShown {
     pub reason: String,
     pub note: String,
     pub high_contrast_line: String,
+}
+
+/// The 快捷键 page as shown: its controls in tab order, the fields' texts and the two lines. Test builds only (S7).
+#[cfg(feature = "desktop-tests")]
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct HotkeysShown {
+    pub summon_field: HWND,
+    pub summon_default: HWND,
+    pub history_field: HWND,
+    pub history_default: HWND,
+    /// The stored names the fields draw.
+    pub summon_text: String,
+    pub history_text: String,
+    /// The fields' window texts, which a screen reader reads (R4).
+    pub windows: [String; 2],
+    pub reasons: [String; 2],
+}
+
+#[cfg(feature = "desktop-tests")]
+fn hotkeys_shown(p: &hotkeys::Page) -> HotkeysShown {
+    use ft_prefs_core::table::Slot;
+    let part = |slot: Slot| hotkeys_field_part(p.field(slot)).0;
+    HotkeysShown {
+        summon_field: p.summon,
+        summon_default: p.summon_default,
+        history_field: p.history,
+        history_default: p.history_default,
+        summon_text: part(Slot::Summon),
+        history_text: part(Slot::History),
+        windows: [crate::dialogs::text_of(p.summon), crate::dialogs::text_of(p.history)],
+        reasons: [p.reason_text(Slot::Summon), p.reason_text(Slot::History)],
+    }
+}
+
+/// Test builds only: `settings_summon`, `settings_history` (the stored names), `settings_summon_reason`,
+/// `settings_history_reason`, `settings_summon_window` and `settings_history_window` (the fields' window texts). Each
+/// key once, so a missing line is a failure in the test, not an empty value.
+#[cfg(feature = "desktop-tests")]
+fn hotkeys_lines(h: &HotkeysShown) -> String {
+    // As `test_lines` writes its values.
+    let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
+    let mut out = String::new();
+    out.push_str(&format!("settings_summon\t{}\n", esc(&h.summon_text)));
+    out.push_str(&format!("settings_history\t{}\n", esc(&h.history_text)));
+    out.push_str(&format!("settings_summon_reason\t{}\n", esc(&h.reasons[0])));
+    out.push_str(&format!("settings_history_reason\t{}\n", esc(&h.reasons[1])));
+    out.push_str(&format!("settings_summon_window\t{}\n", esc(&h.windows[0])));
+    out.push_str(&format!("settings_history_window\t{}\n", esc(&h.windows[1])));
+    out
+}
+
+/// Test builds only, for every open page (S8): `settings_recording` (`none`, `summon`, `history`, from `RECORDING`),
+/// `settings_recorder_seen` (main key-downs, WM_HOTKEY, other key-ups and modifier key-ups of the current attempt,
+/// tab-separated, from `SEEN`) and `settings_menu_mode` (1 if GetGUIThreadInfo gives GUI_INMENUMODE or
+/// GUI_SYSTEMMENUMODE).
+#[cfg(feature = "desktop-tests")]
+fn recorder_lines() -> String {
+    let rec = RECORDING.with(|r| r.get());
+    let recording = match rec.slot.filter(|_| rec.recorder.recording()) {
+        None => "none",
+        Some(ft_prefs_core::table::Slot::Summon) => "summon",
+        Some(ft_prefs_core::table::Slot::History) => "history",
+    };
+    let s = SEEN.with(|s| s.get());
+    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: a plain query of this thread's state; the structure is sized and outlives the call.
+    let menu = unsafe { GetGUIThreadInfo(windows::Win32::System::Threading::GetCurrentThreadId(), &mut info) }.is_ok()
+        && (info.flags.0 & (GUI_INMENUMODE.0 | GUI_SYSTEMMENUMODE.0)) != 0;
+    format!(
+        "settings_recording\t{recording}\nsettings_recorder_seen\t{}\t{}\t{}\t{}\nsettings_menu_mode\t{}\n",
+        s.downs,
+        s.hotkeys,
+        s.ups,
+        s.modifier_ups,
+        u8::from(menu)
+    )
 }
 
 fn appearance_shown(p: &appearance::Page) -> AppearanceShown {
@@ -1842,6 +2353,7 @@ pub fn snapshot() -> Option<Snapshot> {
         let (general, autostart_check, tray_check, general_line, appearance) = match w.page {
             Page::General(g) => (Some((controls::checked(g.autostart), controls::checked(g.tray))), g.autostart, g.tray, g.line(), None),
             Page::Appearance(a) => (None, none, none, String::new(), Some(appearance_shown(&a))),
+            Page::Hotkeys(_) => (None, none, none, String::new(), None),
             Page::Launcher(_) => return None,
         };
         return Some(Snapshot {
@@ -1867,6 +2379,8 @@ pub fn snapshot() -> Option<Snapshot> {
             tray_check,
             general_line,
             appearance,
+            #[cfg(feature = "desktop-tests")]
+            hotkeys: if let Page::Hotkeys(h) = w.page { Some(hotkeys_shown(&h)) } else { None },
             waiting: pending(|q| q.fields()),
             dpi: w.dpi,
             font_px: font_px_held(&w),
@@ -1899,6 +2413,8 @@ pub fn snapshot() -> Option<Snapshot> {
         tray_check: HWND::default(),
         general_line: String::new(),
         appearance: None,
+        #[cfg(feature = "desktop-tests")]
+        hotkeys: None,
         waiting: pending(|q| q.fields()),
         dpi: w.dpi,
         font_px: font_px_held(&w),

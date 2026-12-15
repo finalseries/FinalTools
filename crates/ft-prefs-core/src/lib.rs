@@ -5,7 +5,12 @@
 //!   decoder and encoder, and the checks that decide when a whole group starts from its defaults (REQ-408, SAFE-403).
 //! - [`prefs`]: this module's own settings in `preferences.json` (spec 2.9).
 //! - [`hotkey`]: the form a stored hotkey must have to be registered (REQ-414, REQ-416 ③).
+//! - [`keyname`]: the name a hotkey is shown and logged by (REQ-414).
+//! - [`table`]: each hotkey slot's stored value and whether the system holds it, the one path that registers and
+//!   releases (REQ-415, REQ-416, SAFE-402).
+//! - [`recorder`]: the hotkey field's recorder, fed key messages (REQ-414).
 //! - [`notice`]: the store's notices, and how notices placed close together are held and joined.
+//! - [`linked_notice`]: a hold of notices that knows which carry the 快捷键 entry (REQ-401 ③).
 //! - [`palette`]: the colours drawn for a theme mode, an accent and the system (REQ-412, REQ-413), and the contrast
 //!   arithmetic.
 //! - [`startup`]: 开机启动 (REQ-410): the Run value's text, the approval states and the test builds' fake entry.
@@ -27,7 +32,11 @@
 pub mod fields;
 pub mod groups;
 pub mod hotkey;
+pub mod keyname;
+pub mod linked_notice;
 pub mod notice;
 pub mod palette;
 pub mod prefs;
+pub mod recorder;
 pub mod startup;
+pub mod table;

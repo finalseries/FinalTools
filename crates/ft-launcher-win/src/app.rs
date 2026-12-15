@@ -23,7 +23,6 @@ use ft_clip_win::engine::{Engine, EngineOptions};
 use ft_clip_win::ops::{Done, Op, Ops};
 use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
-use ft_common::summon::{EqualHotkeys, Hotkeys};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
 use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
@@ -36,8 +35,9 @@ use ft_actions_core::registry::ContentKind;
 use ft_launcher_core::settings::Hotkey;
 use ft_launcher_core::user::UserItem;
 use ft_prefs_core::groups::Group;
-use ft_prefs_core::hotkey::form;
-use ft_prefs_core::notice::{kept_notice, report_notice, Held};
+use ft_prefs_core::table::{self, HotkeyId, HotkeyTable, Slot as HotkeySlot, Status as RowStatus, Why};
+use ft_prefs_core::linked_notice::LinkedHeld;
+use ft_prefs_core::notice::{kept_notice, report_notice};
 use ft_prefs_core::prefs::Prefs;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -53,8 +53,7 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetDoubleClickTime, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_INSERT, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+    GetActiveWindow, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_INSERT, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -143,8 +142,13 @@ pub const WM_TEST_LOOK: u32 = WM_APP + 0x38;
 /// with that colour, so the kit's own command (lParam 0) carries it. Returns 1, or 0 for any other wParam.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_PICK: u32 = WM_APP + 0x39;
-const HOTKEY_ID: i32 = 1;
-const HISTORY_HOTKEY_ID: i32 = 2;
+/// Test builds only (04's PR 5): records a combination in a slot of the 快捷键 page without key messages, through the
+/// page's own path. wParam: bit 16 the slot (0 summon, 1 history), bits 0-7 the virtual key, bits 8-11 Ctrl, Alt,
+/// Shift, Win; wParam 0x8000_0000 | slot << 16 is 恢复默认. Returns 1 if the page is shown, else 0.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_RECORD: u32 = WM_APP + 0x3A;
+/// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
+const HOTKEY_LINK: &str = "点击此提示，打开设置";
 const NOTICE_CLASS: &str = "FinalTools.Notice";
 const NOTICE_TIMER: usize = 1;
 /// On the launcher window: paint a confirm step again that no frame has shown yet.
@@ -221,8 +225,8 @@ struct App {
     session: Session,
     /// The history mode (02-clipboard).
     history: HistoryMode,
-    /// The two hotkeys as the settings give them (REQ-249).
-    hotkeys: Hotkeys,
+    /// Each hotkey slot: what the settings store and whether the system holds it for us (REQ-415, REQ-416).
+    table: HotkeyTable,
     clip_link: ClipSettingsLink,
     _clip_watch: Option<SettingsFileWatch>,
     /// The clipboard history's settings now in force.
@@ -243,8 +247,9 @@ struct App {
     startup: Option<&'static dyn StartupEntry>,
     prefs_link: PrefsLink,
     _prefs_watch: Option<SettingsFileWatch>,
-    /// While notices are held (at start, and while the mailboxes are drained), the hold.
-    held: Option<Held>,
+    /// While notices are held (at start, and while the mailboxes are drained), the hold, with each notice's entry
+    /// flag moving with its text (S4).
+    held: Option<LinkedHeld>,
     /// What actions run against: the real system, or in test builds the recorder.
     system: Arc<dyn System>,
     acted: ActionMailbox,
@@ -307,6 +312,10 @@ struct App {
     /// entry to the history, the operator's (S)).
     history_pressed: bool,
     notice: String,
+    /// The notice on screen carries the 快捷键 entry (R9): set by each placement with that notice's own flag, in the
+    /// same borrow as its text, cleared on hide. A join carries it as `LinkedHeld` says (S4). Never a search of the
+    /// text.
+    notice_entry: bool,
     detach_input_method: bool,
     #[cfg(feature = "desktop-tests")]
     state_file: Option<PathBuf>,
@@ -332,6 +341,10 @@ struct Summoner {
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static H: Cell<Handles> = Cell::new(Handles::default());
+    /// Rows changed through `adopt` (`Adopted::Held`), so the hub knows an edit came during its apply (V2).
+    static HOTKEY_EDITS: Cell<u64> = const { Cell::new(0) };
+    /// The rows as last read, for the hub's answer while the app state is in use.
+    static LAST_HOTKEYS: Cell<Option<settings::HotkeysNow>> = const { Cell::new(None) };
     /// Approval bytes off the observed rule that were logged already, so one value is logged once, not at every read.
     static UNKNOWN_APPROVAL_LOGGED: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     /// Test builds only: the tray menu's labels after a context-menu seam call.
@@ -562,7 +575,8 @@ pub fn run(opts: Options) -> i32 {
     let tap = Arc::new(Tap::default());
     tap.want(action_settings.bring_in.limit());
     let session = Session::with_actions(settings.clone(), user, monitors.infos.clone(), action_settings);
-    let hotkeys = Hotkeys::new(settings.hotkey, clip_settings.hotkey);
+    // Both registered here, before the window is named (S-01); what came of it is announced once the app exists.
+    let table = HotkeyTable::start(settings.hotkey, clip_settings.hotkey, &mut crate::hotkeys::System { hwnd: h.hwnd });
     let history = HistoryMode::new(history_session(&settings, &clip_settings, &monitors, None), None);
 
     H.with(|c| c.set(h));
@@ -609,7 +623,7 @@ pub fn run(opts: Options) -> i32 {
     let app = App {
         session,
         history,
-        hotkeys,
+        table,
         clip_link: links.clip.clone(),
         _clip_watch: clip_watch,
         clip: clip_settings,
@@ -627,7 +641,7 @@ pub fn run(opts: Options) -> i32 {
         prefs_link: links.prefs.clone(),
         _prefs_watch: prefs_watch,
         // The startup hold: released once start is over, just before the message loop.
-        held: Some(Held::new()),
+        held: Some(LinkedHeld::new()),
         system,
         acted: ActionMailbox::default(),
         tap,
@@ -668,6 +682,7 @@ pub fn run(opts: Options) -> i32 {
         handed: None,
         history_pressed: false,
         notice: String::new(),
+        notice_entry: false,
         detach_input_method: detach,
         #[cfg(feature = "desktop-tests")]
         state_file: opts.state_file.clone(),
@@ -684,7 +699,7 @@ pub fn run(opts: Options) -> i32 {
     // SAFETY: plain query on our window.
     set_edit_font(unsafe { GetDpiForWindow(h.hwnd) });
     let user_items = user_item_paths();
-    register_hotkeys();
+    announce_hotkeys();
     with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
     links.settings.attach(h.hwnd, WM_SETTINGS);
     // SAFETY: naming our own window; from here a second start finds it.
@@ -696,6 +711,7 @@ pub fn run(opts: Options) -> i32 {
     crate::tray_icon::make_now();
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
     settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
+    settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     start_engine(&opts.data_dir, clip_settings, h.hwnd);
@@ -718,6 +734,8 @@ pub fn run(opts: Options) -> i32 {
             if r <= 0 {
                 break;
             }
+            // A key message for the hotkey field in hand, for a hand edit the mailboxes bring (V2).
+            let _ = guarded("settings keys", || settings::key_retrieved(&msg));
             // Outcomes and settings whose announcement could not be posted arrive with the next message.
             guarded("mailboxes", drain_mailboxes);
             // 03's window info takes its own keys first; anything not for it goes on as before.
@@ -1163,22 +1181,7 @@ fn run_tray_command(c: TrayCommand) {
     match c {
         TrayCommand::ShowInput => summon_from_tray(Mode::Launcher),
         TrayCommand::ClipboardHistory => summon_from_tray(Mode::History),
-        TrayCommand::Settings => {
-            let h = handles();
-            hide_from_outside();
-            let palette = with(|a| a.palette);
-            let started = match palette.and_then(|p| settings::Look::at(h.hwnd, p)) {
-                None => Started::Failed(Failure::Refused),
-                Some(look) => settings::open(
-                    settings::Entry::Tray { launcher: h.hwnd },
-                    None,
-                    look,
-                    settings::Hooks { run: settings_run, current: settings_current },
-                    || {},
-                ),
-            };
-            log(&format!("settings (tray): {started:?}"));
-        }
+        TrayCommand::Settings => open_settings_at(|h| settings::Entry::Tray { launcher: h }, None),
         TrayCommand::Quit => request_quit(),
     }
 }
@@ -1210,11 +1213,16 @@ fn close_all() {
 /// window destroyed; the loop then ends.
 fn finish_close() {
     let h = handles();
-    // SAFETY: freeing our own hot keys, then destroying our own windows.
+    let (failed, held) = with(|a| {
+        a.table.release_all(&mut crate::hotkeys::System { hwnd: h.hwnd });
+        (a.table.take_failed(), a.table.aside().len())
+    })
+    .unwrap_or_default();
+    log_failed(&failed);
+    log(&format!("hotkeys: closed; {held} ids still held"));
+    // SAFETY: destroying our own windows.
     unsafe {
         let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
-        let _ = UnregisterHotKey(Some(h.hwnd), HOTKEY_ID);
-        let _ = UnregisterHotKey(Some(h.hwnd), HISTORY_HOTKEY_ID);
         let _ = DestroyWindow(h.notice);
         let _ = DestroyWindow(h.hwnd);
     }
@@ -1354,8 +1362,8 @@ fn drain_for_save(until: Instant) {
     events.extend(acted.into_iter().map(|(ticket, outcome)| Event::ActionFinished { ticket, outcome }));
     if let Some(mut s) = settings {
         // A hotkey equal to the history's keeps the earlier one, as when the settings are applied (02's REQ-249).
-        if with(|a| a.hotkeys.set_launcher(s.hotkey).is_err()).unwrap_or(false) {
-            s.hotkey = with(|a| a.hotkeys.launcher()).unwrap_or(s.hotkey);
+        if with(|a| a.table.refuses(HotkeySlot::Summon, s.hotkey).is_some()).unwrap_or(false) {
+            s.hotkey = with(|a| a.table.row(HotkeySlot::Summon).stored).unwrap_or(s.hotkey);
         }
         events.push(Event::SettingsChanged(s));
     }
@@ -1452,10 +1460,10 @@ fn apply_action_settings(s: ActionSettings) {
 /// New settings, from the link or the settings file, applied without a restart (REQ-60). A hotkey equal to the
 /// history's is refused with a notice and the earlier one stays (02's REQ-249).
 fn apply_settings(mut s: ft_launcher_core::settings::Settings) {
-    let Some((before, refused)) = with(|a| (a.hotkeys.history_registered(), a.hotkeys.set_launcher(s.hotkey).err())) else { return };
-    if let Some(e) = refused {
-        s.hotkey = with(|a| a.hotkeys.launcher()).unwrap_or(s.hotkey);
-        show_notice(&equal_hotkeys_text(e, false));
+    let Some((refused, stored)) = with(|a| (a.table.refuses(HotkeySlot::Summon, s.hotkey), a.table.row(HotkeySlot::Summon).stored)) else { return };
+    if refused.is_some() {
+        show_notice(&equal_hotkeys_text(s.hotkey, false));
+        s.hotkey = stored;
     }
     let changed = with(|a| *a.session.settings() != s).unwrap_or(false);
     if changed {
@@ -1474,9 +1482,6 @@ fn apply_settings(mut s: ft_launcher_core::settings::Settings) {
     .flatten();
     if let Some(h) = history {
         history_dispatch(clip::Event::SettingsChanged(h));
-    }
-    if with(|a| a.hotkeys.history_registered()).flatten() != before {
-        register_history_hotkey();
     }
 }
 
@@ -2139,27 +2144,12 @@ fn apply(effect: Effect) {
             log("notice: a colour copied");
             place_notice(&notice_text(&n));
         }
+        // REQ-401 ③: the summon-taken notice carries the 快捷键 entry, matched by name, not by its text (S4).
+        Effect::Notify(n @ Notice::HotkeyUnavailable(_)) => show_linked_notice(&notice_text(&n)),
         Effect::Notify(n) => show_notice(&notice_text(&n)),
-        Effect::RegisterHotkey(hk) => {
-            if let Err(e) = form(hk) {
-                // A stored hotkey of a form that is not a hotkey (REQ-416 ③): the old one is released, this one is
-                // not registered, and the notice says so.
-                // SAFETY: releasing our own hotkey on our window.
-                unsafe {
-                    let _ = UnregisterHotKey(Some(h.hwnd), HOTKEY_ID);
-                }
-                log(&format!("hotkey {} cannot be registered ({e:?}); not registered", hotkey_text(hk)));
-                hold_or_show(&launcher_bad_form_text(hk));
-                return;
-            }
-            // SAFETY: (re)registering our own hotkey on our window.
-            let ok = unsafe {
-                let _ = UnregisterHotKey(Some(h.hwnd), HOTKEY_ID);
-                RegisterHotKey(Some(h.hwnd), HOTKEY_ID, modifiers(hk), u32::from(hk.virtual_key)).is_ok()
-            };
-            log(&format!("hotkey {} registered: {ok}", hotkey_text(hk)));
-            dispatch(Event::HotkeyRegistered { ok });
-        }
+        // The session asks for the hotkey the settings now hold; the table adopts it, and does nothing when a page
+        // change already holds it.
+        Effect::RegisterHotkey(hk) => adopt(HotkeySlot::Summon, hk),
         Effect::SaveSettings => {
             with(|a| a.store.save_settings(a.session.settings()));
         }
@@ -2206,7 +2196,7 @@ fn run_tool(ticket: u64, tool: Tool) {
     match tool {
         // REQ-335: the history hotkey's switch. A refusal by the summon gate is silent (02's CW-14).
         Tool::ClipboardHistory => {
-            on_hotkey(HISTORY_HOTKEY_ID);
+            summon_by(HotkeySlot::History);
             let shown = with(|a| a.surface.shown() == Some(Mode::History)).unwrap_or(false);
             action_finished(ticket, if shown { ActionOutcome::Done } else { ActionOutcome::Cancelled });
         }
@@ -2237,6 +2227,7 @@ fn run_tool(ticket: u64, tool: Tool) {
         // 04-preferences' REQ-401 way 1: the window opens, or the open one comes forward; the start's answer
         // completes the ticket, as window info's does.
         Tool::Settings => {
+            retry_unavailable("settings opened");
             let palette = with(|a| a.palette);
             let started = match palette.and_then(|p| settings::Look::at(h.hwnd, p)) {
                 None => Started::Failed(Failure::Refused),
@@ -2488,58 +2479,388 @@ fn attach_engine() {
     });
 }
 
-/// Both hotkeys, registered at start in this one place (REQ-05, REQ-249). Equal ones: the launcher keeps its
-/// hotkey and the history's is not registered (the code owner's ruling of 2026-12-06).
-fn register_hotkeys() {
-    let Some(launcher) = with(|a| a.hotkeys.launcher()) else { return };
-    apply(Effect::RegisterHotkey(launcher));
-    register_history_hotkey();
+/// What came of the start's registrations, said as today (REQ-05, REQ-249, REQ-416 ③): the summon's row through the
+/// launcher's session, then the history's through its own.
+fn announce_hotkeys() {
+    let Some(now) = hotkeys_current() else { return };
+    announce(HotkeySlot::Summon, now.summon);
+    announce(HotkeySlot::History, now.history);
 }
 
-/// (Re)registers the history hotkey as the two hotkeys now allow.
-fn register_history_hotkey() {
-    let h = handles();
-    let Some((wanted, history)) = with(|a| (a.hotkeys.history_registered(), a.hotkeys.history())) else { return };
-    // SAFETY: (re)registering our own hotkey on our window.
-    unsafe {
-        let _ = UnregisterHotKey(Some(h.hwnd), HISTORY_HOTKEY_ID);
+/// Each first failure to release an id, with the system's code (S10): after `adopt`, after `change` whatever its
+/// outcome, and at close.
+fn log_failed(failed: &[table::Failed]) {
+    for f in failed {
+        log(&format!("hotkeys: id {} could not be released ({}); kept aside", f.id.get(), f.error.code));
     }
-    match wanted {
-        Some(hk) if form(hk).is_err() => {
-            let e = form(hk).err();
-            log(&format!("history hotkey {} cannot be registered ({e:?}); not registered", hotkey_text(hk)));
-            hold_or_show(&history_bad_form_text(hk));
+}
+
+/// One row's state after the table changed it outside the page: the notices and session events of today's
+/// `RegisterHotkey` arm and `register_history_hotkey`.
+fn announce(slot: HotkeySlot, row: table::Row) {
+    let name = hotkey_text(row.stored);
+    match (slot, row.status) {
+        (HotkeySlot::Summon, RowStatus::Unavailable(Why::Form(e))) => {
+            log(&format!("hotkey {name} cannot be registered ({e:?}); not registered"));
+            hold_or_show_linked(&launcher_bad_form_text(row.stored));
         }
-        Some(hk) => {
-            // SAFETY: as above.
-            let ok = unsafe { RegisterHotKey(Some(h.hwnd), HISTORY_HOTKEY_ID, modifiers(hk), u32::from(hk.virtual_key)) }.is_ok();
-            log(&format!("history hotkey {} registered: {ok}", hotkey_text(hk)));
+        (HotkeySlot::Summon, status) => {
+            // The summon always wins an equal pair, so its row is held or taken.
+            let ok = matches!(status, RowStatus::Registered(_));
+            log(&format!("hotkey {name} registered: {ok}"));
+            dispatch(Event::HotkeyRegistered { ok });
+        }
+        (HotkeySlot::History, RowStatus::Unavailable(Why::Form(e))) => {
+            log(&format!("history hotkey {name} cannot be registered ({e:?}); not registered"));
+            hold_or_show_linked(&history_bad_form_text(row.stored));
+        }
+        (HotkeySlot::History, RowStatus::Unavailable(Why::SameAs(_))) => {
+            log(&format!("history hotkey {name} equals the launcher's; not registered"));
+            show_linked_notice(&equal_at_start_text(row.stored));
+        }
+        (HotkeySlot::History, status) => {
+            let ok = matches!(status, RowStatus::Registered(_));
+            log(&format!("history hotkey {name} registered: {ok}"));
             history_dispatch(clip::Event::HotkeyRegistered { ok });
         }
-        None => {
-            log(&format!("history hotkey {} equals the launcher's; not registered", hotkey_text(history)));
-            show_notice(&format!(
-                "FinalTools：剪贴板历史的快捷键 {} 与输入窗的呼出快捷键相同，暂时无法用它呼出剪贴板历史。请在设置中把它换成另一个快捷键。",
-                hotkey_text(history)
-            ));
+    }
+}
+
+/// A value the settings file now holds for `slot` (the file wins, REQ-416 ③), and any row that waited on it. Only
+/// `Adopted::Held` counts in `HOTKEY_EDITS` and reaches `settings::hotkeys_edited`, which ends a recording first (V2);
+/// `Same` and `RefusedSameAs`, an unrelated edit of `clipboard.json` included, reach neither.
+fn adopt(slot: HotkeySlot, hk: Hotkey) {
+    let h = handles();
+    let Some((adopted, failed)) = with(|a| {
+        let adopted = a.table.adopt(slot, hk, &mut crate::hotkeys::System { hwnd: h.hwnd });
+        (adopted, a.table.take_failed())
+    }) else {
+        return;
+    };
+    log_failed(&failed);
+    let table::Adopted::Held { now, retried, .. } = adopted else { return };
+    HOTKEY_EDITS.with(|c| c.set(c.get().wrapping_add(1)));
+    announce(slot, table::Row { stored: hk, status: now });
+    announce_retried(retried);
+    if let Some(now) = hotkeys_current() {
+        settings::hotkeys_edited(&now);
+    }
+}
+
+/// The rows the 快捷键 page shows.
+fn hotkeys_current() -> Option<settings::HotkeysNow> {
+    let now = with(|a| settings::HotkeysNow { summon: a.table.row(HotkeySlot::Summon), history: a.table.row(HotkeySlot::History) })?;
+    LAST_HOTKEYS.with(|l| l.set(Some(now)));
+    Some(now)
+}
+
+/// The rows as they stand, or, while the app state is in use, as last read; before any read, both rows as `base`
+/// with nothing held, which only a page that never read the rows could see.
+fn hotkeys_or_last(base: Hotkey) -> settings::HotkeysNow {
+    hotkeys_current().or_else(|| LAST_HOTKEYS.with(|l| l.get())).unwrap_or_else(|| {
+        let row = table::Row { stored: base, status: RowStatus::Unavailable(Why::Taken) };
+        settings::HotkeysNow { summon: row, history: row }
+    })
+}
+
+/// The table's slot as the log lines name it.
+fn slot_name(slot: HotkeySlot) -> &'static str {
+    match slot {
+        HotkeySlot::Summon => "summon",
+        HotkeySlot::History => "history",
+    }
+}
+
+/// A row that waited on another slot and was tried again by the table (`Retried`): said as at start, so an
+/// equal-at-start history that is now held says `history hotkey <name> registered: true` (section 4, step 6).
+fn announce_retried(retried: Option<table::Retried>) {
+    if let Some(r) = retried {
+        if let Some(stored) = with(|a| a.table.row(r.slot).stored) {
+            announce(r.slot, table::Row { stored, status: r.status });
         }
     }
+}
+
+/// The history's settings after the page's guarded save: in force at once, as `apply_clip_settings` puts a hand
+/// edit's (the clipboard session pushes no save).
+fn history_settings_saved(c: ClipSettings) {
+    with(|a| a.clip = c);
+    let engine = with(|a| a.history.engine.clone()).flatten();
+    if let Some(engine) = engine {
+        if let Err(r) = engine.set_settings(c) {
+            log(&format!("clipboard settings not applied: {r:?}"));
+        }
+    }
+    let Some(settings) = with(|a| history_settings(a.session.settings(), &c)) else { return };
+    history_dispatch(clip::Event::SettingsChanged(settings));
+}
+
+/// How the hub's apply ended before its outcome is said (section 4).
+#[derive(Debug, PartialEq, Eq)]
+enum HubEnd {
+    /// A row changed by hand in a drain of a Record's apply (V2): nothing saved, registered or armed.
+    Dropped,
+    Outcome(table::Outcome),
+}
+
+/// What the hub's order needs from the app, so the order runs without a window in the unit tests (N2), as
+/// `without_save` does: the count of rows `adopt` changed, the mailbox drain, the slot's stored value and the
+/// table's `change` under a generation. `None` from a step: the app state was in use.
+trait HubSide {
+    fn edits(&self) -> u64;
+    fn drain(&mut self);
+    fn stored(&self) -> Option<Hotkey>;
+    fn change(&mut self, seen: u64) -> Option<table::Outcome>;
+}
+
+/// The hub's order (section 4, steps 2 to 4): drain, so a hand edit lands first; a Record is dropped when a row
+/// changed through `adopt` in this or a later drain of the apply (V2, W3), and a 恢复默认 is not; then `change` under
+/// `seen`; on a first Stale, drain again, and retry once under the fresh generation if the slot still stores `base`;
+/// a second Stale is the answer.
+fn hub_run(side: &mut impl HubSide, record: bool, base: Hotkey, seen: u64) -> Option<HubEnd> {
+    let start = side.edits();
+    side.drain();
+    if record && side.edits() != start {
+        return Some(HubEnd::Dropped);
+    }
+    let first = side.change(seen)?;
+    let table::Outcome::Refused(table::Refusal::NotSaved(table::SaveRefused::Stale { now })) = first else {
+        return Some(HubEnd::Outcome(first));
+    };
+    side.drain();
+    if record && side.edits() != start {
+        return Some(HubEnd::Dropped);
+    }
+    if side.stored()? != base {
+        return Some(HubEnd::Outcome(table::Outcome::Refused(table::Refusal::FileChanged)));
+    }
+    side.change(now).map(HubEnd::Outcome)
+}
+
+/// The hub's side in the program: `HOTKEY_EDITS`, `drain_mailboxes`, the table, and the store's guarded save of
+/// the slot's group with only the hotkey changed.
+struct AppHub {
+    slot: HotkeySlot,
+    new: Hotkey,
+    /// The stored value the page showed for the slot.
+    base: Hotkey,
+    /// The store's refusal of the last save, logged by the hub once the table is free.
+    refused: Option<ft_prefs_core::groups::Refused>,
+}
+
+impl HubSide for AppHub {
+    fn edits(&self) -> u64 {
+        HOTKEY_EDITS.with(|c| c.get())
+    }
+
+    fn drain(&mut self) {
+        drain_mailboxes();
+    }
+
+    fn stored(&self) -> Option<Hotkey> {
+        with(|a| a.table.row(self.slot).stored)
+    }
+
+    fn change(&mut self, seen: u64) -> Option<table::Outcome> {
+        let h = handles();
+        let (slot, new, base) = (self.slot, self.new, self.base);
+        let mut refused = None;
+        let outcome = with(|a| {
+            let App { table, store, session, clip, .. } = a;
+            let save = |hk: Hotkey| {
+                let value = match slot {
+                    HotkeySlot::Summon => {
+                        let mut s = session.settings().clone();
+                        s.hotkey = hk;
+                        ft_prefs_core::groups::Value::Launcher(s)
+                    }
+                    HotkeySlot::History => {
+                        let mut c = *clip;
+                        c.hotkey = hk;
+                        ft_prefs_core::groups::Value::Clipboard(c)
+                    }
+                };
+                store.save_unless_accepted_since(value, seen).map_err(|e| match e {
+                    crate::storage::SaveRefusal::Stale { now } => table::SaveRefused::Stale { now },
+                    crate::storage::SaveRefusal::Refused(e) => {
+                        refused = Some(e);
+                        table::SaveRefused::Refused
+                    }
+                })
+            };
+            table.change(slot, new, base, &mut crate::hotkeys::System { hwnd: h.hwnd }, save)
+        });
+        if refused.is_some() {
+            self.refused = refused;
+        }
+        outcome
+    }
+}
+
+/// The 快捷键 page's hub: the table's `change` against the store's generation (section 4). `base` is the value the
+/// page showed for the slot. A Stale answer carries the fresh generation into the one retry, as `appearance_apply`.
+/// When `HOTKEY_EDITS` moved during the apply's drains, a row changed by hand under the Record: it is dropped, and
+/// nothing is saved, registered or armed (V2). The answer is `HotkeysDone::Dropped`, never `Refused` (W3).
+fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::HotkeysDone {
+    use settings::{HotkeysDone, HotkeysEdit};
+    let (slot, new, record) = match edit {
+        HotkeysEdit::Record(slot, hk) => (slot, hk, true),
+        HotkeysEdit::Default(slot) => (slot, settings::hotkeys::default_of(slot), false),
+    };
+    let group = match slot {
+        HotkeySlot::Summon => Group::Launcher,
+        HotkeySlot::History => Group::Clipboard,
+    };
+    let not_saved = || HotkeysDone::Refused { reason: settings::general::text::NOT_SAVED.to_string(), now: hotkeys_or_last(base) };
+    let Some(seen) = with(|a| a.store.accepted(group)) else { return not_saved() };
+    let mut side = AppHub { slot, new, base, refused: None };
+    let end = hub_run(&mut side, record, base, seen);
+    if let Some(e) = side.refused {
+        log(&format!("settings: 快捷键 not saved ({e:?})"));
+    }
+    let failed = with(|a| a.table.take_failed()).unwrap_or_default();
+    log_failed(&failed);
+    let Some(end) = end else { return not_saved() };
+    let outcome = match end {
+        HubEnd::Dropped => {
+            log("settings: a 快捷键 recording was dropped; a row changed by hand during it");
+            return HotkeysDone::Dropped(hotkeys_or_last(base));
+        }
+        HubEnd::Outcome(o) => o,
+    };
+    let name = hotkey_text(new);
+    match outcome {
+        table::Outcome::Changed { released, id, retried } => {
+            let old = released.map_or("nothing".to_string(), |r| format!("id {}", r.get()));
+            log(&format!("hotkeys: {} {name} held as id {}, {old} released", slot_name(slot), id.get()));
+            match slot {
+                HotkeySlot::Summon => {
+                    if let Some(mut s) = with(|a| a.session.settings().clone()) {
+                        s.hotkey = new;
+                        dispatch_saved(Event::SettingsChanged(s));
+                    }
+                }
+                HotkeySlot::History => {
+                    if let Some(mut c) = with(|a| a.clip) {
+                        c.hotkey = new;
+                        history_settings_saved(c);
+                    }
+                }
+            }
+            announce_retried(retried);
+        }
+        table::Outcome::Recovered { id } => log(&format!("hotkeys: {} {name} held again as id {}", slot_name(slot), id.get())),
+        table::Outcome::Unchanged | table::Outcome::Closed | table::Outcome::Refused(_) => {}
+    }
+    let Some(now) = hotkeys_current() else { return not_saved() };
+    settings::hotkeys_changed(&now);
+    match outcome {
+        table::Outcome::Changed { .. } | table::Outcome::Recovered { .. } => HotkeysDone::Applied(now),
+        table::Outcome::Unchanged => HotkeysDone::Same(now),
+        table::Outcome::Closed => HotkeysDone::Refused { reason: settings::general::text::NOT_SAVED.to_string(), now },
+        table::Outcome::Refused(r) => {
+            let reason = settings::hotkeys::refusal_text(r, &name);
+            HotkeysDone::Refused { reason, now }
+        }
+    }
+}
+
+/// The session's `SettingsChanged` after the page's guarded save, with its `SaveSettings` dropped and every other
+/// effect applied (R15): the value is already queued by `save_unless_accepted_since`, and a second, unguarded save
+/// would write it over an edit accepted in between. `ft-launcher-core` is untouched.
+fn dispatch_saved(event: Event) {
+    let effects = with(|a| {
+        let now = a.start.elapsed().as_millis() as u64;
+        guarded("session event", || a.session.handle(now, event))
+    })
+    .flatten()
+    .unwrap_or_default();
+    for e in without_save(effects) {
+        if guarded("effect", || apply(e)).is_none() {
+            break;
+        }
+    }
+    sync_chip();
+    show_step();
+    write_test_state();
+}
+
+/// The echo's effects without its `SaveSettings` (R15). Local to `dispatch_saved`: `dispatch` applies every effect.
+fn without_save(effects: Vec<Effect>) -> impl Iterator<Item = Effect> {
+    effects.into_iter().filter(|e| !matches!(e, Effect::SaveSettings))
+}
+
+/// Each row the system refused, tried again outside the page (Q3 a): each opening of the settings window and a second
+/// start. `why` goes in the log line. Changes nothing about the summon itself (SAFE-401).
+fn retry_unavailable(why: &str) {
+    let h = handles();
+    let mut changed = false;
+    for slot in HotkeySlot::ALL {
+        let Some((tried, stored)) = with(|a| (a.table.retry(slot, &mut crate::hotkeys::System { hwnd: h.hwnd }), a.table.row(slot).stored)) else { return };
+        let Some(status) = tried else { continue };
+        let result = match status {
+            RowStatus::Registered(id) => {
+                changed = true;
+                format!("registered {}", id.get())
+            }
+            RowStatus::Unavailable(_) => "taken".to_string(),
+        };
+        log(&format!("hotkeys: retry {} {} ({why}): {result}", slot_name(slot), hotkey_text(stored)));
+    }
+    if changed {
+        if let Some(now) = hotkeys_current() {
+            settings::hotkeys_changed(&now);
+        }
+    }
+    write_test_state();
+}
+
+/// Page entry, or the window active again on the page: each row the system refused is tried again.
+fn hotkeys_retry() -> Option<settings::HotkeysNow> {
+    retry_unavailable("page shown");
+    hotkeys_current()
+}
+
+/// The settings window on `page`, from outside the input window (the tray's 设置, a notice's click). An open window on
+/// a page whose typed field refuses the switch (REQ-404, REQ-405) comes forward and keeps its page, as for a click in
+/// the page list; after a switch that succeeds the page's first control has the focus.
+fn open_settings_at(entry: fn(HWND) -> settings::Entry, page: Option<settings::PageId>) {
+    let h = handles();
+    hide_from_outside();
+    retry_unavailable("settings opened");
+    let entry = entry(h.hwnd);
+    let from = match entry {
+        settings::Entry::Notice { .. } => "notice",
+        _ => "tray",
+    };
+    let palette = with(|a| a.palette);
+    let started = match palette.and_then(|p| settings::Look::at(h.hwnd, p)) {
+        None => Started::Failed(Failure::Refused),
+        Some(look) => settings::open(entry, page, look, settings::Hooks { run: settings_run, current: settings_current }, || {}),
+    };
+    log(&format!("settings ({from}): {started:?}"));
+}
+
+/// The history's hotkey equal to the summon's at start: the summon keeps it, the history's is not registered (the
+/// code owner's ruling of 2026-12-06); a click on the notice opens 快捷键 (REQ-401 ③).
+fn equal_at_start_text(hk: Hotkey) -> String {
+    format!("FinalTools：剪贴板历史的快捷键 {} 与输入窗的呼出快捷键相同，暂时无法用它呼出剪贴板历史。{HOTKEY_LINK}把它换成另一个快捷键。", hotkey_text(hk))
 }
 
 /// A stored launcher hotkey of a form that is not a hotkey (REQ-416 ③).
 fn launcher_bad_form_text(hk: Hotkey) -> String {
     format!(
-        "FinalTools：保存的呼出快捷键 {} 不是可用的组合，没有启用。请在设置中更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
+        "FinalTools：保存的呼出快捷键 {} 不是可用的组合，没有启用。{HOTKEY_LINK}更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
         hotkey_text(hk)
     )
 }
 
 /// A stored history hotkey of a form that is not a hotkey (REQ-416 ③).
 fn history_bad_form_text(hk: Hotkey) -> String {
-    format!("FinalTools：保存的剪贴板历史快捷键 {} 不是可用的组合，没有启用。请在设置中更换剪贴板历史的快捷键。", hotkey_text(hk))
+    format!("FinalTools：保存的剪贴板历史快捷键 {} 不是可用的组合，没有启用。{HOTKEY_LINK}更换剪贴板历史的快捷键。", hotkey_text(hk))
 }
 
-fn equal_hotkeys_text(EqualHotkeys(hk): EqualHotkeys, of_history: bool) -> String {
+fn equal_hotkeys_text(hk: Hotkey, of_history: bool) -> String {
     let (mine, other) = if of_history { ("剪贴板历史", "输入窗的呼出") } else { ("输入窗的呼出", "剪贴板历史") };
     format!("FinalTools：快捷键 {} 已用作{other}快捷键，{mine}快捷键的这次更改没有生效，仍使用原来的快捷键。", hotkey_text(hk))
 }
@@ -2547,16 +2868,10 @@ fn equal_hotkeys_text(EqualHotkeys(hk): EqualHotkeys, of_history: bool) -> Strin
 /// New clipboard history settings, from the link or `clipboard.json`, applied without a restart (REQ-297). A
 /// history hotkey equal to the launcher's is refused with a notice and the earlier one stays (REQ-249).
 fn apply_clip_settings(mut s: ClipSettings) {
-    let Some((before, refused)) = with(|a| {
-        let before = a.hotkeys.history_registered();
-        let refused = a.hotkeys.set_history(s.hotkey).err();
-        (before, refused)
-    }) else {
-        return;
-    };
-    if let Some(e) = refused {
-        s.hotkey = with(|a| a.hotkeys.history()).unwrap_or(s.hotkey);
-        show_notice(&equal_hotkeys_text(e, true));
+    let Some((refused, stored)) = with(|a| (a.table.refuses(HotkeySlot::History, s.hotkey), a.table.row(HotkeySlot::History).stored)) else { return };
+    if refused.is_some() {
+        show_notice(&equal_hotkeys_text(s.hotkey, true));
+        s.hotkey = stored;
     }
     with(|a| a.clip = s);
     let engine = with(|a| a.history.engine.clone()).flatten();
@@ -2567,9 +2882,7 @@ fn apply_clip_settings(mut s: ClipSettings) {
     }
     let Some(settings) = with(|a| history_settings(a.session.settings(), &s)) else { return };
     history_dispatch(clip::Event::SettingsChanged(settings));
-    if with(|a| a.hotkeys.history_registered()).flatten() != before {
-        register_history_hotkey();
-    }
+    adopt(HotkeySlot::History, s.hotkey);
 }
 
 /// One event through the history's session, then its effects, in order; then the preview follows the highlight.
@@ -2678,6 +2991,8 @@ fn apply_history(effect: clip::Effect) {
                 e.remember(at);
             }
         }
+        // REQ-401 ③: the history-taken notice carries the entry too (S4).
+        clip::Effect::Notify(n @ clip::Notice::HotkeyUnavailable(_)) => show_linked_notice(&history_notice_text(&n)),
         clip::Effect::Notify(n) => show_notice(&history_notice_text(&n)),
         clip::Effect::Take { id, mode } => {
             let queued = with(|a| {
@@ -2866,7 +3181,7 @@ fn history_menu_point() -> POINT {
 fn history_notice_text(n: &clip::Notice) -> String {
     match n {
         clip::Notice::HotkeyUnavailable(hk) => format!(
-            "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出剪贴板历史。请在设置中更换剪贴板历史的快捷键。",
+            "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出剪贴板历史。{HOTKEY_LINK}更换剪贴板历史的快捷键。",
             hotkey_text(*hk)
         ),
         clip::Notice::Refused(r) => refusal_text(r),
@@ -3134,44 +3449,14 @@ fn after_modal() {
     }
 }
 
-fn modifiers(hk: Hotkey) -> HOT_KEY_MODIFIERS {
-    let mut m = MOD_NOREPEAT;
-    if hk.ctrl {
-        m |= MOD_CONTROL;
-    }
-    if hk.alt {
-        m |= MOD_ALT;
-    }
-    if hk.shift {
-        m |= MOD_SHIFT;
-    }
-    if hk.win {
-        m |= MOD_WIN;
-    }
-    m
-}
-
 pub fn hotkey_text(hk: Hotkey) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for (on, name) in [(hk.ctrl, "Ctrl"), (hk.alt, "Alt"), (hk.shift, "Shift"), (hk.win, "Win")] {
-        if on {
-            parts.push(name.into());
-        }
-    }
-    let vk = hk.virtual_key;
-    parts.push(match vk {
-        0x20 => "Space".into(),
-        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
-        0x70..=0x87 => format!("F{}", vk - 0x6F),
-        _ => format!("0x{vk:02X}"),
-    });
-    parts.join("+")
+    crate::hotkeys::text(hk)
 }
 
 fn notice_text(n: &Notice) -> String {
     match n {
         Notice::HotkeyUnavailable(hk) => format!(
-            "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出输入窗。请在设置中更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
+            "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出输入窗。{HOTKEY_LINK}更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
             hotkey_text(*hk)
         ),
         Notice::LaunchFailed { name } => format!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。"),
@@ -3936,12 +4221,86 @@ fn refresh_monitors() {
     }
 }
 
-fn on_hotkey(id: i32) {
-    if summon_refused_by_dialog(if id == HISTORY_HOTKEY_ID { "the history hotkey" } else { "the summon hotkey" }) {
+/// WM_HOTKEY (R14), in this order: the colour-dialog rule first, as today; then `table.pressed(wp, pressed_of(lp))`,
+/// which drops an unknown, negative, released or mismatched message with `hotkeys: WM_HOTKEY <wp> <name> dropped
+/// (<why>)`; then, if a field records and no nested loop of ours runs (`nested_loop_running`, S3), the combination
+/// is its result (`settings::hotkey_pressed`); otherwise the slot is pressed (`summon_by`), today's path unchanged. No field can record inside a
+/// nested loop, since entering one takes the focus from the field (BN_KILLFOCUS) or deactivates the settings window
+/// (WA_INACTIVE), and either cancels; the guard is kept anyway.
+fn on_hotkey(wp: WPARAM, lp: LPARAM) {
+    let h = handles();
+    let id = wp.0 as i32;
+    let pressed = crate::hotkeys::pressed_of(lp);
+    let named = HotkeyId::from_message(id).and_then(|i| with(|a| a.table.slot_of(i)).flatten());
+    if summon_refused_by_dialog(if named == Some(HotkeySlot::History) { "the history hotkey" } else { "the summon hotkey" }) {
+        return;
+    }
+    let Some(checked) = with(|a| a.table.pressed(id, pressed)) else { return };
+    let slot = match checked {
+        Ok(slot) => slot,
+        Err(why) => {
+            let why = match why {
+                table::Dropped::NotOurs(_) => "not ours",
+                table::Dropped::Released(_) => "released",
+                table::Dropped::Mismatch { .. } => "mismatch",
+            };
+            log(&format!("hotkeys: WM_HOTKEY {id} {} dropped ({why})", hotkey_text(pressed)));
+            return;
+        }
+    };
+    let to = press_goes_to(settings::recording(), nested_loop_running(h.hwnd));
+    if to == PressTo::Recorder && settings::hotkey_pressed(pressed) {
+        return;
+    }
+    summon_by(slot);
+}
+
+/// Where a checked WM_HOTKEY goes (N1 a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressTo {
+    /// The field being recorded takes it as its result.
+    Recorder,
+    /// The slot's summon, today's path.
+    Summon,
+}
+
+/// N1 (a): a press goes to the recorder only while a field records and no nested loop of ours runs (S3); in every
+/// other case it summons.
+fn press_goes_to(recording: bool, nested_loop: bool) -> PressTo {
+    if recording && !nested_loop {
+        PressTo::Recorder
+    } else {
+        PressTo::Summon
+    }
+}
+
+/// What a click on the notice does once it has hidden it (N1 b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeClick {
+    /// The notice carried no entry: nothing more.
+    Nothing,
+    /// The settings window opens on 快捷键.
+    Open,
+    /// It carried the entry, but a nested loop of ours runs or the colour dialog is open: one log line, nothing opens.
+    Blocked,
+}
+
+/// N1 (b): a notice with the entry opens 快捷键 unless a nested loop of ours runs or the colour dialog is open.
+fn notice_click(entry: bool, nested_loop: bool, colour_dialog: bool) -> NoticeClick {
+    match (entry, nested_loop || colour_dialog) {
+        (false, _) => NoticeClick::Nothing,
+        (true, false) => NoticeClick::Open,
+        (true, true) => NoticeClick::Blocked,
+    }
+}
+
+/// A slot's hotkey pressed, or the 剪贴板历史 action's switch (REQ-335).
+fn summon_by(slot: HotkeySlot) {
+    if summon_refused_by_dialog(if slot == HotkeySlot::History { "the history hotkey" } else { "the summon hotkey" }) {
         return;
     }
     refresh_monitors();
-    let mode = if id == HISTORY_HOTKEY_ID { Mode::History } else { Mode::Launcher };
+    let mode = if slot == HotkeySlot::History { Mode::History } else { Mode::Launcher };
     let shown = with(|a| a.surface.shown()).flatten();
     let visible = shown.is_some();
     // SAFETY: plain query.
@@ -4251,7 +4610,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
         }
         WM_HOTKEY => {
-            on_hotkey(wp.0 as i32);
+            on_hotkey(wp, lp);
             Some(LRESULT(0))
         }
         WM_TRAY => {
@@ -4324,6 +4683,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
                 None => log("second start: no monitor is known; the window is not shown"),
             }
+            // Q3 (a): the step the summon-taken notice asks for tries a refused row again, after the summon, in the
+            // same message; a registration takes no focus.
+            retry_unavailable("second start");
             Some(LRESULT(0))
         }
         WM_ACTIVATE => {
@@ -4607,6 +4969,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(1))
         }
         #[cfg(feature = "desktop-tests")]
+        WM_TEST_RECORD => {
+            let done = settings::test_record(wp.0);
+            write_test_state();
+            Some(LRESULT(isize::from(done)))
+        }
+        #[cfg(feature = "desktop-tests")]
         WM_TEST_PICK => {
             Some(LRESULT(isize::from(crate::dialogs::arm_pick(wp.0))))
         }
@@ -4687,10 +5055,17 @@ fn show_notice(text: &str) {
 
 /// Shows a notice without logging it.
 fn place_notice(text: &str) {
+    place_entry(text, false);
+}
+
+/// Shows a notice, `linked` if a click on it opens 快捷键. Text and flag are published in one borrow, before the test
+/// state is written (S4).
+fn place_entry(text: &str, linked: bool) {
     let h = handles();
     let (mons, font) = match with(|a| {
-        if let Some(held) = &mut a.held { held.place(text, &a.notice) }
+        if let Some(held) = &mut a.held { held.place(text, &a.notice, linked) }
         a.notice = text.to_string();
+        a.notice_entry = linked;
         (a.monitors.clone(), a.font)
     }) {
         Some(v) => v,
@@ -4728,7 +5103,7 @@ fn hold_notices() -> bool {
         if a.held.is_some() {
             return false;
         }
-        a.held = Some(Held::new());
+        a.held = Some(LinkedHeld::new());
         true
     })
     .unwrap_or(false)
@@ -4736,26 +5111,41 @@ fn hold_notices() -> bool {
 
 /// Logs a notice as [`show_notice`] does; holds it while a hold is on, and shows it otherwise.
 fn hold_or_show(text: &str) {
+    hold_or_show_as(text, false);
+}
+
+fn hold_or_show_as(text: &str, linked: bool) {
     log(&format!("notice: {text}"));
     let held = with(|a| match &mut a.held {
         Some(h) => {
-            h.push(text.to_string());
+            h.push(text.to_string(), linked);
             true
         }
         None => false,
     })
     .unwrap_or(false);
     if !held {
-        place_notice(text);
+        place_entry(text, linked);
     }
 }
 
 /// Ends the hold: the notices placed during it and still to be read, the held ones and `report`, joined on one line,
 /// are placed once. Only the notice already on screen: nothing new is placed.
 fn release_notices(report: Option<&str>) {
-    if let Some(text) = with(|a| a.held.take().and_then(|h| h.release(&a.notice, report))).flatten() {
-        place_notice(&text);
+    if let Some((text, linked)) = with(|a| a.held.take().and_then(|h| h.release(&a.notice, report))).flatten() {
+        place_entry(&text, linked);
     }
+}
+
+/// A hotkey notice (Q6): shown as any notice, and a click on it opens 快捷键.
+fn show_linked_notice(text: &str) {
+    log(&format!("notice: {text}"));
+    place_entry(text, true);
+}
+
+/// [`hold_or_show`] for a hotkey notice: the entry goes with it into the join.
+fn hold_or_show_linked(text: &str) {
+    hold_or_show_as(text, true);
 }
 
 unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -4769,7 +5159,10 @@ unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 fn hide_notice(hwnd: HWND) {
     log("notice: closed");
-    with(|a| a.notice.clear());
+    with(|a| {
+        a.notice.clear();
+        a.notice_entry = false;
+    });
     // SAFETY: hiding our own window and stopping its timer.
     unsafe {
         let _ = KillTimer(Some(hwnd), NOTICE_TIMER);
@@ -4778,11 +5171,39 @@ fn hide_notice(hwnd: HWND) {
     write_test_state();
 }
 
+/// A click on the notice hides it. If the notice carried the entry (`notice_entry`), the settings window opens on 快捷键
+/// (REQ-401 ③) through `open_settings_at`, unless a nested loop of ours runs or the system colour dialog is open:
+/// then one log line and nothing opens (R9, as the tray and the hotkeys then). The foreground is not promised: the
+/// notice never activates (WS_EX_NOACTIVATE, MA_NOACTIVATE), and no page settles whether its click counts as our last
+/// input (R10). Test builds advance `notice_clicks` and write the test state after the gate and the decision to open,
+/// on every return path, so a test that sees the count grow sees what the click did (T5).
+fn notice_clicked(hwnd: HWND) {
+    let entry = with(|a| a.notice_entry).unwrap_or(false);
+    hide_notice(hwnd);
+    let launcher = handles().hwnd;
+    let click = notice_click(entry, nested_loop_running(launcher), crate::dialogs::system_dialog_open());
+    if click == NoticeClick::Blocked {
+        log("notice: clicked while a dialog is open; nothing opened");
+    }
+    // T5: counted after the gate and the decision to open, before what the decision runs, so the count never runs
+    // ahead of what the click did: for an open, the window's own start is part of this message.
+    if click == NoticeClick::Open {
+        open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::Hotkeys));
+    }
+    #[cfg(feature = "desktop-tests")]
+    NOTICE_CLICKS.with(|c| c.set(c.get() + 1));
+    write_test_state();
+}
+
 fn on_notice(hwnd: HWND, msg: u32) -> Option<LRESULT> {
     match msg {
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
-        WM_TIMER | WM_LBUTTONUP => {
+        WM_TIMER => {
             hide_notice(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            notice_clicked(hwnd);
             Some(LRESULT(0))
         }
         // A close from outside hides it: the default would destroy it, and every later notice would use a dead handle.
@@ -4819,6 +5240,43 @@ fn on_notice(hwnd: HWND, msg: u32) -> Option<LRESULT> {
 }
 
 // ------------------------------------------------------------------------------------------- test state
+
+/// Test builds only, written whether or not a notice is up, from the app's own state inside `write_test_state`'s one
+/// borrow (S4): `hotkey` with the slot as the second field, then the name and `registered <id>`, `form`, `taken` or
+/// `same`; `hotkey_counts` with the registrations and releases since start and the ids kept aside; `notice_entry` 0
+/// or 1 from `a.notice_entry`; `notice_clicks`, the clicks on the notice since start. All fields tab-separated. The
+/// tests read these raw from the state file: the kit's `query` keeps only `settings_` keys.
+#[cfg(feature = "desktop-tests")]
+fn hotkey_lines(a: &App) -> String {
+    let mut out = String::new();
+    for slot in HotkeySlot::ALL {
+        let row = a.table.row(slot);
+        let status = match row.status {
+            RowStatus::Registered(id) => format!("registered {}", id.get()),
+            RowStatus::Unavailable(Why::Form(_)) => "form".to_string(),
+            RowStatus::Unavailable(Why::Taken) => "taken".to_string(),
+            RowStatus::Unavailable(Why::SameAs(_)) => "same".to_string(),
+        };
+        out.push_str(&format!("hotkey	{}	{}	{status}
+", slot_name(slot), hotkey_text(row.stored)));
+    }
+    let (registered, released) = crate::hotkeys::counts();
+    out.push_str(&format!("hotkey_counts	{registered}	{released}	{}
+", a.table.aside().len()));
+    out.push_str(&format!("notice_entry	{}
+", u8::from(a.notice_entry)));
+    out.push_str(&format!("notice_clicks	{}
+", NOTICE_CLICKS.with(|c| c.get())));
+    out
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// Test builds only (S8, T5): clicks on the notice since start, advanced and published after the gate and the
+    /// decision to open, on every return path of `notice_clicked`, so a test knows the click was handled in full
+    /// before it asserts that nothing opened.
+    static NOTICE_CLICKS: Cell<u32> = const { Cell::new(0) };
+}
 
 /// Test builds only: what the window shows, one fact per line, for the desktop tests to read.
 #[cfg(feature = "desktop-tests")]
@@ -4951,6 +5409,7 @@ fn write_test_state() {
         if !a.notice.is_empty() {
             out.push_str(&format!("notice\t{}\n", a.notice));
         }
+        out.push_str(&hotkey_lines(a));
         // The history mode, and the window the focus goes back to (02's REQ-287), so the tests can tell it from
         // the window the system would choose.
         let mode = match a.surface.shown() {
@@ -5003,6 +5462,175 @@ fn write_test_state() {}
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// R15 (S9): the echo of a page change goes through the production filter. A fake store has the guarded save
+    /// pending; a hand edit is accepted after it and before the echo, which removes the pending save and puts the
+    /// edit in effect (storage.rs 479-497). The echo then queues nothing again, the edit survives, and every other
+    /// effect runs.
+    #[test]
+    fn the_echo_of_a_page_change_saves_nothing_over_a_later_hand_edit() {
+        struct Store {
+            pending: Option<&'static str>,
+            in_effect: &'static str,
+            queued: u32,
+        }
+        let mut store = Store { pending: Some("page"), in_effect: "page", queued: 1 };
+        // The watcher accepts the hand edit.
+        store.pending = None;
+        store.in_effect = "hand edit";
+        let echo = vec![Effect::RegisterHotkey(Hotkey::DEFAULT), Effect::SaveSettings, Effect::Redraw];
+        let mut ran = vec![];
+        for e in without_save(echo) {
+            match e {
+                Effect::SaveSettings => {
+                    store.pending = Some("page");
+                    store.queued += 1;
+                }
+                Effect::RegisterHotkey(_) => ran.push("register"),
+                Effect::Redraw => ran.push("redraw"),
+                _ => ran.push("other"),
+            }
+        }
+        assert_eq!(store.pending, None, "nothing queued over the hand edit");
+        assert_eq!(store.queued, 1);
+        assert_eq!(store.in_effect, "hand edit");
+        assert_eq!(ran, ["register", "redraw"], "every other effect runs, in order");
+    }
+
+    /// The hub's side without a window (N2): each drain may change a row by hand (`adopt`'s `Held`, which moves
+    /// `edits`) and may change the slot's stored value; each `change` answers from a script and records the
+    /// generation it was given.
+    struct FakeHub {
+        edits: u64,
+        stored: Hotkey,
+        /// For each drain in turn: whether a row changed by hand in it, and the slot's stored value after it.
+        drains: Vec<(bool, Hotkey)>,
+        answers: Vec<table::Outcome>,
+        drained: u32,
+        changes: Vec<u64>,
+    }
+
+    impl FakeHub {
+        fn new(drains: Vec<(bool, Hotkey)>, answers: Vec<table::Outcome>) -> FakeHub {
+            FakeHub { edits: 7, stored: OLD, drains, answers, drained: 0, changes: vec![] }
+        }
+    }
+
+    impl HubSide for FakeHub {
+        fn edits(&self) -> u64 {
+            self.edits
+        }
+        fn drain(&mut self) {
+            let (edited, stored) = self.drains.remove(0);
+            if edited {
+                self.edits += 1;
+            }
+            self.stored = stored;
+            self.drained += 1;
+        }
+        fn stored(&self) -> Option<Hotkey> {
+            Some(self.stored)
+        }
+        fn change(&mut self, seen: u64) -> Option<table::Outcome> {
+            self.changes.push(seen);
+            Some(self.answers.remove(0))
+        }
+    }
+
+    const OLD: Hotkey = Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x4B };
+    const OTHER: Hotkey = Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x4C };
+    const STALE: table::Outcome = table::Outcome::Refused(table::Refusal::NotSaved(table::SaveRefused::Stale { now: 12 }));
+
+    fn changed() -> table::Outcome {
+        table::Outcome::Changed { released: None, id: HotkeyId::from_message(3).expect("an id"), retried: None }
+    }
+
+    /// N2: a row changed by hand in the first drain drops a Record before anything is changed, whichever row it was
+    /// (the count does not say which, and the hub needs no more); a 恢复默认 goes on to the table.
+    #[test]
+    fn n2_a_hand_edit_in_the_first_drain_drops_a_record() {
+        // The other row edited: the slot's stored value is as the page showed it.
+        let mut hub = FakeHub::new(vec![(true, OLD)], vec![]);
+        assert_eq!(hub_run(&mut hub, true, OLD, 5), Some(HubEnd::Dropped));
+        assert!(hub.changes.is_empty(), "nothing saved, registered or armed");
+        // The slot's own row edited.
+        let mut hub = FakeHub::new(vec![(true, OTHER)], vec![]);
+        assert_eq!(hub_run(&mut hub, true, OLD, 5), Some(HubEnd::Dropped));
+        assert!(hub.changes.is_empty());
+        // 恢复默认 is not dropped: the table decides against `base`.
+        let mut hub = FakeHub::new(vec![(true, OTHER)], vec![table::Outcome::Refused(table::Refusal::FileChanged)]);
+        assert_eq!(hub_run(&mut hub, false, OLD, 5), Some(HubEnd::Outcome(table::Outcome::Refused(table::Refusal::FileChanged))));
+        assert_eq!(hub.changes, [5]);
+    }
+
+    /// N2: a row changed by hand in the retry's drain drops a Record after the first Stale; a 恢复默认 is retried if
+    /// its slot still stores `base`.
+    #[test]
+    fn n2_a_hand_edit_in_the_retry_drain_drops_a_record() {
+        let mut hub = FakeHub::new(vec![(false, OLD), (true, OLD)], vec![STALE]);
+        assert_eq!(hub_run(&mut hub, true, OLD, 5), Some(HubEnd::Dropped));
+        assert_eq!(hub.changes, [5], "only the first change ran");
+        assert_eq!(hub.drained, 2);
+        let mut hub = FakeHub::new(vec![(false, OLD), (true, OLD)], vec![STALE, changed()]);
+        assert_eq!(hub_run(&mut hub, false, OLD, 5), Some(HubEnd::Outcome(changed())));
+        assert_eq!(hub.changes, [5, 12]);
+    }
+
+    /// N2: a drain that changes no row (an unrelated edit, or `adopt`'s `Same`) leaves a Record going.
+    #[test]
+    fn n2_an_edit_that_changes_no_row_keeps_the_record() {
+        let mut hub = FakeHub::new(vec![(false, OLD)], vec![changed()]);
+        assert_eq!(hub_run(&mut hub, true, OLD, 5), Some(HubEnd::Outcome(changed())));
+        assert_eq!(hub.changes, [5]);
+        assert_eq!(hub.drained, 1);
+    }
+
+    /// N2: Stale once, then saved: the retry runs under the fresh generation the Stale carried, after a drain.
+    #[test]
+    fn n2_stale_once_then_saved() {
+        let mut hub = FakeHub::new(vec![(false, OLD), (false, OLD)], vec![STALE, changed()]);
+        assert_eq!(hub_run(&mut hub, true, OLD, 5), Some(HubEnd::Outcome(changed())));
+        assert_eq!(hub.changes, [5, 12]);
+        assert_eq!(hub.drained, 2);
+        // The slot changed in the retry's drain with no row counted (as the store saw it): the file-changed answer,
+        // and no second change.
+        let mut hub = FakeHub::new(vec![(false, OLD), (false, OTHER)], vec![STALE]);
+        assert_eq!(hub_run(&mut hub, false, OLD, 5), Some(HubEnd::Outcome(table::Outcome::Refused(table::Refusal::FileChanged))));
+        assert_eq!(hub.changes, [5]);
+    }
+
+    /// N2: Stale twice: the second Stale is the answer (the file-changed text), with no third try.
+    #[test]
+    fn n2_stale_twice() {
+        let mut hub = FakeHub::new(vec![(false, OLD), (false, OLD)], vec![STALE, STALE]);
+        assert_eq!(hub_run(&mut hub, true, OLD, 5), Some(HubEnd::Outcome(STALE)));
+        assert_eq!(hub.changes, [5, 12]);
+        assert_eq!(hub.drained, 2);
+        let table::Outcome::Refused(r) = STALE else { unreachable!() };
+        assert_eq!(settings::hotkeys::refusal_text(r, "Ctrl+Alt+K"), settings::general::text::FILE_CHANGED);
+    }
+
+    /// N1 (a): a checked press goes to the recorder only while a field records and no nested loop of ours runs.
+    #[test]
+    fn n1_a_press_goes_to_the_recorder_only_outside_a_nested_loop() {
+        assert_eq!(press_goes_to(true, false), PressTo::Recorder);
+        assert_eq!(press_goes_to(true, true), PressTo::Summon);
+        assert_eq!(press_goes_to(false, false), PressTo::Summon);
+        assert_eq!(press_goes_to(false, true), PressTo::Summon);
+    }
+
+    /// N1 (b): a click on a notice with the entry opens 快捷键 unless a nested loop of ours runs or the colour dialog
+    /// is open; a notice without the entry does nothing more in any case.
+    #[test]
+    fn n1_a_notice_click_opens_nothing_inside_a_dialog() {
+        for nested in [false, true] {
+            for dialog in [false, true] {
+                assert_eq!(notice_click(false, nested, dialog), NoticeClick::Nothing, "no entry, nested {nested}, dialog {dialog}");
+                let want = if nested || dialog { NoticeClick::Blocked } else { NoticeClick::Open };
+                assert_eq!(notice_click(true, nested, dialog), want, "entry, nested {nested}, dialog {dialog}");
+            }
+        }
+    }
 
     /// D9's settling step as it finds things in the ordinary case: the latest deactivation of the launcher, still
     /// shown with no summon since, the settings window in front, nothing modal open.

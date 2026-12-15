@@ -278,6 +278,33 @@ pub fn push_button(parent: HWND, text: &str, id: u16) -> Option<HWND> {
     child(parent, w!("BUTTON"), text, WS_TABSTOP | WS_GROUP | WINDOW_STYLE((BS_OWNERDRAW | BS_NOTIFY) as u32), id)
 }
 
+/// The hotkey field: the hotkey or the recording prompt on `background`; while recording, a two-pixel frame in the
+/// accent (`mark`) inside the outer frame the page host paints in `secondary`; the focus frame when focused. No new
+/// colour.
+pub fn draw_hotkey_field(d: &DRAWITEMSTRUCT, text: &str, recording: bool, palette: &Palette, font: HFONT, dpi: u32) {
+    let r = d.rcItem;
+    fill(d.hDC, &r, palette.background);
+    if recording {
+        frame(d.hDC, &r, palette.mark);
+        frame(d.hDC, &RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 }, palette.mark);
+    }
+    let mut tr = RECT { left: r.left + scale(6, dpi), top: r.top, right: r.right - scale(6, dpi), bottom: r.bottom };
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: drawing into the device context the button handed us, with our own font.
+    unsafe {
+        let old = SelectObject(d.hDC, font.into());
+        SetBkMode(d.hDC, TRANSPARENT);
+        SetTextColor(d.hDC, palette.text.colorref());
+        DrawTextW(d.hDC, &mut wide, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if d.itemState.0 & ODS_FOCUS.0 != 0 {
+            let inset = scale(3, dpi);
+            let f = RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset };
+            let _ = DrawFocusRect(d.hDC, &f);
+        }
+        SelectObject(d.hDC, old);
+    }
+}
+
 /// Draws a push button in `palette` from the guaranteed pairs (R16): normal, `text` on `background` with an edge in
 /// `secondary` under Q2 (a) (`border` under Q2 b); pressed (`ODS_SELECTED`), `selected_text` on `selected_background`;
 /// the focus by `DrawFocusRect`, as `draw_switch` does.

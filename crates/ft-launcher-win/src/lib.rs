@@ -4,6 +4,7 @@ pub mod app;
 pub mod copy;
 pub mod dialogs;
 pub mod front;
+pub mod hotkeys;
 pub mod history;
 pub mod icons;
 pub mod indexer;

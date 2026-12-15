@@ -4,7 +4,7 @@ This document records the design of 04-preferences as it is built, PR by PR. Req
 `specs/04-preferences.md` gives them. PR 1 built the settings store; PR 2 adds the settings window, the named action
 设置 that opens it, and the page for 01's settings; PR 3 adds the tray icon and its menu, the named action 退出, the
 startup entry and the 常规 page (section 5); PR 4 adds the theme mode, the accent, high contrast and the 外观 page
-(section 6).
+(section 6); PR 5 adds the hotkey table, the recorder and the 快捷键 page (section 7).
 
 ## 1. The settings window (PR 2)
 
@@ -389,3 +389,114 @@ option: Q5 (b), the other fourteen (a).
 - **Signal to path is a hand check.** The input window and the history hide when they lose the activation, so the
   desktop tests prove the path to a shown window through the test seam, and the owner's hand checks prove that the
   system's own change reaches the path.
+
+## 7. The hotkey table, the recorder and the 快捷键 page (PR 5)
+
+PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every owner question at its recommended option
+(a). No crate, `windows` feature, hook, thread or timer is added.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The table | `ft-prefs-core/src/table.rs` | Pure. Each slot (呼出, 剪贴板历史) has a stored value and a status, `Registered(id)` or `Unavailable(Form, Taken or SameAs)`. Every registration and release goes through it, so SAFE-402 is a property of one type. Ids come from a counter, never 0 and never above 0xBFFF. A change registers the new value under a fresh id before anything is saved, releases the new id if the save is refused, and releases the old id last, so there is no moment when neither works (REQ-416). An id whose release fails is kept aside, owned by no row, released again at the next change and at 退出, and logged once with the system's code. After 退出 (`release_all`) the table registers nothing. |
+| The recorder | `ft-prefs-core/src/recorder.rs` | Pure, a phase and one modifier state (sketch 3.1). Each key message comes with the modifier state of that message (`GetKeyState`, read while it is handled), so no set of keys seen down is kept and a lost or renamed key-up cannot wedge it. A combination is taken at the first key-up after a main key went down. Esc cancels, Tab leaves, Enter starts over, a second main key is refused, Shift alone is refused as modifiers only. A key-down a row holds is marked `ours` and changes nothing; our own `WM_HOTKEY` is that press. |
+| Key names | `ft-prefs-core/src/keyname.rs`, `ft-launcher-win/src/hotkeys.rs` | The name every text gives a hotkey. An OEM key shows the current layout's character, read from the UI thread's layout when the name is made (Q4 a); a later key that repeats an earlier key's character keeps `0x..`. |
+| The system side | `ft-launcher-win/src/hotkeys.rs` | `RegisterHotKey` with `MOD_NOREPEAT` and `UnregisterHotKey` on the launcher's window, the modifier state of a key message, `ImmGetVirtualKey` for an input method's key-down, `WM_HOTKEY`'s combination, and the field's input context removed (`ImmAssociateContext` with none). |
+| The hub | `app.rs` (`hotkeys_apply`) | One edit of the page against the value the page showed and the store's generation, as `appearance_apply`: drain, change under the generation, and on a Stale answer drain again and retry once if the slot still stores what the page showed. A Record during whose drains a hand edit changed a row is dropped, and nothing is saved, registered or armed. The summon's session gets `SettingsChanged` with its own save dropped (`dispatch_saved`), since the guarded save already queued the value; the history's settings go to 02's engine and session as a hand edit's do. |
+| Hand edits and 01's session | `app.rs` (`adopt`, `announce`) | A value the file now holds is adopted by the table (the file wins, REQ-416 ③): stored whatever becomes of it, the old id released once the new one is held or cannot be. A value equal to the other slot's is refused and the earlier one kept, as 02's REQ-249 did. 01's `RegisterHotkey` effect is an adoption, so a page change's echo does nothing. Today's log lines and session events are kept as they were. |
+| Presses | `app.rs` (`on_hotkey`) | The colour-dialog rule first, as before; then `WM_HOTKEY`'s id and combination are checked against the table, and an unknown, negative, released or mismatched message is dropped with one log line. While a field records and no nested loop of ours runs, the combination is that field's result; otherwise the slot summons as before. |
+| The notices' entry | `app.rs`, `ft-prefs-core/src/linked_notice.rs` | The five hotkey notices say `点击此提示，打开设置…` (Q6 a), and a click on one opens the settings window on 快捷键. Whether a notice carries the entry is a flag set with its text at each placement and carried through a held join, never a search of the text. While a nested loop of ours runs or the colour dialog is open, the click hides the notice, writes `notice: clicked while a dialog is open; nothing opened` and opens nothing. |
+| The 快捷键 page | `settings/hotkeys.rs`, `settings/mod.rs`, `settings/controls.rs` | The fourth page: a hint line, then for each slot a label, the field, 恢复默认 and a reason line. The field is an owner-drawn push button framed in the accent while it records. Its window text carries the label, the value and the line under it, so a screen reader reads a reason as it appears; the field draws only the value or the prompt. Enter or a click arms it; 恢复默认 applies Alt+Space or Alt+Shift+V through the same change (in desktop-test builds Ctrl+Alt+Shift+F16 and F17). A refusal keeps the field recording (Q1 a) and says why. |
+| Retries | `app.rs` (`retry_unavailable`), `settings/mod.rs` | A row the system refused is tried again without a timer (Q3 a): on entering the page, when the window becomes active again on it, when the same combination is recorded, at each opening of the settings window and at a second start. `Form` and `SameAs` rows are not retried, since only a new value fixes them. |
+
+### 7.1 Choices and their reasons
+
+- **Register before save, release last.** The order makes "没有哪一刻新旧都不可用" (REQ-416) hold by construction, and every
+  refusal leaves the row as it was. The only time both ids are held is between the new registration and the old
+  release.
+- **No hook.** A low-level keyboard hook would see combinations another program holds, but it is a system-wide filter
+  in the input path of every program. The recorder works from the key messages that reach the field and from our own
+  `WM_HOTKEY`; what that costs is section 7.2's first list. The release proof kept with the plans checks that neither
+  build imports `SetWindowsHookExW` or `SetWindowsHookExA`.
+- **The modifier state of each message.** "An application calls GetKeyState in response to a keyboard-input message.
+  This function retrieves the state of the key when the input message was generated." So a modifier held before the
+  field was armed counts, and two Shift keys are one Shift. The recorder remembers no key from one message to the
+  next.
+- **Taken at the first key-up.** REQ-414's "按下组合键并松开即录入" is read as the first key-up after a main key went down,
+  with the modifiers held as it went down, which is when `RegisterHotKey` matches too. It does not wait for every key
+  to be up, so a lost key-up cannot hold it back.
+- **Our own hotkeys reach the field through `WM_HOTKEY`.** For a combination this program holds the system posts
+  `WM_HOTKEY` to the launcher's window, and no page says whether the focus window still gets the key messages. The
+  press goes to the recording field only after the table checked it, so K-407 (the history field given the summon's
+  combination) is refused as `已被呼出快捷键占用` and the summon does not run. A key-down a row holds is marked `ours` and
+  swallowed, whichever of the two arrives first.
+- **Esc, Tab and two main keys (Q7 a, Q2 a, Q8 a).** Esc cancels whatever is held; Tab and Shift+Tab leave the field
+  unless Ctrl, Alt or Win is held; a second main key before any key-up is refused with `只能有一个主键。`. Our own hotkey
+  obeys the same rules.
+- **The file wins (REQ-416 ③, Q1 a).** A hand edit that changes a row ends a recording, drops a Record still in the hub,
+  and the page shows the rows as the file has them; the person arms the field again.
+- **Win chords are accepted (Q5 a)**, as REQ-414 lists Win among the modifiers. One the system holds fails as taken or
+  never reaches the field.
+- **A notice's click is the entry (Q6 a).** The notice is a text-only window that never activates, so the click on it
+  is the entry. Whether the settings window then takes the foreground is not settled by any page: `SetForegroundWindow`
+  needs, among others, that "The calling process received the last input event", and a click on a window that never
+  activates may not count. If it is refused, the window still opens on 快捷键 and the system flashes its taskbar button.
+- **Defaults outside the tests' reach.** Desktop-test builds restore Ctrl+Alt+Shift+F16 and F17, so no test registers
+  Alt+Space or Alt+Shift+V; a unit test compiled only without the feature pins the release targets to `Hotkey::DEFAULT`
+  and `ClipSettings::HOTKEY`.
+- **PR 2's unguarded save stays as it is (the owner's ruling).** The 输入窗 page's one save of a launcher value has no
+  generation check, so a hand edit accepted between its drain and its save can be written over until the next drain
+  queues it again. PR 5's own path does not have this, since its one save is the guarded one and the echo's save is
+  dropped. The sealed path is left until a PR that changes it anyway.
+
+### 7.2 Limits
+
+**A recorder without a hook.** These are the system's or the keyboard's, and the page cannot change them.
+1. A combination another program or the system holds is matched by the system first. When the main key's key-down
+   does not reach the field, the field shows the modifiers-only line, whose second sentence names this case, for a
+   combination with modifiers, and nothing at all for a function key alone.
+2. The system's own shortcuts cannot be recorded: Win+L, Ctrl+Alt+Delete, Alt+Tab, Ctrl+Alt+Tab, Alt+Esc, Ctrl+Esc,
+   Ctrl+Shift+Esc, Alt+PrtScn, and the input-method and layout switches Ctrl+Space, Win+Space and Ctrl+Shift. Win with
+   a key is reserved for Windows, and many such combinations are in use.
+3. Win alone opens Start, which takes the foreground and ends the recording. Whether swallowing its messages keeps
+   Start closed is on no page.
+4. PrintScreen captures to the clipboard. If its key-down reaches the field it is taken like any key, and PrintScreen
+   alone is refused by the form; if not, the field shows the modifiers-only line with Ctrl held, or nothing.
+5. Fn is handled by the keyboard and never arrives as a virtual key.
+6. On the numeric pad with NumLock off, or with Shift held while it is on, its keys arrive as the editing keys, and
+   Num 5 as `Clear`.
+7. Ctrl+Pause arrives as `Break`, and Ctrl+NumLock as `Pause`.
+8. On layouts where right Alt is AltGr, it arrives as Ctrl+Alt, so it records as Ctrl+Alt.
+
+**Orders of key messages.** In each, no old hotkey is released on a change that did not succeed, nothing is saved
+whose main key was not pressed in that gesture (judged on the messages that reach the window), and Esc ends every
+state. Three properties over random sequences hold these on the page over the table and a fake system.
+1. A modifier of the chord let go just before the chord, its key-up still queued: the modifiers-only line where in
+   order the table's reason would stay, and the chord saves nothing.
+2. A modifier of our own hotkey, held since before the click that armed the field, whose key-up is retrieved before
+   that hotkey's notification: the modifiers-only line, then the table's reason; the next attempt is swallowed until
+   that modifier's last key-up.
+3. A main key whose key-down our own hotkey with a modifier overtook: the table's reason where in order two main keys
+   would be refused, and the chord saves nothing.
+4. A main key pressed while our own hotkey's modifiers are still held after its result: nothing; the field records
+   again once the modifiers are let go.
+5. A main key whose key-down our own hotkey with no modifier overtook: that key, which the person pressed, is saved
+   where in order two main keys would be refused.
+6. A hand edit that ends a recording while no key is held, then a chord with a modifier: that first chord does nothing
+   in the settings window, unless a plain key came first.
+7. A main key whose key-up never reaches the window while the field keeps the focus: nothing at that moment; the
+   combination is saved at the next key-up that does arrive, and Esc before it cancels.
+
+**What stays the system's.** Whether a killed process's hotkeys are freed at once is the system's: only the registering
+thread frees a hotkey, and a killed process runs no clean-up. A process that ends between a registration and the old
+release holds both until it exits, and the file still holds the old value (or the new one, if the save came first),
+which the next start uses. Whether a click on the notice lets the settings window take the foreground is the system's
+decision. The name of an OEM key follows the layout of the program's own UI thread, which can differ from the layout of
+the program the person types in, and a page already shown re-reads names at its next refresh, not on a layout change.
+
+**Other limits.**
+- A notice clicked after its 8 s is gone; the second start, which the summon-taken notice names, is the other way in.
+- The longest joined notice at start, with the link sentence in its two hotkey parts, is about 384 characters. Its fit
+  on the monitor is asserted by a desktop test, which keeps a capture of it.
+- The guard that keeps a press from a recording field while a nested loop of ours runs cannot be reached on the
+  desktop, since entering any such loop ends the recording first (a focus loss, a deactivation, the window's move,
+  size or menu loop); a unit test covers its decision and a hand check its wiring.

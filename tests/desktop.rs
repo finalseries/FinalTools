@@ -5891,6 +5891,912 @@ mod preferences {
         const QUERY: usize = 5;
         /// `TestCommand::Page(PageId::Launcher)`: 6 with the page's row in the high word.
         const PAGE_LAUNCHER: usize = 6 | (1 << 16);
+
+        /// 04's PR 5: the 快捷键 page (pr5-sketch 10.2). Each test runs its own data folder; every chord is
+        /// Ctrl+Alt+Shift with F13 to F17; a chord the test holds is this module's [`Rival`], released on the thread
+        /// that registered it when its guard drops, a failed path too (S6). No test here uses the kit's `hold_chord`.
+        mod hotkeys_page {
+            use super::*;
+            use ft_launcher_win::app::WM_TEST_RECORD;
+            use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_SHIFT};
+            use std::sync::atomic::AtomicI32;
+            use std::sync::mpsc;
+
+            /// `TestCommand::Page(PageId::Hotkeys)`.
+            const PAGE_HOTKEYS: usize = 6 | (3 << 16);
+            /// `TestCommand::Page(PageId::Appearance)`.
+            const PAGE_APPEARANCE: usize = 6 | (2 << 16);
+            /// `TestCommand::Page(PageId::General)`.
+            const PAGE_GENERAL: usize = 6;
+            const SUMMON: usize = 0;
+            const HISTORY: usize = 1;
+            /// The kit's two chords: the launcher's and the history's hotkeys in every desktop test.
+            const F9: u16 = 0x78;
+            const F11: u16 = 0x7A;
+            /// The chords this module records and holds: keys a person rarely has.
+            const F13: u16 = 0x7C;
+            const F14: u16 = 0x7D;
+            const F15: u16 = 0x7E;
+            const F16: u16 = 0x7F;
+            const F17: u16 = 0x80;
+            /// The tray seam's 设置 and 退出 (menu items 3 and 4, the separator counted).
+            const TRAY_SETTINGS: usize = 13;
+            const TRAY_QUIT: usize = 14;
+            /// The sentence of a hotkey notice whose click opens 快捷键.
+            const LINK: &str = "点击此提示，打开设置";
+            const NOTICE_CLASS: &str = "FinalTools.Notice";
+
+            /// The name every text gives Ctrl+Alt+Shift+`vk`, for F1 to F24.
+            fn name_of(vk: u16) -> String {
+                format!("Ctrl+Alt+Shift+F{}", vk - 0x70 + 1)
+            }
+
+            /// WM_TEST_RECORD's wParam for Ctrl+Alt+Shift+`vk` in `slot`.
+            fn chord(slot: usize, vk: u16) -> usize {
+                (slot << 16) | (0b0111 << 8) | usize::from(vk)
+            }
+
+            /// WM_TEST_RECORD's wParam for 恢复默认 in `slot`.
+            fn default_of(slot: usize) -> usize {
+                0x8000_0000 | (slot << 16)
+            }
+
+            /// Another program's hold of a combination, played by this test: a thread registers it, then waits; the
+            /// release runs on that same thread, its result is checked and tried again a few times, and a release that
+            /// keeps failing is reported with its error. On unwind it is tried again and reported by a fallible write
+            /// to locked standard error whose error is discarded, never by a second panic (S6, T4). The kit's
+            /// `HeldChord` is not edited.
+            struct Rival {
+                granted: bool,
+                release: Option<mpsc::Sender<()>>,
+                done: Option<mpsc::Receiver<Result<(), u32>>>,
+                thread: Option<std::thread::JoinHandle<()>>,
+            }
+
+            impl Rival {
+                /// Registers Ctrl+Alt+Shift+`vk` on a thread of this test; `granted` says whether the system gave it.
+                fn take(vk: u16) -> Rival {
+                    static NEXT: AtomicI32 = AtomicI32::new(0x3D00);
+                    let id = NEXT.fetch_add(1, Ordering::SeqCst);
+                    let (granted_tx, granted_rx) = mpsc::channel();
+                    let (release_tx, release_rx) = mpsc::channel::<()>();
+                    let (done_tx, done_rx) = mpsc::channel();
+                    let thread = std::thread::spawn(move || {
+                        // SAFETY: a thread hotkey of this test, released below on this same thread.
+                        let granted = unsafe { RegisterHotKey(None, id, CTRL_ALT_SHIFT, u32::from(vk)) }.is_ok();
+                        let _ = granted_tx.send(granted);
+                        if !granted {
+                            let _ = done_tx.send(Ok(()));
+                            return;
+                        }
+                        // The release asked for, or the guard gone.
+                        let _ = release_rx.recv();
+                        let mut code = 0;
+                        for _ in 0..5 {
+                            // SAFETY: as above, on the thread that registered it.
+                            match unsafe { UnregisterHotKey(None, id) } {
+                                Ok(()) => {
+                                    let _ = done_tx.send(Ok(()));
+                                    return;
+                                }
+                                Err(e) => {
+                                    code = (e.code().0 & 0xFFFF) as u32;
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                            }
+                        }
+                        let _ = done_tx.send(Err(code));
+                    });
+                    let granted = granted_rx.recv_timeout(WAIT).unwrap_or(false);
+                    println!("rival: {} granted {granted}", name_of(vk));
+                    Rival { granted, release: Some(release_tx), done: Some(done_rx), thread: Some(thread) }
+                }
+
+                fn granted(&self) -> bool {
+                    self.granted
+                }
+
+                /// Releases it on its own thread: `Err(code)` if every try failed. The test asserts `Ok`.
+                fn release(mut self) -> Result<(), u32> {
+                    self.finish()
+                }
+
+                fn finish(&mut self) -> Result<(), u32> {
+                    let Some(done) = self.done.take() else { return Ok(()) };
+                    if let Some(tx) = self.release.take() {
+                        let _ = tx.send(());
+                    }
+                    match done.recv_timeout(WAIT) {
+                        Ok(r) => {
+                            if let Some(t) = self.thread.take() {
+                                let _ = t.join();
+                            }
+                            r
+                        }
+                        // No answer: the thread is left; a code no system call gives says so.
+                        Err(_) => Err(u32::MAX),
+                    }
+                }
+            }
+
+            impl Drop for Rival {
+                fn drop(&mut self) {
+                    if let Err(code) = self.finish() {
+                        if std::thread::panicking() {
+                            // T4: a fallible write whose error is discarded, never a second panic.
+                            use std::io::Write;
+                            let _ = writeln!(std::io::stderr().lock(), "rival: release failed ({code}) while unwinding");
+                        } else {
+                            panic!("rival: release failed ({code})");
+                        }
+                    }
+                }
+            }
+
+            /// One complete state file (it ends with the `catalog` line), read raw: the kit's `query` keeps only
+            /// `settings_` keys (S4). Each key as written, except the two `hotkey` lines, kept as `hotkey summon` and
+            /// `hotkey history`.
+            fn raw(setup: &Setup) -> Option<BTreeMap<String, String>> {
+                let text = std::fs::read_to_string(setup.state_file()).ok()?;
+                if !text.lines().any(|l| l.starts_with("catalog\t")) {
+                    return None;
+                }
+                let mut m = BTreeMap::new();
+                for line in text.lines() {
+                    let Some((k, v)) = line.split_once('\t') else { continue };
+                    match (k, v.split_once('\t')) {
+                        ("hotkey", Some((slot, rest))) => m.insert(format!("hotkey {slot}"), rest.to_string()),
+                        _ => m.insert(k.to_string(), v.to_string()),
+                    };
+                }
+                Some(m)
+            }
+
+            /// Asks the launcher to write its state until one complete state passes `pred`; panics with the last seen.
+            /// The query answers with or without a settings window, and the state is written once it is handled.
+            fn state(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                    last = raw(setup);
+                    last.as_ref().is_some_and(&pred)
+                });
+                assert!(ok, "{what}: not reached; last state {last:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report());
+                last.unwrap()
+            }
+
+            /// The value of `key`; a missing line fails, so an empty value and an absent line are told apart (R16,
+            /// X-B4).
+            fn need<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+                m.get(key).map(String::as_str).unwrap_or_else(|| panic!("no {key} line in the state: {m:?}"))
+            }
+
+            fn is(m: &BTreeMap<String, String>, key: &str, value: &str) -> bool {
+                m.get(key).is_some_and(|v| v == value)
+            }
+
+            /// The `hotkey` line of `slot`: the name and `registered <id>`, `form`, `taken` or `same`.
+            fn hotkey_line(m: &BTreeMap<String, String>, slot: &str) -> (String, String) {
+                let v = need(m, &format!("hotkey {slot}"));
+                let (name, status) = v.split_once('\t').unwrap_or_else(|| panic!("the hotkey {slot} line: {v:?}"));
+                (name.to_string(), status.to_string())
+            }
+
+            fn has_hotkey(m: &BTreeMap<String, String>, slot: &str, name: &str, status: &str) -> bool {
+                m.get(&format!("hotkey {slot}")).is_some_and(|v| v == &format!("{name}\t{status}"))
+            }
+
+            /// `hotkey_counts`: registrations and releases since start, and the ids kept aside (R17's barrier).
+            fn counts(m: &BTreeMap<String, String>) -> (u32, u32, u32) {
+                let f: Vec<u32> = need(m, "hotkey_counts").split('\t').map(|x| x.parse().expect("a count")).collect();
+                assert_eq!(f.len(), 3, "the hotkey_counts line: {f:?}");
+                (f[0], f[1], f[2])
+            }
+
+            /// `notice_entry` (S4).
+            fn notice_entry(m: &BTreeMap<String, String>) -> bool {
+                need(m, "notice_entry") == "1"
+            }
+
+            /// `notice_clicks`: clicks on the notice since start, the barrier of a click (S8).
+            fn notice_clicks(m: &BTreeMap<String, String>) -> u32 {
+                need(m, "notice_clicks").parse().expect("a count")
+            }
+
+            /// `settings_recorder_seen`: main key-downs, WM_HOTKEY, other key-ups and modifier key-ups in the current
+            /// attempt, printed and waited on, never a pass condition for what no page settles (R17, S8).
+            fn seen(m: &BTreeMap<String, String>) -> (u32, u32, u32, u32) {
+                let f: Vec<u32> = need(m, "settings_recorder_seen").split('\t').map(|x| x.parse().expect("a count")).collect();
+                assert_eq!(f.len(), 4, "the settings_recorder_seen line: {f:?}");
+                (f[0], f[1], f[2], f[3])
+            }
+
+            /// The modifier key-ups counted, 0 while the line is missing.
+            fn modifier_ups(m: &BTreeMap<String, String>) -> u32 {
+                m.get("settings_recorder_seen").and_then(|v| v.split('\t').nth(3)).and_then(|x| x.parse().ok()).unwrap_or(0)
+            }
+
+            /// Shows 快捷键 through the page command, before any key, and waits for its first field to have the focus.
+            fn to_hotkeys(l: &Launcher, setup: &Setup) -> BTreeMap<String, String> {
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_HOTKEYS), 1, "the page command reached the window");
+                state(l, setup, "快捷键 shown with the focus on the summon field", |m| is(m, "settings_page", "快捷键") && is(m, "settings_focus", "summon"))
+            }
+
+            /// Records `wp` through WM_TEST_RECORD, which answers 1 only while 快捷键 is shown.
+            fn record(l: &Launcher, wp: usize) {
+                assert_eq!(l.command(WM_TEST_RECORD, wp), 1, "WM_TEST_RECORD found 快捷键 shown");
+            }
+
+            /// Enter on the focused field, then the recording seen: keys go to the field from here.
+            fn arm(l: &Launcher, setup: &Setup, slot: &str) -> BTreeMap<String, String> {
+                state(l, setup, &format!("the focus on {slot} before Enter"), |m| is(m, "settings_focus", slot));
+                press(VK_RETURN);
+                state(l, setup, &format!("recording {slot}"), |m| is(m, "settings_recording", slot))
+            }
+
+            /// Esc, then `recording none`: nothing records before a summon is checked (O-B4, X-B5).
+            fn esc_ends(l: &Launcher, setup: &Setup) -> BTreeMap<String, String> {
+                press(VK_ESCAPE);
+                state(l, setup, "recording none after Esc", |m| is(m, "settings_recording", "none"))
+            }
+
+            /// Ctrl+Alt+Shift+`vk` from a window this test drives, then the input window shown in `mode`, then hidden
+            /// again by Esc. The settings window, when in front, is one.
+            fn summons(l: &Launcher, vk: u16, mode: &str) {
+                front_editor_if_needed();
+                hotkey_with(VIRTUAL_KEY(vk));
+                l.wait_shown(&format!("{} shows {mode}", name_of(vk)), |s| s.mode == mode);
+                press(VK_ESCAPE);
+                l.wait_hidden(&format!("{mode} hidden after Esc"));
+            }
+
+            /// Proof that the launcher released Ctrl+Alt+Shift+`vk`: this test can take it, and gives it back (10.2).
+            fn released(vk: u16) {
+                let rival = Rival::take(vk);
+                assert!(rival.granted(), "{} was released by the launcher, so this test can take it", name_of(vk));
+                assert_eq!(rival.release(), Ok(()), "the proof's own hold of {} is released", name_of(vk));
+            }
+
+            fn file_bytes(setup: &Setup, file: &str) -> Vec<u8> {
+                std::fs::read(setup.data.join(file)).unwrap_or_default()
+            }
+
+            /// The history hotkey `clipboard.json` holds; `None` while it does not decode.
+            fn clip_hotkey(setup: &Setup) -> Option<Hotkey> {
+                match decode(Group::Clipboard, &std::fs::read_to_string(setup.data.join(Group::Clipboard.file())).ok()?) {
+                    Ok(Value::Clipboard(c)) => Some(c.hotkey),
+                    _ => None,
+                }
+            }
+
+            fn chord_of(vk: u16) -> Hotkey {
+                Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: vk }
+            }
+
+            /// Waits until the launcher's log, read once per attempt, meets `pred`; a bounded wait, since its writer
+            /// thread may put a line in the file a moment after the call that logged it returned.
+            fn wait_log(l: &Launcher, what: &str, pred: impl Fn(&str) -> bool) -> String {
+                let mut text = String::new();
+                let met = wait_until(WAIT, || {
+                    text = l.log_text();
+                    pred(&text)
+                });
+                assert!(met, "{what}\n{text}");
+                text
+            }
+
+            /// The launcher's notice window while it is shown.
+            fn notice_window(l: &Launcher) -> HWND {
+                let mut h = HWND::default();
+                assert!(
+                    wait_until(WAIT, || {
+                        h = windows_of_process(NOTICE_CLASS, l.pid()).into_iter().find(|w| is_shown(*w)).unwrap_or_default();
+                        !h.is_invalid()
+                    }),
+                    "the launcher's notice window is shown"
+                );
+                h
+            }
+
+            /// Clicks the middle of the notice window.
+            fn click_notice(notice: HWND) {
+                let r = rect_of(notice);
+                click_at((r.left + r.right) / 2, (r.top + r.bottom) / 2, false);
+            }
+
+            /// The page: both stored names, both reason lines present and empty, the fields' window texts, nothing
+            /// recording, and the start's ids 1 and 2 with nothing released.
+            /// Writes: the launcher (`hotkey`, `hotkey_counts`) and the window (`settings_*`), at each `QUERY`, on this
+            /// test's path. Reads: the raw state file. Precondition: the page and the focus seen before anything is
+            /// asserted. Log: not read.
+            #[test]
+            fn hotkeys_page_shows_both_hotkeys_and_their_state() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-page");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("hotkeys_page_shows_both_hotkeys_and_their_state", &setup, &l);
+                println!("premise: start ids are today's 1 and 2");
+                open_settings(&l, &setup);
+                let m = to_hotkeys(&l, &setup);
+                assert_eq!(need(&m, "settings_summon"), name_of(F9));
+                assert_eq!(need(&m, "settings_history"), name_of(F11));
+                assert_eq!(need(&m, "settings_summon_reason"), "");
+                assert_eq!(need(&m, "settings_history_reason"), "");
+                assert_eq!(need(&m, "settings_summon_window"), format!("呼出快捷键：{}", name_of(F9)));
+                assert_eq!(need(&m, "settings_history_window"), format!("剪贴板历史快捷键：{}", name_of(F11)));
+                assert_eq!(need(&m, "settings_recording"), "none");
+                assert_eq!(hotkey_line(&m, "summon"), (name_of(F9), "registered 1".to_string()));
+                assert_eq!(hotkey_line(&m, "history"), (name_of(F11), "registered 2".to_string()));
+                assert_eq!(counts(&m), (2, 0, 0));
+                l.quit();
+            }
+
+            /// A recorded summon hotkey is held and saved at once, the old one is released, and a restart on the file
+            /// as written holds it (K-405).
+            /// Writes: the store (`settings.json`), the launcher (`hotkey`, `hotkey_counts`) at each `QUERY`, the
+            /// restarted launcher's log line at its start. Reads: the decoded file, the raw state, the log. Precondition:
+            /// 快捷键 shown before the record; the rival granted before its release is asserted. Log: read only inside
+            /// `wait_log`, bounded.
+            #[test]
+            fn a_recorded_summon_hotkey_replaces_the_old_at_once() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-summon");
+                let mut l = setup.start_test_build();
+                let evidence = Evidence::new("a_recorded_summon_hotkey_replaces_the_old_at_once", &setup, &l);
+                println!("premise: release proved by taking the old chord");
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                record(&l, chord(SUMMON, F13));
+                let m = state(&l, &setup, "the summon held as F13", |m| has_hotkey(m, "summon", &name_of(F13), "registered 3"));
+                assert_eq!(counts(&m), (3, 1, 0), "one registration and one release since start");
+                assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.hotkey == chord_of(F13))), "settings.json holds F13");
+                released(F9);
+                summons(&l, F13, "launcher");
+                l.wait("the tray icon shown", |s| s.tray.as_ref().is_some_and(|t| t.shown));
+                assert_eq!(l.tray(TRAY_QUIT), 1, "the tray's 退出");
+                assert_eq!(l.wait_exit(WAIT), Some(0), "the first run exits 0");
+                drop(evidence);
+                let l = setup.start_as_written();
+                let _evidence = Evidence::new("a_recorded_summon_hotkey_replaces_the_old_at_once (restart)", &setup, &l);
+                wait_log(&l, "the restart registers F13", |t| t.contains(&format!("hotkey {} registered: true", name_of(F13))));
+                state(&l, &setup, "the restart holds F13 under id 1", |m| has_hotkey(m, "summon", &name_of(F13), "registered 1"));
+                summons(&l, F13, "launcher");
+                l.quit();
+            }
+
+            /// A recorded history hotkey is held and saved in `clipboard.json`, and the old one is released.
+            /// Writes: the store (`clipboard.json`), the launcher's raw lines at each `QUERY`. Reads: the decoded file,
+            /// the raw state. Precondition: 快捷键 shown before the record. Log: not read.
+            #[test]
+            fn a_recorded_history_hotkey_replaces_the_old_and_is_saved() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-history");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_recorded_history_hotkey_replaces_the_old_and_is_saved", &setup, &l);
+                println!("premise: release proved by taking the old chord");
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                record(&l, chord(HISTORY, F14));
+                let m = state(&l, &setup, "the history held as F14", |m| has_hotkey(m, "history", &name_of(F14), "registered 3"));
+                assert_eq!(counts(&m), (3, 1, 0));
+                assert!(wait_until(WAIT, || clip_hotkey(&setup) == Some(chord_of(F14))), "clipboard.json holds F14");
+                released(F11);
+                summons(&l, F14, "history");
+                l.quit();
+            }
+
+            /// K-406 by the seam: a combination this test holds is refused with the taken line, nothing is saved or
+            /// released, and the old hotkey still summons.
+            /// Writes: the window's reason and window lines, the launcher's raw lines, at each `QUERY`. Reads: the raw
+            /// state, the file's bytes. Precondition: the rival granted before the record. Log: not read.
+            #[test]
+            fn k406_a_combination_another_program_holds_is_refused() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-k406");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k406_a_combination_another_program_holds_is_refused", &setup, &l);
+                println!("premise: the rival is this test's Rival");
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                let before = file_bytes(&setup, SETTINGS_FILE);
+                let rival = Rival::take(F15);
+                assert!(rival.granted(), "this test holds F15");
+                record(&l, chord(SUMMON, F15));
+                let taken = format!("{} 已被系统或其他程序占用，未更改。", name_of(F15));
+                let m = state(&l, &setup, "the taken line", |m| is(m, "settings_summon_reason", &taken));
+                assert!(need(&m, "settings_summon_window").ends_with(&taken), "the window text carries the line: {m:?}");
+                assert_eq!(need(&m, "settings_recording"), "summon", "a refused record arms again");
+                assert_eq!(hotkey_line(&m, "summon"), (name_of(F9), "registered 1".to_string()));
+                assert_eq!(counts(&m), (2, 0, 0), "nothing released or registered");
+                assert_eq!(file_bytes(&setup, SETTINGS_FILE), before, "settings.json unchanged");
+                esc_ends(&l, &setup);
+                summons(&l, F9, "launcher");
+                assert_eq!(rival.release(), Ok(()));
+                l.quit();
+            }
+
+            /// K-406 by keys: what the field saw of a chord another program holds is printed, never failed; after Esc
+            /// nothing records and the old hotkey still summons.
+            /// Writes: the window's `settings_recorder_seen` and reason, by the window as the keys arrive, published at
+            /// each `QUERY`. Reads: the raw state. Precondition: `recording summon` seen before the chord. Log: not
+            /// read.
+            #[test]
+            fn k406_by_keys_prints_what_the_field_saw() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-k406-keys");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k406_by_keys_prints_what_the_field_saw", &setup, &l);
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                let rival = Rival::take(F15);
+                assert!(rival.granted(), "this test holds F15");
+                arm(&l, &setup, "summon");
+                hotkey_with(VIRTUAL_KEY(F15));
+                // Up to WAIT for the three modifier key-ups; a delivery that never comes is printed, never failed.
+                let mut last = None;
+                let complete = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1);
+                    last = raw(&setup);
+                    last.as_ref().is_some_and(|m| modifier_ups(m) >= 3)
+                });
+                let m = last.unwrap_or_default();
+                let s = if m.contains_key("settings_recorder_seen") { seen(&m) } else { (0, 0, 0, 0) };
+                let reason = m.get("settings_summon_reason").cloned().unwrap_or_default();
+                println!("PR5-OPEN-CLAIM K406-KEYS reason={reason} seen={},{},{},{}{}", s.0, s.1, s.2, s.3, if complete { "" } else { " incomplete" });
+                let m = esc_ends(&l, &setup);
+                assert_eq!(hotkey_line(&m, "summon"), (name_of(F9), "registered 1".to_string()), "the stored hotkey unchanged");
+                assert_eq!(counts(&m), (2, 0, 0));
+                summons(&l, F9, "launcher");
+                assert_eq!(rival.release(), Ok(()));
+                l.quit();
+            }
+
+            /// K-407: the history cannot take the summon hotkey; the field keeps recording (Q1) and nothing changes.
+            /// Writes: the window's reason and seen lines, the launcher's raw lines, at each `QUERY`. Reads: the raw
+            /// state, the file's bytes. Precondition: `focus history` and `recording history` seen before the chord.
+            /// Log: not read.
+            #[test]
+            fn k407_the_history_cannot_take_the_summon_hotkey() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-k407");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k407_the_history_cannot_take_the_summon_hotkey", &setup, &l);
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                let before = file_bytes(&setup, Group::Clipboard.file());
+                press(VK_TAB);
+                press(VK_TAB);
+                arm(&l, &setup, "history");
+                hotkey_with(VIRTUAL_KEY(F9));
+                let mut last = None;
+                let complete = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1);
+                    last = raw(&setup);
+                    last.as_ref().is_some_and(|m| modifier_ups(m) >= 3)
+                });
+                let s = last.as_ref().filter(|m| m.contains_key("settings_recorder_seen")).map_or((0, 0, 0, 0), seen);
+                println!("PR5-OPEN-CLAIM K407-KEYDOWN downs={} modifier_ups={}{}", s.0, s.3, if complete { "" } else { " incomplete" });
+                let equal = format!("{} 已被呼出快捷键占用。", name_of(F9));
+                let m = state(&l, &setup, "the equal line", |m| is(m, "settings_history_reason", &equal));
+                assert_eq!(need(&m, "settings_recording"), "history", "still recording (Q1)");
+                assert_eq!(hotkey_line(&m, "summon"), (name_of(F9), "registered 1".to_string()));
+                assert_eq!(hotkey_line(&m, "history"), (name_of(F11), "registered 2".to_string()));
+                assert_eq!(counts(&m), (2, 0, 0));
+                assert_eq!(file_bytes(&setup, Group::Clipboard.file()), before, "clipboard.json unchanged");
+                esc_ends(&l, &setup);
+                summons(&l, F11, "history");
+                summons(&l, F9, "launcher");
+                l.quit();
+            }
+
+            /// K-408: Shift alone, then K alone, then Esc change nothing; each refusal is said, and Esc clears it.
+            /// Writes: the window's reason and window lines as each key arrives, published at each `QUERY`. Reads: the
+            /// raw state, the file's bytes. Precondition: `recording summon` before Shift; each line seen before the
+            /// next key. Log: not read.
+            #[test]
+            fn k408_shift_k_and_esc_change_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-k408");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k408_shift_k_and_esc_change_nothing", &setup, &l);
+                println!("premise: K-408, three presses");
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                let before = file_bytes(&setup, SETTINGS_FILE);
+                arm(&l, &setup, "summon");
+                let only = ft_launcher_win::settings::hotkeys::text::MODIFIERS_ONLY;
+                press(VK_SHIFT);
+                let m = state(&l, &setup, "the modifiers-only line", |m| is(m, "settings_summon_reason", only));
+                assert!(need(&m, "settings_summon_window").ends_with(only), "{m:?}");
+                press(VIRTUAL_KEY(0x4B));
+                let no_modifier = ft_launcher_win::settings::hotkeys::text::no_modifier("K");
+                state(&l, &setup, "the no-modifier line naming K", |m| is(m, "settings_summon_reason", &no_modifier));
+                let m = esc_ends(&l, &setup);
+                assert_eq!(need(&m, "settings_summon_reason"), "", "Esc clears the line");
+                assert_eq!(file_bytes(&setup, SETTINGS_FILE), before, "settings.json unchanged");
+                summons(&l, F9, "launcher");
+                l.quit();
+            }
+
+            /// A chord by keys is taken at its first key-up; the modifiers' key-ups drain; no menu mode follows.
+            /// Writes: the window's seen, recording and stored lines as the keys arrive, the store, published at each
+            /// `QUERY`. Reads: the raw state, the decoded file. Precondition: F13's key-down counted before F13 goes
+            /// up; three modifier key-ups counted before the menu state is read. Log: not read.
+            #[test]
+            fn a_chord_by_keys_is_taken_on_release() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-chord");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_chord_by_keys_is_taken_on_release", &setup, &l);
+                println!("premise: taken at the first key-up; Alt's key-up drained");
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                arm(&l, &setup, "summon");
+                send_keys(&[key_input(VK_CONTROL, false), key_input(VK_MENU, false), key_input(VK_SHIFT, false), key_input(VIRTUAL_KEY(F13), false)]);
+                let m = state(&l, &setup, "F13's key-down counted", |m| m.contains_key("settings_recorder_seen") && seen(m).0 >= 1);
+                assert_eq!(need(&m, "settings_recording"), "summon", "still recording while all four are held");
+                assert_eq!(hotkey_line(&m, "summon").0, name_of(F9), "nothing stored yet");
+                send_keys(&[key_input(VIRTUAL_KEY(F13), true)]);
+                state(&l, &setup, "F13 stored at its key-up", |m| is(m, "settings_summon", &name_of(F13)));
+                assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.hotkey == chord_of(F13))), "settings.json holds F13");
+                send_keys(&[key_input(VK_CONTROL, true), key_input(VK_MENU, true), key_input(VK_SHIFT, true)]);
+                let m = state(&l, &setup, "three modifier key-ups counted", |m| modifier_ups(m) >= 3);
+                assert_eq!(need(&m, "settings_recording"), "none");
+                assert_eq!(need(&m, "settings_focus"), "summon");
+                assert_eq!(need(&m, "settings_menu_mode"), "0", "Alt's key-up was drained: no menu mode");
+                summons(&l, F13, "launcher");
+                l.quit();
+            }
+
+            /// Tab ends a recording and moves on; a page switch ends one too; nothing is saved.
+            /// Writes: the window's focus, recording and page lines, published at each `QUERY`, for every open page.
+            /// Reads: the raw state, the files' bytes. Precondition: each focus seen before the next key. Log: not read.
+            #[test]
+            fn tab_or_a_page_switch_ends_recording() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-tab");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("tab_or_a_page_switch_ends_recording", &setup, &l);
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                let before = (file_bytes(&setup, SETTINGS_FILE), file_bytes(&setup, Group::Clipboard.file()));
+                arm(&l, &setup, "summon");
+                press(VK_TAB);
+                let m = state(&l, &setup, "the focus on summon_default", |m| is(m, "settings_focus", "summon_default"));
+                assert_eq!(need(&m, "settings_recording"), "none", "Tab ended the recording");
+                press(VK_TAB);
+                arm(&l, &setup, "history");
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_APPEARANCE), 1);
+                let m = state(&l, &setup, "外观 shown", |m| is(m, "settings_page", "外观"));
+                assert_eq!(need(&m, "settings_recording"), "none", "the switch ended the recording");
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_HOTKEYS), 1);
+                let m = state(&l, &setup, "快捷键 again", |m| is(m, "settings_page", "快捷键"));
+                assert_eq!(need(&m, "settings_recording"), "none");
+                assert_eq!((file_bytes(&setup, SETTINGS_FILE), file_bytes(&setup, Group::Clipboard.file())), before, "the files unchanged");
+                l.quit();
+            }
+
+            /// 恢复默认 targets the test build's defaults, Ctrl+Alt+Shift+F16 and F17; a refused one says why and arms
+            /// nothing; Enter on 恢复默认 applies it (R16).
+            /// Writes: the window's lines, the launcher's raw lines, the store, published at each `QUERY`. Reads: the raw
+            /// state, the decoded files. Precondition: the rival granted before the first 恢复默认; `focus
+            /// history_default` before Enter. Log: not read.
+            #[test]
+            fn restore_default_takes_the_test_builds_defaults() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-default");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("restore_default_takes_the_test_builds_defaults", &setup, &l);
+                println!("premise: desktop-test defaults, never Alt+Space");
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                let rival = Rival::take(F16);
+                assert!(rival.granted(), "this test holds F16");
+                record(&l, default_of(SUMMON));
+                let taken = format!("{} 已被系统或其他程序占用，未更改。", name_of(F16));
+                let m = state(&l, &setup, "the refused 恢复默认's reason", |m| is(m, "settings_summon_reason", &taken));
+                assert_eq!(need(&m, "settings_recording"), "none", "a refused 恢复默认 arms nothing");
+                assert_eq!(hotkey_line(&m, "summon"), (name_of(F9), "registered 1".to_string()));
+                assert_eq!(rival.release(), Ok(()));
+                record(&l, default_of(SUMMON));
+                let m = state(&l, &setup, "the summon at F16", |m| is(m, "settings_summon", &name_of(F16)) && is(m, "settings_summon_reason", ""));
+                assert!(hotkey_line(&m, "summon").1.starts_with("registered "), "{m:?}");
+                state(&l, &setup, "the focus still on summon", |m| is(m, "settings_focus", "summon"));
+                for _ in 0..3 {
+                    press(VK_TAB);
+                }
+                state(&l, &setup, "the focus on history_default", |m| is(m, "settings_focus", "history_default"));
+                press(VK_RETURN);
+                let m = state(&l, &setup, "the history at F17", |m| is(m, "settings_history", &name_of(F17)));
+                assert_eq!(hotkey_line(&m, "summon"), (name_of(F16), hotkey_line(&m, "summon").1));
+                assert!(hotkey_line(&m, "history").1.starts_with("registered "), "{m:?}");
+                assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.hotkey == chord_of(F16))), "settings.json holds F16");
+                assert!(wait_until(WAIT, || clip_hotkey(&setup) == Some(chord_of(F17))), "clipboard.json holds F17");
+                released(F9);
+                released(F11);
+                l.quit();
+            }
+
+            /// An unavailable row (REQ-416 ③) is marked with its line, and a recording recovers it.
+            /// Writes: the window's lines, the launcher's raw lines, published at each `QUERY`. Reads: the raw state.
+            /// Precondition: the tray shown before its 设置; the settings window in front before the page command.
+            /// Log: not read.
+            #[test]
+            fn an_unavailable_row_is_marked_and_a_recording_recovers_it() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let mut setup = setup("pr5-unavailable");
+                setup.settings.hotkey = BAD;
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("an_unavailable_row_is_marked_and_a_recording_recovers_it", &setup, &l);
+                println!("premise: REQ-416 ③; BAD has no summon, so the tray opens the window (X-B7)");
+                l.wait("the tray icon shown", |s| s.tray.as_ref().is_some_and(|t| t.shown));
+                assert_eq!(l.tray(TRAY_SETTINGS), 1, "the tray's 设置");
+                let mut hwnd = HWND::default();
+                assert!(
+                    wait_until(WAIT, || {
+                        hwnd = live(&l).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
+                        !hwnd.is_invalid() && foreground() == hwnd
+                    }),
+                    "the settings window in front\n{}",
+                    desk_line(l.hwnd, l.pid())
+                );
+                let m = to_hotkeys(&l, &setup);
+                let line = format!("{BAD_TEXT} 不是可用的组合，现在不可用。请录制新的快捷键。");
+                assert_eq!(need(&m, "settings_summon_reason"), line);
+                assert!(need(&m, "settings_summon_window").ends_with(&line), "{m:?}");
+                assert_eq!(hotkey_line(&m, "summon"), (BAD_TEXT.to_string(), "form".to_string()));
+                record(&l, chord(SUMMON, F13));
+                let m = state(&l, &setup, "the summon held as F13", |m| is(m, "settings_summon", &name_of(F13)));
+                assert!(hotkey_line(&m, "summon").1.starts_with("registered "), "{m:?}");
+                assert_eq!(need(&m, "settings_summon_reason"), "");
+                l.quit();
+            }
+
+            /// K-418: a summon hotkey another program took while the tray is hidden gives a notice whose click opens
+            /// 快捷键 with the taken line; a second start still summons; 设置 still reaches the window; once the other
+            /// program lets go, the window's activation holds the hotkey again.
+            /// Writes: the store (the record), the launcher's `notice_entry`, `hotkey` and window lines at each
+            /// `QUERY`, the second process's exit. Reads: the raw state, the kit state's notice, the exit code, the
+            /// foreground. Precondition: the rival granted before the restart; the notice and its entry seen before the
+            /// click; the input field's text seen before Enter. Log: not read.
+            #[test]
+            fn k418_a_taken_hotkey_with_the_tray_hidden_and_the_notice_entry() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-k418");
+                std::fs::write(setup.data.join(Group::Preferences.file()), r#"{"v":1,"data":{"tray":false}}"#).unwrap();
+                let mut l = setup.start_test_build();
+                let evidence = Evidence::new("k418_a_taken_hotkey_with_the_tray_hidden_and_the_notice_entry", &setup, &l);
+                open_settings(&l, &setup);
+                to_hotkeys(&l, &setup);
+                record(&l, chord(SUMMON, F15));
+                state(&l, &setup, "the summon held as F15", |m| is(m, "settings_summon", &name_of(F15)));
+                assert!(wait_until(WAIT, || file_settings(&setup).is_some_and(|s| s.hotkey == chord_of(F15))), "settings.json holds F15");
+                // The hidden tray answers 0 to 退出, so the close goes to the window itself (T5).
+                l.command(WM_CLOSE, 0);
+                assert_eq!(l.wait_exit(WAIT), Some(0), "the first run exits 0");
+                drop(evidence);
+                let rival = Rival::take(F15);
+                assert!(rival.granted(), "this test holds F15 now");
+                let l = setup.start_as_written();
+                let _evidence = Evidence::new("k418_a_taken_hotkey_with_the_tray_hidden_and_the_notice_entry (restart)", &setup, &l);
+                let s = l.wait("the summon-taken notice", |s| s.notice.as_deref().is_some_and(|n| n.contains("点击此提示")));
+                println!("notice: {}", s.notice.unwrap_or_default());
+                state(&l, &setup, "the entry flag and the taken row", |m| notice_entry(m) && has_hotkey(m, "summon", &name_of(F15), "taken"));
+                let notice = notice_window(&l);
+                click_notice(notice);
+                let unavailable = format!("{} 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。", name_of(F15));
+                let m = state(&l, &setup, "快捷键 open with the taken line", |m| is(m, "settings_page", "快捷键") && is(m, "settings_summon_reason", &unavailable));
+                assert!(!notice_entry(&m), "the notice is gone, and its entry with it");
+                let hwnd: HWND = HWND(need(&m, "settings_hwnd").parse::<usize>().expect("a handle") as *mut _);
+                println!("PR5-OPEN-CLAIM K418-NOTICE-FOREGROUND fg={}", u8::from(foreground() == hwnd));
+                // A second start with F15 still held: it hands over, and the input window has the focus.
+                let mut second = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_finaltools")).arg("--data-dir").arg(&setup.data).arg("--no-packaged"));
+                assert_eq!(second.wait_for(Duration::from_secs(15)), Some(0), "the second start hands over and exits");
+                l.wait_shown("summoned by the second start", |_| true);
+                assert!(wait_until(WAIT, || front_is(l.hwnd)), "the input window has the focus; {}", desk_report());
+                assert!(l.state().tray.as_ref().is_none_or(|t| !t.shown), "the tray stays hidden");
+                l.search("shezhi");
+                press(VK_RETURN);
+                assert!(wait_until(WAIT, || foreground() == hwnd), "设置 brings the settings window forward; {}", desk_line(l.hwnd, l.pid()));
+                state(&l, &setup, "back on 快捷键", |m| is(m, "settings_page", "快捷键"));
+                assert_eq!(rival.release(), Ok(()));
+                // The window inactive, then active again on the page: the row is tried again.
+                l.summon();
+                assert_eq!(l.command(WM_TEST_SETTINGS, FRONT), 1, "the window's front command");
+                let m = state(&l, &setup, "the summon held again", |m| is(m, "settings_summon_reason", "") && m.get("hotkey summon").is_some_and(|v| v.contains("\tregistered ")));
+                assert_eq!(hotkey_line(&m, "summon").0, name_of(F15));
+                l.quit();
+            }
+
+            /// A launch failure of an item named like the link sentence carries no entry: its click opens nothing.
+            /// Writes: the launcher's `notice_entry` and `notice_clicks`, after the click's gate and decision, published
+            /// at each `QUERY`. Reads: the raw state, the kit state's notice, the windows of the settings class.
+            /// Precondition: the notice and its flag seen before the click; the click counted before the check. Log:
+            /// not read.
+            #[test]
+            fn a_failed_launch_named_like_the_link_opens_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-link-name");
+                let docs = setup.root.dir("docs");
+                let file = docs.join(format!("{LINK}.txt"));
+                std::fs::write(&file, "x").unwrap();
+                let mut u = UserData::default();
+                u.add_user_item(&file.display().to_string(), false);
+                setup.write_user_data(&u);
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_failed_launch_named_like_the_link_opens_nothing", &setup, &l);
+                println!("premise: the entry is a flag, never a search of the text (R9); the click was handled before the check");
+                std::fs::remove_file(&file).unwrap();
+                l.summon();
+                let s = l.search("点击此提示");
+                assert!(s.rows.first().is_some_and(|r| r.name.contains(LINK)), "the item is the first row: {:?}", s.names());
+                press(VK_RETURN);
+                let s = l.wait("the launch failure", |s| s.notice.as_deref().is_some_and(|n| n.contains("无法打开")));
+                assert!(s.notice.as_deref().is_some_and(|n| n.contains(LINK)), "the notice names the item: {:?}", s.notice);
+                let m = state(&l, &setup, "the notice up, without the entry", |m| m.contains_key("notice"));
+                assert!(!notice_entry(&m), "a launch failure carries no entry");
+                let clicks = notice_clicks(&m);
+                let notice = notice_window(&l);
+                click_notice(notice);
+                let m = state(&l, &setup, "the click counted", |m| notice_clicks(m) > clicks);
+                assert_eq!(notice_clicks(&m), clicks + 1);
+                assert!(!m.contains_key("notice"), "the notice hid");
+                assert!(!m.contains_key("settings_hwnd"), "no settings window is open");
+                assert!(live(&l).is_empty(), "no window of the settings class");
+                l.quit();
+            }
+
+            /// The settings window releases no hotkey: before, on every page and after closing it, both rows keep ids 1
+            /// and 2 and nothing was released and registered again (R17).
+            /// Writes: the launcher's `hotkey` and `hotkey_counts`, at each `QUERY`. Reads: the raw state.
+            /// Precondition: each page seen before its counts are read. Log: not read.
+            #[test]
+            fn the_settings_window_releases_no_hotkey() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-no-release");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("the_settings_window_releases_no_hotkey", &setup, &l);
+                println!("premise: the owner's constraint");
+                let held = |m: &BTreeMap<String, String>, when: &str| {
+                    assert!(has_hotkey(m, "summon", &name_of(F9), "registered 1"), "{when}: {m:?}");
+                    assert!(has_hotkey(m, "history", &name_of(F11), "registered 2"), "{when}: {m:?}");
+                    assert_eq!(counts(m), (2, 0, 0), "{when}");
+                };
+                held(&state(&l, &setup, "before", |m| m.contains_key("hotkey_counts")), "before");
+                open_settings(&l, &setup);
+                for (page, title) in [(PAGE_GENERAL, "常规"), (PAGE_LAUNCHER, "输入窗"), (PAGE_APPEARANCE, "外观"), (PAGE_HOTKEYS, "快捷键")] {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, page), 1);
+                    held(&state(&l, &setup, title, |m| is(m, "settings_page", title)), title);
+                }
+                assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                assert!(wait_until(WAIT, || live(&l).into_iter().all(|h| !is_shown(h))), "the settings window closed");
+                held(&state(&l, &setup, "after", |m| !m.contains_key("settings_hwnd")), "after");
+                summons(&l, F9, "launcher");
+                l.quit();
+            }
+
+            /// N4: the longest joined notice, now with the link sentence in two of its parts, fits its monitor: from
+            /// the notice's own layout numbers no line is cut, and the window's own rectangle is saved under
+            /// [`CAPTURES`].
+            /// Writes: the launcher's notice and `notice_entry` at the start's hold release, published in the state.
+            /// Reads: the kit state's notice, the raw state, the notice window's rectangle and this process's measure.
+            /// Precondition: the joined notice and its window seen before it is measured. Log: not read.
+            #[test]
+            fn the_longest_notice_with_the_link_fits_and_is_captured() {
+                let _one = serial();
+                let mut setup = Setup::new("pr5-longest-notice");
+                setup.settings.hotkey = BAD;
+                setup.history_hotkey = BAD;
+                setup.write_settings();
+                std::fs::write(setup.data.join("actions.json"), "garbage").unwrap();
+                std::fs::write(setup.data.join("preferences.json"), "garbage").unwrap();
+                std::fs::write(setup.data.join("userdata.json"), "garbage").unwrap();
+                let l = setup.start_as_written();
+                let parts = [
+                    format!("剪贴板历史的快捷键 {BAD_TEXT} 与输入窗的呼出快捷键相同"),
+                    format!("保存的呼出快捷键 {BAD_TEXT} 不是可用的组合"),
+                    "「动作」「个性化」设置无法读取".to_string(),
+                    "「自添条目、别名、固定与使用历史」无法读取".to_string(),
+                    "preferences.json.unreadable-".to_string(),
+                ];
+                let s = l.wait("the joined notice", |s| s.notice.as_deref().is_some_and(|n| parts.iter().all(|p| n.contains(p.as_str()))));
+                let notice = s.notice.unwrap();
+                let chars = notice.chars().count();
+                println!("the longest joined notice: {chars} characters");
+                assert_eq!(notice.matches(LINK).count(), 2, "the two hotkey parts carry the link sentence: {notice}");
+                let m = state(&l, &setup, "the joined notice's entry", |m| m.contains_key("notice"));
+                assert!(notice_entry(&m), "the joined notice carries the entry of its hotkey parts");
+                let window = notice_window(&l);
+                let fit = measure(window, &notice);
+                println!("notice of {chars} characters: {fit:?}");
+                let inside = |r: RECT| r.left >= fit.work.left && r.top >= fit.work.top && r.right <= fit.work.right && r.bottom <= fit.work.bottom;
+                assert!(inside(fit.window), "the notice window lies inside its monitor's work area: {fit:?}");
+                assert_eq!(fit.window.bottom - fit.window.top, fit.place_height + 2 * fit.margin, "this process measures as the program does: {fit:?}");
+                assert_eq!(fit.paint_lines, fit.place_lines, "the frame changes no line break: {fit:?}");
+                assert!(fit.margin + fit.paint_height <= fit.client_height, "the client area holds every wrapped line: {fit:?}");
+                let (w, h) = (fit.window.right - fit.window.left, fit.window.bottom - fit.window.top);
+                let inner = RECT {
+                    left: fit.client.left - fit.window.left + 2,
+                    top: fit.client.top - fit.window.top + 2,
+                    right: fit.client.right - fit.window.left - 2,
+                    bottom: fit.client.bottom - fit.window.top - 2,
+                };
+                let mut pixels = Vec::new();
+                let drawn = wait_until(WAIT, || {
+                    assert_uncovered(window, fit.window, "before the capture");
+                    pixels = window_pixels(fit.window.left, fit.window.top, w, h);
+                    assert_uncovered(window, fit.window, "after the capture");
+                    painted(&pixels, w, inner)
+                });
+                assert!(drawn, "the notice window's text was painted");
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let path = Path::new(CAPTURES).join(format!("pr5-longest-notice-{chars}-{secs}-{}.bmp", std::process::id()));
+                save_bmp(&path, w, h, &pixels);
+                println!("the notice window's rectangle, {w} x {h} at DPI {}, is saved as {}", fit.dpi, path.display());
+                l.quit();
+            }
+
+            /// N1 (b) wiring: a click on a notice with the entry while a nested loop of ours runs (the alias prompt's
+            /// modal loop) hides it, writes one line and opens nothing. The colour dialog's case is a hand check: no
+            /// test opens it.
+            /// Writes: the store's hand edit (the history's bad-form notice, linked), the launcher's `notice_entry` and
+            /// `notice_clicks` after the click's gate, the log line. Reads: the raw state, the log, the windows of the
+            /// settings class. Precondition: the prompt in front and the linked notice seen before the click; the
+            /// click counted before the check. Log: read only inside `wait_log`, bounded.
+            #[test]
+            fn n1_a_notice_click_inside_a_prompt_opens_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr5-n1-prompt");
+                let exe = setup.root.0.join("Apps").join("Tool").join("tool.exe");
+                probe_copy(&exe);
+                make_lnk(&setup.start_menu.join("Tool.lnk"), &exe, "", None);
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("n1_a_notice_click_inside_a_prompt_opens_nothing", &setup, &l);
+                l.summon();
+                let s = l.search("tool");
+                assert!(matches!(&s.pick, Some((list, i)) if list == "row" && s.rows.get(*i).is_some_and(|r| r.name == "Tool")), "the Tool row: {:?}", s.pick);
+                l.choose("添加别名…");
+                let mut prompt = HWND::default();
+                assert!(
+                    wait_until(WAIT, || {
+                        prompt = own_prompt(&l).unwrap_or_default();
+                        !prompt.is_invalid() && foreground() == prompt
+                    }),
+                    "this launcher's alias prompt in front"
+                );
+                setup.write_clip_settings(BAD);
+                let m = state(&l, &setup, "the history's bad-form notice, with the entry", |m| {
+                    m.get("notice").is_some_and(|n| n.contains("保存的剪贴板历史快捷键")) && notice_entry(m)
+                });
+                let clicks = notice_clicks(&m);
+                click_notice(notice_window(&l));
+                let m = state(&l, &setup, "the click counted", |m| notice_clicks(m) > clicks);
+                assert!(!m.contains_key("notice"), "the notice hid");
+                assert!(!m.contains_key("settings_hwnd"), "no settings window opened");
+                assert!(live(&l).is_empty(), "no window of the settings class");
+                wait_log(&l, "the click's line", |t| t.contains("notice: clicked while a dialog is open; nothing opened"));
+                assert!(own_prompt(&l).is_some(), "the prompt is still open");
+                assert!(wait_until(WAIT, || own_prompt(&l).is_some_and(|p| foreground() == p)), "the prompt in front before Esc");
+                press(VK_ESCAPE);
+                assert!(wait_until(WAIT, || own_prompt(&l).is_none()), "the alias prompt closed");
+                l.quit();
+            }
+        }
         /// K-431's declared values: the fallback time after closing; the line for the second readings, taken after the
         /// drawing factory is replaced, above the reference after the query read the same way (4 MiB, the owner's
         /// ruling after evidence round 3); and the total limit for the first readings.
@@ -6914,7 +7820,7 @@ mod preferences {
             };
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
-            // lands on 外观's 主题模式, the last page's first control, only once they are handled, so the close comes
+            // lands on 快捷键's 呼出快捷键, the last page's first control, only once they are handled, so the close comes
             // after them.
             for _ in 0..6 {
                 press(VK_TAB);
@@ -6924,7 +7830,7 @@ mod preferences {
                 press(VK_DOWN);
             }
             press(VK_TAB);
-            focus_on(&l, &setup, "theme");
+            focus_on(&l, &setup, "summon");
             // Printed only: the open window, which the scenario does not bound.
             let (open_report, _) = mem_report(&l, &setup, "2-open");
             keep_report(&run, "2-open", &open_report, &mut unsaved);
