@@ -6043,8 +6043,10 @@ mod preferences {
 
             /// Keys this test holds down across waits and assertions (fix 1, R8; the pattern of the kit's `LeftHeld`, the
             /// kit unedited): each is let go when the test lets it go, or when the guard drops on a failed path. While
-            /// unwinding, the key-ups go straight to SendInput, since the kit's checks before a key may panic a second
-            /// time; what was sent is reported by a fallible write to standard error, never by a panic.
+            /// unwinding, the key-ups go first to the kit's `send_keys` inside `catch_unwind`, so the kit's own list of
+            /// held keys is cleared; only if the kit refuses, which it does before it injects anything, do they go
+            /// straight to SendInput (fix 2, S4). What was sent is reported by a fallible write to standard error, never
+            /// by a panic.
             struct KeysHeld {
                 down: Vec<VIRTUAL_KEY>,
             }
@@ -6069,15 +6071,28 @@ mod preferences {
                         return;
                     }
                     let ups: Vec<INPUT> = self.down.iter().rev().map(|k| key_input(*k, true)).collect();
-                    if std::thread::panicking() {
-                        use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::SendInput;
-                        // SAFETY: key-up inputs built by the kit, for keys this test pressed.
-                        let sent = unsafe { SendInput(&ups, std::mem::size_of::<INPUT>() as i32) };
-                        use std::io::Write;
-                        let _ = writeln!(std::io::stderr().lock(), "keys: {} key-ups sent while unwinding, {sent} accepted", ups.len());
-                    } else {
+                    if !std::thread::panicking() {
                         send_keys(&ups);
+                        return;
                     }
+                    // While unwinding. `send_keys` panics only in its checks before a key (its injection and its list
+                    // update do not panic), so a refusal means nothing was sent, and a success is never followed by a
+                    // second batch. Every refusal leaves the kit's REFUSED set, so no later input of this binary relies
+                    // on the list the direct path leaves behind.
+                    use std::io::Write;
+                    let kit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| send_keys(&ups)));
+                    if kit.is_ok() {
+                        let _ = writeln!(std::io::stderr().lock(), "keys: {} key-ups sent by the kit while unwinding", ups.len());
+                        return;
+                    }
+                    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::SendInput;
+                    // SAFETY: key-up inputs built by the kit, for keys this test pressed.
+                    let sent = unsafe { SendInput(&ups, std::mem::size_of::<INPUT>() as i32) };
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "keys: the kit refused while unwinding; {} key-ups sent directly, {sent} accepted",
+                        ups.len()
+                    );
                 }
             }
 
@@ -6274,27 +6289,58 @@ mod preferences {
                 all.into_iter().find(|h| unsafe { GetDlgCtrlID(*h) } == id && is_shown(*h)).unwrap_or_default()
             }
 
-            /// `text` measured in control `h`'s own font (WM_GETFONT) as N4 measures, with DrawTextW and DT_CALCRECT:
-            /// wrapped at the control's client width as a left-aligned static wraps, or on one line. Returns the text's
-            /// width and height and the control's client width and height, in physical pixels.
+            /// `text` measured in the settings window's font, as `measure` measures a notice (fix 2, S2): a copy of that
+            /// font made here at the control's DPI (settings/mod.rs `make_font`: the program's face at -15 DIP; a font
+            /// handle of the launcher means nothing in this process), in a memory device context, with DrawTextW and
+            /// DT_CALCRECT: wrapped at the control's client width as a left-aligned static wraps, or on one line with
+            /// DT_NOPREFIX. The selection and a measure that is not zero are checked. Returns the text's width and height
+            /// and the control's client width and height, in physical pixels.
             fn measured_in(h: HWND, text: &str, wrap: bool) -> (i32, i32, i32, i32) {
-                use ft_launcher_win::windows::Win32::Foundation::WPARAM;
-                use ft_launcher_win::windows::Win32::Graphics::Gdi::{DrawTextW, GetDC, ReleaseDC, SelectObject, DT_CALCRECT, DT_EXPANDTABS, DT_SINGLELINE, DT_WORDBREAK, HGDIOBJ};
-                use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_GETFONT};
-                // SAFETY: queries on a control of the launcher, and its own device context, released here.
+                use ft_launcher_win::windows::Win32::Graphics::Gdi::{
+                    CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, SelectObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+                    DT_CALCRECT, DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, OUT_DEFAULT_PRECIS,
+                };
+                use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+                use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+                // SAFETY: queries on a control of the launcher, and a memory device context and font made and freed here.
                 unsafe {
                     let mut client = RECT::default();
                     GetClientRect(h, &mut client).expect("the control's client area");
-                    let font = HGDIOBJ(SendMessageW(h, WM_GETFONT, Some(WPARAM(0)), Some(LPARAM(0))).0 as *mut _);
-                    let dc = GetDC(Some(h));
-                    let old = SelectObject(dc, font);
+                    let dpi = GetDpiForWindow(h).max(96);
+                    let font = CreateFontW(
+                        -ft_launcher_win::settings::layout::scale(15, dpi),
+                        0,
+                        0,
+                        0,
+                        400,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET,
+                        OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS,
+                        CLEARTYPE_QUALITY,
+                        0,
+                        ft_launcher_win::render::FONT,
+                    );
+                    assert!(!font.is_invalid(), "a copy of the settings font at DPI {dpi}");
+                    let dc = CreateCompatibleDC(None);
+                    assert!(!dc.is_invalid(), "a memory device context");
+                    let old = SelectObject(dc, font.into());
+                    let selected = !old.is_invalid();
                     let mut rc = RECT { left: 0, top: 0, right: client.right, bottom: 0 };
                     let mut wide: Vec<u16> = text.encode_utf16().collect();
-                    let flags = DT_CALCRECT | if wrap { DT_WORDBREAK | DT_EXPANDTABS } else { DT_SINGLELINE };
+                    let flags = DT_CALCRECT | if wrap { DT_WORDBREAK | DT_EXPANDTABS } else { DT_SINGLELINE | DT_NOPREFIX };
                     DrawTextW(dc, &mut wide, &mut rc, flags);
-                    SelectObject(dc, old);
-                    ReleaseDC(Some(h), dc);
-                    (rc.right - rc.left, rc.bottom - rc.top, client.right, client.bottom)
+                    if selected {
+                        SelectObject(dc, old);
+                    }
+                    let _ = DeleteDC(dc);
+                    let _ = DeleteObject(font.into());
+                    assert!(selected, "the settings font was selected for the measure of {text:?}");
+                    let (wide_px, high_px) = (rc.right - rc.left, rc.bottom - rc.top);
+                    assert!(wide_px > 0 && high_px > 0, "a measure of {text:?} that is not zero: {wide_px} x {high_px}");
+                    (wide_px, high_px, client.right, client.bottom)
                 }
             }
 
@@ -6490,16 +6536,19 @@ mod preferences {
             }
 
             /// K-408: Shift alone, then K alone, then Esc change nothing; each refusal is said, and Esc clears it. With
-            /// the modifiers-only line shown, the reason line and the field are measured in their own font and the page
-            /// is captured under [`CAPTURES`] as `pr5-hotkeys-refusal-<dpi>-<secs>-<pid>.bmp` (fix 1, R3).
+            /// the modifiers-only line shown, the reason line and the field are measured in the settings font and the
+            /// page is captured under [`CAPTURES`] as `pr5-hotkeys-refusal-<dpi>-<secs>-<pid>.bmp` (fix 1, R3), as
+            /// `settings_window_capture_is_saved` captures (fix 2, S1): the desk's topmost editor set aside across the
+            /// copy, the window's visible bounds, every grid point the window's own before and after the copy, and the
+            /// line painted inside the reason control; the editor is back, where it was, before K.
             /// Writes: the window's reason and window lines as each key arrives, published at each `QUERY`. Reads: the
-            /// raw state, the file's bytes, the controls' rectangles and font, the window's pixels. Precondition:
-            /// `recording summon` before Shift; each line seen before the next key; the line seen before the
-            /// measure and the capture. Log: not read.
+            /// raw state, the file's bytes, the controls' rectangles, the window's pixels. Precondition: `recording
+            /// summon` before Shift; each line seen before the next key; the line seen before the measure and the
+            /// capture; the editor shown again and the settings window in front before K. Log: not read.
             #[test]
             fn k408_shift_k_and_esc_change_nothing() {
                 let _one = serial();
-                let _desk = Desk::new();
+                let desk = Desk::new();
                 let setup = setup("pr5-k408");
                 let l = setup.start_test_build();
                 let _evidence = Evidence::new("k408_shift_k_and_esc_change_nothing", &setup, &l);
@@ -6512,7 +6561,7 @@ mod preferences {
                 press(VK_SHIFT);
                 let m = state(&l, &setup, "the modifiers-only line", |m| is(m, "settings_summon_reason", only));
                 assert!(need(&m, "settings_summon_window").ends_with(only), "{m:?}");
-                // R3: from the controls' own rectangles and their own font, the line shown, the longest line a row can
+                // R3: from the controls' own rectangles and the settings font (S2), the line shown, the longest line a row can
                 // show and the field's texts are not cut; then the page with the line is captured.
                 let window: HWND = HWND(need(&m, "settings_hwnd").parse::<usize>().expect("a handle") as *mut _);
                 let (reason, field) = (control(window, 164), control(window, 162));
@@ -6531,11 +6580,36 @@ mod preferences {
                     println!("field {w} px wide at DPI {dpi}: {text} takes {wide} px");
                     assert!(wide <= w - 2 * pad, "the field holds {text:?}: {wide} px in {}", w - 2 * pad);
                 }
-                let r = rect_of(window);
+                let editor_rect = rect_of(desk.editor);
+                let aside = EditorAside::new(desk.editor);
+                assert_eq!(foreground(), window, "the settings window stays in front with the editor aside; {}", desk_line(l.hwnd, l.pid()));
+                let r = visible_bounds(window);
                 let (cw, ch) = (r.right - r.left, r.bottom - r.top);
-                assert_uncovered(window, r, "before the 快捷键 capture");
-                let pixels = window_pixels(r.left, r.top, cw, ch);
-                assert_uncovered(window, r, "after the 快捷键 capture");
+                let line = rect_of(reason);
+                let inside = RECT {
+                    left: (line.left - r.left).max(0),
+                    top: (line.top - r.top).max(0),
+                    right: (line.right - r.left).min(cw),
+                    bottom: (line.bottom - r.top).min(ch),
+                };
+                assert!(inside.left < inside.right && inside.top < inside.bottom, "the reason line {line:?} lies in the visible bounds {r:?}");
+                let mut pixels = Vec::new();
+                let painted_now = wait_until(WAIT, || {
+                    assert_all_its_own(window, r, "before the 快捷键 capture");
+                    pixels = window_pixels(r.left, r.top, cw, ch);
+                    assert_all_its_own(window, r, "after the 快捷键 capture");
+                    painted(&pixels, cw, inside)
+                });
+                assert!(painted_now, "the modifiers-only line was painted inside the reason line {line:?}");
+                drop(aside);
+                assert!(wait_until(WAIT, || is_shown(desk.editor)), "the desk's editor shown again");
+                let back = rect_of(desk.editor);
+                assert_eq!(
+                    (back.left, back.top, back.right, back.bottom),
+                    (editor_rect.left, editor_rect.top, editor_rect.right, editor_rect.bottom),
+                    "the desk's editor where it was"
+                );
+                assert_eq!(foreground(), window, "the settings window still in front; {}", desk_line(l.hwnd, l.pid()));
                 let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 let path = Path::new(CAPTURES).join(format!("pr5-hotkeys-refusal-{dpi}-{secs}-{}.bmp", std::process::id()));
                 save_bmp(&path, cw, ch, &pixels);
@@ -6827,9 +6901,15 @@ mod preferences {
             /// N4: a long joined start notice, 384 characters with the link sentence in two of its parts, is placed and
             /// fits its monitor, and the window's own rectangle is saved under [`CAPTURES`]
             /// (`C:/dev/ft-plans/04-preferences/captures`, outside the repository) as
-            /// `pr5-longest-notice-<chars>-<secs>-<pid>.bmp`. The longest start notice reachable, 445 characters (every
-            /// file unreadable, so the defaults Alt+Space and Alt+Shift+V run, both taken; pr5-fix1-report R9), is built
-            /// from the product's texts and measured against the same window and work area; nothing is held for it.
+            /// `pr5-long-notice-<chars>-<secs>-<pid>.bmp`. No maximum is claimed (fix 2, S3). The largest case computed,
+            /// 537 characters (pr5-fix2-report S3: all five files set aside, `settings.json` and `clipboard.json` replaced
+            /// before the start cutoff with the distinct taken hotkeys Ctrl+Alt+Shift+Win+PrintScreen and
+            /// Ctrl+Alt+Shift+Win+ScrollLock, the other three reset; kept names of ten digits with no `-n` suffix, the
+            /// longest key names of `keyname`), is built from the product's texts, its report part by `report_notice`
+            /// itself, and measured against the same window and work area, the bottom offset of 24 DIP included; about
+            /// 780 px high at 150 %. Nothing is held for it. A notice higher than its work area is not clamped: the
+            /// program puts its top at the work area's bottom less its height less 24 DIP (app.rs `place_entry`), so its
+            /// first lines would lie above the work area.
             /// What the arithmetic proves, and what it does not (fix 1, R9): the window is as high as the program's
             /// placement, no line break changes, and the window lies in its work area. The notice has a border
             /// (WS_BORDER), so its paint rectangle is 2 px lower than the text, as in PR 1's
@@ -6841,7 +6921,7 @@ mod preferences {
             #[test]
             fn a_long_joined_notice_with_the_link_fits_and_is_captured() {
                 let _one = serial();
-                let mut setup = Setup::new("pr5-longest-notice");
+                let mut setup = Setup::new("pr5-long-notice");
                 setup.settings.hotkey = BAD;
                 setup.history_hotkey = BAD;
                 setup.write_settings();
@@ -6871,19 +6951,37 @@ mod preferences {
                 assert_eq!(fit.window.bottom - fit.window.top, fit.place_height + 2 * fit.margin, "this process measures as the program does: {fit:?}");
                 assert_eq!(fit.paint_lines, fit.place_lines, "the frame changes no line break: {fit:?}");
                 assert!(fit.margin + fit.paint_height <= fit.client_height, "the client area holds every wrapped line but the border's 2 px: {fit:?}");
-                // R9: the longest reachable start notice, from the product's texts, against the same window's width
-                // and work area.
-                let names = ["settings", "clipboard", "actions", "preferences", "userdata"].map(|f| format!("{f}.json.unreadable-1797016455")).join("、");
-                let longest = [
-                    format!("FinalTools：快捷键 Alt+Space 已被其他程序占用，暂时无法用它呼出输入窗。{LINK}更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。"),
-                    format!("FinalTools：快捷键 Alt+Shift+V 已被其他程序占用，暂时无法用它呼出剪贴板历史。{LINK}更换剪贴板历史的快捷键。"),
-                    format!("FinalTools：「输入窗」「剪贴板历史」「动作」「个性化」设置无法读取，已改用默认值，其他设置不受影响；「自添条目、别名、固定与使用历史」无法读取，现在是空的。原来的内容仍在数据文件夹中：{names}。"),
+                // S3: the largest case computed, from the product's texts (the hotkey parts as app.rs `notice_text` and
+                // `history_notice_text` write them, with the product's names; the report part by `report_notice`),
+                // against the same window's width and work area, the bottom offset included.
+                use ft_prefs_core::groups::Holder;
+                use ft_prefs_core::notice::{report_notice, Report};
+                let taken = |vk: u16| ft_launcher_win::app::hotkey_text(Hotkey { ctrl: true, alt: true, shift: true, win: true, virtual_key: vk });
+                let (summon, history) = (taken(0x2C), taken(0x91));
+                assert_eq!((summon.as_str(), history.as_str()), ("Ctrl+Alt+Shift+Win+PrintScreen", "Ctrl+Alt+Shift+Win+ScrollLock"));
+                let kept = |f: &str| format!("{f}.json.unreadable-1797016455");
+                let report = report_notice(&[
+                    (Holder::Group(Group::Launcher), Report::Recovered(kept("settings"))),
+                    (Holder::Group(Group::Clipboard), Report::Recovered(kept("clipboard"))),
+                    (Holder::Group(Group::Actions), Report::Defaults(kept("actions"))),
+                    (Holder::Group(Group::Preferences), Report::Defaults(kept("preferences"))),
+                    (Holder::UserData, Report::Defaults(kept("userdata"))),
+                ])
+                .expect("a report of five holders");
+                let largest = [
+                    format!("FinalTools：快捷键 {summon} 已被其他程序占用，暂时无法用它呼出输入窗。{LINK}更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。"),
+                    format!("FinalTools：快捷键 {history} 已被其他程序占用，暂时无法用它呼出剪贴板历史。{LINK}更换剪贴板历史的快捷键。"),
+                    report,
                 ]
                 .join(" ");
-                assert_eq!(longest.chars().count(), 445, "the longest reachable start notice: {longest}");
-                let long = measure(window, &longest);
-                println!("the longest reachable notice, 445 characters: {long:?}");
-                assert!(long.place_height + 2 * long.margin <= long.work.bottom - long.work.top, "the longest reachable notice fits its work area's height: {long:?}");
+                assert_eq!(largest.chars().count(), 537, "the largest start notice computed: {largest}");
+                let long = measure(window, &largest);
+                let below = Dpi(long.dpi).px(24);
+                println!("the largest start notice computed, 537 characters: {long:?}; bottom offset {below} px");
+                assert!(
+                    long.place_height + 2 * long.margin + below <= long.work.bottom - long.work.top,
+                    "the 537-character notice, placed 24 DIP above the work area's bottom, fits its work area's height: {long:?}"
+                );
                 let (w, h) = (fit.window.right - fit.window.left, fit.window.bottom - fit.window.top);
                 let inner = RECT {
                     left: fit.client.left - fit.window.left + 2,
@@ -6900,7 +6998,7 @@ mod preferences {
                 });
                 assert!(drawn, "the notice window's text was painted");
                 let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                let path = Path::new(CAPTURES).join(format!("pr5-longest-notice-{chars}-{secs}-{}.bmp", std::process::id()));
+                let path = Path::new(CAPTURES).join(format!("pr5-long-notice-{chars}-{secs}-{}.bmp", std::process::id()));
                 save_bmp(&path, w, h, &pixels);
                 println!("the notice window's rectangle, {w} x {h} at DPI {}, is saved as {}", fit.dpi, path.display());
                 l.quit();

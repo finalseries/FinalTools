@@ -2506,6 +2506,10 @@ mod tests {
         RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(Slot::Summon), recorder }));
         IN_HAND.with(|i| i.set(true));
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((HWND(std::ptr::dangling_mut()), Slot::Summon, "x".to_string())));
+        // Fix 2, S6: the rows shown are set too, so the test fails when their reset is removed.
+        let row = ft_prefs_core::table::Row { stored: ft_common::summon::Hotkey::DEFAULT, status: ft_prefs_core::table::Status::Unavailable(ft_prefs_core::table::Why::Taken) };
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: row, history: row })));
+        assert!(SHOWN_HOTKEYS.with(|s| s.get()).is_some(), "the rows shown are set before the destruction");
         assert!(end_hotkeys_page(), "the recording ended");
         assert!(!recording() && !swallowing(), "nothing records or swallows after the window is gone");
         assert!(RECORDING.with(|r| r.get()).slot.is_none());

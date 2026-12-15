@@ -35,8 +35,10 @@ const BUTTON_WIDTH_DIP: i32 = 80;
 const BUTTON_GAP_DIP: i32 = 8;
 /// One line of the page's font (Microsoft YaHei UI, 15 DIP): GDI gives 20 px at 96 DPI and 30 px at 144 DPI.
 const LINE_STEP_DIP: i32 = 20;
-/// Upper bounds of an advance in the page's font, for counting lines: a CJK or full-width character is one em; an
-/// ASCII character is taken at 9 DIP, above the 7.7 to 8 DIP average measured for hotkey names in that font.
+/// Estimates of an advance in the page's font, for counting lines, with a margin: a CJK or full-width character is one
+/// em; an ASCII character is taken at 9 DIP, above the 7.7 to 8 DIP average measured for hotkey names in that font. 9
+/// DIP is not an upper bound for every ASCII character (a `W` is about 15 DIP), only a margin over the average of the
+/// texts a row shows (fix 2, S6).
 const WIDE_DIP: i32 = 15;
 const NARROW_DIP: i32 = 9;
 
@@ -423,7 +425,7 @@ impl Page {
 
 /// The lines `text` takes in a column `column` DIP wide, counted as a word break wraps: a CJK or full-width character
 /// is a unit of its own; an ASCII run between spaces is a word, moved whole to the next line when it does not fit and
-/// broken by character when it is wider than the column. Advances are the upper bounds above.
+/// broken by character when it is wider than the column. Advances are the estimates above.
 fn wrapped_lines(text: &str, column: i32) -> i32 {
     let column = column.max(WIDE_DIP);
     let (mut lines, mut x) = (1, 0);
@@ -620,6 +622,8 @@ mod tests {
         assert_eq!(wrapped_lines("恢复默认", 59), 2);
         // A word that does not fit moves whole; one wider than the column breaks by character.
         assert_eq!(wrapped_lines("ab cd", 4 * NARROW_DIP), 2);
+        // Fix 2, S6: whole words take three lines here; a per-character wrap would take two.
+        assert_eq!(wrapped_lines("aa aa aa", 4 * NARROW_DIP), 3);
         assert_eq!(wrapped_lines("abcdefgh", 4 * NARROW_DIP), 2);
         let name = reason_texts().iter().find(|t| t.starts_with("Ctrl+Alt+Shift+Win+PrintScreen ")).cloned();
         assert!(name.is_some(), "the reason texts carry the longest name: {:?}", reason_texts());

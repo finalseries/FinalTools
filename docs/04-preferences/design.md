@@ -447,8 +447,9 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
   `clipboard.json`) can register the person's own hotkeys; the release build has no such answer, which a unit test pair
   gated on the feature shows. K-429, which holds Alt+Shift+V itself, gets the same taken notice either way.
 - **Line heights from the texts.** The hint and each reason line are as high as the longest text they can show needs
-  at the column's width: lines counted with each advance at an upper bound of the page's font (one em for a CJK
-  character, 9 DIP for an ASCII one, above the 8 DIP measured for hotkey names), plus one line of margin. A reason line
+  at the column's width: lines counted with each advance at an estimate of the page's font with a margin (one em for a
+  CJK character; 9 DIP for an ASCII one, above the 7.7 to 8 DIP average measured for hotkey names, though not an upper
+  bound for every ASCII character, a `W` being about 15 DIP), plus one line of margin. A reason line
   can show `只按了修饰键…`, which takes four lines in a column of 240 to 256 DIP. 恢复默认 is 80 DIP wide, so the field
   holds the prompt and a name such as `Ctrl+Alt+Shift+F16` at the default size.
 - **PR 2's unguarded save stays as it is (the owner's ruling).** The 输入窗 page's one save of a launcher value has no
@@ -508,12 +509,17 @@ the program the person types in, and a page already shown re-reads names at its 
 
 **Other limits.**
 - A notice clicked after its 8 s is gone; the second start, which the summon-taken notice names, is the other way in.
-- The longest start notice reachable is 445 characters: every file unreadable, so the defaults Alt+Space and
-  Alt+Shift+V run, and both taken by other programs (a kept file's `-n` suffix, given only to a second set-aside in the
-  same second, adds characters). A desktop test places a 384-character joined notice with the link sentence in two
-  parts and keeps a capture of it, and measures the 445-character text against the same window and work area. The
-  notice has a border, so its paint rectangle is 2 px lower than the text, as in PR 1's test; the arithmetic cannot
-  see those 2 px, and the capture is the evidence.
+- No longest start notice is claimed. The largest case computed is 537 characters, under these assumptions: kept names
+  of ten-digit seconds with no `-n` suffix (given only to a second set-aside in the same second), and the longest key
+  names of `keyname`. In it, all five files are set aside; `settings.json` and `clipboard.json` are replaced before the
+  start cutoff, with the distinct taken hotkeys `Ctrl+Alt+Shift+Win+PrintScreen` and `Ctrl+Alt+Shift+Win+ScrollLock`;
+  and the other three run their defaults. It measures about 780 px high at 150 %. A desktop test places a
+  384-character joined notice with the link sentence in two parts and keeps a capture of it. It measures the
+  537-character text, its report part from `report_notice`, against the same window and work area, the 24 DIP bottom
+  offset included. A notice higher than its work area is not clamped: its top is put at the work area's bottom less
+  its height less 24 DIP, so its first lines would lie above the work area. The notice has a border, so its paint
+  rectangle is 2 px lower than the text, as in PR 1's test; the arithmetic cannot see those 2 px, and the capture is
+  the evidence.
 - A name of 30 characters, such as `Ctrl+Alt+Shift+Win+PrintScreen`, is wider than the field at the default size and
   ends in an ellipsis there; the window text and the reason line carry it whole.
 - The settings window's destruction ends a recording on every path, a close already in progress too, and clears the
