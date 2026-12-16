@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Gdi::HFONT;
 
 use super::appearance::{self, AppearanceNow, AppearanceSaid};
 use super::general::{self, GeneralEdit, GeneralNow};
+use super::hotkeys::{self, HotkeysNow, HotkeysSaid};
 use super::launcher::{self, Reason, Said};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,18 +18,21 @@ pub enum PageId {
     Launcher,
     /// 04's 外观 page (REQ-412, REQ-413).
     Appearance,
+    /// 04's 快捷键 page (REQ-414 to REQ-416).
+    Hotkeys,
 }
 
 impl PageId {
     /// The page list's order; the first shows when the window opens (REQ-403). The window lists 常规 only when the
     /// app installed its hooks ([`super::pages_shown`]).
-    pub const ALL: &'static [PageId] = &[PageId::General, PageId::Launcher, PageId::Appearance];
+    pub const ALL: &'static [PageId] = &[PageId::General, PageId::Launcher, PageId::Appearance, PageId::Hotkeys];
 
     pub fn title(self) -> &'static str {
         match self {
             PageId::General => "常规",
             PageId::Launcher => "输入窗",
             PageId::Appearance => "外观",
+            PageId::Hotkeys => "快捷键",
         }
     }
 }
@@ -45,12 +49,21 @@ pub enum Page {
     General(general::Page),
     Launcher(launcher::Page),
     Appearance(appearance::Page),
+    Hotkeys(hotkeys::Page),
 }
 
 impl Page {
     /// `general` is what the 常规 page shows; `None` when the app installed no hooks, and then that page is not made.
-    pub fn create(id: PageId, host: HWND, now: &Current, general: Option<&GeneralNow>, appearance: Option<&AppearanceNow>) -> Option<Page> {
+    pub fn create(
+        id: PageId,
+        host: HWND,
+        now: &Current,
+        general: Option<&GeneralNow>,
+        appearance: Option<&AppearanceNow>,
+        hotkeys: Option<&HotkeysNow>,
+    ) -> Option<Page> {
         match id {
+            PageId::Hotkeys => hotkeys::Page::create(host, hotkeys?).map(Page::Hotkeys),
             PageId::General => general::Page::create(host, general?).map(Page::General),
             PageId::Appearance => appearance::Page::create(host, appearance?).map(Page::Appearance),
             PageId::Launcher => launcher::Page::create(host, &now.launcher).map(Page::Launcher),
@@ -62,6 +75,7 @@ impl Page {
             Page::General(_) => PageId::General,
             Page::Launcher(_) => PageId::Launcher,
             Page::Appearance(_) => PageId::Appearance,
+            Page::Hotkeys(_) => PageId::Hotkeys,
         }
     }
 
@@ -70,6 +84,7 @@ impl Page {
             Page::General(p) => p.all().to_vec(),
             Page::Launcher(p) => p.all().to_vec(),
             Page::Appearance(p) => p.all().to_vec(),
+            Page::Hotkeys(p) => p.all().to_vec(),
         }
     }
 
@@ -78,6 +93,7 @@ impl Page {
             Page::General(_) => Vec::new(),
             Page::Launcher(p) => p.framed().to_vec(),
             Page::Appearance(p) => p.framed().to_vec(),
+            Page::Hotkeys(p) => p.framed().to_vec(),
         }
     }
 
@@ -86,6 +102,7 @@ impl Page {
             Page::General(p) => p.set_font(font),
             Page::Launcher(p) => p.set_font(font, dpi),
             Page::Appearance(p) => p.set_font(font, dpi),
+            Page::Hotkeys(p) => p.set_font(font, dpi),
         }
     }
 
@@ -94,13 +111,14 @@ impl Page {
             Page::General(p) => p.layout(dpi, width, scroll),
             Page::Launcher(p) => p.layout(dpi, width, scroll),
             Page::Appearance(p) => p.layout(dpi, width, scroll),
+            Page::Hotkeys(p) => p.layout(dpi, width, scroll),
         }
     }
 
     /// What a notification means for the 输入窗 page's waiting changes; nothing from the 常规 page.
     pub fn command(&self, id: u16, code: u32) -> Said {
         match self {
-            Page::General(_) | Page::Appearance(_) => Said::Nothing,
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) => Said::Nothing,
             Page::Launcher(p) => p.command(id, code),
         }
     }
@@ -113,11 +131,19 @@ impl Page {
         }
     }
 
+    /// A notification on the 快捷键 page; `None` from the other pages.
+    pub fn hotkeys_command(&self, id: u16, code: u32) -> Option<HotkeysSaid> {
+        match self {
+            Page::Hotkeys(p) => Some(p.command(id, code)),
+            _ => None,
+        }
+    }
+
     /// A click on one of the 常规 page's switches; `None` from the 输入窗 page.
     pub fn general_command(&self, id: u16, code: u32) -> Option<GeneralEdit> {
         match self {
             Page::General(p) => p.command(id, code),
-            Page::Launcher(_) | Page::Appearance(_) => None,
+            Page::Launcher(_) | Page::Appearance(_) | Page::Hotkeys(_) => None,
         }
     }
 
@@ -130,21 +156,21 @@ impl Page {
 
     pub fn number_field(&self, hwnd: HWND) -> Option<LimitField> {
         match self {
-            Page::General(_) | Page::Appearance(_) => None,
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) => None,
             Page::Launcher(p) => p.number_field(hwnd),
         }
     }
 
     pub fn field_control(&self, f: LimitField) -> HWND {
         match self {
-            Page::General(_) | Page::Appearance(_) => HWND::default(),
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) => HWND::default(),
             Page::Launcher(p) => p.field_control(f),
         }
     }
 
     pub fn text(&self, f: LimitField) -> String {
         match self {
-            Page::General(_) | Page::Appearance(_) => String::new(),
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) => String::new(),
             Page::Launcher(p) => p.text(f),
         }
     }
@@ -153,6 +179,7 @@ impl Page {
         match self {
             Page::General(p) => p.role(h),
             Page::Appearance(p) => p.role(h),
+            Page::Hotkeys(p) => p.role(h),
             Page::Launcher(p) => p.role(h),
         }
     }
@@ -161,41 +188,42 @@ impl Page {
         match self {
             Page::General(p) => p.first_focus(),
             Page::Appearance(p) => p.first_focus(),
+            Page::Hotkeys(p) => p.first_focus(),
             Page::Launcher(p) => p.first_focus(),
         }
     }
 
     pub fn refresh(&self, before: &Current, now: &Current, keep: impl Fn(LauncherField) -> bool) {
         match self {
-            Page::General(_) | Page::Appearance(_) => {}
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) => {}
             Page::Launcher(p) => p.refresh(&before.launcher, &now.launcher, keep),
         }
     }
 
     pub fn show(&self, f: LauncherField, now: &Current, reason: Reason) {
         match self {
-            Page::General(_) | Page::Appearance(_) => {}
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) => {}
             Page::Launcher(p) => p.show(f, &now.launcher, reason),
         }
     }
 
     pub fn shows_reason(&self, f: LauncherField) -> bool {
         match self {
-            Page::General(_) | Page::Appearance(_) => false,
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) => false,
             Page::Launcher(p) => p.shows_reason(f),
         }
     }
 
     pub fn control(&self, f: LauncherField) -> HWND {
         match self {
-            Page::General(_) | Page::Appearance(_) => HWND::default(),
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) => HWND::default(),
             Page::Launcher(p) => p.control(f),
         }
     }
 
     pub fn reason_line(&self, f: LauncherField) -> HWND {
         match self {
-            Page::General(_) | Page::Appearance(_) => HWND::default(),
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) => HWND::default(),
             Page::Launcher(p) => p.reason_line(f),
         }
     }
@@ -204,6 +232,7 @@ impl Page {
         match self {
             Page::General(p) => p.destroy(),
             Page::Appearance(p) => p.destroy(),
+            Page::Hotkeys(p) => p.destroy(),
             Page::Launcher(p) => p.destroy(),
         }
     }
