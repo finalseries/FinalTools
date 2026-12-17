@@ -5,6 +5,9 @@
 
 #[path = "desktop/kit.rs"]
 mod kit;
+/// 04-preferences PR 9's pages.
+#[path = "desktop/pr9.rs"]
+mod pr9;
 
 use std::time::{Duration, Instant};
 
@@ -8083,7 +8086,7 @@ mod preferences {
             };
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
-            // lands on 快捷键's 呼出快捷键, the last page's first control, only once they are handled, so the close comes
+            // lands on 关于's notices box, the last page's first control, only once they are handled, so the close comes
             // after them.
             for _ in 0..6 {
                 press(VK_TAB);
@@ -8093,7 +8096,7 @@ mod preferences {
                 press(VK_DOWN);
             }
             press(VK_TAB);
-            focus_on(&l, &setup, "summon");
+            focus_on(&l, &setup, "notices");
             // Printed only: the open window, which the scenario does not bound.
             let (open_report, _) = mem_report(&l, &setup, "2-open");
             keep_report(&run, "2-open", &open_report, &mut unsaved);

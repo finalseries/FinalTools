@@ -80,6 +80,8 @@ use crate::monitors::{self, Monitors};
 use crate::paste_slot::PasteSlot;
 use crate::render::{Chip, Marked, Renderer, Scene, SceneLine, CHIP_PAD, FONT, ICON_DIP};
 use crate::sources::SourceDirs;
+
+mod pr9;
 use crate::storage::{Flusher, Start, Store};
 use crate::theme::{self, Palette};
 use crate::util::{flush_log, guarded, log, open_log, Apartment};
@@ -147,6 +149,12 @@ pub const WM_TEST_PICK: u32 = WM_APP + 0x39;
 /// Shift, Win; wParam 0x8000_0000 | slot << 16 is 恢复默认. Returns 1 if the page is shown, else 0.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_RECORD: u32 = WM_APP + 0x3A;
+/// Test builds only (04's PR 9): one control of the 剪贴板历史, 动作, 数据 or 关于 page acted on as a person would.
+/// wParam: bits 0-15 the control's id, bits 16-23 the action (0 click, 1 type and commit, 2 select a row, 3 type
+/// without committing), bits 24-39 the row. The text typed is `form-input.txt` in the data folder, UTF-8. Posted:
+/// a confirm may open. Returns 1 if the control exists, else 0.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_FORM: u32 = WM_APP + 0x3B;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
 const HOTKEY_LINK: &str = "点击此提示，打开设置";
 const NOTICE_CLASS: &str = "FinalTools.Notice";
@@ -465,13 +473,13 @@ fn handles() -> Handles {
 }
 
 /// A line of the detailed trace that the desktop tests read when one fails: what the hotkey found, what showing
-/// and hiding achieved, where the activation went. Written only in test builds, so the measured launcher pays
-/// nothing for it.
+/// and hiding achieved, where the activation went. Written when 详细日志 is on (04's REQ-437), and always in test
+/// builds unless a test asks for the switch's rule; the line is not even built otherwise. No line holds clipboard
+/// content or typed text: windows are named by process id and class.
 fn trace(line: impl FnOnce() -> String) {
-    #[cfg(feature = "desktop-tests")]
-    log(&line());
-    #[cfg(not(feature = "desktop-tests"))]
-    let _ = line;
+    if pr9::verbose() {
+        log(&line());
+    }
 }
 
 /// A window for the trace: ours (and which), none, or another process's, by process id and class.
@@ -567,6 +575,9 @@ pub fn run(opts: Options) -> i32 {
         watch
     });
     let Start { settings, clip: clip_settings, actions: action_settings, prefs, report } = store.cutoff();
+    pr9::start_log(&opts.data_dir, prefs.verbose_log);
+    // 04's PR 9: a reset clipboard group removes nothing already recorded until the person confirms it.
+    pr9::hold_from(&report);
     #[cfg(feature = "desktop-tests")]
     if let Some(cut) = opts.work_area {
         let _ = WORK_AREA.set(cut);
@@ -712,9 +723,12 @@ pub fn run(opts: Options) -> i32 {
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
     settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
+    pr9::install();
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
-    start_engine(&opts.data_dir, clip_settings, h.hwnd);
+    #[cfg(feature = "desktop-tests")]
+    pr9::seed_history(&opts.data_dir, pr9::engine_view(clip_settings));
+    start_engine(&opts.data_dir, pr9::engine_view(clip_settings), h.hwnd);
     links.clip.attach(h.hwnd, WM_CLIP_SETTINGS);
     links.actions.attach(h.hwnd, WM_ACTION_SETTINGS);
     links.prefs.attach(h.hwnd, WM_PREFS);
@@ -922,7 +936,9 @@ fn drain_mailboxes_held() {
 /// 04's settings, from `preferences.json`, applied without a restart: the tray icon follows 托盘图标, and the 常规 page
 /// shows the values as they stand (REQ-406).
 fn apply_prefs(p: Prefs) {
+    let verbose = p.verbose_log;
     with(|a| a.prefs = p);
+    pr9::prefs_changed(verbose);
     tray_sync();
     if let Some(now) = general_current() {
         settings::general_changed(&now);
@@ -1454,6 +1470,7 @@ fn apply_action_settings(s: ActionSettings) {
     with(|a| a.tap.want(s.bring_in.limit()));
     if with(|a| *a.session.action_settings() != s).unwrap_or(false) {
         dispatch(Event::ActionSettingsChanged(s));
+        settings::more::refresh();
     }
 }
 
@@ -2460,7 +2477,7 @@ fn attach_engine() {
             return;
         }
     };
-    let Some(now) = with(|a| a.clip) else { return };
+    let Some(now) = with(|a| pr9::engine_view(a.clip)) else { return };
     if now != start.settings {
         if let Err(r) = engine.set_settings(now) {
             log(&format!("clipboard settings not applied: {r:?}"));
@@ -2587,7 +2604,7 @@ fn history_settings_saved(c: ClipSettings) {
     with(|a| a.clip = c);
     let engine = with(|a| a.history.engine.clone()).flatten();
     if let Some(engine) = engine {
-        if let Err(r) = engine.set_settings(c) {
+        if let Err(r) = engine.set_settings(pr9::engine_view(c)) {
             log(&format!("clipboard settings not applied: {r:?}"));
         }
     }
@@ -2884,6 +2901,8 @@ fn apply_clip_settings(mut s: ClipSettings) {
         s.hotkey = stored;
     }
     with(|a| a.clip = s);
+    // A usable clipboard.json from outside is what the person wants: the reset's hold ends (04's PR 9).
+    pr9::end_hold();
     let engine = with(|a| a.history.engine.clone()).flatten();
     if let Some(engine) = engine {
         if let Err(r) = engine.set_settings(s) {
@@ -2893,6 +2912,7 @@ fn apply_clip_settings(mut s: ClipSettings) {
     let Some(settings) = with(|a| history_settings(a.session.settings(), &s)) else { return };
     history_dispatch(clip::Event::SettingsChanged(settings));
     adopt(HotkeySlot::History, s.hotkey);
+    settings::more::refresh();
 }
 
 /// One event through the history's session, then its effects, in order; then the preview follows the highlight.
@@ -4995,6 +5015,20 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let done = settings::test_command(settings::TestCommand::from_wparam(wp.0));
             write_test_state();
             Some(LRESULT(done))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_FORM => {
+            let id = (wp.0 & 0xFFFF) as u16;
+            let action = ((wp.0 >> 16) & 0xFF) as u8;
+            let row = (wp.0 >> 24) & 0xFFFF;
+            let text = if matches!(action, 1 | 3) {
+                with(|a| a.store.dir().join("form-input.txt")).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let done = settings::more::test_act(id, action, row, &text);
+            write_test_state();
+            Some(LRESULT(isize::from(done)))
         }
         #[cfg(feature = "desktop-tests")]
         WM_TEST_WRITE_FAULT => {

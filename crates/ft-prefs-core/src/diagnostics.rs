@@ -139,6 +139,58 @@ pub fn text(f: &Facts) -> String {
     out
 }
 
+/// The bytes 使用历史 (最近区 and 学习记录) takes in `userdata.json`, estimated as the length of its compact JSON.
+pub fn usage_bytes(user: &UserData) -> u64 {
+    serde_json::to_vec(&(&user.recents, &user.history)).map_or(0, |v| v.len() as u64)
+}
+
+/// The 数据 page's readouts (REQ-431), one line each.
+pub mod readout {
+    use super::{ClipCounts, Counts};
+    use crate::clipfields::readout_size;
+
+    /// 设置与指令数据: what the settings files and the rest of `userdata.json` hold, and their size.
+    pub fn settings(c: &Counts, bytes: u64) -> String {
+        format!(
+            "设置与指令数据：自添条目 {} 项，别名 {} 个，固定 {} 项，停用的条目 {} 项，停用的动作 {} 个，指令快捷键 {} 个；约 {}",
+            c.user_items,
+            c.aliases,
+            c.pinned,
+            c.disabled_entries,
+            c.disabled_actions,
+            c.command_hotkeys,
+            readout_size(bytes)
+        )
+    }
+
+    /// 使用历史: 最近区 and 学习记录, and their estimated share of `userdata.json`.
+    pub fn usage(c: &Counts, bytes: u64) -> String {
+        format!("使用历史：最近区 {} 项，学习记录 {} 条；约 {}", c.recents, c.learned, readout_size(bytes))
+    }
+
+    /// 剪贴板历史: 02's readouts (REQ-298), or that the history is not available.
+    pub fn clipboard(r: Option<(ClipCounts, u64, u64)>) -> String {
+        match r {
+            Some((k, image, disk)) => format!(
+                "剪贴板历史：共 {} 条（文本 {}、图片 {}、文件 {}），置顶 {} 条；图片 {}，磁盘占用 {}",
+                k.total,
+                k.text,
+                k.image,
+                k.files,
+                k.pinned,
+                readout_size(image),
+                readout_size(disk)
+            ),
+            None => "剪贴板历史：不可用".to_string(),
+        }
+    }
+
+    /// 日志: both files together.
+    pub fn log(bytes: u64) -> String {
+        format!("日志：{}（最多保留两个文件，各约 1 MB）", readout_size(bytes))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +237,25 @@ mod tests {
         assert!(!t.contains("example.com"), "{t}");
         assert!(!t.contains("zb"), "{t}");
         assert!(!t.contains(":\\"), "{t}");
+    }
+
+    #[test]
+    fn the_readouts_say_counts_and_sizes() {
+        let (user, prefs, actions) = fixture();
+        let c = Counts::of(&user, &prefs, &actions, None);
+        let s = readout::settings(&c, 3 * 1024 + 512);
+        assert!(s.contains("自添条目 1 项") && s.contains("别名 2 个") && s.ends_with("约 3.5 KB"), "{s}");
+        assert_eq!(readout::usage(&c, 100), "使用历史：最近区 1 项，学习记录 1 条；约 100 B");
+        assert_eq!(readout::clipboard(None), "剪贴板历史：不可用");
+        let k = ClipCounts { total: 3, text: 2, image: 1, files: 0, pinned: 1 };
+        assert_eq!(readout::clipboard(Some((k, 1024 * 1024, 0))), "剪贴板历史：共 3 条（文本 2、图片 1、文件 0），置顶 1 条；图片 1.0 MB，磁盘占用 0 B");
+        assert!(!s.contains(SECRET) && !readout::usage(&c, 1).contains(SECRET));
+        assert!(usage_bytes(&user) > 0);
+        assert_eq!(usage_bytes(&UserData::default()), usage_bytes(&{
+            let mut u = user.clone();
+            u.clear_history();
+            u
+        }));
     }
 
     #[test]

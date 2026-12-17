@@ -513,9 +513,25 @@ pub fn commit_typed() -> bool {
     REFUSED.with(|r| r.set(false));
     let typed: Vec<u16> = with_live(|l| l.typed.iter().copied().collect()).unwrap_or_default();
     for id in typed {
-        commit(id);
+        // The engine fields are a draft for 新增 and 保存修改, not a value: nothing commits them.
+        if !matches!(id, ids::ENGINE_NAME | ids::ENGINE_TEMPLATE) {
+            commit(id);
+        }
     }
     !REFUSED.with(|r| r.get())
+}
+
+/// The posted commit after the focus left a field: every field with typed text but the one with the focus now and
+/// the engine draft. A refusal shows its reason and blocks nothing.
+pub fn commit_left() {
+    // SAFETY: a plain query.
+    let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+    let typed: Vec<u16> = with_live(|l| l.typed.iter().copied().filter(|id| l.form.hwnd(*id) != focus).collect()).unwrap_or_default();
+    for id in typed {
+        if !matches!(id, ids::ENGINE_NAME | ids::ENGINE_TEMPLATE) {
+            commit(id);
+        }
+    }
 }
 
 /// Commits field `id` if the person typed in it.
@@ -574,6 +590,9 @@ fn clip_edit(edit: ClipEdit, base: ClipSettings, field: Option<u16>) {
         _ => String::new(),
     };
     let now = *done.now();
+    if field.is_some() && !matches!(done, Done::Applied(_) | Done::Same(_)) {
+        REFUSED.with(|r| r.set(true));
+    }
     if let Some(id) = field {
         say(id + 1, &line);
     } else {
@@ -754,11 +773,11 @@ impl<A, B> FlattenPair<A, B> for Option<(A, Option<B>)> {
     }
 }
 
-/// Test builds only: what the page shows, one line per control: `settings_form\t<id>\t<value>`, the value a label's
+/// Test builds only: what the page shows, one line per control: `settings_form_<id>\t<value>`, the value a label's
 /// text, a field's text, a switch's `on` or `off`, a list's selected row (`-1` for none) and its row count, or
-/// `hidden`; then `settings_form_focus\t<id>` (0 for none of these controls).
+/// `hidden`. The focus is named in `settings_focus` ([`focus_name`]).
 #[cfg(feature = "desktop-tests")]
-pub fn test_lines(focus: HWND) -> String {
+pub fn test_lines() -> String {
     let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
     let Some(items) = form_of(|f| f.items.clone()) else { return String::new() };
     let mut out = String::new();
@@ -776,11 +795,24 @@ pub fn test_lines(focus: HWND) -> String {
                 Kind::Button | Kind::Text => continue,
             }
         };
-        out.push_str(&format!("settings_form\t{}\t{value}\n", i.id));
+        out.push_str(&format!("settings_form_{}\t{value}\n", i.id));
     }
-    let focused = items.iter().find(|i| i.hwnd == focus).map_or(0, |i| i.id);
-    out.push_str(&format!("settings_form_focus\t{focused}\n"));
     out
+}
+
+/// Test builds only: the name `settings_focus` gives a control of these pages: `notices` for the 关于 page's text
+/// box, `form:<id>` for the others.
+#[cfg(feature = "desktop-tests")]
+pub fn focus_name(focus: HWND) -> Option<&'static str> {
+    let id = form_of(|f| f.item_of(focus).map(|i| i.id)).flatten()?;
+    if id == ids::NOTICES {
+        return Some("notices");
+    }
+    thread_local! {
+        /// Each name made once and kept: the ids are a few dozen constants.
+        static NAMES: RefCell<std::collections::BTreeMap<u16, &'static str>> = const { RefCell::new(std::collections::BTreeMap::new()) };
+    }
+    Some(NAMES.with(|n| *n.borrow_mut().entry(id).or_insert_with(|| Box::leak(format!("form:{id}").into_boxed_str()))))
 }
 
 /// Test builds only: one control acted on as a person would, without key messages. `action` 0 clicks button or

@@ -527,3 +527,59 @@ the program the person types in, and a page already shown re-reads names at its 
 - The guard that keeps a press from a recording field while a nested loop of ours runs cannot be reached on the
   desktop, since entering any such loop ends the recording first (a focus loss, a deactivation, the window's move,
   size or menu loop); a unit test covers its decision and a hand check its wiring.
+
+## 8. The 剪贴板历史, 动作, 数据 and 关于 pages; diagnostics and the log (PR 9)
+
+PR 9 builds the plan's PR-10 and PR-11. No crate, `windows` feature, hook, thread or timer is added. The four pages are
+appended after 快捷键 (the owner's ruling of 2026-12-17: new pages go at the end while the PRs are in flight), so no
+earlier page's row moves.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The pages | `settings/form.rs`, `settings/more.rs` | One column of labels, switches, lists, fields, buttons and a read-only text box, made and placed by `Form`. A page holds no value of its own: it shows what the app's `MoreHooks` give and sends each edit back against the values it showed. Typed text is committed on Enter, when the focus leaves (a posted commit), at a page switch and at a close; Esc puts the value in effect back. A refusal, a stale answer or a cancelled confirm at a switch or close keeps the window open with the reason showing. |
+| 02's fields | `ft-prefs-core/src/clipfields.rs` | 最大条数, 保留天数 and the four size limits, with 02's own ranges. A size takes an integer with an optional unit `B`, `KB`, `MB` or `GB` (1024-based; no unit is MB, full-width digits accepted) and shows exactly (`1 MB`, `512 KB`, `1000 B`). |
+| The dry run | `ft-clip-core/src/history.rs`, `ft-clip-win/src/engine.rs` | `History::would_remove` counts `removals` itself, so the count and what `set_settings` removes cannot differ; a property test over 300 generated histories checks it. `Engine::would_remove` runs it on the engine thread. |
+| 03's fields | `ft-prefs-core/src/actionfields.rs` | 带入时限, one switch per built-in action but 设置, the engine list and the terminal. Every rule is 03's: `Engine::new` and `TerminalSetting::new` decide, and the page shows their reasons. |
+| The hub | `app/pr9.rs` | Each edit drains the mailboxes, compares with the values the page showed, runs the confirm if anything would go, and saves under the store's generation (one retry after a Stale, as `general_apply`). |
+| Diagnostics | `ft-prefs-core/src/diagnostics.rs` | Built from numbers only: version, Windows version (the product version of `kernel32.dll`), each monitor's size and DPI, and counts. The type holds no string from user data. |
+| Notices | `ft-launcher-win/build.rs` | Generated into `OUT_DIR` from `Cargo.lock` and Cargo's unpacked registry sources (D13), so no licence text of another project is committed and `--offline` builds work. |
+
+### 8.1 Choices and their reasons
+
+- **Confirm before history goes (REQ-429, SAFE-404).** Every edit of 剪贴板历史 first asks the engine how many items
+  the new settings would remove. More than none opens a confirm that defaults to 取消 and names the count. While the
+  engine is still starting the count is unknown, so the edit is refused with 剪贴板历史还在启动，请稍后再试。
+- **A reset clipboard group removes nothing by itself.** When `clipboard.json` could not be used at start (REQ-408),
+  the engine runs on the defaults with 最大条数, 保留天数 and 图片总量上限 held at their range maxima. The page shows
+  the defaults, a line saying so and 按当前设置整理历史…. The hold ends when that button or an edit of one of those
+  three fields is confirmed (the count is taken without the hold), or when a usable `clipboard.json` arrives from
+  outside. 记录剪贴板历史 stays on, as REQ-408 and K-429 say.
+- **The default button of every confirm is 取消 (D1).** The prompt answers `DM_GETDEFID` with 取消: "If a default
+  push button exists, the high-order word of the return value contains the value DC_HASDEFID and the low-order word
+  contains the control identifier" (Microsoft Learn, DM_GETDEFID). 取消 also carries `BS_DEFPUSHBUTTON`.
+- **`trace()` at runtime (REQ-437).** It writes when 详细日志 is on. Test builds write it always, as before, unless the
+  data folder holds `test-verbose-rule.txt`. Every trace line was read: windows are named by process id and class,
+  and no line holds clipboard content or typed text.
+- **Clearing the log.** `launcher.log` is cut to nothing through a handle of its own and `launcher.log.1` is removed.
+  The log thread opened the file to append, and for such a handle "write operations will not overwrite existing data"
+  (Microsoft Learn, File Access Rights Constants, FILE_APPEND_DATA), so its next line lands at the start of the
+  emptied file.
+- **Seams.** 打开数据目录, 打开日志文件夹 and 复制诊断信息 open the folder through the shell and copy through 02's
+  engine (03's copy path) in a normal build. A desktop-tests build only appends what it was handed to
+  `desk-handed.txt`. Clipboard history for the desktop tests is seeded into the store before the engine starts
+  (`test-clip-seed.txt`), so no test writes the clipboard.
+
+### 8.2 Limits
+
+- The hold lasts for the session only. `clipboard.json` was kept aside at the reset, so at the next start the file is
+  missing, the group runs its defaults without a report, and the engine trims to them. Saving the history hotkey on
+  the 快捷键 page during the hold writes the default limits into the file; the hold itself stays in effect for the
+  session.
+- The log is bounded by 01's rotation: two files of about 1 MB each. After a clear, the log thread's own size count is
+  stale, so the next rotation can come early. That costs only older lines.
+- 使用历史's size on the 数据 page is an estimate: the length of its compact JSON, not its share of the file as
+  written.
+- The Windows version in diagnostics is `major.minor.build.revision`. The display version (such as 24H2) is not shown,
+  because no Microsoft page documents where to read it.
+- A confirm that is cancelled while the window is closing, or while a page is switching, keeps the window open on the
+  page with the value in effect.
