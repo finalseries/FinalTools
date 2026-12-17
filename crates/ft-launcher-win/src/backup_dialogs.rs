@@ -1,5 +1,6 @@
-//! Where a backup is written to or read from (REQ-433, REQ-434): the system's save and open dialogs. A desktop-test
-//! build never opens them: the path comes from `backup-path.txt` in the data folder (the plan's section 9).
+//! Where a backup is written to or read from (REQ-433, REQ-434): the system's save and open dialogs, each a modal of
+//! the launcher's while open (the tray and 退出 wait for it, G2-3). A desktop-test build never opens them: the path
+//! comes from `backup-path.txt` in the data folder (the plan's section 9).
 
 use std::path::{Path, PathBuf};
 
@@ -14,12 +15,12 @@ pub const PATH_FILE: &str = "backup-path.txt";
 
 /// The file to write the backup to; `None` when the user cancelled.
 pub fn save_path(owner: HWND, data_dir: &Path) -> Option<PathBuf> {
-    pick(owner, data_dir, true)
+    crate::dialogs::as_modal(|| pick(owner, data_dir, true))
 }
 
 /// The backup file to import; `None` when the user cancelled.
 pub fn open_path(owner: HWND, data_dir: &Path) -> Option<PathBuf> {
-    pick(owner, data_dir, false)
+    crate::dialogs::as_modal(|| pick(owner, data_dir, false))
 }
 
 #[cfg(feature = "desktop-tests")]

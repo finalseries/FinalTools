@@ -73,6 +73,12 @@ impl Drop for Modal {
     }
 }
 
+/// Runs `f` as a modal of the launcher's, as [`pick_path`] runs its dialog (04's PR 10, owner approved).
+pub(crate) fn as_modal<T>(f: impl FnOnce() -> T) -> T {
+    let _modal = Modal::enter();
+    f()
+}
+
 /// Whether a window belongs to this process.
 pub fn ours(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {

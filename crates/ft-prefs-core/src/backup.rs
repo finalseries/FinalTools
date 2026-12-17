@@ -10,9 +10,10 @@
 //!
 //! A backup holds no clipboard history, recents, usage history, remembered position or log (REQ-433, SAFE-406).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use ft_actions_core::registry::ContentKind;
+use ft_actions_core::registry::{Builtin, ContentKind, Named};
 use ft_actions_core::search::{EngineError, TemplateError};
 use ft_actions_core::settings::{self as actions, ActionSettings, TerminalSetting};
 use ft_actions_core::terminal::{CommandError, Terminal};
@@ -20,7 +21,7 @@ use ft_clip_core::settings::{self as clip, ClipSettings};
 use ft_common::summon::Hotkey;
 use ft_launcher_core::catalog::EntryKey;
 use ft_launcher_core::settings::Settings;
-use ft_launcher_core::user::{check_alias, AliasError, UserData, UserItem};
+use ft_launcher_core::user::{alias_key, UserData, UserItem};
 use serde::{Deserialize, Serialize};
 
 use crate::groups::{self, Field, Group, Refused, Value};
@@ -129,9 +130,15 @@ pub enum Item {
     NoSummon { index: usize },
     DisabledEntry { index: usize },
     UserItem { index: usize },
-    /// An alias of the entry at `entry` in the file's alias list (in key order).
-    Alias { entry: usize, alias: String },
+    /// The alias at `position` of the entry at `entry` in the file's alias list (in key order).
+    Alias { entry: usize, position: usize, alias: String },
+    /// The aliases of the entry at `entry` in the file's alias list, as a whole.
+    AliasEntry { entry: usize },
     Pinned { index: usize },
+    /// An id in 03's list of switched-off actions, at `index`.
+    ActionDisabled { index: usize },
+    /// A member of an object in the file, by its name.
+    Member(String),
 }
 
 /// Why an item is refused.
@@ -154,6 +161,10 @@ pub enum Why {
     ContentAction,
     /// More than the list may hold.
     TooMany,
+    /// 设置, which nothing switches off (SAFE-401).
+    Settings,
+    /// A named action, which has no aliases (REQ-425: aliases are for entries).
+    ActionAlias,
 }
 
 /// Why a file was not imported; nothing changed (REQ-434).
@@ -205,12 +216,27 @@ pub fn encode(b: &Backup) -> String {
     serde_json::to_string_pretty(&out).expect("plain data serializes")
 }
 
+/// The file's text, unless it is larger than import takes ([`SIZE_CAP`]): an export never writes a file the same
+/// program refuses (finding 10).
+pub fn export_text(b: &Backup) -> Option<String> {
+    Some(encode(b)).filter(|t| t.len() as u64 <= SIZE_CAP)
+}
+
 /// A backup from a file's bytes: every rule checked, the first broken one named.
 pub fn decode(bytes: &[u8]) -> Result<Backup, ImportError> {
     if bytes.len() as u64 > SIZE_CAP {
         return Err(ImportError::TooLarge);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| ImportError::Unreadable)?;
+    // Members repeated in one object are refused before anything else reads the text: a reader that keeps one of
+    // them would let a valid value hide an invalid one (finding 8).
+    let repeated = RefCell::new(None);
+    if serde::de::DeserializeSeed::deserialize(NoRepeats(&repeated), &mut serde_json::Deserializer::from_str(text)).is_err() {
+        return Err(match repeated.into_inner() {
+            Some(name) => invalid(Item::Member(name), Why::Duplicate),
+            None => ImportError::Unreadable,
+        });
+    }
     let doc: serde_json::Value = serde_json::from_str(text).map_err(|_| ImportError::Unreadable)?;
     let Some(top) = doc.as_object() else { return Err(ImportError::NotABackup) };
     if top.get("format").and_then(serde_json::Value::as_str) != Some(FORMAT) {
@@ -238,6 +264,66 @@ pub fn decode(bytes: &[u8]) -> Result<Backup, ImportError> {
     Ok(b)
 }
 
+/// Walks JSON text and fails at the first object that repeats a member, whose name it keeps.
+struct NoRepeats<'a>(&'a RefCell<Option<String>>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for NoRepeats<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NoRepeats<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON text")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(NoRepeats(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = BTreeSet::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if !seen.insert(name.clone()) {
+                *self.0.borrow_mut() = Some(name);
+                return Err(serde::de::Error::custom("a repeated member"));
+            }
+            map.next_value_seed(NoRepeats(self.0))?;
+        }
+        Ok(())
+    }
+}
+
 /// One group's section through the decoder the store uses for its file. The section and its `data` must be objects:
 /// 01's and 03's own decoders would read an array field by field, which a backup never writes.
 fn group(s: Section, json: &serde_json::Value) -> Result<Value, ImportError> {
@@ -254,6 +340,13 @@ fn group(s: Section, json: &serde_json::Value) -> Result<Value, ImportError> {
     }
     let text = json.to_string();
     if g == Group::Actions {
+        // 03's decoder leaves 设置 out of the switched-off actions without a word: refused here, before it can.
+        if let Some(list) = obj["data"].get("disabled").and_then(serde_json::Value::as_array) {
+            let settings = Builtin::Named(Named::Settings).id();
+            if let Some(index) = list.iter().position(|id| id.as_str() == Some(settings)) {
+                return Err(invalid(Item::ActionDisabled { index }, Why::Settings));
+            }
+        }
         // 03's own error names the engine.
         return match actions::decode(&text) {
             Ok(a) => Ok(Value::Actions(a)),
@@ -279,7 +372,10 @@ fn group(s: Section, json: &serde_json::Value) -> Result<Value, ImportError> {
                 Field::Actions => (Item::Section(Section::Actions), Why::Malformed),
                 Field::Accent => (Item::Accent, Why::Malformed),
                 Field::CommandHotkeysFull => (Item::CommandHotkeys, Why::TooMany),
-                Field::CommandTarget { index } => (Item::CommandTarget { index }, Why::ContentAction),
+                Field::CommandTarget { index } => {
+                    let raw = obj["data"]["command_hotkeys"][index]["target"].as_str().unwrap_or_default();
+                    (Item::CommandTarget { index }, if raw.is_empty() { Why::Blank } else { Why::ContentAction })
+                }
                 Field::NoSummon { index } => (Item::NoSummon { index }, Why::Malformed),
                 Field::DisabledEntry { index } => (Item::DisabledEntry { index }, Why::Malformed),
             };
@@ -350,14 +446,18 @@ pub fn check(b: &Backup) -> Result<(), ImportError> {
             return Err(invalid(Item::UserItem { index }, Why::Duplicate));
         }
     }
-    // Aliases (REQ-427, D4): not blank; no two of one entry equal after 01's REQ-41 folding, by 01's own rule.
-    for (entry, list) in b.commands.aliases.values().enumerate() {
-        let mut kept: Vec<String> = Vec::new();
-        for alias in list {
-            match check_alias(&kept, alias, None) {
-                Ok(a) => kept.push(a),
-                Err(AliasError::Empty) => return Err(invalid(Item::Alias { entry, alias: alias.clone() }, Why::Blank)),
-                Err(_) => return Err(invalid(Item::Alias { entry, alias: alias.clone() }, Why::Duplicate)),
+    // Aliases (REQ-425, REQ-427, D4): on entries only, not on named actions; not blank; no two of one entry equal
+    // after 01's REQ-41 folding, compared through 01's own key, one set per entry (finding 9).
+    for (entry, (key, list)) in b.commands.aliases.iter().enumerate() {
+        if key.named().is_some() {
+            return Err(invalid(Item::AliasEntry { entry }, Why::ActionAlias));
+        }
+        let mut seen = BTreeSet::new();
+        for (position, alias) in list.iter().enumerate() {
+            let item = || Item::Alias { entry, position, alias: alias.clone() };
+            let Some(k) = alias_key(alias) else { return Err(invalid(item(), Why::Blank)) };
+            if !seen.insert(k) {
+                return Err(invalid(item(), Why::Duplicate));
             }
         }
     }
@@ -444,6 +544,21 @@ pub mod text {
     pub const RESTORED: &str = "已恢复默认设置。";
     /// Shown when the files could not be written: nothing changed.
     pub const NOT_WRITTEN: &str = "未能写入设置文件，什么都没有改变。";
+    pub const EXPORT_STARTUP_UNREAD: &str = "无法读取开机启动状态，未导出备份。";
+    pub const EXPORT_TOO_LARGE: &str = "这份备份超过 4 MiB，导入时会被拒绝，未导出。";
+    pub const EXPORT_IN_DATA_FOLDER: &str = "不能把备份保存在数据文件夹里，请选择其他位置。";
+    pub const STALE: &str = "设置刚刚被其他方式更改，没有恢复默认设置；请再试一次。";
+    pub const UNFINISHED: &str = "设置文件只替换了一部分，下次启动时会完成替换；在此之前不保存任何设置更改。";
+    pub const PENDING: &str = "上次的导入或恢复默认设置还没有完成，下次启动时会完成；在此之前不能导入或恢复默认设置。";
+
+    pub fn export_failed(why: &str) -> String {
+        format!("未能导出备份：{why}")
+    }
+
+    /// Something of a journal's is in the data folder, by its file name.
+    pub fn in_the_way(name: &str) -> String {
+        format!("数据文件夹里有 {name}，可能是没有完成的导入留下的；什么都没有改变。")
+    }
 
     /// `已导出备份：<file name>`
     pub fn exported(file_name: &str) -> String {
@@ -477,8 +592,9 @@ pub mod text {
     }
 
     /// 开机启动 could not be changed by an import or a restore: the rest stands.
+    /// J5: the startup entry could not be set yet; the next start tries again.
     pub fn autostart_failed(on: bool) -> String {
-        format!("开机启动未能{}，其余设置已生效。", if on { "开启" } else { "关闭" })
+        format!("开机启动暂时未能{}，下次启动时会再试；其余设置已生效。", if on { "开启" } else { "关闭" })
     }
 
     fn reason(e: &ImportError, oem: &OemNames) -> String {
@@ -528,9 +644,12 @@ pub mod text {
             Item::NoSummon { index } => format!("不呼出名单第 {} 项", index + 1),
             Item::DisabledEntry { index } => format!("停用清单第 {} 项", index + 1),
             Item::UserItem { index } => format!("第 {} 个自添条目", index + 1),
-            Item::Alias { alias, .. } if alias.trim().is_empty() => "一个别名".to_string(),
+            Item::Alias { entry, position, alias } if alias.trim().is_empty() => format!("第 {} 个有别名的条目的第 {} 个别名", entry + 1, position + 1),
             Item::Alias { alias, .. } => format!("别名「{}」", short(alias)),
+            Item::AliasEntry { entry } => format!("第 {} 个有别名的条目", entry + 1),
             Item::Pinned { index } => format!("固定区第 {} 项", index + 1),
+            Item::ActionDisabled { index } => format!("「动作」设置里停用的第 {} 项", index + 1),
+            Item::Member(name) => format!("文件里的「{}」", short(name)),
         }
     }
 
@@ -577,6 +696,8 @@ pub mod text {
             Why::Duplicate => "重复".to_string(),
             Why::ContentAction => "是内容动作，不能这样使用".to_string(),
             Why::TooMany => format!("超过 {} 个", crate::prefs::COMMAND_HOTKEY_CAP),
+            Why::Settings => "是「设置」，「设置」不能停用".to_string(),
+            Why::ActionAlias => "是动作，只有条目可以有别名".to_string(),
         }
     }
 }
@@ -813,9 +934,9 @@ mod tests {
             (
                 "two aliases equal after folding",
                 edited(|d| d["commands"]["aliases"] = serde_json::json!({"item|x": ["ZB", " ｚｂ "]})),
-                invalid(Item::Alias { entry: 0, alias: "ｚｂ".to_string() }, Why::Duplicate),
+                invalid(Item::Alias { entry: 0, position: 1, alias: "ｚｂ".to_string() }, Why::Duplicate),
             ),
-            ("a blank alias", edited(|d| d["commands"]["aliases"] = serde_json::json!({"item|x": ["  "]})), invalid(Item::Alias { entry: 0, alias: String::new() }, Why::Blank)),
+            ("a blank alias", edited(|d| d["commands"]["aliases"] = serde_json::json!({"item|x": ["  "]})), invalid(Item::Alias { entry: 0, position: 0, alias: String::new() }, Why::Blank)),
             ("pinned twice", edited(|d| d["commands"]["pinned"] = serde_json::json!(["action|lock", "action|lock"])), invalid(Item::Pinned { index: 1 }, Why::Duplicate)),
             ("a pinned content action", edited(|d| d["commands"]["pinned"] = serde_json::json!(["action|web-search"])), invalid(Item::Pinned { index: 0 }, Why::ContentAction)),
         ];
@@ -850,7 +971,7 @@ mod tests {
         assert_eq!(text::refused(&ImportError::Newer(2), &oem), "无法导入：备份的格式版本（2）比本程序新。什么都没有改变。");
         let same = invalid(Item::CommandHotkey { index: 0 }, Why::SameAs(CTRL_ALT_K, Box::new(Item::SummonHotkey)));
         assert_eq!(text::refused(&same, &oem), "无法导入：第 1 个指令快捷键（Ctrl+Alt+K）与呼出快捷键相同。什么都没有改变。");
-        let long = invalid(Item::Alias { entry: 0, alias: "一二三四五六七八九十一二三四五六七八九十多".to_string() }, Why::Duplicate);
+        let long = invalid(Item::Alias { entry: 0, position: 0, alias: "一二三四五六七八九十一二三四五六七八九十多".to_string() }, Why::Duplicate);
         assert_eq!(text::refused(&long, &oem), "无法导入：别名「一二三四五六七八九十一二三四五六七八九十…」重复。什么都没有改变。");
         for t in [text::IMPORT_ASK, text::RESTORE_ASK, &text::refused(&engine, &oem)] {
             assert!(!t.contains(['\n', '\r', '\t']), "{t}");
@@ -917,5 +1038,74 @@ mod tests {
     fn inner_white_space_makes_another_alias() {
         let b = edited(|d| d["commands"]["aliases"] = serde_json::json!({"item|x": ["foo bar", "foobar"]}));
         assert!(decode(b.as_bytes()).is_ok(), "01's rule: inner white space is kept");
+    }
+
+    /// Finding 8: a member repeated in one object is refused by its name, wherever it is, before anything reads the
+    /// text; so an invalid value cannot hide behind a valid one, nor a newer version behind `v` 1.
+    #[test]
+    fn a_repeated_member_is_refused() {
+        let good = encode(&sample());
+        let doubled = good.replacen("\"pinned_limit\": 7", "\"pinned_limit\": 999,\n      \"pinned_limit\": 7", 1);
+        assert_ne!(doubled, good);
+        assert_eq!(refusal(&doubled), invalid(Item::Member("pinned_limit".into()), Why::Duplicate));
+        let newer = good.replacen("\"v\": 1,", "\"v\": 2,\n  \"v\": 1,", 1);
+        assert_eq!(refusal(&newer), invalid(Item::Member("v".into()), Why::Duplicate));
+        assert_eq!(text::refused(&refusal(&newer), &OemNames::NONE), "无法导入：文件里的「v」重复。什么都没有改变。");
+        // The same name in two objects is no repeat.
+        assert!(decode(good.as_bytes()).is_ok());
+    }
+
+    /// Finding 8: what 03's decoder would drop or the session would take silently is refused by its item.
+    #[test]
+    fn what_a_decoder_would_drop_is_refused() {
+        let settings = Builtin::Named(Named::Settings).id();
+        let off = edited(|d| d["actions"]["data"]["disabled"] = serde_json::json!(["lock", settings]));
+        assert_eq!(refusal(&off), invalid(Item::ActionDisabled { index: 1 }, Why::Settings));
+        assert_eq!(text::refused(&refusal(&off), &OemNames::NONE), "无法导入：「动作」设置里停用的第 2 项是「设置」，「设置」不能停用。什么都没有改变。");
+        // An unknown id is skipped as before (the approved handling).
+        assert!(decode(edited(|d| d["actions"]["data"]["disabled"] = serde_json::json!(["from-a-newer-build"])).as_bytes()).is_ok());
+        let lock = EntryKey::for_named(Named::Lock);
+        let aliased = edited(|d| d["commands"]["aliases"] = serde_json::json!({ lock.as_str(): ["sp"] }));
+        assert_eq!(refusal(&aliased), invalid(Item::AliasEntry { entry: 0 }, Why::ActionAlias));
+        // G2-1: an empty command target is named as empty, not as a content action.
+        let empty = edited(|d| d["preferences"]["data"]["command_hotkeys"][0]["target"] = serde_json::json!(""));
+        assert_eq!(refusal(&empty), invalid(Item::CommandTarget { index: 0 }, Why::Blank));
+        let content = edited(|d| d["preferences"]["data"]["command_hotkeys"][0]["target"] = serde_json::json!("action|web-search"));
+        assert_eq!(refusal(&content), invalid(Item::CommandTarget { index: 0 }, Why::ContentAction));
+        // G2-1: a blank alias is named by its entry and place.
+        let blank = edited(|d| d["commands"]["aliases"] = serde_json::json!({"item|x": ["a", " "]}));
+        assert_eq!(text::refused(&refusal(&blank), &OemNames::NONE), "无法导入：第 1 个有别名的条目的第 2 个别名为空。什么都没有改变。");
+    }
+
+    /// Finding 9: a long list of aliases is checked in one pass per entry, a folded repeat at its end found.
+    #[test]
+    fn a_long_alias_list_is_checked_quickly() {
+        let mut list: Vec<String> = (0..100_000).map(|n| format!("a{n}")).collect();
+        list.push("Ａ99999".to_string());
+        let mut b = sample();
+        b.commands.aliases = BTreeMap::from([(EntryKey::for_user_item(r"C:\Tools\A.exe"), list)]);
+        let started = std::time::Instant::now();
+        assert_eq!(check(&b), Err(invalid(Item::Alias { entry: 0, position: 100_000, alias: "Ａ99999".into() }, Why::Duplicate)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    /// Finding 10: a file of exactly the cap is read, one byte more is not; an export larger than the cap is not
+    /// written, even when the file it came from was compact enough to import.
+    #[test]
+    fn the_size_cap_on_both_sides() {
+        let text = encode(&sample());
+        let at_cap = format!("{text}{}", " ".repeat(SIZE_CAP as usize - text.len()));
+        assert!(decode(at_cap.as_bytes()).is_ok());
+        assert_eq!(refusal(&format!("{at_cap} ")), ImportError::TooLarge);
+        // A backup whose compact text fits and whose readable text does not.
+        let mut b = sample();
+        let key = EntryKey::for_user_item(r"C:\Tools\A.exe");
+        b.commands.aliases = BTreeMap::from([(key, (0..330_000).map(|n| format!("{n:x}")).collect())]);
+        let compact = serde_json::to_string(&serde_json::from_str::<serde_json::Value>(&encode(&b)).unwrap()).unwrap();
+        assert!(compact.len() as u64 <= SIZE_CAP, "{}", compact.len());
+        assert_eq!(decode(compact.as_bytes()).map(|d| d.commands), Ok(b.commands.clone()), "imported from its compact text");
+        assert!(encode(&b).len() as u64 > SIZE_CAP);
+        assert_eq!(export_text(&b), None, "not exported: the same program would refuse it");
+        assert_eq!(export_text(&sample()), Some(encode(&sample())));
     }
 }

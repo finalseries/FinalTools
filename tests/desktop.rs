@@ -10874,12 +10874,24 @@ mod backup {
         decode(g, &std::fs::read_to_string(setup.data.join(g.file())).unwrap()).unwrap()
     }
 
-    /// Runs `WM_TEST_BACKUP` with `wp`; the answer and the result line (`ok` or `refused`, then the notice).
+    /// Runs `WM_TEST_BACKUP` with `wp`; the answer and the result line (`ok`, `refused` or `cancelled`, then the
+    /// notice). The question the confirm step was asked is left out; [`asked`] gives it.
     fn backup(l: &Launcher, setup: &Setup, wp: usize) -> (isize, String) {
         let _ = std::fs::remove_file(setup.data.join("backup-result.txt"));
         let code = l.command(WM_TEST_BACKUP, wp);
-        (code, std::fs::read_to_string(setup.data.join("backup-result.txt")).unwrap_or_default())
+        let line = std::fs::read_to_string(setup.data.join("backup-result.txt")).unwrap_or_default();
+        let mut parts = line.splitn(3, '\t');
+        (code, format!("{}\t{}", parts.next().unwrap_or_default(), parts.next().unwrap_or_default()))
     }
+
+    /// The question the last `WM_TEST_BACKUP` asked its confirm step; empty when none was asked.
+    fn asked(setup: &Setup) -> String {
+        let line = std::fs::read_to_string(setup.data.join("backup-result.txt")).unwrap_or_default();
+        line.splitn(3, '\t').nth(2).unwrap_or_default().to_string()
+    }
+
+    /// The test command's bit that answers the confirm step with 取消.
+    const CANCEL: usize = 0x100;
 
     fn use_path(setup: &Setup, path: &std::path::Path) {
         std::fs::write(setup.data.join("backup-path.txt"), path.to_string_lossy().as_bytes()).unwrap();
@@ -10946,6 +10958,50 @@ mod backup {
         assert_eq!(fake.command, None, "D2: the startup entry is removed");
         assert_eq!(std::fs::read(setup.data.join(USER_DATA_FILE)).unwrap(), user_before, "the command data is not a setting");
         assert!(!setup.data.join("import.pending").exists());
+        l.quit();
+    }
+
+    /// Finding 12's half this head has: the confirm step's 取消 changes nothing, for an import and for restore defaults,
+    /// and each is asked the question in full.
+    #[test]
+    fn the_confirm_steps_cancel_changes_nothing() {
+        let _one = serial();
+        let (setup, l) = started("cancel");
+        let out = setup.root.0.join("backup.json");
+        use_path(&setup, &out);
+        assert_eq!(backup(&l, &setup, 1).0, 1, "export");
+        let before = snapshot(&setup);
+        let state_before: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(backup(&l, &setup, CANCEL | 2), (3, "cancelled\t".to_string()));
+        assert_eq!(asked(&setup), ft_prefs_core::backup::text::IMPORT_ASK);
+        assert_eq!(backup(&l, &setup, CANCEL | 3), (3, "cancelled\t".to_string()));
+        assert_eq!(asked(&setup), ft_prefs_core::backup::text::RESTORE_ASK);
+        assert_eq!(snapshot(&setup), before, "no file changed");
+        let state_after: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(state_after, state_before, "nothing in effect changed");
+        l.quit();
+    }
+
+    /// Finding 6: a relative `--data-dir`, then an import whose Open dialog leaves the current directory at the
+    /// backup's folder (the test command changes it as the dialog may): every later write still goes to the data
+    /// folder the program started on.
+    #[test]
+    fn a_relative_data_dir_stays_where_it_started() {
+        let _one = serial();
+        let (setup, l) = started("relative");
+        l.quit();
+        let elsewhere = setup.root.dir("elsewhere");
+        let out = elsewhere.join("backup.json");
+        use_path(&setup, &out);
+        let l = setup.start_relative();
+        assert_eq!(backup(&l, &setup, 1).0, 1, "export");
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (1, "ok\t已导入备份。"), "import");
+        let (code, result) = backup(&l, &setup, 3);
+        assert_eq!(code, 1, "restore defaults: {result}");
+        l.wait("defaults in effect", |s| runs(s, Group::Launcher) == Value::Launcher(Settings { hotkey: F16, ..Settings::default() }));
+        assert_eq!(file(&setup, Group::Launcher), Value::Launcher(Settings { hotkey: F16, ..Settings::default() }), "written into the data folder it started on");
+        assert!(!elsewhere.join("data").exists() && !elsewhere.join("settings.json").exists(), "nothing written beside the backup");
         l.quit();
     }
 

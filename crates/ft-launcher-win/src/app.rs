@@ -512,6 +512,9 @@ fn px(dpi: u32, dip: u32) -> i32 {
 
 /// Runs the launcher until its window is closed. Returns the process exit code.
 pub fn run(opts: Options) -> i32 {
+    // 04's PR 10 (finding 6, owner approved): the data folder made absolute once, so a dialog that changes the current
+    // directory cannot move where the files are read and written.
+    let opts = Options { data_dir: std::path::absolute(&opts.data_dir).unwrap_or_else(|_| opts.data_dir.clone()), ..opts };
     // SAFETY: set once, before any window exists (WIN-01).
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -628,8 +631,8 @@ pub fn run(opts: Options) -> i32 {
     #[cfg(not(feature = "desktop-tests"))]
     let startup = opts.startup;
     // An import or a restore finished at the store's opening may still wait to set the startup entry (D2).
-    if let Some(set) = store.finish_import(&mut |on| set_startup_entry(startup, on)) {
-        log(&format!("import journal: startup entry {} at start: {set}", if set { "set" } else { "not set" }));
+    if let Some(waited) = store.finish_import(&mut |i| startup_intent_set(startup, i)) {
+        log(&format!("import journal: the startup entry it kept, at start: {waited:?}"));
     }
     let app = App {
         session,
@@ -1509,56 +1512,99 @@ fn set_startup_entry(seam: Option<&'static dyn StartupEntry>, on: bool) -> bool 
     result.is_ok()
 }
 
+/// Whether the entry starts this program at sign-in, as the 常规 page's switch shows it.
+fn entry_on(s: &ft_prefs_core::startup::StartupState) -> bool {
+    matches!(&s.entry, Some(e) if e.approval != ft_prefs_core::startup::Approval::Disabled)
+}
+
+/// The startup entry an import or a restore keeps in its journal (J5): `Some(set)`, or `None` when the entry is no
+/// longer in the state the run began from, so a newer choice is never overwritten. Already in the wanted state: set.
+fn startup_intent_set(seam: Option<&'static dyn StartupEntry>, i: ft_prefs_core::journal::Intent) -> Option<bool> {
+    if let Ok(now) = read_startup(seam).map(|s| entry_on(&s)) {
+        if now == i.on {
+            return Some(true);
+        }
+        if i.from.is_some_and(|from| from != now) {
+            log("startup: changed since the import or restore; its kept state is dropped");
+            return None;
+        }
+    }
+    Some(set_startup_entry(seam, i.on))
+}
+
 /// What a backup holds now (REQ-433): the values in effect, the startup entry as the 常规 page shows it (D2), and the
-/// command data.
+/// command data. A startup entry that cannot be read refuses the export (J5), rather than writing it as off.
 #[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
-fn backup_now() -> Option<ft_prefs_core::backup::Backup> {
-    let autostart = general_current().is_some_and(|n| settings::general::note(&n).0);
-    with(|a| ft_prefs_core::backup::Backup {
+fn backup_now() -> Result<ft_prefs_core::backup::Backup, String> {
+    use ft_prefs_core::backup;
+    let seam = with(|a| a.startup).ok_or_else(|| backup::text::NOT_WRITTEN.to_string())?;
+    let autostart = match read_startup(seam) {
+        Ok(s) => entry_on(&s),
+        Err(StartupError::NotProvided) => false,
+        Err(e) => {
+            log(&format!("backup: the startup entry cannot be read ({e:?}); not exported"));
+            return Err(backup::text::EXPORT_STARTUP_UNREAD.to_string());
+        }
+    };
+    with(|a| backup::Backup {
         launcher: a.session.settings().clone(),
         clipboard: a.clip,
         actions: a.session.action_settings().clone(),
         prefs: a.prefs.clone(),
         autostart,
-        commands: ft_prefs_core::backup::CommandData::of(a.session.user()),
+        commands: backup::CommandData::of(a.session.user()),
     })
+    .ok_or_else(|| backup::text::NOT_WRITTEN.to_string())
 }
 
 /// Writes the backup to `path` (REQ-433). `warn` is asked first when what it would write breaks a rule import holds
-/// it to, with the reason (PR 1's Q2), and the export stops unless it answers true. The answer is the notice to show.
+/// it to, with the reason (PR 1's Q2), and the export stops unless it answers true. A file import would refuse as too
+/// large is not written. The answer is the notice to show.
 #[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
 fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup;
-    let Some(b) = backup_now() else { return Err(backup::text::NOT_WRITTEN.to_string()) };
+    let b = backup_now()?;
+    let dir = with(|a| a.store.dir().to_path_buf()).ok_or_else(|| backup::text::NOT_WRITTEN.to_string())?;
     if let Err(e) = backup::check(&b) {
         log(&format!("backup: what it would write breaks a rule: {e:?}"));
         if !warn(&backup::text::export_warning(&e, &crate::hotkeys::layout_names())) {
             return Err(String::new());
         }
     }
-    match ft_win_common::files::write_replace(path, &backup::encode(&b)) {
+    let Some(text) = backup::export_text(&b) else {
+        log("backup: larger than import takes; not exported");
+        return Err(backup::text::EXPORT_TOO_LARGE.to_string());
+    };
+    match crate::backup_disk::write_backup(path, &dir, text.as_bytes()) {
         Ok(()) => {
             log("backup: exported");
             Ok(backup::text::exported(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
         }
-        Err(e) => {
+        Err(crate::backup_disk::WriteRefused::InDataFolder) => {
+            log("backup: the chosen file is in the data folder; not exported");
+            Err(backup::text::EXPORT_IN_DATA_FOLDER.to_string())
+        }
+        Err(crate::backup_disk::WriteRefused::Failed(e)) => {
             log(&format!("backup: export failed: {e}"));
-            Err(format!("未能导出备份：{e}"))
+            Err(backup::text::export_failed(&e.to_string()))
         }
     }
 }
 
 /// The settings groups replaced together through the store's journal, then applied at once through their links
-/// (REQ-434, REQ-435, SAFE-405). `committed` runs right after the commit, before anything is applied, so the session
-/// takes the command data before any of its effects could save the old. The summon and history hotkeys reach the
-/// program in the order that works; exchanged, both keep the values in effect (`backup::HotkeyOrder`). The answer is
-/// the lines to add to the notice.
+/// (REQ-434, REQ-435, SAFE-405). `expect`: the generations the values were taken at (a group accepted since refuses
+/// with [`backup::text::STALE`]). `committed` runs right after the files are in place, before anything is applied, so
+/// the session takes the command data before any of its effects could save the old. The summon and history hotkeys
+/// reach the program in the order that works; exchanged, both keep the values in effect (`backup::HotkeyOrder`). The
+/// answer is the lines to add to the notice.
 fn replace_settings(
     mut values: Vec<ft_prefs_core::groups::Value>,
     user: Option<&ft_launcher_core::user::UserData>,
     autostart: Option<bool>,
+    expect: Vec<(Group, u64)>,
     committed: impl FnOnce(),
 ) -> Result<String, String> {
+    use crate::storage::{Replacement, ReplaceError};
     use ft_prefs_core::backup::{self, HotkeyOrder};
     use ft_prefs_core::groups::Value;
     let not_written = || backup::text::NOT_WRITTEN.to_string();
@@ -1584,12 +1630,23 @@ fn replace_settings(
             }
         }
     }
-    let done = with(|a| a.store.replace(values, user, autostart, &mut |on| set_startup_entry(seam, on)));
+    // J5: an entry this build cannot set is not kept in the journal; its state at the start goes with the intent.
+    let intent = match (autostart, read_startup(seam)) {
+        (None, _) | (_, Err(StartupError::NotProvided)) => None,
+        (Some(on), now) => Some(ft_prefs_core::journal::Intent { on, from: now.ok().map(|s| entry_on(&s)) }),
+    };
+    let done = with(|a| a.store.replace(Replacement { values, user, autostart: intent, expect }, &mut |i| startup_intent_set(seam, i) != Some(false)));
     let result = match done {
         Some(Ok(c)) => c,
         Some(Err(e)) => {
             log(&format!("settings replace: {e:?}"));
-            return Err(not_written());
+            return Err(match e {
+                ReplaceError::Refused(_) | ReplaceError::NotWritten(_) => not_written(),
+                ReplaceError::InTheWay(name) => backup::text::in_the_way(&name),
+                ReplaceError::Stale => backup::text::STALE.to_string(),
+                ReplaceError::Unfinished => backup::text::UNFINISHED.to_string(),
+                ReplaceError::Pending => backup::text::PENDING.to_string(),
+            });
         }
         None => return Err(not_written()),
     };
@@ -1604,8 +1661,8 @@ fn replace_settings(
     if let Some(now) = general_current() {
         settings::general_changed(&now);
     }
-    if let (Some(on), None) = (autostart, result.autostart) {
-        lines.push_str(&backup::text::autostart_failed(on));
+    if let (Some(i), Some(false)) = (intent, result.autostart) {
+        lines.push_str(&backup::text::autostart_failed(i.on));
     }
     Ok(lines)
 }
@@ -1618,6 +1675,23 @@ pub enum BackupAsk {
     Restore,
 }
 
+/// Runs one backup flow with the notices held (G2-2): whatever is announced meanwhile (a hotkey that is unavailable,
+/// a file kept under another name) is joined with the flow's own line and placed once. The answer is the line;
+/// empty when the user cancelled.
+fn with_notices_held(flow: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    let held = hold_notices();
+    let r = guarded("backup", flow).unwrap_or_else(|| Err(ft_prefs_core::backup::text::NOT_WRITTEN.to_string()));
+    let line = match &r {
+        Ok(t) | Err(t) => t.as_str(),
+    };
+    if held {
+        release_notices((!line.is_empty()).then_some(line));
+    } else if !line.is_empty() {
+        show_notice(line);
+    }
+    r
+}
+
 /// A button of the 数据 page: the dialog for the file, the confirm step over `owner` (default 取消), then the flow. The
 /// answer is the line for the page and the notice; `None` when the user cancelled.
 #[allow(dead_code)] // WIP: the 数据 page calls it once PR 9's page wiring is in.
@@ -1625,25 +1699,20 @@ pub fn backup_ui(ask: BackupAsk, owner: HWND, dpi: u32, font: windows::Win32::Gr
     use ft_prefs_core::backup::text;
     let dir = with(|a| a.store.dir().to_path_buf())?;
     let confirm = |title: &'static str, ok: &'static str| move |q: &str| crate::dialogs::ask_confirm(owner, title, q, ok, dpi, font);
-    let r = match ask {
-        BackupAsk::Export => {
-            let path = crate::backup_dialogs::save_path(owner, &dir)?;
-            export_backup(&path, confirm("导出备份", text::EXPORT_ANYWAY))
-        }
-        BackupAsk::Import => {
-            let path = crate::backup_dialogs::open_path(owner, &dir)?;
-            import_backup(&path, confirm("导入备份", text::IMPORT_YES))
-        }
-        BackupAsk::Restore => restore_defaults(confirm("恢复默认设置", text::RESTORE_YES)),
+    let path = match ask {
+        BackupAsk::Export => Some(crate::backup_dialogs::save_path(owner, &dir)?),
+        BackupAsk::Import => Some(crate::backup_dialogs::open_path(owner, &dir)?),
+        BackupAsk::Restore => None,
     };
+    let r = with_notices_held(|| match (ask, &path) {
+        (BackupAsk::Export, Some(p)) => export_backup(p, confirm("导出备份", text::EXPORT_ANYWAY)),
+        (BackupAsk::Import, Some(p)) => import_backup(p, confirm("导入备份", text::IMPORT_YES)),
+        _ => restore_defaults(confirm("恢复默认设置", text::RESTORE_YES)),
+    });
     let line = match r {
         Ok(t) | Err(t) => t,
     };
-    if line.is_empty() {
-        return None;
-    }
-    show_notice(&line);
-    Some(line)
+    (!line.is_empty()).then_some(line)
 }
 
 /// A command's name in a notice: a named action's display text, an entry's name, else its key.
@@ -1654,26 +1723,36 @@ fn command_name(key: &ft_launcher_core::catalog::EntryKey) -> String {
     with(|a| a.session.entries().get(key).map(|i| i.entry.name.display.to_string())).flatten().unwrap_or_else(|| key.as_str().to_string())
 }
 
-/// Test builds only: [`WM_TEST_BACKUP`].
+/// Test builds only: [`WM_TEST_BACKUP`]. The low byte is the flow (1 export, 2 import, 3 restore); bit 8 answers the
+/// confirm step with 取消 instead of the confirming button. An import changes the current directory to the backup's
+/// folder first, as the system's Open dialog may (finding 6).
 #[cfg(feature = "desktop-tests")]
 fn test_backup(wp: usize) -> isize {
     let Some(dir) = with(|a| a.store.dir().to_path_buf()) else { return 0 };
     let path = std::fs::read_to_string(dir.join(crate::backup_dialogs::PATH_FILE)).map(|p| std::path::PathBuf::from(p.trim())).unwrap_or_else(|_| dir.join("backup.json"));
-    let yes = |_: &str| true;
-    let r = match wp {
-        1 => export_backup(&path, |_| true),
-        2 => import_backup(&path, yes),
-        3 => restore_defaults(yes),
+    let answer = wp & 0x100 == 0;
+    let asked = std::cell::RefCell::new(String::new());
+    let confirm = |q: &str| {
+        *asked.borrow_mut() = q.to_string();
+        answer
+    };
+    let r = match wp & 0xFF {
+        1 => with_notices_held(|| export_backup(&path, confirm)),
+        2 => {
+            if let Some(folder) = path.parent() {
+                let _ = std::env::set_current_dir(folder);
+            }
+            with_notices_held(|| import_backup(&path, confirm))
+        }
+        3 => with_notices_held(|| restore_defaults(confirm)),
         _ => return 0,
     };
     let (code, word, text) = match &r {
-        Ok(t) => (1, "ok", t),
-        Err(t) => (2, "refused", t),
+        Ok(t) => (1, "ok", t.as_str()),
+        Err(t) if t.is_empty() => (3, "cancelled", ""),
+        Err(t) => (2, "refused", t.as_str()),
     };
-    let _ = std::fs::write(dir.join("backup-result.txt"), format!("{word}	{text}"));
-    if !text.is_empty() {
-        show_notice(text);
-    }
+    let _ = std::fs::write(dir.join("backup-result.txt"), format!("{word}\t{text}\t{}", asked.borrow()));
     code
 }
 
@@ -1685,23 +1764,23 @@ fn session_takes_command_data(c: ft_prefs_core::backup::CommandData) {
     with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
 }
 
-/// 导入备份 (REQ-434): the file read and checked whole, then `confirm` asked with the question (default 取消), then
-/// replaced through the journal. The answer is the notice; an empty refusal means the user cancelled.
+/// 导入备份 (REQ-434): the file read (at most the size cap and one byte) and checked whole, then `confirm` asked with
+/// the question (default 取消), then replaced through the journal. The answer is the notice; an empty refusal means
+/// the user cancelled.
 #[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
 fn import_backup(path: &std::path::Path, confirm: impl FnOnce(&str) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup::{self, ImportError};
     use ft_prefs_core::groups::Value;
+    use std::io::Read;
     let oem = crate::hotkeys::layout_names();
     let refused = |e: ImportError| {
         log(&format!("backup: import refused: {e:?}"));
         backup::text::refused(&e, &oem)
     };
-    match std::fs::metadata(path) {
-        Ok(m) if m.len() > backup::SIZE_CAP => return Err(refused(ImportError::TooLarge)),
-        Ok(_) => {}
-        Err(e) => return Err(refused(ImportError::Unread(e.to_string()))),
-    }
-    let bytes = std::fs::read(path).map_err(|e| refused(ImportError::Unread(e.to_string())))?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(backup::SIZE_CAP + 1).read_to_end(&mut bytes))
+        .map_err(|e| refused(ImportError::Unread(e.to_string())))?;
     let b = backup::decode(&bytes).map_err(refused)?;
     if !confirm(backup::text::IMPORT_ASK) {
         return Err(String::new());
@@ -1710,37 +1789,52 @@ fn import_backup(path: &std::path::Path, confirm: impl FnOnce(&str) -> bool) -> 
     let user = b.commands.apply_to(&live);
     let values = vec![Value::Launcher(b.launcher.clone()), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
     let commands = b.commands.clone();
-    let lines = replace_settings(values, Some(&user), Some(b.autostart), move || session_takes_command_data(commands))?;
+    let lines = replace_settings(values, Some(&user), Some(b.autostart), Vec::new(), move || session_takes_command_data(commands))?;
     log("backup: imported");
     Ok(format!("{}{lines}", backup::text::IMPORTED))
 }
 
 /// 恢复默认设置 (REQ-435): every setting to its default and the startup entry off (D2); kept: the disabled set,
-/// command hotkeys, search engines and the do-not-summon list (D11). `confirm` is asked first (default 取消).
-/// A smaller clipboard limit trims the history by 02's own rule, as when it is lowered by hand (the owner's reading of
-/// REQ-435). The answer is the notice; an empty refusal means the user cancelled.
+/// command hotkeys, search engines and the do-not-summon list (D11). `confirm` is asked first (default 取消). The kept
+/// values are taken after it, from the values in effect, with the generations they were accepted at, and the
+/// replacement is refused if one was accepted since (finding 11): then they are taken again, once. The D11 lines come
+/// from the same values. A smaller clipboard limit trims the history by 02's own rule, as when it is lowered by hand
+/// (the owner's reading of REQ-435). The answer is the notice; an empty refusal means the user cancelled.
 #[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
 fn restore_defaults(confirm: impl FnOnce(&str) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup;
     use ft_prefs_core::groups::Value;
-    let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
-    let r = backup::restore_defaults(&actions, &prefs, settings::hotkeys::default_of(HotkeySlot::Summon), settings::hotkeys::default_of(HotkeySlot::History));
-    // D11 (the owner's main plan): the restored summon and history hotkeys win in the table; a kept command hotkey
-    // equal to one stays in the list, unregistered and shown unavailable, and the notice names it.
-    let clashes: Vec<String> = ft_prefs_core::bindings::clashes(&r.prefs.command_hotkeys, r.launcher.hotkey, r.clipboard.hotkey)
-        .into_iter()
-        .filter_map(|c| {
-            let command = r.prefs.command_hotkeys.iter().nth(c.index)?;
-            Some(backup::text::restore_clash(c.index, &hotkey_text(command.hotkey), &command_name(command.target.key()), c.with))
-        })
-        .collect();
     if !confirm(backup::text::RESTORE_ASK) {
         return Err(String::new());
     }
-    let values = vec![Value::Launcher(r.launcher), Value::Clipboard(r.clipboard), Value::Actions(r.actions), Value::Preferences(r.prefs)];
-    let lines = replace_settings(values, None, Some(r.autostart), || {})?;
-    log(&format!("restore defaults: done; {} command hotkeys clash", clashes.len()));
-    Ok(format!("{}{lines}{}", backup::text::RESTORED, clashes.concat()))
+    for attempt in 0..2 {
+        // The generations first, then the values: a value accepted after the generations were read refuses.
+        let Some(expect) = with(|a| vec![(Group::Actions, a.store.accepted(Group::Actions)), (Group::Preferences, a.store.accepted(Group::Preferences))]) else {
+            return Err(backup::text::NOT_WRITTEN.to_string());
+        };
+        drain_mailboxes();
+        let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
+        let r = backup::restore_defaults(&actions, &prefs, settings::hotkeys::default_of(HotkeySlot::Summon), settings::hotkeys::default_of(HotkeySlot::History));
+        // D11 (the owner's main plan): the restored summon and history hotkeys win in the table; a kept command hotkey
+        // equal to one stays in the list, unregistered and shown unavailable, and the notice names it.
+        let clashes: Vec<String> = ft_prefs_core::bindings::clashes(&r.prefs.command_hotkeys, r.launcher.hotkey, r.clipboard.hotkey)
+            .into_iter()
+            .filter_map(|c| {
+                let command = r.prefs.command_hotkeys.iter().nth(c.index)?;
+                Some(backup::text::restore_clash(c.index, &hotkey_text(command.hotkey), &command_name(command.target.key()), c.with))
+            })
+            .collect();
+        let values = vec![Value::Launcher(r.launcher), Value::Clipboard(r.clipboard), Value::Actions(r.actions), Value::Preferences(r.prefs)];
+        match replace_settings(values, None, Some(r.autostart), expect, || {}) {
+            Err(t) if t == backup::text::STALE && attempt == 0 => log("restore defaults: a kept value changed meanwhile; taken again"),
+            Err(t) => return Err(t),
+            Ok(lines) => {
+                log(&format!("restore defaults: done; {} command hotkeys clash", clashes.len()));
+                return Ok(format!("{}{lines}{}", backup::text::RESTORED, clashes.concat()));
+            }
+        }
+    }
+    Err(backup::text::STALE.to_string())
 }
 
 /// The hub of the 常规 page (04's PR 3, 8.2): one click, applied against the values the page showed, under the
@@ -1822,6 +1916,8 @@ fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> s
                 };
                 return refused(reason);
             }
+            // 04's PR 10 (J5, owner approved): the user's choice drops a startup entry an import still keeps.
+            with(|a| a.store.drop_startup_intent());
         }
     }
     let now = general_current().unwrap_or_else(|| shown.clone());

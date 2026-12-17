@@ -17,7 +17,13 @@ pub enum Report {
     Defaults(String),
     /// Its file was set aside at load under this name, and a replacement saved since runs.
     Recovered(String),
+    /// Not loaded: an import or a restore defaults passed its commit point and could not be finished yet (J2).
+    ImportPending,
 }
+
+/// The start notice's sentence for [`Report::ImportPending`], once whatever the holders.
+pub const IMPORT_PENDING: &str =
+    "FinalTools：上次的导入或恢复默认设置还没有完成，设置文件暂时无法替换。本次运行使用默认设置，不保存任何更改；下次启动时会再完成。";
 
 /// The holder's name in notices.
 pub fn label(h: Holder) -> &'static str {
@@ -47,17 +53,20 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Defaults(name) => Some((h, name.as_str())),
-            Report::Recovered(_) => None,
+            Report::Recovered(_) | Report::ImportPending => None,
         })
         .collect();
     let recovered: Vec<(&Holder, &str)> = found
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Recovered(name) => Some((h, name.as_str())),
-            Report::Defaults(_) => None,
+            Report::Defaults(_) | Report::ImportPending => None,
         })
         .collect();
     let mut parts = Vec::new();
+    if found.iter().any(|(_, r)| *r == Report::ImportPending) {
+        parts.push(IMPORT_PENDING.to_string());
+    }
     if !defaults.is_empty() {
         let groups: Vec<&Holder> = defaults.iter().map(|(h, _)| *h).filter(|h| **h != Holder::UserData).collect();
         let user = defaults.iter().any(|(h, _)| **h == Holder::UserData);
