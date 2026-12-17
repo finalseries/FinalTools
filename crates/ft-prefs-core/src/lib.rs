@@ -1,5 +1,8 @@
 //! The settings model of 04-preferences that needs no operating-system call (`specs/04-preferences.md`).
 //!
+//! - [`actionfields`]: the settings window's edits of 03's settings and why one is refused (REQ-430).
+//! - [`clipfields`]: the settings window's fields for 02's settings, and the hold of a reset clipboard group.
+//! - [`diagnostics`]: the text 复制诊断信息 copies, built from numbers only (REQ-436, SAFE-406).
 //! - [`dnd`]: what is read about the foreground, the full-screen rule, what blocks which hotkey, and the guard that
 //!   turns window events and presses into evaluations (REQ-420 to REQ-423, SAFE-408).
 //! - [`fields`]: the settings window's fields for 01's settings: how each is set, read, refused and committed.
@@ -34,9 +37,13 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod actionfields;
 pub mod bindings;
 pub mod bulk;
+pub mod clipfields;
+pub mod cliphold;
 pub mod commands;
+pub mod diagnostics;
 pub mod dnd;
 pub mod fields;
 pub mod groups;

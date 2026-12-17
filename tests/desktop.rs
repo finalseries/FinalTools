@@ -5,6 +5,10 @@
 
 #[path = "desktop/kit.rs"]
 mod kit;
+/// 04-preferences PR 9's pages, in `desktop/pr9.rs` (an inline module of the crate root, so no path attribute).
+mod desktop {
+    pub mod pr9;
+}
 
 use std::time::{Duration, Instant};
 
@@ -772,7 +776,66 @@ fn clear_history_through_the_window_menu() {
         press(VK_DOWN);
     }
     press(VK_RETURN);
+    // 04-preferences' SAFE-404: the choice opens the confirm step, Cancel chosen; only a deliberate move to 清空使用历史
+    // and a fresh Enter clear.
+    let s = l.wait_step("the confirm step");
+    assert_eq!(s.confirm, Some(("clear-usage-history".to_string(), "cancel".to_string())));
+    press(VK_DOWN);
+    l.wait("Proceed selected", |s| s.confirm.as_ref().is_some_and(|c| c.1 == "proceed"));
+    press(VK_RETURN);
     l.wait_shown("REQ-58 recent empty", |s| s.menu.is_none() && s.section("Recent").is_empty());
+}
+
+/// 04-preferences' SAFE-404: with the window menu's confirm step showing, Enter on the default (取消) and Escape each
+/// leave the recents and the learned data untouched.
+#[test]
+fn clear_history_through_the_window_menu_cancelled_keeps_usage() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("clear-cancel");
+    let exe = setup.root.0.join("Apps").join("Tool").join("tool.exe");
+    probe_copy(&exe);
+    make_lnk(&setup.start_menu.join("Tool.lnk"), &exe, "", None);
+    let l = setup.start();
+    l.summon();
+    l.search("tool");
+    // Enter only once Tool is the selected row and the input window is in front.
+    l.wait("Tool selected", |s| matches!(&s.pick, Some((list, i)) if list == "row" && s.rows.get(*i).is_some_and(|r| r.name == "Tool")));
+    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Enter; {}", desk_report());
+    press(VK_RETURN);
+    assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()));
+    close_targets();
+    let m = ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(u16::from(b'M'));
+    // The launch hid the window; Enter on 取消 leaves it shown, the next round starts from there.
+    l.summon();
+    for (k, what) in [(VK_RETURN, "Enter on 取消"), (VK_ESCAPE, "Escape")] {
+        l.clear();
+        l.wait("recent", |s| s.section("Recent") == vec!["Tool"]);
+        chord(VK_CONTROL, m);
+        l.wait("window menu", |s| s.menu.is_some());
+        for _ in 0..3 {
+            press(VK_DOWN);
+        }
+        press(VK_RETURN);
+        let s = l.wait_step("the confirm step");
+        assert_eq!(s.confirm, Some(("clear-usage-history".to_string(), "cancel".to_string())), "{what}");
+        press(k);
+        l.wait("the step closed", |s| s.confirm.is_none());
+        if k == VK_ESCAPE {
+            // Escape on the empty input hides the window (REQ-04), as it does without a step.
+            l.wait_hidden("Escape hides");
+            l.summon();
+        }
+        l.clear();
+        let s = l.wait_shown("recents kept", |s| s.confirm.is_none() && !s.section("Recent").is_empty());
+        assert_eq!(s.section("Recent"), vec!["Tool"], "{what}: the recent stays");
+    }
+    l.quit();
+    let text = std::fs::read_to_string(setup.data.join(ft_launcher_core::persist::USER_DATA_FILE)).expect("userdata.json");
+    let u = ft_launcher_core::persist::decode_user_data(&text).expect("userdata.json decodes");
+    assert_eq!(u.recents.len(), 1, "the recent stays: {:?}", u.recents);
+    assert!(!u.history.totals.is_empty(), "the learned totals stay");
+    assert!(u.history.by_query.contains_key("tool"), "what `tool` learned stays: {:?}", u.history.by_query.keys().collect::<Vec<_>>());
 }
 
 /// REQ-71: a click on a row opens it, as Enter does.
@@ -2924,22 +2987,24 @@ mod history_actions {
         assert_eq!(clipboard_text().as_deref(), Some("B"), "CT-06: the clipboard still holds B");
         std::thread::sleep(Duration::from_millis(1_000));
         expect(&l, "CT-06 B stays gone", &["C"], &["A", "F1"]);
-        // CT-07: 取消, reached with Tab from the check box past 清空.
+        // CT-07: 取消, the default on every path (04-preferences' D1): Enter on the check box cancels.
         l.choose_clear("清空文件");
-        press(VK_TAB);
-        press(VK_TAB);
         press(VK_RETURN);
         l.wait("CT-07 dialog closed", |s| s.dialog.is_none());
         assert!(l.shown(), "CT-07: the history stays");
         expect(&l, "CT-07", &["C"], &["A", "F1"]);
+        // CT-08 to CT-10: 清空, reached with Tab from the check box (D1).
         l.choose_clear("清空文件");
+        press(VK_TAB);
         press(VK_RETURN);
         expect(&l, "CT-08", &["C"], &["A"]);
         l.choose_clear("清空全部");
+        press(VK_TAB);
         press(VK_RETURN);
         expect(&l, "CT-09", &["C"], &[]);
         l.choose_clear("清空全部");
         press(VK_SPACE);
+        press(VK_TAB);
         press(VK_RETURN);
         expect(&l, "CT-10", &[], &[]);
         press(VK_ESCAPE);
@@ -9961,7 +10026,7 @@ mod preferences {
             };
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
-            // lands on 免打扰's 全屏免打扰, the last page's first control, only once they are handled, so the close comes
+            // lands on 关于's notices box, the last page's first control, only once they are handled, so the close comes
             // after them.
             for _ in 0..6 {
                 press(VK_TAB);
@@ -9971,7 +10036,7 @@ mod preferences {
                 press(VK_DOWN);
             }
             press(VK_TAB);
-            focus_on(&l, &setup, "fullscreen");
+            focus_on(&l, &setup, "notices");
             // Printed only: the open window, which the scenario does not bound.
             let (open_report, _) = mem_report(&l, &setup, "2-open");
             keep_report(&run, "2-open", &open_report, &mut unsaved);

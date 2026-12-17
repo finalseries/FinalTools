@@ -208,6 +208,11 @@ fn clear_history_from_the_window_menu() {
     let fx = h.ev(Event::WindowMenu);
     assert!(fx.contains(&Effect::ShowWindowMenu(vec![WindowItem::AddFile, WindowItem::AddFolder, WindowItem::ClearHistory])));
     h.ev(Event::WindowMenuChosen(WindowItem::ClearHistory));
+    assert!(!h.s.user().recents.is_empty() && !h.s.user().history.totals.is_empty(), "nothing is cleared before the confirm");
+    let step = h.s.confirm_unshown().expect("the confirm step");
+    h.ev(Event::StepShown { step, at: 1_000 });
+    h.ev(Event::KeyMade { key: Key::Down, composing: false, held: false, made: 1_001 });
+    h.ev(Event::KeyMade { key: Key::Enter, composing: false, held: false, made: 1_002 });
     assert_eq!(h.empty_view(), (vec![], vec![]));
     assert!(h.s.user().history.totals.is_empty());
 }

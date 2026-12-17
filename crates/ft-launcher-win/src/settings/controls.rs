@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetWindowLongPtrW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, BS_NOTIFY, BS_OWNERDRAW, ES_AUTOHSCROLL,
     GWLP_USERDATA, HMENU,
     LBS_HASSTRINGS, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_SETCURSEL,
-    LB_SETITEMHEIGHT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_GROUP, WS_TABSTOP, WS_VISIBLE,
+    LB_SETITEMHEIGHT, LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_GROUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::layout::scale;
@@ -86,6 +86,24 @@ pub fn choice_list(parent: HWND, rows: &[&str], id: u16) -> Option<HWND> {
     Some(list)
 }
 
+/// A list that scrolls when its rows do not fit (PR 9's engine list), painted by the window, one tab stop.
+pub fn scroll_list(parent: HWND, id: u16) -> Option<HWND> {
+    let style = WS_TABSTOP | WS_GROUP | WS_VSCROLL | WINDOW_STYLE((LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32);
+    child(parent, w!("LISTBOX"), "", style, id)
+}
+
+/// Replaces a list's rows; the selection goes. It sends no notice.
+pub fn set_rows(list: HWND, rows: &[String]) {
+    // SAFETY: messages to our own list; each string is copied during its call.
+    unsafe {
+        SendMessageW(list, LB_RESETCONTENT, None, None);
+        for r in rows {
+            let text = HSTRING::from(r.as_str());
+            SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
+        }
+    }
+}
+
 /// An on-off switch the window paints (Q4 b): a classic check box keeps a light box in a dark palette, measured by
 /// `tests/settings_window.rs`. An owner-drawn button keeps no state, so the switch keeps it in its user data; a
 /// click or Space reports `BN_CLICKED`, and `BS_NOTIFY` reports its focus.
@@ -141,6 +159,14 @@ pub fn selected_row(list: HWND) -> Option<usize> {
     // SAFETY: a query to our own list.
     let r = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
     usize::try_from(r).ok()
+}
+
+/// How many rows a list has.
+#[cfg(feature = "desktop-tests")]
+pub fn row_count(list: HWND) -> usize {
+    // SAFETY: a query to our own list.
+    let r = unsafe { SendMessageW(list, windows::Win32::UI::WindowsAndMessaging::LB_GETCOUNT, None, None) }.0;
+    usize::try_from(r).unwrap_or(0)
 }
 
 /// Row `i`'s text in a list that keeps its strings.

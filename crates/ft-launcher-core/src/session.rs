@@ -493,6 +493,9 @@ struct Asking {
     /// A button went down during the step and has not come up: if the step ends first, its release does nothing.
     held: bool,
     query: Option<Box<str>>,
+    /// Opened by the window menu's 清空使用历史 (04-preferences' SAFE-404): proceeding clears as that menu choice
+    /// does, the window staying.
+    from_menu: bool,
 }
 
 pub struct Session {
@@ -983,7 +986,19 @@ impl Session {
                     match item {
                         WindowItem::AddFile => out.push(Effect::PickPath { folder: false }),
                         WindowItem::AddFolder => out.push(Effect::PickPath { folder: true }),
-                        WindowItem::ClearHistory => self.command(Command::ClearHistory, &mut out),
+                        // 04-preferences' SAFE-404: the confirm step of the named action first, Cancel chosen.
+                        WindowItem::ClearHistory => {
+                            let n = Named::ClearUsageHistory;
+                            if self.placement.is_some_and(|p| confirm::fits(&p)) {
+                                self.steps += 1;
+                                let shown = Confirm { action: n, choice: Choice::Cancel };
+                                self.asking =
+                                    Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query: None, from_menu: true });
+                                out.push(Effect::Redraw);
+                            } else {
+                                out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
+                            }
+                        }
                     }
                 }
             }
@@ -1157,7 +1172,7 @@ impl Session {
                     }
                     self.steps += 1;
                     let shown = Confirm { action: n, choice: Choice::Cancel };
-                    self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query: None });
+                    self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query: None, from_menu: false });
                     out.push(Effect::Redraw);
                 } else {
                     // A tool opened while hidden takes its place from the press, as a summon there would.
@@ -1349,7 +1364,7 @@ impl Session {
                         if self.placement.is_some_and(|p| confirm::fits(&p)) {
                             self.steps += 1;
                             let shown = Confirm { action: n, choice: Choice::Cancel };
-                            self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query });
+                            self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query, from_menu: false });
                             out.push(Effect::Redraw);
                         } else {
                             out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
@@ -1506,8 +1521,13 @@ impl Session {
     }
 
     fn proceed(&mut self, now: u64, out: &mut Vec<Effect>) {
-        if let Some(ask) = self.end_step() {
-            self.run_named(now, ask.shown.action, ask.query, out);
+        match self.end_step() {
+            Some(ask) if ask.from_menu => {
+                out.push(Effect::Redraw);
+                self.command(Command::ClearHistory, out);
+            }
+            Some(ask) => self.run_named(now, ask.shown.action, ask.query, out),
+            None => {}
         }
     }
 

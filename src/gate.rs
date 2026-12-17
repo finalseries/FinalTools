@@ -493,6 +493,9 @@ mod tests {
             ("tests/desktop.rs", "desktop/kit.rs"),
             ("tests/perf.rs", "desktop/kit.rs"),
         ];
+        // Each inclusion by a computed path allowed for one file, as a whole expression in the scan's stripped
+        // lower-case form: 04-preferences' generated notices (D13). Built by concatenation, as the needles are.
+        let expressions_allowed = [notices_inclusion()];
         let inclusions = inclusion_needles();
         let mut files = vec![manifest.clone(), root.join("build.rs")];
         for dir in ["crates", "src", "tests"] {
@@ -520,7 +523,7 @@ mod tests {
             if text.contains(feature.as_str()) && !feature_allowed.contains(f) {
                 found.push(format!("{rel}: {feature}"));
             }
-            found.extend(inclusions_off_list(&rel, &text, &inclusions, &includes_allowed));
+            found.extend(inclusions_off_lists(&rel, &text, &inclusions, &includes_allowed, &expressions_allowed));
         }
         assert!(found.is_empty(), "{found:#?}");
         // The one declaration of the writer's module, under the one cfg that keeps it out of every test build.
@@ -549,8 +552,20 @@ mod tests {
         out
     }
 
+    /// The one inclusion by a computed path that is allowed: 04-preferences' notices, generated into `OUT_DIR` by
+    /// `crates/ft-launcher-win/build.rs` (D13), in `app/pr9.rs`.
+    fn notices_inclusion() -> (&'static str, String) {
+        ("crates/ft-launcher-win/src/app/pr9.rs", ["include_str", "!(concat!(env!(\"out_dir\"),\"/notices.txt\"))"].concat())
+    }
+
     /// Each inclusion in `text` (the file at `rel`) whose literal is not on `allowed` for that file.
     fn inclusions_off_list(rel: &str, text: &str, needles: &[String], allowed: &[(&str, &str)]) -> Vec<String> {
+        inclusions_off_lists(rel, text, needles, allowed, &[])
+    }
+
+    /// As [`inclusions_off_list`]; and a non-literal is let through only when the file and the whole expression, from
+    /// the macro's name to its closing delimiter, match an entry of `expressions`.
+    fn inclusions_off_lists(rel: &str, text: &str, needles: &[String], allowed: &[(&str, &str)], expressions: &[(&str, String)]) -> Vec<String> {
         let mut found = Vec::new();
         let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
         for needle in needles {
@@ -560,7 +575,8 @@ mod tests {
                 from = start;
                 let literal = stripped[start..].strip_prefix('"').and_then(|r| r.split('"').next());
                 let ok = literal.is_some_and(|l| allowed.iter().any(|(file, lit)| rel.eq_ignore_ascii_case(file) && l == lit.to_lowercase()));
-                if !ok {
+                let whole = literal.is_none() && expressions.iter().any(|(file, e)| rel.eq_ignore_ascii_case(file) && stripped[start - needle.len()..].starts_with(e.as_str()));
+                if !ok && !whole {
                     found.push(format!("{rel}: {needle}{}", literal.map_or("<not a literal>".to_string(), |l| format!("{l:?}"))));
                 }
             }
@@ -612,6 +628,15 @@ mod tests {
         let path = format!("#[{} = \"other.rs\"]\nmod m;", "path");
         assert_eq!(inclusions_off_list("a/b.rs", &path, &needles, &allowed).len(), 1);
         assert!(inclusions_off_list("a/b.rs", "nothing included here", &needles, &allowed).is_empty());
+        // The one computed inclusion on the list: let through as that whole expression in its file only.
+        let (file, _) = notices_inclusion();
+        let listed = [notices_inclusion()];
+        let notices = format!("const N: &str = {}!(concat!(env!(\"OUT_DIR\"), \"/notices.txt\"));", "include_str");
+        assert!(inclusions_off_lists(file, &notices, &needles, &allowed, &listed).is_empty(), "{notices}");
+        assert_eq!(inclusions_off_lists("c/d.rs", &notices, &needles, &allowed, &listed).len(), 1, "another file: {notices}");
+        let other = notices.replace("notices.txt", "other.txt");
+        assert_eq!(inclusions_off_lists(file, &other, &needles, &allowed, &listed).len(), 1, "another file name: {other}");
+        assert_eq!(inclusions_off_list(file, &notices, &needles, &allowed).len(), 1, "with no expression listed: {notices}");
     }
 
     /// The declaration check: today's form passes; a wider cfg, a second declaration, an inline module and a missing

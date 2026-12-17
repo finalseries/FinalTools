@@ -296,6 +296,24 @@ impl History {
         Ok(())
     }
 
+    /// 04-preferences' REQ-429: how many items [`History::set_settings`] with `settings` would remove at `now`,
+    /// removing nothing. The count is the one `set_settings` takes, so the confirm step names what really goes.
+    pub fn would_remove(&self, settings: &ClipSettings, now: Time) -> usize {
+        self.removals(now, settings, None, &[]).len()
+    }
+
+    /// 04-preferences' REQ-429 and SAFE-404 in one step: [`History::set_settings`] at `now` only when it removes
+    /// nothing or exactly `agreed` items, the count the person confirmed; otherwise nothing changes and the count
+    /// at `now` comes back (`Ok(Err(n))`) to be asked again. Count and removal read the same `now`.
+    pub fn set_settings_if(&mut self, settings: ClipSettings, agreed: usize, now: Time, store: &mut impl Store) -> Result<Result<(), usize>, Refusal> {
+        settings.check().map_err(Refusal::OutOfRange)?;
+        let n = self.would_remove(&settings, now);
+        if n != 0 && n != agreed {
+            return Ok(Err(n));
+        }
+        self.set_settings(settings, now, store).map(Ok)
+    }
+
     /// REQ-243: a text item whose kept content the preview or a take found missing or damaged. It is removed
     /// as a delete removes it (REQ-290), whichever zone it is in (REQ-235); the removal is applied even when
     /// the store cannot record it, since the content is already lost. Any other kind is left as it is and

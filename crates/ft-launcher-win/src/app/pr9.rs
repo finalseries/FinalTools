@@ -1,0 +1,987 @@
+//! The hub of PR 9's pages (04-preferences' plan PR-10 and PR-11): 剪贴板历史 (REQ-428, REQ-429), 动作 (REQ-430),
+//! 数据 (REQ-431, REQ-432, REQ-437) and 关于 (REQ-436). Each edit is applied against the values the page showed,
+//! under the store's generation, as the 常规 page's ([`super::general_apply`]); anything that removes data is
+//! confirmed first in a dialog that defaults to 取消 (SAFE-404).
+//!
+//! It also holds two pieces of state: whether 详细日志 is on, which [`super::trace`] reads, and the record of the
+//! limits the clipboard engine runs with ([`cliphold`]), kept in `clipboard-hold.json`. The engine starts on the higher
+//! of the stored and the recorded limits; stored limits that would remove recorded items and reach the app by any path but the person's
+//! confirmed step (a reset, an outside edit, an edit made while it was not running) are held until the removal is
+//! confirmed (按当前设置整理历史, or an edit of a limit) or the stored limits remove nothing.
+
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+#[cfg(any(test, feature = "desktop-tests"))]
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(not(feature = "desktop-tests"))]
+use ft_actions_core::action::Outcome as ActionOutcome;
+use ft_actions_core::settings::ActionSettings;
+#[cfg(not(feature = "desktop-tests"))]
+use ft_actions_win::System as _;
+use ft_clip_core::history::Clear;
+use ft_clip_core::settings::ClipSettings;
+use ft_prefs_core::actionfields::{self, ActionsEdit};
+use ft_clip_win::engine::Engine;
+use ft_prefs_core::clipfields::ClipEdit;
+use ft_prefs_core::cliphold::{self, Arrival, Host, Limits, NotDone, Outcome, Record};
+use ft_prefs_core::diagnostics::{self, readout, ClipCounts, Counts, Facts, Monitor, Os};
+use ft_prefs_core::groups::{Group, Holder, Value};
+use ft_prefs_core::notice::Report;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::HFONT;
+
+use crate::settings::more::{self, AboutNow, ClipNow, Clearing, DataNow, Done, Folder, MoreHooks};
+use crate::storage::SaveRefusal;
+use crate::util::log;
+
+/// 详细日志 (REQ-437): whether [`super::trace`] writes.
+static VERBOSE: AtomicBool = AtomicBool::new(false);
+/// Test builds: the trace writes whatever 详细日志 says, unless a test asks it to follow the switch ([`start_log`]).
+static TRACE_ALWAYS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The record of the limits the engine runs with, as this run last set it ([`cliphold::Record`]).
+    static RECORD: Cell<Record> = const { Cell::new(Record::UNKNOWN) };
+    /// Inside a change of the 剪贴板历史 page or PR 10's apply: arrivals are reconciled once, at its end.
+    static IN_CHANGE: Cell<bool> = const { Cell::new(false) };
+    /// What [`hold_from`] read at start, for [`engine_view`]: the data folder, the record (`None`: not known) and
+    /// whether the clipboard settings were reset.
+    static READ: RefCell<Option<(PathBuf, Option<Record>, bool)>> = const { RefCell::new(None) };
+    /// The start [`engine_view`] worked out: for which stored settings, and what the engine starts on.
+    static START: Cell<Option<(ClipSettings, ClipSettings)>> = const { Cell::new(None) };
+}
+
+/// The log's file names, in the data folder ([`ft_win_common::util::open_log`]'s).
+const LOG: &str = "launcher.log";
+const LOG_KEPT: &str = "launcher.log.1";
+
+pub(super) mod text {
+    pub use crate::settings::more::text::{FILE_CHANGED, NOT_SAVED};
+    pub const NOT_READY: &str = "剪贴板历史还在启动，请稍后再试。";
+    pub const REMOVE_TITLE: &str = "移除剪贴板历史";
+    pub const REMOVE_OK: &str = "移除";
+    pub fn remove(n: usize) -> String {
+        format!("按新的设置，将移除 {n} 条剪贴板历史，移除后无法恢复。")
+    }
+    pub const UNKNOWN: &str = "剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。";
+    pub const ENGINE_REFUSED: &str = "剪贴板历史没有接受这项更改，设置保持原样。";
+    pub const BUSY: &str = "剪贴板历史一直在变化，这项更改没有进行，请稍后再试。";
+    pub const NOT_RECORDED: &str = "没能写入 clipboard-hold.json，这项更改没有进行，请稍后再试。";
+    pub const WAITING: &str = "新的设置已保存，但会移除历史的部分暂未生效：确认“按当前设置整理历史”后才会移除。";
+    pub fn held(n: usize) -> String {
+        format!("FinalTools：剪贴板历史的新设置会移除 {n} 条已有历史，暂未生效。到 设置 › 剪贴板历史 确认整理后才会移除。")
+    }
+    pub const DEFAULTS_TITLE: &str = "恢复默认搜索引擎";
+    pub const DEFAULTS: &str = "搜索引擎列表将恢复为默认的几项，你添加或修改过的搜索引擎都会删除。";
+    pub const DEFAULTS_OK: &str = "恢复默认";
+    pub const USAGE_TITLE: &str = "清空使用历史";
+    pub const USAGE: &str = "将清空最近区和学习记录。自添条目、别名、固定的条目和各项设置都会保留。";
+    pub const LOG_TITLE: &str = "清空日志";
+    pub const LOG: &str = "将清空日志文件 launcher.log，并删除较早的 launcher.log.1。设置和数据都不受影响。";
+    pub const CLEAR_OK: &str = "清空";
+    pub const USAGE_DONE: &str = "已清空使用历史。";
+    pub fn clipboard_done(n: usize) -> String {
+        format!("已移除 {n} 条剪贴板历史。")
+    }
+    pub const CLIPBOARD_NONE: &str = "剪贴板历史不可用，没有清空。";
+    pub const CLIPBOARD_FAILED: &str = "剪贴板历史没能清空，请重试。";
+    pub const LOG_DONE: &str = "已清空日志。";
+    pub const LOG_FAILED: &str = "日志没能全部清空，请稍后重试。";
+    pub const OPEN_FAILED: &str = "无法打开文件夹。";
+    pub const COPIED: &str = "已复制诊断信息。";
+    pub const COPY_FAILED: &str = "诊断信息没能复制，请重试。";
+    pub const LICENCE: &str = "MIT OR Apache-2.0";
+}
+
+/// The third-party notices `build.rs` wrote (D13).
+const NOTICES: &str = include_str!(concat!(env!("OUT_DIR"), "/notices.txt"));
+
+pub(super) fn verbose() -> bool {
+    VERBOSE.load(Ordering::Relaxed) || TRACE_ALWAYS.load(Ordering::Relaxed)
+}
+
+/// At start: 详细日志 as the preferences say. Test builds trace always, as before, unless `test-verbose-rule.txt` is
+/// in the data folder: then the trace follows the switch, as in a normal build.
+pub(super) fn start_log(data_dir: &Path, prefs_verbose: bool) {
+    VERBOSE.store(prefs_verbose, Ordering::Relaxed);
+    let always = cfg!(feature = "desktop-tests") && !data_dir.join("test-verbose-rule.txt").exists();
+    TRACE_ALWAYS.store(always, Ordering::Relaxed);
+}
+
+/// Preferences accepted from outside: 详细日志 follows, and the 数据 page shows it.
+pub(super) fn prefs_changed(verbose: bool) {
+    VERBOSE.store(verbose, Ordering::Relaxed);
+    more::refresh();
+}
+
+fn record_file(data_dir: &Path) -> PathBuf {
+    data_dir.join(cliphold::FILE)
+}
+
+/// The record `clipboard-hold.json` holds; `None` when it is missing, cannot be read or is not a valid record.
+fn read_record(data_dir: &Path) -> Option<Record> {
+    cliphold::decode(std::fs::read_to_string(record_file(data_dir)).ok().as_deref())
+}
+
+/// At start, before the engine: reads the record of the limits it ran with (not known: no file, unreadable, damaged,
+/// another format, out of range). [`engine_view`] works out the start from it.
+pub(super) fn hold_from(data_dir: &Path, report: &[(Holder, Report)]) {
+    let read = read_record(data_dir);
+    RECORD.with(|c| c.set(read.unwrap_or(Record::UNKNOWN)));
+    START.with(|c| c.set(None));
+    let reset = report.iter().any(|(h, r)| *h == Holder::Group(Group::Clipboard) && matches!(r, Report::Defaults(_)));
+    READ.with(|c| *c.borrow_mut() = Some((data_dir.to_path_buf(), read, reset)));
+}
+
+/// Whether a clipboard history may be there at this start (S2): only a folder verified absent (`try_exists` answering
+/// `Ok(false)`) is a first run; an error counts as a history. Test builds: a seed about to be written is a history.
+fn history_there(data_dir: &Path) -> bool {
+    let folder = !matches!(ft_clip_win::store::clipboard_dir(data_dir).try_exists(), Ok(false));
+    folder || (cfg!(feature = "desktop-tests") && data_dir.join("test-clip-seed.txt").exists())
+}
+
+/// The limits the engine runs with: the engine's, or the record's while it is not attached.
+fn applied() -> Limits {
+    super::with(|a| a.history.engine.clone()).flatten().map_or_else(|| RECORD.with(|c| c.get()).applied, |e| Limits::of(&e.settings()))
+}
+
+/// Whether the stored clipboard settings are held: lower than the applied limits in some bound.
+pub(super) fn held() -> bool {
+    super::with(|a| a.clip).is_some_and(|c| cliphold::held(&c, applied()))
+}
+
+/// The settings the engine starts on for stored settings `c` (R1, S2): on a first run (no history folder) `c`, whatever
+/// record survives; otherwise each limit at the higher of `c`'s and the record's, an unknown record the range maxima. Worked out once
+/// per start: the record is written first whenever it differs from the one read (a failed write is tried again at
+/// each reconcile, which reads the file again).
+pub(super) fn engine_view(c: ClipSettings) -> ClipSettings {
+    if let Some((_, s)) = START.with(|x| x.get()).filter(|(asked, _)| *asked == c) {
+        return s;
+    }
+    let Some((dir, read, reset)) = READ.with(|x| x.borrow().clone()) else {
+        return cliphold::start(c, None, true).0;
+    };
+    let history = history_there(&dir);
+    let (s, r) = cliphold::start(c, read, history);
+    RECORD.with(|x| x.set(r));
+    START.with(|x| x.set(Some((c, s))));
+    let l = r.applied;
+    log(&format!(
+        "clipboard history: starts on {} items, {} days, {} bytes of images ({}){}",
+        l.max_items,
+        l.retention_days,
+        l.image_total,
+        match (read, history) {
+            (_, false) => "no history yet: the stored limits",
+            (Some(_), true) => "the higher of the stored and the recorded limits",
+            (None, true) => "no record: the range maxima",
+        },
+        if reset { "; the settings were reset" } else { "" }
+    ));
+    if read != Some(r) {
+        let _ = write_record(&dir, r);
+    }
+    s
+}
+
+/// Writes the record; when that fails, removes the file (S1): an absent record reads as unknown, which starts on the
+/// range maxima over a history and asks before anything goes, so a failed write never leaves an older, lower record to
+/// be believed at the next start. Either way a failure is tried again at the next check.
+fn write_record(data_dir: &Path, r: Record) -> bool {
+    let file = record_file(data_dir);
+    let Err(e) = ft_win_common::files::write_replace(&file, &cliphold::encode(r)) else { return true };
+    match std::fs::remove_file(&file) {
+        Ok(()) => log(&format!("clipboard history: {} not written ({e}); removed, tried again at the next check", cliphold::FILE)),
+        Err(g) if g.kind() == std::io::ErrorKind::NotFound => log(&format!("clipboard history: {} not written ({e}); tried again at the next check", cliphold::FILE)),
+        Err(g) => log(&format!("clipboard history: {} neither written ({e}) nor removed ({g}); tried again at the next check", cliphold::FILE)),
+    }
+    false
+}
+
+/// The app as [`cliphold`]'s host, on `engine` (the attached one, or one being attached).
+struct App {
+    engine: Option<Arc<Engine>>,
+}
+
+impl App {
+    fn now() -> App {
+        App { engine: super::with(|a| a.history.engine.clone()).flatten() }
+    }
+}
+
+impl Host for App {
+    fn latest(&mut self) -> Option<(ClipSettings, u64)> {
+        // The generation first, then what was accepted up to it: a save under it cannot overwrite a later one.
+        let seen = super::with(|a| a.store.accepted(Group::Clipboard))?;
+        super::drain_mailboxes();
+        Some((super::with(|a| a.clip)?, seen))
+    }
+
+    fn running(&mut self) -> Option<ClipSettings> {
+        self.engine.as_ref().map(|e| e.settings())
+    }
+
+    fn count(&mut self, s: ClipSettings) -> Option<usize> {
+        let n = self.engine.as_ref()?.would_remove(s)?;
+        log(&format!("settings: the clipboard settings change would remove {n} items"));
+        Some(n)
+    }
+
+    fn ask(&mut self, n: usize) -> bool {
+        confirm(text::REMOVE_TITLE, &text::remove(n), text::REMOVE_OK)
+    }
+
+    fn apply_if(&mut self, s: ClipSettings, agreed: usize) -> Option<Result<(), usize>> {
+        match self.engine.as_ref()?.set_settings_if(s, agreed) {
+            Ok(r) => Some(r),
+            Err(r) => {
+                log(&format!("clipboard settings not applied: {r:?}"));
+                None
+            }
+        }
+    }
+
+    fn save(&mut self, s: ClipSettings, generation: u64) -> cliphold::Saved {
+        let Some(r) = super::with(|a| a.store.save_unless_accepted_since(Value::Clipboard(s), generation)) else { return cliphold::Saved::Refused };
+        match r {
+            Ok(()) => {
+                // The app takes it at once, as a hand edit's (the link brings the same value again later); the engine
+                // gets it from the change's reconcile, not from this arrival (IN_CHANGE).
+                super::history_settings_saved(s);
+                cliphold::Saved::Done
+            }
+            Err(SaveRefusal::Stale { .. }) => {
+                log("settings: clipboard.json changed under an edit; nothing written");
+                super::drain_mailboxes();
+                cliphold::Saved::Stale
+            }
+            Err(SaveRefusal::Refused(e)) => {
+                log(&format!("settings: clipboard.json not saved ({e:?})"));
+                cliphold::Saved::Refused
+            }
+        }
+    }
+
+    fn record(&self) -> Record {
+        RECORD.with(|c| c.get())
+    }
+
+    fn written(&self) -> bool {
+        data_dir().is_some_and(|d| read_record(&d) == Some(RECORD.with(|c| c.get())))
+    }
+
+    fn store_record(&mut self, r: Record) -> bool {
+        let before = RECORD.with(|c| c.replace(r));
+        if before.told != r.told {
+            match r.told {
+                Some(l) => log(&format!("clipboard history: held, {} items, {} days, {} bytes of images stored", l.max_items, l.retention_days, l.image_total)),
+                None => log("clipboard history: nothing held"),
+            }
+        }
+        data_dir().is_some_and(|d| write_record(&d, r))
+    }
+
+    fn tell(&mut self, n: usize) {
+        super::show_notice(&text::held(n));
+    }
+}
+
+/// T3 on `host` for the stored settings as they are, unless a change is under way (it reconciles at its end).
+fn reconcile_on(host: &mut App) -> Option<Arrival> {
+    if IN_CHANGE.with(|c| c.get()) {
+        return None;
+    }
+    let c = super::with(|a| a.clip)?;
+    let r = cliphold::reconcile(host, c, false);
+    match r {
+        Arrival::Refused => log("clipboard history: the engine refused the stored settings; it keeps what it runs on"),
+        Arrival::NotRecorded => log("clipboard history: a raise waits until the record can be written"),
+        _ => {}
+    }
+    Some(r)
+}
+
+fn reconcile() {
+    let _ = reconcile_on(&mut App::now());
+}
+
+/// Stored clipboard settings reached the app (an outside edit, a save of the history hotkey): reconciled (T3). The
+/// pages show the outcome.
+pub(super) fn arrive(_c: ClipSettings) {
+    reconcile();
+    more::refresh();
+}
+
+/// The started engine is being attached: reconciled at once, also when the stored settings give what it started on,
+/// so a record that differs is written and a hold shows (T3).
+pub(super) fn attached(engine: &Arc<Engine>, _started: ClipSettings) {
+    let _ = reconcile_on(&mut App { engine: Some(engine.clone()) });
+    // 数据 and 剪贴板历史 read the engine once it is the history's, after this message (G2-10).
+    crate::settings::post_more_refresh();
+}
+
+/// One change through [`cliphold::change`], with arrivals in between reconciled once at its end.
+fn change(edit: impl Fn(&ClipSettings) -> ClipSettings, base: ClipSettings, tidy: bool, host: &mut impl Host) -> Outcome {
+    IN_CHANGE.with(|c| c.set(true));
+    let out = cliphold::change(host, base, edit, tidy, None);
+    IN_CHANGE.with(|c| c.set(false));
+    out
+}
+
+/// What 04's PR 10 calls to apply clipboard settings the person agreed to elsewhere (an import, a restore of the
+/// defaults): `count` is the number of items its own confirm named. It goes through the engine's one step like a page
+/// edit: stored first, then applied through the engine's one step with `count`, then recorded in
+/// `clipboard-hold.json`. A count that moved is not applied and the earlier stored settings are put back:
+/// [`Agreed::Recount`] gives the new one to ask again with. On [`Agreed::Applied`] the settings are stored, in force
+/// and recorded, and nothing is held.
+#[allow(dead_code)] // PR 10's.
+pub(crate) fn apply_agreed(new: ClipSettings, count: usize) -> Agreed {
+    struct NoAsk {
+        app: App,
+        moved: Option<usize>,
+    }
+    impl Host for NoAsk {
+        fn latest(&mut self) -> Option<(ClipSettings, u64)> {
+            self.app.latest()
+        }
+        fn running(&mut self) -> Option<ClipSettings> {
+            self.app.running()
+        }
+        fn count(&mut self, s: ClipSettings) -> Option<usize> {
+            self.app.count(s)
+        }
+        fn ask(&mut self, n: usize) -> bool {
+            self.moved = Some(n);
+            false
+        }
+        fn apply_if(&mut self, s: ClipSettings, agreed: usize) -> Option<Result<(), usize>> {
+            self.app.apply_if(s, agreed)
+        }
+        fn save(&mut self, s: ClipSettings, generation: u64) -> cliphold::Saved {
+            self.app.save(s, generation)
+        }
+        fn record(&self) -> Record {
+            self.app.record()
+        }
+        fn written(&self) -> bool {
+            self.app.written()
+        }
+        fn store_record(&mut self, r: Record) -> bool {
+            self.app.store_record(r)
+        }
+        fn tell(&mut self, n: usize) {
+            self.app.tell(n)
+        }
+    }
+    let Some(base) = super::with(|a| a.clip) else { return Agreed::NotDone(text::NOT_SAVED) };
+    let mut host = NoAsk { app: App::now(), moved: None };
+    IN_CHANGE.with(|c| c.set(true));
+    let out = cliphold::change(&mut host, base, |_| new, false, Some(count));
+    IN_CHANGE.with(|c| c.set(false));
+    more::refresh();
+    match out {
+        Outcome::Applied(_) | Outcome::Same => Agreed::Applied,
+        Outcome::Cancelled => host.moved.map_or(Agreed::NotDone(text::BUSY), Agreed::Recount),
+        Outcome::Stale => Agreed::NotDone(text::FILE_CHANGED),
+        Outcome::NotDone(why) => Agreed::NotDone(not_done_text(why)),
+        Outcome::Waiting => Agreed::NotDone(text::WAITING),
+    }
+}
+
+/// How many items `new` would remove now, for PR 10's confirm; `None` when that cannot be had.
+#[allow(dead_code)] // PR 10's.
+pub(crate) fn removal_count(new: ClipSettings) -> Option<usize> {
+    App::now().count(new)
+}
+
+/// What came of [`apply_agreed`].
+#[allow(dead_code)] // PR 10's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Agreed {
+    Applied,
+    /// The count moved since the person agreed: ask again with this one.
+    Recount(usize),
+    NotDone(&'static str),
+}
+
+fn not_done_text(why: NotDone) -> &'static str {
+    match why {
+        NotDone::Unknown if super::with(|a| a.engine_start.is_some()).unwrap_or(false) => text::NOT_READY,
+        NotDone::Unknown => text::UNKNOWN,
+        NotDone::Refused => text::ENGINE_REFUSED,
+        NotDone::NotSaved => text::NOT_SAVED,
+        NotDone::Busy => text::BUSY,
+        NotDone::NotRecorded => text::NOT_RECORDED,
+    }
+}
+
+pub(super) fn install() {
+    more::install(MoreHooks {
+        clip_current,
+        clip_apply,
+        actions_current,
+        actions_apply,
+        data_current,
+        clear,
+        verbose: set_verbose,
+        open,
+        copy_diagnostics,
+        about,
+    });
+}
+
+/// The owner, DPI and font of a confirm: over the settings window.
+fn dialog_parts() -> (HWND, u32, HFONT) {
+    let owner = crate::settings::open_window().unwrap_or_else(|| super::handles().hwnd);
+    let (dpi, font) = super::with(|a| (a.font_dpi, a.font)).unwrap_or((96, HFONT::default()));
+    (owner, dpi, font)
+}
+
+/// A confirm that defaults to 取消; test builds say it is open in the state file while it is.
+fn confirm(title: &str, body: &str, ok: &str) -> bool {
+    let (owner, dpi, font) = dialog_parts();
+    #[cfg(feature = "desktop-tests")]
+    {
+        super::with(|a| a.dialog_open = Some(title.to_string()));
+        super::write_test_state();
+    }
+    let yes = crate::dialogs::ask_confirm(owner, title, body, ok, dpi, font);
+    #[cfg(feature = "desktop-tests")]
+    {
+        super::with(|a| a.dialog_open = None);
+        super::write_test_state();
+    }
+    log(&format!("settings: confirm 「{title}」 {}", if yes { "accepted" } else { "cancelled" }));
+    yes
+}
+
+enum Saved {
+    Done,
+    Stale,
+    Refused,
+}
+
+/// One save of `group` under generation `seen`, as [`super::general_apply`] saves: on a first Stale, the outside
+/// change is drained and the save tried once more if `still` holds over the values as they are then.
+fn save(group: Group, mut seen: u64, value: &Value, still: impl Fn(&super::App) -> bool) -> Saved {
+    for attempt in 0..2 {
+        let Some(r) = super::with(|a| a.store.save_unless_accepted_since(value.clone(), seen)) else { return Saved::Refused };
+        match r {
+            Ok(()) => return Saved::Done,
+            Err(SaveRefusal::Stale { now }) if attempt == 0 => {
+                log(&format!("settings: {} changed under an edit; tried again", group.file()));
+                seen = now;
+                super::drain_mailboxes();
+                if !super::with(|a| still(a)).unwrap_or(false) {
+                    return Saved::Stale;
+                }
+            }
+            Err(SaveRefusal::Stale { .. }) => {
+                super::drain_mailboxes();
+                return Saved::Stale;
+            }
+            Err(SaveRefusal::Refused(e)) => {
+                log(&format!("settings: {} not saved ({e:?})", group.file()));
+                return Saved::Refused;
+            }
+        }
+    }
+    Saved::Stale
+}
+
+// 剪贴板历史
+
+fn clip_current() -> Option<ClipNow> {
+    // T3 as the page opens or refreshes: a hold whose count fell to zero ends, a record not written is written.
+    reconcile();
+    let stored = super::with(|a| a.clip)?;
+    Some(ClipNow { stored, held: held() })
+}
+
+fn clip_apply(edit: ClipEdit, base: ClipSettings) -> Done<ClipNow> {
+    let out = change(|s| edit.apply(s), base, edit == ClipEdit::Tidy, &mut App::now());
+    let now = clip_current().unwrap_or(ClipNow { stored: base, held: held() });
+    match out {
+        Outcome::Applied(_) => Done::Applied(now),
+        Outcome::Same => Done::Same(now),
+        Outcome::Cancelled => Done::Cancelled(now),
+        Outcome::Stale => {
+            log("settings: a 剪贴板历史 edit was made on values that had changed; nothing written");
+            Done::Stale(now)
+        }
+        Outcome::NotDone(why) => Done::Refused { reason: not_done_text(why).to_string(), now },
+        Outcome::Waiting => Done::Refused { reason: text::WAITING.to_string(), now },
+    }
+}
+
+// 动作
+
+fn actions_current() -> Option<ActionSettings> {
+    super::with(|a| a.session.action_settings().clone())
+}
+
+fn actions_apply(edit: &ActionsEdit, base: &ActionSettings) -> Done<ActionSettings> {
+    let now = || actions_current().unwrap_or_else(|| base.clone());
+    let Some(seen) = super::with(|a| a.store.accepted(Group::Actions)) else {
+        return Done::Refused { reason: text::NOT_SAVED.to_string(), now: now() };
+    };
+    super::drain_mailboxes();
+    let Some(current) = actions_current() else { return Done::Refused { reason: text::NOT_SAVED.to_string(), now: now() } };
+    if current != *base {
+        log("settings: a 动作 edit was made on values that had changed; nothing written");
+        return Done::Stale(current);
+    }
+    let next = match actionfields::apply(&current, edit) {
+        Ok(n) => n,
+        // S3: the row the edit was built from is not at its index any more.
+        Err(actionfields::Refusal::Stale) => {
+            log("settings: a 动作 edit named a row that had changed; nothing written");
+            return Done::Stale(current);
+        }
+        Err(r) => return Done::Refused { reason: r.text(), now: current },
+    };
+    if next == current {
+        return Done::Same(current);
+    }
+    if *edit == ActionsEdit::DefaultEngines && !confirm(text::DEFAULTS_TITLE, text::DEFAULTS, text::DEFAULTS_OK) {
+        return Done::Cancelled(now());
+    }
+    let base = base.clone();
+    match save(Group::Actions, seen, &Value::Actions(next.clone()), move |a| *a.session.action_settings() == base) {
+        Saved::Done => {}
+        Saved::Stale => return Done::Stale(now()),
+        Saved::Refused => return Done::Refused { reason: text::NOT_SAVED.to_string(), now: now() },
+    }
+    super::apply_action_settings(next);
+    Done::Applied(now())
+}
+
+// 数据
+
+fn data_dir() -> Option<PathBuf> {
+    super::with(|a| a.store.dir().to_path_buf())
+}
+
+fn size_of(p: &Path) -> u64 {
+    std::fs::metadata(p).map_or(0, |m| m.len())
+}
+
+fn clip_readouts() -> Option<(ClipCounts, u64, u64)> {
+    let engine = super::with(|a| a.history.engine.clone()).flatten()?;
+    let r = engine.readouts()?;
+    Some((ClipCounts { total: r.total, text: r.text, image: r.image, files: r.files, pinned: r.pinned }, r.image_bytes, r.disk_bytes))
+}
+
+fn counts(clip: Option<ClipCounts>) -> Option<Counts> {
+    super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip))
+}
+
+fn data_current() -> DataNow {
+    // T3 as the page opens or refreshes.
+    reconcile();
+    let Some(dir) = data_dir() else { return DataNow::default() };
+    let clip = clip_readouts();
+    let c = counts(clip.map(|(k, _, _)| k)).unwrap_or_default();
+    let usage = super::with(|a| diagnostics::usage_bytes(a.session.user())).unwrap_or(0);
+    let files: u64 = Group::ALL.iter().map(|g| size_of(&dir.join(g.file()))).sum::<u64>()
+        + size_of(&dir.join(ft_launcher_core::persist::USER_DATA_FILE)).saturating_sub(usage);
+    let logs: Vec<PathBuf> = [LOG, LOG_KEPT].iter().map(|n| dir.join(n)).filter(|p| p.is_file()).collect();
+    let log_bytes: u64 = logs.iter().map(|p| size_of(p)).sum();
+    DataNow {
+        dir: dir.display().to_string(),
+        settings: readout::settings(&c, files),
+        usage: readout::usage(&c, usage),
+        clipboard: readout::clipboard(clip),
+        log: readout::log(logs.len(), log_bytes),
+        verbose: super::with(|a| a.prefs.verbose_log).unwrap_or(false),
+    }
+}
+
+/// Empties the log: `launcher.log` is cut to nothing through a handle of its own, and `launcher.log.1` goes. The
+/// log thread opened `launcher.log` to append, so its next line lands at the end of the emptied file.
+pub(super) fn clear_log(dir: &Path) -> std::io::Result<()> {
+    let log = dir.join(LOG);
+    if log.exists() {
+        std::fs::OpenOptions::new().write(true).open(&log)?.set_len(0)?;
+    }
+    match std::fs::remove_file(dir.join(LOG_KEPT)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn clear(what: Clearing) -> (String, bool) {
+    match what {
+        Clearing::Usage => {
+            if !confirm(text::USAGE_TITLE, text::USAGE, text::CLEAR_OK) {
+                return (String::new(), false);
+            }
+            // 01's REQ-58, as its window menu's 清空历史 does.
+            super::dispatch(super::Event::Command(super::Command::ClearHistory));
+            log("settings: usage history cleared");
+            (text::USAGE_DONE.to_string(), true)
+        }
+        Clearing::Clipboard => {
+            let Some(engine) = super::with(|a| a.history.engine.clone()).flatten() else {
+                return (text::CLIPBOARD_NONE.to_string(), false);
+            };
+            let (owner, dpi, font) = dialog_parts();
+            #[cfg(feature = "desktop-tests")]
+            {
+                super::with(|a| a.dialog_open = Some("清空剪贴板历史".to_string()));
+                super::write_test_state();
+            }
+            // 02's own dialog: pinned items stay unless 同时移除置顶项 is ticked.
+            let answer = crate::dialogs::ask_clear(owner, super::clear_question(None), dpi, font);
+            #[cfg(feature = "desktop-tests")]
+            {
+                super::with(|a| a.dialog_open = None);
+                super::write_test_state();
+            }
+            let Some(pinned_too) = answer else { return (String::new(), false) };
+            match engine.clear(Clear { kind: None, pinned_too }) {
+                Ok(n) => {
+                    log(&format!("settings: clipboard history cleared ({n} items, pinned too: {pinned_too})"));
+                    // T3 after a clear: a hold with nothing left to remove ends.
+                    reconcile();
+                    (text::clipboard_done(n), true)
+                }
+                Err(r) => {
+                    log(&format!("settings: clipboard history not cleared ({r:?})"));
+                    (text::CLIPBOARD_FAILED.to_string(), false)
+                }
+            }
+        }
+        Clearing::Log => {
+            if !confirm(text::LOG_TITLE, text::LOG, text::CLEAR_OK) {
+                return (String::new(), false);
+            }
+            let Some(dir) = data_dir() else { return (text::LOG_FAILED.to_string(), false) };
+            // What was waiting reaches the file first, so the clear takes it too.
+            crate::util::flush_log(std::time::Duration::from_secs(1));
+            match clear_log(&dir) {
+                Ok(()) => {
+                    log("settings: the log was cleared");
+                    (text::LOG_DONE.to_string(), true)
+                }
+                Err(e) => {
+                    log(&format!("settings: the log was not cleared ({e})"));
+                    (text::LOG_FAILED.to_string(), false)
+                }
+            }
+        }
+    }
+}
+
+/// 详细日志: saved in `preferences.json`; `None` when saved. Built on the preferences as accepted under the
+/// generation it is saved with; a stale save is built again on the newer ones once, as the 常规 page's (H4).
+fn set_verbose(on: bool) -> Option<String> {
+    let mut seen = super::with(|a| a.store.accepted(Group::Preferences))?;
+    super::drain_mailboxes();
+    for attempt in 0..2 {
+        let tried = super::with(|a| {
+            if a.prefs.verbose_log == on {
+                return None;
+            }
+            let mut p = a.prefs.clone();
+            p.verbose_log = on;
+            Some(a.store.save_unless_accepted_since(Value::Preferences(p.clone()), seen).map(|()| p))
+        })?;
+        let saved = tried?;
+        match saved {
+            Ok(p) => {
+                super::with(|a| a.prefs = p);
+                VERBOSE.store(on, Ordering::Relaxed);
+                log(&format!("log: 详细日志 {}", if on { "on" } else { "off" }));
+                return None;
+            }
+            Err(SaveRefusal::Stale { now }) if attempt == 0 => {
+                log("settings: preferences.json changed under 详细日志; merged again");
+                seen = now;
+                super::drain_mailboxes();
+            }
+            Err(SaveRefusal::Stale { .. }) => {
+                super::drain_mailboxes();
+                return Some(text::FILE_CHANGED.to_string());
+            }
+            Err(SaveRefusal::Refused(e)) => {
+                log(&format!("settings: preferences not saved ({e:?})"));
+                return Some(text::NOT_SAVED.to_string());
+            }
+        }
+    }
+    Some(text::FILE_CHANGED.to_string())
+}
+
+/// Test builds: what a seam was handed, a line in `desk-handed.txt` in the data folder; nothing opens and the
+/// clipboard is not written.
+#[cfg(feature = "desktop-tests")]
+fn hand(kind: &str, what: &str) -> bool {
+    let Some(dir) = data_dir() else { return false };
+    let line = format!("{kind}\t{}\n", what.replace('\\', "\\\\").replace('\n', "\\n"));
+    std::fs::OpenOptions::new().create(true).append(true).open(dir.join("desk-handed.txt")).and_then(|mut f| f.write_all(line.as_bytes())).is_ok()
+}
+
+fn open(_folder: Folder) -> String {
+    // The log is written in the data folder, so both buttons open it.
+    let Some(dir) = data_dir() else { return text::OPEN_FAILED.to_string() };
+    #[cfg(feature = "desktop-tests")]
+    let opened = hand("open", &dir.display().to_string());
+    #[cfg(not(feature = "desktop-tests"))]
+    let opened = super::with(|a| a.system.clone()).is_some_and(|s| s.open_folder(&dir) == ActionOutcome::Done);
+    if opened {
+        String::new()
+    } else {
+        log("settings: the data folder could not be opened");
+        text::OPEN_FAILED.to_string()
+    }
+}
+
+/// The running Windows version: the product version of `kernel32.dll`, which ships with Windows. VerQueryValueW's
+/// root block `\` gives the file's VS_FIXEDFILEINFO, whose dwProductVersionMS and dwProductVersionLS are "the binary
+/// version number of the product with which this file was distributed" (Microsoft Learn, VS_FIXEDFILEINFO). Unlike
+/// GetVersionEx, it does not depend on the program's manifest.
+fn os_version() -> Os {
+    use windows::core::w;
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+    let file = w!("kernel32.dll");
+    // SAFETY: the buffer is sized by the system's own answer, and the fixed info read stays inside it.
+    unsafe {
+        let n = GetFileVersionInfoSizeW(file, None);
+        if n == 0 {
+            return Os::default();
+        }
+        let mut buf = vec![0u8; n as usize];
+        if GetFileVersionInfoW(file, None, n, buf.as_mut_ptr().cast()).is_err() {
+            return Os::default();
+        }
+        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if !VerQueryValueW(buf.as_ptr().cast(), w!("\\"), &mut info, &mut len).as_bool()
+            || info.is_null()
+            || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+        {
+            return Os::default();
+        }
+        let f = &*(info as *const VS_FIXEDFILEINFO);
+        Os::new(f.dwProductVersionMS >> 16, f.dwProductVersionMS & 0xFFFF, f.dwProductVersionLS >> 16, f.dwProductVersionLS & 0xFFFF, "")
+    }
+}
+
+fn facts() -> Option<Facts> {
+    let clip = clip_readouts().map(|(k, _, _)| k);
+    let monitors = super::with(|a| {
+        a.monitors
+            .infos
+            .iter()
+            .map(|m| Monitor { width: m.bounds.right - m.bounds.left, height: m.bounds.bottom - m.bounds.top, dpi: m.dpi.0, primary: m.primary })
+            .collect::<Vec<_>>()
+    })?;
+    Some(Facts {
+        version: env!("CARGO_PKG_VERSION"),
+        os: os_version(),
+        monitors,
+        counts: counts(clip)?,
+        verbose_log: super::with(|a| a.prefs.verbose_log)?,
+    })
+}
+
+fn copy_diagnostics() -> String {
+    let Some(f) = facts() else { return text::COPY_FAILED.to_string() };
+    let body = diagnostics::text(&f);
+    #[cfg(feature = "desktop-tests")]
+    let copied = hand("copy", &body);
+    #[cfg(not(feature = "desktop-tests"))]
+    let copied = {
+        // 03's copy path (REQ-331): through 02's engine when it runs, so the copy is collected with the source
+        // FinalTools; a direct write only when it failed to start.
+        let parts = super::with(|a| (a.system.clone(), a.engine_slot.clone()));
+        parts.is_some_and(|(system, engine)| {
+            let run = crate::copy::ThisRun {
+                base: &*system,
+                engine: &engine,
+                deadline: std::time::Instant::now() + crate::copy::RUN_WITHIN,
+                started: crate::copy::SHOWINGS.load(Ordering::SeqCst),
+                seen: &|_| {},
+            };
+            run.copy_text(&body) == ActionOutcome::Done
+        })
+    };
+    log(&format!("settings: diagnostics {}", if copied { "copied" } else { "not copied" }));
+    if copied {
+        text::COPIED.to_string()
+    } else {
+        text::COPY_FAILED.to_string()
+    }
+}
+
+fn about() -> AboutNow {
+    AboutNow { version: env!("CARGO_PKG_VERSION"), licence: text::LICENCE, notices: NOTICES }
+}
+
+/// Test builds only: when `test-clip-seed.txt` in the data folder holds `n`, `n,days` or `n,days,text`, n text items
+/// (`seed-1` to `seed-n`, or `text-1` to `text-n` with a text, a second apart, the last a minute and `days` days ago)
+/// are put in the clipboard history's store before the engine opens it, as if copied from another program. No
+/// clipboard is written; the file is removed.
+#[cfg(feature = "desktop-tests")]
+pub(super) fn seed_history(data_dir: &Path, settings: ClipSettings) {
+    use ft_clip_core::capture::{Clipboard, Shape};
+    use ft_clip_core::content::{Content, TextBody, TextShape};
+    use ft_clip_core::model::{Kind, SourceId, Time};
+
+    struct Seed(TextBody);
+    impl Clipboard for Seed {
+        fn has(&self, _: &str) -> bool {
+            false
+        }
+        fn data(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn shape(&self) -> Shape {
+            Shape { file_paths: 0, bitmap: None, text: Some(TextShape::of(self.0.units())) }
+        }
+        fn read(&self, kind: Kind) -> Option<Content> {
+            (kind == Kind::Text).then(|| Content::Text(self.0.clone()))
+        }
+        fn source(&self) -> SourceId {
+            SourceId(1)
+        }
+    }
+
+    let file = data_dir.join("test-clip-seed.txt");
+    let Ok(text) = std::fs::read_to_string(&file) else { return };
+    let _ = std::fs::remove_file(&file);
+    // `n`, `n,days` or `n,days,text`: the items that many days older, named after the text.
+    let mut parts = text.trim().splitn(3, ',').map(str::trim);
+    let Some(Ok(n)) = parts.next().map(str::parse::<i64>) else { return };
+    let days = parts.next().and_then(|d| d.parse::<i64>().ok()).unwrap_or(0);
+    let name = parts.next().filter(|t| !t.is_empty()).unwrap_or("seed").to_string();
+    let mut opened = ft_clip_win::store::FileStore::open(&ft_clip_win::store::clipboard_dir(data_dir), settings);
+    let _ = opened.store.put_source(SourceId(1), "seed.exe");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    for i in 1..=n {
+        let text = TextBody::new(format!("{name}-{i}").encode_utf16().collect());
+        let at = Time(now - days * 24 * Time::HOUR - 60_000 - (n - i) * 1_000);
+        let _ = opened.history.collect(&Seed(text), at, &mut opened.store);
+    }
+    log(&format!("test: {n} clipboard items seeded, {days} days old"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ft-pr9-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn clearing_the_log_empties_it_and_removes_the_kept_file() {
+        let d = temp("log");
+        std::fs::write(d.join(LOG), "a line\n").unwrap();
+        std::fs::write(d.join(LOG_KEPT), "older\n").unwrap();
+        // A writer that appends, as the log thread does, keeps its handle across the clear.
+        let mut w = std::fs::OpenOptions::new().append(true).open(d.join(LOG)).unwrap();
+        clear_log(&d).unwrap();
+        assert_eq!(size_of(&d.join(LOG)), 0);
+        assert!(!d.join(LOG_KEPT).exists());
+        w.write_all(b"next\n").unwrap();
+        drop(w);
+        assert_eq!(std::fs::read_to_string(d.join(LOG)).unwrap(), "next\n", "the next line lands at the start");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn clearing_a_missing_log_is_fine() {
+        let d = temp("none");
+        clear_log(&d).unwrap();
+        assert!(!d.join(LOG).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn with_no_record_the_engine_starts_on_the_maxima_over_a_history_and_on_the_stored_limits_on_a_first_run() {
+        // On 66e0966 a missing file read as no hold and the engine started on the stored limits.
+        let d = temp("none-record");
+        let c = ClipSettings { max_items: 3, retention_days: 1, record: false, ..ClipSettings::default() };
+        // S2: no history store yet: the stored limits, and the record written with them, also over a record that
+        // survived from a run that stopped before the store was made.
+        hold_from(&d, &[]);
+        assert_eq!(engine_view(c), c);
+        assert_eq!(read_record(&d), Some(Record { applied: Limits::of(&c), told: None }));
+        assert!(write_record(&d, Record { applied: Limits::MAX, told: Some(Limits::of(&c)) }));
+        hold_from(&d, &[]);
+        assert_eq!(engine_view(c), c, "a surviving record does not count without the folder");
+        assert_eq!(read_record(&d), Some(Record { applied: Limits::of(&c), told: None }), "told cleared");
+        // A history and no record: the range maxima, written first.
+        std::fs::create_dir_all(ft_clip_win::store::clipboard_dir(&d)).unwrap();
+        for report in [vec![], vec![(Holder::Group(Group::Clipboard), Report::Defaults("clipboard.json.bad".into()))]] {
+            std::fs::remove_file(record_file(&d)).unwrap();
+            hold_from(&d, &report);
+            assert_eq!(engine_view(c), Limits::MAX.on(c));
+            assert_eq!(read_record(&d).map(|r| r.applied), Some(Limits::MAX));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_engine_starts_on_the_higher_of_the_stored_and_recorded_limits_and_a_damaged_record_on_the_maxima() {
+        let d = temp("record");
+        std::fs::create_dir_all(ft_clip_win::store::clipboard_dir(&d)).unwrap();
+        let r = Record { applied: Limits { max_items: 2000, retention_days: 3650, image_total: 1 << 30 }, told: None };
+        assert!(write_record(&d, r));
+        assert_eq!(read_record(&d), Some(r));
+        hold_from(&d, &[]);
+        let low = ClipSettings { retention_days: 90, ..ClipSettings::default() };
+        assert_eq!(engine_view(low).retention_days, 3650, "an offline lowering starts on what the engine ran on");
+        assert_eq!(engine_view(low).retention_days, 3650, "worked out once: the same start again");
+        assert_eq!(read_record(&d), Some(r), "the record already says so: not written again");
+        let high = ClipSettings { retention_days: 3650, max_items: 2000, ..ClipSettings::default() };
+        hold_from(&d, &[]);
+        assert_eq!(engine_view(high), high, "an unchanged start runs the stored settings (T5)");
+        // R1: a stored raise above an older, lower record starts on the stored value and is written first.
+        let old = Record { applied: Limits { max_items: 3, ..r.applied }, told: None };
+        assert!(write_record(&d, old));
+        let ten = ClipSettings { max_items: 10, ..high };
+        hold_from(&d, &[]);
+        assert_eq!(engine_view(ten).max_items, 10, "the higher of the two");
+        assert_eq!(read_record(&d).map(|r| r.applied.max_items), Some(10), "written before the engine starts");
+        for damaged in ["{damaged", r#"{"v":1,"held":{"max_items":5,"retention_days":5,"image_total":5}}"#] {
+            std::fs::write(record_file(&d), damaged).unwrap();
+            hold_from(&d, &[]);
+            assert_eq!(engine_view(low), Limits::MAX.on(low), "a damaged record never lowers anything");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_write_of_the_record_removes_it_and_the_next_start_takes_the_maxima() {
+        // S1: an older, lower record must not survive a failed write.
+        let d = temp("write-fails");
+        std::fs::create_dir_all(ft_clip_win::store::clipboard_dir(&d)).unwrap();
+        let old = Record { applied: Limits { max_items: 3, ..Limits::MAX }, told: None };
+        assert!(write_record(&d, old));
+        // The write goes through `clipboard-hold.json.tmp`; a folder there makes it fail.
+        let tmp = record_file(&d).with_extension("json.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!write_record(&d, Record { applied: Limits::MAX, told: None }));
+        assert!(!record_file(&d).exists(), "the older record is removed");
+        std::fs::remove_dir_all(&tmp).unwrap();
+        let ten = ClipSettings { max_items: 10, ..ClipSettings::default() };
+        hold_from(&d, &[]);
+        assert_eq!(engine_view(ten), Limits::MAX.on(ten), "unknown over a history: the maxima");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_notices_list_packages_and_hold_their_texts() {
+        assert!(NOTICES.starts_with("第三方组件许可声明"), "{}", &NOTICES[..NOTICES.len().min(200)]);
+        assert!(NOTICES.contains("windows "), "the windows crate is listed");
+    }
+}
