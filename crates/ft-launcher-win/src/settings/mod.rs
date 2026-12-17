@@ -1768,13 +1768,8 @@ fn destroy_now() {
 }
 
 /// The settings window, when it is open (PR 9's confirms are owned by it).
-pub fn window() -> Option<HWND> {
-    slot().map(|w| w.hwnd)
-}
-
-/// PR 9's pages: lays the page out again after a control showed or hid.
-fn relayout() {
-    layout_page();
+pub fn open_window() -> Option<HWND> {
+    window()
 }
 
 /// PR 9's pages: scrolls `ctls` into view.
