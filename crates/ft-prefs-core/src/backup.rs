@@ -527,6 +527,75 @@ pub fn hotkey_order(summon_now: Hotkey, history_now: Hotkey, summon_new: Hotkey,
     }
 }
 
+/// The startup entry as an import or a restore reaches it (J5a): the raw Run value and its approval twin, read
+/// together, written and removed. The approval value is never written (D6).
+pub trait StartupIo {
+    fn read(&self) -> Result<crate::startup::RawEntry, String>;
+    fn write(&self, command: &str) -> Result<(), String>;
+    fn remove(&self) -> Result<(), String>;
+}
+
+/// Why the startup entry an import or a restore asked for was not applied (J5b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupNotApplied {
+    /// The system switched the entry off: the 常规 page does not switch it on either (Q6 a).
+    Disabled,
+    /// Not read, not written, or not read back in the requested state.
+    Failed,
+}
+
+/// Applies the startup entry once for an import or a restore (J5a, D2), by the 常规 page's rule. On writes the entry
+/// for `this_exe` and is refused when the system switched the entry off; off removes the Run value, whichever program
+/// it names. The raw value, the executable it names and the approval are told apart: on is in place when an entry for
+/// this executable runs (no approval value, or an enabled one); off is in place when there is no Run value at all,
+/// whatever it holds. An entry already in place is left; applied means the requested state was read back. `this_exe`
+/// is `None` when the program's own path is unknown.
+pub fn apply_startup(io: &dyn StartupIo, this_exe: Option<&std::path::Path>, on: bool, log: &mut dyn FnMut(String)) -> Result<(), StartupNotApplied> {
+    use crate::startup::{classify, command_line, Approval, RawEntry};
+    let Some(exe) = this_exe else {
+        log("startup (import or restore): the program's own path is unknown; not applied".into());
+        return Err(StartupNotApplied::Failed);
+    };
+    let in_place = |raw: &RawEntry| {
+        if on {
+            matches!(classify(raw, exe).entry, Some(e) if e.matches_this && matches!(e.approval, Approval::Absent | Approval::Enabled))
+        } else {
+            raw.command.is_none()
+        }
+    };
+    let read = |what: &str, log: &mut dyn FnMut(String)| {
+        io.read().map_err(|e| {
+            log(format!("startup (import or restore): not read {what} ({e}); not applied"));
+            StartupNotApplied::Failed
+        })
+    };
+    let now = read("before", log)?;
+    if in_place(&now) {
+        return Ok(());
+    }
+    if on && matches!(classify(&now, exe).entry, Some(e) if e.approval == Approval::Disabled) {
+        log("startup (import or restore): switched off by the system; not switched on from here".into());
+        return Err(StartupNotApplied::Disabled);
+    }
+    let result = if on {
+        match command_line(exe) {
+            Ok(command) => io.write(&command),
+            Err(_) => Err("the program's path is too long".to_string()),
+        }
+    } else {
+        io.remove()
+    };
+    log(format!("startup (import or restore): {} -> {result:?}", if on { "write" } else { "remove" }));
+    result.map_err(|_| StartupNotApplied::Failed)?;
+    let back = read("back", log)?;
+    if in_place(&back) {
+        Ok(())
+    } else {
+        log("startup (import or restore): not read back in the requested state; not applied".into());
+        Err(StartupNotApplied::Failed)
+    }
+}
+
 /// The user-visible texts (REQ-433 to REQ-435, SAFE-404).
 pub mod text {
     use super::*;
@@ -1123,5 +1192,107 @@ mod tests {
         assert!(encode(&b).len() as u64 > SIZE_CAP);
         assert_eq!(export_text(&b), None, "not exported: the same program would refuse it");
         assert_eq!(export_text(&sample()), Some(encode(&sample())));
+    }
+
+    /// The startup entry in memory: reads can be made to fail from a given read on, and writes to be ignored.
+    struct FakeEntry {
+        raw: RefCell<crate::startup::RawEntry>,
+        reads: RefCell<u32>,
+        fail_reads_from: u32,
+        ignore_writes: bool,
+        written: RefCell<Vec<String>>,
+    }
+
+    impl FakeEntry {
+        fn holding(command: Option<&str>, approved: Option<u8>) -> FakeEntry {
+            let approved = approved.map(|tag| {
+                let mut b = vec![0u8; crate::startup::APPROVAL_LEN];
+                b[0] = tag;
+                b
+            });
+            FakeEntry {
+                raw: RefCell::new(crate::startup::RawEntry { command: command.map(str::to_string), approved }),
+                reads: RefCell::new(0),
+                fail_reads_from: u32::MAX,
+                ignore_writes: false,
+                written: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl StartupIo for FakeEntry {
+        fn read(&self) -> Result<crate::startup::RawEntry, String> {
+            *self.reads.borrow_mut() += 1;
+            if *self.reads.borrow() >= self.fail_reads_from {
+                return Err("read failed".into());
+            }
+            Ok(self.raw.borrow().clone())
+        }
+        fn write(&self, command: &str) -> Result<(), String> {
+            self.written.borrow_mut().push(format!("write {command}"));
+            if !self.ignore_writes {
+                self.raw.borrow_mut().command = Some(command.to_string());
+            }
+            Ok(())
+        }
+        fn remove(&self) -> Result<(), String> {
+            self.written.borrow_mut().push("remove".into());
+            if !self.ignore_writes {
+                self.raw.borrow_mut().command = None;
+            }
+            Ok(())
+        }
+    }
+
+    /// J5a by the 常规 page's rule, the raw value told apart from what it names (review 3, G2 1): off removes a
+    /// present value even when it names no executable; a system-disabled entry is not switched on; another program's
+    /// entry is replaced for this one; an entry in place is left; success is read back, and a failed or ignored write
+    /// or a failed read back is not applied.
+    #[test]
+    fn the_startup_entry_by_the_general_pages_rule() {
+        use crate::startup::{DISABLED_TAG, ENABLED_TAG};
+        let exe = std::path::Path::new(r"C:\FT\finaltools.exe");
+        let ours = r#""C:\FT\finaltools.exe" --autostart"#;
+        let other = r#""D:\Old\finaltools.exe" --autostart"#;
+        let apply = |f: &FakeEntry, on: bool| apply_startup(f, Some(exe), on, &mut |_| {});
+        // Off, a present value naming nothing: removed, and absence read back.
+        let f = FakeEntry::holding(Some(""), None);
+        assert_eq!(apply(&f, false), Ok(()));
+        assert_eq!((f.written.borrow().clone(), f.raw.borrow().command.clone()), (vec!["remove".to_string()], None));
+        // Off, a disabled entry of another program: removed.
+        let f = FakeEntry::holding(Some(other), Some(DISABLED_TAG));
+        assert_eq!(apply(&f, false), Ok(()));
+        assert_eq!(f.raw.borrow().command, None);
+        // Off, nothing there: nothing written.
+        let f = FakeEntry::holding(None, None);
+        assert_eq!(apply(&f, false), Ok(()));
+        assert!(f.written.borrow().is_empty());
+        // On, switched off by the system: refused, nothing written.
+        let f = FakeEntry::holding(Some(ours), Some(DISABLED_TAG));
+        assert_eq!(apply(&f, true), Err(StartupNotApplied::Disabled));
+        assert!(f.written.borrow().is_empty());
+        // On, another program's enabled entry: written for this one.
+        let f = FakeEntry::holding(Some(other), Some(ENABLED_TAG));
+        assert_eq!(apply(&f, true), Ok(()));
+        assert_eq!(f.raw.borrow().command.as_deref(), Some(ours));
+        // On, in place already: nothing written.
+        let f = FakeEntry::holding(Some(ours), None);
+        assert_eq!(apply(&f, true), Ok(()));
+        assert!(f.written.borrow().is_empty());
+        // On, approval bytes off the rule: written, but not confirmed.
+        let f = FakeEntry::holding(Some(ours), Some(0x07));
+        assert_eq!(apply(&f, true), Err(StartupNotApplied::Failed));
+        // A write the system takes but does not keep, and a read back that fails: not applied.
+        let mut f = FakeEntry::holding(None, None);
+        f.ignore_writes = true;
+        assert_eq!(apply(&f, true), Err(StartupNotApplied::Failed));
+        let mut f = FakeEntry::holding(Some(""), None);
+        f.fail_reads_from = 2;
+        assert_eq!(apply(&f, false), Err(StartupNotApplied::Failed));
+        assert_eq!(f.written.borrow().clone(), vec!["remove".to_string()]);
+        // The program's own path unknown: nothing read or written.
+        let f = FakeEntry::holding(None, None);
+        assert_eq!(apply_startup(&f, None, true, &mut |_| {}), Err(StartupNotApplied::Failed));
+        assert_eq!((*f.reads.borrow(), f.written.borrow().len()), (0, 0));
     }
 }

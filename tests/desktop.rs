@@ -11034,6 +11034,28 @@ mod backup {
         l.quit();
     }
 
+    /// Review 3, G1 2: a start that finishes an import with a file to keep and a startup choice shows both in its
+    /// start notice, and the notice still holds both after the first message, whose drain of the mailboxes would
+    /// have placed a kept-file notice over it.
+    #[test]
+    fn a_keep_at_start_stays_with_the_startup_warning() {
+        let _one = serial();
+        let setup = Setup::new("keep-at-start");
+        setup.write_settings();
+        let keep = "clipboard.json.unreadable-7";
+        std::fs::write(setup.data.join("clipboard.json"), "{ unusable").unwrap();
+        std::fs::write(setup.data.join("clipboard.json.import-tmp"), Value::default_for(Group::Clipboard).encode()).unwrap();
+        std::fs::write(setup.data.join("import.pending"), format!(r#"{{"v":1,"files":[{{"name":"clipboard.json","keep":"{keep}"}}],"autostart":{{"on":true}}}}"#)).unwrap();
+        let l = setup.start_as_written();
+        let s = l.wait_notice("the start notice", "可能没有应用");
+        assert!(s.notice.as_deref().is_some_and(|n| n.contains(keep)), "{:?}", s.notice);
+        let s = l.state();
+        let n = s.notice.unwrap_or_default();
+        assert!(n.contains("可能没有应用") && n.contains(keep), "after the first drain: {n}");
+        assert!(!setup.data.join("import.pending").exists(), "closed once told");
+        l.quit();
+    }
+
     /// Findings 8 and 9 through the app: each item the import refuses (a repeated member, 「设置」 switched off, an
     /// alias on a named action, an alias on a content action, a blank alias) refuses with its reason, and no file
     /// and nothing in effect changes.

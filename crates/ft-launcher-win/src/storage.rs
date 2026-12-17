@@ -192,6 +192,9 @@ struct Files {
     journal: Journal,
     /// The journal found at start set the startup entry to this, which was not applied (J5c): the start notice says so.
     startup_untold: Option<bool>,
+    /// The files the journal finished at start moved to their keep names, as `(holder, keep name)`: the start notice
+    /// says so, once.
+    kept_at_start: Vec<(Holder, String)>,
 }
 
 impl Files {
@@ -203,6 +206,7 @@ impl Files {
             links: None,
             journal: Journal::Unchecked,
             startup_untold: None,
+            kept_at_start: Vec::new(),
         }
     }
 
@@ -588,8 +592,11 @@ fn ensure(dir: &Path, f: &mut Files, shared: &Shared) -> Journal {
     f.journal = match journal::recover(&mut disk, &mut |n| log(&format!("import journal: {n}"))) {
         Ok(Recovered::Nothing) => Journal::Clear,
         Ok(Recovered::Refused(why)) => {
-            log(&format!("import journal: a manifest that is not this program's is in the data folder ({why}); no import runs until it is gone"));
-            Journal::Clear
+            // J2, J4: it may stand for a committed run this build cannot finish; nothing of it is touched, and nothing
+            // is loaded or saved over the files it may name.
+            log(&format!("import journal: a manifest that is not of this build's form is in the data folder ({why}); left as it is, nothing is loaded or saved in this run"));
+            freeze(shared);
+            Journal::Pending
         }
         Ok(Recovered::Finished { files, kept, startup }) => {
             log(&format!("import journal: finished at start: {files:?}; kept {kept:?}; startup entry: {startup:?}"));
@@ -597,11 +604,9 @@ fn ensure(dir: &Path, f: &mut Files, shared: &Shared) -> Journal {
             if let journal::Startup::NotApplied(on) = startup {
                 f.startup_untold = Some(on);
             }
-            if let Ok(mut p) = shared.pending.lock() {
-                for (name, keep) in kept {
-                    p.keep(Kept { holder: holder_of(&name), name: keep, unread: false, saved: true });
-                }
-            }
+            // In the start notice with the startup warning, not as a kept-file announcement: the first drain of the
+            // mailboxes would place that alone, over the warning (review 3, G1 2).
+            f.kept_at_start.extend(kept.into_iter().map(|(name, keep)| (holder_of(&name), keep)));
             Journal::Clear
         }
         Err(e) => {
@@ -834,7 +839,7 @@ fn startup_of(outcome: Outcome) -> Startup {
 }
 
 fn cutoff(files: &Mutex<Files>) -> Start {
-    let f = lock(files);
+    let mut f = lock(files);
     #[cfg(test)]
     between();
     if let Some(l) = &f.links {
@@ -861,6 +866,7 @@ fn cutoff(files: &Mutex<Files>) -> Start {
     if let Some(on) = f.startup_untold {
         report.push((Holder::Group(Group::Preferences), Report::StartupNotApplied(on)));
     }
+    report.extend(std::mem::take(&mut f.kept_at_start).into_iter().map(|(h, name)| (h, Report::KeptByImport(name))));
     let [l, c, a, p] = &f.groups;
     Start {
         settings: launcher_of(l.start.clone()),
@@ -2796,14 +2802,31 @@ mod tests {
         /// [`crate::backup_disk::AFTER_CREATE`]: a run in the gate's folder pauses after its first temporary file.
         fn pause_after_one_temp(dir: &Path, name: &str) {
             let (m, cv) = &GATE;
-            let mut g = m.lock().unwrap();
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
             if g.dir.as_deref() != Some(dir) || g.paused || !name.ends_with(journal::TMP_SUFFIX) {
                 return;
             }
             g.paused = true;
             cv.notify_all();
-            while !g.resumed {
-                g = cv.wait(g).unwrap();
+            // Bounded: a test that never resumes it fails on its own deadline, and this run then goes on.
+            let end = Instant::now() + Duration::from_secs(60);
+            while !g.resumed && Instant::now() < end {
+                g = cv.wait_timeout(g, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+
+        /// Resumes a paused run and takes the hook away on every way out of the test, a failed assertion included.
+        struct Release;
+
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let (m, cv) = &GATE;
+                let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                g.resumed = true;
+                g.dir = None;
+                cv.notify_all();
+                drop(g);
+                *crate::backup_disk::AFTER_CREATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
 
@@ -2830,12 +2853,17 @@ mod tests {
             }
             *crate::backup_disk::AFTER_CREATE.lock().unwrap() = Some(pause_after_one_temp);
             std::thread::scope(|scope| {
+                // Dropped before the scope joins the run, whichever way this closure ends.
+                let release = Release;
                 let run = scope.spawn(|| owner.replace(Replacement { values: new_values(), user: Some(&UserData::default()), autostart: None, expect: Vec::new() }, &mut |_| true));
                 {
                     let (m, cv) = &GATE;
+                    let end = Instant::now() + Duration::from_secs(30);
                     let mut g = m.lock().unwrap();
                     while !g.paused {
-                        g = cv.wait(g).unwrap();
+                        assert!(!run.is_finished(), "the run ended without pausing");
+                        assert!(Instant::now() < end, "the run did not pause in time");
+                        g = cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
                     }
                 }
                 let paused = journal_and_data(&dir);
@@ -2844,16 +2872,10 @@ mod tests {
                 assert!(matches!(acquire(&dir, Handover::Silent), Acquired::HandedOver), "the second start hands over");
                 drop(second);
                 assert_eq!(journal_and_data(&dir), paused, "J3: the second start changed nothing");
-                {
-                    let (m, cv) = &GATE;
-                    m.lock().unwrap().resumed = true;
-                    cv.notify_all();
-                }
+                drop(release);
                 let c = run.join().unwrap();
                 assert!(c.as_ref().is_ok_and(|c| c.finished), "{c:?}");
             });
-            *crate::backup_disk::AFTER_CREATE.lock().unwrap() = None;
-            GATE.0.lock().unwrap().dir = None;
             for v in new_values() {
                 assert_eq!(groups::decode(v.group(), &std::fs::read_to_string(dir.join(v.group().file())).unwrap()).unwrap(), v, "the whole new set");
             }
@@ -3001,6 +3023,54 @@ mod tests {
                 drop(store);
                 let _ = std::fs::remove_dir_all(&dir);
             }
+        }
+
+        /// Review 3, G1 2: a start that finishes a journal with a file to keep and a startup choice reports both in
+        /// the one start notice; nothing waits in the kept-file queue for the first drain of the mailboxes to place
+        /// over it, and the report is taken once.
+        #[test]
+        fn a_keep_at_start_is_in_the_start_notice_with_the_startup_warning() {
+            let dir = start_folder("keep-at-start");
+            let keep = journal::keep_name_for("clipboard.json", 7, 0);
+            std::fs::write(dir.join("clipboard.json"), "{ unusable").unwrap();
+            std::fs::write(dir.join(journal::tmp("clipboard.json")), Value::Clipboard(ClipSettings { max_items: 30, ..ClipSettings::default() }).encode()).unwrap();
+            std::fs::write(dir.join(journal::MANIFEST), format!(r#"{{"v":1,"files":[{{"name":"clipboard.json","keep":"{keep}"}}],"autostart":{{"on":true}}}}"#)).unwrap();
+            let store = Store::open(&dir).unwrap();
+            load_all(&store);
+            assert_eq!(store.load_clip_settings().max_items, 30);
+            assert!(store.take_kept().is_empty(), "nothing for the first drain to place");
+            let start = store.cutoff();
+            assert_eq!(
+                start.report,
+                vec![(Holder::Group(Group::Preferences), Report::StartupNotApplied(true)), (Holder::Group(Group::Clipboard), Report::KeptByImport(keep.clone()))]
+            );
+            let text = ft_prefs_core::notice::report_notice(&start.report).unwrap();
+            assert!(text.contains("可能没有应用") && text.contains(&keep), "{text}");
+            // The first drain holds the notices and releases them with nothing new: the start notice stays.
+            assert_eq!(ft_prefs_core::notice::Held::new().release(&text, None), None);
+            assert!(store.cutoff().report.iter().all(|(_, r)| !matches!(r, Report::KeptByImport(_))), "taken once");
+            assert_eq!(std::fs::read_to_string(dir.join(&keep)).unwrap(), "{ unusable");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// J2, J4: a manifest not of this build's form (review 3's record, a file without its `keep`) is left byte for
+        /// byte, with the temporary file it would install; nothing is loaded or saved in this run.
+        #[test]
+        fn a_refused_manifest_freezes_and_changes_nothing() {
+            let dir = start_folder("refused");
+            std::fs::write(dir.join(journal::MANIFEST), r#"{"v":1,"files":[{"name":"settings.json"}],"autostart":null}"#).unwrap();
+            std::fs::write(dir.join(journal::tmp("settings.json")), Value::Launcher(launcher_9()).encode()).unwrap();
+            let on_disk = listing(&dir);
+            let store = Store::open(&dir).unwrap();
+            assert_eq!(store.load_settings(), Settings::default(), "not loaded over what it may name");
+            load_all(&store);
+            assert!(store.cutoff().report.iter().any(|(_, r)| *r == Report::ImportPending));
+            store.save_settings(&Settings { pinned_limit: 4, ..Settings::default() });
+            assert!(store.flush(Duration::from_secs(5)));
+            assert_eq!(listing(&dir), on_disk, "no byte changed");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// G1-1, save first: a committed journal waits (its launcher file already renamed, its clipboard rename

@@ -1499,57 +1499,30 @@ fn entry_on(s: &ft_prefs_core::startup::StartupState) -> bool {
     matches!(&s.entry, Some(e) if e.approval != ft_prefs_core::startup::Approval::Disabled)
 }
 
-/// Why the startup entry an import or a restore asked for was not applied (J5b).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StartupNotApplied {
-    /// The system switched the entry off: the 常规 page does not switch it on either (Q6 a).
-    Disabled,
-    /// Not read, not written, or not read back in the requested state.
-    Failed,
+/// The startup seam as an import or a restore reaches it (J5a): the raw values, unclassified.
+struct StartupSeam(&'static dyn StartupEntry);
+
+impl ft_prefs_core::backup::StartupIo for StartupSeam {
+    fn read(&self) -> Result<ft_prefs_core::startup::RawEntry, String> {
+        self.0.read().map_err(|e| format!("{e:?}"))
+    }
+    fn write(&self, command: &str) -> Result<(), String> {
+        self.0.write(command).map_err(|e| format!("{e:?}"))
+    }
+    fn remove(&self) -> Result<(), String> {
+        self.0.remove().map_err(|e| format!("{e:?}"))
+    }
 }
 
-/// Applies the startup entry once for an import or a restore (J5a, D2), by the 常规 page's rule: on writes the entry
-/// for this executable and is refused when the system switched the entry off; off removes the entry, whichever
-/// program it names. The raw entry, the executable it names and the approval are told apart: an entry already in the
-/// requested state is left, and applied means the requested state was read back (on: an entry for this executable
-/// that runs, with no approval value or an enabled one; off: no entry). The approval value is never written (D6).
-fn apply_startup(seam: Option<&'static dyn StartupEntry>, on: bool) -> Result<(), StartupNotApplied> {
-    use ft_prefs_core::startup::{Approval, StartupState};
-    let wanted = |s: &StartupState| match &s.entry {
-        Some(e) => on && e.matches_this && matches!(e.approval, Approval::Absent | Approval::Enabled),
-        None => !on,
+/// Applies the startup entry once for an import or a restore: [`ft_prefs_core::backup::apply_startup`] through the
+/// seam this build hands over; none is not applied.
+fn apply_startup(seam: Option<&'static dyn StartupEntry>, on: bool) -> Result<(), ft_prefs_core::backup::StartupNotApplied> {
+    let Some(seam) = seam else {
+        log("startup (import or restore): this build provides no startup entry; not applied");
+        return Err(ft_prefs_core::backup::StartupNotApplied::Failed);
     };
-    let read = |seam| {
-        read_startup(seam).map_err(|e| {
-            log(&format!("startup (import or restore): not read ({e:?}); not applied"));
-            StartupNotApplied::Failed
-        })
-    };
-    let now = read(seam)?;
-    if wanted(&now) {
-        return Ok(());
-    }
-    if on && matches!(&now.entry, Some(e) if e.approval == Approval::Disabled) {
-        log("startup (import or restore): switched off by the system; not switched on from here");
-        return Err(StartupNotApplied::Disabled);
-    }
-    let Some(entry) = seam else { return Err(StartupNotApplied::Failed) };
-    let result = if on {
-        match std::env::current_exe().map_err(|_| StartupError::Unavailable).and_then(|exe| ft_prefs_core::startup::command_line(&exe).map_err(|_| StartupError::Unavailable)) {
-            Ok(command) => entry.write(&command),
-            Err(e) => Err(e),
-        }
-    } else {
-        entry.remove()
-    };
-    log(&format!("startup (import or restore): {} -> {result:?}", if on { "write" } else { "remove" }));
-    result.map_err(|_| StartupNotApplied::Failed)?;
-    if wanted(&read(seam)?) {
-        Ok(())
-    } else {
-        log("startup (import or restore): written, but not read back in the requested state; not applied");
-        Err(StartupNotApplied::Failed)
-    }
+    let exe = std::env::current_exe().ok();
+    ft_prefs_core::backup::apply_startup(&StartupSeam(seam), exe.as_deref(), on, &mut |line| log(&line))
 }
 
 /// What a backup holds now (REQ-433): the values in effect, the startup entry as the 常规 page shows it (D2), and the
@@ -1692,7 +1665,7 @@ fn replace_settings(
         settings::general_changed(&now);
     }
     if let (Some(on), Some(false)) = (autostart, result.autostart) {
-        lines.push_str(&backup::text::autostart_not_applied(on, why == Some(StartupNotApplied::Disabled)));
+        lines.push_str(&backup::text::autostart_not_applied(on, why == Some(backup::StartupNotApplied::Disabled)));
     }
     Ok(lines)
 }

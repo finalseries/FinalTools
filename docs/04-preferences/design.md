@@ -613,8 +613,11 @@ overwritten.
   temporary and keep names, the manifest and the staging record. A manifest or staging record naming anything else,
   an absolute or parent path, a name twice, or of a form this build does not know, is refused, logged and left in
   place; nothing is deleted on its account, and no import runs while it is there. The manifest, the staging record,
-  each file entry and the startup entry must be JSON objects of the written form; a positional array or any other
-  form is refused the same way. A temporary file is removed only when a staging record names it; one that exists
+  each file entry and the startup entry must be JSON objects of exactly the written form: each file entry with its
+  `keep` (a name or `null`, never left out), the startup entry with only `on`, and a staging record complete as the
+  writer makes it (the temporary files of a nonempty set of the five files, in their order, then the manifest's). A
+  positional array, a member left out or added, or any other form is refused the same way; a refused manifest also
+  freezes the store as J2 says, since it may stand for a committed run. A temporary file is removed only when a staging record names it; one that exists
   already makes the run refuse before it creates anything. A staging record that is a strict beginning of one this
   build writes (a stop while it was being created) is removed alone; any other text that is not a whole record is
   refused and left.
@@ -629,7 +632,9 @@ overwritten.
     setting from the backup may not have been applied and where to check it. So an old startup choice is never
     applied over a later choice of the person.
   - The manifest is removed only after the notice that tells what became of the entry is placed, so a stop between
-    deciding and telling is told at the next start. A new import or restore starts only when no journal is there:
+    deciding and telling is told at the next start. A file a start's recovery kept under another name is named in
+    the same start notice, taken once, so no later notice (the first drain of the mailboxes) places over the
+    warning. A new import or restore starts only when no journal is there:
     one whose files are in place is told about first (that attempt changes nothing), and while one is unfinished
     the new operation is refused with the pending notice.
   - An export when the entry cannot be read, or in a build with no startup entry, is refused with its reason.

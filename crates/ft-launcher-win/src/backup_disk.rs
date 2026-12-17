@@ -239,4 +239,30 @@ mod tests {
         assert_eq!(names(&root), vec!["data", "report.json", "report.json.tmp"]);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Review 3, G2 1, through the fake the test builds use: a Run value that is present but names nothing is
+    /// removed by a restore's off, and its absence is read back; the 常规 page's own code is not involved.
+    #[test]
+    fn off_removes_a_present_value_that_names_nothing() {
+        use crate::startup::{FileEntry, RawEntry, StartupEntry, FAKE_FILE};
+        struct Seam(FileEntry);
+        impl ft_prefs_core::backup::StartupIo for Seam {
+            fn read(&self) -> Result<RawEntry, String> {
+                self.0.read().map_err(|e| format!("{e:?}"))
+            }
+            fn write(&self, command: &str) -> Result<(), String> {
+                self.0.write(command).map_err(|e| format!("{e:?}"))
+            }
+            fn remove(&self) -> Result<(), String> {
+                self.0.remove().map_err(|e| format!("{e:?}"))
+            }
+        }
+        let dir = temp_dir("startup-empty");
+        std::fs::write(dir.join(FAKE_FILE), ft_prefs_core::startup::encode_fake(&RawEntry { command: Some(String::new()), approved: None })).unwrap();
+        let seam = Seam(FileEntry::in_dir(&dir));
+        let exe = Path::new(r"C:\FT\finaltools.exe");
+        assert_eq!(ft_prefs_core::backup::apply_startup(&seam, Some(exe), false, &mut |_| {}), Ok(()));
+        assert_eq!(seam.0.read().unwrap().command, None, "absence read back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -22,6 +22,8 @@ pub enum Report {
     /// The import or restore finished at this start set the startup entry to this state, which a start never applies
     /// (J5c): the person sets it.
     StartupNotApplied(bool),
+    /// The import or restore finished at this start kept the holder's old file under this name before replacing it.
+    KeptByImport(String),
 }
 
 /// The start notice's sentence for [`Report::ImportPending`], once whatever the holders.
@@ -61,14 +63,14 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Defaults(name) => Some((h, name.as_str())),
-            Report::Recovered(_) | Report::ImportPending | Report::StartupNotApplied(_) => None,
+            Report::Recovered(_) | Report::ImportPending | Report::StartupNotApplied(_) | Report::KeptByImport(_) => None,
         })
         .collect();
     let recovered: Vec<(&Holder, &str)> = found
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Recovered(name) => Some((h, name.as_str())),
-            Report::Defaults(_) | Report::ImportPending | Report::StartupNotApplied(_) => None,
+            Report::Defaults(_) | Report::ImportPending | Report::StartupNotApplied(_) | Report::KeptByImport(_) => None,
         })
         .collect();
     let mut parts = Vec::new();
@@ -90,6 +92,11 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
     }
     if let Some(on) = found.iter().find_map(|(_, r)| if let Report::StartupNotApplied(on) = r { Some(*on) } else { None }) {
         parts.push(startup_not_applied(on));
+    }
+    let kept: Vec<(&Holder, &str)> = found.iter().filter_map(|(h, r)| if let Report::KeptByImport(name) = r { Some((h, name.as_str())) } else { None }).collect();
+    if !kept.is_empty() {
+        let names: Vec<&str> = kept.iter().map(|(_, n)| *n).collect();
+        parts.push(format!("FinalTools：上次导入备份或恢复默认设置时，{}的文件已改名保留为 {}，换上了导入或恢复的内容。", quoted(kept.iter().map(|(h, _)| *h)), names.join("、")));
     }
     if !recovered.is_empty() {
         let names: Vec<&str> = recovered.iter().map(|(_, n)| *n).collect();
