@@ -617,7 +617,92 @@ These were measured by the probe runs of 2026-12-17 (`pr6-probe-results.md` in t
   screens; 150 %; the tray menu really opened over a full-screen program; the pick menu looked at; K-412's and
   K-416's command-hotkey halves (after PR 8).
 
-## 9. Command hotkeys, the target picker and the confirm-only step (PR 8)
+## 9. The command overview, disabling, aliases and user items on the 指令 page (PR 7)
+
+PR 7 adds the sixth page, 指令 (after PR 6's 免打扰) (REQ-424 to REQ-427), and the disabled set's effect on 01's session. No crate, `windows`
+feature, hook or timer is added. One short-lived thread checks the paths before 移除全部失效项 removes anything.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The disabled filter | `ft-launcher-core/src/session.rs` | `Event::DisabledEntries` carries `preferences.json`'s 停用的条目 at start and at each change of the file, and refreshes only if the set changed. A disabled entry is in no result, no pinned and no recent area; a menu or row shown before the change opens nothing. Nothing of it is deleted, so enabling it shows it where it was (K-419). `Session::disabled(key)` answers for an entry and a named action alike (an action through 03's `actions.json`), for PR 8's command hotkeys. |
+| D4 | `ft-launcher-core/src/user.rs` | `check_alias`, `add_alias`, `set_aliases` and the new `rename_alias` compare aliases folded as REQ-41 folds a query: case, full-width letters and digits, white space at both ends. An alias added, renamed or set from now on is refused or dropped when it equals another alias of the same entry after folding; different entries may share one. Aliases already in a file are loaded as they are (8.2). `Command::RenameAlias` replaces an alias in its place. |
+| The model | `ft-prefs-core/src/commands.rs` | Pure. The rows (system entries, user items, the named actions this build runs, the content actions), the category filter and the search with 01's matcher over the names and aliases, what each row allows (设置 is never disabled, a content action is never pinned or aliased, only a user item is removed), a row's full details, the alias list with its owners, and every text of the page. |
+| The page | `ft-launcher-win/src/settings/commands.rs` | 查找 and the category list; the overview, an owner-drawn list of two lines a row; under it the selected row whole (名称, 类别 with its marks, 位置, 别名, 快捷键), wrapped; 固定 / 停用 / 移除 for the selected row, 添加文件… / 添加文件夹… / 移除全部失效项 for the list; the alias list with its field, 新增别名, 修改, 删除; one status line under each block. Files dropped on the page are added (`DragAcceptFiles` on the page host while the page shows). |
+| The picker | `ft-launcher-win/src/dialogs.rs` (`pick_files`, `collect_picked`) | 添加文件… takes several files at once: 01's file dialog with `FOS_ALLOWMULTISELECT`, read through `GetResults`. The original 01 picker (`pick_path`) and its launcher caller are unchanged; the 指令 page calls `pick_files` for 添加文件… and `pick_path` for 添加文件夹…, so folders stay one per pick. |
+| The hub | `app.rs` (`commands_apply`) | One edit of the page: pins, user items and aliases go to 01's session as its own commands; an entry's 停用 changes `preferences.json` and an action's changes `actions.json`, each under the store's generation as the other pages do; a removed user item leaves the disabled set too; the paths checked before 全部移除 go to 01's session as its own check does. The overview is read again after each edit and when the catalog, 01's user data or a settings file changes. |
+
+### 9.1 Choices and their reasons
+
+- **A filter, not a deletion.** REQ-425 says a disabled command is kept; the session leaves it out where it would show
+  and keeps the pin, its place, the aliases and the usage history, so enabling it again is exact.
+- **03's switch for actions.** A named or content action has one 停用 setting, `actions.json`'s `disabled`; the page
+  writes that one, so 03's own settings and the page cannot disagree.
+- **Confirm rows, not dialogs** (SAFE-404). 移除 and 移除全部失效项 open a row under the buttons with 取消 focused. No
+  nested message loop is entered, so the tray, 退出 and the hotkeys need nothing new, and a held Enter lands on 取消.
+- **全部移除 checks first.** 已失效 is 01's last check, which may be older than the row: a file can come back while the
+  row is open. So 全部移除 asks again whether each named path exists, on a thread of its own (a path on a share may
+  take long to answer, so a check on the UI thread at the click could not be bounded). The decision is pure
+  (`ft-prefs-core/src/bulk.rs`, `Bulk`) and holds three rules:
+  - **B1, only what was confirmed, only when surely absent.** The thread asks `Path::try_exists`; only `Ok(false)`
+    is absence. An error (access denied to a parent, a share that does not answer, a name the system refuses) for
+    any item removes nothing, and the status line counts the items that could not be checked. The items are removed
+    on the UI thread, right after the decision, and only the keys the row named; nothing is removed from the thread.
+  - **B2, one check, and any change cancels it.** At most one check is pending; 移除全部失效项 while one is pending
+    says so and opens no row. The page keeps a generation, bumped at every refresh that changes the user items, their
+    paths or their 已失效 marks (an add, a removal, the same path added again, a recovery). The check carries the
+    generation it started at; an answer that arrives at another generation removes nothing, and the row asks again
+    with the items failed now (or says none is). A current answer in which an item exists removes nothing either:
+    01's session takes the marks as it takes its own check, and the row asks again.
+  - **B3, the pending check always ends.** When its answer is taken, when the thread cannot start, when the thread
+    ends without an answer, and when the page goes (`dispose`). The answer goes into a channel and the thread posts a
+    wake to the page host (up to three tries, 50 ms apart); the page also takes a waiting answer at every refresh and
+    every click, so a wake that was lost is made up at the next one. A wake with nothing waiting leaves the pending
+    check alone.
+  Two fault seams exist only in test builds: one holds the thread after it has its answer, one loses its wake once;
+  the desktop tests use them to force the review's schedule and a failed post.
+- **The page lets go when it goes.** One function (`dispose`) drops the rows, the indexed names, the aliases, the
+  confirm row, a pending check and the matcher's scratch. It runs when the page is switched away and when the window
+  is destroyed (`WM_DESTROY`, before its children go), so a later refresh finds no page and sends nothing to a
+  control that is gone. The page is registered only after its first fill, so a layout during its making never places
+  the page before it.
+- **Wrapped text, measured.** A row's two lines can cut a long name or path, so the selected row is also shown whole
+  under the overview. A static control "left-aligns the text in the rectangle... Words that are longer than the width
+  of the control are truncated" (SS_LEFT), so a long path would lose its end. The page breaks such text itself: each
+  line ends after the last space, path separator or CJK character that fits (`GetTextExtentExPointW` in the label's
+  font), else after the last character that fits, never between the two halves of a surrogate pair and always at least one whole character, so every line makes progress; a line that cannot be measured (the call fails) is kept whole, as the label would show it. The breaking is pure (`ft-prefs-core/src/wrap.rs`) and tested. Lines are joined by CR-LF ("A carriage return-line feed
+  sequence also breaks the line", DT_WORDBREAK). Each wrapped label (the details, the status lines, the confirm
+  question) gets the height DrawTextW measures for that text ("DrawText returns the height of the formatted text but
+  does not draw the text", DT_CALCRECT), so a long name cannot push the warning out of its row.
+- **Several files at once, no buffer.** The multiple-selection buffer form (`dir\0file1\0file2\0\0`) belongs to
+  `GetOpenFileName`; 01's dialog is `IFileOpenDialog`, whose results are an `IShellItemArray`, read item by item, so
+  there is no buffer to split or to size. FOS_ALLOWMULTISELECT: "Enables the user to select multiple items in the
+  open dialog." "Note that when this flag is set, the IFileOpenDialog interface must be used to retrieve those
+  items." GetResults: "This method can be used whether the selection consists of a single item or multiple items."
+  "Show must return a success code for a result to be available to IFileOpenDialog::GetResults." Show's one listed
+  error is HRESULT_FROM_WIN32(ERROR_CANCELLED): "The user closed the window by cancelling the operation." GetCount:
+  "When this method returns, contains the number of items in the IShellItemArray." GetItemAt: "This function returns
+  E_FAIL if the requested index is out of bounds of the IShellItemArray." The collection (`collect_picked`) is tested
+  without a dialog: the count, an item without a readable path (left out and counted), an empty selection, a cancel,
+  the same path twice (taken once, by 01's path identity).
+- **Drops.** Of `iFile`: "If the value of this parameter is 0xFFFFFFFF, DragQueryFile returns a count of the files
+  dropped." Of the return value: "If the index value is between zero and the total number of dropped files, and the
+  lpszFile buffer address is NULL, the return value is the required size, in characters, of the buffer, not
+  including the terminating null character." (Microsoft Learn, DragQueryFileW.) DragAcceptFiles says only that a
+  window that calls it with TRUE "has identified itself as able to process the WM_DROPFILES message from File
+  Manager". Every path of one drop is one add, so its status counts them together.
+
+### 9.2 Limits
+
+- **Old files with two spellings of one alias.** Before D4, 01 accepted `Foo` and `ＦＯＯ` as two aliases of one entry.
+  A `userdata.json` written then is loaded as it is (01's loading and validation are sealed and unchanged): both
+  show in the alias list and in the row, both find the entry, and neither is merged. The user can delete either on
+  the page. A new alias equal to them after folding is refused, and a rename keeps the rule.
+- The Microsoft pages do not say whether a drop on a child control reaches the window that accepted files; a real
+  drag and a real multiple pick are the owner's hand checks, and the desktop tests add through the page's script seam.
+- The 绑定快捷键 button of REQ-425 comes with PR 8; this page shows the bound hotkeys.
+- A usage change made in the input window while the page shows is seen at the page's next refresh.
+
+## 10. Command hotkeys, the target picker and the confirm-only step (PR 8)
 
 PR 8 adds 指令快捷键 (REQ-417 to REQ-419) with D8 and the owner's D11 ruling. No crate or `windows` feature is added,
 and there is no hook, thread or timer.
@@ -630,7 +715,7 @@ and there is no hook, thread or timer.
 | The press | `app.rs` (`on_hotkey`, `command_press`) | After the colour-dialog veto, the table's check and PR 6's guard, a command row's press reads the foreground (the origin, none when it is ours) and the pointer's monitor at the press, then dispatches the event. |
 | The page | `settings/command_hotkeys.rs`, `settings/hotkeys.rs`, `settings/mod.rs` | Under the two slots: the list (`{快捷键}　{目标}` and 目标已失效, 已停用 or 不可用), 新增…, 更改目标, 删除, one recording field (PR 5's field and recorder) with its line, 查找指令 with its matches (01's own search, entries and named actions, never a content action), and a status line. |
 
-### 9.1 Choices and their reasons
+### 10.1 Choices and their reasons
 
 - **Rows of the one table, not a second registrar.** SAFE-402's order (register, save, release) and REQ-416's refusals
   then hold for command rows with no copy, and PR 6's guard yields and returns them as any row.
@@ -646,7 +731,7 @@ and there is no hook, thread or timer.
 - **A row's target is kept by key.** A target that goes (uninstalled, removed, disabled) leaves the row registered and
   marked; when it comes back the same row works with no new binding (REQ-419).
 
-### 9.2 Limits
+### 10.2 Limits
 
 - A row unavailable at start has no notice of its own (REQ-416 ③ asks only for the summon's and history's); its line on
   the page says it.
