@@ -20,6 +20,8 @@ pub enum Named {
     ClipboardHistory,
     Screenshot,
     ColorPicker,
+    /// 04-preferences' 加入不呼出名单 (its REQ-422): the origin window's program goes on the do-not-summon list.
+    NoSummonAdd,
     /// 04-preferences' 退出 (its REQ-407): the one close path of the program.
     Quit,
     /// 04-preferences' 设置 (its REQ-401 way 1): opens the settings window. Never switched off (its SAFE-401).
@@ -40,7 +42,7 @@ pub struct NamedRow {
 }
 
 /// In the order of [`Named`].
-pub static NAMED: [NamedRow; 12] = [
+pub static NAMED: [NamedRow; 13] = [
     NamedRow {
         action: Named::Lock,
         id: "lock",
@@ -103,6 +105,13 @@ pub static NAMED: [NamedRow; 12] = [
         id: "color-picker",
         display: "取色",
         names: &["取色", "屏幕取色", "Color Picker", "螢幕取色"],
+        confirm: false,
+    },
+    NamedRow {
+        action: Named::NoSummonAdd,
+        id: "no-summon-add",
+        display: "加入不呼出名单",
+        names: &["加入不呼出名单", "Add to Do-Not-Summon List", "加入不呼出名單"],
         confirm: false,
     },
     NamedRow { action: Named::Quit, id: "quit", display: "退出", names: &["退出", "退出 FinalTools", "Quit", "Exit"], confirm: false },
@@ -220,6 +229,7 @@ impl Named {
             | Named::ClipboardHistory
             | Named::Screenshot
             | Named::ColorPicker
+            | Named::NoSummonAdd
             | Named::Quit
             | Named::Settings => None,
         }

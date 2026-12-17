@@ -11,7 +11,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::Controls::BST_CHECKED;
@@ -187,6 +187,76 @@ pub fn pick_path(owner: HWND, folder: bool) -> Option<String> {
         let path = take_co_string(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?);
         (!path.is_empty()).then_some(path)
     }
+}
+
+/// The items a multiple pick gave, as the system dialog hands them out (04-preferences' REQ-426): how many, and each
+/// one's file system path. `None` when the system could not give it.
+pub trait PickedItems {
+    fn count(&self) -> Option<u32>;
+    fn path(&self, index: u32) -> Option<String>;
+}
+
+/// What a multiple pick gave: the paths, the first of each path identity only (as 01 adds a user item), and how
+/// many items had no readable path and were left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picked {
+    pub paths: Vec<String>,
+    pub unreadable: usize,
+}
+
+/// Collects the paths of a multiple pick; `None` (cancelled, or no results) is an empty pick. The dialog hands the
+/// items out one by one, so there is no buffer to split.
+pub fn collect_picked(items: Option<&dyn PickedItems>) -> Picked {
+    let mut out = Picked::default();
+    let Some(items) = items else { return out };
+    let Some(n) = items.count() else { return out };
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..n {
+        match items.path(i).filter(|p| !p.is_empty()) {
+            Some(p) => {
+                if seen.insert(ft_launcher_core::catalog::EntryKey::for_user_item(&p)) {
+                    out.paths.push(p);
+                }
+            }
+            None => out.unreadable += 1,
+        }
+    }
+    out
+}
+
+struct ShellItems(windows::Win32::UI::Shell::IShellItemArray);
+
+impl PickedItems for ShellItems {
+    fn count(&self) -> Option<u32> {
+        // SAFETY: a COM call on the array the dialog gave.
+        unsafe { self.0.GetCount() }.ok()
+    }
+
+    fn path(&self, index: u32) -> Option<String> {
+        // SAFETY: COM calls on the array the dialog gave; the string is freed by `take_co_string`.
+        unsafe {
+            let item = self.0.GetItemAt(index).ok()?;
+            Some(take_co_string(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?))
+        }
+    }
+}
+
+/// The system file dialog with several files allowed, owned by `owner` (04-preferences' 添加文件…); folders stay one
+/// per pick through [`pick_path`]. A cancel gives an empty pick.
+pub fn pick_files(owner: HWND) -> Picked {
+    let _modal = Modal::enter();
+    // SAFETY: COM calls on a dialog created here.
+    let results = unsafe {
+        (|| {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let o = d.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
+            d.SetOptions(o).ok()?;
+            let _ = d.SetTitle(w!("添加文件"));
+            d.Show(Some(owner)).ok()?;
+            d.GetResults().ok()
+        })()
+    };
+    collect_picked(results.map(ShellItems).as_ref().map(|r| r as &dyn PickedItems))
 }
 
 unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -979,4 +1049,56 @@ pub fn arm_pick(wp: usize) -> bool {
 #[cfg(feature = "desktop-tests")]
 pub fn picks() -> (u64, PickSeen) {
     PICKS.with(|p| p.get())
+}
+
+#[cfg(test)]
+mod pick_tests {
+    use super::{collect_picked, Picked, PickedItems};
+
+    /// A dialog's results played by a test: the count it reports, and each item's path or none.
+    struct Items(Option<u32>, Vec<Option<&'static str>>);
+
+    impl PickedItems for Items {
+        fn count(&self) -> Option<u32> {
+            self.0
+        }
+        fn path(&self, index: u32) -> Option<String> {
+            self.1.get(index as usize).copied().flatten().map(str::to_string)
+        }
+    }
+
+    fn picked(paths: &[&str], unreadable: usize) -> Picked {
+        Picked { paths: paths.iter().map(|p| p.to_string()).collect(), unreadable }
+    }
+
+    #[test]
+    fn every_item_counted_is_taken_in_order() {
+        let items = Items(Some(3), vec![Some(r"C:\a.txt"), Some(r"C:\b.txt"), Some(r"D:\c.txt")]);
+        assert_eq!(collect_picked(Some(&items)), picked(&[r"C:\a.txt", r"C:\b.txt", r"D:\c.txt"], 0));
+    }
+
+    #[test]
+    fn an_item_without_a_readable_path_is_left_out_and_counted() {
+        let items = Items(Some(3), vec![Some(r"C:\a.txt"), None, Some("")]);
+        assert_eq!(collect_picked(Some(&items)), picked(&[r"C:\a.txt"], 2));
+    }
+
+    #[test]
+    fn a_cancel_an_empty_selection_and_an_unknown_count_give_nothing() {
+        assert_eq!(collect_picked(None), Picked::default(), "a cancel");
+        assert_eq!(collect_picked(Some(&Items(Some(0), vec![]))), Picked::default(), "an empty selection");
+        assert_eq!(collect_picked(Some(&Items(None, vec![Some(r"C:\a.txt")]))), Picked::default(), "no count");
+    }
+
+    #[test]
+    fn the_same_path_twice_is_taken_once() {
+        let items = Items(Some(3), vec![Some(r"C:\Docs\a.txt"), Some(r"c:\docs\A.TXT"), Some(r"C:\Docs\b.txt")]);
+        assert_eq!(collect_picked(Some(&items)), picked(&[r"C:\Docs\a.txt", r"C:\Docs\b.txt"], 0));
+    }
+
+    #[test]
+    fn a_count_larger_than_the_items_given_counts_the_rest_as_unreadable() {
+        let items = Items(Some(2), vec![Some(r"C:\a.txt")]);
+        assert_eq!(collect_picked(Some(&items)), picked(&[r"C:\a.txt"], 1));
+    }
 }

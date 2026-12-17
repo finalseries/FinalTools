@@ -1,7 +1,7 @@
 //! The roll-forward journal that makes an import, or a restore, all or nothing (SAFE-405): after a failure, a power
 //! cut or the program being ended, the settings and command data are wholly the old or wholly the new.
 //!
-//! What must hold (design section 10, J1 to J5), within the fault model of section 10.1:
+//! What must hold (design section 12, J1 to J5), within the fault model of section 12.1:
 //! - **J1, all old or all new.** Before the commit point no original file is moved, renamed or changed. A file that
 //!   must be kept under another name is moved by a step the manifest records, after the commit.
 //! - **J2, committed means finished first.** A committed manifest is rolled forward before anything is loaded; a

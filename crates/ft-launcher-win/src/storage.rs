@@ -160,7 +160,7 @@ pub enum Startup {
     Pending,
 }
 
-/// The import journal in this run (design section 10, J2, J3).
+/// The import journal in this run (design section 12, J2, J3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Journal {
     /// Not looked at yet: it is, under the files lock, before the first load, save or replacement.

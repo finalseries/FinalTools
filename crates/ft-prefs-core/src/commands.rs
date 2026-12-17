@@ -102,6 +102,8 @@ pub enum Op {
     Disable,
     Alias,
     Remove,
+    /// 绑定快捷键 (REQ-425): a new command hotkey for the row, on 快捷键.
+    Bind,
 }
 
 impl Row {
@@ -132,6 +134,28 @@ impl Row {
         parts.join(text::JOIN)
     }
 
+    /// Everything the two lines may cut, whole, one field a line, for the details under the overview (REQ-424): the
+    /// name, the category with the marks that hold, the target, the aliases and the hotkeys, those it has.
+    pub fn details(&self) -> String {
+        let mut lines = vec![format!("{}{}", text::NAME, self.name)];
+        let marks: Vec<&str> =
+            [(self.pinned, text::PINNED), (self.disabled, text::DISABLED), (self.broken, text::BROKEN)].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
+        let mut category = format!("{}{}", text::CATEGORY, self.category.title());
+        if !marks.is_empty() {
+            category.push_str(text::JOIN);
+            category.push_str(&marks.join("、"));
+        }
+        lines.push(category);
+        lines.extend(self.location.iter().map(|l| format!("{}{l}", text::LOCATION)));
+        if !self.aliases.is_empty() {
+            lines.push(format!("{}{}", text::ALIASES, self.aliases.join("、")));
+        }
+        if !self.hotkeys.is_empty() {
+            lines.push(format!("{}{}", text::HOTKEYS, self.hotkeys.join("、")));
+        }
+        lines.join("\n")
+    }
+
     /// Whether the row allows `op`, and if not, the line that says why.
     pub fn allows(&self, op: Op) -> Result<(), &'static str> {
         match (op, &self.id) {
@@ -139,6 +163,9 @@ impl Row {
             (Op::Disable, CommandId::Named(Named::Settings)) => Err(text::NO_DISABLE_SETTINGS),
             (Op::Alias, CommandId::Named(_) | CommandId::Content(_)) => Err(text::NO_ALIAS),
             (Op::Remove, _) if self.category != Category::UserItem => Err(text::NO_REMOVE),
+            // REQ-425: anything but a content action can be a command hotkey's target; a disabled one too (REQ-419:
+            // its row is marked and a press says it is disabled).
+            (Op::Bind, CommandId::Content(_)) => Err(text::NO_BIND),
             _ => Ok(()),
         }
     }
@@ -259,10 +286,18 @@ pub struct AliasRow {
 }
 
 impl AliasRow {
+    /// `alias　→　owner`; an entry that is gone is named by the identity its key keeps (a path, or a source's own
+    /// id) and marked （已失效）; （条目读取中） only while the catalog is not read whole.
     pub fn line(&self) -> String {
-        let owner = self.owner.as_deref().unwrap_or(text::UNKNOWN_OWNER);
-        let lost = if self.lost { text::LOST } else { "" };
-        format!("{}　→　{owner}{lost}", self.alias)
+        match (&self.owner, self.lost) {
+            (Some(owner), _) => format!("{}　→　{owner}", self.alias),
+            (None, true) => {
+                let k = self.key.as_str();
+                let identity = k.split_once('|').map_or(k, |(_, rest)| rest);
+                format!("{}　→　{identity}{}", self.alias, text::LOST)
+            }
+            (None, false) => format!("{}　→　{}", self.alias, text::UNKNOWN_OWNER),
+        }
     }
 }
 
@@ -296,6 +331,8 @@ pub mod text {
     pub const PINNED: &str = "已固定";
     pub const DISABLED: &str = "已停用";
     pub const BROKEN: &str = "已失效";
+    pub const NAME: &str = "名称：";
+    pub const CATEGORY: &str = "类别：";
     pub const LOCATION: &str = "位置：";
     pub const ALIASES: &str = "别名：";
     pub const HOTKEYS: &str = "快捷键：";
@@ -313,6 +350,8 @@ pub mod text {
     pub const ADD_ALIAS: &str = "新增别名";
     pub const RENAME_ALIAS: &str = "修改";
     pub const DELETE_ALIAS: &str = "删除";
+    pub const BIND: &str = "绑定快捷键";
+    pub const NO_BIND: &str = "内容动作不能绑定快捷键。";
     pub const LOST: &str = "（已失效）";
     /// The entry of an alias while the catalog is still being read.
     pub const UNKNOWN_OWNER: &str = "（条目读取中）";
@@ -324,6 +363,19 @@ pub mod text {
     pub const PICK_ENTRY: &str = "请先在上方清单里选择一个条目。";
     pub const PICK_ALIAS: &str = "请先在别名清单里选择一个别名。";
     pub const NO_BROKEN: &str = "没有已失效的自添条目。";
+    /// While 全部移除 checks the items again before it removes them.
+    pub const CHECKING: &str = "正在确认这些条目是否仍然失效…";
+    /// The failed items are no longer the ones the confirm row named: it asks again with the new count.
+    pub const BROKEN_CHANGED: &str = "已失效的条目有变化，请重新确认。";
+    /// 移除全部失效项 while its last check is still pending. It does not promise that waiting helps: a check that
+    /// never returns stays pending until the page goes, so it says what lets the user try again.
+    pub const CHECK_PENDING: &str = "上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。";
+    /// The check could not start, or ended without an answer.
+    pub const CHECK_LOST: &str = "确认没有完成，未移除任何条目。";
+    /// A 移除 row whose item changed since it was shown: the click removed nothing and the row is shown again.
+    pub const ITEM_CHANGED: &str = "这个条目有变化，请重新确认。";
+    /// A check's answer came while another confirm row is open: nothing was removed, and that row stays.
+    pub const CHANGED_DURING_CHECK: &str = "确认期间自添条目有变化，未移除任何条目。";
     pub const ALIAS_EMPTY: &str = "别名不能为空。";
     pub const GONE: &str = "这个指令已经不在了。";
 
@@ -350,6 +402,16 @@ pub mod text {
 
     pub fn removed(n: usize) -> String {
         format!("已移除 {n} 个自添条目。")
+    }
+
+    /// Items the check could not say were gone: nothing is removed.
+    pub fn unknown_paths(n: usize) -> String {
+        format!("有 {n} 个条目无法确认是否仍然失效，未移除任何条目。")
+    }
+
+    /// Picked items the system gave no file system path for, left out.
+    pub fn unreadable(n: usize) -> String {
+        format!("{n} 个所选项目没有文件路径，未添加。")
     }
 
     pub fn alias_same(old: &str) -> String {
@@ -453,6 +515,8 @@ mod tests {
         let a = by_name(&rows, "Alpha");
         assert_eq!(a.line1(), "Alpha　系统条目　已固定　已停用");
         assert_eq!(a.line2(), r"位置：C:\Apps\Alpha.exe　·　别名：aa、bb　·　快捷键：vk75");
+        assert_eq!(a.details(), "名称：Alpha\n类别：系统条目　·　已固定、已停用\n位置：C:\\Apps\\Alpha.exe\n别名：aa、bb\n快捷键：vk75");
+        assert_eq!(by_name(&rows, "关机").details(), "名称：关机\n类别：命名动作　·　已停用");
         assert_eq!(by_name(&rows, "gone.txt").line1(), "gone.txt　自添条目　已失效");
         assert!(by_name(&rows, "关机").disabled);
         assert_eq!(by_name(&rows, "关机").line2(), "");
@@ -507,9 +571,10 @@ mod tests {
         w.user.add_alias(&alpha, "zz");
         w.user.add_alias(&EntryKey::new("lnk|gone"), "old");
         let rows = alias_rows(&w.set, &w.user, true);
-        assert_eq!(rows.iter().map(AliasRow::line).collect::<Vec<_>>(), ["zz　→　Alpha", "old　→　（条目读取中）（已失效）"]);
+        assert_eq!(rows.iter().map(AliasRow::line).collect::<Vec<_>>(), ["zz　→　Alpha", "old　→　gone（已失效）"]);
         let loading = alias_rows(&w.set, &w.user, false);
         assert!(!loading[1].lost, "not lost before the catalog is read whole");
+        assert_eq!(loading[1].line(), "old　→　（条目读取中）");
         assert_eq!(alias_refusal(&AliasError::Same("Web".into())), "与这个条目已有的别名「Web」相同。");
         assert_eq!(alias_refusal(&AliasError::Empty), "别名不能为空。");
     }
@@ -521,5 +586,25 @@ mod tests {
         assert_eq!(text::exists("a.txt"), "「a.txt」已经在自添条目里。");
         assert_eq!(text::confirm_remove_broken(3), "移除全部 3 个已失效的自添条目？它们的别名、固定与使用历史会一并删除。");
         assert_eq!(FILTERS.map(filter_title), ["全部", "系统条目", "自添条目", "命名动作", "内容动作"]);
+        assert_eq!(text::unreadable(2), "2 个所选项目没有文件路径，未添加。");
+        assert_eq!(text::unknown_paths(1), "有 1 个条目无法确认是否仍然失效，未移除任何条目。");
     }
+
+    /// REQ-425's 绑定快捷键: offered for entries, user items and named actions, a disabled one included; never for a
+    /// content action.
+    #[test]
+    fn every_command_but_a_content_action_can_be_bound() {
+        let mut w = World::new(&["Alpha"], &[r"C:\x.txt"], &[]);
+        w.prefs.disabled_entries = DisabledEntries::new([w.key_of("Alpha")]).unwrap();
+        let rows = w.rows();
+        assert!(by_name(&rows, "Alpha").disabled);
+        for r in &rows {
+            let expected = if r.category == Category::Content { Err(text::NO_BIND) } else { Ok(()) };
+            assert_eq!(r.allows(Op::Bind), expected, "{}", r.name);
+        }
+        assert!(rows.iter().any(|r| r.category == Category::Content), "a content action is listed");
+        assert!(rows.iter().any(|r| r.category == Category::Named), "a named action is listed");
+        assert_eq!((text::BIND, text::NO_BIND), ("绑定快捷键", "内容动作不能绑定快捷键。"));
+    }
+
 }

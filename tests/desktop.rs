@@ -5968,6 +5968,8 @@ mod preferences {
 
             /// `TestCommand::Page(PageId::Hotkeys)`.
             const PAGE_HOTKEYS: usize = 6 | (3 << 16);
+            /// `TestCommand::Page(PageId::Quiet)` (PR 6: the sixth page, after 指令).
+            const PAGE_QUIET: usize = 6 | (5 << 16);
             /// `TestCommand::Page(PageId::Appearance)`.
             const PAGE_APPEARANCE: usize = 6 | (2 << 16);
             /// `TestCommand::Page(PageId::General)`.
@@ -6632,13 +6634,15 @@ mod preferences {
                 press(VK_SHIFT);
                 let m = state(&l, &setup, "the modifiers-only line", |m| is(m, "settings_summon_reason", only));
                 assert!(need(&m, "settings_summon_window").ends_with(only), "{m:?}");
-                // R3: from the controls' own rectangles and the settings font (S2), the line shown, the longest line a row can
-                // show and the field's texts are not cut; then the page with the line is captured.
+                // R3: from the controls' own rectangles and the settings font (S2), the line shown, the longest lines a row can
+                // show (the Taken line, and PR 6's Lost line with the same key) and the field's texts are not cut; then the
+                // page with the line is captured.
                 let window: HWND = HWND(need(&m, "settings_hwnd").parse::<usize>().expect("a handle") as *mut _);
                 let (reason, field) = (control(window, 164), control(window, 162));
                 assert!(!reason.is_invalid() && !field.is_invalid(), "the summon's reason line and field are shown");
                 let longest = "Ctrl+Alt+Shift+Win+PrintScreen 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。";
-                for text in [only, longest] {
+                let lost = ft_launcher_win::settings::hotkeys::text::unavailable("Ctrl+Alt+Shift+Win+PrintScreen", ft_prefs_core::table::Why::Lost);
+                for text in [only, longest, lost.as_str()] {
                     let (_, h, w, room) = measured_in(reason, text, true);
                     println!("reason line {w} x {room} px: {text} takes {h} px");
                     assert!(h <= room, "the reason line holds {text:?}: {h} px in {room}");
@@ -6958,7 +6962,7 @@ mod preferences {
                 };
                 held(&state(&l, &setup, "before", |m| m.contains_key("hotkey_counts")), "before");
                 open_settings(&l, &setup);
-                for (page, title) in [(PAGE_GENERAL, "常规"), (PAGE_LAUNCHER, "输入窗"), (PAGE_APPEARANCE, "外观"), (PAGE_HOTKEYS, "快捷键")] {
+                for (page, title) in [(PAGE_GENERAL, "常规"), (PAGE_LAUNCHER, "输入窗"), (PAGE_APPEARANCE, "外观"), (PAGE_HOTKEYS, "快捷键"), (PAGE_QUIET, "免打扰")] {
                     assert_eq!(l.command(WM_TEST_SETTINGS, page), 1);
                     held(&state(&l, &setup, title, |m| is(m, "settings_page", title)), title);
                 }
@@ -7120,6 +7124,1882 @@ mod preferences {
                 press(VK_ESCAPE);
                 assert!(wait_until(WAIT, || own_prompt(&l).is_none()), "the alias prompt closed");
                 l.quit();
+            }
+
+            /// 04's PR 6 (pr6-sketch 12.2): 全屏免打扰, 不呼出名单, the guard over a full-screen or a listed program, the
+            /// 免打扰 page and 加入不呼出名单. The fixtures are copies of the probe under their own names, each with its own
+            /// log: a full-screen program (`ft-full.exe`, `ft-probe fullscreen`), a listed program (`ft-listed.exe`, an
+            /// editor) and an unlisted one (`ft-other.exe`, an editor). A press the guard hands to a program is observed
+            /// from both sides ([`goes_to`]): the fixture in front with its focus before the press, its log read over
+            /// the press's interval only, the launcher's state queried fresh after the fixture logged the key, `shows`
+            /// and `notices` unchanged. Every wait is bounded, on a line some code path writes; every read of a fixture's
+            /// log is inside a bounded wait for a successful read. Each test that reads a file after the launcher ends
+            /// ends it by `WM_CLOSE` and checks its exit status 0 ([`close_clean`]).
+            mod quiet_page {
+                use super::*;
+                use ft_launcher_win::app::WM_TEST_QUIET;
+                use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+                use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+                /// The probe's shape message (`ft-probe fullscreen` only): 0 framed, 1 full screen in place.
+                const WM_PROBE_SHAPE: u32 = WM_APP + 2;
+                /// The probe's give-the-foreground message, in every mode.
+                const WM_GIVE_FOREGROUND: u32 = WM_APP + 1;
+                const FRAMED: usize = 0;
+                const FULL: usize = 1;
+                /// The tray seam: a press, a select (a click is both), the context menu, 显示输入窗.
+                const TRAY_PRESS: usize = 2;
+                const TRAY_SELECT: usize = 3;
+                const TRAY_MENU: usize = 5;
+                const TRAY_SHOW_INPUT: usize = 10;
+                /// WM_TEST_QUIET's commands (app.rs, settings/mod.rs `test_quiet`): the switch, 移除, menu entry n by
+                /// index, the box focused, row n selected, the page shown, the pick button clicked (the real menu); and
+                /// the two fault seams.
+                const Q_SWITCH: usize = 1;
+                const Q_REMOVE: usize = 3;
+                const Q_MENU: usize = 4;
+                const Q_NAME: usize = 5;
+                const Q_SELECT: usize = 6;
+                const Q_PAGE: usize = 7;
+                const Q_PICK: usize = 8;
+                const Q_SAVE_REFUSED: usize = 0x100;
+                const Q_STALE_TWICE: usize = 0x101;
+                const LISTED: &str = "ft-listed.exe";
+                const OTHER: &str = "ft-other.exe";
+                const ACTION: &str = "加入不呼出名单";
+                const NO_WINDOW: &str = "无法加入不呼出名单：呼出输入窗之前没有其他程序的窗口在前台，或那个窗口已关闭。";
+                const UNSAVED: &str = "无法加入不呼出名单：设置没能保存。请稍后再试，或在设置的「免打扰」页加入。";
+                const MENU_LABELS: [&str; 4] = ["显示输入窗", "剪贴板历史", "设置", "退出"];
+                /// An observation interval with no event made by the test (K-413, F3).
+                const INTERVAL: Duration = Duration::from_secs(2);
+                /// Tries of an interval the foreground left (a disturbed interval is discarded, not judged).
+                const TRIES: usize = 3;
+
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum Kind {
+                    Full,
+                    Editor,
+                }
+
+                /// A copy of the probe under its own file name, logging to its own file; ended when dropped.
+                struct Fixture {
+                    child: ChildGuard,
+                    hwnd: HWND,
+                    log: PathBuf,
+                    kind: Kind,
+                    name: &'static str,
+                }
+
+                impl Fixture {
+                    fn start(setup: &Setup, name: &'static str, kind: Kind) -> Fixture {
+                        let exe = setup.root.dir("fixtures").join(name);
+                        probe_copy(&exe);
+                        let log = setup.root.0.join(format!("{name}.log"));
+                        let title = format!("{name} {}", std::process::id());
+                        let mut cmd = std::process::Command::new(&exe);
+                        match kind {
+                            Kind::Full => cmd.args(["fullscreen", &title]),
+                            Kind::Editor => cmd.args(["editor", &title, "620", "120"]),
+                        };
+                        cmd.env("FT_PROBE_LOG", &log);
+                        let child = ChildGuard::spawn(&mut cmd);
+                        let class = if kind == Kind::Full { "FtFull" } else { "FtProbe" };
+                        let mut hwnd = HWND::default();
+                        assert!(
+                            wait_until(WAIT, || {
+                                hwnd = find(class, &title).unwrap_or_default();
+                                !hwnd.is_invalid()
+                            }),
+                            "the {name} fixture's window"
+                        );
+                        let f = Fixture { child, hwnd, log, kind, name };
+                        // Its first line (`probe: full` or `probe: top`) is written before its window shows any input.
+                        f.wait_log(0, "the fixture's first log line", |t| t.contains("probe: "));
+                        f
+                    }
+
+                    fn full(setup: &Setup) -> Fixture {
+                        Fixture::start(setup, "ft-full.exe", Kind::Full)
+                    }
+
+                    fn listed(setup: &Setup) -> Fixture {
+                        Fixture::start(setup, LISTED, Kind::Editor)
+                    }
+
+                    fn other(setup: &Setup) -> Fixture {
+                        Fixture::start(setup, OTHER, Kind::Editor)
+                    }
+
+                    /// One read of the log; `None` when the read failed.
+                    fn read(&self) -> Option<String> {
+                        std::fs::read_to_string(&self.log).ok()
+                    }
+
+                    /// The log's length now, from a successful read (a bounded wait): the mark an interval starts at.
+                    fn mark(&self) -> usize {
+                        let mut n = None;
+                        assert!(
+                            wait_until(WAIT, || {
+                                n = self.read().map(|t| t.len());
+                                n.is_some()
+                            }),
+                            "the {} log could be read for a mark",
+                            self.name
+                        );
+                        n.unwrap_or(0)
+                    }
+
+                    /// The log written since `from`, from a successful read that reaches the mark (a bounded wait).
+                    fn tail(&self, from: usize) -> String {
+                        let mut text = None;
+                        assert!(
+                            wait_until(WAIT, || {
+                                text = self.read().and_then(|t| t.get(from..).map(str::to_string));
+                                text.is_some()
+                            }),
+                            "the {} log could be read past its mark",
+                            self.name
+                        );
+                        text.unwrap_or_default()
+                    }
+
+                    /// Waits until the log since `from` meets `pred`; panics with what it holds then.
+                    fn wait_log(&self, from: usize, what: &str, pred: impl Fn(&str) -> bool) -> String {
+                        let mut text = String::new();
+                        let met = wait_until(WAIT, || match self.read().and_then(|t| t.get(from..).map(str::to_string)) {
+                            Some(t) => {
+                                text = t;
+                                pred(&text)
+                            }
+                            None => false,
+                        });
+                        assert!(met, "{what}: the {} log since the mark:\n{text}\n{}", self.name, desk_report());
+                        text
+                    }
+
+                    /// A key-down of `vk` in `text`: the full-screen window's `probe: key`, the editor box's key line.
+                    fn key_in(&self, text: &str, vk: u16) -> bool {
+                        match self.kind {
+                            Kind::Full => text.lines().any(|l| l.ends_with(&format!("probe: key {vk}"))),
+                            Kind::Editor => text.lines().any(|l| {
+                                l.contains(&format!("edit WM_KEYDOWN wparam {vk:#x} ")) || l.contains(&format!("edit WM_SYSKEYDOWN wparam {vk:#x} "))
+                            }),
+                        }
+                    }
+
+                    /// A loss of focus or activation in `text`.
+                    fn lost_focus_in(&self, text: &str) -> bool {
+                        match self.kind {
+                            Kind::Full => text.contains("probe: activate 0") || text.contains("probe: focus 0"),
+                            Kind::Editor => text.contains("edit WM_KILLFOCUS") || text.contains("top WM_ACTIVATE wparam 0x0 "),
+                        }
+                    }
+
+                    /// The fixture's own last focus line says it holds the focus (a failed read says no).
+                    fn has_focus(&self) -> bool {
+                        let Some(text) = self.read() else { return false };
+                        match self.kind {
+                            Kind::Full => text.lines().rev().find(|l| l.contains("probe: focus ")).is_some_and(|l| l.ends_with("probe: focus 1")),
+                            Kind::Editor => text
+                                .lines()
+                                .rev()
+                                .find(|l| l.contains("edit WM_SETFOCUS") || l.contains("edit WM_KILLFOCUS"))
+                                .is_some_and(|l| l.contains("edit WM_SETFOCUS")),
+                        }
+                    }
+
+                    /// The full-screen fixture in shape `n`, its own log line seen after a mark taken before the message.
+                    fn shape(&self, n: usize) {
+                        let from = self.mark();
+                        assert_eq!(send_to(self.hwnd, WM_PROBE_SHAPE, n), 1, "the fixture took shape {n}");
+                        self.wait_log(from, &format!("shape {n} logged"), |t| t.contains(&format!("probe: shape {n}")));
+                    }
+
+                    fn alive(&mut self) -> bool {
+                        // SAFETY: a plain query.
+                        matches!(self.child.0.try_wait(), Ok(None)) && unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
+                    }
+                }
+
+                /// `h` in front: the desk's editor clicked to the front, then asked to give `h` the foreground (the
+                /// probe's `WM_APP + 1`, which it may do while in front); confirmed by the kit's foreground read.
+                fn give(desk: &Desk, h: HWND) {
+                    if foreground() == h {
+                        return;
+                    }
+                    desk.focus_editor();
+                    if h != desk.editor {
+                        send_to(desk.editor, WM_GIVE_FOREGROUND, h.0 as usize);
+                    }
+                    assert!(wait_until(WAIT, || foreground() == h), "{} in front; {}", describe_window(h), desk_report());
+                }
+
+                /// The fixture in front with its focus, by [`give`].
+                fn front(desk: &Desk, f: &Fixture) {
+                    give(desk, f.hwnd);
+                    assert!(wait_until(WAIT, || f.has_focus()), "{} holds its focus; its log:\n{}", f.name, f.read().unwrap_or_default());
+                }
+
+                /// `preferences.json` with this `data`, written as the file's own JSON.
+                fn prefs_file(setup: &Setup, data: &str) {
+                    std::fs::write(setup.data.join(Group::Preferences.file()), format!(r#"{{"v":1,"data":{data}}}"#)).unwrap();
+                }
+
+                /// A file of the data folder: `None` when it is not there (an expected absence); any other read error
+                /// fails the test, so a failed read is never taken for an absent file.
+                fn data_file(setup: &Setup, name: &str) -> Option<Vec<u8>> {
+                    match std::fs::read(setup.data.join(name)) {
+                        Ok(b) => Some(b),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => panic!("{name} could not be read: {e}"),
+                    }
+                }
+
+                fn prefs_bytes(setup: &Setup) -> Option<Vec<u8>> {
+                    data_file(setup, Group::Preferences.file())
+                }
+
+                /// `preferences.json` decoded; a file that is there and does not decode fails the test.
+                fn saved_prefs(setup: &Setup) -> Option<ft_prefs_core::prefs::Prefs> {
+                    let bytes = prefs_bytes(setup)?;
+                    match decode(Group::Preferences, &String::from_utf8_lossy(&bytes)) {
+                        Ok(Value::Preferences(p)) => Some(p),
+                        other => panic!("preferences.json does not decode: {other:?}"),
+                    }
+                }
+
+                /// Whether the action is in the user-data file's record (read after a clean exit). An absent file is
+                /// an expected absence (nothing to save); a file that is there must decode.
+                fn learned(setup: &Setup) -> bool {
+                    let Some(bytes) = data_file(setup, ft_launcher_core::persist::USER_DATA_FILE) else { return false };
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    assert!(ft_launcher_core::persist::decode_user_data(&text).is_ok(), "the user-data file decodes: {text}");
+                    text.contains("no-summon-add")
+                }
+
+                /// The launcher ended by `WM_CLOSE` to its input window, its exit status 0: every queued save written.
+                fn close_clean(mut l: Launcher) {
+                    l.command(WM_CLOSE, 0);
+                    assert_eq!(l.wait_exit(Duration::from_secs(15)), Some(0), "the launcher exits 0 after WM_CLOSE");
+                }
+
+                fn count(m: &BTreeMap<String, String>, key: &str) -> u64 {
+                    need(m, key).parse().unwrap_or_else(|_| panic!("a count on the {key} line: {m:?}"))
+                }
+
+                /// Both rows (summon, history) in `status`.
+                fn rows(m: &BTreeMap<String, String>, status: &str) -> bool {
+                    ["summon", "history"].iter().all(|s| m.get(&format!("hotkey {s}")).is_some_and(|v| v.ends_with(&format!("\t{status}"))))
+                }
+
+                fn registered(m: &BTreeMap<String, String>) -> bool {
+                    ["summon", "history"].iter().all(|s| m.get(&format!("hotkey {s}")).is_some_and(|v| v.contains("\tregistered ")))
+                }
+
+                fn wait_rows(l: &Launcher, setup: &Setup, status: &str) -> BTreeMap<String, String> {
+                    state(l, setup, &format!("both rows {status}"), |m| rows(m, status))
+                }
+
+                fn wait_registered(l: &Launcher, setup: &Setup) -> BTreeMap<String, String> {
+                    state(l, setup, "both rows registered", registered)
+                }
+
+                /// One fresh, complete state (the query answered, the file read whole).
+                fn fresh(l: &Launcher, setup: &Setup) -> BTreeMap<String, String> {
+                    state(l, setup, "a fresh state", |_| true)
+                }
+
+                /// A state taken once the guard is idle: two fresh states 150 ms apart with the same `guard_runs`, so no
+                /// evaluation was queued at the first. The gap lets a posted evaluation run between the two queries.
+                fn settled(l: &Launcher, setup: &Setup) -> BTreeMap<String, String> {
+                    let mut last = fresh(l, setup);
+                    let ok = wait_until(WAIT, || {
+                        std::thread::sleep(Duration::from_millis(150));
+                        let next = fresh(l, setup);
+                        let same = count(&next, "guard_runs") == count(&last, "guard_runs");
+                        last = next;
+                        same
+                    });
+                    assert!(ok, "the guard settled: {last:?}");
+                    last
+                }
+
+                /// An observation interval, begun after the shape's acknowledgement: fresh states for up to `within`,
+                /// ended early once `done` holds; the foreground is read with each one. Returns the first state (taken
+                /// right after the acknowledgement), one more fresh state at the end, and `disturbed` when the
+                /// foreground was anything but `f` at any read.
+                fn observe(
+                    l: &Launcher,
+                    setup: &Setup,
+                    f: &Fixture,
+                    within: Duration,
+                    done: impl Fn(&BTreeMap<String, String>) -> bool,
+                ) -> (BTreeMap<String, String>, BTreeMap<String, String>, bool) {
+                    let start = Instant::now();
+                    let mut disturbed = foreground() != f.hwnd;
+                    let first = fresh(l, setup);
+                    disturbed |= foreground() != f.hwnd;
+                    let mut last = first.clone();
+                    while !done(&last) && start.elapsed() < within {
+                        std::thread::sleep(Duration::from_millis(25));
+                        last = fresh(l, setup);
+                        disturbed |= foreground() != f.hwnd;
+                    }
+                    let last = fresh(l, setup);
+                    disturbed |= foreground() != f.hwnd;
+                    (first, last, disturbed)
+                }
+
+                /// How an in-place interval ended, for rows that should go from `from` to `to` (the shape acknowledged
+                /// before `first`, `base` the settled state before the shape message).
+                enum InPlace {
+                    /// The rows reached `to` (an already completed transition included).
+                    Done,
+                    /// No evaluation ran from `base` to the end, and the rows stayed `from`: the named limit.
+                    NoTrigger,
+                    /// Only the transition interval (from `base` to `first`) saw a run, the rows unchanged: that run may
+                    /// have read the old shape, so the interval is retried.
+                    Ambiguous,
+                }
+
+                fn classify(
+                    base: &BTreeMap<String, String>,
+                    first: &BTreeMap<String, String>,
+                    last: &BTreeMap<String, String>,
+                    from: impl Fn(&BTreeMap<String, String>) -> bool,
+                    to: impl Fn(&BTreeMap<String, String>) -> bool,
+                ) -> InPlace {
+                    if to(last) {
+                        return InPlace::Done;
+                    }
+                    assert!(from(last), "the rows are in neither state after the shape: {last:?}");
+                    assert!(
+                        count(last, "guard_runs") == count(first, "guard_runs"),
+                        "an evaluation ran after the shape was acknowledged and left the rows unchanged: first {first:?}, last {last:?}"
+                    );
+                    if count(first, "guard_runs") > count(base, "guard_runs") {
+                        InPlace::Ambiguous
+                    } else {
+                        InPlace::NoTrigger
+                    }
+                }
+
+                /// A press of Ctrl+Alt+Shift+`vk` over `f` that the guard hands to `f`: `f` in front with its focus
+                /// before; its key line in its log over the press's interval; then a fresh state: nothing shown, `shows`
+                /// and `notices` unchanged; `f` still in front; the final tail, read whole, holds the key and no loss of
+                /// focus or activation.
+                fn goes_to(l: &Launcher, setup: &Setup, f: &Fixture, vk: u16) {
+                    assert_eq!(foreground(), f.hwnd, "{} in front before the press; {}", f.name, desk_report());
+                    assert!(wait_until(WAIT, || f.has_focus()), "{} holds its focus before the press", f.name);
+                    let before = state(l, setup, "the counts before the press", |m| m.contains_key("shows") && m.contains_key("notices"));
+                    let from = f.mark();
+                    hotkey_with(VIRTUAL_KEY(vk));
+                    f.wait_log(from, &format!("{} logged {}", f.name, name_of(vk)), |t| f.key_in(t, vk));
+                    let after = state(l, setup, "the state after the fixture logged the key", |m| m.contains_key("shows"));
+                    assert_eq!(need(&after, "visible"), "0", "nothing shown over {}", f.name);
+                    assert_eq!(count(&after, "shows"), count(&before, "shows"), "no showing over {}", f.name);
+                    assert_eq!(count(&after, "notices"), count(&before, "notices"), "no notice over {}", f.name);
+                    assert!(!l.shown(), "the input window stays hidden");
+                    assert_eq!(foreground(), f.hwnd, "{} still in front after the press; {}", f.name, desk_report());
+                    let text = f.tail(from);
+                    assert!(f.key_in(&text, vk), "the final tail holds the key:\n{text}");
+                    assert!(!f.lost_focus_in(&text), "{} kept its focus and activation over the press:\n{text}", f.name);
+                }
+
+                /// Ctrl+Alt+Shift+`vk` from the window in front summons: a new `shows` and `visible 1` together, the
+                /// input window in front; then Esc, and `visible 0`.
+                fn summon_shows(l: &Launcher, setup: &Setup, vk: u16) {
+                    let shows = count(&fresh(l, setup), "shows");
+                    hotkey_with(VIRTUAL_KEY(vk));
+                    state(l, setup, &format!("{} shows the input window", name_of(vk)), |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
+                    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Esc; {}", desk_report());
+                    press(VK_ESCAPE);
+                    state(l, setup, "hidden after Esc", |m| is(m, "visible", "0"));
+                    l.wait_hidden("hidden after Esc");
+                }
+
+                /// The input window shown after `shows` showings, in front, with `origin` as the window it came from
+                /// (`None`: no origin, `-`), from a fresh state.
+                fn shown_from(l: &Launcher, setup: &Setup, shows: u64, origin: Option<HWND>) {
+                    let want = origin.map_or("-".to_string(), |h| (h.0 as isize).to_string());
+                    state(l, setup, &format!("shown with origin {want}"), |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher") && is(m, "origin", &want));
+                    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front; {}", desk_report());
+                }
+
+                /// A second start: it hands over and exits 0.
+                fn second_start(setup: &Setup) {
+                    let mut second = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_finaltools")).arg("--data-dir").arg(&setup.data).arg("--no-packaged"));
+                    assert_eq!(second.wait_for(Duration::from_secs(15)), Some(0), "the second start hands over and exits");
+                }
+
+                fn tray_ready(l: &Launcher) {
+                    l.wait("the tray icon shown", |s| s.tray.as_ref().is_some_and(|t| t.shown));
+                }
+
+                /// A click on the tray icon by the seam: the press, then the select.
+                fn tray_click(l: &Launcher) {
+                    tray_ready(l);
+                    assert_eq!(l.tray(TRAY_PRESS), 1, "the tray's press");
+                    assert_eq!(l.tray(TRAY_SELECT), 1, "the tray's select");
+                }
+
+                /// The input window hidden by a tray click while it shows (the press marks it shown, the select hides).
+                fn hide_by_tray(l: &Launcher, setup: &Setup) {
+                    tray_click(l);
+                    state(l, setup, "hidden by the tray click", |m| is(m, "visible", "0"));
+                    l.wait_hidden("hidden by the tray click");
+                }
+
+                /// Types 加入不呼出名单 into the shown input window, checks the action is the selected first line, and
+                /// runs it by Enter.
+                fn run_action(l: &Launcher) {
+                    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before typing; {}", desk_report());
+                    let s = l.search(ACTION);
+                    assert_eq!(s.actions.first().map(|a| a.kind.as_str()), Some("no-summon-add"), "{ACTION} first: {:?}", s.actions);
+                    assert_eq!(s.pick, Some(("action".to_string(), 0)), "the action's line is selected");
+                    press(VK_RETURN);
+                    l.wait_hidden("the action hides the input window");
+                }
+
+                /// Waits for a notice placed after `before` notices whose text holds `text`.
+                fn notice_after(l: &Launcher, setup: &Setup, before: u64, text: &str) {
+                    state(l, setup, "a new notice", |m| count(m, "notices") > before);
+                    l.wait(&format!("the notice {text}"), |s| s.notice.as_deref().is_some_and(|n| n.contains(text)));
+                }
+
+                /// 免打扰 shown by the page command, the focus on its first control.
+                fn to_quiet(l: &Launcher, setup: &Setup) -> BTreeMap<String, String> {
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_PAGE), 1, "the page command reached the window");
+                    state(l, setup, "免打扰 shown with the focus on 全屏免打扰", |m| is(m, "settings_page", "免打扰") && is(m, "settings_focus", "fullscreen"))
+                }
+
+                /// The focus in 程序文件名 by the seam, then `text` typed and seen there.
+                fn type_into_box(l: &Launcher, setup: &Setup, text: &str) -> BTreeMap<String, String> {
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_NAME), 1, "the box focused");
+                    state(l, setup, "the focus in the box", |m| is(m, "settings_focus", "name"));
+                    type_text(text);
+                    state(l, setup, &format!("{text} in the box"), |m| is(m, "settings_quiet_edit", text))
+                }
+
+                /// K-412: over a full-screen program both hotkeys are handed to it; nothing shows, it keeps the
+                /// foreground and its focus. K-412's third press (a command hotkey) waits for PR 8.
+                #[test]
+                fn k412_full_screen_hands_summon_and_history_to_the_program() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k412");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("k412_full_screen_hands_summon_and_history_to_the_program", &setup, &l);
+                    let full = Fixture::full(&setup);
+                    front(&desk, &full);
+                    wait_rows(&l, &setup, "yielded");
+                    goes_to(&l, &setup, &full, F9);
+                    goes_to(&l, &setup, &full, F11);
+                    println!("K-412: the third press, a command hotkey, waits for PR 8");
+                    close_clean(l);
+                }
+
+                /// K-413 in place: the fixture, full screen in front with both rows yielded and the guard idle, leaves
+                /// full screen with no switch. Covered when the rows are registered within the interval (an already
+                /// completed transition included); then F9 summons. L3 when no evaluation ran after the shape and the
+                /// rows stay yielded (logged; F9 goes to the fixture). A run after the first state taken past the shape's
+                /// acknowledgement that left the rows yielded, or rows in any other state, fails ([`classify`]). An
+                /// interval the foreground left, or one where only the transition saw a run, is tried again.
+                #[test]
+                fn k413_leaving_full_screen_in_place_with_no_trigger_is_a_named_limit() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k413-place");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("k413_leaving_full_screen_in_place_with_no_trigger_is_a_named_limit", &setup, &l);
+                    let full = Fixture::full(&setup);
+                    for attempt in 1..=TRIES {
+                        full.shape(FULL);
+                        front(&desk, &full);
+                        wait_rows(&l, &setup, "yielded");
+                        let base = settled(&l, &setup);
+                        assert!(rows(&base, "yielded") && foreground() == full.hwnd, "the baseline: both rows yielded over the fixture: {base:?}");
+                        full.shape(FRAMED);
+                        let (first, last, disturbed) = observe(&l, &setup, &full, INTERVAL, registered);
+                        if disturbed {
+                            println!("K-413 in place, try {attempt}: the foreground left the fixture during the interval; discarded");
+                            continue;
+                        }
+                        match classify(&base, &first, &last, |m| rows(m, "yielded"), registered) {
+                            InPlace::Done => {
+                                println!("K-413 in place: covered, the rows registered after the shape (runs {} to {})", need(&base, "guard_runs"), need(&last, "guard_runs"));
+                                summon_shows(&l, &setup, F9);
+                            }
+                            InPlace::NoTrigger => {
+                                println!("PR6-LIMIT L3: no evaluation ran after the shape; the rows stay yielded until the next event");
+                                goes_to(&l, &setup, &full, F9);
+                            }
+                            InPlace::Ambiguous => {
+                                println!("K-413 in place, try {attempt}: only the transition saw a run and the rows stayed yielded; ambiguous, retried");
+                                continue;
+                            }
+                        }
+                        close_clean(l);
+                        return;
+                    }
+                    panic!("every interval of {TRIES} was disturbed by a foreground change or ambiguous; {}", desk_report());
+                }
+
+                /// K-413 by a switch: away from full screen to an unlisted program, F9 at once has one of three outcomes
+                /// (recorded); once the rows are registered a second F9 must summon.
+                #[test]
+                fn k413_a_switch_away_from_full_screen_summons_again() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k413-switch");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("k413_a_switch_away_from_full_screen_summons_again", &setup, &l);
+                    let other = Fixture::other(&setup);
+                    let full = Fixture::full(&setup);
+                    front(&desk, &full);
+                    wait_rows(&l, &setup, "yielded");
+                    let shows = count(&fresh(&l, &setup), "shows");
+                    let from = other.mark();
+                    click_client(other.hwnd, 200, 100, false);
+                    assert!(wait_until(WAIT, || foreground() == other.hwnd), "the switch to {OTHER}; {}", desk_report());
+                    hotkey();
+                    let mut outcome = "";
+                    wait_until(INTERVAL, || {
+                        if count(&fresh(&l, &setup), "shows") > shows {
+                            outcome = "delivered";
+                        } else if other.read().and_then(|t| t.get(from..).map(|t| other.key_in(t, F9))).unwrap_or(false) {
+                            outcome = "lost to the program (L1)";
+                        }
+                        !outcome.is_empty()
+                    });
+                    println!("PR6 K-413: the first press after the switch: {}", if outcome.is_empty() { "consumed with no key line (N1, L1)" } else { outcome });
+                    if outcome == "delivered" {
+                        state(&l, &setup, "the first press's window shown", |m| is(m, "visible", "1") && is(m, "mode", "launcher"));
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Esc; {}", desk_report());
+                        press(VK_ESCAPE);
+                        state(&l, &setup, "hidden after Esc", |m| is(m, "visible", "0"));
+                    }
+                    assert!(is(&fresh(&l, &setup), "visible", "0"), "nothing shown before the second press");
+                    if foreground() != other.hwnd {
+                        click_client(other.hwnd, 200, 100, false);
+                        assert!(wait_until(WAIT, || foreground() == other.hwnd), "{OTHER} back in front; {}", desk_report());
+                    }
+                    wait_registered(&l, &setup);
+                    summon_shows(&l, &setup, F9);
+                    close_clean(l);
+                }
+
+                /// K-414: 全屏免打扰 turned off by a hand edit while a full-screen program is in front: the rows are
+                /// registered while it stays in front, and F9 shows the launcher over it; the fixture lives on.
+                #[test]
+                fn k414_with_do_not_disturb_off_the_summon_shows_over_full_screen() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k414");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("k414_with_do_not_disturb_off_the_summon_shows_over_full_screen", &setup, &l);
+                    let mut full = Fixture::full(&setup);
+                    front(&desk, &full);
+                    wait_rows(&l, &setup, "yielded");
+                    prefs_file(&setup, r#"{"fullscreen_dnd":false}"#);
+                    state(&l, &setup, "do-not-disturb off and both rows registered", |m| is(m, "quiet_dnd", "0") && registered(m));
+                    assert_eq!(foreground(), full.hwnd, "the fixture still full screen in front; {}", desk_report());
+                    summon_shows(&l, &setup, F9);
+                    assert!(full.alive(), "the fixture's process and window live on");
+                    close_clean(l);
+                }
+
+                /// K-415: the action over a program lists it, hands the focus back, and is learned; the program then
+                /// blocks both hotkeys, and an unlisted one does not.
+                #[test]
+                fn k415_the_named_action_lists_the_program_in_front() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k415");
+                    let l = setup.start_test_build();
+                    let evidence = Evidence::new("k415_the_named_action_lists_the_program_in_front", &setup, &l);
+                    let listed = Fixture::listed(&setup);
+                    front(&desk, &listed);
+                    let m = wait_registered(&l, &setup);
+                    let (notices, shows) = (count(&m, "notices"), count(&m, "shows"));
+                    hotkey();
+                    shown_from(&l, &setup, shows, Some(listed.hwnd));
+                    run_action(&l);
+                    assert!(wait_until(WAIT, || foreground() == listed.hwnd), "the focus back on {LISTED}; {}", desk_report());
+                    notice_after(&l, &setup, notices, &format!("已把 {LISTED} 加入不呼出名单。"));
+                    state(&l, &setup, "one name listed", |m| is(m, "quiet_list", "1"));
+                    wait_rows(&l, &setup, "yielded");
+                    goes_to(&l, &setup, &listed, F9);
+                    goes_to(&l, &setup, &listed, F11);
+                    desk.focus_editor();
+                    wait_registered(&l, &setup);
+                    summon_shows(&l, &setup, F9);
+                    close_clean(l);
+                    drop(evidence);
+                    assert!(learned(&setup), "the action is learned (positive control)");
+                    let names: Vec<String> = saved_prefs(&setup).expect("preferences.json written").no_summon.iter().map(|n| n.as_str().to_string()).collect();
+                    assert_eq!(names, [LISTED], "preferences.json holds the name");
+                }
+
+                /// K-415: summoned by a second start over a program already listed (the hotkey is blocked there), the
+                /// action says so and changes nothing.
+                #[test]
+                fn k415_the_named_action_says_already_listed() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k415-listed");
+                    prefs_file(&setup, &format!(r#"{{"no_summon":["{LISTED}"]}}"#));
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("k415_the_named_action_says_already_listed", &setup, &l);
+                    let listed = Fixture::listed(&setup);
+                    front(&desk, &listed);
+                    let m = wait_rows(&l, &setup, "yielded");
+                    let (notices, shows) = (count(&m, "notices"), count(&m, "shows"));
+                    second_start(&setup);
+                    shown_from(&l, &setup, shows, Some(listed.hwnd));
+                    run_action(&l);
+                    notice_after(&l, &setup, notices, &format!("{LISTED} 已在不呼出名单中。"));
+                    state(&l, &setup, "the list unchanged", |m| is(m, "quiet_list", "1"));
+                    close_clean(l);
+                }
+
+                /// K-415 with no origin: needs a desk where no window is in front, which this desk does not give (the
+                /// operator's windows stay); the unit test `the_named_action_with_no_origin_is_no_window` feeds the same
+                /// `None` at the action boundary. Fails its precondition rather than passing when the new showing's
+                /// origin is not `-`.
+                #[test]
+                #[ignore = "needs a desk with no window in front; the unit test the_named_action_with_no_origin_is_no_window holds the case"]
+                fn k415_the_named_action_with_no_origin() {
+                    let _one = serial();
+                    let setup = setup("pr6-k415-none");
+                    let l = setup.start_test_build();
+                    let evidence = Evidence::new("k415_the_named_action_with_no_origin", &setup, &l);
+                    let m = fresh(&l, &setup);
+                    let (notices, shows) = (count(&m, "notices"), count(&m, "shows"));
+                    second_start(&setup);
+                    shown_from(&l, &setup, shows, None);
+                    run_action(&l);
+                    notice_after(&l, &setup, notices, NO_WINDOW);
+                    close_clean(l);
+                    drop(evidence);
+                    assert!(!learned(&setup), "not learned");
+                }
+
+                /// K-415 over our own settings window: the origin is that window; the action refuses with the
+                /// no-window notice, gives the focus back to it, writes nothing and is not learned.
+                #[test]
+                fn k415_the_named_action_over_our_settings_window() {
+                    let _one = serial();
+                    let _desk = Desk::new();
+                    let setup = setup("pr6-k415-ours");
+                    let l = setup.start_test_build();
+                    let evidence = Evidence::new("k415_the_named_action_over_our_settings_window", &setup, &l);
+                    let settings = open_settings(&l, &setup);
+                    let m = fresh(&l, &setup);
+                    let (notices, shows) = (count(&m, "notices"), count(&m, "shows"));
+                    let bytes = prefs_bytes(&setup);
+                    assert_eq!(foreground(), settings, "the settings window in front before the summon");
+                    hotkey();
+                    shown_from(&l, &setup, shows, Some(settings));
+                    run_action(&l);
+                    notice_after(&l, &setup, notices, NO_WINDOW);
+                    assert!(wait_until(WAIT, || foreground() == settings), "the focus back on the settings window; {}", desk_report());
+                    state(&l, &setup, "nothing listed", |m| is(m, "quiet_list", "0"));
+                    assert_eq!(prefs_bytes(&setup), bytes, "preferences.json unchanged");
+                    close_clean(l);
+                    drop(evidence);
+                    assert!(!learned(&setup), "not learned");
+                }
+
+                /// K-415 with the origin closed after the summon: the no-window notice; nothing written; not learned.
+                #[test]
+                fn k415_the_named_action_with_a_closed_origin() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k415-closed");
+                    let l = setup.start_test_build();
+                    let evidence = Evidence::new("k415_the_named_action_with_a_closed_origin", &setup, &l);
+                    let mut listed = Fixture::listed(&setup);
+                    front(&desk, &listed);
+                    let m = wait_registered(&l, &setup);
+                    let (notices, shows) = (count(&m, "notices"), count(&m, "shows"));
+                    let bytes = prefs_bytes(&setup);
+                    hotkey();
+                    shown_from(&l, &setup, shows, Some(listed.hwnd));
+                    let s = l.search(ACTION);
+                    assert_eq!(s.actions.first().map(|a| a.kind.as_str()), Some("no-summon-add"), "{:?}", s.actions);
+                    close(listed.hwnd);
+                    assert!(wait_until(WAIT, || !listed.alive()), "{LISTED} closed");
+                    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window still in front; {}", desk_report());
+                    press(VK_RETURN);
+                    l.wait_hidden("the action hides the input window");
+                    notice_after(&l, &setup, notices, NO_WINDOW);
+                    state(&l, &setup, "nothing listed", |m| is(m, "quiet_list", "0"));
+                    assert_eq!(prefs_bytes(&setup), bytes, "preferences.json unchanged");
+                    close_clean(l);
+                    drop(evidence);
+                    assert!(!learned(&setup), "not learned");
+                }
+
+                /// K-415 when the save fails: the hub's save refused (0x100), then two `Stale` answers (0x101); each
+                /// time the unsaved notice, nothing listed, the file unchanged, and not learned.
+                #[test]
+                fn k415_the_named_action_when_the_save_fails() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k415-unsaved");
+                    let l = setup.start_test_build();
+                    let evidence = Evidence::new("k415_the_named_action_when_the_save_fails", &setup, &l);
+                    let listed = Fixture::listed(&setup);
+                    let bytes = prefs_bytes(&setup);
+                    for fault in [Q_SAVE_REFUSED, Q_STALE_TWICE] {
+                        front(&desk, &listed);
+                        let m = wait_registered(&l, &setup);
+                        let (notices, shows) = (count(&m, "notices"), count(&m, "shows"));
+                        assert_eq!(l.command(WM_TEST_QUIET, fault), 1, "the fault seam {fault:#x} armed");
+                        hotkey();
+                        shown_from(&l, &setup, shows, Some(listed.hwnd));
+                        run_action(&l);
+                        notice_after(&l, &setup, notices, UNSAVED);
+                        state(&l, &setup, "nothing listed", |m| is(m, "quiet_list", "0"));
+                        assert_eq!(prefs_bytes(&setup), bytes, "preferences.json unchanged after {fault:#x}");
+                    }
+                    close_clean(l);
+                    drop(evidence);
+                    assert!(!learned(&setup), "not learned");
+                    assert_eq!(prefs_bytes(&setup), bytes, "preferences.json unchanged after the exit");
+                }
+
+                /// K-416: the tray click summons over a listed program (REQ-423). The `Ctrl+Alt+X` half waits for PR 8.
+                #[test]
+                fn k416_the_tray_summons_over_a_listed_program() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k416");
+                    prefs_file(&setup, &format!(r#"{{"no_summon":["{LISTED}"]}}"#));
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("k416_the_tray_summons_over_a_listed_program", &setup, &l);
+                    let listed = Fixture::listed(&setup);
+                    front(&desk, &listed);
+                    let shows = count(&wait_rows(&l, &setup, "yielded"), "shows");
+                    assert_eq!(foreground(), listed.hwnd, "the listed program in front before the click");
+                    tray_click(&l);
+                    state(&l, &setup, "the tray summons over the listed program", |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
+                    println!("K-416: the Ctrl+Alt+X half waits for PR 8");
+                    close_clean(l);
+                }
+
+                /// K-417: 移除 on the page takes the name off; over the program the rows are registered again and F9
+                /// summons; after a restart on the same folder the list is empty and the file holds no name (B10).
+                #[test]
+                fn k417_removing_the_program_summons_again() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-k417");
+                    prefs_file(&setup, &format!(r#"{{"no_summon":["{LISTED}"]}}"#));
+                    let l = setup.start_test_build();
+                    let evidence = Evidence::new("k417_removing_the_program_summons_again", &setup, &l);
+                    let listed = Fixture::listed(&setup);
+                    front(&desk, &listed);
+                    wait_rows(&l, &setup, "yielded");
+                    tray_ready(&l);
+                    assert_eq!(l.tray(TRAY_SETTINGS), 1, "the tray's 设置");
+                    state(&l, &setup, "the settings window open", |m| m.contains_key("settings_hwnd"));
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_PAGE), 1, "the page command");
+                    state(&l, &setup, "免打扰 shown", |m| is(m, "settings_page", "免打扰"));
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_SELECT), 1, "row 0 selected");
+                    state(&l, &setup, "the name selected, 移除 enabled", |m| is(m, "settings_quiet_selected", LISTED) && is(m, "settings_quiet_remove", "1"));
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_REMOVE), 1, "移除");
+                    state(&l, &setup, "the name removed", |m| is(m, "quiet_list", "0") && is(m, "settings_quiet_line", &format!("已移除 {LISTED}。")));
+                    front(&desk, &listed);
+                    wait_registered(&l, &setup);
+                    summon_shows(&l, &setup, F9);
+                    close_clean(l);
+                    drop(evidence);
+                    let saved = saved_prefs(&setup).expect("preferences.json written");
+                    assert_eq!(saved.no_summon.iter().count(), 0, "preferences.json holds no name");
+                    let l = setup.start_as_written();
+                    let _evidence = Evidence::new("k417_removing_the_program_summons_again (restart)", &setup, &l);
+                    state(&l, &setup, "the restart loads an empty list", |m| is(m, "quiet_list", "0"));
+                    close_clean(l);
+                }
+
+                /// The page adds once by Enter in the box, by Tab to 加入 and Space, by Tab to 加入 and Enter, and by
+                /// the menu's entry; an empty box at 加入 says so and adds nothing.
+                #[test]
+                fn the_page_adds_by_enter_by_tab_and_by_the_menu() {
+                    let _one = serial();
+                    let _desk = Desk::new();
+                    let setup = setup("pr6-page-adds");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("the_page_adds_by_enter_by_tab_and_by_the_menu", &setup, &l);
+                    let _listed = Fixture::listed(&setup);
+                    open_settings(&l, &setup);
+                    let c0 = count(&to_quiet(&l, &setup), "quiet_commits");
+                    let added = |name: &str, n: u64| {
+                        let m = state(&l, &setup, &format!("{name} added"), |m| {
+                            is(m, "settings_quiet_line", &format!("已加入 {name}。")) && is(m, "quiet_list", &n.to_string())
+                        });
+                        assert_eq!(count(&m, "quiet_commits"), c0 + n, "one commit for {name}");
+                        assert_eq!(need(&m, "settings_quiet_edit"), "", "the box emptied after {name}");
+                    };
+                    type_into_box(&l, &setup, "a.exe");
+                    press(VK_RETURN);
+                    added("a.exe", 1);
+                    for (name, key, n) in [("b.exe", VK_SPACE, 2), ("c.exe", VK_RETURN, 3)] {
+                        type_into_box(&l, &setup, name);
+                        press(VK_TAB);
+                        state(&l, &setup, "the focus on 加入", |m| is(m, "settings_focus", "add"));
+                        press(key);
+                        added(name, n);
+                    }
+                    let m = state(&l, &setup, &format!("the menu offers {LISTED}"), |m| {
+                        m.get("settings_quiet_menu").is_some_and(|v| v.split('\t').any(|n| n.eq_ignore_ascii_case(LISTED)))
+                    });
+                    let i = need(&m, "settings_quiet_menu").split('\t').position(|n| n.eq_ignore_ascii_case(LISTED)).unwrap();
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_MENU | (i << 16)), 1, "the menu's entry chosen");
+                    added(LISTED, 4);
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_NAME), 1);
+                    state(&l, &setup, "the empty box focused", |m| is(m, "settings_focus", "name") && is(m, "settings_quiet_edit", ""));
+                    press(VK_TAB);
+                    state(&l, &setup, "the focus on 加入", |m| is(m, "settings_focus", "add"));
+                    press(VK_SPACE);
+                    let m = state(&l, &setup, "the empty-box line", |m| is(m, "settings_quiet_line", "请输入程序文件名。"));
+                    assert_eq!(count(&m, "quiet_commits"), c0 + 4, "nothing sent for an empty box");
+                    assert_eq!(need(&m, "quiet_list"), "4");
+                    close_clean(l);
+                }
+
+                /// G1 of the review: the real pick menu, opened by its button, is measured and drawn by the settings
+                /// window through the menus' own helpers, with each program's name; Esc closes it and adds nothing.
+                #[test]
+                fn the_pick_menu_is_drawn_with_the_program_names() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-pick-menu");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("the_pick_menu_is_drawn_with_the_program_names", &setup, &l);
+                    let _listed = Fixture::listed(&setup);
+                    let _other = Fixture::other(&setup);
+                    // Opened by the tray's 设置, so no hotkey is sent before its ownership is known.
+                    tray_ready(&l);
+                    assert_eq!(l.tray(TRAY_SETTINGS), 1, "the tray's 设置");
+                    let m = state(&l, &setup, "the settings window open", |m| m.contains_key("settings_hwnd"));
+                    let settings = HWND(need(&m, "settings_hwnd").parse::<usize>().expect("a handle") as *mut _);
+                    give(&desk, settings);
+                    let m = to_quiet(&l, &setup);
+                    let (commits, measured) = (count(&m, "quiet_commits"), count(&m, "settings_menu_measured"));
+                    state(&l, &setup, "the menu offers both fixtures", |m| {
+                        m.get("settings_quiet_menu").is_some_and(|v| [LISTED, OTHER].iter().all(|f| v.split('\t').any(|n| n.eq_ignore_ascii_case(f))))
+                    });
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_PICK), 1, "the pick button's click posted");
+                    let m = state(&l, &setup, "both names drawn by the settings window", |m| {
+                        m.get("settings_menu_drawn").is_some_and(|v| [LISTED, OTHER].iter().all(|f| v.split('\t').any(|n| n.eq_ignore_ascii_case(f))))
+                    });
+                    assert!(count(&m, "settings_menu_measured") >= measured + 2, "each entry measured by the settings window: {m:?}");
+                    let menus = || windows_of_process("#32768", l.pid()).into_iter().filter(|h| is_shown(*h)).count();
+                    assert!(wait_until(WAIT, || menus() > 0), "the menu is shown");
+                    assert!(wait_until(WAIT, || foreground() == settings), "the settings window in front with its menu; {}", desk_report());
+                    press(VK_ESCAPE);
+                    assert!(wait_until(WAIT, || menus() == 0), "Esc closed the menu");
+                    let m = fresh(&l, &setup);
+                    assert_eq!(count(&m, "quiet_commits"), commits, "nothing added");
+                    assert_eq!(need(&m, "quiet_list"), "0");
+                    close_clean(l);
+                }
+
+                /// Q11 (a): text left in the box is never added: Tab away, a click on the list, Alt, the window
+                /// deactivated and back keep it; Esc, a page change, a close and 退出 discard it. No commit, no line, the
+                /// list and the file unchanged.
+                #[test]
+                fn the_page_adds_nothing_when_the_edit_is_left() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-page-left");
+                    let mut l = setup.start_test_build();
+                    let evidence = Evidence::new("the_page_adds_nothing_when_the_edit_is_left", &setup, &l);
+                    let settings = open_settings(&l, &setup);
+                    let commits = count(&to_quiet(&l, &setup), "quiet_commits");
+                    let bytes = prefs_bytes(&setup);
+                    let nothing = |m: &BTreeMap<String, String>, route: &str| {
+                        assert_eq!(count(m, "quiet_commits"), commits, "{route}: nothing sent");
+                        assert_eq!(need(m, "quiet_list"), "0", "{route}: the list unchanged");
+                        assert_eq!(m.get("settings_quiet_line").map_or("", String::as_str), "", "{route}: no line");
+                    };
+                    let kept = |route: &str, text: &str| {
+                        let m = state(&l, &setup, &format!("{route}: the text kept"), |m| is(m, "settings_quiet_edit", text));
+                        nothing(&m, route);
+                    };
+                    // Tab away.
+                    type_into_box(&l, &setup, "tab.exe");
+                    press(VK_TAB);
+                    state(&l, &setup, "the focus on 加入", |m| is(m, "settings_focus", "add"));
+                    kept("Tab", "tab.exe");
+                    // A click on another control (the list).
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_NAME), 1);
+                    state(&l, &setup, "the focus in the box", |m| is(m, "settings_focus", "name"));
+                    click_client(control(settings, 184), 20, 10, false);
+                    state(&l, &setup, "the focus on the list", |m| is(m, "settings_focus", "list"));
+                    kept("a click on the list", "tab.exe");
+                    // Alt pressed and released alone (the page's labels have no access keys).
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_NAME), 1);
+                    state(&l, &setup, "the focus in the box", |m| is(m, "settings_focus", "name"));
+                    press(VK_MENU);
+                    kept("Alt", "tab.exe");
+                    // The window deactivated, then back.
+                    desk.focus_editor();
+                    kept("deactivated", "tab.exe");
+                    give(&desk, settings);
+                    kept("active again", "tab.exe");
+                    // Esc in the box.
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_NAME), 1);
+                    state(&l, &setup, "the focus in the box", |m| is(m, "settings_focus", "name"));
+                    press(VK_ESCAPE);
+                    kept("Esc", "");
+                    assert!(is_shown(settings), "Esc in the box left the window open");
+                    // A page change and back.
+                    type_into_box(&l, &setup, "page.exe");
+                    assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_HOTKEYS), 1);
+                    state(&l, &setup, "快捷键 shown", |m| is(m, "settings_page", "快捷键"));
+                    to_quiet(&l, &setup);
+                    kept("a page change", "");
+                    // A close, then the window opened again.
+                    type_into_box(&l, &setup, "close.exe");
+                    assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                    assert!(wait_until(WAIT, || live(&l).into_iter().all(|h| !is_shown(h))), "the settings window closed");
+                    nothing(&state(&l, &setup, "closed", |m| !m.contains_key("settings_hwnd")), "a close");
+                    open_settings(&l, &setup);
+                    to_quiet(&l, &setup);
+                    kept("a close and a reopen", "");
+                    // 退出, then a fresh start on the same folder.
+                    type_into_box(&l, &setup, "quit.exe");
+                    tray_ready(&l);
+                    assert_eq!(l.tray(TRAY_QUIT), 1, "the tray's 退出");
+                    assert_eq!(l.wait_exit(Duration::from_secs(15)), Some(0), "exits 0");
+                    drop(evidence);
+                    assert_eq!(prefs_bytes(&setup), bytes, "preferences.json unchanged after 退出");
+                    let l = setup.start_as_written();
+                    let _evidence = Evidence::new("the_page_adds_nothing_when_the_edit_is_left (restart)", &setup, &l);
+                    state(&l, &setup, "nothing listed after the restart", |m| is(m, "quiet_list", "0") && is(m, "quiet_commits", "0"));
+                    close_clean(l);
+                }
+
+                /// The page's switch turns 全屏免打扰 off and on, and the focus stays on it.
+                #[test]
+                fn the_page_switch_turns_do_not_disturb_off_and_on() {
+                    let _one = serial();
+                    let _desk = Desk::new();
+                    let setup = setup("pr6-page-switch");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("the_page_switch_turns_do_not_disturb_off_and_on", &setup, &l);
+                    open_settings(&l, &setup);
+                    let m = to_quiet(&l, &setup);
+                    assert_eq!(need(&m, "quiet_dnd"), "1", "on by default");
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_SWITCH), 1);
+                    state(&l, &setup, "off", |m| is(m, "quiet_dnd", "0") && is(m, "settings_focus", "fullscreen"));
+                    assert_eq!(l.command(WM_TEST_QUIET, Q_SWITCH), 1);
+                    state(&l, &setup, "on again", |m| is(m, "quiet_dnd", "1") && is(m, "settings_focus", "fullscreen"));
+                    close_clean(l);
+                }
+
+                /// N3: with a full-screen program behind, the settings window and then the input window in front keep
+                /// both rows registered.
+                #[test]
+                fn a_window_of_ours_never_yields() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-ours");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("a_window_of_ours_never_yields", &setup, &l);
+                    let settings = open_settings(&l, &setup);
+                    let full = Fixture::full(&setup);
+                    front(&desk, &full);
+                    wait_rows(&l, &setup, "yielded");
+                    give(&desk, settings);
+                    let shows = count(&wait_registered(&l, &setup), "shows");
+                    hotkey();
+                    let m = state(&l, &setup, "the input window shown", |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
+                    assert!(registered(&m), "both rows registered with the input window shown: {m:?}");
+                    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Esc; {}", desk_report());
+                    assert!(registered(&fresh(&l, &setup)), "both rows registered with the input window in front");
+                    press(VK_ESCAPE);
+                    state(&l, &setup, "hidden after Esc", |m| is(m, "visible", "0"));
+                    assert!(wait_until(WAIT, || foreground() == settings), "the settings window back in front");
+                    assert!(registered(&settled(&l, &setup)), "registered with the settings window in front");
+                    close_clean(l);
+                }
+
+                /// REQ-423, SAFE-401: over a full-screen program, a second start, the tray click and the tray menu's
+                /// 显示输入窗 each summon; the menu's labels are reported; the shown window works as without the guard.
+                #[test]
+                fn the_exempt_paths_work_over_full_screen() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-exempt");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("the_exempt_paths_work_over_full_screen", &setup, &l);
+                    let full = Fixture::full(&setup);
+                    let reset = || {
+                        full.shape(FULL);
+                        front(&desk, &full);
+                        count(&wait_rows(&l, &setup, "yielded"), "shows")
+                    };
+                    let shows = reset();
+                    second_start(&setup);
+                    shown_from(&l, &setup, shows, Some(full.hwnd));
+                    l.search("abc");
+                    press(VK_ESCAPE);
+                    l.wait("the text cleared", |s| s.text.is_empty());
+                    l.search("shezhi");
+                    press(VK_RETURN);
+                    assert!(wait_until(WAIT, || live(&l).into_iter().any(is_shown)), "设置 opened the settings window");
+                    assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                    assert!(wait_until(WAIT, || live(&l).into_iter().all(|h| !is_shown(h))), "the settings window closed");
+                    state(&l, &setup, "the input window hidden", |m| is(m, "visible", "0"));
+                    let shows = reset();
+                    tray_click(&l);
+                    state(&l, &setup, "the tray click summons", |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
+                    hide_by_tray(&l, &setup);
+                    let shows = reset();
+                    tray_ready(&l);
+                    assert_eq!(l.tray(TRAY_MENU), 1, "the tray's menu");
+                    let s = l.wait("the menu's labels", |s| s.tray_menu.is_some());
+                    assert_eq!(s.tray_menu.unwrap(), MENU_LABELS, "the tray menu's labels");
+                    assert_eq!(l.tray(TRAY_SHOW_INPUT), 1, "显示输入窗");
+                    state(&l, &setup, "显示输入窗 summons", |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
+                    hide_by_tray(&l, &setup);
+                    close_clean(l);
+                }
+
+                /// SAFE-401: with the tray hidden and the summon taken by another program, a second start shows the
+                /// input window and 设置 opens the settings window.
+                #[test]
+                fn settings_reachable_with_the_tray_hidden_and_summon_unavailable() {
+                    let _one = serial();
+                    let _desk = Desk::new();
+                    let setup = setup("pr6-reachable");
+                    prefs_file(&setup, r#"{"tray":false}"#);
+                    let rival = Rival::take(F9);
+                    assert!(rival.granted(), "this test holds F9");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("settings_reachable_with_the_tray_hidden_and_summon_unavailable", &setup, &l);
+                    let m = state(&l, &setup, "the summon taken", |m| m.get("hotkey summon").is_some_and(|v| v.ends_with("\ttaken")));
+                    l.wait("the tray icon not shown", |s| s.tray.as_ref().is_some_and(|t| !t.shown));
+                    second_start(&setup);
+                    state(&l, &setup, "shown by the second start", |s| count(s, "shows") > count(&m, "shows") && is(s, "visible", "1") && is(s, "mode", "launcher"));
+                    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front; {}", desk_report());
+                    l.search("shezhi");
+                    press(VK_RETURN);
+                    state(&l, &setup, "the settings window open", |m| m.contains_key("settings_hwnd") && m.contains_key("settings_page"));
+                    assert!(live(&l).into_iter().any(is_shown), "the settings window shown");
+                    assert_eq!(rival.release(), Ok(()));
+                    close_clean(l);
+                }
+
+                /// L2: a combination taken by another program while yielded is Lost at the next foreground that wants
+                /// it, with its notice; once released, the full-screen fixture is seen in front (history yielded, the
+                /// summon still Lost) before the switch back, which registers it again.
+                #[test]
+                fn a_combination_taken_while_yielded_is_lost_then_returns() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-lost");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("a_combination_taken_while_yielded_is_lost_then_returns", &setup, &l);
+                    let full = Fixture::full(&setup);
+                    front(&desk, &full);
+                    wait_rows(&l, &setup, "yielded");
+                    let rival = Rival::take(F9);
+                    assert!(rival.granted(), "F9 was released while yielded, so this test can take it");
+                    desk.focus_editor();
+                    state(&l, &setup, "the summon lost", |m| m.get("hotkey summon").is_some_and(|v| v.ends_with("\tlost")));
+                    l.wait("the lost notice", |s| s.notice.as_deref().is_some_and(|n| n.contains(&format!("{} 暂时无法重新启用。", name_of(F9)))));
+                    assert_eq!(rival.release(), Ok(()), "the rival's release");
+                    front(&desk, &full);
+                    state(&l, &setup, "over the fixture: history yielded, the summon still lost", |m| {
+                        m.get("hotkey history").is_some_and(|v| v.ends_with("\tyielded")) && m.get("hotkey summon").is_some_and(|v| v.ends_with("\tlost"))
+                    });
+                    desk.focus_editor();
+                    wait_registered(&l, &setup);
+                    summon_shows(&l, &setup, F9);
+                    close_clean(l);
+                }
+
+                /// F3's desktop check, the reverse of K-413 in place: the fixture framed in front with both rows seen
+                /// registered for it and the guard idle goes full screen in place. Seen when the rows are yielded within
+                /// the interval (an already completed transition included). OPEN-CLAIM OC6 (logged) only when no
+                /// evaluation ran after the shape; a run after the first state taken past the acknowledgement that left
+                /// the rows registered, or rows in any other state, fails ([`classify`]). An interval the foreground
+                /// left, or one where only the transition saw a run, is tried again.
+                #[test]
+                fn full_screen_in_place_is_seen() {
+                    let _one = serial();
+                    let desk = Desk::new();
+                    let setup = setup("pr6-in-place");
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("full_screen_in_place_is_seen", &setup, &l);
+                    let full = Fixture::full(&setup);
+                    for attempt in 1..=TRIES {
+                        // The fixture is seen by the guard first: full screen in front, both rows yielded.
+                        full.shape(FULL);
+                        front(&desk, &full);
+                        wait_rows(&l, &setup, "yielded");
+                        // Then framed and seen so: a switch away and back makes the framed fixture a fresh foreground.
+                        full.shape(FRAMED);
+                        desk.focus_editor();
+                        front(&desk, &full);
+                        wait_registered(&l, &setup);
+                        let base = settled(&l, &setup);
+                        assert!(registered(&base) && foreground() == full.hwnd, "the baseline: both rows registered over the framed fixture: {base:?}");
+                        full.shape(FULL);
+                        let (first, last, disturbed) = observe(&l, &setup, &full, INTERVAL, |m| rows(m, "yielded"));
+                        if disturbed {
+                            println!("F3, try {attempt}: the foreground left the fixture during the interval; discarded");
+                            continue;
+                        }
+                        match classify(&base, &first, &last, registered, |m| rows(m, "yielded")) {
+                            InPlace::Done => println!("F3: full screen in place seen, both rows yielded"),
+                            InPlace::NoTrigger => println!("OPEN-CLAIM OC6: no evaluation ran after going full screen in place within {INTERVAL:?}"),
+                            InPlace::Ambiguous => {
+                                println!("F3, try {attempt}: only the transition saw a run and the rows stayed registered; ambiguous, retried");
+                                continue;
+                            }
+                        }
+                        close_clean(l);
+                        return;
+                    }
+                    panic!("every interval of {TRIES} was disturbed by a foreground change or ambiguous; {}", desk_report());
+                }
+
+                /// N9: with 全屏免打扰 off and an empty list nothing is watched, so no hook is installed.
+                #[test]
+                fn nothing_is_hooked_when_nothing_is_watched() {
+                    let _one = serial();
+                    let setup = setup("pr6-no-hooks");
+                    prefs_file(&setup, r#"{"fullscreen_dnd":false}"#);
+                    let l = setup.start_test_build();
+                    let _evidence = Evidence::new("nothing_is_hooked_when_nothing_is_watched", &setup, &l);
+                    state(&l, &setup, "no hook installed", |m| is(m, "guard_hooks", "0\t0") && is(m, "quiet_dnd", "0"));
+                    close_clean(l);
+                }
+
+                /// PR 8: command hotkeys (04-preferences' REQ-417 to REQ-419; K-409, K-410, K-411, K-412's third press,
+                /// K-416's command half; D8, D11). Each row is written in `preferences.json` with a chord no person uses
+                /// here, its target a named action the test build records instead of running (03's recorder) or a copy
+                /// of the probe as a user item, whose start writes the setup's record file. A row's state is the
+                /// `command` line of the state file: binding, hotkey, target key, status, and the target's state.
+                mod commands {
+                    use super::*;
+                    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME;
+
+                    const F4: u16 = 0x73;
+                    const F18: u16 = 0x81;
+                    const F20: u16 = 0x83;
+                    const LOCK: &str = "action|lock";
+                    const SLEEP: &str = "action|sleep";
+                    const SHUT_DOWN: &str = "action|shut-down";
+                    const NO_SUMMON: &str = "action|no-summon-add";
+                    const F19: u16 = 0x82;
+
+                    /// A hotkey as `preferences.json` writes it.
+                    fn hk(ctrl: bool, alt: bool, shift: bool, vk: u16) -> String {
+                        format!(r#"{{"ctrl":{ctrl},"alt":{alt},"shift":{shift},"win":false,"virtual_key":{vk}}}"#)
+                    }
+
+                    fn json_str(s: &str) -> String {
+                        s.replace('\\', "\\\\").replace('"', "\\\"")
+                    }
+
+                    /// The `command_hotkeys` member with one row: `hotkey` (as [`hk`] writes it) runs `target`.
+                    fn one_command(hotkey: &str, target: &str) -> String {
+                        format!(r#""command_hotkeys":[{{"hotkey":{hotkey},"target":"{}"}}]"#, json_str(target))
+                    }
+
+                    /// A copy of the probe as a user item of `setup`: its path, and its key as the session keys it.
+                    fn user_item(setup: &Setup, name: &str) -> (PathBuf, String) {
+                        let exe = setup.root.0.join("Apps").join(name);
+                        probe_copy(&exe);
+                        let key = EntryKey::for_user_item(&exe.display().to_string()).as_str().to_string();
+                        setup.write_user_data(&crate::user_with(&[(&exe, false)]));
+                        (exe, key)
+                    }
+
+                    /// The one `command` line, split.
+                    fn command(m: &BTreeMap<String, String>) -> Vec<String> {
+                        need(m, "command").split('\t').map(str::to_string).collect()
+                    }
+
+                    /// The one command row's status starts with `status` and its target is `target_state`.
+                    fn command_is(m: &BTreeMap<String, String>, status: &str, target_state: &str) -> bool {
+                        m.get("command").is_some_and(|v| {
+                            let f: Vec<&str> = v.split('\t').collect();
+                            f.len() == 5 && f[3].starts_with(status) && f[4] == target_state
+                        })
+                    }
+
+                    /// The probe started by a launch has written its record.
+                    fn opened(setup: &Setup) -> bool {
+                        wait_until(WAIT, || crate::record(setup).is_some())
+                    }
+
+                    /// How long a check that nothing opened watches the record file.
+                    const NOTHING_FOR: Duration = Duration::from_secs(3);
+
+                    /// Nothing opened: the record file stays absent for [`NOTHING_FOR`]. A probe that wrote it fails the
+                    /// test, and so does a read error other than "not found", which is never taken for absence.
+                    fn nothing_opened(setup: &Setup, why: &str) {
+                        let start = Instant::now();
+                        while start.elapsed() < NOTHING_FOR {
+                            match std::fs::metadata(&setup.record) {
+                                Ok(_) => panic!("{why}: the target opened: {:?}", crate::record(setup)),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => panic!("{why}: the record file could not be read: {e}"),
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+
+                    /// Every `command` line of one complete state file, each split; the shared `raw` keeps only the last
+                    /// line of a key.
+                    fn command_rows(setup: &Setup) -> Option<Vec<Vec<String>>> {
+                        let text = std::fs::read_to_string(setup.state_file()).ok()?;
+                        if !text.lines().any(|l| l.starts_with("catalog\t")) {
+                            return None;
+                        }
+                        Some(text.lines().filter_map(|l| l.strip_prefix("command\t")).map(|v| v.split('\t').map(str::to_string).collect()).collect())
+                    }
+
+                    /// G2 4: before any chord is sent, the command lines are exactly `want` (chord, target), in order, each
+                    /// registered and its target ready; asked for within the wait, failing with the last lines seen.
+                    fn rows_ready(l: &Launcher, setup: &Setup, want: &[(String, &str)]) {
+                        let mut last = None;
+                        let ok = wait_until(WAIT, || {
+                            assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                            last = command_rows(setup);
+                            last.as_ref().is_some_and(|rows| {
+                                rows.len() == want.len()
+                                    && rows.iter().zip(want).all(|(r, (chord, target))| {
+                                        r.len() == 5 && r[1] == *chord && r[2] == *target && r[3].starts_with("registered ") && r[4] == "ready"
+                                    })
+                            })
+                        });
+                        assert!(ok, "the command rows {want:?} registered and ready: not reached; last {last:?}");
+                    }
+
+                    /// The live pick's own overlay, `overlay`, holds the foreground: that very window, the only overlay, and
+                    /// the pick still up. Checked right before a key meant for it, so a pick ended by a deactivation never
+                    /// passes as one ended by the key.
+                    fn overlay_in_front(l: &Launcher, overlay: HWND, what: &str) {
+                        assert_eq!(foreground(), overlay, "{what}: the live overlay in front; {}", desk_report());
+                        assert_eq!(windows_of_process(ft_launcher_win::picker::CLASS, l.pid()), [overlay], "{what}: the same overlay");
+                        assert_eq!(l.state().picker.as_deref(), Some("up"), "{what}: the pick is live");
+                    }
+
+                    /// C3: the command presses dropped so far, as the state says.
+                    fn dropped(l: &Launcher, setup: &Setup) -> u64 {
+                        count(&state(l, setup, "the presses dropped", |m| m.contains_key("presses_dropped")), "presses_dropped")
+                    }
+
+                    /// The press after `before` drops was dropped (C3), and the confirm step for `action` shows as it did:
+                    /// confirm-only, 取消 selected, nothing run.
+                    fn dropped_with_the_step_kept(l: &Launcher, setup: &Setup, before: u64, action: &str, what: &str) {
+                        let m = state(l, setup, &format!("C3: {what} dropped"), |m| count(m, "presses_dropped") > before);
+                        assert_eq!(count(&m, "presses_dropped"), before + 1, "C3: {what}: one press, one drop");
+                        assert_eq!(need(&m, "confirm_only"), "1", "C3: {what}: the step stays");
+                        let s = l.state();
+                        assert_eq!(s.confirm, Some((action.to_string(), "cancel".to_string())), "C3: {what}: 取消 still selected");
+                        assert!(s.ran.is_empty(), "C3: {what}: nothing run: {:?}", s.ran);
+                    }
+
+                    /// Tab (or Shift+Tab when `back`) until the settings window's focus is on `name`; each key seen to move
+                    /// the focus before the next.
+                    fn focus_to(l: &Launcher, setup: &Setup, name: &str, back: bool) {
+                        for _ in 0..16 {
+                            let m = state(l, setup, "the focus", |m| m.contains_key("settings_focus"));
+                            let now = need(&m, "settings_focus").to_string();
+                            if now == name {
+                                return;
+                            }
+                            if back {
+                                send_keys(&[key_input(VK_SHIFT, false), key_input(VK_TAB, false), key_input(VK_TAB, true), key_input(VK_SHIFT, true)]);
+                            } else {
+                                press(VK_TAB);
+                            }
+                            state(l, setup, &format!("the focus moved from {now}"), |m| m.get("settings_focus").is_some_and(|f| *f != now));
+                        }
+                        panic!("the focus never reached {name}");
+                    }
+
+                    /// K-409: the command hotkey for 锁屏 pressed with the input window hidden: the session is locked (the
+                    /// recorder logs `lock`), and the input window is never shown.
+                    #[test]
+                    fn k409_a_command_hotkey_locks_with_the_input_window_hidden() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-k409");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F18), LOCK)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("k409_a_command_hotkey_locks_with_the_input_window_hidden", &setup, &l);
+                        let before = state(&l, &setup, "the row registered", |m| command_is(m, "registered", "ready") && m.contains_key("shows"));
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let s = l.wait("K-409: locked", |s| !s.ran.is_empty());
+                        assert_eq!(s.ran, ["lock"]);
+                        let after = state(&l, &setup, "the counts after the lock", |m| m.contains_key("shows"));
+                        assert_eq!(count(&after, "shows"), count(&before, "shows"), "K-409: the input window was never shown");
+                        assert!(!l.shown(), "K-409: the input window stays hidden");
+                        assert_eq!(need(&after, "confirm_only"), "0");
+                        l.quit();
+                    }
+
+                    /// K-410 and D8: the command hotkey for 关机, Ctrl+Alt+F4 as K-410 says, held down for two seconds over
+                    /// an isolated fixture, its F4 repeating into the input window once that window shows the step and is in
+                    /// front: the confirm step shows in the confirm-only state, 取消 selected, the box (the control itself)
+                    /// empty while the session keeps the retained query; nothing is shut down. Whether the held key's
+                    /// repeats reach the edit as Alt+F4 key-downs with their previous-state bit set is not established by
+                    /// any documented contract: the two arms of the repeat filter are proved by `app.rs`'s unit tests, and
+                    /// this test prints the launcher's counter as `PR8-OPEN-CLAIM repeats delivered: <n>` either way. A
+                    /// fresh Alt+F4 then closes the step and hides the window. The query retained before is there at the
+                    /// next summon.
+                    #[test]
+                    fn k410_a_held_command_hotkey_shows_the_confirm_step_and_a_fresh_alt_f4_closes_it() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let mut setup = setup("pr8-k410");
+                        setup.settings.input_retention = InputRetention::After { seconds: 60 };
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, false, F4), SHUT_DOWN)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("k410_a_held_command_hotkey_shows_the_confirm_step_and_a_fresh_alt_f4_closes_it", &setup, &l);
+                        state(&l, &setup, "the row registered", |m| command_is(m, "registered", "ready"));
+                        l.summon();
+                        type_text("kept");
+                        l.wait("the query typed", |s| s.text == "kept");
+                        // Hidden by the summon hotkey's toggle: Esc would clear the query first (REQ-04).
+                        hotkey();
+                        l.wait_hidden("hidden by the summon hotkey, the query retained");
+                        assert_eq!(l.state().text, "kept", "the query retained");
+                        let fixture = Fixture::other(&setup);
+                        front(&desk, &fixture);
+                        let before = count(&state(&l, &setup, "the counter before", |m| m.contains_key("repeats_swallowed")), "repeats_swallowed");
+                        let mut keys = KeysHeld::press(&[VK_CONTROL, VK_MENU, VIRTUAL_KEY(F4)]);
+                        l.wait_step("K-410: the confirm step painted");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before the repeats; {}", desk_report());
+                        let start = Instant::now();
+                        let mut repeats = 0;
+                        while start.elapsed() < Duration::from_secs(2) {
+                            if foreground() == l.hwnd {
+                                send_keys(&[key_input(VIRTUAL_KEY(F4), false)]);
+                                repeats += 1;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        keys.release(&[VIRTUAL_KEY(F4), VK_MENU, VK_CONTROL]);
+                        println!("K-410: {repeats} repeated key-downs of F4 sent while the input window was in front");
+                        assert!(repeats > 0, "K-410: the input window took the foreground, so the held key repeated into it");
+                        let s = l.wait_shown("the step still shown after the hold", |s| s.confirm.is_some());
+                        assert_eq!(s.confirm, Some(("shut-down".to_string(), "cancel".to_string())), "K-410: 取消 selected");
+                        assert!(s.ran.is_empty(), "K-410: nothing shut down: {:?}", s.ran);
+                        assert_eq!(text_of(l.edit()), "", "D8: the box is empty in the confirm-only state");
+                        assert_eq!(s.text, "kept", "D8: the session keeps the retained query");
+                        let m = state(&l, &setup, "the confirm-only state and the counter", |m| m.contains_key("confirm_only") && m.contains_key("repeats_swallowed"));
+                        assert_eq!(need(&m, "confirm_only"), "1");
+                        let swallowed = count(&m, "repeats_swallowed");
+                        // G2 2: evidence only; the gate report quotes this line.
+                        println!("PR8-OPEN-CLAIM repeats delivered: {}", swallowed - before);
+                        // A fresh Alt+F4: PR 3's SC_CLOSE as Esc closes the step, and the confirm-only window hides.
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Alt+F4");
+                        send_keys(&[key_input(VK_MENU, false), key_input(VIRTUAL_KEY(F4), false), key_input(VIRTUAL_KEY(F4), true), key_input(VK_MENU, true)]);
+                        l.wait_hidden("a fresh Alt+F4 ends the step and hides the window");
+                        assert!(l.state().ran.is_empty(), "nothing shut down after Alt+F4");
+                        let m = state(&l, &setup, "the confirm-only state ended", |m| is(m, "confirm_only", "0"));
+                        assert_eq!(need(&m, "visible"), "0");
+                        // The close above is the fresh arm observed; that a fresh Alt+F4 is never swallowed is
+                        // `repeated_close`'s unit test. The counter is not compared here: a repeat still queued can be
+                        // counted after the sample above.
+                        let s = l.summon();
+                        assert_eq!(s.text, "kept", "D8: the retained query and its clock were left alone");
+                        assert!(wait_until(WAIT, || text_of(l.edit()) == "kept"), "the box shows it again");
+                        hotkey();
+                        l.wait_hidden("hidden");
+                        l.quit();
+                    }
+
+                    /// K-411 and REQ-419: the command hotkey for user item X; X removed through its menu; the hotkey
+                    /// pressed: a failure notice names the hotkey and X, nothing opens, the launcher lives on; on 快捷键 the
+                    /// row is marked 目标已失效 and stays.
+                    #[test]
+                    fn k411_a_removed_target_gives_a_notice_and_the_row_is_marked() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-k411");
+                        let (_exe, key) = user_item(&setup, "ft-x.exe");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F20), &key)));
+                        let mut l = setup.start_test_build();
+                        let _evidence = Evidence::new("k411_a_removed_target_gives_a_notice_and_the_row_is_marked", &setup, &l);
+                        state(&l, &setup, "the row registered, its target there", |m| command_is(m, "registered", "ready"));
+                        l.summon();
+                        let s = l.search("ft-x");
+                        assert_eq!(s.names().first(), Some(&"ft-x.exe"), "X found: {:?}", s.names());
+                        l.choose("移除条目");
+                        l.wait_shown("X removed", |s| !s.names().contains(&"ft-x.exe"));
+                        // The query stays after the removal; the summon hotkey's toggle hides the window.
+                        hotkey();
+                        l.wait_hidden("hidden");
+                        state(&l, &setup, "the row still registered, its target gone", |m| command_is(m, "registered", "gone"));
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        let s = l.wait("K-411: the failure notice", |s| s.notice.as_deref().is_some_and(|n| n.contains(&name_of(F20)) && n.contains("已不存在")));
+                        let notice = s.notice.unwrap_or_default();
+                        println!("K-411: notice {notice:?}");
+                        assert!(notice.contains("「FT-X.EXE」"), "K-411: the notice names X: {notice}");
+                        nothing_opened(&setup, "K-411");
+                        assert!(!l.shown(), "the input window stays hidden");
+                        assert!(l.alive(), "K-411: the launcher lives on");
+                        open_settings(&l, &setup);
+                        to_hotkeys(&l, &setup);
+                        let m = state(&l, &setup, "K-411: the row marked", |m| m.get("settings_cmd_rows").is_some_and(|r| r.contains("（目标已失效）")));
+                        assert!(need(&m, "settings_cmd_rows").starts_with(&name_of(F20)), "the row names its hotkey: {m:?}");
+                        l.quit();
+                    }
+
+                    /// The probe's window opened by a launch: awaited, closed, and seen to go.
+                    fn close_the_target() {
+                        let targets = || windows_of("FtProbe", "ft-probe target").into_iter().filter(|h| driven(*h)).collect::<Vec<_>>();
+                        assert!(wait_until(WAIT, || !targets().is_empty()), "the target's window; {}", desk_report());
+                        crate::close_targets();
+                        assert!(wait_until(WAIT, || targets().is_empty()), "the target's window closed; {}", desk_report());
+                    }
+
+                    /// REQ-419 with REQ-425: a disabled target gives the failure notice naming it; enabled again by a hand
+                    /// edit of `preferences.json`, the same row (the same binding) opens it, with no new binding.
+                    #[test]
+                    fn a_target_that_comes_back_works_again_without_a_new_binding() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-back");
+                        let (_exe, key) = user_item(&setup, "ft-x.exe");
+                        let command_json = one_command(&hk(true, true, true, F20), &key);
+                        prefs_file(&setup, &format!(r#"{{"disabled_entries":["{}"],{command_json}}}"#, json_str(&key)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("a_target_that_comes_back_works_again_without_a_new_binding", &setup, &l);
+                        let m = state(&l, &setup, "the row registered, its target disabled", |m| command_is(m, "registered", "disabled"));
+                        let binding = command(&m)[0].clone();
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        let s = l.wait("the failure notice", |s| s.notice.as_deref().is_some_and(|n| n.contains(&name_of(F20)) && n.contains("已停用")));
+                        assert!(s.notice.unwrap_or_default().contains("「ft-x.exe」"), "the notice names the target");
+                        nothing_opened(&setup, "a disabled target");
+                        prefs_file(&setup, &format!("{{{command_json}}}"));
+                        let m = state(&l, &setup, "the target enabled again", |m| command_is(m, "registered", "ready"));
+                        assert_eq!(command(&m)[0], binding, "the same row: no new binding");
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        assert!(opened(&setup), "the same hotkey opens the target that came back");
+                        close_the_target();
+                        l.quit();
+                    }
+
+                    /// K-412's third press: over a full-screen program, the command hotkey is handed to it as the summon
+                    /// and history are (PR 6's guard before the command press): nothing shows and nothing is locked. The
+                    /// program's key and its focus are read from one bounded sample of its log that holds the key.
+                    #[test]
+                    fn k412_a_command_hotkey_over_full_screen_is_handed_to_the_program() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-k412");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F18), LOCK)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("k412_a_command_hotkey_over_full_screen_is_handed_to_the_program", &setup, &l);
+                        let full = Fixture::full(&setup);
+                        front(&desk, &full);
+                        state(&l, &setup, "every row yielded", |m| rows(m, "yielded") && command_is(m, "yielded", "ready"));
+                        assert_eq!(foreground(), full.hwnd, "the program in front before the press; {}", desk_report());
+                        let before = state(&l, &setup, "the counts before the press", |m| m.contains_key("shows") && m.contains_key("notices"));
+                        let from = full.mark();
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let sample = full.wait_log(from, "the program logged the key", |t| full.key_in(t, F18));
+                        assert!(full.key_in(&sample, F18), "the sample holds the key:\n{sample}");
+                        assert!(!full.lost_focus_in(&sample), "the program kept its focus and activation over the press:\n{sample}");
+                        let after = state(&l, &setup, "the state after the program logged the key", |m| m.contains_key("shows"));
+                        assert_eq!(need(&after, "visible"), "0", "nothing shown");
+                        assert_eq!(count(&after, "shows"), count(&before, "shows"), "no showing");
+                        assert_eq!(count(&after, "notices"), count(&before, "notices"), "no notice");
+                        assert_eq!(foreground(), full.hwnd, "the program still in front; {}", desk_report());
+                        assert!(l.state().ran.is_empty(), "K-412: nothing was locked");
+                        l.quit();
+                    }
+
+                    /// K-416's command half (REQ-422): ft-listed.exe on the do-not-summon list and in front, the summon and
+                    /// history yielded to it and the command row still registered; the command hotkey for user item X
+                    /// opens X, whose window is awaited and closed; then a click on the tray icon shows the input window.
+                    #[test]
+                    fn k416_the_do_not_summon_list_never_blocks_a_command_hotkey() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-k416");
+                        let (_exe, key) = user_item(&setup, "ft-x.exe");
+                        prefs_file(&setup, &format!(r#"{{"no_summon":["{LISTED}"],{}}}"#, one_command(&hk(true, true, true, F20), &key)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("k416_the_do_not_summon_list_never_blocks_a_command_hotkey", &setup, &l);
+                        let listed = Fixture::listed(&setup);
+                        front(&desk, &listed);
+                        state(&l, &setup, "the summon and history yielded, the command row registered", |m| rows(m, "yielded") && command_is(m, "registered", "ready"));
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        assert!(opened(&setup), "K-416: X opened over the listed program");
+                        close_the_target();
+                        tray_click(&l);
+                        l.wait_shown("K-416: the tray click shows the input window", |_| true);
+                        hide_by_tray(&l, &setup);
+                        l.quit();
+                    }
+
+                    /// D11 at start: a command row equal to the summon hotkey waits; the summon is registered first and
+                    /// summons (the input window in front before Esc); the row is kept, not registered, marked 不可用 on 快捷键,
+                    /// and its line, with the row selected, names the summon.
+                    #[test]
+                    fn d11_a_command_row_equal_to_the_summon_waits_and_the_summon_wins() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-d11");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F9), LOCK)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("d11_a_command_row_equal_to_the_summon_waits_and_the_summon_wins", &setup, &l);
+                        let m = state(&l, &setup, "the summon registered, the row waiting", |m| registered(m) && command_is(m, "same", "ready"));
+                        assert_eq!(command(&m)[1], name_of(F9));
+                        let binding = command(&m)[0].clone();
+                        front_editor_if_needed();
+                        summon_shows(&l, &setup, F9);
+                        assert!(l.state().ran.is_empty(), "D11: the summon summoned; nothing was locked");
+                        open_settings(&l, &setup);
+                        to_hotkeys(&l, &setup);
+                        let m = state(&l, &setup, "the row marked", |m| m.get("settings_cmd_rows").is_some_and(|r| r.contains("（不可用）")));
+                        assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}锁屏（不可用）", name_of(F9)));
+                        focus_to(&l, &setup, "cmd_list", false);
+                        press(VK_HOME);
+                        // The row's own binding and its reason, together: no other selection or line passes.
+                        state(&l, &setup, "D11: the row selected and its line naming the summon", |m| {
+                            is(m, "settings_cmd_selected", &binding) && is(m, "settings_cmd_reason", "与呼出快捷键相同，现在不可用。请录制另一个快捷键。")
+                        });
+                        l.quit();
+                    }
+
+                    /// 锁屏 picked through 查找指令 and 新增… pressed on the page: the field records for it.
+                    fn start_add_for_lock(l: &Launcher, setup: &Setup) {
+                        focus_to(l, setup, "cmd_find", false);
+                        type_text("锁屏");
+                        state(l, setup, "锁屏 first among the matches", |m| m.get("settings_cmd_picks").is_some_and(|p| p.starts_with("锁屏\u{3000}命名动作")));
+                        focus_to(l, setup, "cmd_picks", false);
+                        press(VK_HOME);
+                        state(l, setup, "锁屏 picked", |m| is(m, "settings_cmd_picked", "锁屏"));
+                        focus_to(l, setup, "cmd_add", true);
+                        press(VK_RETURN);
+                        state(l, setup, "the new row recording", |m| is(m, "settings_recording", "command new") && is(m, "settings_cmd_status", "请按下「锁屏」的快捷键…"));
+                    }
+
+                    /// `preferences.json` holds `text`, read within the wait (the page's answer proves only a queued save).
+                    fn saved_with(setup: &Setup, text: &str) -> bool {
+                        wait_until(WAIT, || prefs_bytes(setup).is_some_and(|b| String::from_utf8_lossy(&b).contains(text)))
+                    }
+
+                    /// REQ-417 on the page: 锁屏 found through 查找指令, 新增… then records Ctrl+Alt+Shift+F18; the row is
+                    /// listed and saved, the hotkey works at once (the recorder logs `lock`), and again after a restart.
+                    #[test]
+                    fn the_page_adds_a_command_hotkey_that_works_at_once_and_after_a_restart() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-page");
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("the_page_adds_a_command_hotkey_that_works_at_once_and_after_a_restart", &setup, &l);
+                        open_settings(&l, &setup);
+                        to_hotkeys(&l, &setup);
+                        let m = state(&l, &setup, "the empty list and every named action", |m| m.contains_key("settings_cmd_rows"));
+                        assert_eq!(need(&m, "settings_cmd_rows"), "还没有指令快捷键。");
+                        assert!(need(&m, "settings_cmd_picks").contains("锁屏\u{3000}命名动作"), "empty 查找指令 lists the named actions: {m:?}");
+                        start_add_for_lock(&l, &setup);
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let done = format!("已为「锁屏」新增 {}。", name_of(F18));
+                        let m = state(&l, &setup, "the row added", |m| is(m, "settings_cmd_status", &done) && command_is(m, "registered", "ready"));
+                        assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}锁屏", name_of(F18)));
+                        assert!(saved_with(&setup, LOCK), "saved in preferences.json");
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        l.wait("locked at once", |s| s.ran == ["lock"]);
+                        l.quit();
+                        let l = setup.start_test_build();
+                        let m = state(&l, &setup, "the row after a restart", |m| command_is(m, "registered", "ready"));
+                        assert_eq!(command(&m)[2], LOCK);
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        l.wait("locked after the restart", |s| s.ran == ["lock"]);
+                        l.quit();
+                    }
+
+                    /// G2-2: a 新增 waiting for its combination ends when the list is edited by hand; the status says the
+                    /// file changed, nothing records, and a later chord adds nothing without a new 新增.
+                    #[test]
+                    fn a_pending_add_ends_when_the_list_is_edited_by_hand() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-pending");
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("a_pending_add_ends_when_the_list_is_edited_by_hand", &setup, &l);
+                        open_settings(&l, &setup);
+                        to_hotkeys(&l, &setup);
+                        start_add_for_lock(&l, &setup);
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F19), SLEEP)));
+                        let m = state(&l, &setup, "the 新增 ended by the hand edit", |m| {
+                            is(m, "settings_cmd_status", "设置已被文件更改，请重试。") && is(m, "settings_recording", "none") && command_is(m, "registered", "ready")
+                        });
+                        assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}睡眠", name_of(F19)));
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        // The chord is a plain key now: the next state shows the one row, and the file never gains 锁屏.
+                        let m = state(&l, &setup, "after the chord", |m| m.contains_key("settings_cmd_rows"));
+                        assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}睡眠", name_of(F19)), "no row added");
+                        assert!(m.get("command").is_some_and(|c| c.contains(SLEEP)), "{m:?}");
+                        assert!(!saved_with(&setup, LOCK), "nothing added to preferences.json");
+                        l.quit();
+                    }
+
+                    /// REQ-425's 绑定快捷键 on the 指令 page: 锁屏 selected there, the button opens 快捷键 with 锁屏 chosen in the
+                    /// picker and its 新增 recording; the chord recorded is a command hotkey that works.
+                    #[test]
+                    fn bind_on_the_commands_page_records_a_working_command_hotkey() {
+                        const PAGE_COMMANDS: usize = 6 | (4 << 16);
+                        const SCRIPT: usize = 7;
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-bind");
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("bind_on_the_commands_page_records_a_working_command_hotkey", &setup, &l);
+                        open_settings(&l, &setup);
+                        assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_COMMANDS), 1);
+                        state(&l, &setup, "the 指令 page", |m| is(m, "settings_page", "指令"));
+                        std::fs::write(setup.data.join("commands-script.txt"), "select\t锁屏\nclick\t绑定快捷键\n").unwrap();
+                        assert_eq!(l.command(WM_TEST_SETTINGS, SCRIPT), 1, "the script ran");
+                        state(&l, &setup, "快捷键 with 锁屏 chosen and its 新增 recording", |m| {
+                            is(m, "settings_page", "快捷键")
+                                && is(m, "settings_cmd_picked", "锁屏")
+                                && is(m, "settings_recording", "command new")
+                                && is(m, "settings_cmd_status", "请按下「锁屏」的快捷键…")
+                        });
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let done = format!("已为「锁屏」新增 {}。", name_of(F18));
+                        state(&l, &setup, "the row added", |m| is(m, "settings_cmd_status", &done) && command_is(m, "registered", "ready"));
+                        assert!(saved_with(&setup, LOCK), "saved in preferences.json");
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        l.wait("locked", |s| s.ran == ["lock"]);
+                        l.quit();
+                    }
+
+                    /// C1: summoned from A, then the 加入不呼出名单 hotkey pressed with the input window in front: the press
+                    /// had no outside window, so A is never added. Then the same hotkey during a confirm-only step over A:
+                    /// the press is dropped (C3), the step stays with 取消 selected, A is not added and nothing is shut
+                    /// down.
+                    #[test]
+                    fn c1_a_command_hotkey_acts_on_the_window_in_front_at_its_own_press() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-c1");
+                        let rows = format!(
+                            r#""command_hotkeys":[{{"hotkey":{},"target":"{NO_SUMMON}"}},{{"hotkey":{},"target":"{SHUT_DOWN}"}}]"#,
+                            hk(true, true, true, F18),
+                            hk(true, true, true, F20)
+                        );
+                        prefs_file(&setup, &format!("{{{rows}}}"));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("c1_a_command_hotkey_acts_on_the_window_in_front_at_its_own_press", &setup, &l);
+                        state(&l, &setup, "the summon and history registered", registered);
+                        rows_ready(&l, &setup, &[(name_of(F18), NO_SUMMON), (name_of(F20), SHUT_DOWN)]);
+                        let a = Fixture::other(&setup);
+                        front(&desk, &a);
+                        hotkey();
+                        let s = l.wait_shown("summoned from A", |_| true);
+                        assert_eq!(s.origin, Some(a.hwnd.0 as isize), "the input window came from A");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front; {}", desk_report());
+                        let notices = count(&state(&l, &setup, "the notices before", |m| m.contains_key("notices")), "notices");
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let m = state(&l, &setup, "C1: the no-window notice", |m| count(m, "notices") > notices && m.contains_key("quiet_list"));
+                        assert!(l.state().notice.unwrap_or_default().contains(NO_WINDOW), "C1: no outside window at the press");
+                        assert_eq!(need(&m, "quiet_list"), "0", "C1: A was not added");
+                        // The same hotkey during a confirm-only step over A, the window hidden first: dropped.
+                        if l.shown() {
+                            assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before the toggle; {}", desk_report());
+                            hotkey();
+                            l.wait_hidden("hidden by the summon hotkey");
+                        }
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        l.wait_step("the confirm-only step");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the step's window in front; {}", desk_report());
+                        let notices = count(&state(&l, &setup, "the notices before", |m| m.contains_key("notices")), "notices");
+                        let before = dropped(&l, &setup);
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        dropped_with_the_step_kept(&l, &setup, before, "shut-down", "加入不呼出名单 during the step");
+                        let m = state(&l, &setup, "the list and the notices after", |m| m.contains_key("quiet_list") && m.contains_key("notices"));
+                        assert_eq!(need(&m, "quiet_list"), "0", "C1: A was not added");
+                        assert_eq!(count(&m, "notices"), notices, "C1: the dropped press said nothing");
+                        press(VK_ESCAPE);
+                        l.wait_hidden("Esc ends the step");
+                        assert!(l.state().ran.is_empty(), "nothing shut down");
+                        assert!(!saved_with(&setup, OTHER), "the list in preferences.json never names A");
+                        l.quit();
+                    }
+
+                    /// C2: with the launcher hidden and a fixture in front, 窗口信息's hotkey shows that window's facts,
+                    /// 取色's starts the pick, and 设置's opens the settings window and, pressed again over the fixture,
+                    /// brings it forward. The input window never shows.
+                    #[test]
+                    fn c2_the_named_tools_work_from_a_hidden_launcher() {
+                        const CLOSE_SETTINGS: usize = 3;
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-c2");
+                        let rows = format!(
+                            r#""command_hotkeys":[{{"hotkey":{},"target":"action|window-info"}},{{"hotkey":{},"target":"action|color-picker"}},{{"hotkey":{},"target":"action|settings"}}]"#,
+                            hk(true, true, true, F18),
+                            hk(true, true, true, F19),
+                            hk(true, true, true, F20)
+                        );
+                        prefs_file(&setup, &format!("{{{rows}}}"));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("c2_the_named_tools_work_from_a_hidden_launcher", &setup, &l);
+                        rows_ready(
+                            &l,
+                            &setup,
+                            &[(name_of(F18), "action|window-info"), (name_of(F19), "action|color-picker"), (name_of(F20), "action|settings")],
+                        );
+                        let a = Fixture::other(&setup);
+                        let shows = count(&state(&l, &setup, "the showings before", |m| m.contains_key("shows")), "shows");
+                        // 窗口信息: A's facts.
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let s = l.wait("C2: window info up", |s| s.info_up);
+                        assert!(s.info.iter().any(|(_, v)| v.contains(OTHER)), "C2: window info shows A: {:?}", s.info);
+                        let info = windows_of_process(ft_launcher_win::info::CLASS, l.pid()).into_iter().find(|h| is_shown(*h)).expect("the window info window");
+                        assert!(wait_until(WAIT, || foreground() == info), "window info has the foreground");
+                        press(VK_ESCAPE);
+                        assert!(wait_until(WAIT, || windows_of_process(ft_launcher_win::info::CLASS, l.pid()).is_empty()), "window info closed");
+                        // 取色: the pick starts over A.
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F19));
+                        l.wait("C2: the pick up", |s| s.picker.as_deref() == Some("up"));
+                        let overlays = windows_of_process(ft_launcher_win::picker::CLASS, l.pid());
+                        assert_eq!(overlays.len(), 1, "one overlay");
+                        std::thread::sleep(double_click_time() + Duration::from_millis(150));
+                        overlay_in_front(&l, overlays[0], "C2: before Esc");
+                        press(VK_ESCAPE);
+                        assert!(wait_until(WAIT, || windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).is_empty()), "the pick ended");
+                        l.wait("the pick gone", |s| s.picker.is_none());
+                        // 设置: opens, then comes forward.
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        let mut settings = HWND::default();
+                        assert!(
+                            wait_until(WAIT, || {
+                                settings = live(&l).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
+                                !settings.is_invalid() && foreground() == settings
+                            }),
+                            "C2: the settings window opened in front; {}",
+                            desk_report()
+                        );
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        assert!(wait_until(WAIT, || foreground() == settings), "C2: the open settings window came forward; {}", desk_report());
+                        assert_eq!(live(&l).len(), 1, "one settings window");
+                        let m = state(&l, &setup, "the showings after", |m| m.contains_key("shows"));
+                        assert_eq!(count(&m, "shows"), shows, "C2: the input window never showed");
+                        assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE_SETTINGS), 1);
+                        assert!(wait_until(WAIT, || live(&l).into_iter().all(|h| !is_shown(h))), "the settings window closed");
+                        l.quit();
+                    }
+
+                    /// C3 with the recorder: 关机's confirm-only step over A (K-410's Ctrl+Alt+F4), then the hotkeys of 设置,
+                    /// 取色 and 加入不呼出名单 in turn: each press is dropped, the step stays with 取消 selected, no settings
+                    /// window opens, no pick starts, A is not added, nothing is shut down. Esc then ends the step.
+                    #[test]
+                    fn c3_command_presses_during_a_confirm_step_start_nothing() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-c3-step");
+                        let rows = format!(
+                            r#""command_hotkeys":[{{"hotkey":{},"target":"{SHUT_DOWN}"}},{{"hotkey":{},"target":"action|settings"}},{{"hotkey":{},"target":"action|color-picker"}},{{"hotkey":{},"target":"{NO_SUMMON}"}}]"#,
+                            hk(true, true, false, F4),
+                            hk(true, true, true, F18),
+                            hk(true, true, true, F19),
+                            hk(true, true, true, F20)
+                        );
+                        prefs_file(&setup, &format!("{{{rows}}}"));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("c3_command_presses_during_a_confirm_step_start_nothing", &setup, &l);
+                        rows_ready(
+                            &l,
+                            &setup,
+                            &[
+                                ("Ctrl+Alt+F4".to_string(), SHUT_DOWN),
+                                (name_of(F18), "action|settings"),
+                                (name_of(F19), "action|color-picker"),
+                                (name_of(F20), NO_SUMMON),
+                            ],
+                        );
+                        let a = Fixture::other(&setup);
+                        front(&desk, &a);
+                        let f4 = VIRTUAL_KEY(F4);
+                        send_keys(&[key_input(VK_CONTROL, false), key_input(VK_MENU, false), key_input(f4, false), key_input(f4, true), key_input(VK_MENU, true), key_input(VK_CONTROL, true)]);
+                        l.wait_step("关机's confirm-only step");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the step's window in front; {}", desk_report());
+                        for (vk, what) in [(F18, "设置"), (F19, "取色"), (F20, "加入不呼出名单")] {
+                            let before = dropped(&l, &setup);
+                            hotkey_with(VIRTUAL_KEY(vk));
+                            dropped_with_the_step_kept(&l, &setup, before, "shut-down", what);
+                            assert!(live(&l).into_iter().all(|h| !is_shown(h)), "C3: {what}: no settings window");
+                            assert!(windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).is_empty(), "C3: {what}: no pick");
+                            assert!(l.state().picker.is_none(), "C3: {what}: no pick");
+                        }
+                        let m = state(&l, &setup, "the list after", |m| m.contains_key("quiet_list"));
+                        assert_eq!(need(&m, "quiet_list"), "0", "C3: A was not added");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the step's window in front before Esc");
+                        press(VK_ESCAPE);
+                        l.wait_hidden("Esc ends the step");
+                        assert!(l.state().ran.is_empty(), "nothing shut down: {:?}", l.state().ran);
+                        l.quit();
+                    }
+
+                    /// C3 with a live pick: 取色's hotkey twice over A. The first starts the pick; the second is dropped and
+                    /// the same pick stays live, one overlay; Esc ends it with no colour taken. Nothing here writes the
+                    /// clipboard: the test sends no copy and the pick ends by Esc.
+                    #[test]
+                    fn c3_a_second_pick_press_leaves_the_live_pick() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-c3-pick");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F19), "action|color-picker")));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("c3_a_second_pick_press_leaves_the_live_pick", &setup, &l);
+                        rows_ready(&l, &setup, &[(name_of(F19), "action|color-picker")]);
+                        let a = Fixture::other(&setup);
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F19));
+                        l.wait("the pick up", |s| s.picker.as_deref() == Some("up"));
+                        let overlays = windows_of_process(ft_launcher_win::picker::CLASS, l.pid());
+                        assert_eq!(overlays.len(), 1, "one overlay");
+                        let notices = count(&state(&l, &setup, "the notices before", |m| m.contains_key("notices")), "notices");
+                        let before = dropped(&l, &setup);
+                        overlay_in_front(&l, overlays[0], "C3: before the second press");
+                        hotkey_with(VIRTUAL_KEY(F19));
+                        let m = state(&l, &setup, "C3: the second press dropped", |m| count(m, "presses_dropped") > before);
+                        assert_eq!(count(&m, "presses_dropped"), before + 1, "C3: one press, one drop");
+                        assert_eq!(l.state().picker.as_deref(), Some("up"), "C3: the pick is still live");
+                        assert_eq!(windows_of_process(ft_launcher_win::picker::CLASS, l.pid()), overlays, "C3: the same overlay, not destroyed");
+                        std::thread::sleep(double_click_time() + Duration::from_millis(150));
+                        overlay_in_front(&l, overlays[0], "C3: before Esc");
+                        press(VK_ESCAPE);
+                        assert!(wait_until(WAIT, || windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).is_empty()), "Esc ends the pick");
+                        l.wait("the pick gone", |s| s.picker.is_none());
+                        let m = state(&l, &setup, "the notices after", |m| m.contains_key("notices"));
+                        assert_eq!(count(&m, "notices"), notices, "no colour taken: no notice");
+                        assert!(!l.state().notice.unwrap_or_default().contains("已复制颜色值"), "no colour taken");
+                        l.quit();
+                    }
+                }
             }
         }
         /// K-431's declared values: the fallback time after closing; the line for the second readings, taken after the
@@ -10655,12 +12535,15 @@ mod preferences {
             /// `TestCommand` 7: runs the data folder's `commands-script.txt`.
             const SCRIPT: usize = 7;
 
-            /// One complete state file: every key once (the last line of it), and the page's listed rows (`line 1`,
-            /// `line 2`) and alias rows, in order.
+            /// One complete state file: every key once (the last line of it), the page's listed rows (`line 1`,
+            /// `line 2`) and alias rows in order, and each wrapped label's height with the height its text needs.
             struct Page {
                 one: BTreeMap<String, String>,
                 rows: Vec<(String, String)>,
                 aliases: Vec<String>,
+                fits: BTreeMap<String, (i32, i32)>,
+                /// Each wrapped label's own text as the control holds it, escaped as the state writes it.
+                shown: BTreeMap<String, String>,
             }
 
             impl Page {
@@ -10683,7 +12566,7 @@ mod preferences {
                 if !text.lines().any(|l| l.starts_with("catalog\t")) {
                     return None;
                 }
-                let mut p = Page { one: BTreeMap::new(), rows: Vec::new(), aliases: Vec::new() };
+                let mut p = Page { one: BTreeMap::new(), rows: Vec::new(), aliases: Vec::new(), fits: BTreeMap::new(), shown: BTreeMap::new() };
                 for line in text.lines() {
                     let Some((k, v)) = line.split_once('\t') else { continue };
                     let rest = v.split_once('\t').map_or("", |(_, r)| r);
@@ -10693,6 +12576,15 @@ mod preferences {
                             p.rows.push((a.to_string(), b.to_string()));
                         }
                         "commands_alias" => p.aliases.push(rest.to_string()),
+                        "commands_fits" => {
+                            let label = v.split('\t').next().unwrap_or("").to_string();
+                            let (h, need) = rest.split_once('\t').unwrap_or(("0", "0"));
+                            p.fits.insert(label, (h.parse().unwrap_or(0), need.parse().unwrap_or(-1)));
+                        }
+                        "commands_shown" => {
+                            let label = v.split('\t').next().unwrap_or("").to_string();
+                            p.shown.insert(label, rest.to_string());
+                        }
                         _ => {
                             p.one.insert(k.to_string(), v.to_string());
                         }
@@ -10709,9 +12601,63 @@ mod preferences {
                     last = read(setup).filter(|p| p.one.contains_key("commands_count"));
                     last.as_ref().is_some_and(&pred)
                 });
-                let seen = last.map(|p| format!("{:?}\nrows {:?}\naliases {:?}", p.one, p.rows, p.aliases));
-                assert!(ok, "{what}: not reached; last state {seen:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report());
-                read(setup).unwrap()
+                match last {
+                    Some(p) if ok => p,
+                    last => {
+                        let seen = last.map(|p| format!("{:?}\nrows {:?}\naliases {:?}", p.one, p.rows, p.aliases));
+                        panic!("{what}: not reached; last state {seen:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report())
+                    }
+                }
+            }
+
+            /// Waits until `g`'s file decodes to a value that passes `pred`: the store's writer may replace the file a
+            /// moment after the page showed the change. Returns that value.
+            fn file_until(setup: &Setup, g: Group, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    last = std::fs::read_to_string(setup.data.join(g.file())).ok().and_then(|t| decode(g, &t).ok());
+                    last.as_ref().is_some_and(&pred)
+                });
+                assert!(ok, "{what}: the file never held it; last decoded {last:?}");
+                last.unwrap()
+            }
+
+            /// Whether `label` is as high as its wrapped text needs, and that is more than nothing.
+            fn whole(p: &Page, label: &str) -> bool {
+                p.fits.get(label).is_some_and(|(h, need)| *need > 0 && h >= need)
+            }
+
+            /// A state value back to its text: `\n`, `\r`, `\t` and `\\` as the state escapes them.
+            fn unescape(s: &str) -> String {
+                let mut out = String::new();
+                let mut it = s.chars();
+                while let Some(c) = it.next() {
+                    if c != '\\' {
+                        out.push(c);
+                        continue;
+                    }
+                    match it.next() {
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some(other) => out.push(other),
+                        None => out.push('\\'),
+                    }
+                }
+                out
+            }
+
+            /// The label `label` holds `logical` (escaped, as the state writes it) broken into lines by the page: the
+            /// same characters once whitespace is set aside, nothing replaced by U+FFFD, and the page's own CR-LF
+            /// breaks in it, more lines than the logical text has.
+            fn assert_shown(p: &Page, label: &str, logical: &str) {
+                let shown = unescape(p.shown.get(label).unwrap_or_else(|| panic!("no commands_shown {label}: {:?}", p.shown)));
+                let logical = unescape(logical);
+                let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                assert!(!shown.contains('\u{FFFD}'), "{label}: a character was lost: {shown:?}");
+                assert_eq!(bare(&shown), bare(&logical), "{label}: the control holds the whole text");
+                assert!(shown.contains("\r\n"), "{label}: the page broke it into lines: {shown:?}");
+                assert!(shown.split("\r\n").count() > logical.split('\n').count(), "{label}: wrapped, not only its own lines: {shown:?}");
             }
 
             /// Runs the page's script steps, each `(step, argument)`; every step must name something on the page.
@@ -10786,8 +12732,14 @@ mod preferences {
                 assert!(line2.contains("别名：zqalpha"), "{line2}");
                 assert_eq!(p.get("commands_pin"), "取消固定");
                 assert!(p.aliases.iter().any(|a| a.starts_with("zqalpha　→　Alpha Tool")), "{:?}", p.aliases);
-                let prefs = std::fs::read_to_string(setup.data.join("preferences.json")).unwrap_or_default();
-                assert!(prefs.contains("alpha"), "the disabled set is saved: {prefs}");
+                // REQ-424: the selected row whole, under the overview, as high as its wrapped text needs.
+                let details = p.get("commands_details");
+                assert!(details.starts_with("名称：Alpha Tool\\n类别：系统条目　·　已固定、已停用"), "{details}");
+                assert!(details.contains("别名：zqalpha"), "{details}");
+                assert!(whole(&p, "details"), "the details are not cut: {:?}", p.fits);
+                file_until(&setup, Group::Preferences, "the disabled set saved", |v| {
+                    matches!(v, Value::Preferences(p) if p.disabled_entries.iter().any(|k| k.as_str().to_lowercase().contains("alpha")))
+                });
 
                 let s = l.summon();
                 assert_eq!(s.section("Pinned"), ["Bravo Tool"], "K-419: not in the pinned area");
@@ -10822,8 +12774,10 @@ mod preferences {
                 run(&l, &setup, &[("query", "关机"), ("select", "关机"), ("click", "停用")]);
                 let p = page(&l, &setup, "关机 disabled", |p| p.get("commands_disable") == "启用");
                 assert!(p.row("关机").0.contains("已停用"), "{:?}", p.row("关机"));
-                let actions = std::fs::read_to_string(setup.data.join("actions.json")).unwrap_or_default();
-                assert!(actions.contains("shut-down"), "03's own switch holds it: {actions}");
+                // 03's own switch holds it (`Builtin` is 03's type, not a dependency of these tests: read by its name).
+                file_until(&setup, Group::Actions, "03's switch saved", |v| {
+                    matches!(v, Value::Actions(a) if a.disabled.iter().any(|b| format!("{b:?}").contains("ShutDown")))
+                });
 
                 run(&l, &setup, &[("query", "设置"), ("select", "设置"), ("click", "停用")]);
                 let p = page(&l, &setup, "设置 refused", |p| p.get("commands_status") == "「设置」不能停用。");
@@ -10835,6 +12789,27 @@ mod preferences {
                 let settings = found(&l, "shezhi");
                 assert!(settings.actions.iter().any(|a| a.kind == "settings"), "K-420: 设置 stays: {:?}", settings.actions);
                 hide(&l);
+                l.quit();
+            }
+
+            /// The 指令 page's first paint draws rows that have no second line (every named action) and the launcher
+            /// lives on: from the page's showing it answers a query every 100 ms for 2 s. Before the fix the row
+            /// drawing handed DrawTextW an empty buffer inside WM_DRAWITEM, and the launcher ended about 140 ms after
+            /// the page showed (exit code 0xC000041D, an exception in a window callback).
+            #[test]
+            fn the_page_draws_rows_without_a_second_line_and_the_launcher_lives_on() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-paint");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("the_page_draws_rows_without_a_second_line_and_the_launcher_lives_on", &setup, &l);
+                open_settings(&l, &setup);
+                let p = to_commands(&l, &setup);
+                assert!(p.rows.iter().any(|(_, line2)| line2.is_empty()), "premise: a listed row has no second line: {:?}", p.rows);
+                for i in 0..20 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered query {i} after the page showed");
+                }
                 l.quit();
             }
 
@@ -10897,6 +12872,314 @@ mod preferences {
                 run(&l, &setup, &[("select", "old.txt"), ("click", "移除"), ("confirm", "")]);
                 let p = page(&l, &setup, "the item removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
                 assert!(p.names().is_empty(), "{:?}", p.rows);
+                l.quit();
+            }
+
+            /// Asks for the state until one complete state, with or without a settings window, passes `pred`.
+            fn any_state(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&Page) -> bool) -> Page {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                    last = read(setup);
+                    last.as_ref().is_some_and(&pred)
+                });
+                match last {
+                    Some(p) if ok => p,
+                    last => panic!("{what}: not reached; last state {:?}\n{}", last.map(|p| p.one), desk_report()),
+                }
+            }
+
+            /// Review finding 1, the owner's regression test: 移除全部失效项 opened for two missing files, one of which
+            /// comes back while the row is open. 全部移除 then checks them again and removes nothing: the row asks
+            /// again for the one still missing, and only that one goes; the one that came back keeps its entry.
+            #[test]
+            fn bulk_removal_checks_again_and_keeps_an_item_that_came_back() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-bulk");
+                let back = setup.root.dir("资料").join("back.txt");
+                let gone = setup.root.dir("资料").join("gone.txt");
+                setup.write_user_data(&user_with(&[(&back, false), (&gone, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("bulk_removal_checks_again_and_keeps_an_item_that_came_back", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                std::fs::write(&back, b"back").unwrap();
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "asked again for one", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
+                assert_eq!(p.get("commands_status"), "已失效的条目有变化，请重新确认。");
+                assert_eq!(p.names(), ["back.txt", "gone.txt"], "nothing removed on the first 全部移除");
+                assert!(!p.row("back.txt").0.contains("已失效"), "01's session took the check: {:?}", p.row("back.txt"));
+                assert_eq!(p.get("commands_kept").split('\t').nth(5), Some("0"), "no check waits: {}", p.get("commands_kept"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the missing one removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert_eq!(p.names(), ["back.txt"], "the item that came back stays");
+                l.quit();
+            }
+
+            /// Review finding 2: the window closed on 指令, with a confirm row open, keeps nothing of the page; a
+            /// catalog change after the close finds no page to refresh; the window opened again holds no 指令 state
+            /// until 指令 is shown, and then shows it fresh.
+            #[test]
+            fn closing_on_commands_lets_go_of_the_page() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-close");
+                let keep = setup.root.dir("资料").join("keep.txt");
+                std::fs::write(&keep, b"keep").unwrap();
+                setup.write_user_data(&user_with(&[(&keep, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("closing_on_commands_lets_go_of_the_page", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", "keep.txt"), ("click", "移除")]);
+                let p = page(&l, &setup, "the confirm row open", |p| p.get("commands_confirm").starts_with("1\t"));
+                assert!(p.get("commands_kept").starts_with("1\t"), "{}", p.get("commands_kept"));
+                assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                assert!(wait_until(WAIT, || live(&l).is_empty()), "closed");
+                let nothing = "0\t0\t0\t0\t0\t0";
+                any_state(&l, &setup, "let go at the close", |p| p.one.get("commands_kept").is_some_and(|v| v == nothing));
+                let before = l.state().entries;
+                let exe = setup.root.0.join("Apps").join("late.exe");
+                probe_copy(&exe);
+                make_lnk(&setup.start_menu.join("Late Tool.lnk"), &exe, "", None);
+                l.wait("the catalog changed after the close", |s| s.entries > before);
+                let p = any_state(&l, &setup, "still nothing after the catalog change", |p| p.one.contains_key("commands_kept"));
+                assert_eq!(p.get("commands_kept"), nothing, "a refresh after the close built nothing");
+                open_settings(&l, &setup);
+                let p = any_state(&l, &setup, "opened on 输入窗", |p| p.one.get("settings_page").is_some_and(|v| v == "输入窗"));
+                assert_eq!(p.get("commands_kept"), nothing, "another page holds no 指令 state");
+                let p = to_commands(&l, &setup);
+                assert_eq!(p.get("commands_confirm"), "0\t", "no confirm row carried over");
+                assert_eq!(p.get("commands_query"), "");
+                l.quit();
+            }
+
+            /// Review finding 4: a user item with a long name; its confirm question is measured and wrapped, so the
+            /// warning after the name is not cut; the details under the overview show its whole path. The name has a
+            /// long segment with no break in it and a supplementary character (U+20000): the labels themselves hold
+            /// the whole text, broken into lines, with no character halved.
+            #[test]
+            fn a_long_name_keeps_the_whole_warning_and_details() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-long");
+                let name = format!("{}{}\u{20000}{}.txt", "很长的自添条目名称".repeat(4), "LongUnbrokenSegment".repeat(6), "名称");
+                let item = setup.root.dir("资料").join(&name);
+                std::fs::write(&item, b"long").unwrap();
+                setup.write_user_data(&user_with(&[(&item, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_long_name_keeps_the_whole_warning_and_details", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", &name)]);
+                let p = page(&l, &setup, "the details", |p| p.get("commands_details").starts_with(&format!("名称：{name}")));
+                assert!(p.get("commands_details").contains(&format!("位置：{}", item.display()).replace('\\', "\\\\")), "{}", p.get("commands_details"));
+                assert!(whole(&p, "details"), "the details are not cut: {:?}", p.fits);
+                assert_shown(&p, "details", p.get("commands_details"));
+                run(&l, &setup, &[("click", "移除")]);
+                let p = page(&l, &setup, "the confirm row", |p| p.get("commands_confirm").starts_with("1\t"));
+                assert!(p.get("commands_confirm").ends_with("它的别名、固定与使用历史会一并删除。"), "{}", p.get("commands_confirm"));
+                assert!(whole(&p, "confirm"), "the warning is not cut: {:?}", p.fits);
+                assert!(p.fits["confirm"].1 > p.fits["status"].0, "premise: the question takes more than one line: {:?}", p.fits);
+                assert_shown(&p, "confirm", &p.get("commands_confirm")["1\t".len()..]);
+                l.quit();
+            }
+
+            /// The `commands_kept` field that says a check is pending.
+            fn checking(p: &Page) -> &str {
+                p.get("commands_kept").split('\t').nth(5).unwrap_or("")
+            }
+
+            /// The test-only fault signals: whether the check's thread is held with its answer, whether a wake was skipped.
+            fn faults(p: &Page) -> (bool, bool) {
+                let mut f = p.get("commands_faults").split('\t').map(|v| v == "1");
+                (f.next().unwrap_or(false), f.next().unwrap_or(false))
+            }
+
+            /// Re-check B1 to B3, the review's schedule: a.txt and b.txt missing, 全部移除 accepted, its check held
+            /// after it has found both absent. While it is held, a second 移除全部失效项 is refused; a.txt comes back,
+            /// is removed on its own and added again, pinned and given an alias. Released, the old answer is stale:
+            /// nothing is removed, the replacement keeps its pin and alias, and the row asks again for b.txt alone.
+            #[test]
+            fn a_held_answer_after_a_change_removes_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-hold");
+                let a = setup.root.dir("资料").join("a.txt");
+                let b = setup.root.dir("资料").join("b.txt");
+                let a_s = a.display().to_string();
+                setup.write_user_data(&user_with(&[(&a, false), (&b, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_held_answer_after_a_change_removes_nothing", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("hold_check", ""), ("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                // The thread has its answer (both absent) and is held with it, before anything changes.
+                let p = page(&l, &setup, "the answer held", |p| faults(p).0);
+                assert_eq!(p.get("commands_status"), "正在确认这些条目是否仍然失效…");
+                assert_eq!(checking(&p), "1", "B2: one check pending: {}", p.get("commands_kept"));
+                run(&l, &setup, &[("click", "移除全部失效项")]);
+                let p = page(&l, &setup, "a second 移除全部失效项 refused", |p| p.get("commands_status") == "上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。");
+                assert!(p.get("commands_confirm").starts_with("0\t"), "B2: no second row while one check is pending");
+
+                std::fs::write(&a, b"back").unwrap();
+                run(&l, &setup, &[("select", "a.txt"), ("click", "移除"), ("confirm", "")]);
+                page(&l, &setup, "a.txt removed on its own", |p| p.names() == ["b.txt"]);
+                run(&l, &setup, &[("drop", &a_s)]);
+                page(&l, &setup, "a.txt added again", |p| p.get("commands_status") == "已添加 1 个条目。" && p.names().contains(&"a.txt"));
+                run(&l, &setup, &[("select", "a.txt"), ("click", "固定"), ("alias_text", "zqa"), ("click", "新增别名")]);
+                let p = page(&l, &setup, "the replacement pinned with an alias", |p| {
+                    p.rows.iter().any(|r| r.0.starts_with("a.txt") && r.0.contains("已固定")) && p.aliases.iter().any(|a| a.starts_with("zqa　→　a.txt"))
+                });
+                assert_eq!(checking(&p), "1", "still pending: {}", p.get("commands_kept"));
+                assert!(faults(&p).0, "still held with its answer");
+
+                run(&l, &setup, &[("release_check", "")]);
+                let p = page(&l, &setup, "the stale answer dropped", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
+                assert_eq!(p.get("commands_status"), "已失效的条目有变化，请重新确认。");
+                assert_eq!(p.names(), ["a.txt", "b.txt"], "B1: nothing removed by the stale answer");
+                let (line1, line2) = p.row("a.txt");
+                assert!(line1.contains("已固定") && !line1.contains("已失效"), "the replacement and its pin survive: {line1}");
+                assert!(line2.contains("别名：zqa"), "and its alias: {line2}");
+                assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "b.txt removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert_eq!(p.names(), ["a.txt"], "only the item still missing goes");
+                l.quit();
+            }
+
+            /// Re-check B3, a failed post: the check's wake is lost once. The answer waits in its channel; the page's
+            /// next step takes it, removes the two surely missing items and ends the pending check.
+            #[test]
+            fn a_lost_wake_is_made_up_at_the_next_step() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-wake");
+                let c = setup.root.dir("资料").join("c.txt");
+                let d = setup.root.dir("资料").join("d.txt");
+                setup.write_user_data(&user_with(&[(&c, false), (&d, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_lost_wake_is_made_up_at_the_next_step", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("lose_wake", ""), ("hold_taking", ""), ("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                // The thread sent its answer and skipped the wake; the page takes no answer until the test lets it, so
+                // what is seen here is the state with the answer waiting and no wake.
+                let p = page(&l, &setup, "the wake skipped", |p| faults(p).1);
+                assert_eq!(p.get("commands_status"), "正在确认这些条目是否仍然失效…", "nothing took the answer without a wake");
+                assert_eq!(checking(&p), "1", "{}", p.get("commands_kept"));
+                assert_eq!(p.names(), ["c.txt", "d.txt"]);
+                // Let go, then the next step of the page takes the answer.
+                run(&l, &setup, &[("release_taking", ""), ("query", "")]);
+                let p = page(&l, &setup, "the next step took the answer", |p| p.get("commands_status") == "已移除 2 个自添条目。");
+                assert!(p.names().is_empty(), "{:?}", p.rows);
+                assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
+                l.quit();
+            }
+
+            /// Review 4, SAFE-404: 移除 opened for a.txt, then a drop adds c.txt, which moves the revision. The click on
+            /// the row's 移除 removes nothing: the row is shown again with the focus on 取消, its default. Accepted
+            /// again, a.txt goes.
+            #[test]
+            fn a_stale_remove_click_asks_again_with_the_focus_on_cancel() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-stale");
+                let a = setup.root.dir("资料").join("a.txt");
+                let b = setup.root.dir("资料").join("b.txt");
+                let c = setup.root.dir("资料").join("c.txt");
+                for f in [&a, &b, &c] {
+                    std::fs::write(f, b"stale").unwrap();
+                }
+                let c_s = c.display().to_string();
+                setup.write_user_data(&user_with(&[(&a, false), (&b, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_stale_remove_click_asks_again_with_the_focus_on_cancel", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", "a.txt"), ("click", "移除")]);
+                page(&l, &setup, "the confirm row for a.txt", |p| p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"));
+                run(&l, &setup, &[("drop", &c_s)]);
+                let p = page(&l, &setup, "c.txt added, the row still open", |p| p.names().contains(&"c.txt"));
+                assert!(p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"), "{}", p.get("commands_confirm"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the row shown again", |p| p.get("commands_status") == "这个条目有变化，请重新确认。");
+                assert!(p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"), "{}", p.get("commands_confirm"));
+                assert_eq!(p.get("commands_focus"), "confirm_cancel", "SAFE-404: 取消 keeps the focus");
+                assert_eq!(p.names(), ["a.txt", "b.txt", "c.txt"], "nothing removed by the stale click");
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "a.txt removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert_eq!(p.names(), ["b.txt", "c.txt"]);
+                assert_eq!(p.get("commands_focus"), "list", "with no row open, the list has the focus");
+                l.quit();
+            }
+
+            /// Review 4: 全部移除 for missing a.txt, its check held with its answer; the person opens 移除 for a.txt.
+            /// Released, the answer removes a.txt, and the 移除 row closes with it: no row asks for an item that is gone.
+            #[test]
+            fn a_remove_row_closes_when_the_check_removes_its_item() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-dead");
+                let a = setup.root.dir("资料").join("a.txt");
+                setup.write_user_data(&user_with(&[(&a, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_remove_row_closes_when_the_check_removes_its_item", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "a.txt failed", |p| p.rows.len() == 1 && p.rows[0].0.contains("已失效"));
+                run(&l, &setup, &[("hold_check", ""), ("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for one", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                page(&l, &setup, "the answer held", |p| faults(p).0);
+                run(&l, &setup, &[("select", "a.txt"), ("click", "移除")]);
+                page(&l, &setup, "the 移除 row for a.txt", |p| p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"));
+                run(&l, &setup, &[("release_check", "")]);
+                let p = page(&l, &setup, "a.txt removed by the check", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert!(p.names().is_empty(), "{:?}", p.rows);
+                assert_eq!(p.get("commands_confirm"), "0\t", "the 移除 row closed with its item");
+                assert_eq!(p.get("commands_kept").split('\t').nth(3), Some("0"), "{}", p.get("commands_kept"));
+                l.quit();
+            }
+
+            /// Re-check B1, an answer that cannot say: one item's path is a name the system refuses (`try_exists` gives
+            /// an error, ERROR_INVALID_NAME), the other surely missing. Nothing is removed, not even the missing one,
+            /// and the notice counts the item that could not be checked.
+            #[test]
+            fn an_item_that_cannot_be_checked_removes_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-unknown");
+                let gone = setup.root.dir("资料").join("gone.txt");
+                let refused = setup.root.dir("资料").join("bad<name>.txt");
+                setup.write_user_data(&user_with(&[(&gone, false), (&refused, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("an_item_that_cannot_be_checked_removes_nothing", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the notice", |p| p.get("commands_status") == "有 1 个条目无法确认是否仍然失效，未移除任何条目。");
+                assert_eq!(p.rows.len(), 2, "B1: nothing removed: {:?}", p.rows);
+                assert!(p.get("commands_confirm").starts_with("0\t"), "no row asks: {}", p.get("commands_confirm"));
+                assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
                 l.quit();
             }
         }

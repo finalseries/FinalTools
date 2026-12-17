@@ -165,6 +165,33 @@ impl ProgramName {
     pub fn as_str(&self) -> &str {
         &self.shown
     }
+
+    /// PR 6 (B12): the name where a line must stay short (the page's result line, the pick menu, the notices): as
+    /// written up to [`SHORT_CHARS`] characters; a longer name keeps its first 14 and its last 9 characters (the
+    /// extension stays) with `…` between, 24 characters in all. The full name is in the list's row.
+    pub fn short(&self) -> String {
+        let n = self.shown.chars().count();
+        if n <= SHORT_CHARS {
+            return self.shown.to_string();
+        }
+        let head: String = self.shown.chars().take(14).collect();
+        let tail: String = self.shown.chars().skip(n - 9).collect();
+        format!("{head}…{tail}")
+    }
+}
+
+/// The longest name [`ProgramName::short`] shows as written.
+pub const SHORT_CHARS: usize = 24;
+
+/// The labels of a menu of names (finding 17 of review round 2): each name's [`ProgramName::short`], except that
+/// names whose short forms are equal are all shown in full, so two entries never read alike.
+pub fn short_labels(names: &[ProgramName]) -> Vec<String> {
+    let shorts: Vec<String> = names.iter().map(ProgramName::short).collect();
+    names
+        .iter()
+        .zip(&shorts)
+        .map(|(n, s)| if shorts.iter().filter(|x| *x == s).count() > 1 { n.as_str().to_string() } else { s.clone() })
+        .collect()
 }
 
 impl PartialEq for ProgramName {
@@ -221,6 +248,27 @@ impl NoSummonList {
     pub fn iter(&self) -> impl Iterator<Item = &ProgramName> {
         self.0.iter()
     }
+
+    /// PR 6 (REQ-422, 加入不呼出名单 and the page's 加入): the list with `name`, and whether it was already there (its
+    /// first spelling then stays).
+    pub fn with(&self, name: ProgramName) -> (NoSummonList, Listed) {
+        let mut set = self.0.clone();
+        let listed = if set.insert(name) { Listed::Added } else { Listed::Already };
+        (NoSummonList(set), listed)
+    }
+
+    /// PR 6 (the page's 移除): the list without `file_name`, compared without regard to case.
+    pub fn without(&self, file_name: &str) -> NoSummonList {
+        let key = PathKey::from_windows_path(file_name.trim());
+        NoSummonList(self.0.iter().filter(|n| n.key != key).cloned().collect())
+    }
+}
+
+/// What [`NoSummonList::with`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listed {
+    Added,
+    Already,
 }
 
 /// What a command hotkey runs: an entry or a named action, never a content action (REQ-417). A named action this
@@ -488,6 +536,61 @@ pub(crate) mod tests {
         format!(r#"{{ "v": 1, "data": {data} }}"#)
     }
 
+    /// PR 6 (B11): the pick menu and the list share one equality. Two spellings that differ only in a non-ASCII
+    /// letter's case are one program; the first spelling stays.
+    #[test]
+    fn a_name_differing_only_in_non_ascii_case_is_one_entry() {
+        let first = ProgramName::new("É.exe").unwrap();
+        let second = ProgramName::new("é.EXE").unwrap();
+        assert_eq!(first, second);
+        let (list, listed) = NoSummonList::default().with(first);
+        assert_eq!(listed, Listed::Added);
+        let (list, listed) = list.with(second);
+        assert_eq!(listed, Listed::Already);
+        assert_eq!(list.iter().map(ProgramName::as_str).collect::<Vec<_>>(), ["É.exe"]);
+        assert!(list.contains("é.exe"));
+    }
+
+    /// PR 6 (sketch 12.1, 移除): a removal named in another case takes that one entry off, whatever its spelling, and
+    /// keeps every other name with its own spelling; a name not listed changes nothing.
+    #[test]
+    fn a_removal_in_another_case_takes_one_entry_and_keeps_the_others() {
+        let names = ["Game.exe", "obs64.exe", "Steam.EXE"].map(|n| ProgramName::new(n).unwrap());
+        let list = NoSummonList::new(names);
+        let after = list.without("gAME.EXE");
+        assert_eq!(after.iter().map(ProgramName::as_str).collect::<Vec<_>>(), ["obs64.exe", "Steam.EXE"]);
+        assert!(!after.contains("game.exe"));
+        let after = after.without(" STEAM.exe ");
+        assert_eq!(after.iter().map(ProgramName::as_str).collect::<Vec<_>>(), ["obs64.exe"], "trimmed and folded as `contains` does");
+        assert_eq!(after.without("Games.exe").iter().map(ProgramName::as_str).collect::<Vec<_>>(), ["obs64.exe"], "an unlisted name removes nothing");
+        assert_eq!(list.iter().count(), 3, "the original list is not changed");
+    }
+
+    #[test]
+    fn a_long_name_is_shortened_to_24_characters_with_its_extension() {
+        let fits = ProgramName::new("abcdefghijklmnopqrst.exe").unwrap();
+        assert_eq!(fits.short(), "abcdefghijklmnopqrst.exe", "24 characters: as written");
+        let wide = ProgramName::new(&format!("{}.exe", "游".repeat(251))).unwrap();
+        assert_eq!(wide.short(), format!("{}…{}.exe", "游".repeat(14), "游".repeat(5)));
+        assert_eq!(wide.short().chars().count(), SHORT_CHARS);
+        // A character outside the BMP is one character, never split.
+        let astral = ProgramName::new(&format!("{}.exe", "😀".repeat(30))).unwrap();
+        assert_eq!(astral.short().chars().count(), SHORT_CHARS);
+    }
+
+    #[test]
+    fn two_names_that_shorten_alike_are_shown_in_full() {
+        let a = ProgramName::new("abcdefghijklmnAA12345.exe").unwrap();
+        let b = ProgramName::new("abcdefghijklmnBB12345.exe").unwrap();
+        let c = ProgramName::new("game.exe").unwrap();
+        assert_eq!(a.short(), b.short(), "the review's pair: the last nine characters are the same");
+        assert_eq!(
+            short_labels(&[a, b, c]),
+            ["abcdefghijklmnAA12345.exe", "abcdefghijklmnBB12345.exe", "game.exe"],
+            "both shown in full; the others as short() gives"
+        );
+    }
+
     #[test]
     fn prefs_round_trip_and_rules() {
         let p = every_field_changed();
@@ -534,11 +637,16 @@ pub(crate) mod tests {
         assert!(!merged.no_summon.contains("Games.exe"));
         // Disabled entries.
         assert_eq!(decode(&with_data(r#"{ "disabled_entries": ["lnk|a", "action|lock"] }"#)), Err(Refused::Invalid(Field::DisabledEntry { index: 1 })));
+        assert_eq!(DisabledEntries::new([EntryKey::new("action|settings")]), Err(NotAnEntry { index: 0 }));
+    }
+
+    /// REQ-425: the page's setter adds and removes an entry and refuses an action's key, 设置's too.
+    #[test]
+    fn disabled_entries_set_takes_entries_only() {
         let set = DisabledEntries::default().set(&EntryKey::new("lnk|a"), true).unwrap();
         assert!(set.contains(&EntryKey::new("lnk|a")));
         assert_eq!(set.set(&EntryKey::new("lnk|a"), false), Ok(DisabledEntries::default()));
         assert_eq!(set.set(&EntryKey::new("action|settings"), true), Err(NotAnEntry { index: 0 }), "设置 can never be in the set");
-        assert_eq!(DisabledEntries::new([EntryKey::new("action|settings")]), Err(NotAnEntry { index: 0 }));
     }
 
     /// The format of spec 2.9's file as this build writes it: the wrapper, the names, and a hotkey in 01's form.

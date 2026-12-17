@@ -11,6 +11,7 @@ use super::commands::{self, CommandsSaid};
 use super::general::{self, GeneralEdit, GeneralNow};
 use super::hotkeys::{self, HotkeysNow, HotkeysSaid};
 use super::launcher::{self, Reason, Said};
+use super::quiet::{self, QuietNow, QuietSaid};
 use super::more;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,10 @@ pub enum PageId {
     Appearance,
     /// 04's 快捷键 page (REQ-414 to REQ-416).
     Hotkeys,
+    /// 04's 指令 page (REQ-424 to REQ-427).
+    Commands,
+    /// 04's 免打扰 page (REQ-420 to REQ-422), sixth, after 指令 (decisions.md, page order: each PR appends its pages).
+    Quiet,
     /// 02's settings (REQ-428, REQ-429), on [`super::more`].
     Clipboard,
     /// 03's settings (REQ-430), on [`super::more`].
@@ -30,25 +35,23 @@ pub enum PageId {
     Data,
     /// 关于 (REQ-436), on [`super::more`].
     About,
-    /// 04's 指令 page (REQ-424 to REQ-427).
-    Commands,
 }
 
 impl PageId {
     /// The page list's order; the first shows when the window opens (REQ-403). The window lists 常规 only when the
     /// app installed its hooks ([`super::pages_shown`]).
-    /// Main's four pages first and in their order; the pages the PRs in flight add after them (owner's ruling).
     pub const ALL: &'static [PageId] = &[
         PageId::General,
         PageId::Launcher,
         PageId::Appearance,
         PageId::Hotkeys,
-        // PR 9's pages come after the earlier ones, as PR 6's 免打扰 does (its Q6), so no page's row moves.
+        PageId::Commands,
+        PageId::Quiet,
+        // PR 9's pages come after the earlier ones (decisions.md, K-431 and the page order), so no page's row moves.
         PageId::Clipboard,
         PageId::Actions,
         PageId::Data,
         PageId::About,
-        PageId::Commands,
     ];
 
     pub fn title(self) -> &'static str {
@@ -57,11 +60,12 @@ impl PageId {
             PageId::Launcher => "输入窗",
             PageId::Appearance => "外观",
             PageId::Hotkeys => "快捷键",
+            PageId::Commands => ft_prefs_core::commands::text::TITLE,
+            PageId::Quiet => quiet::text::TITLE,
             PageId::Clipboard => "剪贴板历史",
             PageId::Actions => "动作",
             PageId::Data => "数据",
             PageId::About => "关于",
-            PageId::Commands => ft_prefs_core::commands::text::TITLE,
         }
     }
 }
@@ -79,9 +83,10 @@ pub enum Page {
     Launcher(launcher::Page),
     Appearance(appearance::Page),
     Hotkeys(hotkeys::Page),
+    Commands(commands::Page),
+    Quiet(quiet::Page),
     /// One of PR 9's pages; its controls are [`super::more`]'s.
     Form(PageId),
-    Commands(commands::Page),
 }
 
 impl Page {
@@ -93,8 +98,10 @@ impl Page {
         general: Option<&GeneralNow>,
         appearance: Option<&AppearanceNow>,
         hotkeys: Option<&HotkeysNow>,
+        quiet: Option<&QuietNow>,
     ) -> Option<Page> {
         match id {
+            PageId::Quiet => quiet::Page::create(host, quiet?).map(Page::Quiet),
             PageId::Hotkeys => hotkeys::Page::create(host, hotkeys?).map(Page::Hotkeys),
             PageId::Commands => commands::Page::create(host).map(Page::Commands),
             PageId::General => general::Page::create(host, general?).map(Page::General),
@@ -110,8 +117,9 @@ impl Page {
             Page::Launcher(_) => PageId::Launcher,
             Page::Appearance(_) => PageId::Appearance,
             Page::Hotkeys(_) => PageId::Hotkeys,
-            Page::Form(id) => *id,
             Page::Commands(_) => PageId::Commands,
+            Page::Quiet(_) => PageId::Quiet,
+            Page::Form(id) => *id,
         }
     }
 
@@ -121,8 +129,9 @@ impl Page {
             Page::Launcher(p) => p.all().to_vec(),
             Page::Appearance(p) => p.all().to_vec(),
             Page::Hotkeys(p) => p.all().to_vec(),
-            Page::Form(_) => more::form_of(|f| f.all()).unwrap_or_default(),
             Page::Commands(p) => p.all().to_vec(),
+            Page::Quiet(p) => p.all().to_vec(),
+            Page::Form(_) => more::form_of(|f| f.all()).unwrap_or_default(),
         }
     }
 
@@ -132,8 +141,9 @@ impl Page {
             Page::Launcher(p) => p.framed().to_vec(),
             Page::Appearance(p) => p.framed().to_vec(),
             Page::Hotkeys(p) => p.framed().to_vec(),
-            Page::Form(_) => more::form_of(|f| f.framed()).unwrap_or_default(),
             Page::Commands(p) => p.framed().to_vec(),
+            Page::Quiet(p) => p.framed().to_vec(),
+            Page::Form(_) => more::form_of(|f| f.framed()).unwrap_or_default(),
         }
     }
 
@@ -143,10 +153,11 @@ impl Page {
             Page::Launcher(p) => p.set_font(font, dpi),
             Page::Appearance(p) => p.set_font(font, dpi),
             Page::Hotkeys(p) => p.set_font(font, dpi),
+            Page::Commands(p) => p.set_font(font, dpi),
+            Page::Quiet(p) => p.set_font(font, dpi),
             Page::Form(_) => {
                 let _ = more::form_of(|f| f.set_font(font, dpi));
             }
-            Page::Commands(p) => p.set_font(font, dpi),
         }
     }
 
@@ -156,16 +167,25 @@ impl Page {
             Page::Launcher(p) => p.layout(dpi, width, scroll),
             Page::Appearance(p) => p.layout(dpi, width, scroll),
             Page::Hotkeys(p) => p.layout(dpi, width, scroll),
-            Page::Form(_) => more::form_of(|f| f.layout(dpi, width, scroll)).unwrap_or(0),
             Page::Commands(p) => p.layout(dpi, width, scroll),
+            Page::Quiet(p) => p.layout(dpi, width, scroll),
+            Page::Form(_) => more::form_of(|f| f.layout(dpi, width, scroll)).unwrap_or(0),
         }
     }
 
     /// What a notification means for the 输入窗 page's waiting changes; nothing from the 常规 page.
     pub fn command(&self, id: u16, code: u32) -> Said {
         match self {
-            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => Said::Nothing,
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => Said::Nothing,
             Page::Launcher(p) => p.command(id, code),
+        }
+    }
+
+    /// A notification on the 免打扰 page; `None` from the other pages.
+    pub fn quiet_command(&self, id: u16, code: u32) -> Option<QuietSaid> {
+        match self {
+            Page::Quiet(p) => Some(p.command(id, code)),
+            _ => None,
         }
     }
 
@@ -197,7 +217,7 @@ impl Page {
     pub fn general_command(&self, id: u16, code: u32) -> Option<GeneralEdit> {
         match self {
             Page::General(p) => p.command(id, code),
-            Page::Launcher(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => None,
+            Page::Launcher(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => None,
         }
     }
 
@@ -210,21 +230,21 @@ impl Page {
 
     pub fn number_field(&self, hwnd: HWND) -> Option<LimitField> {
         match self {
-            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => None,
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => None,
             Page::Launcher(p) => p.number_field(hwnd),
         }
     }
 
     pub fn field_control(&self, f: LimitField) -> HWND {
         match self {
-            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => HWND::default(),
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => HWND::default(),
             Page::Launcher(p) => p.field_control(f),
         }
     }
 
     pub fn text(&self, f: LimitField) -> String {
         match self {
-            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => String::new(),
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => String::new(),
             Page::Launcher(p) => p.text(f),
         }
     }
@@ -235,6 +255,7 @@ impl Page {
             Page::Appearance(p) => p.role(h),
             Page::Hotkeys(p) => p.role(h),
             Page::Commands(p) => p.role(h),
+            Page::Quiet(p) => p.role(h),
             Page::Launcher(p) => p.role(h),
             Page::Form(_) => more::form_of(|f| f.role(h)).unwrap_or(launcher::Role::Text),
         }
@@ -246,6 +267,7 @@ impl Page {
             Page::Appearance(p) => p.first_focus(),
             Page::Hotkeys(p) => p.first_focus(),
             Page::Commands(p) => p.first_focus(),
+            Page::Quiet(p) => p.first_focus(),
             Page::Launcher(p) => p.first_focus(),
             Page::Form(_) => more::form_of(|f| f.first_focus()).unwrap_or_default(),
         }
@@ -253,35 +275,35 @@ impl Page {
 
     pub fn refresh(&self, before: &Current, now: &Current, keep: impl Fn(LauncherField) -> bool) {
         match self {
-            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => {}
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => {}
             Page::Launcher(p) => p.refresh(&before.launcher, &now.launcher, keep),
         }
     }
 
     pub fn show(&self, f: LauncherField, now: &Current, reason: Reason) {
         match self {
-            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => {}
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => {}
             Page::Launcher(p) => p.show(f, &now.launcher, reason),
         }
     }
 
     pub fn shows_reason(&self, f: LauncherField) -> bool {
         match self {
-            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => false,
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => false,
             Page::Launcher(p) => p.shows_reason(f),
         }
     }
 
     pub fn control(&self, f: LauncherField) -> HWND {
         match self {
-            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => HWND::default(),
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => HWND::default(),
             Page::Launcher(p) => p.control(f),
         }
     }
 
     pub fn reason_line(&self, f: LauncherField) -> HWND {
         match self {
-            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Form(_) | Page::Commands(_) => HWND::default(),
+            Page::General(_) | Page::Appearance(_) | Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => HWND::default(),
             Page::Launcher(p) => p.reason_line(f),
         }
     }
@@ -292,6 +314,7 @@ impl Page {
             Page::Appearance(p) => p.destroy(),
             Page::Hotkeys(p) => p.destroy(),
             Page::Commands(p) => p.destroy(),
+            Page::Quiet(p) => p.destroy(),
             Page::Launcher(p) => p.destroy(),
             Page::Form(_) => more::destroy(),
         }

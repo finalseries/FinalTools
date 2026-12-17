@@ -4,6 +4,8 @@
 //! - [`clipfields`]: the settings window's fields for 02's settings, and the hold of a reset clipboard group.
 //! - [`diagnostics`]: the text 复制诊断信息 copies, built from numbers only (REQ-436, SAFE-406).
 //! - [`backup`]: the backup file, its import check, and restore defaults (REQ-433 to REQ-435).
+//! - [`dnd`]: what is read about the foreground, the full-screen rule, what blocks which hotkey, and the guard that
+//!   turns window events and presses into evaluations (REQ-420 to REQ-423, SAFE-408).
 //! - [`fields`]: the settings window's fields for 01's settings: how each is set, read, refused and committed.
 //! - [`groups`]: the four settings groups (01's, 02's, 03's and this module's), each with its file and its own
 //!   decoder and encoder, and the checks that decide when a whole group starts from its defaults (REQ-408, SAFE-403).
@@ -20,6 +22,8 @@
 //!   arithmetic.
 //! - [`bindings`]: command hotkeys as plain data: which equals the summon or history hotkey (D11), which an earlier one.
 //! - [`startup`]: 开机启动 (REQ-410): the Run value's text, the approval states and the test builds' fake entry.
+//! - [`commands`]: the 指令 page's model (REQ-424 to REQ-427); [`bulk`]: its confirm rows, 移除全部失效项's check before it
+//!   removes anything and the user items' revision rule; [`wrap`]: lines for a label that cuts what it cannot break.
 //!
 //! A type that holds an ft-common [`Hotkey`](ft_common::summon::Hotkey) derives at most `Clone, Copy, Debug,
 //! PartialEq, Eq`, the derives `Hotkey` itself has:
@@ -38,10 +42,12 @@
 pub mod actionfields;
 pub mod backup;
 pub mod bindings;
+pub mod bulk;
 pub mod clipfields;
 pub mod cliphold;
 pub mod commands;
 pub mod diagnostics;
+pub mod dnd;
 pub mod fields;
 pub mod groups;
 pub mod hotkey;
@@ -54,3 +60,4 @@ pub mod prefs;
 pub mod recorder;
 pub mod startup;
 pub mod table;
+pub mod wrap;

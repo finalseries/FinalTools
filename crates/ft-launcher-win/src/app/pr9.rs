@@ -447,7 +447,7 @@ fn backup(b: more::Backup) -> Option<String> {
 
 /// The owner, DPI and font of a confirm: over the settings window.
 fn dialog_parts() -> (HWND, u32, HFONT) {
-    let owner = crate::settings::window().unwrap_or_else(|| super::handles().hwnd);
+    let owner = crate::settings::open_window().unwrap_or_else(|| super::handles().hwnd);
     let (dpi, font) = super::with(|a| (a.font_dpi, a.font)).unwrap_or((96, HFONT::default()));
     (owner, dpi, font)
 }
