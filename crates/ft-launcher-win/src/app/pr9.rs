@@ -285,7 +285,7 @@ impl Host for App {
     }
 
     fn tell(&mut self, n: usize) {
-        super::show_notice(&text::held(n));
+        super::show_reminder(&text::held(n));
     }
 }
 
@@ -430,7 +430,19 @@ pub(super) fn install() {
         open,
         copy_diagnostics,
         about,
+        backup,
     });
+}
+
+/// 04's PR 10: a backup button of the 数据 page, its confirms owned by the settings window like the page's own.
+fn backup(b: more::Backup) -> more::BackupLine {
+    let (owner, _, _) = dialog_parts();
+    let ask = match b {
+        more::Backup::Export => super::BackupAsk::Export,
+        more::Backup::Import => super::BackupAsk::Import,
+        more::Backup::Restore => super::BackupAsk::Restore,
+    };
+    super::backup_ui(ask, owner, confirm)
 }
 
 /// The owner, DPI and font of a confirm: over the settings window.

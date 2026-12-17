@@ -1272,6 +1272,39 @@ impl Setup {
         l
     }
 
+    /// 04's PR 10: [`Setup::start_as_written`] with `--data-dir` given as `data`, relative to the setup's root, which
+    /// is the process's current directory (finding 6). The data folder is the same; only its spelling differs.
+    pub fn start_relative(&self) -> Launcher {
+        let base = self.command();
+        let mut args: Vec<std::ffi::OsString> = base.get_args().map(|a| a.to_os_string()).collect();
+        let at = args.iter().position(|a| a == "--data-dir").expect("the command names the data folder") + 1;
+        assert_eq!(std::path::Path::new(&args[at]), self.root.0.join("data"), "the data folder is the root's data");
+        args[at] = "data".into();
+        let mut cmd = Command::new(base.get_program());
+        cmd.args(args).current_dir(&self.root.0);
+        for (k, v) in base.get_envs() {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
+        let _ = std::fs::remove_file(self.state_file());
+        let child = ChildGuard::spawn(&mut cmd);
+        let mut l = Launcher { child: Some(child), state: self.state_file(), hwnd: HWND::default(), log: self.data.join("launcher.log") };
+        let title = ft_launcher_win::instance::window_title(&self.data);
+        let mut hwnd = HWND::default();
+        assert!(
+            wait_until(WAIT, || {
+                hwnd = find(ft_launcher_win::instance::CLASS, &title).unwrap_or_default();
+                !hwnd.is_invalid()
+            }),
+            "the launcher window, named by its absolute data folder"
+        );
+        l.hwnd = hwnd;
+        l.wait("the catalog scanned", |s| s.all_scanned);
+        l
+    }
+
     /// [`Setup::start`] on the files as the test left them in the data folder: nothing is written first.
     pub fn start_as_written(&self) -> Launcher {
         let _ = std::fs::remove_file(self.state_file());

@@ -3,6 +3,7 @@
 //! - [`actionfields`]: the settings window's edits of 03's settings and why one is refused (REQ-430).
 //! - [`clipfields`]: the settings window's fields for 02's settings, and the hold of a reset clipboard group.
 //! - [`diagnostics`]: the text 复制诊断信息 copies, built from numbers only (REQ-436, SAFE-406).
+//! - [`backup`]: the backup file, its import check, and restore defaults (REQ-433 to REQ-435).
 //! - [`dnd`]: what is read about the foreground, the full-screen rule, what blocks which hotkey, and the guard that
 //!   turns window events and presses into evaluations (REQ-420 to REQ-423, SAFE-408).
 //! - [`fields`]: the settings window's fields for 01's settings: how each is set, read, refused and committed.
@@ -10,6 +11,7 @@
 //!   decoder and encoder, and the checks that decide when a whole group starts from its defaults (REQ-408, SAFE-403).
 //! - [`prefs`]: this module's own settings in `preferences.json` (spec 2.9).
 //! - [`hotkey`]: the form a stored hotkey must have to be registered (REQ-414, REQ-416 ③).
+//! - [`journal`]: the roll-forward journal that makes an import or a restore all or nothing (SAFE-405).
 //! - [`keyname`]: the name a hotkey is shown and logged by (REQ-414).
 //! - [`table`]: each hotkey slot's stored value and whether the system holds it, the one path that registers and
 //!   releases (REQ-415, REQ-416, SAFE-402).
@@ -38,6 +40,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actionfields;
+pub mod backup;
 pub mod bindings;
 pub mod bulk;
 pub mod clipfields;
@@ -48,6 +51,7 @@ pub mod dnd;
 pub mod fields;
 pub mod groups;
 pub mod hotkey;
+pub mod journal;
 pub mod keyname;
 pub mod linked_notice;
 pub mod notice;

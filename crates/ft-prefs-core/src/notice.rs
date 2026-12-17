@@ -17,6 +17,36 @@ pub enum Report {
     Defaults(String),
     /// Its file was set aside at load under this name, and a replacement saved since runs.
     Recovered(String),
+    /// Not loaded: an import or a restore defaults passed its commit point and could not be finished yet (J2).
+    ImportPending,
+    /// Not loaded: the data folder holds an `import.pending` this build does not take (J4). It is left byte for byte,
+    /// so a later start of the same build finds it the same: unlike [`Report::ImportPending`], nothing is promised.
+    ImportRefused,
+    /// The import or restore finished at this start set the startup entry to this state, which a start never applies
+    /// (J5c): the person sets it.
+    StartupNotApplied(bool),
+    /// The import or restore finished at this start kept the holder's old file under this name before replacing it.
+    KeptByImport(String),
+    /// The import or restore finished at this start, or settled before it, may have had clipboard history limits that
+    /// a start never applies (04's integration with PR 9): the person checks them.
+    LimitsNotApplied,
+}
+
+/// The start notice's sentence for [`Report::ImportPending`], once whatever the holders.
+pub const IMPORT_PENDING: &str =
+    "FinalTools：上次的导入或恢复默认设置还没有完成，设置文件暂时无法替换。本次运行使用默认设置，不保存任何更改；下次启动时会再完成。";
+
+/// The start notice's sentence for [`Report::ImportRefused`], once whatever the holders.
+pub const IMPORT_REFUSED: &str = "FinalTools：数据文件夹中的 import.pending 不是本版本能处理的导入记录，已原样保留，设置文件没有被替换。本次运行使用默认设置，不保存任何更改；只要 import.pending 还在，以后启动也会这样。";
+
+/// The start notice's sentence for [`Report::LimitsNotApplied`]: fixed, since a start cannot tell whether the limits
+/// differed.
+pub const LIMITS_NOT_APPLIED: &str =
+    "FinalTools：上次导入备份或恢复默认设置时，剪贴板历史的最大条数、保留天数和图片总量上限如果与现在不同，就没有应用，请在设置的「剪贴板历史」页确认。";
+
+/// The start notice's sentence for [`Report::StartupNotApplied`].
+pub fn startup_not_applied(on: bool) -> String {
+    format!("FinalTools：上次导入备份或恢复默认设置时的开机启动（{}）可能没有应用，请在设置的「常规」页确认。", if on { "开启" } else { "关闭" })
 }
 
 /// The holder's name in notices.
@@ -47,17 +77,23 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Defaults(name) => Some((h, name.as_str())),
-            Report::Recovered(_) => None,
+            Report::Recovered(_) | Report::ImportPending | Report::ImportRefused | Report::StartupNotApplied(_) | Report::KeptByImport(_) | Report::LimitsNotApplied => None,
         })
         .collect();
     let recovered: Vec<(&Holder, &str)> = found
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Recovered(name) => Some((h, name.as_str())),
-            Report::Defaults(_) => None,
+            Report::Defaults(_) | Report::ImportPending | Report::ImportRefused | Report::StartupNotApplied(_) | Report::KeptByImport(_) | Report::LimitsNotApplied => None,
         })
         .collect();
     let mut parts = Vec::new();
+    if found.iter().any(|(_, r)| *r == Report::ImportPending) {
+        parts.push(IMPORT_PENDING.to_string());
+    }
+    if found.iter().any(|(_, r)| *r == Report::ImportRefused) {
+        parts.push(IMPORT_REFUSED.to_string());
+    }
     if !defaults.is_empty() {
         let groups: Vec<&Holder> = defaults.iter().map(|(h, _)| *h).filter(|h| **h != Holder::UserData).collect();
         let user = defaults.iter().any(|(h, _)| **h == Holder::UserData);
@@ -70,6 +106,17 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
         }
         let names: Vec<&str> = defaults.iter().map(|(_, n)| *n).collect();
         parts.push(format!("FinalTools：{}。原来的内容仍在数据文件夹中：{}。", clauses.join("；"), names.join("、")));
+    }
+    if let Some(on) = found.iter().find_map(|(_, r)| if let Report::StartupNotApplied(on) = r { Some(*on) } else { None }) {
+        parts.push(startup_not_applied(on));
+    }
+    if found.iter().any(|(_, r)| *r == Report::LimitsNotApplied) {
+        parts.push(LIMITS_NOT_APPLIED.to_string());
+    }
+    let kept: Vec<(&Holder, &str)> = found.iter().filter_map(|(h, r)| if let Report::KeptByImport(name) = r { Some((h, name.as_str())) } else { None }).collect();
+    if !kept.is_empty() {
+        let names: Vec<&str> = kept.iter().map(|(_, n)| *n).collect();
+        parts.push(format!("FinalTools：上次导入备份或恢复默认设置时，{}的文件已改名保留为 {}，换上了导入或恢复的内容。", quoted(kept.iter().map(|(h, _)| *h)), names.join("、")));
     }
     if !recovered.is_empty() {
         let names: Vec<&str> = recovered.iter().map(|(_, n)| *n).collect();
@@ -305,5 +352,25 @@ mod tests {
         kept.push(kept_notice(U, "userdata.json.unreadable-1", true, true));
         let both = kept.release("", None).unwrap();
         assert!(both.contains("settings.json.unreadable-1") && both.contains("userdata.json.unreadable-1"), "{both}");
+    }
+
+    /// Review 4, G3: a refused manifest is told once whatever the holders, by its file name, with the defaults and no
+    /// saving, and without the pending notice's promise that the next start finishes it.
+    #[test]
+    fn a_refused_manifest_is_told_by_name() {
+        let all: Vec<(Holder, Report)> = [L, C, A, P, U].into_iter().map(|h| (h, Report::ImportRefused)).collect();
+        assert_eq!(report_notice(&all).unwrap(), IMPORT_REFUSED);
+        assert!(IMPORT_REFUSED.contains(crate::journal::MANIFEST) && IMPORT_REFUSED.contains("默认设置") && IMPORT_REFUSED.contains("不保存任何更改"));
+        assert!(!IMPORT_REFUSED.contains("下次启动时会再完成") && IMPORT_PENDING.contains("下次启动时会再完成"));
+        assert!(one_line(IMPORT_REFUSED));
+    }
+
+    /// 04's integration with PR 9: a start that finished or found an import or a restore says, once and beside the
+    /// startup warning, that the clipboard limits were not applied if they differ; no values, since it cannot tell.
+    #[test]
+    fn the_limits_sentence_stands_beside_the_startup_warning() {
+        let found = [(P, Report::StartupNotApplied(true)), (C, Report::LimitsNotApplied)];
+        assert_eq!(report_notice(&found).unwrap(), format!("{} {LIMITS_NOT_APPLIED}", startup_not_applied(true)));
+        assert!(one_line(LIMITS_NOT_APPLIED) && LIMITS_NOT_APPLIED.contains("「剪贴板历史」"));
     }
 }

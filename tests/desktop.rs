@@ -13186,3 +13186,368 @@ mod preferences {
         }
     }
 }
+
+/// 04-preferences' PR 10: export, import and restore defaults through the test command `WM_TEST_BACKUP` (the plan's
+/// section 9: the backup's path comes from a file in the data folder, and the confirm step answers at once).
+mod backup {
+    use super::*;
+    use ft_launcher_core::persist::{decode_user_data, encode_user_data, USER_DATA_FILE};
+    use ft_launcher_core::settings::Settings;
+    use ft_launcher_win::app::WM_TEST_BACKUP;
+    use ft_prefs_core::groups::{decode, Group, Value};
+    use ft_prefs_core::startup::{decode_fake, encode_fake, RawEntry};
+
+    const F16: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x7F };
+    const F17: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x80 };
+    const ACTIONS: &str = r#"{"v":1,"data":{"bring_in_seconds":0,"disabled":["lock"],"engines":[{"name":"Example","template":"https://example.com/s?q={q}","enabled":true}]}}"#;
+    const FAKE: &str = "startup-entry.json";
+
+    fn name(g: Group) -> &'static str {
+        match g {
+            Group::Launcher => "launcher",
+            Group::Clipboard => "clipboard",
+            Group::Actions => "actions",
+            Group::Preferences => "preferences",
+        }
+    }
+
+    fn runs(s: &kit::State, g: Group) -> Value {
+        let line = s.settings.get(name(g)).unwrap_or_else(|| panic!("no settings line for {}", name(g)));
+        decode(g, line).unwrap_or_else(|e| panic!("the {} line does not decode: {e:?}", name(g)))
+    }
+
+    fn file(setup: &Setup, g: Group) -> Value {
+        decode(g, &std::fs::read_to_string(setup.data.join(g.file())).unwrap()).unwrap()
+    }
+
+    /// Runs `WM_TEST_BACKUP` with `wp`; the answer and the result line (`ok`, `refused` or `cancelled`, then the
+    /// notice). The question the confirm step was asked is left out; [`asked`] gives it.
+    fn backup(l: &Launcher, setup: &Setup, wp: usize) -> (isize, String) {
+        let _ = std::fs::remove_file(setup.data.join("backup-result.txt"));
+        let code = l.command(WM_TEST_BACKUP, wp);
+        let line = std::fs::read_to_string(setup.data.join("backup-result.txt")).unwrap_or_default();
+        let mut parts = line.splitn(3, '\t');
+        (code, format!("{}\t{}", parts.next().unwrap_or_default(), parts.next().unwrap_or_default()))
+    }
+
+    /// The question the last `WM_TEST_BACKUP` asked its confirm step; empty when none was asked.
+    fn asked(setup: &Setup) -> String {
+        let line = std::fs::read_to_string(setup.data.join("backup-result.txt")).unwrap_or_default();
+        line.splitn(3, '\t').nth(2).unwrap_or_default().to_string()
+    }
+
+    /// The test command's bit that answers the confirm step with 取消.
+    const CANCEL: usize = 0x100;
+
+    fn use_path(setup: &Setup, path: &std::path::Path) {
+        std::fs::write(setup.data.join("backup-path.txt"), path.to_string_lossy().as_bytes()).unwrap();
+    }
+
+    /// The settings files and the user data, byte for byte.
+    fn snapshot(setup: &Setup) -> Vec<(String, Option<Vec<u8>>)> {
+        Group::ALL.iter().map(|g| g.file()).chain([USER_DATA_FILE, FAKE]).map(|f| (f.to_string(), std::fs::read(setup.data.join(f)).ok())).collect()
+    }
+
+    fn user_data() -> UserData {
+        let mut u = UserData::default();
+        u.add_user_item(r"C:\FT-Test\Tool.exe", false);
+        let key = EntryKey::for_user_item(r"C:\FT-Test\Tool.exe");
+        u.set_aliases(&key, vec!["zb".to_string()]);
+        u.pin(&key);
+        u.record_open(Some("secret-示例"), &key);
+        u
+    }
+
+    fn started(name: &str) -> (Setup, Launcher) {
+        let mut setup = Setup::new(name);
+        setup.settings.pinned_limit = 7;
+        setup.write_settings();
+        std::fs::write(setup.data.join("preferences.json"), r#"{"v":1,"data":{"theme":"dark","no_summon":["Game.exe"],"command_hotkeys":[{"hotkey":{"ctrl":true,"alt":true,"shift":true,"win":false,"virtual_key":127},"target":"action|lock"}]}}"#).unwrap();
+        std::fs::write(setup.data.join("actions.json"), ACTIONS).unwrap();
+        std::fs::write(setup.data.join(USER_DATA_FILE), encode_user_data(&user_data())).unwrap();
+        std::fs::write(setup.data.join(FAKE), encode_fake(&RawEntry { command: Some(r#""C:\FT\finaltools.exe" --autostart"#.to_string()), approved: None })).unwrap();
+        let l = setup.start_as_written();
+        (setup, l)
+    }
+
+    /// REQ-435, D2, D11: every setting back to its default and the startup entry removed; kept: the disabled set, the
+    /// command hotkeys, the engines, the do-not-summon list and the command data. A kept command hotkey equal to the
+    /// restored summon hotkey stays and is named in the notice.
+    #[test]
+    fn restore_defaults_keeps_what_d11_keeps() {
+        let _one = serial();
+        let (setup, l) = started("restore");
+        hotkey_rows(&l, &setup, "before: the command row holds F16", |c, _| c.len() == 1 && c[0].len() == 5 && c[0][1] == F16_NAME && c[0][3].starts_with("registered "));
+        let user_before = std::fs::read(setup.data.join(USER_DATA_FILE)).unwrap();
+        let actions_before = file(&setup, Group::Actions);
+        let (code, result) = backup(&l, &setup, 3);
+        assert_eq!(code, 1, "{result}");
+        assert!(result.starts_with("ok\t已恢复默认设置。"), "{result}");
+        assert!(result.contains("第 1 个指令快捷键 Ctrl+Alt+Shift+F16（锁屏）与恢复默认后的呼出快捷键相同"), "D11: {result}");
+        let s = l.wait("the restored values", |s| runs(s, Group::Launcher) == Value::Launcher(Settings { hotkey: F16, ..Settings::default() }));
+        let clip = match runs(&s, Group::Clipboard) {
+            Value::Clipboard(c) => c,
+            v => panic!("{v:?}"),
+        };
+        assert_eq!(clip.hotkey, F17);
+        let Value::Preferences(p) = runs(&s, Group::Preferences) else { panic!() };
+        assert_eq!(p.theme, ft_prefs_core::prefs::ThemeMode::System);
+        assert!(p.no_summon.contains("game.exe"), "the do-not-summon list is kept");
+        assert_eq!(p.command_hotkeys.iter().count(), 1, "the clashing command hotkey is kept");
+        let (Value::Actions(now), Value::Actions(before)) = (runs(&s, Group::Actions), actions_before) else { panic!() };
+        assert_eq!(now.engines, before.engines, "engines kept");
+        assert_eq!(now.disabled, before.disabled, "switched-off actions kept");
+        assert_eq!(now.bring_in.seconds(), 3, "the bring-in time is a setting: back to its default");
+        for g in Group::ALL {
+            assert_eq!(file(&setup, g), runs(&s, g), "{g:?}: the file and the program agree");
+        }
+        let fake = decode_fake(&std::fs::read_to_string(setup.data.join(FAKE)).unwrap()).unwrap();
+        assert_eq!(fake.command, None, "D2: the startup entry is removed");
+        assert_eq!(std::fs::read(setup.data.join(USER_DATA_FILE)).unwrap(), user_before, "the command data is not a setting");
+        assert!(!setup.data.join("import.pending").exists());
+        // Review 13: the restored summon took F16 from the command row before the list was adopted again; the row is
+        // kept, unregistered and unavailable, and a restart reads the files into the same table.
+        let taken = |c: &[Vec<String>], s: &[String]| {
+            c.len() == 1 && c[0].len() == 5 && c[0][1] == F16_NAME && c[0][2] == "action|lock" && c[0][3] == "same" && s.len() == 2 && s[0] == F16_NAME && s[1].starts_with("registered ")
+        };
+        hotkey_rows(&l, &setup, "after the restore", taken);
+        l.quit();
+        let l = setup.start_as_written();
+        hotkey_rows(&l, &setup, "after a restart", taken);
+        l.quit();
+    }
+
+    /// Review 13: the summon at its default, held by another holder at start, is unavailable. A restore leaves the same
+    /// value, which the table answers with Same and does not register; the retry after the replacement registers it
+    /// once the other holder has let it go.
+    #[test]
+    fn restore_defaults_tries_an_unavailable_default_again() {
+        use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS;
+        let _one = serial();
+        let held = hold_chord(HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0), u32::from(F16.virtual_key));
+        assert!(held.granted, "this test holds F16");
+        let mut setup = Setup::new("restore-retry");
+        setup.settings.hotkey = F16;
+        setup.write_settings();
+        let l = setup.start_as_written();
+        hotkey_rows(&l, &setup, "the summon taken at start", |_, s| s.len() == 2 && s[0] == F16_NAME && s[1] == "taken");
+        drop(held);
+        let (code, result) = backup(&l, &setup, 3);
+        assert_eq!(code, 1, "{result}");
+        hotkey_rows(&l, &setup, "the summon held after the restore", |_, s| s.len() == 2 && s[0] == F16_NAME && s[1].starts_with("registered "));
+        l.quit();
+    }
+
+    /// PR 10's fix rounds 3 and 4, L5 (G2 C): a start that finds an interrupted run (its record finished, the
+    /// clipboard file still in its temporary place, holding the defaults) and a pending reduction (five items older
+    /// than the default retention). The start report carries the fixed sentence of `Report::LimitsNotApplied`; PR 9's
+    /// reminder arrives while it is on screen: the published notice holds both, the report first. No hotkey is held
+    /// by the test (G2 B): the desktop launcher already refuses the default history hotkey.
+    #[test]
+    fn the_start_report_stays_with_the_hold_reminder() {
+        let _one = serial();
+        let setup = Setup::new("start-report-reminder");
+        setup.write_settings();
+        std::fs::write(setup.data.join("clipboard.json.import-tmp"), Value::default_for(Group::Clipboard).encode()).unwrap();
+        std::fs::write(setup.data.join("import.pending"), r#"{"v":1,"files":[{"name":"clipboard.json","keep":null}],"autostart":null}"#).unwrap();
+        std::fs::write(setup.data.join("test-clip-seed.txt"), "5,400").unwrap();
+        let fixed = ft_prefs_core::notice::LIMITS_NOT_APPLIED;
+        let l = setup.start_as_written();
+        let s = l.wait("the start report with the reminder", |s| s.notice.as_deref().is_some_and(|n| n.contains(fixed) && n.contains("暂未生效")));
+        let n = s.notice.unwrap_or_default();
+        assert!(n.find(fixed) < n.find("暂未生效"), "the report first: {n}");
+        assert!(!setup.data.join("import.pending").exists(), "the interrupted run's record is gone once the start told");
+        l.quit();
+    }
+
+    /// The name the program gives [`F16`] in its state lines and notices.
+    const F16_NAME: &str = "Ctrl+Alt+Shift+F16";
+
+    /// Review 13: waits until the state file's `command` lines (binding, hotkey, target key, status, target state) and
+    /// the summon's `hotkey` line (hotkey, status) satisfy `want`; fails with the last ones seen.
+    fn hotkey_rows(l: &Launcher, setup: &Setup, what: &str, want: impl Fn(&[Vec<String>], &[String]) -> bool) {
+        let split = |rest: &str| rest.split('\t').map(str::to_string).collect::<Vec<_>>();
+        let mut last = None;
+        let ok = wait_until(WAIT, || {
+            let _ = l.state();
+            let Ok(text) = std::fs::read_to_string(setup.state_file()) else { return false };
+            if !text.lines().any(|x| x.starts_with("catalog\t")) {
+                return false;
+            }
+            let commands: Vec<Vec<String>> = text.lines().filter_map(|x| x.strip_prefix("command\t")).map(split).collect();
+            let summon = text.lines().find_map(|x| x.strip_prefix("hotkey\tsummon\t")).map(split).unwrap_or_default();
+            let done = want(&commands, &summon);
+            last = Some((commands, summon));
+            done
+        });
+        assert!(ok, "{what}: not reached; last {last:?}");
+    }
+
+    /// Finding 12's half this head has: the confirm step's 取消 changes nothing, for an import and for restore defaults,
+    /// and each is asked the question in full.
+    #[test]
+    fn the_confirm_steps_cancel_changes_nothing() {
+        let _one = serial();
+        let (setup, l) = started("cancel");
+        let out = setup.root.0.join("backup.json");
+        use_path(&setup, &out);
+        assert_eq!(backup(&l, &setup, 1).0, 1, "export");
+        let before = snapshot(&setup);
+        let state_before: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(backup(&l, &setup, CANCEL | 2), (3, "cancelled\t".to_string()));
+        assert_eq!(asked(&setup), ft_prefs_core::backup::text::IMPORT_ASK);
+        assert_eq!(backup(&l, &setup, CANCEL | 3), (3, "cancelled\t".to_string()));
+        assert_eq!(asked(&setup), ft_prefs_core::backup::text::RESTORE_ASK);
+        assert_eq!(snapshot(&setup), before, "no file changed");
+        let state_after: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(state_after, state_before, "nothing in effect changed");
+        l.quit();
+    }
+
+    /// Finding 6: a relative `--data-dir`, then an import whose Open dialog leaves the current directory at the
+    /// backup's folder (the test command changes it as the dialog may): every later write still goes to the data
+    /// folder the program started on.
+    #[test]
+    fn a_relative_data_dir_stays_where_it_started() {
+        let _one = serial();
+        let (setup, l) = started("relative");
+        l.quit();
+        let elsewhere = setup.root.dir("elsewhere");
+        let out = elsewhere.join("backup.json");
+        use_path(&setup, &out);
+        let l = setup.start_relative();
+        assert_eq!(backup(&l, &setup, 1).0, 1, "export");
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (1, "ok\t已导入备份。"), "import");
+        let (code, result) = backup(&l, &setup, 3);
+        assert_eq!(code, 1, "restore defaults: {result}");
+        l.wait("defaults in effect", |s| runs(s, Group::Launcher) == Value::Launcher(Settings { hotkey: F16, ..Settings::default() }));
+        assert_eq!(file(&setup, Group::Launcher), Value::Launcher(Settings { hotkey: F16, ..Settings::default() }), "written into the data folder it started on");
+        assert!(!elsewhere.join("data").exists() && !elsewhere.join("settings.json").exists(), "nothing written beside the backup");
+        l.quit();
+    }
+
+    /// K-427: a backup cut short, and one whose engine has no {q}: nothing changes, with the reason; the second names
+    /// the engine.
+    #[test]
+    fn k427_a_cut_backup_and_a_bad_engine_change_nothing() {
+        let _one = serial();
+        let (setup, l) = started("k427");
+        let out = setup.root.0.join("whole.json");
+        use_path(&setup, &out);
+        assert_eq!(backup(&l, &setup, 1).0, 1, "export");
+        let whole = std::fs::read_to_string(&out).unwrap();
+        let before = snapshot(&setup);
+        let state_before: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        let cut = setup.root.0.join("cut.json");
+        std::fs::write(&cut, &whole.as_bytes()[..whole.len() / 2]).unwrap();
+        use_path(&setup, &cut);
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (2, "refused\t无法导入：文件内容不完整或不是 JSON 文本。什么都没有改变。"));
+        assert_eq!(whole.matches("https://example.com/s?q={q}").count(), 1);
+        let bad = setup.root.0.join("bad.json");
+        std::fs::write(&bad, whole.replace("https://example.com/s?q={q}", "https://example.com/")).unwrap();
+        use_path(&setup, &bad);
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (2, "refused\t无法导入：第 1 个搜索引擎「Example」的地址模板不含 {q}。什么都没有改变。"));
+        assert_eq!(snapshot(&setup), before, "K-427: no file changed");
+        let state_after: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(state_after, state_before, "K-427: nothing in effect changed");
+        l.quit();
+    }
+
+    /// Review 3, G1 2: a start that finishes an import with a file to keep and a startup choice shows both in its
+    /// start notice, and the notice still holds both after the first message, whose drain of the mailboxes would
+    /// have placed a kept-file notice over it.
+    #[test]
+    fn a_keep_at_start_stays_with_the_startup_warning() {
+        let _one = serial();
+        let setup = Setup::new("keep-at-start");
+        setup.write_settings();
+        let keep = "clipboard.json.unreadable-7";
+        std::fs::write(setup.data.join("clipboard.json"), "{ unusable").unwrap();
+        std::fs::write(setup.data.join("clipboard.json.import-tmp"), Value::default_for(Group::Clipboard).encode()).unwrap();
+        std::fs::write(setup.data.join("import.pending"), format!(r#"{{"v":1,"files":[{{"name":"clipboard.json","keep":"{keep}"}}],"autostart":{{"on":true}}}}"#)).unwrap();
+        let l = setup.start_as_written();
+        let s = l.wait_notice("the start notice", "可能没有应用");
+        assert!(s.notice.as_deref().is_some_and(|n| n.contains(keep)), "{:?}", s.notice);
+        let s = l.state();
+        let n = s.notice.unwrap_or_default();
+        assert!(n.contains("可能没有应用") && n.contains(keep), "after the first drain: {n}");
+        assert!(!setup.data.join("import.pending").exists(), "closed once told");
+        l.quit();
+    }
+
+    /// Findings 8 and 9 through the app: each item the import refuses (a repeated member, 「设置」 switched off, an
+    /// alias on a named action, an alias on a content action, a blank alias) refuses with its reason, and no file
+    /// and nothing in effect changes.
+    #[test]
+    fn each_refused_item_changes_nothing() {
+        let _one = serial();
+        let (setup, l) = started("refused-items");
+        let out = setup.root.0.join("whole.json");
+        use_path(&setup, &out);
+        assert_eq!(backup(&l, &setup, 1).0, 1, "export");
+        let whole = std::fs::read_to_string(&out).unwrap();
+        let before = snapshot(&setup);
+        let state_before: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        let key = format!("\"{}\": [", EntryKey::for_user_item(r"C:\FT-Test\Tool.exe").as_str().replace('\\', "\\\\"));
+        let disabled = if whole.contains("\"disabled\": []") { whole.replace("\"disabled\": []", "\"disabled\": [\"settings\"]") } else { whole.replacen("\"disabled\": [", "\"disabled\": [\"settings\",", 1) };
+        let cases = [
+            ("member", whole.replacen("\"v\": 1,", "\"v\": 2,\n  \"v\": 1,", 1), "「v」重复"),
+            ("settings", disabled, "「设置」不能停用"),
+            ("named", whole.replacen(&key, "\"action|lock\": [", 1), "只有条目可以有别名"),
+            ("content", whole.replacen(&key, "\"action|web-search\": [", 1), "只有条目可以有别名"),
+            ("blank", whole.replacen("\"zb\"", "\" \"", 1), "为空"),
+        ];
+        for (name, text, why) in cases {
+            assert_ne!(text, whole, "{name}: the edit applies");
+            let path = setup.root.0.join(format!("{name}.json"));
+            std::fs::write(&path, text).unwrap();
+            use_path(&setup, &path);
+            let (code, result) = backup(&l, &setup, 2);
+            assert_eq!(code, 2, "{name}: {result}");
+            assert!(result.starts_with("refused	无法导入：") && result.contains(why) && result.ends_with("什么都没有改变。"), "{name}: {result}");
+            assert_eq!(snapshot(&setup), before, "{name}: no file changed");
+        }
+        let state_after: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(state_after, state_before, "nothing in effect changed");
+        l.quit();
+    }
+
+    /// REQ-433, REQ-434 (the parts of K-425 this PR's base has): the backup holds no usage history; after restore
+    /// defaults, the import brings every setting back without a restart, replaces the command data and keeps the
+    /// usage history (D3), and sets the startup entry again (D2).
+    #[test]
+    fn an_import_brings_everything_back() {
+        let _one = serial();
+        let (setup, l) = started("import");
+        let out = setup.root.0.join("backup.json");
+        use_path(&setup, &out);
+        let (code, result) = backup(&l, &setup, 1);
+        assert_eq!((code, result.as_str()), (1, "ok\t已导出备份：backup.json"));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(!text.contains("secret-示例"), "REQ-433: no usage history in the backup");
+        assert!(text.contains("\"format\": \"finaltools-backup\""));
+        let before: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(backup(&l, &setup, 3).0, 1, "restore defaults");
+        l.wait("defaults in effect", |s| runs(s, Group::Launcher) == Value::Launcher(Settings { hotkey: F16, ..Settings::default() }));
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (1, "ok\t已导入备份。"));
+        let s = l.wait("the imported values", |s| runs(s, Group::Launcher) == before[0]);
+        let after: Vec<Value> = Group::ALL.iter().map(|g| runs(&s, *g)).collect();
+        assert_eq!(after, before, "every group as exported, without a restart");
+        let u = decode_user_data(&std::fs::read_to_string(setup.data.join(USER_DATA_FILE)).unwrap()).unwrap();
+        let want = user_data();
+        assert_eq!((u.user_items, u.aliases, u.pinned), (want.user_items, want.aliases, want.pinned));
+        assert_eq!(u.history, want.history, "D3: usage history kept");
+        let fake = decode_fake(&std::fs::read_to_string(setup.data.join(FAKE)).unwrap()).unwrap();
+        assert!(fake.command.is_some(), "D2: the startup entry is set again");
+        l.quit();
+        // Restarted, the same values load: the files hold what was in effect.
+        let l = setup.start_as_written();
+        let again: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(again, before);
+        l.quit();
+    }
+}

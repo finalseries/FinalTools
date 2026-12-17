@@ -1035,3 +1035,155 @@ a cancel, the offline raise back, and an outside edit with no engine; and on the
 (the twin switched off and checked so in the file, then equal again before the removal), a draft moved down then
 saved, and every engine removed with the empty list then given the focus (the empty-text paint of PR 7's guard,
 52f2a27): the launcher still answers.
+
+## 12. Backup, import and restore defaults (PR 10)
+
+PR 10 adds 导出备份…, 导入备份… and 恢复默认设置… on the 数据 page (REQ-433 to REQ-435, SAFE-405). No crate,
+`windows` feature, hook, thread or timer is added.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The backup | `ft-prefs-core/src/backup.rs` | Pure. One JSON file: `format` `finaltools-backup`, `v` 1, the four group files' objects as the store writes them, the startup entry as a flag, and the command data (user items, aliases, pinned). No clipboard history, usage history, recents or window position (D3). `decode` reads a file of at most 4 MiB, runs each group's own decoder and then `check`, which refuses the whole file on the first rule it breaks and names the item: a hotkey of a bad form, two equal global hotkeys, a custom command missing when it is chosen, a blank or repeated user item, an alias PR 7's rule refuses, a repeated or content-action pin. Import never loosens a rule: every value goes through the rule a hand edit goes through. Export runs the same `check` first and warns when the file would be refused. |
+| The journal | `ft-prefs-core/src/journal.rs`, `ft-launcher-win/src/backup_disk.rs` | All or nothing across files (SAFE-405), by the five properties below. A run: nothing of a journal's in the way; `import.staging` names the temporary files the run will create (created exclusively, forced to disk); each new file as `<name>.import-tmp`, created exclusively and forced; `import.pending` written as `.tmp` and renamed (the commit point); then each file moved to its keep name if the manifest says so, each temporary file renamed over its file (`MoveFileExW` with `MOVEFILE_WRITE_THROUGH`), the startup entry set, the manifest removed once it is. |
+| The store | `ft-launcher-win/src/storage.rs` (`Store::replace`) | Under the files lock: the generations the caller took its values at (a group accepted since refuses), each value through the save boundary, a group file that could not be used or read given a keep name for the journal to move after the commit, the journal run, then each group accepted as if read anew, with queued saves dropped and the value delivered through its link, as a hand edit's is. The journal is looked at once, before the first load, save or replacement. |
+| The session | `ft-launcher-core/src/session.rs` (`Command::ReplaceCommandData`, owner approved) | Replaces the user items, aliases and pinned list whole; recents and usage history stay, a dropped item's too, so an item imported back finds its history again. |
+| The hub | `app.rs` (`export_backup`, `import_backup`, `restore_defaults`, `backup_ui`) | Confirm, then replace. The session takes its command data inside the commit, before the mailboxes are drained, so its next save cannot write the old data back. |
+
+### 12.1 What the journal must hold
+
+**The fault model these properties are claimed for.** In scope: the process stops at any step; one I/O failure at
+any step, once or from then on; a second start of the app; whatever the person does in the app afterwards. Out of
+scope, as known limits:
+
+- another program creating or changing files in the data folder under the names FinalTools reserves for the journal,
+  between a stop and the next start. The reserved names are `settings.json.import-tmp`, `clipboard.json.import-tmp`,
+  `actions.json.import-tmp`, `preferences.json.import-tmp`, `userdata.json.import-tmp`, `import.pending`,
+  `import.pending.tmp` and `import.staging`. In a person's words: do not put files with these names in the data
+  folder;
+- a second, independent failure while a failure is being handled.
+
+Out of scope never means anything goes: in every case nothing outside the exact names of J4 is deleted, moved or
+overwritten.
+
+- **J1, all old or all new.** After a stop at any point of an import or a restore, and after the next start, the group
+  files (and `userdata.json` for an import) are all the old ones or all the new ones. Before the commit no original
+  file is moved, renamed or changed: a file kept aside is moved by a step the manifest records, after the commit. A
+  failure before the commit leaves the folder as it was, and the notice says nothing changed.
+- **J2, committed means finished first.** A committed manifest is rolled forward at the store's first load, before
+  any group is loaded, before the session and the hotkeys are built, and before any save. If a rename keeps failing,
+  the journal stays and no group file is written in this run: in the run that made the import, the notice says the
+  files were only partly replaced and that nothing is saved until the next start; at a start that cannot finish it,
+  every group runs its defaults and the start notice says the import is not finished and will be at the next start.
+- **J3, one owner.** `Store::open` changes nothing in the folder; recovery and clean-up run at the first load, or
+  before the first batch of saves, which only the process that owns the folder makes. A second start hands over
+  without touching the journal or the data files (the log is outside this claim: an existing log line of the start
+  is written before the ownership decision). The writer looks at the journal before any batch with a save in it and
+  drops the batch while a committed journal is unfinished; a batch with nothing in it looks at nothing, so a second
+  start's store, opened and dropped, does not recover.
+- **J4, only its own files.** Recovery and clean-up act only on the four group files, `userdata.json`, their
+  temporary and keep names, the manifest and the staging record. A manifest or staging record naming anything else,
+  an absolute or parent path, a name twice, or of a form this build does not know, is refused, logged and left in
+  place; nothing is deleted on its account, and no import runs while it is there. The manifest, the staging record,
+  each file entry and the startup entry must be JSON objects of exactly the written form: each file entry with its
+  `keep` (a name or `null`, never left out), the startup entry with only `on`, and a staging record complete as the
+  writer makes it (the temporary files of a nonempty set of the five files, in their order, then the manifest's). A
+  positional array, a member left out or added, or any other form is refused the same way; a refused manifest also
+  freezes the store as J2 says, since it may stand for a committed run. Because it stays byte for byte, its start
+  notice names `import.pending` and promises nothing about a later start (unlike the pending notice of a run that
+  could not be finished yet), still with the defaults and no saving; an import or restore meanwhile is refused by
+  the same name. A temporary file is removed only when a staging record names it; one that exists
+  already makes the run refuse before it creates anything. A staging record that is a strict beginning of one this
+  build writes (a stop while it was being created) is removed alone; any other text that is not a whole record is
+  refused and left.
+- **J5, the startup entry** (owner item 26). It cannot be atomic with the files, and it never outlives them.
+  - **J5a.** The startup entry is applied only by the run that finished its own files, once, by the 常规 page's
+    rule: the raw entry, the executable it names and its approval are told apart; switching on an entry the system
+    switched off is refused, as on the page; applied means the requested state was read back.
+  - **J5b.** If it was not applied (refused, failed, or not confirmed), the operation's own notice says so by name
+    and where to set it. Nothing tries it again.
+  - **J5c.** In every other case it is not applied and the person is told: a start that finishes the files of a
+    journal with a startup entry, or finds them all in place, applies nothing; its start notice says the startup
+    setting from the backup may not have been applied and where to check it. So an old startup choice is never
+    applied over a later choice of the person.
+  - The manifest is removed only after the notice that tells what became of the entry is placed, so a stop between
+    deciding and telling is told at the next start. A file a start's recovery kept under another name is named in
+    the same start notice, taken once, so no later notice (the first drain of the mailboxes) places over the
+    warning; so is one an earlier, interrupted start of the same journal kept, found by its keep name (a run starts
+    only when no keep name exists), once per file. A new import or restore starts only when no journal is there:
+    one whose files are in place is told about first (that attempt changes nothing), and while one is unfinished
+    the new operation is refused with the pending notice.
+  - An export when the entry cannot be read, or in a build with no startup entry, is refused with its reason.
+- **The clipboard history's limits** (the integration with PR 9; J5's rule a second time). The journal's set keeps
+  `clipboard.json`, with the backup's or the defaults' values and its three limits (最大条数, 保留天数, 图片总量上限)
+  left as stored, so the history hotkey and every other value are all or nothing with the rest. The clipboard file is
+  guarded like the other replaced files: the generation is read before the links are drained and the stored limits
+  copied, and a value accepted from outside since refuses the replacement (fix round 4, M1; an import with
+  `IMPORT_STALE`, a restore takes its values again once). The wanted limits
+  are kept for every run, and the run that finished its files decides at its limits step, on the clipboard settings
+  in effect then: equal, nothing to do; different, the count first (`removal_count`). Zero applies; a positive count
+  the person did not agree to in the confirm step is asked first; a count that moves under PR 9's step is asked again
+  only while another attempt remains (four in all, as PR 9's own). Whenever the count cannot be had (no engine, the
+  lookup failed), a raise too, the limits stay as stored, `apply_agreed` is not called, and the question and the
+  result say so; when the question said so, the limits stay for that run even if a count can be had by the step (M2).
+  Whatever the run hands to PR 9's step is built on the clipboard settings read after the last question, so a field
+  changed from outside while a question was open (recording switched off) is carried, not written over; an answer
+  given on limits that were changed from outside since is not used: the new count is asked while a round remains,
+  else the limits stay (M1). Declined, or the step not done, the limits stay and the result names them; PR 9's Waiting (the new
+  limits stored and held after a failed put-back) is said in PR 9's own words alone. A start never applies them; its
+  notice says, in one fixed sentence beside the startup warning, that the limits from the backup or the defaults were
+  not applied if they differ, and where to check them. The journal never reads or writes `clipboard-hold.json`, and
+  no backup holds it. So: all five files or none; the three limits and the startup entry after them, once, by the step
+  the person confirmed; nothing removed from the history except through that step with a zero or confirmed count.
+- **The record closes only once the limits are on disk** (fix round 3, L1). PR 9's step queues its save of
+  `clipboard.json` and tells the engine; the store's writer puts the bytes on disk on its own thread. The run places
+  its result, then waits for the store's own flush (at most 2 s, the bound an action that ends the session waits) and
+  removes its manifest only when the flush answers that everything saved so far is on disk. Not confirmed, the
+  manifest stays: a stop before the bytes arrive is told by the next start (`Report::LimitsNotApplied`), and the next
+  backup flow of the same run asks the flush again first and removes the manifest once it answers; until then an
+  import or a restore is refused with the notice of an earlier run that is not finished. No timer and no polling.
+  A manifest whose removal fails (the flush confirmed, the file busy), at the end of a flow or at start, is treated
+  the same: it is not logged as closed, and the next flow tries the removal again (fix round 4, G2 A).
+- **One backup flow at a time** (L4). From the first file dialog to the last result no second export, import or
+  restore starts: the 数据 page's buttons and the test command do nothing while one is open (no dialog, no text).
+  Only the flow whose journal finished closes a manifest, after its result is placed; a refusal, an export or a
+  cancellation closes none. The one exception is a close this run already made and that did not complete (L1's
+  unconfirmed flush, G2 A's failed removal, at the end of a flow or at start): each next flow tries it again first.
+- **What a start has to tell stays on screen** (L5). The start's report (the startup-entry warning, kept files, the
+  clipboard limits sentence) is not replaced by PR 9's hold reminder: while it is still the notice on screen, the
+  reminder is placed after it on the same notice; otherwise the reminder shows alone, as before. This is the one
+  line of PR 9's that PR 10 changes (`app/pr9.rs`, the host's `tell` calls `show_reminder` instead of
+  `show_notice`).
+
+### 12.2 Choices and their reasons
+
+- **REQ-435 and the clipboard history.** Backup, import and restore defaults never clear or overwrite the clipboard
+  history itself. When a restore or an import makes a history limit smaller, the entries beyond it go only through
+  PR 9's confirmed step, with the count the confirm step named, as when the limit is lowered on the page (owner's
+  item 26; the clipboard limits rule in 12.1).
+- **D11 on restore defaults.** The restored summon and history hotkeys are adopted before the command list, and
+  each takes its value from a command row that holds it (PR 8's table, `take_from_commands`). That command hotkey
+  is not deleted: it stays in the list, unregistered, as `SameAs(Summon)` or `SameAs(History)`, shown unavailable,
+  and a restart comes to the same table. The notice is read from the table after the replacement
+  (`backup::taken_by_globals`) and names the command, the hotkey and where to change it, so a pair kept by the swap
+  rule below names no row. After every import or restore the rows the system refused are tried again once
+  (`retry_unavailable`): a value the replacement left as it was is not adopted again, so a default another program
+  held earlier is registered here once it is free.
+- **The order of the two global hotkeys.** When both change, the one whose new value the other holds now goes
+  second. When the new values are exactly the current ones swapped, neither changes and the notice names both: a
+  swap would need a moment with one of them free, and REQ-416 allows none.
+- **The startup entry, in a person's words.** If Windows refuses to change 开机启动 during an import or a restore,
+  every other setting is already in effect; FinalTools says so and says where to set it. It does not try again
+  later, so it can never undo a choice the person made in the meantime. If FinalTools was ended in the middle of an
+  import, the next start finishes the files and says that the startup setting may not have been applied.
+- **The data folder is made absolute at start** (owner approved), so the Open dialog, which may change the current
+  directory ("This flag is ineffective for GetOpenFileName", OPENFILENAMEW on `OFN_NOCHANGEDIR`), cannot move where
+  the files are read and written.
+- **Export** writes through a temporary file of its own beside the chosen one, created exclusively, and refuses a
+  destination in the data folder and a file larger than import takes.
+- **Known limits of the clipboard step.** Items removed with the person's consent, then FinalTools stopped before the
+  new limit reached `clipboard.json`: after the restart the limit is back at its old value, and the start notice says
+  that the limits may not have been applied and where to check them; the removed items do not come back. PR 9's page
+  has the same window when a save the store accepted is lost, and tells nothing (PR 9's accepted limit). Between PR
+  10's count and PR 9's own count inside its step the engine can go away; PR 9's step then stores a raise without a
+  count, which removes nothing (PR 9's accepted behaviour). The 2-second bound is the flush wait's only: taking the
+  files lock and removing the manifest are not timed (fix round 4, G3).

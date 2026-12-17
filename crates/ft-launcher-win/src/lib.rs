@@ -1,6 +1,8 @@
 //! Windows adapters for the launcher.
 
 pub mod app;
+mod backup_dialogs;
+mod backup_disk;
 pub mod copy;
 pub mod dialogs;
 pub mod front;
