@@ -13,7 +13,7 @@ use ft_actions_core::settings::ActionSettings;
 use ft_actions_core::terminal::Terminal;
 use ft_clip_core::settings::ClipSettings;
 use ft_prefs_core::actionfields::draft::{self, Draft};
-use ft_prefs_core::actionfields::{self, ActionsEdit, BRING_IN, TERMINALS};
+use ft_prefs_core::actionfields::{self, ActionsEdit, RowOp, BRING_IN, TERMINALS};
 use ft_prefs_core::clipfields::{self, ClipEdit, ClipField, TAKE_MODES};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{BN_CLICKED, BN_DOUBLECLICKED, EN_CHANGE, EN_KILLFOCUS, EN_MAXTEXT, LBN_SELCHANGE, MSG, WM_KEYDOWN};
@@ -493,7 +493,7 @@ fn carry_draft(held: Option<Draft>, edit: &ActionsEdit, before: &ActionSettings,
     let mut lost = false;
     if let (Some(d), None) = (&held, &next) {
         clear_draft();
-        let gone = matches!(*edit, ActionsEdit::DefaultEngines) || matches!(*edit, ActionsEdit::RemoveEngine(i) if d.clone().against(&b).is_some_and(|d| d.row == i));
+        let gone = matches!(*edit, ActionsEdit::DefaultEngines) || matches!(*edit, ActionsEdit::RemoveEngine { index: i, .. } if d.clone().against(&b).is_some_and(|d| d.row == i));
         lost = !gone;
     }
     (next, lost)
@@ -742,6 +742,11 @@ pub fn command(id: u16, code: u32) -> bool {
             }
         }
         PageId::Actions => {
+            // S3: every pending commit of the page first (a typed 自定义终端命令, as a list edit commits typed text on
+            // the other pages), so the edit is built on the values as they stand after it.
+            if (clicked || (selected && id == ids::BRING_IN)) && with_live(|l| l.typed.contains(&ids::COMMAND)).unwrap_or(false) {
+                commit(ids::COMMAND);
+            }
             let Some(base) = with_live(|l| if let Shown::Actions(a) = &l.shown { Some(a.clone()) } else { None }).flatten() else { return true };
             let row = controls::selected_row(hwnd(ids::ENGINES));
             let name = || crate::dialogs::text_of(hwnd(ids::ENGINE_NAME));
@@ -790,13 +795,21 @@ pub fn command(id: u16, code: u32) -> bool {
                         say(ids::ENGINE_REASON, text::NO_ROW);
                         None
                     }
-                    Some(index) => Some(match id {
-                        ids::SAVE => ActionsEdit::SetEngine { index, name: name(), template: template() },
-                        ids::REMOVE => ActionsEdit::RemoveEngine(index),
-                        ids::UP => ActionsEdit::MoveEngine { index, up: true },
-                        ids::DOWN => ActionsEdit::MoveEngine { index, up: false },
-                        _ => ActionsEdit::ToggleEngine(index),
-                    }),
+                    Some(index) => {
+                        // S3: the edit carries the row it was built from; the hub refuses it as stale otherwise.
+                        let op = match id {
+                            ids::SAVE => RowOp::Save { name: name(), template: template() },
+                            ids::REMOVE => RowOp::Remove,
+                            ids::UP => RowOp::Up,
+                            ids::DOWN => RowOp::Down,
+                            _ => RowOp::Toggle,
+                        };
+                        let edit = actionfields::row_edit(&base, index, op);
+                        if edit.is_none() {
+                            say(ids::ENGINE_REASON, text::NO_ROW);
+                        }
+                        edit
+                    }
                 },
                 ids::DEFAULTS if clicked => Some(ActionsEdit::DefaultEngines),
                 _ if clicked && (ids::SWITCH..ids::SWITCH + actionfields::switches().len() as u16).contains(&id) => {
@@ -806,22 +819,24 @@ pub fn command(id: u16, code: u32) -> bool {
                 _ => None,
             };
             if let Some(edit) = edit {
-                // Commit a typed command first, as a list edit commits typed text on the other pages.
-                if !matches!(edit, ActionsEdit::Terminal(_)) && with_live(|l| l.typed.contains(&ids::COMMAND)).unwrap_or(false) {
-                    commit(ids::COMMAND);
-                }
-                let base = with_live(|l| if let Shown::Actions(a) = &l.shown { Some(a.clone()) } else { None }).flatten().unwrap_or(base);
-                let engine_edit = matches!(edit, ActionsEdit::AddEngine { .. } | ActionsEdit::SetEngine { .. } | ActionsEdit::RemoveEngine(_) | ActionsEdit::MoveEngine { .. } | ActionsEdit::ToggleEngine(_) | ActionsEdit::DefaultEngines);
+                let engine_edit = matches!(
+                    edit,
+                    ActionsEdit::AddEngine { .. } | ActionsEdit::SetEngine { .. } | ActionsEdit::RemoveEngine { .. } | ActionsEdit::MoveEngine { .. } | ActionsEdit::ToggleEngine { .. } | ActionsEdit::DefaultEngines
+                );
                 let terminal_edit = matches!(edit, ActionsEdit::Terminal(_));
                 // R3: the draft is out of the page while the edit is applied, so the list the edit itself shows again
                 // does not move it; then the edit carries it once, from the list it was applied to.
                 let held = with_live(|l| l.draft.take()).flatten();
                 let done = (h.actions_apply)(&edit, &base);
+                // On a stale or refused edit the draft goes back as it was, and the list shown again remaps or
+                // clears it by the ordinary rule; a save refused for its content keeps the typed text on its row.
+                let applied = matches!(done, Done::Applied(_));
                 let (next, lost) = match &done {
                     Done::Applied(after) => carry_draft(held, &edit, &base, after),
                     _ => (held, false),
                 };
-                let follow = next.as_ref().map(|d| d.row).filter(|_| matches!(edit, ActionsEdit::SetEngine { .. } | ActionsEdit::AddEngine { .. }));
+                // Followed only when applied: 新增 and 保存修改 load their row.
+                let follow = next.as_ref().map(|d| d.row).filter(|_| applied && matches!(edit, ActionsEdit::SetEngine { .. } | ActionsEdit::AddEngine { .. }));
                 let _ = with_live(|l| l.draft = next);
                 let line = if engine_edit { Some(ids::ENGINE_REASON) } else if terminal_edit { Some(ids::COMMAND_REASON) } else { None };
                 if terminal_edit {
@@ -930,7 +945,8 @@ pub fn focus_name(focus: HWND) -> Option<&'static str> {
 
 /// Test builds only: one control acted on as a person would, without key messages. `action` 0 clicks button or
 /// switch `id`; 1 puts `text` in field `id` as typed and commits it; 2 selects row `row` of list `id`; 3 puts
-/// `text` in field `id` as typed, uncommitted. Posted by the tests, since a confirm step may open.
+/// `text` in field `id` as typed, uncommitted; 4 gives control `id` the keyboard focus. Posted by the tests, since a
+/// confirm step may open.
 #[cfg(feature = "desktop-tests")]
 pub fn test_act(id: u16, action: u8, row: usize, text: &str) -> bool {
     let h = hwnd(id);
@@ -951,6 +967,10 @@ pub fn test_act(id: u16, action: u8, row: usize, text: &str) -> bool {
         2 => {
             controls::select_row(h, Some(row));
             command(id, LBN_SELCHANGE);
+        }
+        4 => {
+            // SAFETY: a control of this thread's own window.
+            let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(h)) };
         }
         _ => return false,
     }

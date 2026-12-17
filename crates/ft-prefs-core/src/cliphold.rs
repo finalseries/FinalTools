@@ -11,10 +11,11 @@
 //! - T1: applied goes down only through the engine's one step (`set_settings_if`), with count 0 or the count the
 //!   person just confirmed. The engine starts on the higher of asked and the recorded applied bounds ([`start`]), so a
 //!   start never lowers anything; the record is written first when the start is above it. A raise is recorded before
-//!   the engine runs on it, a lowering after, so the file never holds less than the engine ran on while its writes
-//!   succeed.
+//!   the engine runs on it, a lowering after. A write of the record that fails removes the file (S1): absent is the
+//!   safe state, so a failed write never leaves an older, lower record to be believed at the next start.
 //! - T2: an unknown record (missing, unreadable, damaged, another format, out of range) is the range maxima when a
-//!   history is there; on a first run (no history store) the start is asked.
+//!   history is there; with the history folder verified absent (a first run, S2) the start is asked, whatever record
+//!   survives.
 //! - T3: [`reconcile`] makes asked and applied agree where that removes nothing, and holds otherwise. A failed write
 //!   of the record is tried again at the next reconcile.
 //! - T4: no item is removed unless the count was zero or the person confirmed that count, and no lowering reaches the
@@ -24,10 +25,11 @@
 //!   put on disk is the writer's limit: the confirmed removal stands, and the next start runs the older, higher value.
 //! - T5: asked equal to the recorded applied bounds starts as 02 always did: ordinary expiry, no question, no notice.
 //!
-//! The record's fault model: covered are a record absent, damaged, of another version, out of range or unreadable at a
-//! start (all unknown), any single write of it failing, and stops between any two writes. Not covered (a known limit):
-//! a hold is in force, the record cannot be written for the whole rest of that run, and at the next start an older,
-//! lower record is readable; that start can be lower than the engine ran on.
+//! The record's fault model (S1, final): a start never runs the engine below what it last ran on, and nothing is
+//! removed without a zero count or a confirmed count, across any order of stops, outside edits of `clipboard.json`,
+//! failed reads and failed writes of the record. Excluded, the one named limit: a record file that can be neither
+//! written nor removed for the rest of a run in which the engine ran above it, and that is readable again at a later
+//! start. Also outside the model: `clipboard-hold.json` edited by hand.
 //!
 //! The decisions are here, over a [`Host`], so a test can force any order of events; the app is the real host.
 
@@ -113,18 +115,18 @@ pub fn decode(text: Option<&str>) -> Option<Record> {
     ok.then_some(Record { applied: s.applied, told: s.told })
 }
 
-/// The start (R1, R2): what the engine starts on for stored settings `stored`, the record as read at this start
+/// The start (R1, S2): what the engine starts on for stored settings `stored`, the record as read at this start
 /// (`None`: not known), and whether a history store is there; and the record to write before the engine starts
-/// whenever it differs from the one read. The engine starts on the higher of asked and applied in each bound, so a
-/// start never lowers anything and a raise stored but not yet in force comes into force. An unknown record with a
-/// history is the range maxima (T2); with no history store at all (a first run) the asked limits, so copies taken
-/// before the first reconcile cannot make a false hold.
+/// whenever it differs from the one read. With no history store (verified absent: a first run, whatever record
+/// survives from a run that stopped before the store was made) the start is asked and nothing is told, so copies taken
+/// before the first reconcile cannot make a false hold. Otherwise the engine starts on the higher of asked and applied
+/// in each bound, so a start never lowers anything and a raise stored but not yet in force comes into force; an
+/// unknown record is the range maxima (T2).
 pub fn start(stored: ClipSettings, read: Option<Record>, history: bool) -> (ClipSettings, Record) {
-    let applied = match read {
-        Some(r) => r.applied,
-        None if history => Limits::MAX,
-        None => Limits::of(&stored),
-    };
+    if !history {
+        return (stored, Record { applied: Limits::of(&stored), told: None });
+    }
+    let applied = read.map_or(Limits::MAX, |r| r.applied);
     let l = applied.raise(Limits::of(&stored));
     (l.on(stored), Record { applied: l, told: read.and_then(|r| r.told) })
 }
@@ -163,8 +165,8 @@ pub trait Host {
     fn record(&self) -> Record;
     /// Whether [`FILE`] holds [`Host::record`] now (read again: a file changed or deleted by hand is written again).
     fn written(&self) -> bool;
-    /// Sets the record and writes [`FILE`]; false when the write failed ([`Host::written`] is false until a later
-    /// write succeeds).
+    /// Sets the record and writes [`FILE`]; false when the write failed, and then the file is removed (S1)
+    /// ([`Host::written`] is false until a later write succeeds).
     fn store_record(&mut self, r: Record) -> bool;
     /// A hold began that the person has not been told of: they are told.
     fn tell(&mut self, n: usize);

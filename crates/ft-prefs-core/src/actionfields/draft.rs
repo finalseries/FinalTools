@@ -67,9 +67,9 @@ impl Draft {
         let row = match *edit {
             ActionsEdit::SetEngine { index, .. } => return Draft::of(after.to_vec(), index),
             ActionsEdit::DefaultEngines => return None,
-            ActionsEdit::RemoveEngine(i) if i == r => return None,
-            ActionsEdit::RemoveEngine(i) if i < r => r - 1,
-            ActionsEdit::MoveEngine { index, up } => {
+            ActionsEdit::RemoveEngine { index: i, .. } if i == r => return None,
+            ActionsEdit::RemoveEngine { index: i, .. } if i < r => r - 1,
+            ActionsEdit::MoveEngine { index, up, .. } => {
                 let other = if up { index.checked_sub(1) } else { Some(index + 1) };
                 match other {
                     Some(o) if r == index => o,
@@ -77,7 +77,7 @@ impl Draft {
                     _ => r,
                 }
             }
-            ActionsEdit::ToggleEngine(i) => {
+            ActionsEdit::ToggleEngine { index: i, .. } => {
                 if i == r {
                     expect.enabled = !expect.enabled;
                 }
@@ -107,7 +107,8 @@ mod tests {
         let before = list(&["必应", "Google", "百度", "必应"]);
         let after = list(&["Google", "百度", "必应"]);
         let d = Draft::of(before.clone(), 0).unwrap();
-        assert_eq!(d.clone().after_edit(&ActionsEdit::RemoveEngine(0), &before, &after), None, "removed with its row");
+        let remove = ActionsEdit::RemoveEngine { index: 0, was: before[0].clone() };
+        assert_eq!(d.clone().after_edit(&remove, &before, &after), None, "removed with its row");
         // And the list shown again after the edit cannot bring it back on the other 必应.
         assert_eq!(d.against(&after), None, "one of two equal rows before: dropped");
     }
@@ -117,11 +118,12 @@ mod tests {
         // The reviewer's second case: [A, B], A typed on, 下移, then 保存修改.
         let before = list(&["A", "B"]);
         let after = list(&["B", "A"]);
-        let d = Draft::of(before.clone(), 0).unwrap().after_edit(&ActionsEdit::MoveEngine { index: 0, up: false }, &before, &after).unwrap();
+        let down = ActionsEdit::MoveEngine { index: 0, up: false, was: before[0].clone() };
+        let d = Draft::of(before.clone(), 0).unwrap().after_edit(&down, &before, &after).unwrap();
         assert_eq!(d.row, 1, "the draft follows A");
         // The list shown again after the move does not move it a second time.
         assert_eq!(d.clone().against(&after), Some(d.clone()));
-        let save = ActionsEdit::SetEngine { index: d.row, name: "A2".into(), template: "https://A2/?q=%s".into() };
+        let save = ActionsEdit::SetEngine { index: d.row, was: after[d.row].clone(), name: "A2".into(), template: "https://A2/?q=%s".into() };
         let saved = list(&["B", "A2"]);
         assert_eq!(d.after_edit(&save, &after, &saved).map(|d| d.row), Some(1), "saved onto A's row");
     }
@@ -172,10 +174,60 @@ mod tests {
         m.iter().map(|(_, r)| r.clone()).collect()
     }
 
+    /// The page's edit applied to the list as it stands, as `actionfields::apply` applies engine edits: an edit that
+    /// names a row is stale unless that row is still at its index. `Ok(true)`: the list changed.
+    fn apply_rows(m: &mut Model, edit: &ActionsEdit, fresh: &mut impl FnMut(Row) -> (u64, Row), defaults: Vec<Row>) -> Result<bool, ()> {
+        let at = |m: &Model, i: usize, was: &Row| if m.get(i).map(|(_, r)| r) == Some(was) { Ok(i) } else { Err(()) };
+        match edit {
+            ActionsEdit::RemoveEngine { index, was } => {
+                let i = at(m, *index, was)?;
+                m.remove(i);
+            }
+            ActionsEdit::MoveEngine { index, up, was } => {
+                let i = at(m, *index, was)?;
+                let j = if *up { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < m.len()) };
+                let Some(j) = j else { return Ok(false) };
+                m.swap(i, j);
+            }
+            ActionsEdit::ToggleEngine { index, was } => {
+                let i = at(m, *index, was)?;
+                m[i].1.enabled = !m[i].1.enabled;
+            }
+            ActionsEdit::SetEngine { index, was, name, template } => {
+                let i = at(m, *index, was)?;
+                if m[i].1.name == *name && m[i].1.template == *template {
+                    return Ok(false);
+                }
+                m[i].1.name = name.clone();
+                m[i].1.template = template.clone();
+            }
+            ActionsEdit::AddEngine { name, template } => m.push(fresh(Row { name: name.clone(), template: template.clone(), enabled: true })),
+            ActionsEdit::DefaultEngines => *m = defaults.into_iter().map(&mut *fresh).collect(),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The draft held against `now` (the page shows a changed list), checked against identities: its own row; or the
+    /// list as it was (the file holds only what each row holds, so a change among equal rows leaves it as it was, and
+    /// a save onto any of them writes the same file); or, when its row went and one equal to it came in the same
+    /// change, that one: nothing the page can see tells the two apart, and it holds what was typed on. Returns the
+    /// draft with the identity it is on now.
+    fn hold_against(d: Draft, id: u64, m: &Model, log: &[String], seed: u64) -> Option<(Draft, u64)> {
+        let mine = d.list[d.row].clone();
+        let now = visible(m);
+        let unchanged = d.list == now;
+        let d = d.against(&now)?;
+        let same = m[d.row].0 == id || unchanged || (!m.iter().any(|(i, _)| *i == id) && m[d.row].1 == mine);
+        assert!(same, "seed {seed}: the draft landed on another row\n{log:#?}");
+        let now_id = m[d.row].0;
+        Some((d, now_id))
+    }
+
     #[test]
     fn random_lists_with_equal_rows_never_carry_a_draft_onto_another_row() {
         let (runs, steps) = (5000u64, 40);
-        let (mut kept, mut dropped, mut outside) = (0usize, 0usize, 0usize);
+        let (mut kept, mut dropped, mut outside, mut stale) = (0usize, 0usize, 0usize, 0usize);
         for seed in 1..=runs {
             let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let mut next_id = 0u64;
@@ -184,68 +236,83 @@ mod tests {
                 (next_id, row)
             };
             let mut m: Model = (0..1 + r.below(5)).map(|_| fresh(random_row(&mut r))).collect();
+            // What the page shows. After a change elsewhere it can lag the list until the page shows the list again,
+            // so edits are built from an older snapshot than the one they are applied to.
+            let mut shown: Model = m.clone();
             // The draft and the identity of the row it was typed on.
             let mut draft: Option<(Draft, u64)> = None;
             let mut log = Vec::new();
             for _ in 0..steps {
-                if draft.is_none() && !m.is_empty() && r.below(2) == 0 {
-                    let i = r.below(m.len());
-                    draft = Some((Draft::of(visible(&m), i).unwrap(), m[i].0));
-                    log.push(format!("type on row {i} of {:?}", visible(&m)));
+                if draft.is_none() && !shown.is_empty() && r.below(2) == 0 {
+                    let i = r.below(shown.len());
+                    draft = Some((Draft::of(visible(&shown), i).unwrap(), shown[i].0));
+                    log.push(format!("type on row {i} of {:?}", visible(&shown)));
                     continue;
                 }
-                let before = visible(&m);
-                let n = m.len();
+                let sv = visible(&shown);
+                let n = sv.len();
+                let was = |i: usize| sv[i].clone();
                 let local = match r.below(8) {
-                    0 if n > 0 => Some(ActionsEdit::RemoveEngine(r.below(n))),
+                    0 if n > 0 => {
+                        let i = r.below(n);
+                        Some(ActionsEdit::RemoveEngine { index: i, was: was(i) })
+                    }
                     1 if n > 1 => {
                         let index = r.below(n);
-                        Some(ActionsEdit::MoveEngine { index, up: index == n - 1 || (index > 0 && r.below(2) == 0) })
+                        Some(ActionsEdit::MoveEngine { index, up: index == n - 1 || (index > 0 && r.below(2) == 0), was: was(index) })
                     }
-                    2 if n > 0 => Some(ActionsEdit::ToggleEngine(r.below(n))),
+                    2 if n > 0 => {
+                        let i = r.below(n);
+                        Some(ActionsEdit::ToggleEngine { index: i, was: was(i) })
+                    }
                     3 => {
                         let w = random_row(&mut r);
                         Some(ActionsEdit::AddEngine { name: w.name, template: w.template })
                     }
                     4 if n > 0 => {
-                        // 保存修改 goes only onto the draft's row, as the page allows it.
-                        draft.as_ref().and_then(|(d, _)| d.clone().against(&before)).map(|d| {
+                        // 保存修改 goes only onto the draft's row as shown, as the page allows it.
+                        draft.as_ref().and_then(|(d, _)| d.clone().against(&sv)).map(|d| {
                             let w = random_row(&mut r);
-                            ActionsEdit::SetEngine { index: d.row, name: w.name, template: w.template }
+                            ActionsEdit::SetEngine { index: d.row, was: was(d.row), name: w.name, template: w.template }
                         })
                     }
                     5 if r.below(4) == 0 => Some(ActionsEdit::DefaultEngines),
                     _ => None,
                 };
                 if let Some(edit) = local {
-                    // The edit on the model, identities kept.
-                    let mut new_id = None;
-                    match &edit {
-                        ActionsEdit::RemoveEngine(i) => {
-                            m.remove(*i);
+                    let before = visible(&m);
+                    let pre = m.clone();
+                    let defaults = (0..3).map(|_| random_row(&mut r)).collect();
+                    let applied = apply_rows(&mut m, &edit, &mut fresh, defaults);
+                    log.push(format!("{edit:?} on {:?} -> {applied:?} {:?}", before, visible(&m)));
+                    match applied {
+                        Ok(true) => {
+                            // The page's own edit: the draft is held against the list it was applied to, then carried
+                            // once by the edit's indices.
+                            let held = draft.take().and_then(|(d, id)| hold_against(d, id, &pre, &log, seed));
+                            let after = visible(&m);
+                            let carried = match (&edit, held) {
+                                (ActionsEdit::AddEngine { .. }, _) => Draft::of(after.clone(), after.len() - 1).map(|d| (d, m[m.len() - 1].0)),
+                                (_, Some((d, id))) => d.after_edit(&edit, &before, &after).map(|d| (d, id)),
+                                (_, None) => None,
+                            };
+                            if let Some((d, id)) = &carried {
+                                assert_eq!(m[d.row].0, *id, "seed {seed}: the edit carried the draft onto another row\n{log:#?}");
+                            }
+                            draft = carried;
                         }
-                        ActionsEdit::MoveEngine { index, up } => m.swap(*index, if *up { index - 1 } else { index + 1 }),
-                        ActionsEdit::ToggleEngine(i) => m[*i].1.enabled = !m[*i].1.enabled,
-                        ActionsEdit::AddEngine { name, template } => {
-                            let e = fresh(Row { name: name.clone(), template: template.clone(), enabled: true });
-                            new_id = Some(e.0);
-                            m.push(e);
+                        Ok(false) => {
+                            // Nothing changed: the page shows the list as it stands.
+                            draft = draft.take().and_then(|(d, id)| hold_against(d, id, &m, &log, seed));
                         }
-                        ActionsEdit::SetEngine { index, name, template } => {
-                            m[*index].1.name = name.clone();
-                            m[*index].1.template = template.clone();
+                        Err(()) => {
+                            // Stale: nothing changed; the page shows the list as it stands and the ordinary rule
+                            // remaps or clears the draft.
+                            stale += 1;
+                            draft = draft.take().and_then(|(d, id)| hold_against(d, id, &m, &log, seed));
                         }
-                        _ => m = (0..3).map(|_| fresh(random_row(&mut r))).collect(),
                     }
-                    let after = visible(&m);
-                    log.push(format!("{edit:?} -> {after:?}"));
-                    if let Some((d, id)) = draft.take() {
-                        let id = new_id.unwrap_or(id);
-                        if let Some(d) = d.after_edit(&edit, &before, &after) {
-                            assert_eq!(m[d.row].0, id, "seed {seed}: the draft left its row\n{log:#?}");
-                            draft = Some((d, id));
-                        }
-                    }
+                    shown = m.clone();
                 } else {
                     // A change elsewhere: rows reordered, some removed, some switched, some added (equal ones too).
                     outside += 1;
@@ -275,21 +342,12 @@ mod tests {
                             }
                         }
                     }
-                    let now = visible(&m);
-                    log.push(format!("elsewhere -> {now:?}"));
-                    if let Some((d, id)) = draft.take() {
-                        let mine = d.list[d.row].clone();
-                        let unchanged = d.list == now;
-                        if let Some(d) = d.against(&now) {
-                            // Its own row; or the list as it was (the file holds only what each row holds, so a change
-                            // among equal rows leaves it as it was, and a save onto any of them writes the same file);
-                            // or, when its row went and one equal to it came in the same change, that one: nothing the
-                            // page can see tells the two apart, and it holds what was typed on.
-                            let same = m[d.row].0 == id || unchanged || (!m.iter().any(|(i, _)| *i == id) && m[d.row].1 == mine);
-                            assert!(same, "seed {seed}: the draft landed on another row\n{log:#?}");
-                            let now_id = m[d.row].0;
-                            draft = Some((d, now_id));
-                        }
+                    log.push(format!("elsewhere -> {:?}", visible(&m)));
+                    // The page shows it at once, or only later (it lags until the next edit).
+                    if r.below(2) == 0 {
+                        draft = draft.take().and_then(|(d, id)| hold_against(d, id, &m, &log, seed));
+                        shown = m.clone();
+                        log.push("the page shows it".to_string());
                     }
                 }
                 if draft.is_some() {
@@ -299,7 +357,7 @@ mod tests {
                 }
             }
         }
-        assert!(kept > 10_000 && dropped > 10_000, "both kept ({kept}) and dropped ({dropped}) drafts were exercised");
-        println!("{runs} sequences of {steps} steps: {outside} changes elsewhere; a draft kept after {kept} steps, none after {dropped}");
+        assert!(kept > 10_000 && dropped > 10_000 && stale > 1_000, "kept ({kept}), dropped ({dropped}) and stale ({stale}) were all exercised");
+        println!("{runs} sequences of {steps} steps: {outside} changes elsewhere, {stale} edits refused as stale; a draft kept after {kept} steps, none after {dropped}");
     }
 }

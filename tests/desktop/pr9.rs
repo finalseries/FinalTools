@@ -30,6 +30,7 @@ const HOLD_FILE: &str = cliphold::FILE;
 const CLICK: usize = 0;
 const TYPE_AND_COMMIT: usize = 1;
 const TYPE: usize = 3;
+const FOCUS: usize = 4;
 /// 保留天数's field.
 const RETENTION: u16 = ids::CLIP_FIELD + 3;
 
@@ -522,8 +523,10 @@ fn identical_engines_keep_the_selected_row() {
     let name = form(&m, ids::ENGINE_NAME).to_string();
     click(&l, ids::ADD);
     query(&l, &setup, "the twin added and selected", |m| form(m, ids::ENGINES) == format!("{n}\t{}", n + 1));
+    // The first row's switch from a bounded read of the file the Add wrote, before the Toggle.
+    let added = engine_rows_saved(&setup, "the twin added", |e| e.len() == n + 1 && e[n] == (name.clone(), true));
+    let first_on = added[0].1;
     click(&l, ids::TOGGLE);
-    let first_on = stored_engine_rows(&setup).and_then(|e| e.first().map(|(_, on)| *on)).expect("the first row");
     engine_rows_saved(&setup, "the twin saved, switched off", |e| e.len() == n + 1 && e[0] == (name.clone(), first_on) && e[n] == (name.clone(), false));
 
     // (1) The second twin selected, renamed, saved: that row changes, the first keeps its name.
@@ -579,6 +582,42 @@ fn a_draft_moved_down_then_saved_lands_on_its_own_row() {
     click(&l, ids::SAVE);
     let e = engines_saved(&setup, "saved onto the moved row", |e| e.len() == moved.len() && e[1] == "移后");
     assert_eq!(e[0], b, "the row above keeps its name: {e:?}");
+    close_settings(&l);
+}
+
+/// The empty-text crash class (PR 7's guard, 52f2a27): every search engine removed, then the empty list given the
+/// keyboard focus. An empty owner-drawn list is painted with no row and no text when it takes the focus; the launcher
+/// still answers afterwards, and its settings window is still there.
+#[test]
+fn an_empty_engine_list_with_the_focus_paints_and_the_launcher_answers() {
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetDlgCtrlID, GetGUIThreadInfo, GetWindowThreadProcessId, IsChild, GUITHREADINFO};
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-no-engines");
+    let mut l = setup.start_test_build();
+    let settings = open_page(&l, &setup, "动作");
+    let m = query(&l, &setup, "the engine list", |m| form(m, ids::ENGINES).starts_with("-1\t"));
+    let n: usize = form(&m, ids::ENGINES).split('\t').nth(1).and_then(|c| c.parse().ok()).expect("a row count");
+    for left in (0..n).rev() {
+        select_engine(&l, &setup, 0);
+        click(&l, ids::REMOVE);
+        engines_saved(&setup, "one engine fewer", |e| e.len() == left);
+    }
+    query(&l, &setup, "the list empty", |m| form(m, ids::ENGINES) == "-1\t0");
+    post(&l, ids::ENGINES, FOCUS);
+    // The focus on the empty list: its focus paint has happened by the time the thread reports it.
+    let focused = || {
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        // SAFETY: plain queries on this test's launcher's windows; `gui` outlives the call.
+        unsafe {
+            let thread = GetWindowThreadProcessId(settings, None);
+            GetGUIThreadInfo(thread, &mut gui).is_ok() && IsChild(settings, gui.hwndFocus).as_bool() && GetDlgCtrlID(gui.hwndFocus) == i32::from(ids::ENGINES)
+        }
+    };
+    assert!(wait_until(WAIT, focused), "the empty list has the focus\n{}", desk_report());
+    query(&l, &setup, "the launcher answers with the list empty", |m| form(m, ids::ENGINES) == "-1\t0");
+    assert!(!text_timed(settings).is_empty(), "the settings window answers");
+    assert!(l.alive(), "the launcher still runs");
     close_settings(&l);
 }
 

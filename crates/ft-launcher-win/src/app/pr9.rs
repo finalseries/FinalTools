@@ -136,9 +136,11 @@ pub(super) fn hold_from(data_dir: &Path, report: &[(Holder, Report)]) {
     READ.with(|c| *c.borrow_mut() = Some((data_dir.to_path_buf(), read, reset)));
 }
 
-/// Whether a clipboard history is there at this start: its folder, or (test builds) a seed about to be written.
+/// Whether a clipboard history may be there at this start (S2): only a folder verified absent (`try_exists` answering
+/// `Ok(false)`) is a first run; an error counts as a history. Test builds: a seed about to be written is a history.
 fn history_there(data_dir: &Path) -> bool {
-    ft_clip_win::store::clipboard_dir(data_dir).exists() || (cfg!(feature = "desktop-tests") && data_dir.join("test-clip-seed.txt").exists())
+    let folder = !matches!(ft_clip_win::store::clipboard_dir(data_dir).try_exists(), Ok(false));
+    folder || (cfg!(feature = "desktop-tests") && data_dir.join("test-clip-seed.txt").exists())
 }
 
 /// The limits the engine runs with: the engine's, or the record's while it is not attached.
@@ -151,8 +153,8 @@ pub(super) fn held() -> bool {
     super::with(|a| a.clip).is_some_and(|c| cliphold::held(&c, applied()))
 }
 
-/// The settings the engine starts on for stored settings `c` (R1, R2): each limit at the higher of `c`'s and the
-/// record's; an unknown record is the range maxima when a history is there, and `c` on a first run. Worked out once
+/// The settings the engine starts on for stored settings `c` (R1, S2): on a first run (no history folder) `c`, whatever
+/// record survives; otherwise each limit at the higher of `c`'s and the record's, an unknown record the range maxima. Worked out once
 /// per start: the record is written first whenever it differs from the one read (a failed write is tried again at
 /// each reconcile, which reads the file again).
 pub(super) fn engine_view(c: ClipSettings) -> ClipSettings {
@@ -173,9 +175,9 @@ pub(super) fn engine_view(c: ClipSettings) -> ClipSettings {
         l.retention_days,
         l.image_total,
         match (read, history) {
-            (Some(_), _) => "the higher of the stored and the recorded limits",
+            (_, false) => "no history yet: the stored limits",
+            (Some(_), true) => "the higher of the stored and the recorded limits",
             (None, true) => "no record: the range maxima",
-            (None, false) => "no history yet: the stored limits",
         },
         if reset { "; the settings were reset" } else { "" }
     ));
@@ -185,14 +187,18 @@ pub(super) fn engine_view(c: ClipSettings) -> ClipSettings {
     s
 }
 
+/// Writes the record; when that fails, removes the file (S1): an absent record reads as unknown, which starts on the
+/// range maxima over a history and asks before anything goes, so a failed write never leaves an older, lower record to
+/// be believed at the next start. Either way a failure is tried again at the next check.
 fn write_record(data_dir: &Path, r: Record) -> bool {
-    match ft_win_common::files::write_replace(&record_file(data_dir), &cliphold::encode(r)) {
-        Ok(()) => true,
-        Err(e) => {
-            log(&format!("clipboard history: {} not written ({e}); tried again at the next check", cliphold::FILE));
-            false
-        }
+    let file = record_file(data_dir);
+    let Err(e) = ft_win_common::files::write_replace(&file, &cliphold::encode(r)) else { return true };
+    match std::fs::remove_file(&file) {
+        Ok(()) => log(&format!("clipboard history: {} not written ({e}); removed, tried again at the next check", cliphold::FILE)),
+        Err(g) if g.kind() == std::io::ErrorKind::NotFound => log(&format!("clipboard history: {} not written ({e}); tried again at the next check", cliphold::FILE)),
+        Err(g) => log(&format!("clipboard history: {} neither written ({e}) nor removed ({g}); tried again at the next check", cliphold::FILE)),
     }
+    false
 }
 
 /// The app as [`cliphold`]'s host, on `engine` (the attached one, or one being attached).
@@ -530,6 +536,11 @@ fn actions_apply(edit: &ActionsEdit, base: &ActionSettings) -> Done<ActionSettin
     }
     let next = match actionfields::apply(&current, edit) {
         Ok(n) => n,
+        // S3: the row the edit was built from is not at its index any more.
+        Err(actionfields::Refusal::Stale) => {
+            log("settings: a 动作 edit named a row that had changed; nothing written");
+            return Done::Stale(current);
+        }
         Err(r) => return Done::Refused { reason: r.text(), now: current },
     };
     if next == current {
@@ -899,10 +910,15 @@ mod tests {
         // On 66e0966 a missing file read as no hold and the engine started on the stored limits.
         let d = temp("none-record");
         let c = ClipSettings { max_items: 3, retention_days: 1, record: false, ..ClipSettings::default() };
-        // R2: no history store yet: the stored limits, and the record written with them.
+        // S2: no history store yet: the stored limits, and the record written with them, also over a record that
+        // survived from a run that stopped before the store was made.
         hold_from(&d, &[]);
         assert_eq!(engine_view(c), c);
         assert_eq!(read_record(&d), Some(Record { applied: Limits::of(&c), told: None }));
+        assert!(write_record(&d, Record { applied: Limits::MAX, told: Some(Limits::of(&c)) }));
+        hold_from(&d, &[]);
+        assert_eq!(engine_view(c), c, "a surviving record does not count without the folder");
+        assert_eq!(read_record(&d), Some(Record { applied: Limits::of(&c), told: None }), "told cleared");
         // A history and no record: the range maxima, written first.
         std::fs::create_dir_all(ft_clip_win::store::clipboard_dir(&d)).unwrap();
         for report in [vec![], vec![(Holder::Group(Group::Clipboard), Report::Defaults("clipboard.json.bad".into()))]] {
@@ -941,6 +957,25 @@ mod tests {
             hold_from(&d, &[]);
             assert_eq!(engine_view(low), Limits::MAX.on(low), "a damaged record never lowers anything");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_write_of_the_record_removes_it_and_the_next_start_takes_the_maxima() {
+        // S1: an older, lower record must not survive a failed write.
+        let d = temp("write-fails");
+        std::fs::create_dir_all(ft_clip_win::store::clipboard_dir(&d)).unwrap();
+        let old = Record { applied: Limits { max_items: 3, ..Limits::MAX }, told: None };
+        assert!(write_record(&d, old));
+        // The write goes through `clipboard-hold.json.tmp`; a folder there makes it fail.
+        let tmp = record_file(&d).with_extension("json.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!write_record(&d, Record { applied: Limits::MAX, told: None }));
+        assert!(!record_file(&d).exists(), "the older record is removed");
+        std::fs::remove_dir_all(&tmp).unwrap();
+        let ten = ClipSettings { max_items: 10, ..ClipSettings::default() };
+        hold_from(&d, &[]);
+        assert_eq!(engine_view(ten), Limits::MAX.on(ten), "unknown over a history: the maxima");
         let _ = std::fs::remove_dir_all(&d);
     }
 

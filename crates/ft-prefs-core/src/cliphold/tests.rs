@@ -58,8 +58,15 @@ struct Fake {
     during: Option<During>,
     /// The next saves, in order: `None` as normal, stale (another value accepted first) or refused.
     saves_planned: VecDeque<Option<Saved>>,
-    /// Every write of the record fails while set.
+    /// Every write of the record fails while set; S1 then removes the file.
     record_fault: bool,
+    /// The removal after a failed write fails too while set: the older file stays.
+    remove_fault: bool,
+    /// The fake's own fault history: the last write of the record failed and so did its removal, so the file holds an
+    /// older record; cleared by a later write or removal that succeeds.
+    stuck: bool,
+    /// The app is stopped: offline edits of `clipboard.json` and of the record happen now, before the next start.
+    stopped: bool,
     refuse: bool,
     saves: Vec<ClipSettings>,
     /// Inside a change: outside edits are taken in but not reconciled (the app defers them to the change's end).
@@ -71,8 +78,12 @@ struct Fake {
     confirmed: Vec<usize>,
     /// Items removed by a lowering during the change under way.
     removed_by_lowering: usize,
+    /// Faults that happened during the change under way: failed record writes, engine refusals, copies.
+    failed_writes: usize,
+    engine_refusals: usize,
+    copies_in_change: usize,
     last_running: Option<Limits>,
-    /// Restarts in the excluded class (see [`Fake::excluded_now`]), and how many of them started lower.
+    /// Starts in the excluded class (see [`Fake::excluded_now`]), and how many of them started lower.
     excluded: usize,
     excluded_lower: usize,
     violations: Vec<String>,
@@ -101,6 +112,9 @@ impl Fake {
             during: None,
             saves_planned: VecDeque::new(),
             record_fault: false,
+            remove_fault: false,
+            stuck: false,
+            stopped: false,
             refuse: false,
             saves: Vec::new(),
             in_change: false,
@@ -108,6 +122,9 @@ impl Fake {
             save_results: Vec::new(),
             confirmed: Vec::new(),
             removed_by_lowering: 0,
+            failed_writes: 0,
+            engine_refusals: 0,
+            copies_in_change: 0,
             last_running: Some(lim(&stored)),
             excluded: 0,
             excluded_lower: 0,
@@ -153,6 +170,9 @@ impl Fake {
         self.next_id += 1;
         self.items.insert(0, Item { id, age: 0 });
         self.store_exists = true;
+        if self.in_change {
+            self.copies_in_change += 1;
+        }
         self.expire();
     }
 
@@ -216,6 +236,9 @@ impl Fake {
         self.in_change = true;
         self.outside_in_change = false;
         self.removed_by_lowering = 0;
+        self.failed_writes = 0;
+        self.engine_refusals = 0;
+        self.copies_in_change = 0;
         self.save_results.clear();
         self.confirmed = agreed.into_iter().collect();
         let out = change(self, base, edit, tidy, agreed);
@@ -224,27 +247,37 @@ impl Fake {
         out
     }
 
-    /// Whether a restart now is in the excluded class of the fault model (R1): a hold is in force, the record could
-    /// not be written for the rest of the run (the file does not hold what the run last set), and at the next start an
-    /// older, lower record is readable.
-    fn excluded_now(&self) -> bool {
-        let held_at_quit = self.is_held();
-        let unwritten = self.disk.as_deref() != Some(encode(self.mem).as_str());
-        let older_lower = !self.read_hidden && decode(self.disk.as_deref()).is_some_and(|r| !r.applied.at_least(self.mem.applied));
-        held_at_quit && unwritten && older_lower
+    /// The app stops: the engine and any pending save go. What the engine last ran on stays known to the test
+    /// (`last_running`), so offline changes after the stop cannot move the comparison.
+    fn stop(&mut self) {
+        self.engine = None;
+        self.pending = None;
+        self.stopped = true;
     }
 
-    /// The app stops and starts again, with `copies` taken before the first reconcile: what was pending is lost, the
-    /// stored settings are the file's, the record as read (a hidden read is unknown, once), [`start`] with the record
-    /// written first when it differs, the engine's first turn, the copies, then the attachment's reconcile.
-    fn restart_with(&mut self, copies: usize) -> Arrival {
+    /// Whether a start now is in the excluded class of the fault model (S1): from the fake's own fault history, the
+    /// record file could be neither written nor removed (the last write failed and so did its removal, with nothing
+    /// that succeeded since), and the record it holds is readable at this start and lower than the limits the engine
+    /// last ran on.
+    fn excluded_now(&self) -> bool {
+        let lower = !self.read_hidden && decode(self.disk.as_deref()).is_some_and(|r| self.last_running.is_some_and(|l| !r.applied.at_least(l)));
+        self.stuck && lower
+    }
+
+    /// A start from what is on disk: the stored settings are the file's, the record as read (a hidden read is unknown,
+    /// once), [`start`] with the record written first when it differs; then, if the engine starts, its first turn,
+    /// `copies` taken before the windows attach, and with `attach` the attachment's reconcile. An engine that does not
+    /// start leaves the app stopped, with no store made.
+    fn boot(&mut self, copies: usize, attach: bool, engine_starts: bool) -> Option<Arrival> {
+        if !self.stopped {
+            self.stop();
+        }
         let excluded = self.excluded_now();
         if excluded {
             self.excluded += 1;
         }
+        // What the limits the engine last ran on keep at the items' ages now (time may have passed while stopped).
         let kept = self.kept_under(self.last_running);
-        self.engine = None;
-        self.pending = None;
         self.stored = self.asked_disk;
         self.generation += 1;
         let read = if std::mem::take(&mut self.read_hidden) { None } else { decode(self.disk.as_deref()) };
@@ -253,12 +286,16 @@ impl Fake {
         if read != Some(r) {
             let _ = self.store_record(r);
         }
+        if !engine_starts {
+            return None;
+        }
+        self.stopped = false;
         if let Some(last) = self.last_running {
             if !lim(&s).at_least(last) {
                 if excluded {
                     self.excluded_lower += 1;
                 } else {
-                    self.violations.push(format!("R1: started on {:?} after running on {last:?}", lim(&s)));
+                    self.violations.push(format!("S1: started on {:?} after running on {last:?}", lim(&s)));
                 }
             }
         }
@@ -269,12 +306,17 @@ impl Fake {
         for _ in 0..copies {
             self.copy();
         }
-        let out = self.refresh();
+        let out = attach.then(|| self.refresh());
         let ids = self.ids();
         if !excluded && copies == 0 && !kept.iter().all(|k| ids.contains(k)) {
-            self.violations.push(format!("R1: the restart removed items kept under the last limits: {kept:?} -> {ids:?}"));
+            self.violations.push(format!("S1: the start removed items kept under the last limits: {kept:?} -> {ids:?}"));
         }
         out
+    }
+
+    /// A stop, then a start with `copies` before the windows attach and the attachment's reconcile.
+    fn restart_with(&mut self, copies: usize) -> Arrival {
+        self.boot(copies, true, true).expect("attached")
     }
 
     fn restart(&mut self) -> Arrival {
@@ -338,6 +380,9 @@ impl Host for Fake {
     fn apply_if(&mut self, s: ClipSettings, agreed: usize) -> Option<Result<(), usize>> {
         let running = self.engine?;
         if self.refuse {
+            if self.in_change {
+                self.engine_refusals += 1;
+            }
             return None;
         }
         self.expire();
@@ -379,6 +424,8 @@ impl Host for Fake {
                 if self.lazy {
                     self.pending = Some(s);
                 } else {
+                    // A completed save supersedes an older pending one (the writer's queue is per file).
+                    self.pending = None;
                     self.asked_disk = s;
                 }
                 Saved::Done
@@ -397,8 +444,20 @@ impl Host for Fake {
         self.mem = r;
         if !self.record_fault {
             self.disk = Some(encode(r));
+            self.stuck = false;
+            return true;
         }
-        !self.record_fault
+        if self.in_change {
+            self.failed_writes += 1;
+        }
+        // S1: a failed write removes the record; absent is the safe state.
+        if self.remove_fault {
+            self.stuck = true;
+        } else {
+            self.disk = None;
+            self.stuck = false;
+        }
+        false
     }
     fn tell(&mut self, n: usize) {
         self.told.push(n);
@@ -428,6 +487,9 @@ fn the_start_is_the_higher_of_asked_and_applied() {
     assert_eq!(start(low, None, true).0, Limits::MAX.on(low));
     // Unknown with no history store (a first run): asked.
     assert_eq!(start(low, None, false), (low, Record { applied: lim(&low), told: None }));
+    // No history store and a record that survived (S2): still asked, nothing told.
+    let left = Record { applied: Limits::MAX, told: Some(lim(&low)) };
+    assert_eq!(start(low, Some(left), false), (low, Record { applied: lim(&low), told: None }));
     // Known: each bound at the higher of the two.
     let r = Record { applied: Limits { max_items: 3, retention_days: 400, image_total: lim(&low).image_total }, told: None };
     let (s, w) = start(low, Some(r), true);
@@ -509,35 +571,97 @@ fn r1_a_stale_lower_record_that_comes_back_starts_on_asked() {
     f.record_fault = true;
     assert_eq!(f.restart(), Arrival::Applied, "unknown with a history: the maxima, then 10 with nothing to remove");
     assert_eq!(f.engine.map(|r| r.max_items), Some(10));
-    assert_eq!(f.disk_applied().max_items, 3, "the write failed: the old record stays");
+    assert_eq!(f.disk, None, "S1: the failed write removed the old record");
     f.copy();
     assert_eq!(f.n(), 4);
     let four = f.ids();
     f.record_fault = false;
     assert_eq!(f.restart(), Arrival::Applied);
     assert_eq!(f.ids(), four, "all four items survive");
-    assert_eq!(f.engine.map(|r| r.max_items), Some(10), "started on the higher of asked and the old record");
+    assert_eq!(f.engine.map(|r| r.max_items), Some(10), "no record: the maxima, then asked with nothing to remove");
     assert_eq!(f.excluded, 0);
     assert_clean(&f);
 }
 
 #[test]
-fn r1_the_excluded_class_is_named_and_can_happen() {
-    // A hold in force, every record write failing for the rest of the run, and an older lower record readable at the
-    // next start: the known limit. The model shows it so the class is not empty.
-    let mut f = Fake::new(&[1, 1, 1, 1], items_max(10));
-    f.engine = None;
-    f.disk = Some(encode(Record { applied: lim(&items_max(3)), told: None }));
-    f.read_hidden = true;
+fn s1_a_failed_prewrite_a_stop_before_the_retry_and_asked_back_offline_asks_before_anything_goes() {
+    // G1 1 of review 4: record 3 and three items; asked 10 offline; the prewrite fails; a fourth copy before the
+    // windows attach; stop before the first retry; asked back to 3 offline; start.
+    let mut f = Fake::new(&[1, 1, 1], items_max(3));
+    f.stop();
+    f.asked_disk = items_max(10);
     f.record_fault = true;
-    f.restart();
-    f.outside(items_max(3));
-    assert!(f.is_held());
-    assert!(f.excluded_now(), "in the excluded class");
+    f.boot(1, false, true);
+    assert_eq!(f.disk, None, "the failed prewrite removed the record");
+    assert_eq!(f.n(), 4);
+    let four = f.ids();
+    f.stop();
     f.record_fault = false;
+    f.asked_disk = items_max(3);
+    assert_eq!(f.restart(), Arrival::Held(1), "no record: the maxima, and the fourth item is held");
+    assert_eq!(f.ids(), four, "all four items survive");
+    assert_eq!(f.told, [1], "the person is told");
+    assert_eq!(f.excluded, 0);
+    assert_clean(&f);
+}
+
+#[test]
+fn s1_the_excluded_class_is_a_record_that_can_be_neither_written_nor_removed() {
+    // The same sequence with the removal failing too: the file keeps 3 while the engine runs on 10, and it is
+    // readable at the next start. The model counts it so the class is not empty.
+    let mut f = Fake::new(&[1, 1, 1], items_max(3));
+    f.stop();
+    f.asked_disk = items_max(10);
+    f.record_fault = true;
+    f.remove_fault = true;
+    f.boot(1, false, true);
+    assert_eq!(f.disk_applied().max_items, 3, "neither written nor removed");
+    f.stop();
+    f.record_fault = false;
+    f.remove_fault = false;
+    f.asked_disk = items_max(3);
+    assert!(f.excluded_now(), "in the excluded class");
     f.restart();
     assert_eq!((f.excluded, f.excluded_lower), (1, 1));
-    assert_eq!(f.n(), 3, "the known limit: one item went unasked");
+    assert_eq!(f.n(), 3, "the named limit: one item went unasked");
+}
+
+#[test]
+fn s2_a_record_without_a_store_is_a_first_run() {
+    // G1 2 of review 4: a run wrote the record (10, told) and stopped before the store was made; asked 1 offline; two
+    // copies before the windows attach.
+    let mut f = Fake::first_run(items_max(10));
+    f.disk = Some(encode(Record { applied: lim(&items_max(10)), told: Some(lim(&items_max(5))) }));
+    f.asked_disk = items_max(1);
+    assert_eq!(f.restart_with(2), Arrival::Applied);
+    assert_eq!(f.n(), 1);
+    assert!(!f.is_held() && f.told.is_empty(), "no hold");
+    assert_eq!(decode(f.disk.as_deref()), Some(Record { applied: lim(&items_max(1)), told: None }), "asked, told cleared");
+    // An engine that does not start makes no store: the next start is still a first run.
+    let mut g = Fake::first_run(items_max(10));
+    assert_eq!(g.boot(0, true, false), None);
+    assert!(!g.store_exists && g.disk.is_some(), "the record written, no store");
+    g.asked_disk = items_max(1);
+    assert_eq!(g.restart_with(2), Arrival::Applied);
+    assert!(!g.is_held());
+    assert_clean(&f);
+    assert_clean(&g);
+}
+
+#[test]
+fn a_completed_save_supersedes_an_older_pending_one_through_a_restart() {
+    // G2 6 of review 4: A accepted and pending, B accepted and written; the writer then gets to A: B stays.
+    let mut f = Fake::new(&AGES, days(400));
+    f.lazy = true;
+    assert!(matches!(f.change(days(400), set_days(1000), false, None), Outcome::Applied(_)));
+    f.lazy = false;
+    assert!(matches!(f.change(days(1000), set_days(2000), false, None), Outcome::Applied(_)));
+    f.flush(true);
+    assert_eq!(f.asked_disk.retention_days, 2000);
+    assert_eq!(f.restart(), Arrival::Applied);
+    assert_eq!(f.stored.retention_days, 2000, "B after the restart");
+    assert_eq!(f.n(), 5);
+    assert_clean(&f);
 }
 
 #[test]
@@ -574,11 +698,12 @@ fn a_failed_record_write_then_a_restart_never_starts_lower() {
     f.answers = vec![true].into();
     assert_eq!(f.change(days(1000), set_days(300), false, None), Outcome::Applied(days(300)));
     assert_eq!(f.n(), 0, "confirmed");
-    assert_eq!(f.disk_applied().retention_days, 1000, "the file keeps the higher limits");
+    assert_eq!(f.disk, None, "S1: the failed write after the lowering removed the record");
     let mut g = Fake::new(&AGES, days(400));
     g.record_fault = true;
     assert_eq!(g.outside(days(3650)), Arrival::NotRecorded);
     assert_eq!(g.engine.map(|r| r.retention_days), Some(400), "a raise not recorded is not run");
+    assert_eq!(g.disk, None, "S1: the failed write removed the record");
     g.record_fault = false;
     g.engine = None;
     assert_eq!(g.restart(), Arrival::Applied, "R1: the stored raise comes into force at the next start");
@@ -875,15 +1000,16 @@ struct Tally {
 ///   reconcile may apply asked where that removes nothing).
 /// - A hold: asked changed and lower than the engine's limits in some bound, each of the engine's limits between its
 ///   earlier value and asked's.
-/// - On its exact fault sequence (the save done, the raise's record write or the engine refused, the put-back
-///   refused): the new value stored and not in force, the engine's limits exactly as before.
+/// - On its exact fault sequence (the save done, then a record write that failed or an engine refusal that happened,
+///   then the put-back refused): the attempted value stored, strictly above the engine's limits, which are exactly as
+///   before.
 struct Before {
     stored: ClipSettings,
     running: Option<Limits>,
     kept: Vec<u64>,
 }
 
-fn check_failed_change(f: &mut Fake, out: Outcome, before: &Before, copied: bool, tally: &mut Tally) {
+fn check_failed_change(f: &mut Fake, out: Outcome, before: &Before, attempted: ClipSettings, tally: &mut Tally) {
     if matches!(out, Outcome::Applied(_) | Outcome::Same) {
         return;
     }
@@ -891,7 +1017,7 @@ fn check_failed_change(f: &mut Fake, out: Outcome, before: &Before, copied: bool
         f.violations.push(format!("R5: {out:?} after {} items went by a lowering", f.removed_by_lowering));
     }
     let ids = f.ids();
-    if !copied && !before.kept.iter().all(|k| ids.contains(k)) {
+    if f.copies_in_change == 0 && !before.kept.iter().all(|k| ids.contains(k)) {
         f.violations.push(format!("R5: {out:?} removed items the earlier limits kept: {:?} -> {ids:?}", before.kept));
     }
     if f.outside_in_change {
@@ -911,8 +1037,15 @@ fn check_failed_change(f: &mut Fake, out: Outcome, before: &Before, copied: bool
     };
     let unchanged = f.stored == before.stored && toward_asked;
     let hold = f.stored != before.stored && held(&f.stored, f.applied()) && toward_asked;
+    let faulted = match out {
+        Outcome::NotDone(NotDone::NotRecorded) => f.failed_writes > 0,
+        Outcome::NotDone(NotDone::Refused) => f.engine_refusals > 0,
+        _ => false,
+    };
     let raise_only = f.save_results == [Saved::Done, Saved::Refused]
-        && matches!(out, Outcome::NotDone(NotDone::NotRecorded | NotDone::Refused))
+        && faulted
+        && f.stored == attempted
+        && before.running.is_some_and(|b| lim(&attempted).at_least(b) && lim(&attempted) != b)
         && now == before.running;
     if raise_only {
         tally.raise_only += 1;
@@ -941,6 +1074,7 @@ fn schedule(seed: u64, steps: usize, tally: &mut Tally) -> Vec<String> {
     for i in 0..steps {
         // Faults for this step.
         f.record_fault = r.below(6) == 0;
+        f.remove_fault = f.record_fault && r.below(3) == 0;
         f.refuse = r.below(10) == 0;
         f.lazy = r.below(3) == 0;
         f.saves_planned = (0..2)
@@ -961,8 +1095,52 @@ fn schedule(seed: u64, steps: usize, tally: &mut Tally) -> Vec<String> {
             2 => Some(Box::new(|f: &mut Fake| f.saves_planned = vec![Some(Saved::Refused)].into())),
             _ => None,
         };
+        if f.stopped {
+            // Stopped: offline edits, then a start.
+            let step = match r.below(8) {
+                0 | 1 => {
+                    let s = limits(&mut r, f.asked_disk);
+                    f.asked_disk = s;
+                    format!("offline: clipboard.json set to {:?}", lim(&s))
+                }
+                2 => {
+                    f.disk = None;
+                    "offline: the record deleted by hand".to_string()
+                }
+                3 => {
+                    f.read_hidden = true;
+                    "offline: the record unreadable at the next start".to_string()
+                }
+                4 => {
+                    let d = r.pick(&[1, 30, 400]);
+                    for it in &mut f.items {
+                        it.age += d;
+                    }
+                    format!("offline: {d} days pass")
+                }
+                5 => {
+                    f.boot(0, true, false);
+                    "a start whose engine does not start".to_string()
+                }
+                _ => {
+                    tally.restarts += 1;
+                    let copies = if r.below(3) == 0 { r.below(3) as usize } else { 0 };
+                    let attach = r.below(4) != 0;
+                    format!("start with {copies} copies first, attached {attach} -> {:?}", f.boot(copies, attach, true))
+                }
+            };
+            f.during = None;
+            f.saves_planned.clear();
+            log.push(format!("{i}: {step}"));
+            if !f.violations.is_empty() {
+                let mut out = f.violations.clone();
+                out.push(format!("seed {seed}"));
+                out.extend(log);
+                return out;
+            }
+            continue;
+        }
         let before = Before { stored: f.stored, running: f.engine.map(|r| lim(&r)), kept: f.kept_under(f.engine.map(|r| lim(&r))) };
-        let copied = during == 0;
         let step = match r.below(15) {
             0 | 1 => {
                 let s = limits(&mut r, f.stored);
@@ -973,13 +1151,13 @@ fn schedule(seed: u64, steps: usize, tally: &mut Tally) -> Vec<String> {
                 let base = f.stored;
                 let out = f.change(base, move |b| lim(&s).on(*b), false, None);
                 tally.questions += f.asked.len();
-                check_failed_change(&mut f, out, &before, copied, tally);
+                check_failed_change(&mut f, out, &before, lim(&s).on(base), tally);
                 format!("edit {:?} -> {out:?}", lim(&s))
             }
             5 => {
                 let base = f.stored;
                 let out = f.change(base, |b| *b, true, None);
-                check_failed_change(&mut f, out, &before, copied, tally);
+                check_failed_change(&mut f, out, &before, base, tally);
                 format!("tidy -> {out:?}")
             }
             6 => {
@@ -987,10 +1165,14 @@ fn schedule(seed: u64, steps: usize, tally: &mut Tally) -> Vec<String> {
                 let s = limits(&mut r, base);
                 let n = f.engine.map(|_| f.removals(&s)).unwrap_or(0);
                 let out = f.change(base, move |b| lim(&s).on(*b), false, Some(n));
-                check_failed_change(&mut f, out, &before, copied, tally);
+                check_failed_change(&mut f, out, &before, lim(&s).on(base), tally);
                 format!("agreed {:?} {n} -> {out:?}", lim(&s))
             }
-            7 | 8 => {
+            7 => {
+                f.stop();
+                "stop".to_string()
+            }
+            8 => {
                 tally.restarts += 1;
                 let copies = if r.below(3) == 0 { r.below(3) as usize } else { 0 };
                 format!("restart with {copies} copies first -> {:?}", f.restart_with(copies))
@@ -1077,7 +1259,7 @@ fn random_schedules_with_faults_keep_the_properties() {
     }
     assert!(tally.questions > 1000, "the schedules asked questions ({})", tally.questions);
     println!(
-        "{runs} schedules of {steps} steps: {} questions, {} restarts; {} schedules ({} restarts, {} of them lower) in the excluded class; {} raises stored and not in force; {} saves lost after acceptance",
+        "{runs} schedules of {steps} steps: {} questions, {} starts; {} schedules ({} starts, {} of them lower) in the excluded class; {} raises stored and not in force; {} saves lost after acceptance",
         tally.questions, tally.restarts, tally.excluded_schedules, tally.excluded, tally.excluded_lower, tally.raise_only, tally.lost_saves
     );
 }

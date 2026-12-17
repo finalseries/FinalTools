@@ -565,9 +565,16 @@ earlier page's row moves.
   The log thread opened the file to append, and for such a handle "write operations will not overwrite existing data"
   (Microsoft Learn, File Access Rights Constants, FILE_APPEND_DATA), so its next line lands at the start of the
   emptied file.
-- **The engine draft (G1-4, the third fix round's R3).** The 名称 and 地址模板 fields are a draft of the row they were
-  filled from (`actionfields::draft`). What was typed on a row is saved onto that row or onto none. The page's own
-  edit carries the row once, by its own indices, from the list it was applied to: a move follows the row, a removal
+- **The engine draft (G1-4, the third fix round's R3, the fourth's S3).** The 名称 and 地址模板 fields are a draft of
+  the row they were filled from (`actionfields::draft`). What was typed on a row is saved onto that row or onto none.
+  The product gets it by construction: every engine edit that names a row (保存修改, 删除, 上移, 下移, 启用/停用)
+  carries the row it was built from (`actionfields::row_edit`), and `actionfields::apply` refuses it as stale when
+  the row at that index is not that row, so no ordering of a pending commit, an outside change drained in between or
+  a late refresh can put text onto another row. The page makes every pending commit (a typed 自定义终端命令) before
+  it builds the edit, so the stale refusal is the exception. Only an applied 新增 or 保存修改 loads its row; on a stale
+  or refused edit the draft goes back as it was and the ordinary rule below remaps or clears it, and a save refused for
+  its content keeps the typed text on its row. The page's own applied edit carries the row once, by its own indices,
+  from the list it was applied to: a move follows the row, a removal
   of it or 恢复默认 drops the draft, and the list the edit itself shows again does not move it a second time (the draft
   is out of the page while the edit is applied). A list changed elsewhere keeps the row only where its name and template
   were the only such pair before and are the only such pair in the new list, with the same switch (rows that differ
@@ -621,14 +628,16 @@ it with 按当前设置整理历史….
   third fix round's R1). A start never lowers anything, and a raise never removes anything, so taking the higher is
   always safe: a stale lower record that comes back starts on asked, a raise stored but not yet in force comes into
   force at the next start at the latest, and a hold survives a restart (asked lower than applied starts on applied).
-  When the start is above the record on disk, the record is written first; if that write fails, the engine starts
-  anyway and each reconcile tries the write again. A raise is recorded before the engine runs on it and a lowering
+  When the start is above the record on disk, the record is written first; if that write fails, the file is removed
+  (S1), the engine starts anyway, and each reconcile tries the write again. A raise is recorded before the engine runs on it and a lowering
   after. If a raise cannot be recorded, the engine is not raised, and the next reconcile tries again.
 - **T2. Unknown applied.** A missing, unreadable, damaged, other-format or out-of-range file is unknown. With a
   history store there (the `clipboard` folder), unknown is the range maxima, and the attachment's reconcile works from
-  there. With no history store at all (a first run, R2), the engine starts on asked and the record is written with
-  it, so copies taken before the windows attach cannot make a false hold. A store that exists and holds no items is
-  treated as a history: telling it apart before the engine starts would mean opening the store a second time.
+  there. A folder verified absent (`try_exists` answering `Ok(false)`) is a first run whatever else is on disk (S2):
+  the engine starts on asked, the record is written with it and `told` is cleared, even if a record survives from a
+  run that stopped before the store was made, so copies taken before the windows attach cannot make a false hold. An
+  error from `try_exists` takes the history path. A store that exists and holds no items is treated as a history:
+  telling it apart before the engine starts would mean opening the store a second time.
 - **T3. Reconcile** (`cliphold::reconcile`). Asked equal to what the engine runs on: only the record is checked, and
   written if it differs from the file (the file is read again each time, so one deleted or changed by hand is
   written again). Asked removing nothing: applied through the zero-count step and recorded. Otherwise held: the
@@ -646,12 +655,14 @@ it with 按当前设置整理历史….
 - **T5. A verified unchanged start expires as 02 always did.** Asked equal to the recorded applied limits: the engine
   starts on them and ordinary expiry by age and count runs, with no question and no notice.
 
-**The record's fault model.** Covered: the record absent, damaged, of another version, out of range or unreadable at
-a start (all read as unknown); any single write of it failing; stops between any two writes. **Excluded, a known
-limit:** a hold is in force, the record cannot be written for the whole rest of that run, and at the next start an
-older, lower record is readable. Then the start can be lower than the engine ran on, and items above the old record's
-limits go without a question. It takes a record file that refuses every write for a whole run while the history store
-next to it keeps working.
+**The record's fault model (the fourth fix round's S1, final).** Guaranteed: a start never runs the engine below
+what it last ran on, and nothing is removed without a zero count or a confirmed count, across any order of stops,
+outside edits of `clipboard.json`, failed reads and failed writes of the record. A write of the record that fails
+removes the file: an absent record reads as unknown, which starts on the maxima over a history and asks before
+anything goes, so a failed write never leaves an older, lower record to be believed. This holds for every write: the
+prewrite at a start, the write before a raise, the write after a lowering, and the retries. **Excluded, the one named
+limit:** a record file that can be neither written nor removed for the rest of a run in which the engine ran above it,
+and that is readable again at a later start. Also outside the model: `clipboard-hold.json` edited by hand.
 
 H3 (unknown or refused means unchanged) and H4 (the generation is read before the mailboxes are drained and the save
 is made under it) stand as before. Arrivals during a change (the change's own save, an outside edit under the
@@ -659,7 +670,8 @@ question) are reconciled once, at the change's end.
 
 **Known limits.**
 
-- The excluded class of the fault model above.
+- The excluded class of the fault model above: then the start can be lower than the engine ran on, and items above
+  the old record's limits go without a question.
 - With a history present and the record unknown (the first start of this build over an older history, or a lost
   record), the engine starts on the maxima and the first reconcile asks before it removes anything, including items
   that the old build would have expired silently at that start. It asks once; nothing is removed unasked.
@@ -686,28 +698,35 @@ A clipboard group written any other way arrives as an outside edit, and is held 
 
 **Tests.** `cliphold::tests` holds the model: an engine of items with identities and ages; the store with refusals,
 staleness, and saves accepted then written, failed or superseded by an outside edit (lost at a stop); the record on
-disk with failed writes, deletion, damage, and a read fault that hides valid bytes for one start and shows them again
-later; engine refusals; restarts with copies taken before the first reconcile; a first run with no history store;
-and the person's answers.
+disk with failed writes (each removing the file, or, with a removal fault, leaving it), deletion, damage, and a read
+fault that hides valid bytes for one start and shows them again later; engine refusals; stops split from starts, so
+`clipboard.json` and the record change offline in between; starts with copies taken before the windows attach,
+attached or not; starts whose engine does not start; a first run with no history store; and the person's answers.
 
 - 3,000 random schedules of 60 steps, with faults at every step, assert:
   - a start is never lower than the engine last ran on, outside the excluded class, which the test defines as above
-    (held at the stop, the file not holding what the run last set, an older lower record readable at the start) and
+    from the fake's own fault history (the last write of the record failed and so did its removal, nothing succeeded
+    since, and the record it holds is readable at the start and lower than the limits the engine last ran on) and
     counts;
-  - no restart outside that class removes an item the engine's last limits kept;
+  - no start outside that class removes an item the engine's last limits kept;
   - every lowering reaches the engine only for the accepted limits, and every removal was confirmed or counted zero
     (T4 as restated);
   - after a fault-free reconcile, T3;
   - after a change that did not apply, checked directly against the asked limits, the engine's limits and the items
     from before the step: nothing removed by a lowering, every item the earlier limits kept still there, and either
     asked as before or a hold, each engine limit between its earlier value and asked's; or, on its exact fault
-    sequence (the save done, the record write or the engine refused, the put-back refused), the new value stored and
-    not in force with the engine's limits exactly as before.
+    sequence (the save done, a record write that failed or an engine refusal that happened, the put-back refused),
+    the attempted value stored, strictly above the engine's limits, which are exactly as before.
 - Named tests cover:
   - the start rule: the higher of asked and applied, unknown with and without a history;
   - R1: the reviewer's two-restart schedule (record 3 unreadable and unwritable, asked 10, a fourth copy, the record
-    readable again: all four items survive), and the excluded class shown to be reachable;
-  - R2: a first run with two copies before the first reconcile and 最大条数 1: no hold;
+    readable again: all four items survive);
+  - S1: record 3, asked 10 offline, the prewrite fails, a fourth copy, a stop before the first retry, asked back to 3
+    offline: the start finds no record, takes the maxima and holds the fourth item (all four ids survive); and the
+    excluded class shown to be reachable when the removal fails too;
+  - R2 and S2: a first run with two copies before the first reconcile and 最大条数 1: no hold, also over a record that
+    survived from a run that stopped before the store was made, and after a start whose engine did not start;
+  - a completed save that supersedes an older pending one, through a restart;
   - R4: a confirmed save accepted and lost on disk: the removal stands, the restart shows and runs the old value,
     nothing more goes; a pending save superseded by an outside edit is not written;
   - a raise stored and not in force on its exact fault sequence: nothing removed, in force at the next start;
@@ -721,13 +740,18 @@ and the person's answers.
   - the hold ending on a confirmed trim, on limits that go back, and on a count that fell to zero;
   - the known limit.
 
-`actionfields::draft::tests` checks R3: 5,000 random sequences over lists of three names with switches, so equal rows
-are common, with local moves, removals, toggles, 新增, 保存修改 and 恢复默认 and changes elsewhere; each row has an
-identity the page never sees, and a kept draft is always on its own row. Named: row 0 of [必应, Google, 百度, 必应]
-typed on and removed; A typed on in [A, B], moved down and saved.
+`actionfields::draft::tests` checks R3 and S3: 5,000 random sequences over lists of three names with switches, so
+equal rows are common, with local moves, removals, toggles, 新增, 保存修改 and 恢复默认 and changes elsewhere that the
+page sees at once or only later, so edits are built from an older snapshot than the one they are applied to and are
+refused as stale when their row moved; each row has an identity the page never sees, and a kept draft is always on
+its own row. Named: row 0 of [必应, Google, 百度, 必应] typed on and removed; A typed on in [A, B], moved down and
+saved. `actionfields::tests` holds the reviewer's two S3 sequences where the page builds the edit: 保存修改 built on
+[A, B] for A is stale against [B, A] and lands on A after the remap; against [B] alone it is stale and the draft is
+cleared.
 
 `ft-clip-core/tests/dry_run.rs` covers the one-day boundary and a copy during the question on the real `History`.
 The desktop tests cover the same paths through the window, with restarts: the offline edit, the record deleted after
 a cancel, the offline raise back, and an outside edit with no engine; and on the 动作 page, two engines of one name
-(the twin switched off and checked so in the file, then equal again before the removal) and a draft moved down then
-saved.
+(the twin switched off and checked so in the file, then equal again before the removal), a draft moved down then
+saved, and every engine removed with the empty list then given the focus (the empty-text paint of PR 7's guard,
+52f2a27): the launcher still answers.
