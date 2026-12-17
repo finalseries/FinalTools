@@ -10581,3 +10581,177 @@ mod preferences {
         }
     }
 }
+
+/// 04-preferences' PR 10: export, import and restore defaults through the test command `WM_TEST_BACKUP` (the plan's
+/// section 9: the backup's path comes from a file in the data folder, and the confirm step answers at once).
+mod backup {
+    use super::*;
+    use ft_launcher_core::persist::{decode_user_data, encode_user_data, USER_DATA_FILE};
+    use ft_launcher_core::settings::Settings;
+    use ft_launcher_win::app::WM_TEST_BACKUP;
+    use ft_prefs_core::groups::{decode, Group, Value};
+    use ft_prefs_core::startup::{decode_fake, encode_fake, RawEntry};
+
+    const F16: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x7F };
+    const F17: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x80 };
+    const ACTIONS: &str = r#"{"v":1,"data":{"bring_in_seconds":0,"disabled":["lock"],"engines":[{"name":"Example","template":"https://example.com/s?q={q}","enabled":true}]}}"#;
+    const FAKE: &str = "startup-entry.json";
+
+    fn name(g: Group) -> &'static str {
+        match g {
+            Group::Launcher => "launcher",
+            Group::Clipboard => "clipboard",
+            Group::Actions => "actions",
+            Group::Preferences => "preferences",
+        }
+    }
+
+    fn runs(s: &kit::State, g: Group) -> Value {
+        let line = s.settings.get(name(g)).unwrap_or_else(|| panic!("no settings line for {}", name(g)));
+        decode(g, line).unwrap_or_else(|e| panic!("the {} line does not decode: {e:?}", name(g)))
+    }
+
+    fn file(setup: &Setup, g: Group) -> Value {
+        decode(g, &std::fs::read_to_string(setup.data.join(g.file())).unwrap()).unwrap()
+    }
+
+    /// Runs `WM_TEST_BACKUP` with `wp`; the answer and the result line (`ok` or `refused`, then the notice).
+    fn backup(l: &Launcher, setup: &Setup, wp: usize) -> (isize, String) {
+        let _ = std::fs::remove_file(setup.data.join("backup-result.txt"));
+        let code = l.command(WM_TEST_BACKUP, wp);
+        (code, std::fs::read_to_string(setup.data.join("backup-result.txt")).unwrap_or_default())
+    }
+
+    fn use_path(setup: &Setup, path: &std::path::Path) {
+        std::fs::write(setup.data.join("backup-path.txt"), path.to_string_lossy().as_bytes()).unwrap();
+    }
+
+    /// The settings files and the user data, byte for byte.
+    fn snapshot(setup: &Setup) -> Vec<(String, Option<Vec<u8>>)> {
+        Group::ALL.iter().map(|g| g.file()).chain([USER_DATA_FILE, FAKE]).map(|f| (f.to_string(), std::fs::read(setup.data.join(f)).ok())).collect()
+    }
+
+    fn user_data() -> UserData {
+        let mut u = UserData::default();
+        u.add_user_item(r"C:\FT-Test\Tool.exe", false);
+        let key = EntryKey::for_user_item(r"C:\FT-Test\Tool.exe");
+        u.set_aliases(&key, vec!["zb".to_string()]);
+        u.pin(&key);
+        u.record_open(Some("secret-示例"), &key);
+        u
+    }
+
+    fn started(name: &str) -> (Setup, Launcher) {
+        let mut setup = Setup::new(name);
+        setup.settings.pinned_limit = 7;
+        setup.write_settings();
+        std::fs::write(setup.data.join("preferences.json"), r#"{"v":1,"data":{"theme":"dark","no_summon":["Game.exe"],"command_hotkeys":[{"hotkey":{"ctrl":true,"alt":true,"shift":true,"win":false,"virtual_key":127},"target":"action|lock"}]}}"#).unwrap();
+        std::fs::write(setup.data.join("actions.json"), ACTIONS).unwrap();
+        std::fs::write(setup.data.join(USER_DATA_FILE), encode_user_data(&user_data())).unwrap();
+        std::fs::write(setup.data.join(FAKE), encode_fake(&RawEntry { command: Some(r#""C:\FT\finaltools.exe" --autostart"#.to_string()), approved: None })).unwrap();
+        let l = setup.start_as_written();
+        (setup, l)
+    }
+
+    /// REQ-435, D2, D11: every setting back to its default and the startup entry removed; kept: the disabled set, the
+    /// command hotkeys, the engines, the do-not-summon list and the command data. A kept command hotkey equal to the
+    /// restored summon hotkey stays and is named in the notice.
+    #[test]
+    fn restore_defaults_keeps_what_d11_keeps() {
+        let _one = serial();
+        let (setup, l) = started("restore");
+        let user_before = std::fs::read(setup.data.join(USER_DATA_FILE)).unwrap();
+        let actions_before = file(&setup, Group::Actions);
+        let (code, result) = backup(&l, &setup, 3);
+        assert_eq!(code, 1, "{result}");
+        assert!(result.starts_with("ok\t已恢复默认设置。"), "{result}");
+        assert!(result.contains("第 1 个指令快捷键 Ctrl+Alt+Shift+F16（锁屏）与恢复默认后的呼出快捷键相同"), "D11: {result}");
+        let s = l.wait("the restored values", |s| runs(s, Group::Launcher) == Value::Launcher(Settings { hotkey: F16, ..Settings::default() }));
+        let clip = match runs(&s, Group::Clipboard) {
+            Value::Clipboard(c) => c,
+            v => panic!("{v:?}"),
+        };
+        assert_eq!(clip.hotkey, F17);
+        let Value::Preferences(p) = runs(&s, Group::Preferences) else { panic!() };
+        assert_eq!(p.theme, ft_prefs_core::prefs::ThemeMode::System);
+        assert!(p.no_summon.contains("game.exe"), "the do-not-summon list is kept");
+        assert_eq!(p.command_hotkeys.iter().count(), 1, "the clashing command hotkey is kept");
+        let (Value::Actions(now), Value::Actions(before)) = (runs(&s, Group::Actions), actions_before) else { panic!() };
+        assert_eq!(now.engines, before.engines, "engines kept");
+        assert_eq!(now.disabled, before.disabled, "switched-off actions kept");
+        assert_eq!(now.bring_in.seconds(), 3, "the bring-in time is a setting: back to its default");
+        for g in Group::ALL {
+            assert_eq!(file(&setup, g), runs(&s, g), "{g:?}: the file and the program agree");
+        }
+        let fake = decode_fake(&std::fs::read_to_string(setup.data.join(FAKE)).unwrap()).unwrap();
+        assert_eq!(fake.command, None, "D2: the startup entry is removed");
+        assert_eq!(std::fs::read(setup.data.join(USER_DATA_FILE)).unwrap(), user_before, "the command data is not a setting");
+        assert!(!setup.data.join("import.pending").exists());
+        l.quit();
+    }
+
+    /// K-427: a backup cut short, and one whose engine has no {q}: nothing changes, with the reason; the second names
+    /// the engine.
+    #[test]
+    fn k427_a_cut_backup_and_a_bad_engine_change_nothing() {
+        let _one = serial();
+        let (setup, l) = started("k427");
+        let out = setup.root.0.join("whole.json");
+        use_path(&setup, &out);
+        assert_eq!(backup(&l, &setup, 1).0, 1, "export");
+        let whole = std::fs::read_to_string(&out).unwrap();
+        let before = snapshot(&setup);
+        let state_before: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        let cut = setup.root.0.join("cut.json");
+        std::fs::write(&cut, &whole.as_bytes()[..whole.len() / 2]).unwrap();
+        use_path(&setup, &cut);
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (2, "refused\t无法导入：文件内容不完整或不是 JSON 文本。什么都没有改变。"));
+        assert_eq!(whole.matches("https://example.com/s?q={q}").count(), 1);
+        let bad = setup.root.0.join("bad.json");
+        std::fs::write(&bad, whole.replace("https://example.com/s?q={q}", "https://example.com/")).unwrap();
+        use_path(&setup, &bad);
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (2, "refused\t无法导入：第 1 个搜索引擎「Example」的地址模板不含 {q}。什么都没有改变。"));
+        assert_eq!(snapshot(&setup), before, "K-427: no file changed");
+        let state_after: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(state_after, state_before, "K-427: nothing in effect changed");
+        l.quit();
+    }
+
+    /// REQ-433, REQ-434 (the parts of K-425 this PR's base has): the backup holds no usage history; after restore
+    /// defaults, the import brings every setting back without a restart, replaces the command data and keeps the
+    /// usage history (D3), and sets the startup entry again (D2).
+    #[test]
+    fn an_import_brings_everything_back() {
+        let _one = serial();
+        let (setup, l) = started("import");
+        let out = setup.root.0.join("backup.json");
+        use_path(&setup, &out);
+        let (code, result) = backup(&l, &setup, 1);
+        assert_eq!((code, result.as_str()), (1, "ok\t已导出备份：backup.json"));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(!text.contains("secret-示例"), "REQ-433: no usage history in the backup");
+        assert!(text.contains("\"format\": \"finaltools-backup\""));
+        let before: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(backup(&l, &setup, 3).0, 1, "restore defaults");
+        l.wait("defaults in effect", |s| runs(s, Group::Launcher) == Value::Launcher(Settings { hotkey: F16, ..Settings::default() }));
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (1, "ok\t已导入备份。"));
+        let s = l.wait("the imported values", |s| runs(s, Group::Launcher) == before[0]);
+        let after: Vec<Value> = Group::ALL.iter().map(|g| runs(&s, *g)).collect();
+        assert_eq!(after, before, "every group as exported, without a restart");
+        let u = decode_user_data(&std::fs::read_to_string(setup.data.join(USER_DATA_FILE)).unwrap()).unwrap();
+        let want = user_data();
+        assert_eq!((u.user_items, u.aliases, u.pinned), (want.user_items, want.aliases, want.pinned));
+        assert_eq!(u.history, want.history, "D3: usage history kept");
+        let fake = decode_fake(&std::fs::read_to_string(setup.data.join(FAKE)).unwrap()).unwrap();
+        assert!(fake.command.is_some(), "D2: the startup entry is set again");
+        l.quit();
+        // Restarted, the same values load: the files hold what was in effect.
+        let l = setup.start_as_written();
+        let again: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(again, before);
+        l.quit();
+    }
+}
