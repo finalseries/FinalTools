@@ -1,0 +1,875 @@
+//! The backup file (REQ-433, REQ-434) and restore defaults (REQ-435).
+//!
+//! A backup is one JSON object: `format` and `v`, then each settings group as its own file's object (`{"v":1,
+//! "data":{...}}`), the startup entry's state (D2) and the command data. Import reads each group with the decoder the
+//! store uses for its file, then applies the rules the settings window applies and the files' decoders do not: a
+//! hotkey's form (REQ-414), no two global hotkeys equal (REQ-416 ①), 03's custom command while it is chosen (REQ-333),
+//! and the command data's own rules (REQ-426, REQ-427). The first item that breaks a rule is named, and nothing is
+//! imported (REQ-434). Import never loosens a rule; export runs the same check over what it writes, so a value that
+//! breaks a rule is warned about before it is written (PR 1's Q2).
+//!
+//! A backup holds no clipboard history, recents, usage history, remembered position or log (REQ-433, SAFE-406).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ft_actions_core::registry::ContentKind;
+use ft_actions_core::search::{EngineError, TemplateError};
+use ft_actions_core::settings::{self as actions, ActionSettings, TerminalSetting};
+use ft_actions_core::terminal::{CommandError, Terminal};
+use ft_clip_core::settings::{self as clip, ClipSettings};
+use ft_common::summon::Hotkey;
+use ft_common::text::Query;
+use ft_launcher_core::catalog::EntryKey;
+use ft_launcher_core::settings::Settings;
+use ft_launcher_core::user::{UserData, UserItem};
+use serde::{Deserialize, Serialize};
+
+use crate::groups::{self, Field, Group, Refused, Value};
+use crate::hotkey::{form, FormError};
+use crate::keyname::{self, OemNames};
+use crate::prefs::Prefs;
+
+/// The value of `format`.
+pub const FORMAT: &str = "finaltools-backup";
+/// The format version this build writes and reads.
+pub const VERSION: u32 = 1;
+/// The largest file import reads. A backup with 100 command hotkeys, a thousand user items and their aliases is far
+/// below it.
+pub const SIZE_CAP: u64 = 4 * 1024 * 1024;
+
+/// 自添条目, 别名, 固定 and its order: the command data a backup carries besides the settings (REQ-433). The disabled
+/// set, command hotkeys, engines and the do-not-summon list travel in their groups.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandData {
+    pub user_items: Vec<UserItem>,
+    pub aliases: BTreeMap<EntryKey, Vec<String>>,
+    pub pinned: Vec<EntryKey>,
+}
+
+impl CommandData {
+    pub fn of(u: &UserData) -> CommandData {
+        CommandData { user_items: u.user_items.clone(), aliases: u.aliases.clone(), pinned: u.pinned.clone() }
+    }
+
+    /// `live` with its command data replaced (REQ-434: replaced, not merged). Recents, usage history and the
+    /// remembered position stay as they are; a dropped user item keeps its usage history (D3).
+    pub fn apply_to(&self, live: &UserData) -> UserData {
+        UserData { user_items: self.user_items.clone(), aliases: self.aliases.clone(), pinned: self.pinned.clone(), ..live.clone() }
+    }
+}
+
+/// Everything a backup holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backup {
+    pub launcher: Settings,
+    pub clipboard: ClipSettings,
+    pub actions: ActionSettings,
+    pub prefs: Prefs,
+    /// 开机启动 as it really was at export (D2, REQ-410).
+    pub autostart: bool,
+    pub commands: CommandData,
+}
+
+/// A part of the file, in the order the file writes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Launcher,
+    Clipboard,
+    Actions,
+    Preferences,
+    Autostart,
+    Commands,
+}
+
+impl Section {
+    pub const ALL: [Section; 6] =
+        [Section::Launcher, Section::Clipboard, Section::Actions, Section::Preferences, Section::Autostart, Section::Commands];
+
+    /// The key in the file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Section::Launcher => "launcher",
+            Section::Clipboard => "clipboard",
+            Section::Actions => "actions",
+            Section::Preferences => "preferences",
+            Section::Autostart => "autostart",
+            Section::Commands => "commands",
+        }
+    }
+
+    fn group(self) -> Option<Group> {
+        match self {
+            Section::Launcher => Some(Group::Launcher),
+            Section::Clipboard => Some(Group::Clipboard),
+            Section::Actions => Some(Group::Actions),
+            Section::Preferences => Some(Group::Preferences),
+            Section::Autostart | Section::Commands => None,
+        }
+    }
+}
+
+/// The item import names when it refuses one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    /// A whole part of the file.
+    Section(Section),
+    SummonHotkey,
+    HistoryHotkey,
+    PinnedLimit,
+    RecentsLimit,
+    InputRetention,
+    Clipboard(clip::Setting),
+    BringIn,
+    /// The engine at `index`, named as the file names it.
+    Engine { index: usize, name: String },
+    CustomCommand,
+    Accent,
+    CommandHotkeys,
+    CommandHotkey { index: usize },
+    CommandTarget { index: usize },
+    NoSummon { index: usize },
+    DisabledEntry { index: usize },
+    UserItem { index: usize },
+    /// An alias of the entry at `entry` in the file's alias list (in key order).
+    Alias { entry: usize, alias: String },
+    Pinned { index: usize },
+}
+
+/// Why an item is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Why {
+    Missing,
+    /// Not the shape this format gives it.
+    Malformed,
+    OutOfRange,
+    Form(Hotkey, FormError),
+    /// Equal to another global hotkey of the backup.
+    SameAs(Hotkey, Box<Item>),
+    Engine(EngineError),
+    Command(CommandError),
+    /// Empty, or only white space.
+    Blank,
+    /// A second one of something there may be one of.
+    Duplicate,
+    /// A content action, which cannot be a target or pinned (REQ-417, REQ-425).
+    ContentAction,
+    /// More than the list may hold.
+    TooMany,
+}
+
+/// Why a file was not imported; nothing changed (REQ-434).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportError {
+    /// The file could not be read; the text names the system's reason.
+    Unread(String),
+    TooLarge,
+    /// Not UTF-8 or not JSON, a file cut short among them.
+    Unreadable,
+    NotABackup,
+    /// A newer format version, of the file or of one of its groups.
+    Newer(u32),
+    Invalid { item: Item, why: Why },
+}
+
+fn invalid(item: Item, why: Why) -> ImportError {
+    ImportError::Invalid { item, why }
+}
+
+#[derive(Serialize)]
+struct Out<'a> {
+    format: &'a str,
+    v: u32,
+    launcher: serde_json::Value,
+    clipboard: serde_json::Value,
+    actions: serde_json::Value,
+    preferences: serde_json::Value,
+    autostart: bool,
+    commands: &'a CommandData,
+}
+
+fn as_json(v: Value) -> serde_json::Value {
+    serde_json::from_str(&v.encode()).expect("each module's encoder writes JSON")
+}
+
+/// The file's text: readable in a text editor (REQ-433).
+pub fn encode(b: &Backup) -> String {
+    let out = Out {
+        format: FORMAT,
+        v: VERSION,
+        launcher: as_json(Value::Launcher(b.launcher.clone())),
+        clipboard: as_json(Value::Clipboard(b.clipboard)),
+        actions: as_json(Value::Actions(b.actions.clone())),
+        preferences: as_json(Value::Preferences(b.prefs.clone())),
+        autostart: b.autostart,
+        commands: &b.commands,
+    };
+    serde_json::to_string_pretty(&out).expect("plain data serializes")
+}
+
+/// A backup from a file's bytes: every rule checked, the first broken one named.
+pub fn decode(bytes: &[u8]) -> Result<Backup, ImportError> {
+    if bytes.len() as u64 > SIZE_CAP {
+        return Err(ImportError::TooLarge);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ImportError::Unreadable)?;
+    let doc: serde_json::Value = serde_json::from_str(text).map_err(|_| ImportError::Unreadable)?;
+    let Some(top) = doc.as_object() else { return Err(ImportError::NotABackup) };
+    if top.get("format").and_then(serde_json::Value::as_str) != Some(FORMAT) {
+        return Err(ImportError::NotABackup);
+    }
+    match top.get("v").and_then(serde_json::Value::as_u64) {
+        Some(v) if v == u64::from(VERSION) => {}
+        Some(v) if v > u64::from(VERSION) => return Err(ImportError::Newer(u32::try_from(v).unwrap_or(u32::MAX))),
+        _ => return Err(ImportError::NotABackup),
+    }
+    let section = |s: Section| top.get(s.key()).ok_or_else(|| invalid(Item::Section(s), Why::Missing));
+    let mut values = Vec::new();
+    for s in [Section::Launcher, Section::Clipboard, Section::Actions, Section::Preferences] {
+        values.push(group(s, section(s)?)?);
+    }
+    let autostart = section(Section::Autostart)?.as_bool().ok_or_else(|| invalid(Item::Section(Section::Autostart), Why::Malformed))?;
+    let commands = commands(section(Section::Commands)?)?;
+    let [Value::Launcher(launcher), Value::Clipboard(clipboard), Value::Actions(actions), Value::Preferences(prefs)] =
+        <[Value; 4]>::try_from(values).map_err(|_| ImportError::NotABackup)?
+    else {
+        return Err(ImportError::NotABackup);
+    };
+    let b = Backup { launcher, clipboard, actions, prefs, autostart, commands };
+    check(&b)?;
+    Ok(b)
+}
+
+/// One group's section through the decoder the store uses for its file. The section and its `data` must be objects:
+/// 01's and 03's own decoders would read an array field by field, which a backup never writes.
+fn group(s: Section, json: &serde_json::Value) -> Result<Value, ImportError> {
+    let g = s.group().expect("a group section");
+    let malformed = || invalid(Item::Section(s), Why::Malformed);
+    let obj = json.as_object().ok_or_else(malformed)?;
+    if let Some(v) = obj.get("v").and_then(serde_json::Value::as_u64) {
+        if v > u64::from(VERSION) {
+            return Err(ImportError::Newer(u32::try_from(v).unwrap_or(u32::MAX)));
+        }
+    }
+    if !obj.get("data").is_some_and(serde_json::Value::is_object) {
+        return Err(malformed());
+    }
+    let text = json.to_string();
+    if g == Group::Actions {
+        // 03's own error names the engine.
+        return match actions::decode(&text) {
+            Ok(a) => Ok(Value::Actions(a)),
+            Err(actions::LoadError::BringIn(_)) => Err(invalid(Item::BringIn, Why::OutOfRange)),
+            Err(actions::LoadError::Engine { index, error }) => {
+                let name = obj["data"]["engines"][index]["name"].as_str().unwrap_or_default().to_string();
+                Err(invalid(Item::Engine { index, name }, Why::Engine(error)))
+            }
+            Err(actions::LoadError::Version(v)) if v > VERSION => Err(ImportError::Newer(v)),
+            Err(_) => Err(malformed()),
+        };
+    }
+    groups::decode(g, &text).map_err(|e| match e {
+        Refused::Unreadable => malformed(),
+        Refused::Version(v) if v > VERSION => ImportError::Newer(v),
+        Refused::Version(_) => malformed(),
+        Refused::Invalid(field) => {
+            let (item, why) = match field {
+                Field::PinnedLimit => (Item::PinnedLimit, Why::OutOfRange),
+                Field::RecentsLimit => (Item::RecentsLimit, Why::OutOfRange),
+                Field::InputRetention => (Item::InputRetention, Why::OutOfRange),
+                Field::Clipboard(c) => (Item::Clipboard(c), Why::OutOfRange),
+                Field::Actions => (Item::Section(Section::Actions), Why::Malformed),
+                Field::Accent => (Item::Accent, Why::Malformed),
+                Field::CommandHotkeysFull => (Item::CommandHotkeys, Why::TooMany),
+                Field::CommandTarget { index } => (Item::CommandTarget { index }, Why::ContentAction),
+                Field::NoSummon { index } => (Item::NoSummon { index }, Why::Malformed),
+                Field::DisabledEntry { index } => (Item::DisabledEntry { index }, Why::Malformed),
+            };
+            invalid(item, why)
+        }
+    })
+}
+
+fn commands(json: &serde_json::Value) -> Result<CommandData, ImportError> {
+    let malformed = || invalid(Item::Section(Section::Commands), Why::Malformed);
+    let obj = json.as_object().ok_or_else(malformed)?;
+    for key in ["user_items", "aliases", "pinned"] {
+        if !obj.contains_key(key) {
+            return Err(malformed());
+        }
+    }
+    let items_are_objects = obj["user_items"].as_array().is_some_and(|a| a.iter().all(serde_json::Value::is_object));
+    if !items_are_objects || !obj["aliases"].is_object() {
+        return Err(malformed());
+    }
+    let mut c = CommandData::deserialize(json).map_err(|_| malformed())?;
+    // Aliases are stored trimmed, as 01 stores them.
+    for list in c.aliases.values_mut() {
+        for a in list.iter_mut() {
+            *a = a.trim().to_string();
+        }
+    }
+    Ok(c)
+}
+
+/// The rules the settings window applies that the files' decoders do not. Export runs it over what it would write.
+pub fn check(b: &Backup) -> Result<(), ImportError> {
+    // Each group as its file's decoder reads it, in the order import reads them, so export warns of exactly what
+    // import would refuse.
+    let parts = [
+        (Section::Launcher, Value::Launcher(b.launcher.clone())),
+        (Section::Clipboard, Value::Clipboard(b.clipboard)),
+        (Section::Actions, Value::Actions(b.actions.clone())),
+        (Section::Preferences, Value::Preferences(b.prefs.clone())),
+    ];
+    for (s, v) in parts {
+        group(s, &as_json(v))?;
+    }
+    // Hotkeys: each one's form, then no two equal (REQ-414, REQ-416 ①).
+    let mut global: Vec<(Item, Hotkey)> = vec![(Item::SummonHotkey, b.launcher.hotkey), (Item::HistoryHotkey, b.clipboard.hotkey)];
+    global.extend(b.prefs.command_hotkeys.iter().enumerate().map(|(index, c)| (Item::CommandHotkey { index }, c.hotkey)));
+    for (i, (item, hk)) in global.iter().enumerate() {
+        if let Err(e) = form(*hk) {
+            return Err(invalid(item.clone(), Why::Form(*hk, e)));
+        }
+        if let Some((other, _)) = global[..i].iter().find(|(_, h)| h == hk) {
+            return Err(invalid(item.clone(), Why::SameAs(*hk, Box::new(other.clone()))));
+        }
+    }
+    // 03's custom command, while it is the chosen terminal (REQ-333, D7).
+    if b.actions.terminal.choice() == Terminal::Custom {
+        if let Err(e) = TerminalSetting::new(Terminal::Custom, b.actions.terminal.custom_command()) {
+            return Err(invalid(Item::CustomCommand, Why::Command(e)));
+        }
+    }
+    // User items (REQ-426: one entry per path).
+    let mut paths = BTreeSet::new();
+    for (index, u) in b.commands.user_items.iter().enumerate() {
+        if u.path.trim().is_empty() {
+            return Err(invalid(Item::UserItem { index }, Why::Blank));
+        }
+        if !paths.insert(EntryKey::for_user_item(&u.path)) {
+            return Err(invalid(Item::UserItem { index }, Why::Duplicate));
+        }
+    }
+    // Aliases (REQ-427, D4): not blank; no two of one entry equal after 01's REQ-41 folding.
+    for (entry, list) in b.commands.aliases.values().enumerate() {
+        let mut seen = BTreeSet::new();
+        for alias in list {
+            let Some(q) = Query::parse(alias) else {
+                return Err(invalid(Item::Alias { entry, alias: alias.clone() }, Why::Blank));
+            };
+            if !seen.insert(q.key) {
+                return Err(invalid(Item::Alias { entry, alias: alias.clone() }, Why::Duplicate));
+            }
+        }
+    }
+    // Pinned: once each, never a content action (REQ-425).
+    let mut pinned = BTreeSet::new();
+    for (index, key) in b.commands.pinned.iter().enumerate() {
+        if key.as_str().strip_prefix("action|").is_some_and(|id| ContentKind::from_id(id).is_some()) {
+            return Err(invalid(Item::Pinned { index }, Why::ContentAction));
+        }
+        if !pinned.insert(key) {
+            return Err(invalid(Item::Pinned { index }, Why::Duplicate));
+        }
+    }
+    Ok(())
+}
+
+/// What restore defaults gives (REQ-435): every setting at its default, the startup entry off (D2). Kept (D11): the
+/// disabled set (disabled entries and 03's switched-off actions), command hotkeys, search engines and the
+/// do-not-summon list. The command data, recents, usage history and clipboard history are not settings and are not
+/// touched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restored {
+    pub launcher: Settings,
+    pub clipboard: ClipSettings,
+    pub actions: ActionSettings,
+    pub prefs: Prefs,
+    pub autostart: bool,
+}
+
+/// `summon` and `history` are the hotkeys 恢复默认 gives on the 快捷键 page (`settings::hotkeys::default_of`), so a
+/// test build restores its own odd chords.
+pub fn restore_defaults(now_actions: &ActionSettings, now_prefs: &Prefs, summon: Hotkey, history: Hotkey) -> Restored {
+    Restored {
+        launcher: Settings { hotkey: summon, ..Settings::default() },
+        clipboard: ClipSettings { hotkey: history, ..ClipSettings::default() },
+        actions: ActionSettings { engines: now_actions.engines.clone(), disabled: now_actions.disabled.clone(), ..ActionSettings::default() },
+        prefs: Prefs {
+            no_summon: now_prefs.no_summon.clone(),
+            command_hotkeys: now_prefs.command_hotkeys.clone(),
+            disabled_entries: now_prefs.disabled_entries.clone(),
+            ..Prefs::default()
+        },
+        autostart: false,
+    }
+}
+
+/// D11's seam: the kept command hotkeys (by index) equal to the restored summon or history hotkey. Command hotkeys are
+/// registered from PR 8 on; until then the result is only logged.
+pub fn clashes(r: &Restored) -> Vec<usize> {
+    r.prefs
+        .command_hotkeys
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.hotkey == r.launcher.hotkey || c.hotkey == r.clipboard.hotkey)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The user-visible texts (REQ-433 to REQ-435, SAFE-404).
+pub mod text {
+    use super::*;
+
+    pub const EXPORT: &str = "导出备份…";
+    pub const IMPORT: &str = "导入备份…";
+    pub const RESTORE: &str = "恢复默认设置…";
+    /// The import's confirm step; its default button is 取消.
+    pub const IMPORT_ASK: &str = "导入这份备份将替换当前的全部设置项与指令数据（自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单），不是合并。剪贴板历史与使用历史不受影响。";
+    pub const IMPORT_YES: &str = "导入";
+    /// The restore's confirm step; its default button is 取消.
+    pub const RESTORE_ASK: &str = "全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单、使用历史与剪贴板历史不受影响。";
+    pub const RESTORE_YES: &str = "恢复默认";
+    pub const CANCEL: &str = "取消";
+    pub const IMPORTED: &str = "已导入备份。";
+    pub const RESTORED: &str = "已恢复默认设置。";
+    /// Shown when the files could not be written: nothing changed.
+    pub const NOT_WRITTEN: &str = "未能写入设置文件，什么都没有改变。";
+
+    /// `已导出备份：<file name>`
+    pub fn exported(file_name: &str) -> String {
+        format!("已导出备份：{file_name}")
+    }
+
+    /// The export's warning when what it would write breaks a rule; its default button is 取消.
+    pub fn export_warning(e: &ImportError, oem: &OemNames) -> String {
+        format!("这份备份导入时会被拒绝：{}。仍要导出吗？", reason(e, oem))
+    }
+    pub const EXPORT_ANYWAY: &str = "仍要导出";
+
+    /// The refusal, ending in 什么都没有改变 (REQ-434).
+    pub fn refused(e: &ImportError, oem: &OemNames) -> String {
+        format!("无法导入：{}。什么都没有改变。", reason(e, oem))
+    }
+
+    /// 开机启动 could not be changed by an import or a restore: the rest stands.
+    pub fn autostart_failed(on: bool) -> String {
+        format!("开机启动未能{}，其余设置已生效。", if on { "开启" } else { "关闭" })
+    }
+
+    fn reason(e: &ImportError, oem: &OemNames) -> String {
+        match e {
+            ImportError::Unread(why) => format!("文件读不出（{why}）"),
+            ImportError::TooLarge => "文件太大，不是 FinalTools 的备份文件".to_string(),
+            ImportError::Unreadable => "文件内容不完整或不是 JSON 文本".to_string(),
+            ImportError::NotABackup => "这不是 FinalTools 的备份文件".to_string(),
+            ImportError::Newer(v) => format!("备份的格式版本（{v}）比本程序新"),
+            ImportError::Invalid { item, why } => format!("{}{}", label(item), why_text(why, oem)),
+        }
+    }
+
+    /// The item's name.
+    pub fn label(item: &Item) -> String {
+        match item {
+            Item::Section(s) => match s {
+                Section::Launcher => "「输入窗」设置".to_string(),
+                Section::Clipboard => "「剪贴板历史」设置".to_string(),
+                Section::Actions => "「动作」设置".to_string(),
+                Section::Preferences => "「个性化」设置".to_string(),
+                Section::Autostart => "「开机启动」".to_string(),
+                Section::Commands => "指令数据".to_string(),
+            },
+            Item::SummonHotkey => "呼出快捷键".to_string(),
+            Item::HistoryHotkey => "剪贴板历史快捷键".to_string(),
+            Item::PinnedLimit => "固定区显示数量".to_string(),
+            Item::RecentsLimit => "最近区显示数量".to_string(),
+            Item::InputRetention => "输入保留时间".to_string(),
+            Item::Clipboard(c) => match c {
+                clip::Setting::MaxItems => "最大条数",
+                clip::Setting::RetentionDays => "保留天数",
+                clip::Setting::TextLimit => "单条文本上限",
+                clip::Setting::ImageLimit => "单张图片上限",
+                clip::Setting::ImageTotal => "图片总量上限",
+                clip::Setting::FileListLimit => "文件列表项数上限",
+            }
+            .to_string(),
+            Item::BringIn => "带入时限".to_string(),
+            Item::Engine { index, name } if name.trim().is_empty() => format!("第 {} 个搜索引擎", index + 1),
+            Item::Engine { index, name } => format!("第 {} 个搜索引擎「{}」", index + 1, short(name)),
+            Item::CustomCommand => "自定义终端命令".to_string(),
+            Item::Accent => "主题色".to_string(),
+            Item::CommandHotkeys => "指令快捷键列表".to_string(),
+            Item::CommandHotkey { index } => format!("第 {} 个指令快捷键", index + 1),
+            Item::CommandTarget { index } => format!("第 {} 个指令快捷键的目标", index + 1),
+            Item::NoSummon { index } => format!("不呼出名单第 {} 项", index + 1),
+            Item::DisabledEntry { index } => format!("停用清单第 {} 项", index + 1),
+            Item::UserItem { index } => format!("第 {} 个自添条目", index + 1),
+            Item::Alias { alias, .. } if alias.trim().is_empty() => "一个别名".to_string(),
+            Item::Alias { alias, .. } => format!("别名「{}」", short(alias)),
+            Item::Pinned { index } => format!("固定区第 {} 项", index + 1),
+        }
+    }
+
+    /// At most 20 characters of a name from the file, then `…`; line breaks and tabs shown as spaces.
+    fn short(s: &str) -> String {
+        let clean: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        if clean.chars().count() > 20 {
+            format!("{}…", clean.chars().take(20).collect::<String>())
+        } else {
+            clean
+        }
+    }
+
+    fn why_text(why: &Why, oem: &OemNames) -> String {
+        match why {
+            Why::Missing => "缺失".to_string(),
+            Why::Malformed => "格式不对".to_string(),
+            Why::OutOfRange => "超出范围".to_string(),
+            Why::Form(hk, e) => {
+                let k = keyname::text(*hk, oem);
+                match e {
+                    FormError::NotAKey => format!("（{k}）不能用作快捷键"),
+                    FormError::ModifierAsMainKey => format!("（{k}）只有修饰键"),
+                    FormError::NoModifier => format!("（{k}）需要配合 Ctrl、Alt、Shift 或 Win 使用"),
+                    FormError::F12Alone => "（F12）保留给调试器，不能单独使用".to_string(),
+                }
+            }
+            Why::SameAs(hk, other) => format!("（{}）与{}相同", keyname::text(*hk, oem), label(other)),
+            Why::Engine(EngineError::EmptyName) => "的名称为空".to_string(),
+            Why::Engine(EngineError::Template(t)) => match t {
+                TemplateError::Scheme => "的地址不是以 http:// 或 https:// 开头".to_string(),
+                TemplateError::NoPlaceholder => "的地址模板不含 {q}".to_string(),
+                TemplateError::ManyPlaceholders => "的地址模板含有多个 {q}".to_string(),
+                TemplateError::PlaceholderInAuthority => "的地址模板把 {q} 放在了网址的主机部分".to_string(),
+            },
+            Why::Command(c) => match c {
+                CommandError::LineBreak => "含有换行".to_string(),
+                CommandError::Empty => "没有程序".to_string(),
+                CommandError::NoPlaceholder => "不含 {path}".to_string(),
+                CommandError::PlaceholderInProgram => "把 {path} 放在了程序名里".to_string(),
+                CommandError::PathGivenToShell { .. } => "会把 {path} 交给命令解释器当作命令执行".to_string(),
+            },
+            Why::Blank => "为空".to_string(),
+            Why::Duplicate => "重复".to_string(),
+            Why::ContentAction => "是内容动作，不能这样使用".to_string(),
+            Why::TooMany => format!("超过 {} 个", crate::prefs::COMMAND_HOTKEY_CAP),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prefs::{CommandHotkey, CommandHotkeys, CommandTarget, ThemeMode};
+    use ft_launcher_core::user::{History, QueryUse};
+
+    const CTRL_ALT_K: Hotkey = Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x4B };
+    const CTRL_ALT_X: Hotkey = Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x58 };
+    const BARE_K: Hotkey = Hotkey { ctrl: false, alt: false, shift: false, win: false, virtual_key: 0x4B };
+
+    fn command(hotkey: Hotkey, target: &str) -> CommandHotkey {
+        CommandHotkey { hotkey, target: CommandTarget::new(EntryKey::new(target)).unwrap() }
+    }
+
+    fn sample() -> Backup {
+        let mut prefs = crate::prefs::tests::every_field_changed();
+        prefs.command_hotkeys = CommandHotkeys::new(vec![command(CTRL_ALT_X, "item|c:\\tools\\a.exe")]).unwrap();
+        let item = UserItem { path: "C:\\Tools\\A.exe".to_string(), is_dir: false };
+        let key = EntryKey::for_user_item(&item.path);
+        Backup {
+            launcher: Settings { hotkey: CTRL_ALT_K, pinned_limit: 7, ..Settings::default() },
+            clipboard: ClipSettings { max_items: 30, ..ClipSettings::default() },
+            actions: ActionSettings::default(),
+            prefs,
+            autostart: true,
+            commands: CommandData {
+                user_items: vec![item],
+                aliases: BTreeMap::from([(key.clone(), vec!["zb".to_string()])]),
+                pinned: vec![key, EntryKey::new("action|lock")],
+            },
+        }
+    }
+
+    fn live_user() -> UserData {
+        let mut u = UserData::default();
+        u.add_user_item("C:\\Old\\B.exe", false);
+        let b = EntryKey::for_user_item("C:\\Old\\B.exe");
+        u.record_open(Some("b"), &b);
+        u.record_open(Some("b"), &b);
+        u.set_aliases(&b, vec!["bb".to_string()]);
+        u.pin(&b);
+        u
+    }
+
+    fn refusal(text: &str) -> ImportError {
+        decode(text.as_bytes()).expect_err(text)
+    }
+
+    /// The text of `sample()` with one change made to its JSON.
+    fn edited(f: impl FnOnce(&mut serde_json::Value)) -> String {
+        let mut doc: serde_json::Value = serde_json::from_str(&encode(&sample())).unwrap();
+        f(&mut doc);
+        doc.to_string()
+    }
+
+    #[test]
+    fn export_imports_back_equal() {
+        let b = sample();
+        assert_eq!(decode(encode(&b).as_bytes()), Ok(b));
+        let defaults = Backup {
+            launcher: Settings::default(),
+            clipboard: ClipSettings::default(),
+            actions: ActionSettings::default(),
+            prefs: Prefs::default(),
+            autostart: false,
+            commands: CommandData::default(),
+        };
+        assert_eq!(decode(encode(&defaults).as_bytes()), Ok(defaults));
+    }
+
+    /// A property test over many generated values: whatever passes the export's check imports back equal.
+    #[test]
+    fn every_export_that_passes_its_check_imports() {
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut imported = 0;
+        for _ in 0..400 {
+            let mut b = sample();
+            let r = next();
+            b.launcher.pinned_limit = (r % 60) as u16;
+            b.launcher.hotkey.virtual_key = 0x41 + (r >> 8) as u16 % 26;
+            b.launcher.hotkey.ctrl = r & 1 << 20 != 0;
+            b.clipboard.max_items = (r >> 24) as u32 % 12_000;
+            b.autostart = r & 1 << 40 != 0;
+            b.prefs.theme = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark][(r >> 41) as usize % 3];
+            let n = (r >> 44) as usize % 4;
+            b.commands.user_items = (0..n).map(|i| UserItem { path: format!("C:\\x\\{}.exe", (r >> (i * 3)) % 5), is_dir: i % 2 == 0 }).collect();
+            let text = encode(&b);
+            // What export writes, import reads back as a value the store would save.
+            match (check(&b), decode(text.as_bytes())) {
+                (Ok(()), Ok(back)) => {
+                    assert_eq!(back, b);
+                    imported += 1;
+                }
+                (Ok(()), Err(e)) => panic!("passed its check but refused: {e:?}"),
+                (Err(warned), Err(refused)) => assert_eq!(warned, refused, "export warns of exactly what import refuses"),
+                (Err(warned), Ok(_)) => panic!("warned of {warned:?} but imported"),
+            }
+        }
+        assert!(imported > 50, "{imported}");
+    }
+
+    #[test]
+    fn no_clipboard_history_usage_history_or_position() {
+        let mut live = live_user();
+        live.remembered_position = Some(ft_launcher_core::placement::PointPx { x: 11, y: 12 });
+        live.history.by_query.entry("secret-示例".to_string()).or_default().insert(EntryKey::new("item|q"), QueryUse { count: 3, last: 9 });
+        let b = Backup { commands: CommandData::of(&live), ..sample() };
+        let text = encode(&b);
+        for absent in ["secret-示例", "\"recents\"", "\"history\"", "remembered_position", "by_query", "totals"] {
+            assert!(!text.contains(absent), "{absent} in the backup");
+        }
+        let top: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let keys: Vec<&str> = top.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut want = vec!["format", "v"];
+        want.extend(Section::ALL.map(Section::key));
+        assert_eq!(keys.len(), want.len());
+        for k in want {
+            assert!(keys.contains(&k), "{k}");
+        }
+    }
+
+    #[test]
+    fn import_replaces_command_data_and_keeps_history() {
+        let live = live_user();
+        let b = sample();
+        let after = b.commands.apply_to(&live);
+        assert_eq!(after.user_items, b.commands.user_items);
+        assert_eq!(after.aliases, b.commands.aliases);
+        assert_eq!(after.pinned, b.commands.pinned);
+        // D3: the dropped item's usage history and recents stay.
+        assert_eq!(after.history, live.history);
+        assert_eq!(after.recents, live.recents);
+        assert_ne!(after.history, History::default());
+    }
+
+    #[test]
+    fn the_file_and_its_version() {
+        assert_eq!(refusal(""), ImportError::Unreadable);
+        let whole = encode(&sample());
+        let half = &whole.as_bytes()[..whole.len() / 2];
+        assert_eq!(decode(half), Err(ImportError::Unreadable), "K-427: a file cut short");
+        assert_eq!(decode(&[0xFF, 0xFE, 0x00]), Err(ImportError::Unreadable));
+        assert_eq!(refusal("[]"), ImportError::NotABackup);
+        assert_eq!(refusal(r#"{"v":1}"#), ImportError::NotABackup);
+        assert_eq!(refusal(r#"{"format":"something-else","v":1}"#), ImportError::NotABackup);
+        assert_eq!(refusal(&edited(|d| d["v"] = 2.into())), ImportError::Newer(2));
+        assert_eq!(refusal(&edited(|d| d["v"] = 0.into())), ImportError::NotABackup);
+        assert_eq!(refusal(&edited(|d| d["v"] = "1".into())), ImportError::NotABackup);
+        assert_eq!(refusal(&edited(|d| d["clipboard"]["v"] = 3.into())), ImportError::Newer(3), "a newer group");
+        let big = vec![b' '; SIZE_CAP as usize + 1];
+        assert_eq!(decode(&big), Err(ImportError::TooLarge));
+    }
+
+    #[test]
+    fn each_section_is_required_and_an_object() {
+        for s in Section::ALL {
+            let e = refusal(&edited(|d| {
+                d.as_object_mut().unwrap().remove(s.key());
+            }));
+            assert_eq!(e, invalid(Item::Section(s), Why::Missing), "{s:?}");
+        }
+        for s in [Section::Launcher, Section::Clipboard, Section::Actions, Section::Preferences] {
+            let arr = refusal(&edited(|d| d[s.key()]["data"] = serde_json::json!([false, "dark"])));
+            assert_eq!(arr, invalid(Item::Section(s), Why::Malformed), "{s:?} data as an array");
+            let whole = refusal(&edited(|d| d[s.key()] = serde_json::json!([1, {}])));
+            assert_eq!(whole, invalid(Item::Section(s), Why::Malformed), "{s:?} as an array");
+        }
+        assert_eq!(refusal(&edited(|d| d["autostart"] = "yes".into())), invalid(Item::Section(Section::Autostart), Why::Malformed));
+        assert_eq!(refusal(&edited(|d| d["commands"]["user_items"] = serde_json::json!([["C:\\a", false]]))), invalid(Item::Section(Section::Commands), Why::Malformed));
+        assert_eq!(refusal(&edited(|d| d["commands"]["aliases"] = serde_json::json!([]))), invalid(Item::Section(Section::Commands), Why::Malformed));
+    }
+
+    /// Import is as strict as the settings window: each rule's refusal names its item (REQ-434).
+    #[test]
+    fn each_rule_names_its_item() {
+        let cases: Vec<(&str, String, ImportError)> = vec![
+            ("pinned limit 51", edited(|d| d["launcher"]["data"]["pinned_limit"] = 51.into()), invalid(Item::PinnedLimit, Why::OutOfRange)),
+            ("retention 120", edited(|d| d["launcher"]["data"]["input_retention"] = serde_json::json!({"After": {"seconds": 120}})), invalid(Item::InputRetention, Why::OutOfRange)),
+            ("max items 0", edited(|d| d["clipboard"]["data"]["max_items"] = 0.into()), invalid(Item::Clipboard(clip::Setting::MaxItems), Why::OutOfRange)),
+            ("bring-in 7", edited(|d| d["actions"]["data"]["bring_in_seconds"] = 7.into()), invalid(Item::BringIn, Why::OutOfRange)),
+            (
+                "K-427: an engine without {q}",
+                edited(|d| d["actions"]["data"]["engines"][1]["template"] = "https://example.com/".into()),
+                invalid(Item::Engine { index: 1, name: ActionSettings::default().engines[1].name().to_string() }, Why::Engine(EngineError::Template(TemplateError::NoPlaceholder))),
+            ),
+            (
+                "a refused custom command while chosen",
+                edited(|d| {
+                    d["actions"]["data"]["terminal"] = "custom".into();
+                    d["actions"]["data"]["custom_command"] = "cmd /k cd {path}".into();
+                }),
+                invalid(Item::CustomCommand, Why::Command(CommandError::PathGivenToShell { preset: Terminal::CommandPrompt })),
+            ),
+            ("an accent", edited(|d| d["preferences"]["data"]["accent"] = serde_json::json!({"preset": "mauve"})), invalid(Item::Accent, Why::Malformed)),
+            ("our own exe", edited(|d| d["preferences"]["data"]["no_summon"] = serde_json::json!(["finaltools.exe"])), invalid(Item::NoSummon { index: 0 }, Why::Malformed)),
+            ("a bad-form summon hotkey", edited(|d| d["launcher"]["data"]["hotkey"] = serde_json::to_value(BARE_K).unwrap()), invalid(Item::SummonHotkey, Why::Form(BARE_K, FormError::NoModifier))),
+            (
+                "F12 alone as the history hotkey",
+                edited(|d| d["clipboard"]["data"]["hotkey"] = serde_json::json!({"ctrl": false, "alt": false, "shift": false, "win": false, "virtual_key": 0x7B})),
+                invalid(Item::HistoryHotkey, Why::Form(Hotkey { ctrl: false, alt: false, shift: false, win: false, virtual_key: 0x7B }, FormError::F12Alone)),
+            ),
+            ("history equal to summon", edited(|d| d["clipboard"]["data"]["hotkey"] = serde_json::to_value(CTRL_ALT_K).unwrap()), invalid(Item::HistoryHotkey, Why::SameAs(CTRL_ALT_K, Box::new(Item::SummonHotkey)))),
+            (
+                "a command hotkey equal to summon",
+                edited(|d| d["preferences"]["data"]["command_hotkeys"][0]["hotkey"] = serde_json::to_value(CTRL_ALT_K).unwrap()),
+                invalid(Item::CommandHotkey { index: 0 }, Why::SameAs(CTRL_ALT_K, Box::new(Item::SummonHotkey))),
+            ),
+            (
+                "a bad-form command hotkey",
+                edited(|d| d["preferences"]["data"]["command_hotkeys"][0]["hotkey"] = serde_json::to_value(BARE_K).unwrap()),
+                invalid(Item::CommandHotkey { index: 0 }, Why::Form(BARE_K, FormError::NoModifier)),
+            ),
+            (
+                "a content action as a target",
+                edited(|d| d["preferences"]["data"]["command_hotkeys"][0]["target"] = "action|web-search".into()),
+                invalid(Item::CommandTarget { index: 0 }, Why::ContentAction),
+            ),
+            ("a blank user item", edited(|d| d["commands"]["user_items"][0]["path"] = "  ".into()), invalid(Item::UserItem { index: 0 }, Why::Blank)),
+            (
+                "the same path twice",
+                edited(|d| d["commands"]["user_items"] = serde_json::json!([{"path": "C:\\A.exe", "is_dir": false}, {"path": "c:\\a.EXE", "is_dir": false}])),
+                invalid(Item::UserItem { index: 1 }, Why::Duplicate),
+            ),
+            (
+                "two aliases equal after folding",
+                edited(|d| d["commands"]["aliases"] = serde_json::json!({"item|x": ["ZB", " ｚｂ "]})),
+                invalid(Item::Alias { entry: 0, alias: "ｚｂ".to_string() }, Why::Duplicate),
+            ),
+            ("a blank alias", edited(|d| d["commands"]["aliases"] = serde_json::json!({"item|x": ["  "]})), invalid(Item::Alias { entry: 0, alias: String::new() }, Why::Blank)),
+            ("pinned twice", edited(|d| d["commands"]["pinned"] = serde_json::json!(["action|lock", "action|lock"])), invalid(Item::Pinned { index: 1 }, Why::Duplicate)),
+            ("a pinned content action", edited(|d| d["commands"]["pinned"] = serde_json::json!(["action|web-search"])), invalid(Item::Pinned { index: 0 }, Why::ContentAction)),
+        ];
+        for (what, text, want) in cases {
+            assert_eq!(decode(text.as_bytes()), Err(want), "{what}");
+        }
+        // The same alias on two entries is allowed (REQ-427).
+        let shared = edited(|d| d["commands"]["aliases"] = serde_json::json!({"item|x": ["zb"], "item|y": ["ZB"]}));
+        assert!(decode(shared.as_bytes()).is_ok());
+        // A user item missing on this machine is imported (REQ-434, 01's REQ-32): nothing checks the disk.
+        let missing = edited(|d| d["commands"]["user_items"][0]["path"] = "Z:\\nowhere\\gone.exe".into());
+        assert!(decode(missing.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn export_warns_of_a_bad_form_hotkey() {
+        let mut b = sample();
+        b.launcher.hotkey = BARE_K;
+        let e = check(&b).unwrap_err();
+        assert_eq!(e, invalid(Item::SummonHotkey, Why::Form(BARE_K, FormError::NoModifier)));
+        assert_eq!(text::export_warning(&e, &OemNames::NONE), "这份备份导入时会被拒绝：呼出快捷键（K）需要配合 Ctrl、Alt、Shift 或 Win 使用。仍要导出吗？");
+        assert_eq!(decode(encode(&b).as_bytes()), Err(e));
+    }
+
+    #[test]
+    fn refusal_texts() {
+        let oem = OemNames::NONE;
+        let engine = invalid(Item::Engine { index: 1, name: "Bing".to_string() }, Why::Engine(EngineError::Template(TemplateError::NoPlaceholder)));
+        assert_eq!(text::refused(&engine, &oem), "无法导入：第 2 个搜索引擎「Bing」的地址模板不含 {q}。什么都没有改变。");
+        assert_eq!(text::refused(&ImportError::Unreadable, &oem), "无法导入：文件内容不完整或不是 JSON 文本。什么都没有改变。");
+        assert_eq!(text::refused(&ImportError::NotABackup, &oem), "无法导入：这不是 FinalTools 的备份文件。什么都没有改变。");
+        assert_eq!(text::refused(&ImportError::Newer(2), &oem), "无法导入：备份的格式版本（2）比本程序新。什么都没有改变。");
+        let same = invalid(Item::CommandHotkey { index: 0 }, Why::SameAs(CTRL_ALT_K, Box::new(Item::SummonHotkey)));
+        assert_eq!(text::refused(&same, &oem), "无法导入：第 1 个指令快捷键（Ctrl+Alt+K）与呼出快捷键相同。什么都没有改变。");
+        let long = invalid(Item::Alias { entry: 0, alias: "一二三四五六七八九十一二三四五六七八九十多".to_string() }, Why::Duplicate);
+        assert_eq!(text::refused(&long, &oem), "无法导入：别名「一二三四五六七八九十一二三四五六七八九十…」重复。什么都没有改变。");
+        for t in [text::IMPORT_ASK, text::RESTORE_ASK, &text::refused(&engine, &oem)] {
+            assert!(!t.contains(['\n', '\r', '\t']), "{t}");
+        }
+    }
+
+    #[test]
+    fn restore_defaults_keeps_what_d11_keeps() {
+        let mut actions = ActionSettings::default();
+        actions.engines.truncate(1);
+        actions.disabled.insert(ft_actions_core::registry::Builtin::Named(ft_actions_core::registry::Named::ShutDown));
+        actions.bring_in = ft_actions_core::settings::BringIn::Off;
+        let prefs = crate::prefs::tests::every_field_changed();
+        let summon = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x7F };
+        let history = Hotkey { virtual_key: 0x80, ..summon };
+        let r = restore_defaults(&actions, &prefs, summon, history);
+        assert_eq!(r.launcher, Settings { hotkey: summon, ..Settings::default() });
+        assert_eq!(r.clipboard, ClipSettings { hotkey: history, ..ClipSettings::default() });
+        assert_eq!(r.actions.engines, actions.engines, "engines kept");
+        assert_eq!(r.actions.disabled, actions.disabled, "switched-off actions kept");
+        assert_eq!(r.actions.bring_in, ActionSettings::default().bring_in);
+        assert_eq!(r.prefs.no_summon, prefs.no_summon);
+        assert_eq!(r.prefs.command_hotkeys, prefs.command_hotkeys);
+        assert_eq!(r.prefs.disabled_entries, prefs.disabled_entries);
+        let d = Prefs::default();
+        assert_eq!((r.prefs.tray, r.prefs.theme, r.prefs.accent, r.prefs.fullscreen_dnd, r.prefs.verbose_log), (d.tray, d.theme, d.accent, d.fullscreen_dnd, d.verbose_log));
+        assert!(!r.autostart, "D2");
+        // Every restored group is a value its file may hold.
+        for v in [Value::Launcher(r.launcher.clone()), Value::Clipboard(r.clipboard), Value::Actions(r.actions.clone()), Value::Preferences(r.prefs.clone())] {
+            assert_eq!(groups::decode(v.group(), &v.encode()), Ok(v));
+        }
+    }
+
+    #[test]
+    fn the_d11_clash_seam() {
+        let mut prefs = Prefs::default();
+        let summon = Hotkey::DEFAULT;
+        let history = ClipSettings::HOTKEY;
+        prefs.command_hotkeys = CommandHotkeys::new(vec![command(CTRL_ALT_X, "action|lock"), command(summon, "action|sleep"), command(history, "item|a"), command(CTRL_ALT_K, "item|b")]).unwrap();
+        let r = restore_defaults(&ActionSettings::default(), &prefs, summon, history);
+        assert_eq!(clashes(&r), vec![1, 2]);
+        let none = restore_defaults(&ActionSettings::default(), &Prefs::default(), summon, history);
+        assert!(clashes(&none).is_empty());
+    }
+}
