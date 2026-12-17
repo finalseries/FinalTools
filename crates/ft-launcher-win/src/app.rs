@@ -29,7 +29,7 @@ use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput,
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
-    LaunchOutcome, Line, MenuItem, Notice, PastedPaths, Power, Rgb, Section, Session, Spot, Status, SummonGate, Tool, WindowItem,
+    LaunchOutcome, Line, MenuItem, Notice, PastedPaths, Power, Rgb, Section, Session, Spot, Status, SummonGate, TargetState, Tool, WindowItem,
 };
 use ft_actions_core::registry::ContentKind;
 use ft_launcher_core::settings::Hotkey;
@@ -53,7 +53,7 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_INSERT, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+    GetActiveWindow, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_F4, VK_INSERT, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -270,6 +270,9 @@ struct App {
     brought_age: Option<u32>,
     /// The window the focus went back to before the launcher's last hide, as the surface had it then.
     hidden_origin: Option<HWND>,
+    /// The window in front when a command hotkey was pressed with the launcher hidden (04's REQ-418): the origin of a
+    /// tool that command runs; taken by that tool, cleared at the next summon.
+    press_origin: Option<HWND>,
     /// For each action that runs, the window in front at its summon: a failure gives it the focus back (REQ-306).
     running: HashMap<u64, Summoner>,
     /// How many times the surface has been shown, in either mode.
@@ -583,7 +586,9 @@ pub fn run(opts: Options) -> i32 {
     // 04's 停用的条目 (REQ-425): the session leaves them out from its first showing.
     let _ = session.handle(0, Event::DisabledEntries(disabled_set(&prefs)));
     // Both registered here, before the window is named (S-01); what came of it is announced once the app exists.
-    let table = HotkeyTable::start(settings.hotkey, clip_settings.hotkey, &mut crate::hotkeys::System { hwnd: h.hwnd });
+    let mut table = HotkeyTable::start(settings.hotkey, clip_settings.hotkey, &mut crate::hotkeys::System { hwnd: h.hwnd });
+    // 04's command hotkeys (REQ-417), after the summon and history, which win an equal value (D11).
+    table.adopt_commands(&prefs.command_hotkeys, &mut crate::hotkeys::System { hwnd: h.hwnd });
     let history = HistoryMode::new(history_session(&settings, &clip_settings, &monitors, None), None);
 
     H.with(|c| c.set(h));
@@ -657,6 +662,7 @@ pub fn run(opts: Options) -> i32 {
         #[cfg(feature = "desktop-tests")]
         brought_age: None,
         hidden_origin: None,
+        press_origin: None,
         running: HashMap::new(),
         showings: 0,
         #[cfg(feature = "desktop-tests")]
@@ -721,6 +727,7 @@ pub fn run(opts: Options) -> i32 {
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
     // PR 6: the 免打扰 page (REQ-420 to REQ-422); its menu's candidates come from the windows open now.
     settings::install_quiet(settings::QuietHooks { current: quiet_current, apply: quiet_apply, candidates: crate::guard::candidates });
+    settings::install_commands(settings::commands::CommandHooks { current: commands_current, find: commands_find, apply: commands_apply });
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     // PR 6: after the start notices, as PR 5 registered; then the first evaluation places the hooks.
@@ -935,11 +942,31 @@ fn drain_mailboxes_held() {
 /// shows the values as they stand (REQ-406).
 fn apply_prefs(p: Prefs) {
     let disabled = disabled_set(&p);
+    let h = handles();
+    // The command hotkeys as the file now holds them (the file wins, REQ-416 ③): a row it changed ends a recording,
+    // as a hand edit of the summon does (V2).
+    let commands = with(|a| {
+        let changed = a.table.adopt_commands(&p.command_hotkeys, &mut crate::hotkeys::System { hwnd: h.hwnd });
+        (changed, a.table.take_failed())
+    });
     with(|a| a.prefs = p);
     // 04's REQ-425: the disabled entries as the file now holds them.
     if with(|a| *a.session.disabled_entries() != disabled).unwrap_or(false) {
         dispatch(Event::DisabledEntries(disabled));
     }
+    if let Some((changed, failed)) = commands {
+        log_failed(&failed);
+        announce_all_retried();
+        if changed {
+            log("hotkeys: the command hotkeys changed by hand");
+            HOTKEY_EDITS.with(|c| c.set(c.get().wrapping_add(1)));
+            if let Some(now) = hotkeys_current() {
+                settings::hotkeys_edited(&now);
+            }
+        }
+    }
+    // A disabled set or a list changed: the rows' marks as they stand.
+    commands_publish();
     tray_sync();
     if let Some(now) = general_current() {
         settings::general_changed(&now);
@@ -1654,6 +1681,10 @@ fn dispatch(event: Event) {
     }
     sync_chip();
     show_step();
+    // A target that went or came back (a scan, a removed user item, a disabled entry): the marks on 快捷键 (REQ-419).
+    if settings::shows_hotkeys() {
+        commands_publish();
+    }
     write_test_state();
 }
 
@@ -2178,7 +2209,7 @@ fn apply(effect: Effect) {
             place_notice(&notice_text(&n));
         }
         // REQ-401 ③: the summon-taken notice carries the 快捷键 entry, matched by name, not by its text (S4).
-        Effect::Notify(n @ Notice::HotkeyUnavailable(_)) => show_linked_notice(&notice_text(&n)),
+        Effect::Notify(n @ (Notice::HotkeyUnavailable(_) | Notice::CommandTarget { .. })) => show_linked_notice(&notice_text(&n)),
         Effect::Notify(n) => show_notice(&notice_text(&n)),
         // The session asks for the hotkey the settings now hold; the table adopts it, and does nothing when a page
         // change already holds it.
@@ -2225,7 +2256,8 @@ fn seen_reporter(hwnd: isize) -> Box<dyn Fn(ft_actions_win::Seen) + Send + Sync>
 /// while the launcher still shows, and lets it hide only once its own window has the foreground.
 fn run_tool(ticket: u64, tool: Tool) {
     let h = handles();
-    let (origin, showing) = with(|a| (a.surface.origin(), a.showings)).unwrap_or((None, 0));
+    // A command hotkey run with the launcher hidden: the window in front at its press (04's REQ-418).
+    let (origin, showing) = with(|a| (a.surface.origin().or(a.press_origin.take()), a.showings)).unwrap_or((None, 0));
     match tool {
         // REQ-335: the history hotkey's switch. A refusal by the summon gate is silent (02's CW-14).
         Tool::ClipboardHistory => {
@@ -2526,6 +2558,10 @@ fn announce_hotkeys() {
     let Some(now) = hotkeys_current() else { return };
     announce(HotkeySlot::Summon, now.summon);
     announce(HotkeySlot::History, now.history);
+    for (b, row) in with(|a| a.table.commands().iter().map(|c| (c.binding, c.row)).collect::<Vec<_>>()).unwrap_or_default() {
+        announce(HotkeySlot::Command(b), row);
+    }
+    let _ = with(|a| a.table.take_retried());
 }
 
 /// Each first failure to release an id, with the system's code (S10): after `adopt`, after `change` whatever its
@@ -2564,6 +2600,9 @@ fn announce(slot: HotkeySlot, row: table::Row) {
             log(&format!("history hotkey {name} registered: {ok}"));
             history_dispatch(clip::Event::HotkeyRegistered { ok });
         }
+        // A command row has no notice of its own (REQ-416 ③ asks for the summon's and the history's); its line on the
+        // 快捷键 page says it.
+        (HotkeySlot::Command(b), status) => log(&format!("command hotkey {} {name}: {status:?}", b.get())),
     }
 }
 
@@ -2586,8 +2625,54 @@ fn adopt(slot: HotkeySlot, hk: Hotkey) {
     HOTKEY_EDITS.with(|c| c.set(c.get().wrapping_add(1)));
     announce(slot, table::Row { stored: hk, status: now });
     announce_retried(retried);
+    // D11: a summon or history now equal to a command row took it from that row.
+    announce_all_retried();
+    commands_publish();
     if let Some(now) = hotkeys_current() {
         settings::hotkeys_edited(&now);
+    }
+}
+
+/// The command rows a change tried again or took from (D11), each said in the log; the fixed slots among them were
+/// said by [`announce_retried`].
+fn announce_all_retried() {
+    for r in with(|a| a.table.take_retried()).unwrap_or_default() {
+        if let HotkeySlot::Command(b) = r.slot {
+            log(&format!("hotkeys: command {} tried again: {:?}", b.get(), r.status));
+        }
+    }
+}
+
+/// The command list was saved by the page: the app's copy of `preferences.json` takes it, so a later save of another
+/// preference writes it as it is, and the page shows it.
+fn command_list_saved() {
+    with(|a| a.prefs.command_hotkeys = a.table.command_list());
+    commands_publish();
+}
+
+/// The command rows the 快捷键 page shows: each row's hotkey and state, its target's name and kind, and whether the
+/// target is gone or disabled now (REQ-419). A target the session no longer knows is named from its key.
+fn commands_current() -> Option<Vec<settings::commands::CommandLine>> {
+    with(|a| {
+        a.table
+            .commands()
+            .iter()
+            .map(|c| {
+                let key = c.target.key();
+                let (target, kind) = match a.session.target_label(key) {
+                    Some((name, kind)) => (name, Some(kind)),
+                    None => (ft_launcher_core::session::key_name(key), None),
+                };
+                settings::commands::CommandLine { binding: c.binding, row: c.row, target, kind, state: a.session.target_state(key) }
+            })
+            .collect()
+    })
+}
+
+/// The page shows the command rows as they stand now.
+fn commands_publish() {
+    if let Some(lines) = commands_current() {
+        settings::commands_changed(lines);
     }
 }
 
@@ -2612,6 +2697,7 @@ fn slot_name(slot: HotkeySlot) -> &'static str {
     match slot {
         HotkeySlot::Summon => "summon",
         HotkeySlot::History => "history",
+        HotkeySlot::Command(_) => "command",
     }
 }
 
@@ -2721,9 +2807,24 @@ impl HubSide for AppHub {
         let (slot, new, base) = (self.slot, self.new, self.base);
         let mut refused = None;
         let outcome = with(|a| {
-            let App { table, store, session, clip, .. } = a;
+            let App { table, store, session, clip, prefs, .. } = a;
+            // A command row's save: `preferences.json` with that row's hotkey changed and the rest as it stands.
+            let commands: Vec<ft_prefs_core::prefs::CommandHotkey> = table.command_list().iter().cloned().collect();
+            let row_at = match slot {
+                HotkeySlot::Command(b) => table.commands().iter().position(|c| c.binding == b),
+                HotkeySlot::Summon | HotkeySlot::History => None,
+            };
             let save = |hk: Hotkey| {
                 let value = match slot {
+                    HotkeySlot::Command(_) => {
+                        let mut list = commands;
+                        if let Some(i) = row_at {
+                            list[i].hotkey = hk;
+                        }
+                        let mut p = prefs.clone();
+                        p.command_hotkeys = ft_prefs_core::prefs::CommandHotkeys::new(list).map_err(|_| table::SaveRefused::Refused)?;
+                        ft_prefs_core::groups::Value::Preferences(p)
+                    }
                     HotkeySlot::Summon => {
                         let mut s = session.settings().clone();
                         s.hotkey = hk;
@@ -2759,12 +2860,15 @@ impl HubSide for AppHub {
 fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::HotkeysDone {
     use settings::{HotkeysDone, HotkeysEdit};
     let (slot, new, record) = match edit {
+        // A command row has no 恢复默认; the page never asks for one.
+        HotkeysEdit::Default(HotkeySlot::Command(_)) => return HotkeysDone::Same(hotkeys_or_last(base)),
         HotkeysEdit::Record(slot, hk) => (slot, hk, true),
         HotkeysEdit::Default(slot) => (slot, settings::hotkeys::default_of(slot), false),
     };
     let group = match slot {
         HotkeySlot::Summon => Group::Launcher,
         HotkeySlot::History => Group::Clipboard,
+        HotkeySlot::Command(_) => Group::Preferences,
     };
     let not_saved = || HotkeysDone::Refused { reason: settings::general::text::NOT_SAVED.to_string(), now: hotkeys_or_last(base) };
     let Some(seen) = with(|a| a.store.accepted(group)) else { return not_saved() };
@@ -2803,8 +2907,10 @@ fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::Hotkeys
                         history_settings_saved(c);
                     }
                 }
+                HotkeySlot::Command(_) => command_list_saved(),
             }
             announce_retried(retried);
+            announce_all_retried();
         }
         table::Outcome::Recovered { id } => log(&format!("hotkeys: {} {name} held again as id {}", slot_name(slot), id.get())),
         table::Outcome::Unchanged | table::Outcome::Closed | table::Outcome::Refused(_) => {}
@@ -2820,6 +2926,142 @@ fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::Hotkeys
             HotkeysDone::Refused { reason, now }
         }
     }
+}
+
+/// The 快捷键 page's command list edits (REQ-417): 新增, 更改目标 and 删除, each saved in `preferences.json` under the
+/// store's generation, as [`hotkeys_apply`]: the mailboxes drain first, so a hand edit lands before; a Stale answer
+/// drains again and the edit is made once more under the fresh generation, if the row it names is still there. A
+/// 新增 recorded while a row changed by hand is dropped (V2).
+fn commands_apply(edit: settings::commands::CommandEdit) -> settings::commands::CommandDone {
+    use settings::commands::{text, CommandDone, CommandEdit};
+    let not_saved = || CommandDone::Refused(settings::general::text::NOT_SAVED.to_string());
+    let Some(mut seen) = with(|a| a.store.accepted(Group::Preferences)) else { return not_saved() };
+    let start = HOTKEY_EDITS.with(|c| c.get());
+    let h = handles();
+    for attempt in 0..2 {
+        drain_mailboxes();
+        if matches!(edit, CommandEdit::Add(..)) && HOTKEY_EDITS.with(|c| c.get()) != start {
+            log("settings: a 指令快捷键 recording was dropped; a row changed by hand during it");
+            return CommandDone::Refused(settings::general::text::FILE_CHANGED.to_string());
+        }
+        let mut refused = None;
+        let done = with(|a| {
+            let App { table, store, prefs, .. } = a;
+            let save = |list: ft_prefs_core::prefs::CommandHotkeys| {
+                let mut p = prefs.clone();
+                p.command_hotkeys = list;
+                store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p), seen).map_err(|e| match e {
+                    crate::storage::SaveRefusal::Stale { now } => table::SaveRefused::Stale { now },
+                    crate::storage::SaveRefusal::Refused(e) => {
+                        refused = Some(e);
+                        table::SaveRefused::Refused
+                    }
+                })
+            };
+            let mut reg = crate::hotkeys::System { hwnd: h.hwnd };
+            match &edit {
+                CommandEdit::Add(key, hk) => match ft_prefs_core::prefs::CommandTarget::new(key.clone()) {
+                    Ok(target) => match table.add(target, *hk, &mut reg, save) {
+                        table::Added::Added { binding, .. } => Ok(Some(binding)),
+                        table::Added::Refused(r) => Err(Some(r)),
+                        table::Added::Closed => Err(None),
+                    },
+                    Err(_) => Err(None),
+                },
+                CommandEdit::Retarget(b, key) => match ft_prefs_core::prefs::CommandTarget::new(key.clone()) {
+                    Ok(target) => edited(table.retarget(*b, target, save)),
+                    Err(_) => Err(None),
+                },
+                CommandEdit::Remove(b) => edited(table.remove(*b, &mut reg, save)),
+            }
+        });
+        if let Some(e) = refused {
+            log(&format!("settings: 指令快捷键 not saved ({e:?})"));
+        }
+        let failed = with(|a| a.table.take_failed()).unwrap_or_default();
+        log_failed(&failed);
+        let Some(done) = done else { return not_saved() };
+        match done {
+            Err(Some(table::Refusal::NotSaved(table::SaveRefused::Stale { now }))) if attempt == 0 => {
+                seen = now;
+                continue;
+            }
+            Err(r) => {
+                commands_publish();
+                let name = match &edit {
+                    CommandEdit::Add(_, hk) => hotkey_text(*hk),
+                    CommandEdit::Retarget(b, _) | CommandEdit::Remove(b) => {
+                        with(|a| a.table.command(*b).map(|c| hotkey_text(c.row.stored))).flatten().unwrap_or_default()
+                    }
+                };
+                let reason = match r {
+                    Some(r) => settings::hotkeys::refusal_text(r, &name),
+                    None => settings::general::text::NOT_SAVED.to_string(),
+                };
+                log(&format!("settings: 指令快捷键 change not made: {reason}"));
+                return CommandDone::Refused(reason);
+            }
+            Ok(added) => {
+                command_list_saved();
+                announce_all_retried();
+                // Every row the edit tried again, the fixed slots included (a removed row's value is free again).
+                if let Some(now) = hotkeys_current() {
+                    settings::hotkeys_changed(&now);
+                }
+                let said = match &edit {
+                    CommandEdit::Add(key, hk) => {
+                        log(&format!("hotkeys: command {} added", hotkey_text(*hk)));
+                        text::added(&target_name(key), &hotkey_text(*hk))
+                    }
+                    CommandEdit::Retarget(b, key) => {
+                        let hk = with(|a| a.table.command(*b).map(|c| c.row.stored)).flatten();
+                        log(&format!("hotkeys: command {} retargeted", b.get()));
+                        text::retargeted(&hk.map(hotkey_text).unwrap_or_default(), &target_name(key))
+                    }
+                    CommandEdit::Remove(b) => {
+                        log(&format!("hotkeys: command {} removed", b.get()));
+                        text::removed(&removed_name(*b))
+                    }
+                };
+                write_test_state();
+                return CommandDone::Done { said, added };
+            }
+        }
+    }
+    not_saved()
+}
+
+/// A retarget or remove's answer as the hub reads it: done, or the refusal (`None` after 退出).
+fn edited(e: table::Edited) -> Result<Option<table::Binding>, Option<table::Refusal>> {
+    match e {
+        table::Edited::Done => Ok(None),
+        table::Edited::Refused(r) => Err(Some(r)),
+        table::Edited::Closed => Err(None),
+    }
+}
+
+/// A target's name as the page and the status line say it.
+fn target_name(key: &EntryKey) -> String {
+    with(|a| a.session.target_label(key).map(|(n, _)| n)).flatten().unwrap_or_else(|| ft_launcher_core::session::key_name(key))
+}
+
+/// The removed row's hotkey, as the page showed it last.
+fn removed_name(b: table::Binding) -> String {
+    settings::commands::shown_command(b).map(|c| hotkey_text(c.row.stored)).unwrap_or_default()
+}
+
+/// The picker's matches for `text` (REQ-417: 01's own search, entries and named actions; no content action).
+fn commands_find(text: &str) -> Vec<settings::commands::Pick> {
+    with(|a| {
+        let keys = a.session.targets(text);
+        keys.into_iter()
+            .filter_map(|key| {
+                let (name, kind) = a.session.target_label(&key)?;
+                Some(settings::commands::Pick { key, name, kind })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// The session's `SettingsChanged` after the page's guarded save, with its `SaveSettings` dropped and every other
@@ -3122,7 +3364,7 @@ impl QuietSide for AppQuiet {
 fn retry_unavailable(why: &str) {
     let h = handles();
     let mut changed = false;
-    for slot in HotkeySlot::ALL {
+    for slot in with(|a| a.table.slots()).unwrap_or_default() {
         let Some((tried, stored)) = with(|a| (a.table.retry(slot, &mut crate::hotkeys::System { hwnd: h.hwnd }), a.table.row(slot).stored)) else { break };
         let Some(status) = tried else { continue };
         let result = match status {
@@ -3798,7 +4040,17 @@ fn notice_text(n: &Notice) -> String {
         ),
         Notice::AttachedFailed { kind, engine, failure } => attached_failed_text(*kind, engine.as_deref(), *failure),
         Notice::ColorCopied(c) => format!("已复制颜色值 {}", c.hex()),
+        Notice::CommandTarget { hotkey, name, why } => command_target_text(*hotkey, name, *why),
     }
+}
+
+/// 04's REQ-419: a command hotkey whose target is gone or disabled, named by its hotkey; a click opens 快捷键.
+fn command_target_text(hk: Hotkey, name: &str, why: TargetState) -> String {
+    let state = match why {
+        TargetState::Disabled => "已停用",
+        TargetState::Gone | TargetState::Ready => "已不存在",
+    };
+    format!("FinalTools：指令快捷键 {} 的目标「{name}」{state}。{HOTKEY_LINK}修改或删除它。", hotkey_text(hk))
 }
 
 /// 03's REQ-307 for an action run on what was attached: the kind, the engine, and why; never the attached text,
@@ -4413,6 +4665,12 @@ fn pre_translate(msg: &MSG) -> bool {
     if history_shown() {
         return pre_translate_history(msg);
     }
+    // K-410: a command hotkey held down (Ctrl+Alt+F4) repeats into the window its confirm step opened; a repeated
+    // Alt+F4 is no fresh close (PR 3 takes SC_CLOSE as Esc), as a held Enter is no fresh confirm (03's REQ-311). A
+    // fresh Alt+F4 still closes the step.
+    if msg.message == WM_SYSKEYDOWN && msg.wParam.0 == usize::from(VK_F4.0) && held(msg.lParam) && with(|a| a.session.confirm().is_some()).unwrap_or(false) {
+        return true;
+    }
     let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
     let (shift, ctrl, alt) = (key_down(VK_SHIFT.0), key_down(VK_CONTROL.0), key_down(VK_MENU.0));
     // 03's REQ-328: a paste key with files on the clipboard attaches them; anything else is the box's, as before.
@@ -4570,7 +4828,12 @@ fn on_hotkey(wp: WPARAM, lp: LPARAM) {
     let id = wp.0 as i32;
     let pressed = crate::hotkeys::pressed_of(lp);
     let named = HotkeyId::from_message(id).and_then(|i| with(|a| a.table.slot_of(i)).flatten());
-    if summon_refused_by_dialog(if named == Some(HotkeySlot::History) { "the history hotkey" } else { "the summon hotkey" }) {
+    let what = match named {
+        Some(HotkeySlot::History) => "the history hotkey",
+        Some(HotkeySlot::Command(_)) => "a command hotkey",
+        Some(HotkeySlot::Summon) | None => "the summon hotkey",
+    };
+    if summon_refused_by_dialog(what) {
         return;
     }
     // PR 6: PR 5's check, then the foreground read now (SAFE-408): a blocked press shows nothing and runs nothing.
@@ -4595,7 +4858,39 @@ fn on_hotkey(wp: WPARAM, lp: LPARAM) {
     if to == PressTo::Recorder && settings::hotkey_pressed(pressed) {
         return;
     }
-    summon_by(slot);
+    match slot {
+        HotkeySlot::Command(b) => command_press(b, pressed),
+        HotkeySlot::Summon | HotkeySlot::History => summon_by(slot),
+    }
+}
+
+/// A command hotkey's press, checked by the table and let through by PR 6's guard in [`on_hotkey`] (REQ-418): the
+/// effect of Enter on its target, the launcher shown or not. The window
+/// in front at the press is read here, before anything changes, and is the origin of what the command runs; a
+/// window of FinalTools is no origin. A confirm step shows on the pointer's monitor as it was at the press (D8).
+fn command_press(b: table::Binding, pressed: Hotkey) {
+    let Some(key) = with(|a| a.table.command(b).map(|c| c.target.key().clone())).flatten() else { return };
+    // SAFETY: plain query.
+    let fg = unsafe { GetForegroundWindow() };
+    let origin = (!fg.is_invalid() && !counts_as_ours(fg)).then_some(fg);
+    refresh_monitors();
+    let pointer = Monitors::pointer_of_message();
+    let Some((at, known, visible)) = with(|a| (a.monitors.place_input(pointer), !a.monitors.infos.is_empty(), a.surface.shown() == Some(Mode::Launcher))) else {
+        return;
+    };
+    if !known {
+        log("hotkey: no monitor is known; the command is not run");
+        return;
+    }
+    if !visible {
+        // A hidden launcher's last origin is not this press's (REQ-418).
+        with(|a| {
+            a.hidden_origin = origin;
+            a.press_origin = origin;
+        });
+    }
+    log(&format!("hotkeys: command {} {} pressed, window visible {visible}, foreground {}", b.get(), hotkey_text(pressed), describe(fg)));
+    dispatch(Event::CommandHotkey { key, hotkey: pressed, at });
 }
 
 /// Where a checked WM_HOTKEY goes (N1 a).
@@ -4643,6 +4938,7 @@ fn summon_by(slot: HotkeySlot) {
         return;
     }
     refresh_monitors();
+    with(|a| a.press_origin = None);
     let mode = if slot == HotkeySlot::History { Mode::History } else { Mode::Launcher };
     let shown = with(|a| a.surface.shown()).flatten();
     let visible = shown.is_some();
@@ -5619,19 +5915,32 @@ fn on_notice(hwnd: HWND, msg: u32) -> Option<LRESULT> {
 #[cfg(feature = "desktop-tests")]
 fn hotkey_lines(a: &App) -> String {
     let mut out = String::new();
+    let status_of = |row: table::Row| match row.status {
+        RowStatus::Registered(id) => format!("registered {}", id.get()),
+        RowStatus::Unavailable(Why::Form(_)) => "form".to_string(),
+        RowStatus::Unavailable(Why::Taken) => "taken".to_string(),
+        RowStatus::Unavailable(Why::SameAs(_)) => "same".to_string(),
+        RowStatus::Unavailable(Why::Lost) => "lost".to_string(),
+        RowStatus::Yielded => "yielded".to_string(),
+    };
     for slot in HotkeySlot::ALL {
         let row = a.table.row(slot);
-        let status = match row.status {
-            RowStatus::Registered(id) => format!("registered {}", id.get()),
-            RowStatus::Unavailable(Why::Form(_)) => "form".to_string(),
-            RowStatus::Unavailable(Why::Taken) => "taken".to_string(),
-            RowStatus::Unavailable(Why::SameAs(_)) => "same".to_string(),
-            RowStatus::Unavailable(Why::Lost) => "lost".to_string(),
-            RowStatus::Yielded => "yielded".to_string(),
-        };
-        out.push_str(&format!("hotkey	{}	{}	{status}
-", slot_name(slot), hotkey_text(row.stored)));
+        out.push_str(&format!("hotkey	{}	{}	{}
+", slot_name(slot), hotkey_text(row.stored), status_of(row)));
     }
+    // PR 8: each command row, `command`, its binding, hotkey, target key, status and the target's state now.
+    for c in a.table.commands() {
+        let key = c.target.key();
+        let state = match a.session.target_state(key) {
+            TargetState::Ready => "ready",
+            TargetState::Gone => "gone",
+            TargetState::Disabled => "disabled",
+        };
+        out.push_str(&format!("command	{}	{}	{}	{}	{state}
+", c.binding.get(), hotkey_text(c.row.stored), key.as_str(), status_of(c.row)));
+    }
+    out.push_str(&format!("confirm_only	{}
+", u8::from(a.session.confirm_only())));
     let (registered, released) = crate::hotkeys::counts();
     out.push_str(&format!("hotkey_counts	{registered}	{released}	{}
 ", a.table.aside().len()));

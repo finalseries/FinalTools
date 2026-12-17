@@ -1794,7 +1794,7 @@ pub fn empty_areas_without(
 
 /// What a command hotkey's key says of its target when the target is gone: a named action's id, or the last part of
 /// an entry's path or address.
-fn key_name(key: &EntryKey) -> String {
+pub fn key_name(key: &EntryKey) -> String {
     let s = key.as_str();
     let rest = s.split_once('|').map_or(s, |(_, r)| r);
     let last = rest.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(rest);
