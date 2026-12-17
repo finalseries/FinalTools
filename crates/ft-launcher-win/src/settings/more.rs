@@ -93,6 +93,7 @@ pub mod text {
     pub const TOGGLE: &str = "启用/停用";
     pub const DEFAULTS: &str = "恢复默认列表…";
     pub const NO_ROW: &str = "请先在列表里选一个搜索引擎。";
+    pub const DRAFT_LOST: &str = "搜索引擎列表已在别处更改，无法确定刚才选中的是哪一项，请重新选择。";
     pub const TERMINAL: &str = "终端";
     pub const COMMAND: &str = "自定义终端命令（{path} 代表起始目录）";
     pub const DIR: &str = "数据目录";
@@ -210,9 +211,22 @@ struct Live {
     /// 自定义命令 chosen on the page while the stored command does not pass 03's check: the choice shows with its
     /// field, and nothing is saved until a command passes (G1-3).
     custom_pending: bool,
-    /// The engine the name and template fields were filled from, by name and template: the draft belongs to that
-    /// row wherever it moves, and goes with it (G1-4).
-    draft: Option<(String, String)>,
+    /// The engine row the name and template fields were filled from (G1-4).
+    draft: Option<Draft>,
+}
+
+/// The row the engine fields were filled from: its index in the list as it was then (`list`, each engine's name and
+/// template). The page's own edits carry the index along (a move follows the row, a removal of it clears the draft);
+/// a list changed elsewhere keeps it only where the row is still found exactly once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Draft {
+    row: usize,
+    list: Vec<(String, String)>,
+}
+
+/// Each engine's name and template, in order.
+fn snapshot(a: &ActionSettings) -> Vec<(String, String)> {
+    a.engines.iter().map(|e| (e.name().to_string(), e.template.as_str().to_string())).collect()
 }
 
 thread_local! {
@@ -409,15 +423,9 @@ fn show_all() {
             }
             let list = hwnd(ids::ENGINES);
             controls::set_rows(list, &a.engines.iter().map(actionfields::engine_row).collect::<Vec<_>>());
-            // G1-4: the selection follows the row the draft came from; with that row gone, both are cleared.
-            let draft = with_live(|l| l.draft.clone()).flatten();
-            let row = draft.as_ref().and_then(|d| engine_position(&a, d));
+            // G1-4: the selection is the draft's row; a list changed elsewhere that leaves it unclear selects nothing.
+            let row = draft_row(&a);
             controls::select_row(list, row);
-            if draft.is_some() && row.is_none() {
-                let _ = with_live(|l| l.draft = None);
-                controls::set_own_text(hwnd(ids::ENGINE_NAME), "");
-                controls::set_own_text(hwnd(ids::ENGINE_TEMPLATE), "");
-            }
             let pending = with_live(|l| l.custom_pending).unwrap_or(false);
             let choice = if pending { Terminal::Custom } else { a.terminal.choice() };
             controls::select_row(hwnd(ids::TERMINAL), TERMINALS.iter().position(|(t, _)| *t == choice));
@@ -444,16 +452,38 @@ fn show_all() {
     super::relayout();
 }
 
-/// Where the engine a draft came from is in `a`'s list now.
-fn engine_position(a: &ActionSettings, draft: &(String, String)) -> Option<usize> {
-    a.engines.iter().position(|e| e.name() == draft.0 && e.template.as_str() == draft.1)
+/// The draft's row in `a`'s list. The list it was taken from: its index. A list changed elsewhere: the row where its
+/// engine is found exactly once; found twice or not at all, the draft and its fields are cleared and the page says
+/// so.
+fn draft_row(a: &ActionSettings) -> Option<usize> {
+    let d = with_live(|l| l.draft.clone()).flatten()?;
+    let now = snapshot(a);
+    if now == d.list {
+        return Some(d.row);
+    }
+    let mut found = now.iter().enumerate().filter(|(_, e)| Some(*e) == d.list.get(d.row)).map(|(i, _)| i);
+    match (found.next(), found.next()) {
+        (Some(r), None) => {
+            let _ = with_live(|l| l.draft = Some(Draft { row: r, list: now }));
+            Some(r)
+        }
+        _ => {
+            clear_draft();
+            say(ids::ENGINE_REASON, text::DRAFT_LOST);
+            None
+        }
+    }
 }
 
-/// Whether the draft came from row `row` of `a` as it is now: a draft of a row that moved away, was replaced or went
-/// is not saved over another one.
+fn clear_draft() {
+    let _ = with_live(|l| l.draft = None);
+    controls::set_own_text(hwnd(ids::ENGINE_NAME), "");
+    controls::set_own_text(hwnd(ids::ENGINE_TEMPLATE), "");
+}
+
+/// Whether row `row` of `a` is the draft's: 保存修改 replaces only that row.
 fn draft_is_selected(a: &ActionSettings, row: Option<usize>) -> bool {
-    let draft = with_live(|l| l.draft.clone()).flatten();
-    row.is_some() && draft.and_then(|d| engine_position(a, &d)) == row
+    row.is_some() && draft_row(a) == row
 }
 
 /// Row `r` of `a`'s engines selected, its fields filled, the draft its.
@@ -462,7 +492,33 @@ fn load_draft(a: &ActionSettings, r: usize) {
     controls::select_row(hwnd(ids::ENGINES), Some(r));
     controls::set_own_text(hwnd(ids::ENGINE_NAME), e.name());
     controls::set_own_text(hwnd(ids::ENGINE_TEMPLATE), e.template.as_str());
-    let _ = with_live(|l| l.draft = Some((e.name().to_string(), e.template.as_str().to_string())));
+    let _ = with_live(|l| l.draft = Some(Draft { row: r, list: snapshot(a) }));
+}
+
+/// The draft after the page's own engine edit `edit`, applied as `after`: a move carries the row along, a removal of
+/// it clears it, a removal above it moves it up one, 恢复默认 clears it. `Some(r)`: row `r` is loaded as the draft.
+fn carry_draft(edit: &ActionsEdit, after: &ActionSettings) -> Option<usize> {
+    let row = with_live(|l| l.draft.as_ref().map(|d| d.row)).flatten();
+    let keep = |r: Option<usize>| {
+        let _ = with_live(|l| l.draft = r.map(|row| Draft { row, list: snapshot(after) }));
+    };
+    match *edit {
+        ActionsEdit::SetEngine { index, .. } => return Some(index),
+        ActionsEdit::AddEngine { .. } => return Some(after.engines.len().saturating_sub(1)),
+        ActionsEdit::RemoveEngine(i) => match row {
+            Some(r) if r == i => clear_draft(),
+            Some(r) => keep(Some(if i < r { r - 1 } else { r })),
+            None => {}
+        },
+        ActionsEdit::MoveEngine { index, up } => {
+            let other = if up { index.wrapping_sub(1) } else { index + 1 };
+            keep(row.map(|r| if r == index { other } else if r == other { index } else { r }));
+        }
+        ActionsEdit::ToggleEngine(_) => keep(row),
+        ActionsEdit::DefaultEngines => clear_draft(),
+        _ => {}
+    }
+    None
 }
 
 fn say(id: u16, line: &str) {
@@ -780,10 +836,9 @@ pub fn command(id: u16, code: u32) -> bool {
                 let engine_edit = matches!(edit, ActionsEdit::AddEngine { .. } | ActionsEdit::SetEngine { .. } | ActionsEdit::RemoveEngine(_) | ActionsEdit::MoveEngine { .. } | ActionsEdit::ToggleEngine(_) | ActionsEdit::DefaultEngines);
                 let terminal_edit = matches!(edit, ActionsEdit::Terminal(_));
                 let done = (h.actions_apply)(&edit, &base);
-                // The row an edit made or replaced becomes the draft's; a moved row keeps it (show_all follows it).
-                let follow = match (&edit, &done) {
-                    (ActionsEdit::SetEngine { index, .. }, Done::Applied(_)) => Some(*index),
-                    (ActionsEdit::AddEngine { .. }, Done::Applied(a)) => Some(a.engines.len().saturating_sub(1)),
+                // The page's own edit carries the draft along before the list is shown again.
+                let follow = match &done {
+                    Done::Applied(after) => carry_draft(&edit, after),
                     _ => None,
                 };
                 let line = if engine_edit { Some(ids::ENGINE_REASON) } else if terminal_edit { Some(ids::COMMAND_REASON) } else { None };
