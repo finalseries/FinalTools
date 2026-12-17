@@ -7,20 +7,24 @@
 //! cannot open and confirm it, and a held Enter lands on 取消.
 
 use std::cell::{Cell, RefCell};
+use std::sync::mpsc;
 
 use ft_common::matcher::Matcher;
 use ft_launcher_core::catalog::EntryKey;
 use ft_prefs_core::commands::{self, text, AliasRow, Category, CommandId, Op, Row, FILTERS};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DrawTextW, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HFONT, TRANSPARENT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    DrawTextW, GetDC, GetTextExtentExPointW, ReleaseDC, SelectObject, SetBkMode, SetTextColor, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HFONT, HGDIOBJ, TRANSPARENT,
+};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, SendMessageW, SetWindowPos, ShowWindow, BN_CLICKED, BN_DOUBLECLICKED, EN_CHANGE, ES_AUTOHSCROLL, LBN_SELCHANGE, LBS_HASSTRINGS,
-    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCOUNT, LB_RESETCONTENT, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    WINDOW_STYLE, WM_SETREDRAW, WS_GROUP, WS_TABSTOP, WS_VSCROLL,
+    DestroyWindow, PostMessageW, SendMessageW, SetWindowPos, ShowWindow, BN_CLICKED, BN_DOUBLECLICKED, EN_CHANGE, ES_AUTOHSCROLL, LBN_SELCHANGE,
+    LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCOUNT, LB_RESETCONTENT, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, WINDOW_STYLE, WM_APP, WM_GETFONT, WM_SETREDRAW, WS_GROUP, WS_TABSTOP, WS_VSCROLL,
 };
 
 use super::controls;
@@ -50,6 +54,10 @@ const ID_ALIAS_ADD: u16 = 217;
 const ID_ALIAS_RENAME: u16 = 218;
 const ID_ALIAS_DELETE: u16 = 219;
 const ID_ALIAS_STATUS: u16 = 220;
+const ID_DETAILS: u16 = 221;
+
+/// Posted to the page host when the check that 全部移除 starts has its answer.
+pub const WM_COMMANDS_CHECKED: u32 = WM_APP + 22;
 
 const LABEL_DIP: i32 = 20;
 const FIELD_DIP: i32 = 24;
@@ -61,9 +69,9 @@ const LIST_ROWS: i32 = 8;
 const ALIAS_ROWS: i32 = 6;
 const BUTTON_DIP: i32 = 28;
 const BUTTON_GAP_DIP: i32 = 8;
-/// Two lines: the longest status (a confirm question) fits a narrow column in two or three; the label wraps.
-const STATUS_DIP: i32 = 40;
-const CONFIRM_DIP: i32 = 60;
+/// The least height of a status line: one line of the page's font. A longer text gets the height it is measured to
+/// need at the page's width (see [`wrap`]).
+const STATUS_DIP: i32 = 20;
 /// An em of the page's font, and the padding of a button on each side.
 const EM_DIP: i32 = 15;
 const BUTTON_PAD_DIP: i32 = 12;
@@ -74,6 +82,8 @@ const PAD_DIP: i32 = 8;
 pub struct CommandsNow {
     pub rows: Vec<Row>,
     pub aliases: Vec<AliasRow>,
+    /// Every user item's key and path, for the check 全部移除 makes before it removes anything.
+    pub user_items: Vec<(EntryKey, String)>,
 }
 
 /// One edit of the page.
@@ -87,6 +97,8 @@ pub enum CommandsEdit {
     Add(Vec<(String, bool)>),
     /// User items to remove, after the confirm row.
     Remove(Vec<EntryKey>),
+    /// Whether each of these user items' paths exists now, as 01's own check reports it.
+    Checked(Vec<(EntryKey, bool)>),
     AddAlias(EntryKey, String),
     RenameAlias { key: EntryKey, old: String, new: String },
     RemoveAlias(EntryKey, String),
@@ -123,7 +135,25 @@ struct State {
     filter: Option<Category>,
     query: String,
     confirm: Option<Confirm>,
+    user_items: Vec<(EntryKey, String)>,
+    /// The texts of the wrapped labels as written, by [`Line`]; the labels hold them wrapped to the page's width.
+    lines: [String; 4],
+    /// The check 全部移除 is waiting for: its number and the items the confirm row named.
+    recheck: Option<(u64, Vec<EntryKey>)>,
+    checks: u64,
 }
+
+/// The labels the page wraps itself: a static control truncates a word longer than its width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    Status = 0,
+    Confirm = 1,
+    AliasStatus = 2,
+    Details = 3,
+}
+
+/// One answer of the check before 全部移除: its number, and each item with whether its path exists.
+type Checked = (u64, Vec<(EntryKey, bool)>);
 
 thread_local! {
     static HOOKS: Cell<Option<CommandsHooks>> = const { Cell::new(None) };
@@ -131,6 +161,18 @@ thread_local! {
     static MATCHER: RefCell<Option<Matcher>> = const { RefCell::new(None) };
     /// The page shown now, if it is this one.
     static PAGE: Cell<Option<Page>> = const { Cell::new(None) };
+    /// Where the check's thread sends its answer; dropped with the page, so a late answer goes nowhere.
+    static CHECKED: RefCell<Option<mpsc::Receiver<Checked>>> = const { RefCell::new(None) };
+}
+
+/// Lets go of everything the page holds: the rows, the names indexed for the search, the aliases, the confirm row, a
+/// check it waits for and the matcher's scratch. Called when the page goes and when the window is destroyed, before
+/// anything could refresh it; from then on a refresh finds no page and does nothing.
+pub fn dispose() {
+    PAGE.with(|p| p.set(None));
+    STATE.with(|st| *st.borrow_mut() = State::default());
+    MATCHER.with(|m| *m.borrow_mut() = None);
+    CHECKED.with(|c| *c.borrow_mut() = None);
 }
 
 /// Installs the page's hooks; from then on the window lists 指令. Called once, before the message loop.
@@ -164,6 +206,8 @@ pub struct Page {
     pub query: HWND,
     pub filter: HWND,
     pub list: HWND,
+    /// The selected row whole, wrapped (REQ-424): what the two lines of a row may cut.
+    pub details: HWND,
     pub pin: HWND,
     pub disable: HWND,
     pub remove: HWND,
@@ -209,6 +253,7 @@ impl Page {
                 query: add(field(host, ID_QUERY))?,
                 filter: add(controls::choice_list(host, &filters, ID_FILTER))?,
                 list: add(list_box(host, ID_LIST))?,
+                details: add(controls::label(host, "", ID_DETAILS))?,
                 pin: add(controls::push_button(host, text::PIN, ID_PIN))?,
                 disable: add(controls::push_button(host, text::DISABLE, ID_DISABLE))?,
                 remove: add(controls::push_button(host, text::REMOVE, ID_REMOVE))?,
@@ -234,20 +279,22 @@ impl Page {
         };
         STATE.with(|st| *st.borrow_mut() = State::default());
         controls::select_row(page.filter, Some(0));
-        PAGE.with(|p| p.set(Some(page)));
         page.confirm_visible(false);
+        // Filled before it is the page shown: until the window holds it, a layout would place the page before it.
         page.take(now, None, None);
+        PAGE.with(|p| p.set(Some(page)));
         // SAFETY: our own page host takes dropped files while this page shows (REQ-426).
         unsafe { DragAcceptFiles(host, true) };
         Some(page)
     }
 
-    pub fn all(&self) -> [HWND; 21] {
+    pub fn all(&self) -> [HWND; 22] {
         [
             self.query_label,
             self.query,
             self.filter,
             self.list,
+            self.details,
             self.pin,
             self.disable,
             self.remove,
@@ -333,12 +380,19 @@ impl Page {
         let list_h = s(ROW_DIP, dpi) * LIST_ROWS + 2;
         framed(self.list, 0, y, width, list_h);
         y += list_h + gap * 2;
+        // Each wrapped label gets the height its text is measured to need at this width.
+        let one_line = s(STATUS_DIP, dpi);
+        let details_h = self.wrap_line(Line::Details, width);
+        at(self.details, 0, y, width, details_h);
+        if details_h > 0 {
+            y += details_h + gap * 2;
+        }
         y = flow_buttons(&[self.pin, self.disable, self.remove, self.add_file, self.add_folder, self.remove_broken], y, width, dpi, scroll);
-        let status_h = s(STATUS_DIP, dpi);
+        let status_h = self.wrap_line(Line::Status, width).max(one_line);
         at(self.status, 0, y, width, status_h);
         y += status_h + gap;
+        let confirm_h = self.wrap_line(Line::Confirm, width).max(one_line);
         if STATE.with(|st| st.borrow().confirm.is_some()) {
-            let confirm_h = s(CONFIRM_DIP, dpi);
             at(self.confirm_text, 0, y, width, confirm_h);
             y += confirm_h + gap;
             y = flow_buttons(&[self.confirm_cancel, self.confirm_ok], y, width, dpi, scroll);
@@ -352,8 +406,43 @@ impl Page {
         framed(self.alias_field, 0, y, width, field_h);
         y += field_h + gap * 2;
         y = flow_buttons(&[self.alias_add, self.alias_rename, self.alias_delete], y, width, dpi, scroll);
-        at(self.alias_status, 0, y, width, status_h);
-        y + status_h
+        let alias_status_h = self.wrap_line(Line::AliasStatus, width).max(one_line);
+        at(self.alias_status, 0, y, width, alias_status_h);
+        y + alias_status_h
+    }
+
+    fn label_of(&self, line: Line) -> HWND {
+        match line {
+            Line::Status => self.status,
+            Line::Confirm => self.confirm_text,
+            Line::AliasStatus => self.alias_status,
+            Line::Details => self.details,
+        }
+    }
+
+    /// Puts `line`'s text in its label wrapped to `width` pixels and gives the height it takes.
+    fn wrap_line(&self, line: Line, width: i32) -> i32 {
+        let h = self.label_of(line);
+        let text = STATE.with(|st| st.borrow().lines[line as usize].clone());
+        let (wrapped, height) = wrap(h, &text, width);
+        if controls::label_text(h) != wrapped {
+            controls::set_label(h, &wrapped);
+        }
+        height
+    }
+
+    /// Sets `line`'s text; the layout wraps it and gives it the height it needs.
+    fn set_line(&self, line: Line, t: &str) {
+        let changed = STATE.with(|st| {
+            let mut st = st.borrow_mut();
+            let changed = st.lines[line as usize] != t;
+            st.lines[line as usize] = t.to_string();
+            changed
+        });
+        // Only the page the window holds is laid out; while it is being made the window lays it out once it holds it.
+        if changed && page().is_some() {
+            super::relayout();
+        }
     }
 
     pub fn command(&self, id: u16, code: u32) -> CommandsSaid {
@@ -371,7 +460,7 @@ impl Page {
 
     /// Whether `id` is one of this page's controls.
     pub fn owns(id: u16) -> bool {
-        (ID_QUERY_LABEL..=ID_ALIAS_STATUS).contains(&id)
+        (ID_QUERY_LABEL..=ID_DETAILS).contains(&id)
     }
 
     pub fn role(&self, h: HWND) -> Role {
@@ -387,8 +476,7 @@ impl Page {
     }
 
     pub fn destroy(&self) {
-        PAGE.with(|p| p.set(None));
-        STATE.with(|st| *st.borrow_mut() = State::default());
+        dispose();
         if let Some(host) = self.host() {
             // SAFETY: our own page host stops taking dropped files with the page.
             unsafe { DragAcceptFiles(host, false) };
@@ -410,6 +498,7 @@ impl Page {
             let mut st = st.borrow_mut();
             st.rows = now.rows;
             st.aliases = now.aliases;
+            st.user_items = now.user_items;
             let shown = MATCHER.with(|m| {
                 let mut m = m.borrow_mut();
                 let m = m.get_or_insert_with(Matcher::new);
@@ -418,15 +507,17 @@ impl Page {
             st.shown = shown.clone();
             let lines: Vec<String> = shown.iter().map(|&i| format!("{}　{}", st.rows[i].line1(), st.rows[i].line2())).collect();
             let alias_lines: Vec<String> = st.aliases.iter().map(AliasRow::line).collect();
-            // A confirm row whose items are gone closes.
-            let gone = match &st.confirm {
-                Some(Confirm::Remove(k, _)) => !st.rows.iter().any(|r| r.id == CommandId::Entry(k.clone())),
-                _ => false,
+            // A confirm row whose item is gone closes; one whose failed items are no longer the ones it named asks
+            // again with the items failed now, or closes when none is.
+            let ask = match &st.confirm {
+                Some(Confirm::Remove(k, _)) if !st.rows.iter().any(|r| r.id == CommandId::Entry(k.clone())) => Some(None),
+                Some(Confirm::Broken(keys)) => {
+                    let now = commands::broken_items(&st.rows);
+                    (!same_items(keys, &now)).then(|| (!now.is_empty()).then_some(Confirm::Broken(now)))
+                }
+                _ => None,
             };
-            if gone {
-                st.confirm = None;
-            }
-            (shown, lines, alias_lines, gone)
+            (shown, lines, alias_lines, ask)
         });
         fill(self.list, &lines);
         fill(self.alias_list, &alias_lines);
@@ -439,13 +530,23 @@ impl Page {
         controls::select_row(self.alias_list, alias_row);
         self.label_buttons();
         if let Some(t) = status {
-            controls::set_label(self.status, t);
+            self.say(t);
         }
         if let Some(t) = alias_status {
-            controls::set_label(self.alias_status, t);
+            self.say_alias(t);
         }
-        if gone {
-            self.show_confirm(None);
+        match gone {
+            Some(Some(again)) => {
+                self.say(text::BROKEN_CHANGED);
+                self.show_confirm(Some(again));
+            }
+            Some(None) => {
+                if STATE.with(|st| matches!(st.borrow().confirm, Some(Confirm::Broken(_)))) {
+                    self.say(text::NO_BROKEN);
+                }
+                self.show_confirm(None);
+            }
+            None => {}
         }
     }
 
@@ -477,6 +578,7 @@ impl Page {
                 controls::set_own_text(h, t);
             }
         }
+        self.set_line(Line::Details, &row.map(|r| r.details()).unwrap_or_default());
     }
 
     /// Shows the confirm row for `c`, or hides it; the focus goes to 取消 when it shows.
@@ -487,7 +589,7 @@ impl Page {
                 Confirm::Remove(_, name) => (text::confirm_remove(name), text::REMOVE),
                 Confirm::Broken(keys) => (text::confirm_remove_broken(keys.len()), text::REMOVE_ALL),
             };
-            controls::set_label(self.confirm_text, &question);
+            STATE.with(|st| st.borrow_mut().lines[Line::Confirm as usize] = question);
             controls::set_own_text(self.confirm_ok, ok);
         }
         STATE.with(|st| st.borrow_mut().confirm = c);
@@ -513,12 +615,80 @@ impl Page {
     }
 
     fn say(&self, t: &str) {
-        controls::set_label(self.status, t);
+        self.set_line(Line::Status, t);
     }
 
     fn say_alias(&self, t: &str) {
-        controls::set_label(self.alias_status, t);
+        self.set_line(Line::AliasStatus, t);
     }
+}
+
+/// Whether two lists name the same items, in any order.
+fn same_items(a: &[EntryKey], b: &[EntryKey]) -> bool {
+    let set = |l: &[EntryKey]| l.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+    set(a) == set(b)
+}
+
+/// `text` broken into lines that each fit `width` pixels in `h`'s font, with the height they take. A static control
+/// breaks lines only between words and cuts a word longer than its width ("Words that are longer than the width of the
+/// control are truncated", SS_LEFT), so a long path would lose its end: each line here ends after the last space,
+/// path separator or CJK character that fits, else after the last character that fits, and the lines are joined by
+/// CR-LF ("A carriage return-line feed sequence also breaks the line", DT_WORDBREAK). The height is DrawTextW's own
+/// for the joined text (DT_CALCRECT). Empty text takes no height.
+fn wrap(h: HWND, text: &str, width: i32) -> (String, i32) {
+    if text.is_empty() || width <= 0 {
+        return (text.to_string(), 0);
+    }
+    // SAFETY: a device context of our own control, released below; the font is the control's own, selected back.
+    unsafe {
+        let dc = GetDC(Some(h));
+        if dc.is_invalid() {
+            return (text.to_string(), 0);
+        }
+        let font = HGDIOBJ(SendMessageW(h, WM_GETFONT, None, None).0 as *mut _);
+        let old = (!font.is_invalid()).then(|| SelectObject(dc, font));
+        let mut out: Vec<String> = Vec::new();
+        for logical in text.split('\n') {
+            let mut rest: Vec<u16> = logical.encode_utf16().collect();
+            loop {
+                let mut fit = 0i32;
+                let mut size = SIZE::default();
+                let _ = GetTextExtentExPointW(dc, windows::core::PCWSTR(rest.as_ptr()), rest.len() as i32, width, Some(&mut fit), None, &mut size);
+                let fit = usize::try_from(fit).unwrap_or(0).clamp(1, rest.len().max(1));
+                if fit >= rest.len() {
+                    out.push(String::from_utf16_lossy(&rest));
+                    break;
+                }
+                let mut cut = rest[..fit].iter().rposition(|&c| breaks_after(c)).map_or(fit, |i| i + 1);
+                // Never between the two halves of a surrogate pair.
+                if cut > 1 && (0xD800..0xDC00).contains(&rest[cut - 1]) {
+                    cut -= 1;
+                }
+                out.push(String::from_utf16_lossy(&rest[..cut]).trim_end().to_string());
+                rest.drain(..cut);
+                while rest.first() == Some(&0x20) {
+                    rest.remove(0);
+                }
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+        let joined = out.join("\r\n");
+        let mut wide: Vec<u16> = joined.encode_utf16().collect();
+        let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
+        DrawTextW(dc, &mut wide, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        if let Some(o) = old {
+            SelectObject(dc, o);
+        }
+        ReleaseDC(Some(h), dc);
+        (joined, r.bottom - r.top)
+    }
+}
+
+/// A line may end after this character: a space, a path separator, CJK punctuation or a CJK character.
+fn breaks_after(c: u16) -> bool {
+    matches!(c, 0x20 | 0x5C | 0x2F | 0x3000 | 0x3001 | 0x3002 | 0xFF0C | 0xFF1A) || (0x3400..=0x9FFF).contains(&c)
 }
 
 /// Buttons left to right, each as wide as its text, wrapping to a new line when the page is too narrow. Returns the
@@ -556,6 +726,12 @@ fn fill(list: HWND, lines: &[String]) {
 /// The page shown now, if it is this one.
 fn page() -> Option<Page> {
     PAGE.with(|p| p.get())
+}
+
+/// The 查找 field while the page shows, for the window's `settings_focus` line (test builds).
+#[cfg(feature = "desktop-tests")]
+pub fn query_field() -> HWND {
+    page().map_or(HWND::default(), |p| p.query)
 }
 
 /// The app's values changed (the catalog, the user data, a settings file): the page shows them, if it is shown.
@@ -644,12 +820,27 @@ fn click(p: &Page, id: u16) {
                 _ => {}
             }
         }
-        ID_ADD_FILE | ID_ADD_FOLDER => {
-            let folder = id == ID_ADD_FOLDER;
+        // Several files at once (REQ-426); a folder one per pick.
+        ID_ADD_FILE => {
             let Some(owner) = super::window() else { return };
-            if let Some(path) = crate::dialogs::pick_path(owner, folder) {
+            let picked = crate::dialogs::pick_files(owner);
+            if picked.unreadable > 0 {
+                log(&format!("settings: {} picked items had no file system path; left out", picked.unreadable));
+            }
+            let Some(p) = page() else { return };
+            if !picked.paths.is_empty() {
+                apply(&p, CommandsEdit::Add(picked.paths.into_iter().map(|path| (path, false)).collect()), false);
+            }
+            if picked.unreadable > 0 {
+                let line = STATE.with(|st| st.borrow().lines[Line::Status as usize].clone());
+                p.say(&format!("{line}{}", text::unreadable(picked.unreadable)));
+            }
+        }
+        ID_ADD_FOLDER => {
+            let Some(owner) = super::window() else { return };
+            if let Some(path) = crate::dialogs::pick_path(owner, true) {
                 if let Some(p) = page() {
-                    apply(&p, CommandsEdit::Add(vec![(path, folder)]), false);
+                    apply(&p, CommandsEdit::Add(vec![(path, true)]), false);
                 }
             }
         }
@@ -668,11 +859,11 @@ fn click(p: &Page, id: u16) {
         ID_CONFIRM_OK => {
             let Some(c) = STATE.with(|st| st.borrow().confirm.clone()) else { return };
             p.show_confirm(None);
-            let keys = match c {
-                Confirm::Remove(k, _) => vec![k],
-                Confirm::Broken(keys) => keys,
-            };
-            apply(p, CommandsEdit::Remove(keys), false);
+            match c {
+                Confirm::Remove(k, _) => apply(p, CommandsEdit::Remove(vec![k]), false),
+                // The items may have come back since the row opened: they are checked again first (see `rechecked`).
+                Confirm::Broken(keys) => recheck(p, keys),
+            }
             focus(p.list);
         }
         ID_ALIAS_ADD => {
@@ -695,6 +886,66 @@ fn click(p: &Page, id: u16) {
             controls::set_own_text(p.alias_field, "");
         }
         _ => {}
+    }
+}
+
+/// 全部移除 accepted for `keys`: whether each path exists is asked again, off this thread, since a path on a share
+/// may take long to answer; the answer comes back as [`WM_COMMANDS_CHECKED`] and [`rechecked`] acts on it. Nothing is
+/// removed until then.
+fn recheck(p: &Page, keys: Vec<EntryKey>) {
+    let Some(host) = p.host() else { return };
+    let (ticket, items) = STATE.with(|st| {
+        let mut st = st.borrow_mut();
+        st.checks += 1;
+        let items: Vec<(EntryKey, String)> = st.user_items.iter().filter(|(k, _)| keys.contains(k)).cloned().collect();
+        st.recheck = Some((st.checks, keys.clone()));
+        (st.checks, items)
+    });
+    let (tx, rx) = mpsc::channel();
+    CHECKED.with(|c| *c.borrow_mut() = Some(rx));
+    p.say(text::CHECKING);
+    let host = host.0 as isize;
+    let spawned = std::thread::Builder::new().name("commands-check".into()).spawn(move || {
+        let answer: Vec<(EntryKey, bool)> = items.into_iter().map(|(k, path)| (k, crate::sources::path_exists(&path))).collect();
+        if tx.send((ticket, answer)).is_ok() {
+            // SAFETY: a post to the page host, by value; if the window is gone the post fails and nothing waits for it.
+            let _ = unsafe { PostMessageW(Some(HWND(host as *mut _)), WM_COMMANDS_CHECKED, WPARAM(0), LPARAM(0)) };
+        }
+    });
+    if spawned.is_err() {
+        log("settings: the check before 全部移除 could not start; nothing removed");
+        STATE.with(|st| st.borrow_mut().recheck = None);
+        p.say(super::general::text::NOT_SAVED);
+    }
+}
+
+/// The check before 全部移除 answered. 01's session takes the answer (so 已失效 follows it); then the items are
+/// removed only if the failed ones are exactly those the confirm row named. Otherwise nothing is removed and the row
+/// asks again with the items failed now, or says that none is; keys are never put in place of the ones confirmed.
+pub fn rechecked() {
+    let Some(p) = page() else { return };
+    let answers: Vec<Checked> = CHECKED.with(|c| c.borrow().as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default());
+    for (ticket, answer) in answers {
+        let Some(keys) = STATE.with(|st| {
+            let mut st = st.borrow_mut();
+            match &st.recheck {
+                Some((t, _)) if *t == ticket => st.recheck.take().map(|(_, k)| k),
+                _ => None,
+            }
+        }) else {
+            continue;
+        };
+        let failed: Vec<EntryKey> = answer.iter().filter(|(_, exists)| !exists).map(|(k, _)| k.clone()).collect();
+        apply(&p, CommandsEdit::Checked(answer), false);
+        let Some(p) = page() else { return };
+        if same_items(&keys, &failed) {
+            apply(&p, CommandsEdit::Remove(keys), false);
+        } else if failed.is_empty() {
+            p.say(text::NO_BROKEN);
+        } else {
+            p.say(text::BROKEN_CHANGED);
+            p.show_confirm(Some(Confirm::Broken(failed)));
+        }
     }
 }
 
@@ -793,11 +1044,11 @@ pub fn draw_row(d: &DRAWITEMSTRUCT, palette: &Palette, font: HFONT, dpi: u32) {
 pub fn test_lines(esc: impl Fn(&str) -> String) -> String {
     let Some(p) = page() else { return String::new() };
     let mut out = String::new();
-    let (shown, aliases, confirm, query, filter) = STATE.with(|st| {
+    let (shown, aliases, confirm, query, filter, texts) = STATE.with(|st| {
         let st = st.borrow();
         let shown: Vec<String> = st.shown.iter().map(|&i| format!("{}\t{}", st.rows[i].line1(), st.rows[i].line2())).collect();
         let aliases: Vec<String> = st.aliases.iter().map(AliasRow::line).collect();
-        (shown, aliases, st.confirm.is_some(), st.query.clone(), commands::filter_title(st.filter))
+        (shown, aliases, st.confirm.is_some(), st.query.clone(), commands::filter_title(st.filter), st.lines.clone())
     });
     out.push_str(&format!("commands_query\t{}\n", esc(&query)));
     out.push_str(&format!("commands_filter\t{filter}\n"));
@@ -809,13 +1060,25 @@ pub fn test_lines(esc: impl Fn(&str) -> String) -> String {
     out.push_str(&format!("commands_selected\t{}\n", controls::selected_row(p.list).map_or(-1, |r| r as i64)));
     out.push_str(&format!("commands_pin\t{}\n", crate::dialogs::text_of(p.pin)));
     out.push_str(&format!("commands_disable\t{}\n", crate::dialogs::text_of(p.disable)));
-    out.push_str(&format!("commands_status\t{}\n", esc(&controls::label_text(p.status))));
-    out.push_str(&format!("commands_confirm\t{}\t{}\n", u8::from(confirm), esc(&controls::label_text(p.confirm_text))));
+    // The wrapped labels as written; and for each, the label's height and the height its wrapped text needs, so a
+    // test sees that nothing of it is cut.
+    out.push_str(&format!("commands_status\t{}\n", esc(&texts[Line::Status as usize])));
+    let confirm_text = if confirm { texts[Line::Confirm as usize].as_str() } else { "" };
+    out.push_str(&format!("commands_confirm\t{}\t{}\n", u8::from(confirm), esc(confirm_text)));
+    out.push_str(&format!("commands_details\t{}\n", esc(&texts[Line::Details as usize])));
+    for (name, line) in [("details", Line::Details), ("confirm", Line::Confirm), ("status", Line::Status)] {
+        let h = p.label_of(line);
+        let mut r = RECT::default();
+        // SAFETY: a plain query of our own control.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(h, &mut r) };
+        let (_, needed) = wrap(h, &texts[line as usize], r.right - r.left);
+        out.push_str(&format!("commands_fits\t{name}\t{}\t{needed}\n", r.bottom - r.top));
+    }
     for (i, a) in aliases.iter().take(40).enumerate() {
         out.push_str(&format!("commands_alias\t{i}\t{}\n", esc(a)));
     }
     out.push_str(&format!("commands_alias_selected\t{}\n", controls::selected_row(p.alias_list).map_or(-1, |r| r as i64)));
-    out.push_str(&format!("commands_alias_status\t{}\n", esc(&controls::label_text(p.alias_status))));
+    out.push_str(&format!("commands_alias_status\t{}\n", esc(&texts[Line::AliasStatus as usize])));
     // SAFETY: a plain query of this thread's focus.
     let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
     let named = [
@@ -834,6 +1097,26 @@ pub fn test_lines(esc: impl Fn(&str) -> String) -> String {
     let name = named.iter().find(|(h, _)| *h == focus && !focus.is_invalid()).map_or("other", |(_, n)| n);
     out.push_str(&format!("commands_focus\t{name}\n"));
     out
+}
+
+/// Test builds only: what the page holds, written with or without a window: whether it is the page shown, its rows,
+/// its aliases, an open confirm row, the matcher's scratch and a check it waits for.
+#[cfg(feature = "desktop-tests")]
+pub fn kept_line() -> String {
+    let shown = page().is_some();
+    let (rows, aliases, confirm, checking) = STATE.with(|st| {
+        let st = st.borrow();
+        (st.rows.len(), st.aliases.len(), st.confirm.is_some(), st.recheck.is_some())
+    });
+    let matcher = MATCHER.with(|m| m.borrow().is_some());
+    let waiting = CHECKED.with(|c| c.borrow().is_some());
+    format!(
+        "commands_kept\t{}\t{rows}\t{aliases}\t{}\t{}\t{}\n",
+        u8::from(shown),
+        u8::from(confirm),
+        u8::from(matcher),
+        u8::from(checking || waiting)
+    )
 }
 
 /// Test builds only: runs a script of the page's own steps, one per line, `step\targument`: `query` (types the search

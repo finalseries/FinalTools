@@ -1889,6 +1889,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             LAST_CUSTOM.with(|c| c.set(None));
             SHOWN.with(|s| *s.borrow_mut() = None);
+            // The 指令 page lets go of its rows, names and pending work before any later refresh could reach it.
+            commands::dispose();
             // Sketch 3.2: the window's destruction ends a recording, on every path, a close in progress too.
             if end_hotkeys_page() {
                 log("settings: recording ended (window destroyed)");
@@ -2002,6 +2004,10 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
             commands::dropped(windows::Win32::UI::Shell::HDROP(wp.0 as *mut _));
             Some(LRESULT(0))
         }
+        commands::WM_COMMANDS_CHECKED => {
+            commands::rechecked();
+            Some(LRESULT(0))
+        }
         WM_SIZE => {
             if w.is_some() {
                 layout_page();
@@ -2042,7 +2048,8 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
 /// its controls has the focus (`none` when none of them has it).
 #[cfg(feature = "desktop-tests")]
 pub fn test_lines() -> String {
-    let Some(s) = snapshot() else { return String::new() };
+    // The 指令 page's hold is written with or without a window, so a test sees it let go after a close.
+    let Some(s) = snapshot() else { return commands::kept_line() };
     let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
     let mut out = String::new();
     out.push_str(&format!("settings_hwnd\t{}\n", s.hwnd.0 as usize));
@@ -2095,6 +2102,7 @@ pub fn test_lines() -> String {
         out.push_str(&hotkeys_lines(h));
     }
     out.push_str(&commands::test_lines(esc));
+    out.push_str(&commands::kept_line());
     // Every open page (S8): the recorder's lines are not the 快捷键 page's, so a page switch reads `none` there.
     out.push_str(&recorder_lines());
     out.push_str(&palette_line());
@@ -2119,6 +2127,7 @@ pub fn test_lines() -> String {
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.summon_default), "summon_default"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_field), "history"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_default), "history_default"),
+        (commands::query_field(), "commands_query"),
     ];
     // No focus is `none` before the comparison: a page control that does not exist is a null handle too.
     let name = if focus.is_invalid() { "none" } else { named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n) };

@@ -531,15 +531,16 @@ the program the person types in, and a page already shown re-reads names at its 
 ## 8. The command overview, disabling, aliases and user items on the 指令 page (PR 7)
 
 PR 7 adds the fifth page, 指令 (REQ-424 to REQ-427), and the disabled set's effect on 01's session. No crate, `windows`
-feature, hook, thread or timer is added.
+feature, hook or timer is added. One short-lived thread checks the paths before 移除全部失效项 removes anything.
 
 | Part | Where | What |
 | --- | --- | --- |
 | The disabled filter | `ft-launcher-core/src/session.rs` | `Event::DisabledEntries` carries `preferences.json`'s 停用的条目 at start and at each change of the file, and refreshes only if the set changed. A disabled entry is in no result, no pinned and no recent area; a menu or row shown before the change opens nothing. Nothing of it is deleted, so enabling it shows it where it was (K-419). `Session::disabled(key)` answers for an entry and a named action alike (an action through 03's `actions.json`), for PR 8's command hotkeys. |
-| D4 | `ft-launcher-core/src/user.rs` | `check_alias`, `add_alias`, `set_aliases` and the new `rename_alias` compare aliases folded as REQ-41 folds a query: case, full-width letters and digits, white space at both ends. One entry never has two aliases equal after folding; different entries may share one. `Command::RenameAlias` replaces an alias in its place. |
-| The model | `ft-prefs-core/src/commands.rs` | Pure. The rows (system entries, user items, the named actions this build runs, the content actions), the category filter and the search with 01's matcher over the names and aliases, what each row allows (设置 is never disabled, a content action is never pinned or aliased, only a user item is removed), the alias list with its owners, and every text of the page. |
-| The page | `ft-launcher-win/src/settings/commands.rs` | 查找 and the category list; the overview, an owner-drawn list of two lines a row; 固定 / 停用 / 移除 for the selected row, 添加文件… / 添加文件夹… / 移除全部失效项 for the list; the alias list with its field, 新增别名, 修改, 删除; one status line under each block. Files dropped on the window are added (`DragAcceptFiles` on the settings window while the page shows). |
-| The hub | `app.rs` (`commands_apply`) | One edit of the page: pins, user items and aliases go to 01's session as its own commands; an entry's 停用 changes `preferences.json` and an action's changes `actions.json`, each under the store's generation as the other pages do; a removed user item leaves the disabled set too. The overview is read again after each edit and when the catalog, 01's user data or a settings file changes. |
+| D4 | `ft-launcher-core/src/user.rs` | `check_alias`, `add_alias`, `set_aliases` and the new `rename_alias` compare aliases folded as REQ-41 folds a query: case, full-width letters and digits, white space at both ends. An alias added, renamed or set from now on is refused or dropped when it equals another alias of the same entry after folding; different entries may share one. Aliases already in a file are loaded as they are (8.2). `Command::RenameAlias` replaces an alias in its place. |
+| The model | `ft-prefs-core/src/commands.rs` | Pure. The rows (system entries, user items, the named actions this build runs, the content actions), the category filter and the search with 01's matcher over the names and aliases, what each row allows (设置 is never disabled, a content action is never pinned or aliased, only a user item is removed), a row's full details, the alias list with its owners, and every text of the page. |
+| The page | `ft-launcher-win/src/settings/commands.rs` | 查找 and the category list; the overview, an owner-drawn list of two lines a row; under it the selected row whole (名称, 类别 with its marks, 位置, 别名, 快捷键), wrapped; 固定 / 停用 / 移除 for the selected row, 添加文件… / 添加文件夹… / 移除全部失效项 for the list; the alias list with its field, 新增别名, 修改, 删除; one status line under each block. Files dropped on the page are added (`DragAcceptFiles` on the page host while the page shows). |
+| The picker | `ft-launcher-win/src/dialogs.rs` (`pick_files`, `collect_picked`) | 添加文件… takes several files at once: 01's file dialog with `FOS_ALLOWMULTISELECT`, read through `GetResults`. `pick_path` and its callers are unchanged; folders stay one per pick. |
+| The hub | `app.rs` (`commands_apply`) | One edit of the page: pins, user items and aliases go to 01's session as its own commands; an entry's 停用 changes `preferences.json` and an action's changes `actions.json`, each under the store's generation as the other pages do; a removed user item leaves the disabled set too; the paths checked before 全部移除 go to 01's session as its own check does. The overview is read again after each edit and when the catalog, 01's user data or a settings file changes. |
 
 ### 8.1 Choices and their reasons
 
@@ -549,6 +550,36 @@ feature, hook, thread or timer is added.
   writes that one, so 03's own settings and the page cannot disagree.
 - **Confirm rows, not dialogs** (SAFE-404). 移除 and 移除全部失效项 open a row under the buttons with 取消 focused. No
   nested message loop is entered, so the tray, 退出 and the hotkeys need nothing new, and a held Enter lands on 取消.
+- **全部移除 checks first.** 已失效 is 01's last check, which may be older than the row: a file can come back while the
+  row is open. So 全部移除 asks again whether each named path exists, on a thread of its own (a path on a share may
+  take long to answer), and the answer comes back to the page host as a message. 01's session takes the answer as it
+  takes its own check. The items are removed only if the failed ones are exactly those the row named; otherwise
+  nothing is removed and the row asks again with the items failed now (or says none is). The row also asks again when
+  a refresh changes the failed set while it is open. Keys are never put in place of the ones confirmed.
+- **The page lets go when it goes.** One function (`dispose`) drops the rows, the indexed names, the aliases, the
+  confirm row, a pending check and the matcher's scratch. It runs when the page is switched away and when the window
+  is destroyed (`WM_DESTROY`, before its children go), so a later refresh finds no page and sends nothing to a
+  control that is gone. The page is registered only after its first fill, so a layout during its making never places
+  the page before it.
+- **Wrapped text, measured.** A row's two lines can cut a long name or path, so the selected row is also shown whole
+  under the overview. A static control "left-aligns the text in the rectangle... Words that are longer than the width
+  of the control are truncated" (SS_LEFT), so a long path would lose its end. The page breaks such text itself: each
+  line ends after the last space, path separator or CJK character that fits (`GetTextExtentExPointW` in the label's
+  font), else after the last character that fits, and lines are joined by CR-LF ("A carriage return-line feed
+  sequence also breaks the line", DT_WORDBREAK). Each wrapped label (the details, the status lines, the confirm
+  question) gets the height DrawTextW measures for that text ("DrawText returns the height of the formatted text but
+  does not draw the text", DT_CALCRECT), so a long name cannot push the warning out of its row.
+- **Several files at once, no buffer.** The multiple-selection buffer form (`dir\0file1\0file2\0\0`) belongs to
+  `GetOpenFileName`; 01's dialog is `IFileOpenDialog`, whose results are an `IShellItemArray`, read item by item, so
+  there is no buffer to split or to size. FOS_ALLOWMULTISELECT: "Enables the user to select multiple items in the
+  open dialog." "Note that when this flag is set, the IFileOpenDialog interface must be used to retrieve those
+  items." GetResults: "This method can be used whether the selection consists of a single item or multiple items."
+  "Show must return a success code for a result to be available to IFileOpenDialog::GetResults." Show's one listed
+  error is HRESULT_FROM_WIN32(ERROR_CANCELLED): "The user closed the window by cancelling the operation." GetCount:
+  "When this method returns, contains the number of items in the IShellItemArray." GetItemAt: "This function returns
+  E_FAIL if the requested index is out of bounds of the IShellItemArray." The collection (`collect_picked`) is tested
+  without a dialog: the count, an item without a readable path (left out and counted), an empty selection, a cancel,
+  the same path twice (taken once, by 01's path identity).
 - **Drops.** Of `iFile`: "If the value of this parameter is 0xFFFFFFFF, DragQueryFile returns a count of the files
   dropped." Of the return value: "If the index value is between zero and the total number of dropped files, and the
   lpszFile buffer address is NULL, the return value is the required size, in characters, of the buffer, not
@@ -558,9 +589,11 @@ feature, hook, thread or timer is added.
 
 ### 8.2 Limits
 
-- 添加文件… and 添加文件夹… use 01's picker, one path per pick; several at once come by dropping. A multi-select picker
-  needs an addition to sealed `dialogs.rs`.
+- **Old files with two spellings of one alias.** Before D4, 01 accepted `Foo` and `ＦＯＯ` as two aliases of one entry.
+  A `userdata.json` written then is loaded as it is (01's loading and validation are sealed and unchanged): both
+  show in the alias list and in the row, both find the entry, and neither is merged. The user can delete either on
+  the page. A new alias equal to them after folding is refused, and a rename keeps the rule.
 - The Microsoft pages do not say whether a drop on a child control reaches the window that accepted files; a real
-  drag is the owner's hand check, and the desktop tests add through the page's script seam.
+  drag and a real multiple pick are the owner's hand checks, and the desktop tests add through the page's script seam.
 - The 绑定快捷键 button of REQ-425 comes with PR 8; this page shows the bound hotkeys.
 - A usage change made in the input window while the page shows is seen at the page's next refresh.

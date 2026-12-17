@@ -534,11 +534,16 @@ pub(crate) mod tests {
         assert!(!merged.no_summon.contains("Games.exe"));
         // Disabled entries.
         assert_eq!(decode(&with_data(r#"{ "disabled_entries": ["lnk|a", "action|lock"] }"#)), Err(Refused::Invalid(Field::DisabledEntry { index: 1 })));
+        assert_eq!(DisabledEntries::new([EntryKey::new("action|settings")]), Err(NotAnEntry { index: 0 }));
+    }
+
+    /// REQ-425: the page's setter adds and removes an entry and refuses an action's key, 设置's too.
+    #[test]
+    fn disabled_entries_set_takes_entries_only() {
         let set = DisabledEntries::default().set(&EntryKey::new("lnk|a"), true).unwrap();
         assert!(set.contains(&EntryKey::new("lnk|a")));
         assert_eq!(set.set(&EntryKey::new("lnk|a"), false), Ok(DisabledEntries::default()));
         assert_eq!(set.set(&EntryKey::new("action|settings"), true), Err(NotAnEntry { index: 0 }), "设置 can never be in the set");
-        assert_eq!(DisabledEntries::new([EntryKey::new("action|settings")]), Err(NotAnEntry { index: 0 }));
     }
 
     /// The format of spec 2.9's file as this build writes it: the wrapper, the names, and a hotkey in 01's form.

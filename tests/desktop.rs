@@ -8081,8 +8081,8 @@ mod preferences {
             };
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
-            // lands on 快捷键's 呼出快捷键, the last page's first control, only once they are handled, so the close comes
-            // after them.
+            // lands on 指令's 查找, the last page's first control, only once they are handled, so the close comes after
+            // them.
             for _ in 0..6 {
                 press(VK_TAB);
             }
@@ -8091,7 +8091,7 @@ mod preferences {
                 press(VK_DOWN);
             }
             press(VK_TAB);
-            focus_on(&l, &setup, "summon");
+            focus_on(&l, &setup, "commands_query");
             // Printed only: the open window, which the scenario does not bound.
             let (open_report, _) = mem_report(&l, &setup, "2-open");
             keep_report(&run, "2-open", &open_report, &mut unsaved);
@@ -10591,12 +10591,13 @@ mod preferences {
             /// `TestCommand` 7: runs the data folder's `commands-script.txt`.
             const SCRIPT: usize = 7;
 
-            /// One complete state file: every key once (the last line of it), and the page's listed rows (`line 1`,
-            /// `line 2`) and alias rows, in order.
+            /// One complete state file: every key once (the last line of it), the page's listed rows (`line 1`,
+            /// `line 2`) and alias rows in order, and each wrapped label's height with the height its text needs.
             struct Page {
                 one: BTreeMap<String, String>,
                 rows: Vec<(String, String)>,
                 aliases: Vec<String>,
+                fits: BTreeMap<String, (i32, i32)>,
             }
 
             impl Page {
@@ -10619,7 +10620,7 @@ mod preferences {
                 if !text.lines().any(|l| l.starts_with("catalog\t")) {
                     return None;
                 }
-                let mut p = Page { one: BTreeMap::new(), rows: Vec::new(), aliases: Vec::new() };
+                let mut p = Page { one: BTreeMap::new(), rows: Vec::new(), aliases: Vec::new(), fits: BTreeMap::new() };
                 for line in text.lines() {
                     let Some((k, v)) = line.split_once('\t') else { continue };
                     let rest = v.split_once('\t').map_or("", |(_, r)| r);
@@ -10629,6 +10630,11 @@ mod preferences {
                             p.rows.push((a.to_string(), b.to_string()));
                         }
                         "commands_alias" => p.aliases.push(rest.to_string()),
+                        "commands_fits" => {
+                            let label = v.split('\t').next().unwrap_or("").to_string();
+                            let (h, need) = rest.split_once('\t').unwrap_or(("0", "0"));
+                            p.fits.insert(label, (h.parse().unwrap_or(0), need.parse().unwrap_or(-1)));
+                        }
                         _ => {
                             p.one.insert(k.to_string(), v.to_string());
                         }
@@ -10645,9 +10651,30 @@ mod preferences {
                     last = read(setup).filter(|p| p.one.contains_key("commands_count"));
                     last.as_ref().is_some_and(&pred)
                 });
-                let seen = last.map(|p| format!("{:?}\nrows {:?}\naliases {:?}", p.one, p.rows, p.aliases));
-                assert!(ok, "{what}: not reached; last state {seen:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report());
-                read(setup).unwrap()
+                match last {
+                    Some(p) if ok => p,
+                    last => {
+                        let seen = last.map(|p| format!("{:?}\nrows {:?}\naliases {:?}", p.one, p.rows, p.aliases));
+                        panic!("{what}: not reached; last state {seen:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report())
+                    }
+                }
+            }
+
+            /// Waits until `g`'s file decodes to a value that passes `pred`: the store's writer may replace the file a
+            /// moment after the page showed the change. Returns that value.
+            fn file_until(setup: &Setup, g: Group, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    last = std::fs::read_to_string(setup.data.join(g.file())).ok().and_then(|t| decode(g, &t).ok());
+                    last.as_ref().is_some_and(&pred)
+                });
+                assert!(ok, "{what}: the file never held it; last decoded {last:?}");
+                last.unwrap()
+            }
+
+            /// Whether `label` is as high as its wrapped text needs, and that is more than nothing.
+            fn whole(p: &Page, label: &str) -> bool {
+                p.fits.get(label).is_some_and(|(h, need)| *need > 0 && h >= need)
             }
 
             /// Runs the page's script steps, each `(step, argument)`; every step must name something on the page.
@@ -10722,8 +10749,14 @@ mod preferences {
                 assert!(line2.contains("别名：zqalpha"), "{line2}");
                 assert_eq!(p.get("commands_pin"), "取消固定");
                 assert!(p.aliases.iter().any(|a| a.starts_with("zqalpha　→　Alpha Tool")), "{:?}", p.aliases);
-                let prefs = std::fs::read_to_string(setup.data.join("preferences.json")).unwrap_or_default();
-                assert!(prefs.contains("alpha"), "the disabled set is saved: {prefs}");
+                // REQ-424: the selected row whole, under the overview, as high as its wrapped text needs.
+                let details = p.get("commands_details");
+                assert!(details.starts_with("名称：Alpha Tool\\n类别：系统条目　·　已固定、已停用"), "{details}");
+                assert!(details.contains("别名：zqalpha"), "{details}");
+                assert!(whole(&p, "details"), "the details are not cut: {:?}", p.fits);
+                file_until(&setup, Group::Preferences, "the disabled set saved", |v| {
+                    matches!(v, Value::Preferences(p) if p.disabled_entries.iter().any(|k| k.as_str().to_lowercase().contains("alpha")))
+                });
 
                 let s = l.summon();
                 assert_eq!(s.section("Pinned"), ["Bravo Tool"], "K-419: not in the pinned area");
@@ -10758,8 +10791,10 @@ mod preferences {
                 run(&l, &setup, &[("query", "关机"), ("select", "关机"), ("click", "停用")]);
                 let p = page(&l, &setup, "关机 disabled", |p| p.get("commands_disable") == "启用");
                 assert!(p.row("关机").0.contains("已停用"), "{:?}", p.row("关机"));
-                let actions = std::fs::read_to_string(setup.data.join("actions.json")).unwrap_or_default();
-                assert!(actions.contains("shut-down"), "03's own switch holds it: {actions}");
+                // 03's own switch holds it (`Builtin` is 03's type, not a dependency of these tests: read by its name).
+                file_until(&setup, Group::Actions, "03's switch saved", |v| {
+                    matches!(v, Value::Actions(a) if a.disabled.iter().any(|b| format!("{b:?}").contains("ShutDown")))
+                });
 
                 run(&l, &setup, &[("query", "设置"), ("select", "设置"), ("click", "停用")]);
                 let p = page(&l, &setup, "设置 refused", |p| p.get("commands_status") == "「设置」不能停用。");
@@ -10833,6 +10868,117 @@ mod preferences {
                 run(&l, &setup, &[("select", "old.txt"), ("click", "移除"), ("confirm", "")]);
                 let p = page(&l, &setup, "the item removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
                 assert!(p.names().is_empty(), "{:?}", p.rows);
+                l.quit();
+            }
+
+            /// Asks for the state until one complete state, with or without a settings window, passes `pred`.
+            fn any_state(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&Page) -> bool) -> Page {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                    last = read(setup);
+                    last.as_ref().is_some_and(&pred)
+                });
+                match last {
+                    Some(p) if ok => p,
+                    last => panic!("{what}: not reached; last state {:?}\n{}", last.map(|p| p.one), desk_report()),
+                }
+            }
+
+            /// Review finding 1, the owner's regression test: 移除全部失效项 opened for two missing files, one of which
+            /// comes back while the row is open. 全部移除 then checks them again and removes nothing: the row asks
+            /// again for the one still missing, and only that one goes; the one that came back keeps its entry.
+            #[test]
+            fn bulk_removal_checks_again_and_keeps_an_item_that_came_back() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-bulk");
+                let back = setup.root.dir("资料").join("back.txt");
+                let gone = setup.root.dir("资料").join("gone.txt");
+                setup.write_user_data(&user_with(&[(&back, false), (&gone, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("bulk_removal_checks_again_and_keeps_an_item_that_came_back", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                std::fs::write(&back, b"back").unwrap();
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "asked again for one", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
+                assert_eq!(p.get("commands_status"), "已失效的条目有变化，请重新确认。");
+                assert_eq!(p.names(), ["back.txt", "gone.txt"], "nothing removed on the first 全部移除");
+                assert!(!p.row("back.txt").0.contains("已失效"), "01's session took the check: {:?}", p.row("back.txt"));
+                assert_eq!(p.get("commands_kept").split('\t').nth(5), Some("0"), "no check waits: {}", p.get("commands_kept"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the missing one removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert_eq!(p.names(), ["back.txt"], "the item that came back stays");
+                l.quit();
+            }
+
+            /// Review finding 2: the window closed on 指令, with a confirm row open, keeps nothing of the page; a
+            /// catalog change after the close finds no page to refresh; the window opened again holds no 指令 state
+            /// until 指令 is shown, and then shows it fresh.
+            #[test]
+            fn closing_on_commands_lets_go_of_the_page() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-close");
+                let keep = setup.root.dir("资料").join("keep.txt");
+                std::fs::write(&keep, b"keep").unwrap();
+                setup.write_user_data(&user_with(&[(&keep, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("closing_on_commands_lets_go_of_the_page", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", "keep.txt"), ("click", "移除")]);
+                let p = page(&l, &setup, "the confirm row open", |p| p.get("commands_confirm").starts_with("1\t"));
+                assert!(p.get("commands_kept").starts_with("1\t"), "{}", p.get("commands_kept"));
+                assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                assert!(wait_until(WAIT, || live(&l).is_empty()), "closed");
+                let nothing = "0\t0\t0\t0\t0\t0";
+                any_state(&l, &setup, "let go at the close", |p| p.one.get("commands_kept").is_some_and(|v| v == nothing));
+                let before = l.state().entries;
+                let exe = setup.root.0.join("Apps").join("late.exe");
+                probe_copy(&exe);
+                make_lnk(&setup.start_menu.join("Late Tool.lnk"), &exe, "", None);
+                l.wait("the catalog changed after the close", |s| s.entries > before);
+                let p = any_state(&l, &setup, "still nothing after the catalog change", |p| p.one.contains_key("commands_kept"));
+                assert_eq!(p.get("commands_kept"), nothing, "a refresh after the close built nothing");
+                open_settings(&l, &setup);
+                let p = any_state(&l, &setup, "opened on 输入窗", |p| p.one.get("settings_page").is_some_and(|v| v == "输入窗"));
+                assert_eq!(p.get("commands_kept"), nothing, "another page holds no 指令 state");
+                let p = to_commands(&l, &setup);
+                assert_eq!(p.get("commands_confirm"), "0\t", "no confirm row carried over");
+                assert_eq!(p.get("commands_query"), "");
+                l.quit();
+            }
+
+            /// Review finding 4: a user item with a long name; its confirm question is measured and wrapped, so the
+            /// warning after the name is not cut; the details under the overview show its whole path.
+            #[test]
+            fn a_long_name_keeps_the_whole_warning_and_details() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-long");
+                let name = format!("{}.txt", "很长的自添条目名称".repeat(8));
+                let item = setup.root.dir("资料").join(&name);
+                std::fs::write(&item, b"long").unwrap();
+                setup.write_user_data(&user_with(&[(&item, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_long_name_keeps_the_whole_warning_and_details", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", &name)]);
+                let p = page(&l, &setup, "the details", |p| p.get("commands_details").starts_with(&format!("名称：{name}")));
+                assert!(p.get("commands_details").contains(&format!("位置：{}", item.display()).replace('\\', "\\\\")), "{}", p.get("commands_details"));
+                assert!(whole(&p, "details"), "the details are not cut: {:?}", p.fits);
+                run(&l, &setup, &[("click", "移除")]);
+                let p = page(&l, &setup, "the confirm row", |p| p.get("commands_confirm").starts_with("1\t"));
+                assert!(p.get("commands_confirm").ends_with("它的别名、固定与使用历史会一并删除。"), "{}", p.get("commands_confirm"));
+                assert!(whole(&p, "confirm"), "the warning is not cut: {:?}", p.fits);
+                assert!(p.fits["confirm"].1 > p.fits["status"].0, "premise: the question takes more than one line: {:?}", p.fits);
                 l.quit();
             }
         }

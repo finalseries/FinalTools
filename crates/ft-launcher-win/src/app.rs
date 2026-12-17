@@ -1068,6 +1068,7 @@ fn commands_current() -> Option<settings::CommandsNow> {
         settings::CommandsNow {
             rows: ft_prefs_core::commands::rows(&inputs),
             aliases: ft_prefs_core::commands::alias_rows(a.session.entries(), a.session.user(), a.session.catalog().all_scanned()),
+            user_items: a.session.user().user_items.iter().map(|u| (EntryKey::for_user_item(&u.path), u.path.clone())).collect(),
         }
     })
 }
@@ -1120,6 +1121,12 @@ fn commands_apply(edit: settings::CommandsEdit) -> settings::CommandsDone {
             }
             log(&format!("settings: user items removed {n}"));
             Some(text::removed(n))
+        }
+        // The check 全部移除 makes first: 01's session takes it as it takes its own check (01's REQ-32).
+        CommandsEdit::Checked(list) => {
+            log(&format!("settings: user items checked before removal {}, failed {}", list.len(), list.iter().filter(|(_, e)| !e).count()));
+            dispatch(Event::UserItemsChecked(list));
+            None
         }
         CommandsEdit::AddAlias(key, alias) => {
             let list = with(|a| a.session.entries().get(&key).map(|_| a.session.user().aliases.get(&key).cloned().unwrap_or_default())).flatten();
