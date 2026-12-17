@@ -622,6 +622,10 @@ pub fn run(opts: Options) -> i32 {
     };
     #[cfg(not(feature = "desktop-tests"))]
     let startup = opts.startup;
+    // An import or a restore finished at the store's opening may still wait to set the startup entry (D2).
+    if let Some(set) = store.finish_import(&mut |on| set_startup_entry(startup, on)) {
+        log(&format!("import journal: startup entry {} at start: {set}", if set { "set" } else { "not set" }));
+    }
     let app = App {
         session,
         history,
@@ -1272,6 +1276,108 @@ fn read_startup(seam: Option<&'static dyn StartupEntry>) -> Result<ft_prefs_core
         }
     }
     Ok(state)
+}
+
+/// Sets the startup entry for an import or a restore (D2): written for this executable, or removed; whether it
+/// succeeded. The approval value is never written (D6).
+fn set_startup_entry(seam: Option<&'static dyn StartupEntry>, on: bool) -> bool {
+    let Some(seam) = seam else { return false };
+    let result = if on {
+        match std::env::current_exe().map_err(|_| StartupError::Unavailable).and_then(|exe| ft_prefs_core::startup::command_line(&exe).map_err(|_| StartupError::Unavailable)) {
+            Ok(command) => seam.write(&command),
+            Err(e) => Err(e),
+        }
+    } else {
+        seam.remove()
+    };
+    log(&format!("startup (import or restore): {} -> {result:?}", if on { "write" } else { "remove" }));
+    result.is_ok()
+}
+
+/// What a backup holds now (REQ-433): the values in effect, the startup entry as the 常规 page shows it (D2), and the
+/// command data.
+#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
+fn backup_now() -> Option<ft_prefs_core::backup::Backup> {
+    let autostart = general_current().is_some_and(|n| settings::general::note(&n).0);
+    with(|a| ft_prefs_core::backup::Backup {
+        launcher: a.session.settings().clone(),
+        clipboard: a.clip,
+        actions: a.session.action_settings().clone(),
+        prefs: a.prefs.clone(),
+        autostart,
+        commands: ft_prefs_core::backup::CommandData::of(a.session.user()),
+    })
+}
+
+/// Writes the backup to `path` (REQ-433). `warn` is asked first when what it would write breaks a rule import holds
+/// it to, with the reason (PR 1's Q2), and the export stops unless it answers true. The answer is the notice to show.
+#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
+fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Result<String, String> {
+    use ft_prefs_core::backup;
+    let Some(b) = backup_now() else { return Err(backup::text::NOT_WRITTEN.to_string()) };
+    if let Err(e) = backup::check(&b) {
+        log(&format!("backup: what it would write breaks a rule: {e:?}"));
+        if !warn(&backup::text::export_warning(&e, &crate::hotkeys::layout_names())) {
+            return Err(String::new());
+        }
+    }
+    match ft_win_common::files::write_replace(path, &backup::encode(&b)) {
+        Ok(()) => {
+            log("backup: exported");
+            Ok(backup::text::exported(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+        }
+        Err(e) => {
+            log(&format!("backup: export failed: {e}"));
+            Err(format!("未能导出备份：{e}"))
+        }
+    }
+}
+
+/// The settings groups replaced together through the store's journal, then applied at once through their links
+/// (REQ-434, REQ-435, SAFE-405). The answer is the line to add to the notice when the startup entry was not set.
+#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
+fn replace_settings(values: Vec<ft_prefs_core::groups::Value>, user: Option<&ft_launcher_core::user::UserData>, autostart: Option<bool>) -> Result<Option<String>, String> {
+    let Some(seam) = with(|a| a.startup) else { return Err(ft_prefs_core::backup::text::NOT_WRITTEN.to_string()) };
+    let done = with(|a| a.store.replace(values, user, autostart, &mut |on| set_startup_entry(seam, on)));
+    let committed = match done {
+        Some(Ok(c)) => c,
+        Some(Err(e)) => {
+            log(&format!("settings replace: {e:?}"));
+            return Err(ft_prefs_core::backup::text::NOT_WRITTEN.to_string());
+        }
+        None => return Err(ft_prefs_core::backup::text::NOT_WRITTEN.to_string()),
+    };
+    // The links were posted to: applied now, so what follows sees the new values.
+    drain_mailboxes();
+    if let Some(now) = general_current() {
+        settings::general_changed(&now);
+    }
+    Ok(match (autostart, committed.autostart) {
+        (Some(on), None) => Some(ft_prefs_core::backup::text::autostart_failed(on)),
+        _ => None,
+    })
+}
+
+/// 恢复默认设置 (REQ-435): every setting to its default and the startup entry off (D2); kept: the disabled set,
+/// command hotkeys, search engines and the do-not-summon list (D11). The answer is the notice to show.
+#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
+fn restore_defaults() -> Result<String, String> {
+    use ft_prefs_core::backup;
+    use ft_prefs_core::groups::Value;
+    let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
+    let r = backup::restore_defaults(&actions, &prefs, settings::hotkeys::default_of(HotkeySlot::Summon), settings::hotkeys::default_of(HotkeySlot::History));
+    // D11: command hotkeys are registered from PR 8 on; until then a clash is only named in the log.
+    let clashes = backup::clashes(&r);
+    if !clashes.is_empty() {
+        log(&format!("restore defaults: kept command hotkeys {clashes:?} equal the restored summon or history hotkey"));
+    }
+    let values = vec![Value::Launcher(r.launcher), Value::Clipboard(r.clipboard), Value::Actions(r.actions), Value::Preferences(r.prefs)];
+    let extra = replace_settings(values, None, Some(r.autostart))?;
+    log("restore defaults: done");
+    Ok(match extra {
+        Some(line) => format!("{}{line}", backup::text::RESTORED),
+        None => backup::text::RESTORED.to_string(),
+    })
 }
 
 /// The hub of the 常规 page (04's PR 3, 8.2): one click, applied against the values the page showed, under the
