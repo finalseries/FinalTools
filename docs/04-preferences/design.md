@@ -1115,14 +1115,34 @@ overwritten.
   - An export when the entry cannot be read, or in a build with no startup entry, is refused with its reason.
 - **The clipboard history's limits** (the integration with PR 9; J5's rule a second time). The journal's set keeps
   `clipboard.json`, with the backup's or the defaults' values and its three limits (最大条数, 保留天数, 图片总量上限)
-  left as stored, so the history hotkey and every other value are all or nothing with the rest. The run that finished
-  its files then applies the wanted limits once through PR 9's `apply_agreed`, with the count the confirm step named
-  (`removal_count` before it; asked again on a recount; the limits kept and named in the notice when declined, when
-  the count cannot be had and a limit lowers, or when the step is not done). A start never applies them; its notice
-  says, in one fixed sentence beside the startup warning, that the limits from the backup or the defaults were not
-  applied if they differ, and where to check them. The journal never reads or writes `clipboard-hold.json`, and no
-  backup holds it. So: all five files or none; the three limits and the startup entry after them, once, by the step
+  left as stored, so the history hotkey and every other value are all or nothing with the rest. The wanted limits
+  are kept for every run, and the run that finished its files decides at its limits step, on the clipboard settings
+  in effect then: equal, nothing to do; different, the count first (`removal_count`). Zero applies; a positive count
+  the person did not agree to in the confirm step is asked first; a count that moves under PR 9's step is asked again
+  only while another attempt remains (four in all, as PR 9's own). Whenever the count cannot be had (no engine, the
+  lookup failed), a raise too, the limits stay as stored, `apply_agreed` is not called, and the question and the
+  result say so. Declined, or the step not done, the limits stay and the result names them; PR 9's Waiting (the new
+  limits stored and held after a failed put-back) is said in PR 9's own words alone. A start never applies them; its
+  notice says, in one fixed sentence beside the startup warning, that the limits from the backup or the defaults were
+  not applied if they differ, and where to check them. The journal never reads or writes `clipboard-hold.json`, and
+  no backup holds it. So: all five files or none; the three limits and the startup entry after them, once, by the step
   the person confirmed; nothing removed from the history except through that step with a zero or confirmed count.
+- **The record closes only once the limits are on disk** (fix round 3, L1). PR 9's step queues its save of
+  `clipboard.json` and tells the engine; the store's writer puts the bytes on disk on its own thread. The run places
+  its result, then waits for the store's own flush (at most 2 s, the bound an action that ends the session waits) and
+  removes its manifest only when the flush answers that everything saved so far is on disk. Not confirmed, the
+  manifest stays: a stop before the bytes arrive is told by the next start (`Report::LimitsNotApplied`), and the next
+  backup flow of the same run asks the flush again first and removes the manifest once it answers; until then an
+  import or a restore is refused with the notice of an earlier run that is not finished. No timer and no polling.
+- **One backup flow at a time** (L4). From the first file dialog to the last result no second export, import or
+  restore starts: the 数据 page's buttons and the test command do nothing while one is open (no dialog, no text).
+  Only the flow whose journal finished closes a manifest, after its result is placed; a refusal, an export or a
+  cancellation closes none, an earlier one included.
+- **What a start has to tell stays on screen** (L5). The start's report (the startup-entry warning, kept files, the
+  clipboard limits sentence) is not replaced by PR 9's hold reminder: while it is still the notice on screen, the
+  reminder is placed after it on the same notice; otherwise the reminder shows alone, as before. This is the one
+  line of PR 9's that PR 10 changes (`app/pr9.rs`, the host's `tell` calls `show_reminder` instead of
+  `show_notice`).
 
 ### 12.2 Choices and their reasons
 
@@ -1150,3 +1170,11 @@ overwritten.
   the files are read and written.
 - **Export** writes through a temporary file of its own beside the chosen one, created exclusively, and refuses a
   destination in the data folder and a file larger than import takes.
+- **Known limits of the clipboard step.** Items removed with the person's consent, then FinalTools stopped before the
+  new limit reached `clipboard.json`: after the restart the limit is back at its old value, and the start notice says
+  that the limits may not have been applied and where to check them; the removed items do not come back. PR 9's page
+  has the same window when a save the store accepted is lost, and tells nothing (PR 9's accepted limit). Between PR
+  10's count and PR 9's own count inside its step the engine can go away; PR 9's step then stores a raise without a
+  count, which removes nothing (PR 9's accepted behaviour). A manifest left by an earlier run whose files are in place
+  and whose startup entry is untold (its close failed) is not closed by a later flow of the same run (L4): imports and
+  restores are refused with its notice until the next start tells it.

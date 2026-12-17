@@ -622,13 +622,18 @@ pub mod text {
     pub const RESTORE: &str = "恢复默认设置…";
     /// The import's confirm step; its default button is 取消.
     pub const IMPORT_ASK: &str = "导入这份备份将替换当前的全部设置项与指令数据（自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单），不是合并。剪贴板历史与使用历史不受影响。";
+    /// [`IMPORT_ASK`] when the confirm step also says how many items of the clipboard history go (fix round 3, G2 2):
+    /// the clipboard history is not said to be unaffected; the usage history still is.
+    pub const IMPORT_ASK_REMOVING: &str = "导入这份备份将替换当前的全部设置项与指令数据（自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单），不是合并。使用历史不受影响。";
     pub const IMPORT_YES: &str = "导入";
     /// The restore's confirm step; its default button is 取消.
     pub const RESTORE_ASK: &str = "全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单、使用历史与剪贴板历史不受影响。";
+    /// [`RESTORE_ASK`] when the confirm step also says how many items of the clipboard history go (G2 2).
+    pub const RESTORE_ASK_REMOVING: &str = "全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单与使用历史不受影响。";
     pub const RESTORE_YES: &str = "恢复默认";
     pub const CANCEL: &str = "取消";
-    /// The confirm step's added line when a clipboard limit is lowered and the count cannot be had now (04's
-    /// integration with PR 9): the limits stay, the rest is changed.
+    /// The confirm step's added line when the clipboard limits change and the count cannot be had now, a raise too
+    /// (04's integration with PR 9, fix round 3 L3): the limits stay, the rest is changed.
     pub const LIMITS_UNKNOWN: &str = "现在无法得知会移除多少条剪贴板历史，所以剪贴板历史的最大条数、保留天数和图片总量上限将保持原样，其他设置照常更改。";
     /// The result's line for [`LIMITS_UNKNOWN`].
     pub const LIMITS_UNKNOWN_KEPT: &str = "无法得知会移除多少条剪贴板历史，剪贴板历史的最大条数、保留天数和图片总量上限保持原样。";
@@ -1172,8 +1177,7 @@ mod tests {
         use crate::table::{HotkeyTable, Slot, Status, Why};
         let (summon, history) = (Hotkey::DEFAULT, ClipSettings::HOTKEY);
         let (own_summon, own_history) = (Hotkey { virtual_key: 0x59, ..CTRL_ALT_K }, Hotkey { virtual_key: 0x5A, ..CTRL_ALT_K });
-        let mut prefs = Prefs::default();
-        prefs.command_hotkeys = CommandHotkeys::new(vec![command(CTRL_ALT_X, "action|lock"), command(summon, "action|sleep"), command(history, "item|a")]).unwrap();
+        let prefs = Prefs { command_hotkeys: CommandHotkeys::new(vec![command(CTRL_ALT_X, "action|lock"), command(summon, "action|sleep"), command(history, "item|a")]).unwrap(), ..Prefs::default() };
         // Before: the person's own summon and history, every command row held.
         let mut sys = System::default();
         let mut table = HotkeyTable::start(own_summon, own_history, &mut sys);
@@ -1212,8 +1216,7 @@ mod tests {
     fn a_swapped_pair_takes_no_command_row() {
         use crate::table::{HotkeyTable, Slot, Status};
         let (summon, history) = (Hotkey::DEFAULT, ClipSettings::HOTKEY);
-        let mut prefs = Prefs::default();
-        prefs.command_hotkeys = CommandHotkeys::new(vec![command(CTRL_ALT_X, "action|lock")]).unwrap();
+        let prefs = Prefs { command_hotkeys: CommandHotkeys::new(vec![command(CTRL_ALT_X, "action|lock")]).unwrap(), ..Prefs::default() };
         let mut sys = System::default();
         // In effect: the summon at the history's default and the other way round.
         let mut table = HotkeyTable::start(history, summon, &mut sys);

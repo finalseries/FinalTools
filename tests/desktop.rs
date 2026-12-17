@@ -13337,6 +13337,27 @@ mod backup {
         l.quit();
     }
 
+    /// PR 10's fix round 3, L5: a start with a kept file (an unusable `clipboard.json`) and a pending reduction (five
+    /// items older than the default retention). PR 9's reminder arrives while the start's report is on screen: the
+    /// published notice holds both, the report first.
+    #[test]
+    fn the_start_report_stays_with_the_hold_reminder() {
+        use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS;
+        let _one = serial();
+        // 02's default history hotkey, which the reset brings, held by the test.
+        let held = hold_chord(HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0), 0x56);
+        let setup = Setup::new("start-report-reminder");
+        setup.write_settings();
+        std::fs::write(setup.data.join("clipboard.json"), "这不是设置 {").unwrap();
+        std::fs::write(setup.data.join("test-clip-seed.txt"), "5,400").unwrap();
+        let l = setup.start_as_written();
+        let s = l.wait("the start report with the reminder", |s| s.notice.as_deref().is_some_and(|n| n.contains("设置无法读取") && n.contains("暂未生效")));
+        let n = s.notice.unwrap_or_default();
+        assert!(n.find("设置无法读取") < n.find("暂未生效"), "the report first: {n}");
+        l.quit();
+        drop(held);
+    }
+
     /// The name the program gives [`F16`] in its state lines and notices.
     const F16_NAME: &str = "Ctrl+Alt+Shift+F16";
 

@@ -773,6 +773,10 @@ pub fn run(opts: Options) -> i32 {
         log(&format!("notice: {r}"));
     }
     release_notices(report.as_deref());
+    // PR 10's L5: what the start had to tell, as placed; a hold reminder while it is still on screen goes after it.
+    if report.is_some() {
+        START_NOTICE.with(|s| *s.borrow_mut() = with(|a| a.notice.clone()));
+    }
     // 04's PR 10 (J5c, owner item 26): a settled import record is closed only now that the notice has told about it.
     with(|a| a.store.close_journal());
 
@@ -1704,70 +1708,133 @@ fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Res
 
 /// The clipboard history's three limits in an import or a restore (04's integration with PR 9, the owner's item 26):
 /// the journal writes `clipboard.json` with the limits as stored ([`replace_settings`]); the run that finished the
-/// files then applies the wanted ones once through [`pr9::apply_agreed`], with the count the confirm step named. A
-/// start never applies them: its notice says they may not have been applied (J5c's rule, a second time).
+/// files then applies the wanted ones once through [`pr9::apply_agreed`]. A start never applies them: its notice says
+/// they may not have been applied (J5c's rule, a second time). The wanted triple is kept for every run (fix round 3,
+/// L2); what the confirm step said of it is `asked`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LimitsStep {
-    /// The limits as stored: nothing to apply.
-    Same,
-    /// Applied after the files; `count` is what the confirm step named (0: nothing goes).
-    Apply { wanted: ft_prefs_core::cliphold::Limits, count: usize },
-    /// A limit is lowered and the count cannot be had now: the limits stay as stored, and the notice says so.
+struct LimitsStep {
+    wanted: ft_prefs_core::cliphold::Limits,
+    asked: LimitsAsked,
+}
+
+/// What the confirm step said of the clipboard history's limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LimitsAsked {
+    /// The wanted limits were the stored ones: nothing.
+    Nothing,
+    /// This many items go (0: none); the person's yes agreed to it.
+    Count(usize),
+    /// The count could not be had (L3, a raise too): the limits were said to stay.
     Unknown,
+}
+
+/// How many times the count may move before the step gives up, as PR 9's own step (cliphold's rounds).
+const LIMITS_ROUNDS: usize = 4;
+
+/// What the limits step needs from the app; [`AppLimits`] in the program, a fake in the tests.
+trait LimitsHost {
+    /// The clipboard settings in effect now, after the links were drained.
+    fn clip(&mut self) -> Option<ClipSettings>;
+    /// How many items `new` would remove now; `None` when that cannot be had.
+    fn count(&mut self, new: ClipSettings) -> Option<usize>;
+    /// PR 9's step with the count the person agreed to.
+    fn apply(&mut self, new: ClipSettings, count: usize) -> pr9::Agreed;
+}
+
+struct AppLimits;
+
+impl LimitsHost for AppLimits {
+    fn clip(&mut self) -> Option<ClipSettings> {
+        drain_mailboxes();
+        with(|a| a.clip)
+    }
+    fn count(&mut self, new: ClipSettings) -> Option<usize> {
+        pr9::removal_count(new)
+    }
+    fn apply(&mut self, new: ClipSettings, count: usize) -> pr9::Agreed {
+        pr9::apply_agreed(new, count)
+    }
 }
 
 impl LimitsStep {
     /// For the clipboard settings an import or a restore brings, against the stored ones.
     fn of(wanted: &ClipSettings) -> Option<LimitsStep> {
+        LimitsStep::with_host(wanted, &mut AppLimits)
+    }
+
+    fn with_host(wanted: &ClipSettings, host: &mut impl LimitsHost) -> Option<LimitsStep> {
         use ft_prefs_core::cliphold::Limits;
-        let stored = with(|a| a.clip)?;
-        let (want, now) = (Limits::of(wanted), Limits::of(&stored));
-        Some(if want == now {
-            LimitsStep::Same
+        let stored = host.clip()?;
+        let want = Limits::of(wanted);
+        let asked = if want == Limits::of(&stored) {
+            LimitsAsked::Nothing
         } else {
-            match pr9::removal_count(want.on(stored)) {
-                Some(count) => LimitsStep::Apply { wanted: want, count },
-                // Raised only: nothing can go, the engine's step takes it without a count.
-                None if want.at_least(now) => LimitsStep::Apply { wanted: want, count: 0 },
-                None => LimitsStep::Unknown,
+            match host.count(want.on(stored)) {
+                Some(n) => LimitsAsked::Count(n),
+                None => LimitsAsked::Unknown,
             }
-        })
+        };
+        Some(LimitsStep { wanted: want, asked })
+    }
+
+    /// Whether the question says that items of the clipboard history go (G2 2): then it does not also say the history
+    /// is unaffected.
+    fn removes(self) -> bool {
+        matches!(self.asked, LimitsAsked::Count(n) if n > 0)
     }
 
     /// What the confirm step adds to its question.
     fn ask_line(self) -> String {
-        match self {
-            LimitsStep::Apply { count, .. } if count > 0 => pr9::text::remove(count),
-            LimitsStep::Unknown => ft_prefs_core::backup::text::LIMITS_UNKNOWN.to_string(),
+        match self.asked {
+            LimitsAsked::Count(n) if n > 0 => pr9::text::remove(n),
+            LimitsAsked::Unknown => ft_prefs_core::backup::text::LIMITS_UNKNOWN.to_string(),
             _ => String::new(),
         }
     }
 
-    /// After the files: the limits applied through the engine's step, asked again with `ask` when the count moved (at
-    /// most as many times as a page edit asks). The line for the notice when they stayed as stored.
+    /// After the files: the line for the notice when the limits did not become the wanted ones.
     fn apply(self, ask: &mut dyn FnMut(&str) -> bool) -> String {
+        self.apply_with(&mut AppLimits, ask)
+    }
+
+    /// L2: decided here, on the settings in effect now (PR 9's step guards them by their generation): equal to the
+    /// wanted limits, nothing to do; otherwise the count first. Unknown keeps the limits and says so, a raise too
+    /// (L3); zero applies; a positive count the person has not agreed to is asked first. A count that moved is asked
+    /// again only while another attempt remains (G2 3).
+    fn apply_with(self, host: &mut impl LimitsHost, ask: &mut dyn FnMut(&str) -> bool) -> String {
         use ft_prefs_core::backup::text;
-        let (wanted, mut count) = match self {
-            LimitsStep::Same => return String::new(),
-            LimitsStep::Unknown => {
-                log("settings replace: the clipboard limits lower and the count is unknown; kept as stored");
-                return text::LIMITS_UNKNOWN_KEPT.to_string();
-            }
-            LimitsStep::Apply { wanted, count } => (wanted, count),
+        use ft_prefs_core::cliphold::Limits;
+        let mut agreed = match self.asked {
+            LimitsAsked::Count(n) => Some(n),
+            LimitsAsked::Nothing | LimitsAsked::Unknown => None,
         };
-        for _ in 0..4 {
-            let Some(base) = with(|a| a.clip) else { return format!("{}{}", pr9::text::NOT_SAVED, text::LIMITS_KEPT) };
-            match pr9::apply_agreed(wanted.on(base), count) {
+        for _ in 0..LIMITS_ROUNDS {
+            let Some(base) = host.clip() else { return format!("{}{}", pr9::text::NOT_SAVED, text::LIMITS_KEPT) };
+            let new = self.wanted.on(base);
+            if Limits::of(&new) == Limits::of(&base) {
+                return String::new();
+            }
+            let Some(n) = host.count(new) else {
+                log("settings replace: the clipboard limits differ and the count is unknown; kept as stored");
+                return text::LIMITS_UNKNOWN_KEPT.to_string();
+            };
+            if n > 0 && agreed != Some(n) {
+                log(&format!("settings replace: the clipboard limits would remove {n} items; asked"));
+                if !ask(&pr9::text::remove(n)) {
+                    return text::LIMITS_KEPT.to_string();
+                }
+                agreed = Some(n);
+            }
+            match host.apply(new, n) {
                 pr9::Agreed::Applied => {
-                    log(&format!("settings replace: the clipboard limits applied ({count} items removed at most)"));
+                    log(&format!("settings replace: the clipboard limits applied ({n} items removed at most)"));
                     return String::new();
                 }
-                pr9::Agreed::Recount(m) => {
-                    log(&format!("settings replace: the clipboard count moved to {m}; asked again"));
-                    if !ask(&pr9::text::remove(m)) {
-                        return text::LIMITS_KEPT.to_string();
-                    }
-                    count = m;
+                pr9::Agreed::Recount(m) => log(&format!("settings replace: the clipboard count moved to {m}")),
+                // PR 9's own reason: the new limits stayed stored, held (G2 2).
+                pr9::Agreed::NotDone(why) if why == pr9::text::WAITING => {
+                    log("settings replace: the clipboard limits stored and held");
+                    return why.to_string();
                 }
                 pr9::Agreed::NotDone(why) => {
                     log(&format!("settings replace: the clipboard limits not applied: {why}"));
@@ -1839,7 +1906,11 @@ fn replace_settings(
     };
     let done = with(|a| a.store.replace(Replacement { values, user, autostart: intent, expect }, &mut apply));
     let result = match done {
-        Some(Ok(c)) => c,
+        Some(Ok(c)) => {
+            // L4: this flow wrote the record; it closes it after its result is reported ([`with_notices_held`]).
+            FLOW.with(|f| f.set(Flow { wrote: true, ..f.get() }));
+            c
+        }
         Some(Err(e)) => {
             log(&format!("settings replace: {e:?}"));
             return Err(match e {
@@ -1881,6 +1952,61 @@ pub enum BackupAsk {
     Restore,
 }
 
+/// One backup flow's state (fix round 3, L1 and L4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Flow {
+    /// A flow is open, from its first dialog to its last result.
+    open: bool,
+    /// The open flow's journal finished: the record is this flow's to close.
+    wrote: bool,
+    /// A record an earlier flow of this run left: what it saved was not confirmed on disk then.
+    left_open: bool,
+}
+
+thread_local! {
+    static FLOW: Cell<Flow> = const { Cell::new(Flow { open: false, wrote: false, left_open: false }) };
+}
+
+/// The open flow (L4); dropping it ends it.
+struct FlowOpen;
+
+impl FlowOpen {
+    /// `None` while another flow is open: the caller does nothing, no dialog and no text.
+    fn begin() -> Option<FlowOpen> {
+        let f = FLOW.with(|c| c.get());
+        if f.open {
+            log("backup: another backup flow is open; this one does not start");
+            return None;
+        }
+        FLOW.with(|c| c.set(Flow { open: true, wrote: false, ..f }));
+        Some(FlowOpen)
+    }
+}
+
+impl Drop for FlowOpen {
+    fn drop(&mut self) {
+        FLOW.with(|c| c.set(Flow { open: false, wrote: false, ..c.get() }));
+    }
+}
+
+/// L1: a record an earlier flow of this run left open is closed once what that flow saved is on disk (the store's
+/// flush asked again, at the start of the next flow; no timer). While it still is not, an import or a restore
+/// (`replaces`) is refused as after an earlier run that is not finished; an export goes on.
+fn earlier_record(replaces: bool) -> Result<(), String> {
+    if !FLOW.with(|c| c.get().left_open) {
+        return Ok(());
+    }
+    if with(|a| a.store.close_journal_on_disk(FLUSH_WITHIN)).unwrap_or(false) {
+        log("backup: what an earlier flow saved is on disk now; its record is closed");
+        FLOW.with(|c| c.set(Flow { left_open: false, ..c.get() }));
+        return Ok(());
+    }
+    if replaces {
+        return Err(ft_prefs_core::backup::text::PENDING.to_string());
+    }
+    Ok(())
+}
+
 /// Runs one backup flow with the notices held (G2-2): whatever is announced meanwhile (a hotkey that is unavailable,
 /// a file kept under another name) is joined with the flow's own line and placed once. The answer is the line;
 /// empty when the user cancelled.
@@ -1895,17 +2021,32 @@ fn with_notices_held(flow: impl FnOnce() -> Result<String, String>) -> Result<St
     } else if !line.is_empty() {
         show_notice(line);
     }
-    // J5: what became of the startup entry is placed in the notice; only now does a finished journal go.
-    with(|a| a.store.close_journal());
+    // J5, L1, L4: what became of the startup entry is placed in the notice; only now does the journal this flow
+    // finished go, and only once what the flow saved (the clipboard limits among it) is on disk. Not confirmed, it
+    // stays: the next flow asks again ([`earlier_record`]), and a start before then says the limits may not have been
+    // applied. A flow that wrote no record (a refusal, an export, a cancellation) closes nothing.
+    if FLOW.with(|c| c.get().wrote) {
+        let closed = with(|a| a.store.close_journal_on_disk(FLUSH_WITHIN)).unwrap_or(false);
+        FLOW.with(|c| c.set(Flow { wrote: false, left_open: !closed, ..c.get() }));
+    }
     r
 }
 
 /// A button of the 数据 page: the dialog for the file over `owner`, the confirm step through `confirm` (title, question,
-/// confirming button; default 取消), then the flow. The answer is the line for the page and the notice; `None` when
-/// the user cancelled.
-pub fn backup_ui(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> bool) -> Option<String> {
+/// confirming button; default 取消), then the flow. The answer is the line for the page and the notice; nothing at all
+/// while another flow is open (L4).
+pub fn backup_ui(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> bool) -> settings::more::BackupLine {
+    let Some(_open) = FlowOpen::begin() else { return settings::more::BackupLine::Busy };
+    settings::more::BackupLine::Done(backup_ui_open(ask, owner, confirm))
+}
+
+fn backup_ui_open(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> bool) -> Option<String> {
     use ft_prefs_core::backup::text;
     let dir = with(|a| a.store.dir().to_path_buf())?;
+    if let Err(t) = earlier_record(ask != BackupAsk::Export) {
+        let _ = with_notices_held(|| Err(t.clone()));
+        return Some(t);
+    }
     let confirm = |title: &'static str, ok: &'static str| move |q: &str| confirm(title, q, ok);
     let path = match ask {
         BackupAsk::Export => Some(crate::backup_dialogs::save_path(owner, &dir)?),
@@ -1932,10 +2073,13 @@ fn command_name(key: &ft_launcher_core::catalog::EntryKey) -> String {
 }
 
 /// Test builds only: [`WM_TEST_BACKUP`]. The low byte is the flow (1 export, 2 import, 3 restore); bit 8 answers the
-/// confirm step with 取消 instead of the confirming button. An import changes the current directory to the backup's
-/// folder first, as the system's Open dialog may (finding 6).
+/// confirm step with 取消 instead of the confirming button; 5 answers that another flow is open and nothing was done
+/// (L4). An import changes the current directory to the backup's folder first, as the system's Open dialog may
+/// (finding 6).
 #[cfg(feature = "desktop-tests")]
 fn test_backup(wp: usize) -> isize {
+    // L4: another flow open, nothing at all; no result file is written.
+    let Some(_open) = FlowOpen::begin() else { return 5 };
     let Some(dir) = with(|a| a.store.dir().to_path_buf()) else { return 0 };
     let path = std::fs::read_to_string(dir.join(crate::backup_dialogs::PATH_FILE)).map(|p| std::path::PathBuf::from(p.trim())).unwrap_or_else(|_| dir.join("backup.json"));
     let answer = wp & 0x100 == 0;
@@ -1944,18 +2088,21 @@ fn test_backup(wp: usize) -> isize {
         *asked.borrow_mut() = q.to_string();
         answer
     };
-    let r = match wp & 0xFF {
-        1 => with_notices_held(|| export_backup(&path, confirm)),
-        2 => {
-            // The change must happen for the test to say anything: one that fails is answered as such.
-            if path.parent().is_none_or(|folder| std::env::set_current_dir(folder).is_err()) {
-                let _ = std::fs::write(dir.join("backup-result.txt"), "no-directory-change		");
-                return 4;
+    let r = match earlier_record(matches!(wp & 0xFF, 2 | 3)) {
+        Err(t) => with_notices_held(|| Err(t)),
+        Ok(()) => match wp & 0xFF {
+            1 => with_notices_held(|| export_backup(&path, confirm)),
+            2 => {
+                // The change must happen for the test to say anything: one that fails is answered as such.
+                if path.parent().is_none_or(|folder| std::env::set_current_dir(folder).is_err()) {
+                    let _ = std::fs::write(dir.join("backup-result.txt"), "no-directory-change		");
+                    return 4;
+                }
+                with_notices_held(|| import_backup(&path, confirm))
             }
-            with_notices_held(|| import_backup(&path, confirm))
-        }
-        3 => with_notices_held(|| restore_defaults(confirm)),
-        _ => return 0,
+            3 => with_notices_held(|| restore_defaults(confirm)),
+            _ => return 0,
+        },
     };
     let (code, word, text) = match &r {
         Ok(t) => (1, "ok", t.as_str()),
@@ -1992,7 +2139,8 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
         .map_err(|e| refused(ImportError::Unread(e.to_string())))?;
     let b = backup::decode(&bytes).map_err(refused)?;
     let Some(limits) = LimitsStep::of(&b.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
-    if !confirm(&format!("{}{}", backup::text::IMPORT_ASK, limits.ask_line())) {
+    let base = if limits.removes() { backup::text::IMPORT_ASK_REMOVING } else { backup::text::IMPORT_ASK };
+    if !confirm(&format!("{base}{}", limits.ask_line())) {
         return Err(String::new());
     }
     let Some(live) = with(|a| a.session.user().clone()) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
@@ -2019,7 +2167,8 @@ fn restore_defaults(mut confirm: impl FnMut(&str) -> bool) -> Result<String, Str
     let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let defaults = backup::restore_defaults(&actions, &prefs, settings::hotkeys::default_of(HotkeySlot::Summon), settings::hotkeys::default_of(HotkeySlot::History));
     let Some(limits) = LimitsStep::of(&defaults.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
-    if !confirm(&format!("{}{}", backup::text::RESTORE_ASK, limits.ask_line())) {
+    let base = if limits.removes() { backup::text::RESTORE_ASK_REMOVING } else { backup::text::RESTORE_ASK };
+    if !confirm(&format!("{base}{}", limits.ask_line())) {
         return Err(String::new());
     }
     for attempt in 0..2 {
@@ -6556,6 +6705,42 @@ fn show_notice(text: &str) {
     place_notice(text);
 }
 
+thread_local! {
+    /// PR 10's L5 (fix round 3): the start's report as it was placed (the startup-entry warning, kept files, the
+    /// clipboard limits), or that report with a hold reminder after it; `None` when the start told nothing.
+    static START_NOTICE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// PR 9's hold reminder (`cliphold`'s tell). While the start's report is still the notice on screen, the reminder goes
+/// after it, so what the start had to tell is not replaced; otherwise it shows as any notice.
+pub(crate) fn show_reminder(text: &str) {
+    let start = START_NOTICE.with(|s| s.borrow().clone());
+    let h = handles();
+    // SAFETY: a plain query on our notice window.
+    let shown = unsafe { IsWindowVisible(h.notice).as_bool() };
+    let current = with(|a| a.notice.clone()).unwrap_or_default();
+    match joined_notice(start.as_deref(), &current, shown, text) {
+        Some(joined) => {
+            START_NOTICE.with(|s| *s.borrow_mut() = Some(joined.clone()));
+            // The start's notice keeps its click (a hotkey notice opens 快捷键).
+            let linked = with(|a| a.notice_entry).unwrap_or(false);
+            log(&format!("notice: {joined}"));
+            place_entry(&joined, linked);
+        }
+        None => show_notice(text),
+    }
+}
+
+/// L5's rule: the notice to place for `reminder` when the start placed `start` and `current` is the notice now
+/// (`shown`: on screen). `None`: the reminder alone. A reminder the joined text already ends with is not added again.
+fn joined_notice(start: Option<&str>, current: &str, shown: bool, reminder: &str) -> Option<String> {
+    let start = start.filter(|s| shown && *s == current)?;
+    if start.ends_with(reminder) {
+        return Some(start.to_string());
+    }
+    Some(format!("{start}{reminder}"))
+}
+
 /// Shows a notice without logging it.
 fn place_notice(text: &str) {
     place_entry(text, false);
@@ -7032,6 +7217,173 @@ fn write_test_state() {}
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// Fix round 3: the app as the limits step sees it. `clips` are the settings in effect at each read (the last
+    /// one stays); `counts` the engine's counts at each lookup (`None`: no engine, or the lookup failed; the last
+    /// one stays); `answers` PR 9's step's answers in turn. Every question, count lookup and step is recorded.
+    struct FakeLimits {
+        clips: Vec<ClipSettings>,
+        counts: Vec<Option<usize>>,
+        answers: Vec<pr9::Agreed>,
+        applied: Vec<(ClipSettings, usize)>,
+    }
+
+    impl FakeLimits {
+        fn new(clips: Vec<ClipSettings>, counts: Vec<Option<usize>>, answers: Vec<pr9::Agreed>) -> FakeLimits {
+            FakeLimits { clips, counts, answers, applied: Vec::new() }
+        }
+    }
+
+    impl LimitsHost for FakeLimits {
+        fn clip(&mut self) -> Option<ClipSettings> {
+            let c = self.clips[0];
+            if self.clips.len() > 1 {
+                self.clips.remove(0);
+            }
+            Some(c)
+        }
+        fn count(&mut self, _new: ClipSettings) -> Option<usize> {
+            let n = self.counts[0];
+            if self.counts.len() > 1 {
+                self.counts.remove(0);
+            }
+            n
+        }
+        fn apply(&mut self, new: ClipSettings, count: usize) -> pr9::Agreed {
+            self.applied.push((new, count));
+            if self.answers.is_empty() {
+                return pr9::Agreed::Applied;
+            }
+            self.answers.remove(0)
+        }
+    }
+
+    fn items(n: u32) -> ClipSettings {
+        ClipSettings { max_items: n, ..ClipSettings::default() }
+    }
+
+    /// Runs the step decided at the question (`at_question`, against the first read) and then at the limits step;
+    /// the questions asked after the files, answered with `yes`, and the result line.
+    fn run(wanted: ClipSettings, host: &mut FakeLimits, yes: bool) -> (LimitsStep, Vec<String>, String) {
+        let step = LimitsStep::with_host(&wanted, host).unwrap();
+        let mut asked = Vec::new();
+        let line = step.apply_with(host, &mut |q: &str| {
+            asked.push(q.to_string());
+            yes
+        });
+        (step, asked, line)
+    }
+
+    /// L2: the backup and the app both at 100 when the question is asked, so it says nothing of the limits; 200 is
+    /// accepted from outside while it is open. At the limits step 100 differs from 200: the count step runs (here 50
+    /// go, asked, agreed) and 100 is applied through PR 9's step; declined, the result says the limits were kept.
+    #[test]
+    fn l2_the_limits_are_decided_at_the_step_on_the_settings_then() {
+        for yes in [true, false] {
+            let mut host = FakeLimits::new(vec![items(100), items(200)], vec![Some(50)], Vec::new());
+            let (step, asked, line) = run(items(100), &mut host, yes);
+            assert_eq!(step.asked, LimitsAsked::Nothing, "equal at the question");
+            assert_eq!(asked, vec![pr9::text::remove(50)], "yes {yes}");
+            if yes {
+                assert_eq!(host.applied, vec![(items(100), 50)]);
+                assert_eq!(line, "");
+            } else {
+                assert!(host.applied.is_empty());
+                assert_eq!(line, ft_prefs_core::backup::text::LIMITS_KEPT);
+            }
+        }
+        // Equal at the step: nothing to do.
+        let mut host = FakeLimits::new(vec![items(100)], vec![Some(0)], Vec::new());
+        let (_, asked, line) = run(items(100), &mut host, true);
+        assert!(asked.is_empty() && host.applied.is_empty() && line.is_empty());
+    }
+
+    /// L3: no engine (the count cannot be had) and a raise: the question carries the unknown-count line, the step
+    /// keeps the limits and says so, and PR 9's step is never called. A raise under a hold, where the engine still
+    /// runs on a higher record, counts what it removes: positive, it is asked like a lowering.
+    #[test]
+    fn l3_an_unknown_count_keeps_the_limits_also_for_a_raise() {
+        use ft_prefs_core::backup::text;
+        let mut host = FakeLimits::new(vec![items(100)], vec![None], Vec::new());
+        let (step, asked, line) = run(items(200), &mut host, true);
+        assert_eq!(step.asked, LimitsAsked::Unknown);
+        assert_eq!(step.ask_line(), text::LIMITS_UNKNOWN);
+        assert!(!step.removes());
+        assert!(asked.is_empty() && host.applied.is_empty());
+        assert_eq!(line, text::LIMITS_UNKNOWN_KEPT);
+        // Known at the question, unknown at the step: kept and told as well.
+        let mut host = FakeLimits::new(vec![items(100)], vec![Some(0), None], Vec::new());
+        let (_, _, line) = run(items(200), &mut host, true);
+        assert!(host.applied.is_empty());
+        assert_eq!(line, text::LIMITS_UNKNOWN_KEPT);
+        // A raise under a hold: 30 would go; the question says so, agreed at the question, applied with 30.
+        let mut host = FakeLimits::new(vec![items(100)], vec![Some(30)], Vec::new());
+        let (step, asked, line) = run(items(200), &mut host, true);
+        assert_eq!(step.asked, LimitsAsked::Count(30));
+        assert!(step.removes());
+        assert_eq!(step.ask_line(), pr9::text::remove(30));
+        assert!(asked.is_empty(), "agreed at the question");
+        assert_eq!(host.applied, vec![(items(200), 30)]);
+        assert_eq!(line, "");
+    }
+
+    /// G2 3: a count that keeps moving. Each question after the first answer is followed by an attempt with it;
+    /// when the rounds are used up the step ends with the kept-limits result and asks nothing more.
+    #[test]
+    fn g2_3_the_recount_asks_only_while_an_attempt_remains() {
+        use ft_prefs_core::backup::text;
+        let moved = |m| pr9::Agreed::Recount(m);
+        let mut host = FakeLimits::new(vec![items(100)], vec![Some(5), Some(6), Some(7), Some(8)], vec![moved(6), moved(7), moved(8), moved(9)]);
+        let (_, asked, line) = run(items(50), &mut host, true);
+        assert_eq!(host.applied.len(), LIMITS_ROUNDS);
+        assert_eq!(asked, vec![pr9::text::remove(6), pr9::text::remove(7), pr9::text::remove(8)], "each question has its attempt");
+        assert_eq!(line, format!("{}{}", pr9::text::BUSY, text::LIMITS_KEPT));
+    }
+
+    /// G2 2: PR 9's Waiting (the new limits stayed stored, held) is said in PR 9's own words alone; another reason
+    /// comes with the kept-limits line. The question that names a count does not say the clipboard history is
+    /// unaffected.
+    #[test]
+    fn g2_2_the_texts_follow_what_happened() {
+        use ft_prefs_core::backup::text;
+        let mut host = FakeLimits::new(vec![items(100)], vec![Some(5)], vec![pr9::Agreed::NotDone(pr9::text::WAITING)]);
+        let (_, _, line) = run(items(50), &mut host, true);
+        assert_eq!(line, pr9::text::WAITING);
+        let mut host = FakeLimits::new(vec![items(100)], vec![Some(5)], vec![pr9::Agreed::NotDone(pr9::text::BUSY)]);
+        let (_, _, line) = run(items(50), &mut host, true);
+        assert_eq!(line, format!("{}{}", pr9::text::BUSY, text::LIMITS_KEPT));
+        assert!(!text::IMPORT_ASK_REMOVING.contains("剪贴板历史") && text::IMPORT_ASK_REMOVING.ends_with("使用历史不受影响。"));
+        assert!(!text::RESTORE_ASK_REMOVING.contains("剪贴板历史") && text::RESTORE_ASK_REMOVING.ends_with("使用历史不受影响。"));
+    }
+
+    /// L4: while a flow is open no other starts; the open flow's end lets the next one start. A record another flow
+    /// wrote is not this one's: only `wrote`, set by the flow's own journal, closes one.
+    #[test]
+    fn l4_one_backup_flow_at_a_time() {
+        let first = FlowOpen::begin().expect("the first flow starts");
+        assert!(FlowOpen::begin().is_none(), "a second flow during the first does not start");
+        FLOW.with(|c| c.set(Flow { wrote: true, ..c.get() }));
+        assert!(FlowOpen::begin().is_none(), "nor during its recount, its record written");
+        assert!(FLOW.with(|c| c.get().wrote), "the refused flow touched nothing");
+        drop(first);
+        assert_eq!(FLOW.with(|c| c.get()), Flow::default(), "ended");
+        let second = FlowOpen::begin().expect("the next flow starts");
+        assert!(!FLOW.with(|c| c.get().wrote), "it has written nothing yet");
+        drop(second);
+    }
+
+    /// L5: a reminder while the start's report is on screen goes after it, once; when the start told nothing, its
+    /// notice was replaced or hidden, the reminder shows alone.
+    #[test]
+    fn l5_a_reminder_goes_after_the_start_report_on_screen() {
+        let (start, reminder) = ("FinalTools：设置无法读取。", "暂未生效。");
+        assert_eq!(joined_notice(Some(start), start, true, reminder), Some(format!("{start}{reminder}")));
+        let joined = format!("{start}{reminder}");
+        assert_eq!(joined_notice(Some(&joined), &joined, true, reminder), Some(joined.clone()), "not twice");
+        assert_eq!(joined_notice(None, "", true, reminder), None);
+        assert_eq!(joined_notice(Some(start), "已导出备份。", true, reminder), None, "replaced meanwhile");
+        assert_eq!(joined_notice(Some(start), start, false, reminder), None, "no longer on screen");
+    }
 
     /// Finding 1 of review round 2: the 免打扰 hub's own order (`quiet_run` and `quiet_save`) over a real store on a
     /// folder. The list is empty in memory; the store accepts `[a.exe]` from the file (generation advanced, not yet

@@ -1345,3 +1345,34 @@ fn the_backup_buttons_confirm_and_refuse_through_the_page() {
     query(&l, &setup, "restored", |m| form(m, ids::DATA_LINE).starts_with("已恢复默认设置。"));
     close_settings(&l);
 }
+
+/// PR 10's fix round 3, L4: while the import's confirm is open, an import and a restore posted to the 数据 page start
+/// nothing: no other dialog, the page's line as it was. The open flow then ends as answered and closes its own
+/// record.
+#[test]
+fn a_second_backup_flow_does_not_start_while_one_is_open() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr10-one-flow");
+    let path = setup.root.0.join("backup.json");
+    std::fs::write(setup.data.join("backup-path.txt"), path.to_string_lossy().as_bytes()).unwrap();
+    let l = setup.start_test_build();
+    open_page(&l, &setup, "数据");
+    click(&l, ids::EXPORT);
+    let m = query(&l, &setup, "exported", |m| form(m, ids::DATA_LINE).starts_with("已导出备份："));
+    let line = form(&m, ids::DATA_LINE).to_string();
+
+    click(&l, ids::IMPORT);
+    let prompt = wait_dialog(&l, "导入备份");
+    click(&l, ids::IMPORT);
+    click(&l, ids::RESTORE);
+    wait_log(&l, "both clicks refused while the flow is open", |t| t.matches("another backup flow is open").count() >= 2);
+    assert_eq!(front_prompt(&l), prompt, "the first confirm is the only one");
+    let m = query(&l, &setup, "the line as it was", |_| true);
+    assert_eq!(form(&m, ids::DATA_LINE), line);
+    confirm_with(prompt, "导入");
+    wait_closed(&l, "Tab, Enter on 导入备份");
+    query(&l, &setup, "imported", |m| form(m, ids::DATA_LINE).starts_with("已导入备份。"));
+    assert!(!setup.data.join("import.pending").exists(), "the flow closed its own record");
+    close_settings(&l);
+}

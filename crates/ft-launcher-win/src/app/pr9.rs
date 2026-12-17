@@ -285,7 +285,7 @@ impl Host for App {
     }
 
     fn tell(&mut self, n: usize) {
-        super::show_notice(&text::held(n));
+        super::show_reminder(&text::held(n));
     }
 }
 
@@ -435,7 +435,7 @@ pub(super) fn install() {
 }
 
 /// 04's PR 10: a backup button of the 数据 page, its confirms owned by the settings window like the page's own.
-fn backup(b: more::Backup) -> Option<String> {
+fn backup(b: more::Backup) -> more::BackupLine {
     let (owner, _, _) = dialog_parts();
     let ask = match b {
         more::Backup::Export => super::BackupAsk::Export,

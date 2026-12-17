@@ -439,13 +439,15 @@ impl Store {
     /// or a restore whose [`Committed::autostart`] is `Some`, or of [`ReplaceError::Earlier`], and after the start
     /// notice. Only a manifest whose files are all in place goes ([`journal::close`]); none is no error.
     pub fn close_journal(&self) {
-        let f = lock(&self.files);
-        if f.journal == Journal::Pending {
-            return;
-        }
-        if let Err(e) = journal::close(&mut FolderDisk::new(&self.dir)) {
-            log(&format!("import journal: the finished manifest is not removed ({e}); the next start tells about it again"));
-        }
+        close_journal(&self.dir, &self.files);
+    }
+
+    /// PR 10's L1 (fix round 3): the run's journal closed only once everything saved so far is on disk, the clipboard
+    /// limits its last step saved among it: the store's own flush, at most `within`, then [`Self::close_journal`].
+    /// Whether the flush confirmed it. Not confirmed: the manifest stays, and the next start says that the limits
+    /// may not have been applied (`Report::LimitsNotApplied`); a later call can close it once the bytes are there.
+    pub fn close_journal_on_disk(&self, within: Duration) -> bool {
+        close_journal_on_disk(&self.dir, &self.files, &self.shared, within)
     }
 
     /// Replaces groups, and `userdata.json` when given, all or nothing (REQ-434, REQ-435, SAFE-405), through the
@@ -657,6 +659,25 @@ fn keep_name(dir: &Path, name: &str) -> String {
 }
 
 /// [`Store::replace`].
+fn close_journal(dir: &Path, files: &Mutex<Files>) {
+    let f = lock(files);
+    if f.journal == Journal::Pending {
+        return;
+    }
+    if let Err(e) = journal::close(&mut FolderDisk::new(dir)) {
+        log(&format!("import journal: the finished manifest is not removed ({e}); the next start tells about it again"));
+    }
+}
+
+fn close_journal_on_disk(dir: &Path, files: &Mutex<Files>, shared: &Arc<Shared>, within: Duration) -> bool {
+    if !Flusher(shared.clone()).flush(within) {
+        log("import journal: what the run saved is not confirmed on disk yet; its manifest stays");
+        return false;
+    }
+    close_journal(dir, files);
+    true
+}
+
 fn replace(dir: &Path, files_lock: &Mutex<Files>, shared: &Shared, r: Replacement<'_>, set_autostart: &mut dyn FnMut(Intent) -> bool) -> Result<Committed, ReplaceError> {
     let mut f = lock(files_lock);
     if ensure(dir, &mut f, shared) == Journal::Pending {
@@ -3106,6 +3127,86 @@ mod tests {
                 assert!(!dir.join(journal::tmp("clipboard.json")).exists() && !dir.join(journal::MANIFEST).exists());
                 drop(store);
                 let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        /// PR 10's L1 (fix round 3): a store whose four group files hold their defaults, loaded, and a run of the
+        /// journal through it as an import's (its startup entry asked for, so the record stays until it is closed).
+        /// The clipboard limits the journal wrote; the limits step then saves `lowered` through the store, as PR 9's
+        /// save does: queued, not yet written.
+        fn l1_run(tag: &str) -> (Hand, ClipSettings, ClipSettings) {
+            let h = Hand::new(tag);
+            for g in Group::ALL {
+                std::fs::write(h.path(g), Value::default_for(g).encode()).unwrap();
+                let _ = h.load(g);
+            }
+            let wrote = ClipSettings::default();
+            let r = replace(&h.dir, &h.files, &h.shared, Replacement { values: vec![Value::Clipboard(wrote)], user: None, autostart: Some(Intent { on: false }), expect: Vec::new() }, &mut |_| true);
+            assert!(r.is_ok(), "{r:?}");
+            assert!(h.dir.join(journal::MANIFEST).exists(), "the record stays until the run closes it");
+            let lowered = ClipSettings { max_items: 30, ..wrote };
+            h.save(&Value::Clipboard(lowered)).unwrap();
+            (h, wrote, lowered)
+        }
+
+        /// The next start on the folder: whether it says the limits may not have been applied, and the clipboard file.
+        fn l1_start(h: &Hand) -> (bool, Value) {
+            let store = Store::open(&h.dir).unwrap();
+            load_all(&store);
+            let told = store.cutoff().report.iter().any(|(_, r)| *r == Report::LimitsNotApplied);
+            drop(store);
+            (told, h.on_disk(Group::Clipboard))
+        }
+
+        /// L1 (a): the writer is held back (no batch runs) when the run reports its result and asks to close: the flush
+        /// does not confirm and the record stays. A stop there: the next start says the fixed sentence, and the file
+        /// has the limits the journal wrote.
+        #[test]
+        fn l1_a_a_delayed_writer_leaves_the_record_and_the_start_tells() {
+            let (h, wrote, _) = l1_run("l1-a");
+            assert!(!close_journal_on_disk(&h.dir, &h.files, &h.shared, Duration::from_millis(200)));
+            assert!(h.dir.join(journal::MANIFEST).exists(), "not confirmed: the record stays");
+            assert_eq!(l1_start(&h), (true, Value::Clipboard(wrote)));
+        }
+
+        /// L1 (b): the first write of `clipboard.json` is refused (a folder where its temporary file goes) under the
+        /// real writer loop: the record stays open while the save is unconfirmed, the old file stays; once the retry
+        /// can write, the next flow's call closes it and the file holds the limits the run reported.
+        #[test]
+        fn l1_b_a_refused_write_keeps_the_record_until_the_retry_wrote() {
+            let (h, wrote, lowered) = l1_run("l1-b");
+            let blocker = h.path(Group::Clipboard).with_extension("json.tmp");
+            std::fs::create_dir(&blocker).unwrap();
+            let writer = h.spawn_writer();
+            assert!(!close_journal_on_disk(&h.dir, &h.files, &h.shared, Duration::from_millis(300)));
+            assert!(h.dir.join(journal::MANIFEST).exists(), "unconfirmed: the record stays");
+            assert_eq!(h.on_disk(Group::Clipboard), Value::Clipboard(wrote), "the old file");
+            std::fs::remove_dir(&blocker).unwrap();
+            assert!(close_journal_on_disk(&h.dir, &h.files, &h.shared, Duration::from_secs(5)), "the next flow's call, once the retry wrote");
+            assert!(!h.dir.join(journal::MANIFEST).exists());
+            assert_eq!(h.on_disk(Group::Clipboard), Value::Clipboard(lowered));
+            h.stop();
+            writer.join().unwrap();
+        }
+
+        /// L1 (c): a stop before the flush confirms, after it and before the close, and after the close. The next start
+        /// tells exactly when the record is there; when it is gone, the file has the limits the run reported. Never a
+        /// missing record with the old limits.
+        #[test]
+        fn l1_c_at_every_stop_the_start_tells_or_the_limits_are_on_disk() {
+            for stop in 0..3 {
+                let (h, _, lowered) = l1_run("l1-c");
+                if stop >= 1 {
+                    assert!(h.flush().iter().all(|s| *s == Step::Written), "stop {stop}");
+                }
+                if stop >= 2 {
+                    assert!(close_journal_on_disk(&h.dir, &h.files, &h.shared, Duration::from_secs(1)), "stop {stop}");
+                }
+                let record = h.dir.join(journal::MANIFEST).exists();
+                let (told, file) = l1_start(&h);
+                assert_eq!(told, record, "stop {stop}: told exactly when the record is there");
+                assert!(told || file == Value::Clipboard(lowered), "stop {stop}: record {record}, file {file:?}");
+                assert_eq!(record, stop < 2, "stop {stop}");
             }
         }
 

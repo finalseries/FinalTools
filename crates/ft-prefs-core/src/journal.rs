@@ -745,14 +745,16 @@ pub(crate) mod tests {
     }
 
     /// The startup entry, and the warnings that it was not applied, or may not have been; the keep names the last
-    /// start's recovery reported, as a mask over [`KEEPS`]; and the clipboard history: whether PR 9's step stored the
-    /// run's limits, whether it removed items with the confirmed count, and how often a notice said the limits were
-    /// not applied, or may not have been.
+    /// start's recovery reported, as a mask over [`KEEPS`]; and the clipboard history: whether PR 9's step queued its
+    /// save of the run's limits, whether the store's writer put them on disk (`limits_stored`), whether the engine
+    /// removed items with the confirmed count, and how often a notice said the limits were not applied, or may not
+    /// have been.
     #[derive(Clone, Copy, Debug)]
     struct Entry0 {
         state: bool,
         warnings: usize,
         kept_told: u8,
+        queued: bool,
         limits_stored: bool,
         removed: bool,
         limits_told: usize,
@@ -761,7 +763,7 @@ pub(crate) mod tests {
     impl Entry0 {
         /// The entry before the run: the opposite of what the run sets.
         fn new(case: Case) -> Entry0 {
-            Entry0 { state: !case.autostart.is_some_and(|i| i.on), warnings: 0, kept_told: 0, limits_stored: false, removed: false, limits_told: 0 }
+            Entry0 { state: !case.autostart.is_some_and(|i| i.on), warnings: 0, kept_told: 0, queued: false, limits_stored: false, removed: false, limits_told: 0 }
         }
 
         /// The write, then its confirmation (the read back), each a step in `power`, the disk's power: a stop or a
@@ -785,19 +787,32 @@ pub(crate) mod tests {
             true
         }
 
-        /// PR 9's step after the run's files (`apply_agreed`): `clipboard.json` stored with the new limits, then the
-        /// engine's step with the confirmed count, which is the only place items go; each a step in `power`, the store
-        /// writing `disk`. Whether both were done.
-        fn agree(&mut self, power: &MemDisk, disk: &mut MemDisk) -> bool {
+        /// PR 9's step after the run's files (`apply_agreed`), first half: its save of the new limits queued in the
+        /// store, in memory only (a step in `power`).
+        fn queue(&mut self, power: &MemDisk) -> bool {
+            if power.dark() || power.step() != Go::Ok {
+                return false;
+            }
+            self.queued = true;
+            true
+        }
+
+        /// Its second half: the engine told with the confirmed count, the only place items go (a step).
+        fn engine(&mut self, power: &MemDisk) -> bool {
+            if power.dark() || power.step() != Go::Ok {
+                return false;
+            }
+            self.removed = true;
+            true
+        }
+
+        /// The store's writer: the queued limits on disk in `clipboard.json` (a step).
+        fn write(&mut self, power: &MemDisk, disk: &mut MemDisk) -> bool {
             if power.dark() || power.step() != Go::Ok {
                 return false;
             }
             disk.files.insert("clipboard.json".into(), LIMITS.as_bytes().to_vec());
             self.limits_stored = true;
-            if power.dark() || power.step() != Go::Ok {
-                return false;
-            }
-            self.removed = true;
             true
         }
     }
@@ -871,18 +886,53 @@ pub(crate) mod tests {
         assert!(!disk.files.contains_key(MANIFEST), "({case:?}, {what}): a working start leaves no manifest");
     }
 
-    /// The run, as the store and the app run it: the entry set as two steps in the disk's power, then the run's
-    /// notice (a step) and the manifest closed once it was placed.
+    /// Where the store's writer puts the limits PR 9's step saved on disk, against the run's later steps. It runs on
+    /// its own thread, so anywhere from right after the save was queued to the flush the run waits on before it
+    /// closes its record (fix round 3, L1).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WriteBefore {
+        Engine,
+        Notice,
+        Close,
+    }
+
+    const WRITERS: [WriteBefore; 3] = [WriteBefore::Engine, WriteBefore::Notice, WriteBefore::Close];
+
+    /// The run, as the store and the app run it: the entry set as two steps in the disk's power, then PR 9's step for
+    /// the limits, the run's notice (a step), and the manifest closed once it was placed.
     fn run_case(disk: &mut MemDisk, case: Case, entry: &mut Entry0) -> Result<Committed, NotRun> {
+        run_with(disk, case, entry, WriteBefore::Close)
+    }
+
+    /// [`run_case`] with the writer's write where `writer` puts it. The order PR 9's step and the app keep: the save
+    /// queued, the engine told, the write on disk, the record closed; the run closes it only once the flush confirmed
+    /// the write (L1), so a stop before that leaves the record for the next start.
+    fn run_with(disk: &mut MemDisk, case: Case, entry: &mut Entry0, writer: WriteBefore) -> Result<Committed, NotRun> {
         let power = disk.clone();
         let r = run(disk, &case.plan(), &mut |i| entry.set(&power, i));
         if let Ok(Committed { finished: true, autostart, .. }) = &r {
-            // After the files: PR 9's step for the limits, then the run's notice, then the manifest closed.
-            let agreed = case.limits && entry.agree(&power, disk);
+            let write = |at: WriteBefore, entry: &mut Entry0, disk: &mut MemDisk| !case.limits || writer != at || entry.write(&power, disk);
+            if case.limits && !entry.queue(&power) {
+                return r;
+            }
+            if !write(WriteBefore::Engine, entry, disk) {
+                return r;
+            }
+            if case.limits && !entry.engine(&power) {
+                return r;
+            }
+            if !write(WriteBefore::Notice, entry, disk) {
+                return r;
+            }
             if let Some(applied) = autostart {
-                if entry.notice(&power, !applied, case.limits && !agreed) {
-                    let _ = close(disk);
+                // The limits are applied once the engine was told: the run's notice says nothing of them.
+                if !entry.notice(&power, !applied, false) {
+                    return r;
                 }
+                if !write(WriteBefore::Close, entry, disk) {
+                    return r;
+                }
+                let _ = close(disk);
             }
         }
         r
@@ -904,19 +954,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// The clipboard limits (04's integration with PR 9, condition 1): `clipboard.json` holds the limits from before
-    /// the run, or those PR 9's step stored, never the run's new limits written by the journal; items go only through
-    /// that step, after it stored them; and a run whose files are new without its limits applied told so.
+    /// The clipboard limits (04's integration with PR 9, condition 1, fix round 3 L1): `clipboard.json` holds the
+    /// limits from before the run, or those PR 9's step saved, never the run's new limits written by the journal;
+    /// items go and the limits reach the disk only through that step, after its save was queued; and a run whose
+    /// files are new without its limits both on disk and in force told so.
     fn limits_property(case: Case, files: &str, entry: &Entry0, what: &str) {
-        assert!(!entry.removed || entry.limits_stored, "({case:?}, {what}): items go only after the limits were stored by the step");
+        assert!(!(entry.removed || entry.limits_stored) || entry.queued, "({case:?}, {what}): only through PR 9's step, after its save");
         if !case.limits {
-            assert!(!entry.limits_stored && !entry.removed, "({case:?}, {what}): nothing of the clipboard's without new limits");
+            assert!(!entry.queued && !entry.limits_stored && !entry.removed, "({case:?}, {what}): nothing of the clipboard's without new limits");
             return;
         }
         if files == "old" {
-            assert!(!entry.limits_stored && !entry.removed, "({case:?}, {what}): no limit without the files");
+            assert!(!entry.queued && !entry.limits_stored && !entry.removed, "({case:?}, {what}): no limit without the files");
         } else {
-            assert!(entry.removed || entry.limits_told > 0, "({case:?}, {what}): limits not applied are told");
+            assert!((entry.removed && entry.limits_stored) || entry.limits_told > 0, "({case:?}, {what}): limits not on disk and in force are told");
         }
     }
 
@@ -1014,39 +1065,59 @@ pub(crate) mod tests {
         }
     }
 
-    /// Condition 1 of the integration with PR 9, counted: every run that changes the clipboard limits, stopped after
-    /// each of its steps (half writes or not), then a working start. Each ends old (nothing of the limits), new with
-    /// the limits applied by PR 9's step, or new with the limits kept as stored and told; `limits_property` holds after
-    /// each, and the journal never writes over limits that step stored (`restart`). Prints the three counts.
+    /// Condition 1 of the integration with PR 9 and fix round 3's L1, counted: every run that changes the clipboard
+    /// limits, with the store's writer at each of its places, stopped after each of its steps (half writes or not),
+    /// then a working start. Each stop falls in one class, each with its exact `clipboard.json` and its exact warnings
+    /// (the startup sentence and the limits sentence, from the start: the run's own notice says nothing of applied
+    /// limits). A class L1 forbids, the record gone with the limits not on disk, fails. Prints each class's count.
     #[test]
     fn the_clipboard_limits_at_every_stop() {
-        let (mut old, mut applied, mut told, mut schedules) = (0, 0, 0, 0);
+        const CLASSES: [&str; 6] = [
+            "old",
+            "new, the limits as stored, told",
+            "new limits stored, not yet in force, told",
+            "items removed, the limits back at the old values, told (known limit)",
+            "new limits stored and in force, told",
+            "new limits stored and in force",
+        ];
+        let mut counts = [0usize; 6];
+        let mut schedules = 0;
         for case in cases().into_iter().filter(|c| c.limits) {
-            for tear in [false, true] {
-                for after in 1..=steps(case).0 + 1 {
-                    let mut disk = MemDisk::new(case.before(), Fault::Cut { after, tear });
-                    let mut entry = Entry0::new(case);
-                    let _ = run_case(&mut disk, case, &mut entry);
-                    let what = format!("cut after {after}, tear {tear}");
-                    let mut next = MemDisk::working(disk.files.clone());
-                    restart(&mut next, &mut entry, case, &what);
-                    let state = case.j1_whole(&next.files, &what);
-                    limits_property(case, state, &entry, &what);
-                    schedules += 1;
-                    match (state, entry.removed) {
-                        ("old", _) => old += 1,
-                        (_, true) => applied += 1,
-                        _ => {
-                            assert!(entry.limits_told > 0, "({case:?}, {what}): kept limits are told");
-                            told += 1;
-                        }
+            for writer in WRITERS {
+                for tear in [false, true] {
+                    for after in 1..=steps(case).0 + 1 {
+                        let mut disk = MemDisk::new(case.before(), Fault::Cut { after, tear });
+                        let mut entry = Entry0::new(case);
+                        let _ = run_with(&mut disk, case, &mut entry, writer);
+                        let what = format!("{writer:?}, cut after {after}, tear {tear}");
+                        let record = disk.files.contains_key(MANIFEST);
+                        let mut next = MemDisk::working(disk.files.clone());
+                        restart(&mut next, &mut entry, case, &what);
+                        let state = case.j1_whole(&next.files, &what);
+                        limits_property(case, state, &entry, &what);
+                        let class = match (state, record, entry.limits_stored, entry.removed) {
+                            ("old", false, false, false) => 0,
+                            ("new", true, false, false) => 1,
+                            ("new", true, true, false) => 2,
+                            ("new", true, false, true) => 3,
+                            ("new", true, true, true) => 4,
+                            ("new", false, true, true) => 5,
+                            other => panic!("({case:?}, {what}): a stop no class allows (state, record, on disk, removed) {other:?}"),
+                        };
+                        let file = if entry.limits_stored { case.after_limits() } else if state == "new" { case.after() } else { case.before() };
+                        assert_eq!(next.files, file, "({case:?}, {what}): {}: the files", CLASSES[class]);
+                        let told = usize::from(record);
+                        assert_eq!((entry.warnings, entry.limits_told), (told, told), "({case:?}, {what}): {}: the warnings", CLASSES[class]);
+                        counts[class] += 1;
+                        schedules += 1;
                     }
                 }
             }
         }
-        eprintln!("clipboard limits: {schedules} stopped runs: {old} old, {applied} new with the limits applied, {told} new with the limits kept and told");
-        assert_eq!(old + applied + told, schedules);
-        assert!(old > 0 && applied > 0 && told > 0, "each outcome is reached");
+        let line: Vec<String> = CLASSES.iter().zip(counts).map(|(c, n)| format!("{n} {c}")).collect();
+        eprintln!("clipboard limits: {schedules} stopped runs: {}", line.join("; "));
+        assert_eq!(counts.iter().sum::<usize>(), schedules);
+        assert!(counts.iter().all(|n| *n > 0), "each class is reached: {counts:?}");
     }
 
     /// J1: a failure before the commit, once or from then on, leaves every original file as it was and nothing of

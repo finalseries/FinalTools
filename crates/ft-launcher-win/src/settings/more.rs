@@ -189,6 +189,15 @@ pub enum Backup {
     Restore,
 }
 
+/// What a backup button's flow answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackupLine {
+    /// Another backup flow is open: nothing was done, and the page shows nothing new (fix round 3, L4).
+    Busy,
+    /// The flow ran: the line to show, `None` when the person cancelled.
+    Done(Option<String>),
+}
+
 /// What the pages need from the app; installed once, before the message loop.
 #[derive(Clone, Copy)]
 pub struct MoreHooks {
@@ -204,8 +213,9 @@ pub struct MoreHooks {
     /// 详细日志; the line to show when it was not saved.
     pub verbose: fn(bool) -> Option<String>,
     pub open: fn(Folder) -> String,
-    /// 04's PR 10: the file dialog, the confirm (default 取消) and the flow; the line to show, `None` when cancelled.
-    pub backup: fn(Backup) -> Option<String>,
+    /// 04's PR 10: the file dialog, the confirm (default 取消) and the flow; the line to show, `None` when cancelled;
+    /// nothing while another flow is open.
+    pub backup: fn(Backup) -> BackupLine,
     pub copy_diagnostics: fn() -> String,
     pub about: fn() -> AboutNow,
 }
@@ -884,12 +894,14 @@ pub fn command(id: u16, code: u32) -> bool {
                     ids::IMPORT => Backup::Import,
                     _ => Backup::Restore,
                 };
-                let line = (h.backup)(what);
-                // REQ-431: the readouts again, the command data among them.
-                let now = (h.data_current)();
-                let _ = with_live(|l| l.shown = Shown::Data(now));
-                show_all();
-                say(ids::DATA_LINE, line.as_deref().unwrap_or(""));
+                // L4: a click while another flow is open does nothing.
+                if let BackupLine::Done(line) = (h.backup)(what) {
+                    // REQ-431: the readouts again, the command data among them.
+                    let now = (h.data_current)();
+                    let _ = with_live(|l| l.shown = Shown::Data(now));
+                    show_all();
+                    say(ids::DATA_LINE, line.as_deref().unwrap_or(""));
+                }
             }
             ids::CLEAR_USAGE | ids::CLEAR_CLIPBOARD | ids::CLEAR_LOG if clicked => {
                 let what = match id {
