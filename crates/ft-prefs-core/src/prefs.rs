@@ -358,6 +358,21 @@ impl DisabledEntries {
     pub fn iter(&self) -> impl Iterator<Item = &EntryKey> {
         self.0.iter()
     }
+
+    /// The set with `key` disabled or enabled (REQ-425); a key that names an action is refused, as [`Self::new`]
+    /// refuses it.
+    pub fn set(&self, key: &EntryKey, disabled: bool) -> Result<DisabledEntries, NotAnEntry> {
+        if key.as_str().starts_with(ACTION_PREFIX) {
+            return Err(NotAnEntry { index: 0 });
+        }
+        let mut set = self.0.clone();
+        if disabled {
+            set.insert(key.clone());
+        } else {
+            set.remove(key);
+        }
+        Ok(DisabledEntries(set))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -623,6 +638,15 @@ pub(crate) mod tests {
         // Disabled entries.
         assert_eq!(decode(&with_data(r#"{ "disabled_entries": ["lnk|a", "action|lock"] }"#)), Err(Refused::Invalid(Field::DisabledEntry { index: 1 })));
         assert_eq!(DisabledEntries::new([EntryKey::new("action|settings")]), Err(NotAnEntry { index: 0 }));
+    }
+
+    /// REQ-425: the page's setter adds and removes an entry and refuses an action's key, 设置's too.
+    #[test]
+    fn disabled_entries_set_takes_entries_only() {
+        let set = DisabledEntries::default().set(&EntryKey::new("lnk|a"), true).unwrap();
+        assert!(set.contains(&EntryKey::new("lnk|a")));
+        assert_eq!(set.set(&EntryKey::new("lnk|a"), false), Ok(DisabledEntries::default()));
+        assert_eq!(set.set(&EntryKey::new("action|settings"), true), Err(NotAnEntry { index: 0 }), "设置 can never be in the set");
     }
 
     /// The format of spec 2.9's file as this build writes it: the wrapper, the names, and a hotkey in 01's form.

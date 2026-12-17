@@ -16,6 +16,8 @@
 //! - [`palette`]: the colours drawn for a theme mode, an accent and the system (REQ-412, REQ-413), and the contrast
 //!   arithmetic.
 //! - [`startup`]: 开机启动 (REQ-410): the Run value's text, the approval states and the test builds' fake entry.
+//! - [`commands`]: the 指令 page's model (REQ-424 to REQ-427); [`bulk`]: its confirm rows, 移除全部失效项's check before it
+//!   removes anything and the user items' revision rule; [`wrap`]: lines for a label that cuts what it cannot break.
 //!
 //! A type that holds an ft-common [`Hotkey`](ft_common::summon::Hotkey) derives at most `Clone, Copy, Debug,
 //! PartialEq, Eq`, the derives `Hotkey` itself has:
@@ -31,6 +33,8 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod bulk;
+pub mod commands;
 pub mod dnd;
 pub mod fields;
 pub mod groups;
@@ -43,3 +47,4 @@ pub mod prefs;
 pub mod recorder;
 pub mod startup;
 pub mod table;
+pub mod wrap;

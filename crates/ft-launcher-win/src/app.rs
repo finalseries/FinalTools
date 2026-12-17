@@ -579,7 +579,9 @@ pub fn run(opts: Options) -> i32 {
     let monitors = enumerate_monitors();
     let tap = Arc::new(Tap::default());
     tap.want(action_settings.bring_in.limit());
-    let session = Session::with_actions(settings.clone(), user, monitors.infos.clone(), action_settings);
+    let mut session = Session::with_actions(settings.clone(), user, monitors.infos.clone(), action_settings);
+    // 04's 停用的条目 (REQ-425): the session leaves them out from its first showing.
+    let _ = session.handle(0, Event::DisabledEntries(disabled_set(&prefs)));
     // Both registered here, before the window is named (S-01); what came of it is announced once the app exists.
     let table = HotkeyTable::start(settings.hotkey, clip_settings.hotkey, &mut crate::hotkeys::System { hwnd: h.hwnd });
     let history = HistoryMode::new(history_session(&settings, &clip_settings, &monitors, None), None);
@@ -718,6 +720,7 @@ pub fn run(opts: Options) -> i32 {
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
     settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
+    settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply, live: commands_live });
     // PR 6: the 免打扰 page (REQ-420 to REQ-422); its menu's candidates come from the windows open now.
     settings::install_quiet(settings::QuietHooks { current: quiet_current, apply: quiet_apply, candidates: crate::guard::candidates });
     tray::install(h.hwnd, WM_TRAY);
@@ -933,7 +936,14 @@ fn drain_mailboxes_held() {
 /// 04's settings, from `preferences.json`, applied without a restart: the tray icon follows 托盘图标, and the 常规 page
 /// shows the values as they stand (REQ-406).
 fn apply_prefs(p: Prefs) {
+    let disabled = disabled_set(&p);
     with(|a| a.prefs = p);
+    // 04's REQ-425: the disabled entries as the file now holds them.
+    if with(|a| *a.session.disabled_entries() != disabled).unwrap_or(false) {
+        dispatch(Event::DisabledEntries(disabled));
+    }
+    // The bound command hotkeys show on the 指令 page.
+    settings::commands_changed();
     tray_sync();
     if let Some(now) = general_current() {
         settings::general_changed(&now);
@@ -945,6 +955,11 @@ fn apply_prefs(p: Prefs) {
     guard_evaluate("preferences changed");
     refresh_palette();
     write_test_state();
+}
+
+/// 04's 停用的条目 as the session takes them.
+fn disabled_set(p: &Prefs) -> std::collections::BTreeSet<EntryKey> {
+    p.disabled_entries.iter().cloned().collect()
 }
 
 /// What the 外观 page shows: the two settings, the shade the theme mode gives on the system as it is, and high
@@ -1049,6 +1064,259 @@ fn appearance_apply(edit: settings::AppearanceEdit, base: settings::appearance::
         }
     }
     AppearanceDone::Stale(fallback())
+}
+
+// ------------------------------------------------------------------------------------------ 04's 指令 page
+
+/// What the 指令 page shows (REQ-424, REQ-427): every command from 01's session (its entries, disabled ones included,
+/// its user data and 03's settings as it runs them) and 04's preferences, and every alias with its entry.
+fn commands_current() -> Option<settings::CommandsNow> {
+    with(|a| {
+        let name = |hk: ft_common::summon::Hotkey| crate::hotkeys::text(hk);
+        let inputs = ft_prefs_core::commands::Inputs {
+            entries: a.session.entries(),
+            user: a.session.user(),
+            actions: a.session.action_settings(),
+            prefs: &a.prefs,
+            runs: ft_launcher_core::session::runs,
+            hotkey_name: &name,
+        };
+        settings::CommandsNow {
+            rows: ft_prefs_core::commands::rows(&inputs),
+            aliases: ft_prefs_core::commands::alias_rows(a.session.entries(), a.session.user(), a.session.catalog().all_scanned()),
+        }
+    })
+}
+
+thread_local! {
+    /// The revision of the user items and of what belongs to them, for the 指令 page's confirm rows and its check
+    /// before 全部移除: advanced by [`dispatch`] in the same step as every change (`ft_prefs_core::bulk::advances`).
+    static USER_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The user items now, for the 指令 page: the revision, and each item's key, path and 已失效 mark, read live.
+fn commands_live() -> Option<settings::UserItemsNow> {
+    with(|a| {
+        let items = a
+            .session
+            .user()
+            .user_items
+            .iter()
+            .map(|u| {
+                let key = EntryKey::for_user_item(&u.path);
+                let broken = a.session.entries().get(&key).is_some_and(|i| i.entry.broken);
+                (key, u.path.clone(), broken)
+            })
+            .collect();
+        (USER_REVISION.with(|r| r.get()), items)
+    })
+}
+
+/// Whether `event`, about to go to the session, is a check that changes a user item's 已失效 mark.
+fn changes_marks(a: &App, event: &Event) -> bool {
+    match event {
+        Event::UserItemsChecked(list) => ft_prefs_core::bulk::marks_change(list, |k| a.session.entries().get(k).map(|i| i.entry.broken)),
+        _ => false,
+    }
+}
+
+/// Advances the user items' revision if the step that gave `effects` changed them (or panicked, which may have).
+fn advance_revision(marks: bool, effects: Option<&[Effect]>) {
+    let saves = effects.is_none_or(|e| e.iter().any(|e| matches!(e, Effect::SaveUserData)));
+    if ft_prefs_core::bulk::advances(saves, marks) {
+        USER_REVISION.with(|r| r.set(r.get() + 1));
+    }
+}
+
+/// The hub of the 指令 page: one edit, through 01's session for the user data, `preferences.json` for a disabled
+/// entry and 03's `actions.json` for a disabled action (REQ-425), each under its store generation as the other pages'
+/// saves; the answer is the line to show and the values after it.
+fn commands_apply(edit: settings::CommandsEdit) -> settings::CommandsDone {
+    use ft_prefs_core::commands::{alias_refusal, text, CommandId};
+    use settings::CommandsEdit;
+    let line = match edit {
+        CommandsEdit::Pin(key, on) => {
+            dispatch(Event::Command(if on { Command::Pin(key) } else { Command::Unpin(key) }));
+            None
+        }
+        CommandsEdit::Disable(CommandId::Entry(key), on) => disable_entries(|d| d.set(&key, on).ok()),
+        CommandsEdit::Disable(CommandId::Named(Named::Settings), _) => Some(text::NO_DISABLE_SETTINGS.to_string()),
+        CommandsEdit::Disable(id, on) => match id.builtin() {
+            Some(b) => disable_action(b, on),
+            None => None,
+        },
+        CommandsEdit::Add(paths) => {
+            let (mut added, mut existing, mut last) = (0usize, 0usize, String::new());
+            for (path, is_dir) in paths {
+                let key = EntryKey::for_user_item(&path);
+                let there = with(|a| a.session.user().user_items.iter().any(|u| EntryKey::for_user_item(&u.path) == key)).unwrap_or(true);
+                if there {
+                    existing += 1;
+                    last = ft_launcher_core::pathkey::file_name(&path).to_string();
+                } else {
+                    dispatch(Event::Command(Command::AddUserItem { path, is_dir }));
+                    added += 1;
+                }
+            }
+            log(&format!("settings: user items added {added}, already there {existing}"));
+            // K-421: a single path already there says so by its name.
+            Some(if added == 0 && existing == 1 { text::exists(&last) } else { text::added(added, existing) })
+        }
+        CommandsEdit::Remove(keys) => {
+            let n = keys.len();
+            for key in &keys {
+                dispatch(Event::Command(Command::RemoveUserItem(key.clone())));
+            }
+            // A removed item's place in the disabled set goes with it, as its aliases and history do: a path added
+            // again is a new entry (01's REQ-31).
+            if with(|a| keys.iter().any(|k| a.prefs.disabled_entries.contains(k))).unwrap_or(false) {
+                if let Some(why) = disable_entries(|d| keys.iter().try_fold(d.clone(), |d, k| d.set(k, false).ok())) {
+                    log(&format!("settings: the disabled set kept a removed item ({why})"));
+                }
+            }
+            log(&format!("settings: user items removed {n}"));
+            Some(text::removed(n))
+        }
+        // The check 全部移除 makes first: 01's session takes it as it takes its own check (01's REQ-32).
+        CommandsEdit::Checked(list) => {
+            log(&format!("settings: user items checked before removal {}, failed {}", list.len(), list.iter().filter(|(_, e)| !e).count()));
+            dispatch(Event::UserItemsChecked(list));
+            None
+        }
+        CommandsEdit::AddAlias(key, alias) => {
+            let list = with(|a| a.session.entries().get(&key).map(|_| a.session.user().aliases.get(&key).cloned().unwrap_or_default())).flatten();
+            match list.map(|l| ft_launcher_core::user::check_alias(&l, &alias, None)) {
+                None => Some(text::GONE.to_string()),
+                Some(Err(e)) => Some(alias_refusal(&e)),
+                Some(Ok(a)) => {
+                    dispatch(Event::Command(Command::AddAlias { key, alias: a }));
+                    Some(String::new())
+                }
+            }
+        }
+        CommandsEdit::RenameAlias { key, old, new } => {
+            let list = with(|a| a.session.user().aliases.get(&key).cloned()).flatten().unwrap_or_default();
+            match list.iter().position(|x| *x == old).map(|at| ft_launcher_core::user::check_alias(&list, &new, Some(at))) {
+                None => Some(text::PICK_ALIAS.to_string()),
+                Some(Err(e)) => Some(alias_refusal(&e)),
+                Some(Ok(_)) => {
+                    dispatch(Event::Command(Command::RenameAlias { key, old, new }));
+                    Some(String::new())
+                }
+            }
+        }
+        CommandsEdit::RemoveAlias(key, alias) => {
+            dispatch(Event::Command(Command::RemoveAlias { key, alias }));
+            Some(String::new())
+        }
+    };
+    write_test_state();
+    settings::CommandsDone { line, now: commands_current() }
+}
+
+/// Saves 停用的条目 as `change` makes it from the stored set, under the generation of `preferences.json` read before
+/// the outside edits are taken (as [`general_apply`]): a Stale answer takes them and merges once more. `None` when
+/// saved (or nothing changed); otherwise the line to show.
+fn disable_entries(change: impl Fn(&ft_prefs_core::prefs::DisabledEntries) -> Option<ft_prefs_core::prefs::DisabledEntries>) -> Option<String> {
+    use settings::general::text::{FILE_CHANGED, NOT_SAVED};
+    let Some(mut seen) = with(|a| a.store.accepted(Group::Preferences)) else { return Some(NOT_SAVED.to_string()) };
+    drain_mailboxes();
+    for attempt in 0..2 {
+        let saved = with(|a| {
+            let set = change(&a.prefs.disabled_entries)?;
+            if set == a.prefs.disabled_entries {
+                return Some(Ok(None));
+            }
+            let mut p = a.prefs.clone();
+            p.disabled_entries = set;
+            Some(a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| Some(p)))
+        })
+        .flatten();
+        match saved {
+            None => return Some(NOT_SAVED.to_string()),
+            Some(Ok(None)) => return None,
+            Some(Ok(Some(p))) => {
+                let disabled = disabled_set(&p);
+                with(|a| a.prefs = p);
+                dispatch(Event::DisabledEntries(disabled));
+                return None;
+            }
+            Some(Err(crate::storage::SaveRefusal::Stale { now })) if attempt == 0 => {
+                log("settings: preferences.json changed under the 指令 edit; merged again");
+                seen = now;
+                drain_mailboxes();
+            }
+            Some(Err(crate::storage::SaveRefusal::Stale { .. })) => {
+                drain_mailboxes();
+                return Some(FILE_CHANGED.to_string());
+            }
+            Some(Err(crate::storage::SaveRefusal::Refused(e))) => {
+                log(&format!("settings: preferences not saved ({e:?})"));
+                return Some(NOT_SAVED.to_string());
+            }
+        }
+    }
+    Some(FILE_CHANGED.to_string())
+}
+
+/// Switches a built-in action off or on in 03's `actions.json` (REQ-425: the same setting as 03's switches), under its
+/// generation as [`disable_entries`]; then applied as a hand edit of the file would be. 设置 never reaches here.
+fn disable_action(b: ft_actions_core::registry::Builtin, off: bool) -> Option<String> {
+    use settings::general::text::{FILE_CHANGED, NOT_SAVED};
+    let Some(mut seen) = with(|a| a.store.accepted(Group::Actions)) else { return Some(NOT_SAVED.to_string()) };
+    drain_mailboxes();
+    for attempt in 0..2 {
+        let saved = with(|a| {
+            let mut s = a.session.action_settings().clone();
+            if off {
+                s.disabled.insert(b);
+            } else {
+                s.disabled.remove(&b);
+            }
+            // 设置 stays out of the file (SAFE-401).
+            let s = s.with_settings_on();
+            if s == *a.session.action_settings() {
+                return Ok(None);
+            }
+            a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Actions(s.clone()), seen).map(|()| Some(s))
+        });
+        match saved {
+            None => return Some(NOT_SAVED.to_string()),
+            Some(Ok(None)) => return None,
+            Some(Ok(Some(s))) => {
+                apply_action_settings(s);
+                return None;
+            }
+            Some(Err(crate::storage::SaveRefusal::Stale { now })) if attempt == 0 => {
+                log("settings: actions.json changed under the 指令 edit; merged again");
+                seen = now;
+                drain_mailboxes();
+            }
+            Some(Err(crate::storage::SaveRefusal::Stale { .. })) => {
+                drain_mailboxes();
+                return Some(FILE_CHANGED.to_string());
+            }
+            Some(Err(crate::storage::SaveRefusal::Refused(e))) => {
+                log(&format!("settings: actions not saved ({e:?})"));
+                return Some(NOT_SAVED.to_string());
+            }
+        }
+    }
+    Some(FILE_CHANGED.to_string())
+}
+
+/// Test builds only (WM_TEST_SETTINGS 7): runs the 指令 page's test script from `commands-script.txt` in the data
+/// folder. 1 if it ran whole.
+#[cfg(feature = "desktop-tests")]
+fn commands_script() -> isize {
+    let Some(path) = with(|a| a.store.dir().join("commands-script.txt")) else { return 0 };
+    match std::fs::read_to_string(&path) {
+        Ok(script) => isize::from(settings::commands::test_script(&script)),
+        Err(e) => {
+            log(&format!("settings: the test script could not be read ({e})"));
+            0
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------- 04's tray
@@ -1630,9 +1898,19 @@ fn user_item_paths() -> Vec<(EntryKey, String)> {
 /// One event through the session, then its effects, in order. A panic while the session handles the event,
 /// or while an effect is applied, is caught and logged.
 fn dispatch(event: Event) {
+    // 04's 指令 page shows what these change: the catalog, the user items, the user data, the actions and the
+    // disabled set; it is read again after them, if it is shown.
+    let commands = matches!(
+        event,
+        Event::CatalogReady(_) | Event::UserItemsChecked(_) | Event::Command(_) | Event::ActionSettingsChanged(_) | Event::DisabledEntries(_)
+    );
     let effects = with(|a| {
         let now = a.start.elapsed().as_millis() as u64;
-        guarded("session event", || a.session.handle(now, event))
+        let marks = changes_marks(a, &event);
+        let effects = guarded("session event", || a.session.handle(now, event));
+        // In the same step as the change: nothing runs between the session's change and the revision's advance.
+        advance_revision(marks, effects.as_deref());
+        effects
     })
     .flatten()
     .unwrap_or_default();
@@ -1643,6 +1921,9 @@ fn dispatch(event: Event) {
     }
     sync_chip();
     show_step();
+    if commands {
+        let _ = guarded("指令 page", settings::commands_changed);
+    }
     write_test_state();
 }
 
@@ -2817,7 +3098,10 @@ fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::Hotkeys
 fn dispatch_saved(event: Event) {
     let effects = with(|a| {
         let now = a.start.elapsed().as_millis() as u64;
-        guarded("session event", || a.session.handle(now, event))
+        let marks = changes_marks(a, &event);
+        let effects = guarded("session event", || a.session.handle(now, event));
+        advance_revision(marks, effects.as_deref());
+        effects
     })
     .flatten()
     .unwrap_or_default();
@@ -5334,7 +5618,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TEST_SETTINGS => {
             // The state is written once the command returns, from the controls as they stand then: a change made
             // only inside the settings window reaches the file through no other event.
-            let done = settings::test_command(settings::TestCommand::from_wparam(wp.0));
+            let done = if wp.0 & 0xFFFF == 7 { commands_script() } else { settings::test_command(settings::TestCommand::from_wparam(wp.0)) };
             write_test_state();
             Some(LRESULT(done))
         }
