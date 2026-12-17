@@ -102,6 +102,8 @@ pub enum Op {
     Disable,
     Alias,
     Remove,
+    /// 绑定快捷键 (REQ-425): a new command hotkey for the row, on 快捷键.
+    Bind,
 }
 
 impl Row {
@@ -161,6 +163,9 @@ impl Row {
             (Op::Disable, CommandId::Named(Named::Settings)) => Err(text::NO_DISABLE_SETTINGS),
             (Op::Alias, CommandId::Named(_) | CommandId::Content(_)) => Err(text::NO_ALIAS),
             (Op::Remove, _) if self.category != Category::UserItem => Err(text::NO_REMOVE),
+            // REQ-425: anything but a content action can be a command hotkey's target; a disabled one too (REQ-419:
+            // its row is marked and a press says it is disabled).
+            (Op::Bind, CommandId::Content(_)) => Err(text::NO_BIND),
             _ => Ok(()),
         }
     }
@@ -345,6 +350,8 @@ pub mod text {
     pub const ADD_ALIAS: &str = "新增别名";
     pub const RENAME_ALIAS: &str = "修改";
     pub const DELETE_ALIAS: &str = "删除";
+    pub const BIND: &str = "绑定快捷键";
+    pub const NO_BIND: &str = "内容动作不能绑定快捷键。";
     pub const LOST: &str = "（已失效）";
     /// The entry of an alias while the catalog is still being read.
     pub const UNKNOWN_OWNER: &str = "（条目读取中）";
@@ -582,4 +589,22 @@ mod tests {
         assert_eq!(text::unreadable(2), "2 个所选项目没有文件路径，未添加。");
         assert_eq!(text::unknown_paths(1), "有 1 个条目无法确认是否仍然失效，未移除任何条目。");
     }
+
+    /// REQ-425's 绑定快捷键: offered for entries, user items and named actions, a disabled one included; never for a
+    /// content action.
+    #[test]
+    fn every_command_but_a_content_action_can_be_bound() {
+        let mut w = World::new(&["Alpha"], &[r"C:\x.txt"], &[]);
+        w.prefs.disabled_entries = DisabledEntries::new([w.key_of("Alpha")]).unwrap();
+        let rows = w.rows();
+        assert!(by_name(&rows, "Alpha").disabled);
+        for r in &rows {
+            let expected = if r.category == Category::Content { Err(text::NO_BIND) } else { Ok(()) };
+            assert_eq!(r.allows(Op::Bind), expected, "{}", r.name);
+        }
+        assert!(rows.iter().any(|r| r.category == Category::Content), "a content action is listed");
+        assert!(rows.iter().any(|r| r.category == Category::Named), "a named action is listed");
+        assert_eq!((text::BIND, text::NO_BIND), ("绑定快捷键", "内容动作不能绑定快捷键。"));
+    }
+
 }

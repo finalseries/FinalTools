@@ -57,6 +57,8 @@ const ID_ALIAS_RENAME: u16 = 218;
 const ID_ALIAS_DELETE: u16 = 219;
 const ID_ALIAS_STATUS: u16 = 220;
 const ID_DETAILS: u16 = 221;
+/// PR 8: 绑定快捷键 (REQ-425).
+const ID_BIND: u16 = 222;
 
 /// Posted to the page host when the check that 全部移除 starts has its answer.
 pub const WM_COMMANDS_CHECKED: u32 = WM_APP + 22;
@@ -214,6 +216,8 @@ pub struct Page {
     pub details: HWND,
     pub pin: HWND,
     pub disable: HWND,
+    /// PR 8: 绑定快捷键 (REQ-425), offered for every row but a content action.
+    pub bind: HWND,
     pub remove: HWND,
     pub add_file: HWND,
     pub add_folder: HWND,
@@ -260,6 +264,7 @@ impl Page {
                 details: add(controls::label(host, "", ID_DETAILS))?,
                 pin: add(controls::push_button(host, text::PIN, ID_PIN))?,
                 disable: add(controls::push_button(host, text::DISABLE, ID_DISABLE))?,
+                bind: add(controls::push_button(host, text::BIND, ID_BIND))?,
                 remove: add(controls::push_button(host, text::REMOVE, ID_REMOVE))?,
                 add_file: add(controls::push_button(host, text::ADD_FILE, ID_ADD_FILE))?,
                 add_folder: add(controls::push_button(host, text::ADD_FOLDER, ID_ADD_FOLDER))?,
@@ -292,7 +297,7 @@ impl Page {
         Some(page)
     }
 
-    pub fn all(&self) -> [HWND; 22] {
+    pub fn all(&self) -> [HWND; 23] {
         [
             self.query_label,
             self.query,
@@ -301,6 +306,7 @@ impl Page {
             self.details,
             self.pin,
             self.disable,
+            self.bind,
             self.remove,
             self.add_file,
             self.add_folder,
@@ -324,10 +330,11 @@ impl Page {
         [self.query, self.filter, self.list, self.alias_list, self.alias_field]
     }
 
-    pub fn buttons(&self) -> [HWND; 11] {
+    pub fn buttons(&self) -> [HWND; 12] {
         [
             self.pin,
             self.disable,
+            self.bind,
             self.remove,
             self.add_file,
             self.add_folder,
@@ -391,7 +398,7 @@ impl Page {
         if details_h > 0 {
             y += details_h + gap * 2;
         }
-        y = flow_buttons(&[self.pin, self.disable, self.remove, self.add_file, self.add_folder, self.remove_broken], y, width, dpi, scroll);
+        y = flow_buttons(&[self.pin, self.disable, self.bind, self.remove, self.add_file, self.add_folder, self.remove_broken], y, width, dpi, scroll);
         let status_h = self.wrap_line(Line::Status, width).max(one_line);
         at(self.status, 0, y, width, status_h);
         y += status_h + gap;
@@ -455,7 +462,7 @@ impl Page {
             (ID_FILTER, LBN_SELCHANGE) => CommandsSaid::Filter,
             (ID_LIST, LBN_SELCHANGE) => CommandsSaid::Selected,
             (ID_ALIAS_LIST, LBN_SELCHANGE) => CommandsSaid::AliasSelected,
-            (ID_PIN..=ID_REMOVE_BROKEN | ID_CONFIRM_CANCEL | ID_CONFIRM_OK | ID_ALIAS_ADD..=ID_ALIAS_DELETE, BN_CLICKED | BN_DOUBLECLICKED) => {
+            (ID_PIN..=ID_REMOVE_BROKEN | ID_CONFIRM_CANCEL | ID_CONFIRM_OK | ID_ALIAS_ADD..=ID_ALIAS_DELETE | ID_BIND, BN_CLICKED | BN_DOUBLECLICKED) => {
                 CommandsSaid::Click(id)
             }
             _ => CommandsSaid::Nothing,
@@ -464,7 +471,7 @@ impl Page {
 
     /// Whether `id` is one of this page's controls.
     pub fn owns(id: u16) -> bool {
-        (ID_QUERY_LABEL..=ID_DETAILS).contains(&id)
+        (ID_QUERY_LABEL..=ID_BIND).contains(&id)
     }
 
     pub fn role(&self, h: HWND) -> Role {
@@ -557,6 +564,12 @@ impl Page {
             if crate::dialogs::text_of(h) != t {
                 controls::set_own_text(h, t);
             }
+        }
+        // PR 8: 绑定快捷键 is offered only for a row that can be a command hotkey's target (REQ-425).
+        let bindable = row.as_ref().is_none_or(|r| r.allows(Op::Bind).is_ok());
+        // SAFETY: enabling or disabling our own control.
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.bind, bindable);
         }
         self.set_line(Line::Details, &row.map(|r| r.details()).unwrap_or_default());
     }
@@ -718,6 +731,19 @@ fn apply(p: &Page, edit: CommandsEdit, alias: bool) {
     }
 }
 
+/// The target 快捷键's picker is given for a row's 绑定快捷键: its key, its name and its kind. A content action has
+/// none.
+pub fn bind_pick(row: &Row) -> Option<super::command_hotkeys::Pick> {
+    use ft_launcher_core::session::TargetKind;
+    let kind = match row.category {
+        Category::System => TargetKind::System,
+        Category::UserItem => TargetKind::UserItem,
+        Category::Named => TargetKind::Named,
+        Category::Content => return None,
+    };
+    Some(super::command_hotkeys::Pick { key: row.id.key()?, name: row.name.clone(), kind })
+}
+
 /// What the page does with a notification.
 pub fn command(said: CommandsSaid) {
     let Some(p) = page() else { return };
@@ -806,6 +832,16 @@ fn act(p: &Page, id: u16) {
             }
         }
         // Several files at once (REQ-426); a folder one per pick.
+        // PR 8, REQ-425: 快捷键 opens with this command chosen as the target, and its 新增 starts.
+        ID_BIND => {
+            let Some(row) = row else { return refuse(text::PICK_COMMAND) };
+            if let Err(why) = row.allows(Op::Bind) {
+                return refuse(why);
+            }
+            let Some(pick) = bind_pick(&row) else { return };
+            p.say("");
+            super::bind_command_hotkey(pick);
+        }
         ID_ADD_FILE => {
             let Some(owner) = super::window() else { return };
             let picked = crate::dialogs::pick_files(owner);

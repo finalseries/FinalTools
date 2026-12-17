@@ -21,6 +21,7 @@ use crate::matcher::Matcher;
 use crate::placement::{dragged, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
 use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
 use crate::settings::{Hotkey, InputRetention, Settings};
+use ft_common::summon::SummonPosition;
 use crate::text::Query;
 use crate::user::UserData;
 
@@ -298,6 +299,28 @@ pub enum Notice {
     AttachedFailed { kind: ContentKind, engine: Option<Box<str>>, failure: Failure },
     /// 03's REQ-337: the colour picked is on the clipboard.
     ColorCopied(Rgb),
+    /// 04-preferences' REQ-419: a command hotkey whose target is gone or disabled was pressed; nothing ran. `name` is
+    /// the target's name as last known, or what its key says.
+    CommandTarget { hotkey: Hotkey, name: String, why: TargetState },
+}
+
+/// What a command hotkey's target is now (04-preferences' REQ-419).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetState {
+    Ready,
+    /// Not in the catalog or the user items, or a named action this build does not run.
+    Gone,
+    /// In the disabled set, or a named action switched off (REQ-425).
+    Disabled,
+}
+
+/// What a command hotkey's target is, for the settings window's picker and list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetKind {
+    /// An entry from the catalog's sources (01's REQ-20 to REQ-27).
+    System,
+    UserItem,
+    Named,
 }
 
 /// A named action that is a window of the launcher's own: it runs while the launcher still shows, and says when it
@@ -392,6 +415,10 @@ pub enum Event {
     DisabledEntries(BTreeSet<EntryKey>),
     MonitorsChanged(Vec<MonitorInfo>),
     Command(Command),
+    /// 04-preferences' REQ-418: a command hotkey for `key` was pressed, the window shown or not. `at` is the pointer's
+    /// and the foreground's monitor at the press: a confirm step shows on the pointer's (D8), a tool takes it as its
+    /// place. The window in front at the press is the app's to keep, as an origin.
+    CommandHotkey { key: EntryKey, hotkey: Hotkey, at: PlaceInput },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -508,6 +535,23 @@ pub struct Session {
     /// When the last press outside a confirm step was made: spent by its release, cleared by a hide and by any
     /// change of the front rows.
     last_press: Option<u32>,
+    /// 04-preferences' D8: the window shows only a command hotkey's confirm step, over the session as it was, hidden
+    /// or shown. Holds the hide time from before, so the retained query's clock is not restarted by this showing.
+    confirm_only: Option<ConfirmOnly>,
+}
+
+/// The session as it was before a confirm-only showing (D8).
+#[derive(Clone)]
+struct ConfirmOnly {
+    hidden_at: Option<u64>,
+    /// The window's placement when it showed before the step; `None` when it was hidden. The query is the session's
+    /// text, which the step never changes.
+    was_shown: Option<Placement>,
+    /// What was attached when the step opened over a shown window: out of the scene while the step shows, back on a
+    /// cancel.
+    attached: Option<Attachment>,
+    /// The monitors when the step opened: a cancel checks the saved placement again only when they changed.
+    monitors: Vec<MonitorInfo>,
 }
 
 /// The front window's rows: a new `generation` for every change of them, and per row (bit 0 copy path, bit 1 open in
@@ -576,6 +620,7 @@ impl Session {
             offered: None,
             front: FrontRows::default(),
             last_press: None,
+            confirm_only: None,
         }
     }
 
@@ -637,6 +682,53 @@ impl Session {
     /// The confirm step while it shows (03's REQ-311).
     pub fn confirm(&self) -> Option<Confirm> {
         self.asking.as_ref().map(|a| a.shown)
+    }
+
+    /// Whether the window shows a command hotkey's confirm step alone (04-preferences' D8).
+    pub fn confirm_only(&self) -> bool {
+        self.confirm_only.is_some()
+    }
+
+    /// What a command hotkey's target is now (04-preferences' REQ-419).
+    pub fn target_state(&self, key: &EntryKey) -> TargetState {
+        if self.resolve(key).is_none() {
+            TargetState::Gone
+        } else if self.disabled(key) {
+            TargetState::Disabled
+        } else {
+            TargetState::Ready
+        }
+    }
+
+    /// A target's name and kind: an entry's display name, or a named action's; `None` when it names nothing now.
+    pub fn target_label(&self, key: &EntryKey) -> Option<(String, TargetKind)> {
+        match key.named() {
+            Some(n) => route(n).map(|_| (n.row().display.to_string(), TargetKind::Named)),
+            None => self.set.get(key).map(|i| {
+                let kind = if i.entry.is_system() { TargetKind::System } else { TargetKind::UserItem };
+                (i.entry.name.display.to_string(), kind)
+            }),
+        }
+    }
+
+    /// The command hotkey picker's matches for `text` (04-preferences' REQ-417): 01's search (its section 2.5) over
+    /// every entry and every named action this build runs, disabled ones included, in the input window's order;
+    /// never a content action. Empty text gives the named actions in their order.
+    pub fn targets(&mut self, text: &str) -> Vec<EntryKey> {
+        let all: Vec<Arc<NamedItem>> = named_items().to_vec();
+        let Some(q) = Query::parse(text) else {
+            return all.iter().map(|i| EntryKey::for_named(i.action)).collect();
+        };
+        let hits = search(&q, &self.set, &self.user.history, true, &mut self.matcher);
+        let named = search_named(&q, &all, &self.user.history, &mut self.matcher);
+        ranked(hits, named, Vec::new())
+            .into_iter()
+            .filter_map(|r| match r {
+                Ranked::Entry(h) => Some(h.entry.key.clone()),
+                Ranked::Named(h) => Some(EntryKey::for_named(h.item.action)),
+                Ranked::Content(_) => None,
+            })
+            .collect()
     }
 
     /// The confirm step open and not yet reported on the screen, by its number: the window paints it before it takes
@@ -741,6 +833,33 @@ impl Session {
                     return out;
                 }
                 ToConfirm::Keeps => {}
+                // D8 over a shown window: the step goes and the window shows the query and the place it had; then the
+                // event acts on that window, except an edit of the box, so the query comes back exactly.
+                ToConfirm::Cancels { swallowed } if self.confirm_only.as_ref().is_some_and(|c| c.was_shown.is_some()) => {
+                    self.close_step(&mut out);
+                    let edits = matches!(
+                        event,
+                        Event::TextChanged(_) | Event::Pasted(_) | Event::Key { key: Key::Backspace, .. } | Event::KeyMade { key: Key::Backspace, .. }
+                    );
+                    if swallowed || edits {
+                        return out;
+                    }
+                }
+                // D8: a summon or a second start over a confirm-only showing is a summon from hidden; anything else that
+                // cancels the step hides the window again and does nothing more, so typing never reaches the retained
+                // query and a deactivation gives no focus back.
+                ToConfirm::Cancels { .. } if self.confirm_only.is_some() => match event {
+                    Event::Hotkey { .. } | Event::SecondInstance { .. } => self.leave_confirm_only(),
+                    Event::Deactivated => {
+                        self.end_step();
+                        self.hide(now_ms, false, &mut out);
+                        return out;
+                    }
+                    _ => {
+                        self.close_step(&mut out);
+                        return out;
+                    }
+                },
                 ToConfirm::Cancels { swallowed } => {
                     self.close_step(&mut out);
                     if swallowed {
@@ -995,8 +1114,97 @@ impl Session {
                 }
             }
             Event::Command(c) => self.command(c, &mut out),
+            Event::CommandHotkey { key, hotkey, at } => self.command_hotkey(now_ms, key, hotkey, at, &mut out),
         }
         out
+    }
+
+    /// 04-preferences' REQ-418: what Enter on the command would do, with the window shown or hidden. A target that is
+    /// gone or disabled runs nothing and says so (REQ-419). A hidden window is never hidden again, so 01's input
+    /// retention keeps its clock.
+    fn command_hotkey(&mut self, now: u64, key: EntryKey, hotkey: Hotkey, at: PlaceInput, out: &mut Vec<Effect>) {
+        let why = self.target_state(&key);
+        if why != TargetState::Ready {
+            let name = self.target_label(&key).map_or_else(|| key_name(&key), |(n, _)| n);
+            out.push(Effect::Notify(Notice::CommandTarget { hotkey, name, why }));
+            return;
+        }
+        match self.resolve(&key) {
+            Some(Target::Entry(entry)) => self.launch(now, entry, None, OpenHow::Open, out),
+            Some(Target::Named) => {
+                let Some(n) = key.named() else { return };
+                // D8: the step shows on the pointer's monitor, whatever the summon position says.
+                let here = || place(SummonPosition::PointerMonitor, at, None, &self.monitors);
+                if n.row().confirm {
+                    // D8 has no exception: confirm-only and on the pointer's monitor, the window hidden or shown.
+                    let Some(p) = Some(here()).filter(confirm::fits) else {
+                        out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
+                        return;
+                    };
+                    let was_shown = if self.visible { self.placement } else { None };
+                    // The attachment leaves the scene with the query; a hidden window has none (03's REQ-330).
+                    let attached = if self.visible { self.attached.take() } else { None };
+                    self.confirm_only = Some(ConfirmOnly { hidden_at: self.hidden_at, was_shown, attached, monitors: self.monitors.clone() });
+                    self.placement = Some(p);
+                    if self.visible {
+                        // First the box shows empty, with no chip, then the window moves; the session's text, the query,
+                        // stays.
+                        out.push(Effect::SetText(String::new()));
+                        out.push(Effect::Move(p));
+                    } else {
+                        self.visible = true;
+                        out.push(Effect::Show { placement: p, text: String::new() });
+                    }
+                    self.steps += 1;
+                    let shown = Confirm { action: n, choice: Choice::Cancel };
+                    self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query: None });
+                    out.push(Effect::Redraw);
+                } else {
+                    // A tool opened while hidden takes its place from the press, as a summon there would.
+                    if !self.visible && matches!(route(n), Some(Route::Tool(_))) {
+                        self.placement = Some(here());
+                    }
+                    self.run_named(now, n, None, out);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// A summon over a confirm-only showing: the step goes, and the session is hidden as it was before it, with no
+    /// hide of its own, so the summon that follows shows the retained query by its rule.
+    fn leave_confirm_only(&mut self) {
+        self.end_step();
+        if let Some(c) = self.confirm_only.take() {
+            self.hidden_at = c.hidden_at;
+            self.visible = false;
+        }
+    }
+
+    /// The end of a confirm-only showing over a shown window, cancelled: the window shows the query, the attachment and
+    /// the place it had, and the hide time is as it was (D8). The saved placement is kept exactly unless the monitors
+    /// changed during the step; then it is checked again by the rule a visible window follows after such a change
+    /// ([`Session::placed_again`]). The results are built again for the attachment brought back, since a refresh during
+    /// the step built them without it; the selection is kept when its row is still there.
+    fn back_to_shown(&mut self, p: Placement, out: &mut Vec<Effect>) {
+        let mut p = p;
+        if let Some(c) = self.confirm_only.take() {
+            self.hidden_at = c.hidden_at;
+            self.attached = c.attached;
+            if c.monitors != self.monitors {
+                p = Placement { new_remembered: None, ..self.placed_again(p, &self.monitors) };
+            }
+        }
+        self.placement = Some(p);
+        let kept = self.view.selected.and_then(|n| self.pick_id(n));
+        self.rebuild_view();
+        if let Some(n) = kept.and_then(|id| (0..self.view.pick_count()).find(|&n| self.pick_id(n).as_ref() == Some(&id))) {
+            self.view.selected = Some(n);
+        }
+        self.view.reveal(p.max_lines as usize);
+        out.push(Effect::Move(p));
+        out.push(Effect::SetText(self.text.clone()));
+        out.push(Effect::Redraw);
     }
 
     /// A visible window after the monitors changed: kept on the monitor that holds most of it, sized for it
@@ -1058,7 +1266,11 @@ impl Session {
         self.menu = None;
         // Hiding cancels the confirm step (03's REQ-311, SAFE-301).
         self.end_step();
-        self.hidden_at = Some(now);
+        // A confirm-only showing leaves the hide time as it found it (D8).
+        self.hidden_at = match self.confirm_only.take() {
+            Some(c) => c.hidden_at,
+            None => Some(now),
+        };
         // 03's REQ-330: what was attached goes with the hide, whatever 01's input retention keeps, and so do the
         // actions built from it.
         let had_front = self.front.window.is_some();
@@ -1170,7 +1382,9 @@ impl Session {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         self.running.insert(ticket, Running { ran, query });
-        self.hide(now, !action.opens_window(), out);
+        if self.visible {
+            self.hide(now, !action.opens_window(), out);
+        }
         out.push(Effect::Run { ticket, action });
     }
 
@@ -1179,7 +1393,9 @@ impl Session {
             Some(Route::System) => self.run(now, Action::Named(n), query, out),
             // 03's REQ-315: REQ-58's effect, pins kept; nothing is recorded into the history just cleared.
             Some(Route::ClearUsageHistory) => {
-                self.hide(now, true, out);
+                if self.visible {
+                    self.hide(now, true, out);
+                }
                 self.user.clear_history();
                 out.push(Effect::SaveUserData);
             }
@@ -1194,7 +1410,9 @@ impl Session {
             // 04-preferences' REQ-407: the focus goes back (REQ-306), the user data is saved, the program ends. Nothing
             // is recorded: a quit in the recents would quit again on Enter at the next start.
             Some(Route::Quit) => {
-                self.hide(now, true, out);
+                if self.visible {
+                    self.hide(now, true, out);
+                }
                 out.push(Effect::SaveUserData);
                 out.push(Effect::Quit);
             }
@@ -1214,8 +1432,12 @@ impl Session {
         match event {
             // 01's REQ-04 unchanged (03's 1.3 ④): the text is cleared, or the window hides.
             Event::Key { key: Key::Escape, composing: false } | Event::KeyMade { key: Key::Escape, composing: false, .. } => {
+                // A confirm-only showing hides with its step (D8); the retained query is not cleared.
+                let only = self.confirm_only.is_some();
                 self.close_step(out);
-                self.key(now, Key::Escape, out);
+                if !only {
+                    self.key(now, Key::Escape, out);
+                }
             }
             Event::StepShown { step, at } => {
                 if step == ask.step && ask.shown_at.is_none() {
@@ -1261,10 +1483,15 @@ impl Session {
         }
     }
 
-    /// Closes the step on the screen.
+    /// Closes the step on the screen. A confirm-only showing hides with it, the focus going back, or shows the window as
+    /// it was when it opened over a shown one (D8).
     fn close_step(&mut self, out: &mut Vec<Effect>) {
         if self.end_step().is_some() {
-            out.push(Effect::Redraw);
+            match self.confirm_only.as_ref().map(|c| c.was_shown) {
+                Some(Some(p)) => self.back_to_shown(p, out),
+                Some(None) => self.hide(0, true, out),
+                None => out.push(Effect::Redraw),
+            }
         }
     }
 
@@ -1303,8 +1530,11 @@ impl Session {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         self.pending.insert(ticket, Pending { key: entry.key.clone(), query, learns });
-        // Hide first, then launch, so the launched window keeps the foreground (REQ-72, REQ-77).
-        self.hide(now, false, out);
+        // Hide first, then launch, so the launched window keeps the foreground (REQ-72, REQ-77). A command hotkey's
+        // launch while hidden does not hide again (04-preferences' REQ-418).
+        if self.visible {
+            self.hide(now, false, out);
+        }
         out.push(Effect::Launch { ticket, request });
     }
 
@@ -1616,6 +1846,15 @@ pub fn empty_areas_without(
     (pinned, recent)
 }
 
+/// What a command hotkey's key says of its target when the target is gone: a named action's id, or the last part of
+/// an entry's path or address.
+pub fn key_name(key: &EntryKey) -> String {
+    let s = key.as_str();
+    let rest = s.split_once('|').map_or(s, |(_, r)| r);
+    let last = rest.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(rest);
+    if last.is_empty() { s.to_string() } else { last.to_string() }
+}
+
 /// What a key names now.
 enum Target {
     Entry(Arc<Entry>),
@@ -1702,7 +1941,14 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::ActionSettingsChanged(_)
         | Event::DisabledEntries(_)
         | Event::LastCopy(_) => ToConfirm::Keeps,
-        Event::Hotkey { .. } | Event::SecondInstance { .. } | Event::TextChanged(_) | Event::Deactivated | Event::DragEnded { .. } => {
+        // 04-preferences' C3: the app drops a command hotkey's press while a step shows; one that came here anyway is
+        // the step's, which does nothing with it.
+        Event::CommandHotkey { .. } => ToConfirm::Acts,
+        Event::Hotkey { .. }
+        | Event::SecondInstance { .. }
+        | Event::TextChanged(_)
+        | Event::Deactivated
+        | Event::DragEnded { .. } => {
             ToConfirm::Cancels { swallowed: false }
         }
         Event::RowClicked(_) | Event::RowMenu(_) | Event::MenuChosen { .. } | Event::WindowMenu | Event::WindowMenuChosen(_) => {
