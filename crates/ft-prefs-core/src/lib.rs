@@ -1,5 +1,7 @@
 //! The settings model of 04-preferences that needs no operating-system call (`specs/04-preferences.md`).
 //!
+//! - [`dnd`]: what is read about the foreground, the full-screen rule, what blocks which hotkey, and the guard that
+//!   turns window events and presses into evaluations (REQ-420 to REQ-423, SAFE-408).
 //! - [`fields`]: the settings window's fields for 01's settings: how each is set, read, refused and committed.
 //! - [`groups`]: the four settings groups (01's, 02's, 03's and this module's), each with its file and its own
 //!   decoder and encoder, and the checks that decide when a whole group starts from its defaults (REQ-408, SAFE-403).
@@ -29,6 +31,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod dnd;
 pub mod fields;
 pub mod groups;
 pub mod hotkey;
