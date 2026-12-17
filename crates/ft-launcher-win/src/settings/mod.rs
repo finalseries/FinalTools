@@ -47,7 +47,7 @@ use crate::util::{guarded, log};
 
 pub use fields::{Change, Done};
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
-pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow};
+pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow};
 pub use page::{Current, PageId};

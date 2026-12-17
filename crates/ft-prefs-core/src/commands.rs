@@ -367,10 +367,15 @@ pub mod text {
     pub const CHECKING: &str = "正在确认这些条目是否仍然失效…";
     /// The failed items are no longer the ones the confirm row named: it asks again with the new count.
     pub const BROKEN_CHANGED: &str = "已失效的条目有变化，请重新确认。";
-    /// 移除全部失效项 while its last check is still pending.
-    pub const CHECK_PENDING: &str = "上一次的确认还没有结束，请稍候。";
+    /// 移除全部失效项 while its last check is still pending. It does not promise that waiting helps: a check that
+    /// never returns stays pending until the page goes, so it says what lets the user try again.
+    pub const CHECK_PENDING: &str = "上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。";
     /// The check could not start, or ended without an answer.
     pub const CHECK_LOST: &str = "确认没有完成，未移除任何条目。";
+    /// A 移除 row whose item changed since it was shown: the click removed nothing and the row is shown again.
+    pub const ITEM_CHANGED: &str = "这个条目有变化，请重新确认。";
+    /// A check's answer came while another confirm row is open: nothing was removed, and that row stays.
+    pub const CHANGED_DURING_CHECK: &str = "确认期间自添条目有变化，未移除任何条目。";
     pub const ALIAS_EMPTY: &str = "别名不能为空。";
     pub const GONE: &str = "这个指令已经不在了。";
 

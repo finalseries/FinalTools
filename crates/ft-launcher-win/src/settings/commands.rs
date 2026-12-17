@@ -11,7 +11,7 @@ use std::sync::mpsc;
 
 use ft_common::matcher::Matcher;
 use ft_launcher_core::catalog::EntryKey;
-use ft_prefs_core::bulk::{Bulk, Decision, Found};
+use ft_prefs_core::bulk::{Answer, Flow, Found, Live, Lost, Row as Confirm, Said, World};
 use ft_prefs_core::wrap::break_lines;
 use ft_prefs_core::commands::{self, text, AliasRow, Category, CommandId, Op, Row, FILTERS};
 use windows::core::w;
@@ -86,9 +86,11 @@ const PAD_DIP: i32 = 8;
 pub struct CommandsNow {
     pub rows: Vec<Row>,
     pub aliases: Vec<AliasRow>,
-    /// Every user item's key and path, for the check 全部移除 makes before it removes anything.
-    pub user_items: Vec<(EntryKey, String)>,
 }
+
+/// The user items as they are at the moment of the call: the app's revision of them (advanced in the same step as
+/// every change to them or to their 已失效 marks), and each item's key, path and whether it is marked 已失效.
+pub type UserItemsNow = (u64, Vec<(EntryKey, String, bool)>);
 
 /// One edit of the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,14 +123,8 @@ pub struct CommandsHooks {
     pub current: fn() -> Option<CommandsNow>,
     /// The hub for the page: applies one edit.
     pub apply: fn(CommandsEdit) -> CommandsDone,
-}
-
-/// What the confirm row will do.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Confirm {
-    Remove(EntryKey, String),
-    /// The failed items, and the generation of the user items when the row opened.
-    Broken(Vec<EntryKey>, u64),
+    /// The user items now, read live; `None` if the app state is in use.
+    pub live: fn() -> Option<UserItemsNow>,
 }
 
 #[derive(Default)]
@@ -139,18 +135,12 @@ struct State {
     aliases: Vec<AliasRow>,
     filter: Option<Category>,
     query: String,
-    confirm: Option<Confirm>,
-    user_items: Vec<(EntryKey, String)>,
     /// The texts of the wrapped labels as written, by [`Line`]; the labels hold them wrapped to the page's width.
     lines: [String; 4],
-    /// The one check 全部移除 may have pending, and what its answer allows.
-    bulk: Bulk,
-    /// Bumped at every change to the user items or to their 已失效 marks the page sees (an add, a removal, the same
-    /// path added again, a check that changes a mark): a pending check's answer counts only at the generation it
-    /// started at (B2).
-    generation: u64,
-    /// The user items and their marks at the last refresh, which the generation is bumped from.
-    fingerprint: Vec<(EntryKey, String, bool)>,
+    /// Whether the confirm row shows, as the flow last showed it.
+    row_open: bool,
+    /// Whether the flow has a check pending, as of its last step.
+    checking: bool,
 }
 
 /// The labels the page wraps itself: a static control truncates a word longer than its width.
@@ -162,8 +152,6 @@ enum Line {
     Details = 3,
 }
 
-/// One answer of the check before 全部移除: its ticket, and what it found for each item.
-type Checked = (u64, Vec<(EntryKey, Found)>);
 
 thread_local! {
     static HOOKS: Cell<Option<CommandsHooks>> = const { Cell::new(None) };
@@ -172,7 +160,9 @@ thread_local! {
     /// The page shown now, if it is this one.
     static PAGE: Cell<Option<Page>> = const { Cell::new(None) };
     /// Where the check's thread sends its answer; dropped with the page, so a late answer goes nowhere.
-    static CHECKED: RefCell<Option<mpsc::Receiver<Checked>>> = const { RefCell::new(None) };
+    static CHECKED: RefCell<Option<mpsc::Receiver<Answer>>> = const { RefCell::new(None) };
+    /// The confirm row and the pending check: every handler of the page steps it, one step at a time.
+    static FLOW: RefCell<Flow> = RefCell::new(Flow::default());
 }
 
 /// Lets go of everything the page holds: the rows, the names indexed for the search, the aliases, the confirm row, a
@@ -183,6 +173,12 @@ pub fn dispose() {
     STATE.with(|st| *st.borrow_mut() = State::default());
     MATCHER.with(|m| *m.borrow_mut() = None);
     CHECKED.with(|c| *c.borrow_mut() = None);
+    // During a step of the flow it is in use; that step lets go of it when it finds the page gone (`flow_step`).
+    FLOW.with(|f| {
+        if let Ok(mut f) = f.try_borrow_mut() {
+            f.dispose();
+        }
+    });
 }
 
 /// Installs the page's hooks; from then on the window lists 指令. Called once, before the message loop.
@@ -407,7 +403,7 @@ impl Page {
         at(self.status, 0, y, width, status_h);
         y += status_h + gap;
         let confirm_h = self.wrap_line(Line::Confirm, width).max(one_line);
-        if STATE.with(|st| st.borrow().confirm.is_some()) {
+        if STATE.with(|st| st.borrow().row_open) {
             at(self.confirm_text, 0, y, width, confirm_h);
             y += confirm_h + gap;
             y = flow_buttons(&[self.confirm_cancel, self.confirm_ok], y, width, dpi, scroll);
@@ -509,23 +505,10 @@ impl Page {
     fn take(&self, now: CommandsNow, status: Option<&str>, alias_status: Option<&str>) {
         let selected = self.selected_id();
         let alias = self.selected_alias();
-        let (shown, lines, alias_lines, gone) = STATE.with(|st| {
+        let (shown, lines, alias_lines) = STATE.with(|st| {
             let mut st = st.borrow_mut();
             st.rows = now.rows;
             st.aliases = now.aliases;
-            st.user_items = now.user_items;
-            // Any change to the user items or their marks is a new generation: a pending check's answer then counts
-            // for nothing (B2). Each edit of the page and of the input window refreshes the page, so a removal and the
-            // same path added again are two refreshes and two generations.
-            let fingerprint: Vec<(EntryKey, String, bool)> = st
-                .user_items
-                .iter()
-                .map(|(k, path)| (k.clone(), path.clone(), st.rows.iter().any(|r| r.id == CommandId::Entry(k.clone()) && r.broken)))
-                .collect();
-            if fingerprint != st.fingerprint {
-                st.fingerprint = fingerprint;
-                st.generation += 1;
-            }
             let shown = MATCHER.with(|m| {
                 let mut m = m.borrow_mut();
                 let m = m.get_or_insert_with(Matcher::new);
@@ -534,18 +517,7 @@ impl Page {
             st.shown = shown.clone();
             let lines: Vec<String> = shown.iter().map(|&i| format!("{}　{}", st.rows[i].line1(), st.rows[i].line2())).collect();
             let alias_lines: Vec<String> = st.aliases.iter().map(AliasRow::line).collect();
-            // A confirm row whose item is gone closes; a 全部移除 row opened at an older generation asks again with the
-            // items failed now, or closes when none is.
-            let generation = st.generation;
-            let ask = match &st.confirm {
-                Some(Confirm::Remove(k, _)) if !st.rows.iter().any(|r| r.id == CommandId::Entry(k.clone())) => Some(None),
-                Some(Confirm::Broken(_, at)) if *at != generation => {
-                    let now = commands::broken_items(&st.rows);
-                    Some((!now.is_empty()).then_some(Confirm::Broken(now, generation)))
-                }
-                _ => None,
-            };
-            (shown, lines, alias_lines, ask)
+            (shown, lines, alias_lines)
         });
         fill(self.list, &lines);
         fill(self.alias_list, &alias_lines);
@@ -562,19 +534,6 @@ impl Page {
         }
         if let Some(t) = alias_status {
             self.say_alias(t);
-        }
-        match gone {
-            Some(Some(again)) => {
-                self.say(text::BROKEN_CHANGED);
-                self.show_confirm(Some(again));
-            }
-            Some(None) => {
-                if STATE.with(|st| matches!(st.borrow().confirm, Some(Confirm::Broken(..)))) {
-                    self.say(text::NO_BROKEN);
-                }
-                self.show_confirm(None);
-            }
-            None => {}
         }
     }
 
@@ -615,18 +574,18 @@ impl Page {
         self.set_line(Line::Details, &row.map(|r| r.details()).unwrap_or_default());
     }
 
-    /// Shows the confirm row for `c`, or hides it; the focus goes to 取消 when it shows.
-    fn show_confirm(&self, c: Option<Confirm>) {
+    /// Shows the confirm row `c`, as the flow gives it, or hides it; the focus goes to 取消 when it shows.
+    fn show_confirm(&self, c: Option<&Confirm>) {
         let shows = c.is_some();
-        if let Some(c) = &c {
+        if let Some(c) = c {
             let (question, ok) = match c {
-                Confirm::Remove(_, name) => (text::confirm_remove(name), text::REMOVE),
-                Confirm::Broken(keys, _) => (text::confirm_remove_broken(keys.len()), text::REMOVE_ALL),
+                Confirm::Remove { name, .. } => (text::confirm_remove(name), text::REMOVE),
+                Confirm::Broken { keys, .. } => (text::confirm_remove_broken(keys.len()), text::REMOVE_ALL),
             };
             STATE.with(|st| st.borrow_mut().lines[Line::Confirm as usize] = question);
             controls::set_own_text(self.confirm_ok, ok);
         }
-        STATE.with(|st| st.borrow_mut().confirm = c);
+        STATE.with(|st| st.borrow_mut().row_open = shows);
         self.confirm_visible(shows);
         super::relayout();
         if shows {
@@ -742,12 +701,13 @@ pub fn query_field() -> HWND {
     page().map_or(HWND::default(), |p| p.query)
 }
 
-/// The app's values changed (the catalog, the user data, a settings file): the page shows them, if it is shown.
+/// The app's values changed (the catalog, the user data, a settings file): the page shows them, if it is shown; then
+/// the flow takes its step (a 移除 row whose item is gone closes, a waiting answer is taken).
 pub fn changed() {
-    drain();
     let Some(p) = page() else { return };
     let Some(now) = hooks().and_then(|h| (h.current)()) else { return };
     p.take(now, None, None);
+    flow_step(|f, w| f.refresh(w));
 }
 
 fn apply(p: &Page, edit: CommandsEdit, alias: bool) {
@@ -786,10 +746,9 @@ pub fn bind_pick(row: &Row) -> Option<super::command_hotkeys::Pick> {
 
 /// What the page does with a notification.
 pub fn command(said: CommandsSaid) {
-    drain();
     let Some(p) = page() else { return };
     match said {
-        CommandsSaid::Nothing => {}
+        CommandsSaid::Nothing => flow_step(|f, w| f.refresh(w)),
         CommandsSaid::Query | CommandsSaid::Filter => {
             let query = crate::dialogs::text_of(p.query);
             let filter = controls::selected_row(p.filter).and_then(|r| FILTERS.get(r).copied()).flatten();
@@ -802,33 +761,52 @@ pub fn command(said: CommandsSaid) {
         }
         CommandsSaid::Selected => {
             p.label_buttons();
-            if STATE.with(|st| st.borrow().confirm.is_some()) {
-                p.show_confirm(None);
+            // The person chose another row: an open confirm row closes.
+            if STATE.with(|st| st.borrow().row_open) {
+                flow_step(|f, w| f.close(w));
+            } else {
+                flow_step(|f, w| f.refresh(w));
             }
         }
         CommandsSaid::AliasSelected => {
             if let Some((_, a)) = p.selected_alias() {
                 controls::set_own_text(p.alias_field, &a);
             }
+            flow_step(|f, w| f.refresh(w));
         }
         CommandsSaid::Click(id) => click(&p, id),
     }
 }
 
-/// A click on the page `_shown`; the page is read again after the drain, which may have changed it.
-fn click(_shown: &Page, id: u16) {
-    // A check's answer that came without its wake is taken first (B3). If that changed the confirm row, a click on the
-    // row's buttons was for a row that is gone, and does nothing.
-    let before = STATE.with(|st| st.borrow().confirm.clone());
-    drain();
-    let Some(p) = &page() else { return };
-    if matches!(id, ID_CONFIRM_OK | ID_CONFIRM_CANCEL) && STATE.with(|st| st.borrow().confirm != before) {
-        return;
+/// A click on the page. A click on the confirm row's buttons goes to the flow first, before any answer of a check is
+/// taken, so it acts on the row the person saw; any other click closes an open row, does its work, and then the flow
+/// takes its step.
+fn click(p: &Page, id: u16) {
+    match id {
+        ID_CONFIRM_OK | ID_CONFIRM_CANCEL => {
+            if id == ID_CONFIRM_OK {
+                flow_step(|f, w| f.accept(w));
+            } else {
+                flow_step(|f, w| f.close(w));
+            }
+            // The list takes the focus only when no row is open: a row shown again (a stale click, or 全部移除 asking
+            // again) keeps it on 取消, its default (SAFE-404).
+            if page().is_some() && !STATE.with(|st| st.borrow().row_open) {
+                focus(p.list);
+            }
+            return;
+        }
+        _ => {}
     }
-    // Any other click closes an open confirm row first.
-    if !matches!(id, ID_CONFIRM_OK | ID_CONFIRM_CANCEL) && STATE.with(|st| st.borrow().confirm.is_some()) {
-        p.show_confirm(None);
+    if STATE.with(|st| st.borrow().row_open) {
+        flow_step(|f, w| f.close(w));
     }
+    act(p, id);
+    flow_step(|f, w| f.refresh(w));
+}
+
+/// The work of a click on one of the page's buttons other than the confirm row's.
+fn act(p: &Page, id: u16) {
     let row = p.selected_row();
     let refuse = |t: &str| p.say(t);
     match id {
@@ -847,7 +825,8 @@ fn click(_shown: &Page, id: u16) {
                 (Op::Disable, _) => apply(p, CommandsEdit::Disable(row.id.clone(), !row.disabled), false),
                 (Op::Remove, Some(key)) => {
                     p.say("");
-                    p.show_confirm(Some(Confirm::Remove(key, row.name.clone())));
+                    let name = row.name.clone();
+                    flow_step(|f, w| f.open_remove(w, key, name));
                 }
                 _ => {}
             }
@@ -889,34 +868,8 @@ fn click(_shown: &Page, id: u16) {
             }
         }
         ID_REMOVE_BROKEN => {
-            // One check at a time (B2): while one is pending the row is not offered again.
-            if STATE.with(|st| st.borrow().bulk.pending()) {
-                return refuse(text::CHECK_PENDING);
-            }
-            let (broken, generation) = STATE.with(|st| {
-                let st = st.borrow();
-                (commands::broken_items(&st.rows), st.generation)
-            });
-            if broken.is_empty() {
-                return refuse(text::NO_BROKEN);
-            }
             p.say("");
-            p.show_confirm(Some(Confirm::Broken(broken, generation)));
-        }
-        ID_CONFIRM_CANCEL => {
-            p.show_confirm(None);
-            focus(p.list);
-        }
-        ID_CONFIRM_OK => {
-            let Some(c) = STATE.with(|st| st.borrow().confirm.clone()) else { return };
-            p.show_confirm(None);
-            match c {
-                Confirm::Remove(k, _) => apply(p, CommandsEdit::Remove(vec![k]), false),
-                // Something changed since the row opened: it asks again. Otherwise the items are checked again first.
-                Confirm::Broken(_, at) if at != STATE.with(|st| st.borrow().generation) => ask_again(text::BROKEN_CHANGED),
-                Confirm::Broken(keys, _) => recheck(p, keys),
-            }
-            focus(p.list);
+            flow_step(|f, w| f.open_broken(w));
         }
         ID_ALIAS_ADD => {
             let Some(row) = row else { return p.say_alias(text::PICK_ENTRY) };
@@ -941,156 +894,201 @@ fn click(_shown: &Page, id: u16) {
     }
 }
 
-/// 全部移除 accepted for `keys`, confirmed at the generation the row opened at. Whether each path exists is asked
-/// again, off this thread, since a path on a share may take long to answer; nothing is removed until [`drain`] takes
-/// the answer on this thread and [`Bulk::answer`] allows it. At most one check is pending (B2).
-fn recheck(p: &Page, keys: Vec<EntryKey>) {
-    let Some(host) = p.host() else { return };
-    let started = STATE.with(|st| {
-        let mut st = st.borrow_mut();
-        let generation = st.generation;
-        let items: Vec<(EntryKey, String)> = st.user_items.iter().filter(|(k, _)| keys.contains(k)).cloned().collect();
-        st.bulk.start(generation, keys).map(|ticket| (ticket, items))
+/// One step of the flow, while the page shows. A step that runs while another is running (the hub's own refresh of
+/// the page during a removal, a notification sent while the row changes) is not taken: the running step goes on, and a
+/// waiting answer is taken at the next one. If the page went during the step, the flow lets go of its row and check.
+fn flow_step(op: impl FnOnce(&mut Flow, &mut PageWorld)) {
+    if page().is_none() {
+        return;
+    }
+    FLOW.with(|f| {
+        let Ok(mut f) = f.try_borrow_mut() else { return };
+        op(&mut f, &mut PageWorld);
+        if page().is_none() {
+            f.dispose();
+            CHECKED.with(|c| *c.borrow_mut() = None);
+        }
+        let pending = f.pending();
+        STATE.with(|st| st.borrow_mut().checking = pending);
     });
-    let Some((ticket, items)) = started else { return p.say(text::CHECK_PENDING) };
-    let (tx, rx) = mpsc::channel::<Checked>();
-    CHECKED.with(|c| *c.borrow_mut() = Some(rx));
-    p.say(text::CHECKING);
-    let host = host.0 as isize;
-    let spawned = std::thread::Builder::new().name("commands-check".into()).spawn(move || {
-        // Only `Ok(false)` is absence; an error says nothing (B1).
-        let answer: Vec<(EntryKey, Found)> = items.into_iter().map(|(k, path)| (k, Found::of(std::path::Path::new(&path).try_exists()))).collect();
-        #[cfg(feature = "desktop-tests")]
-        faults::hold();
-        if tx.send((ticket, answer)).is_err() {
-            return;
+}
+
+/// The check's wake, posted to the page host.
+pub fn rechecked() {
+    flow_step(|f, w| f.refresh(w));
+}
+
+/// The page as the flow sees it: the user items read live from the app, its edits through the hub, the check's thread
+/// and channel, its lines and its confirm row.
+struct PageWorld;
+
+impl World for PageWorld {
+    fn live(&self) -> Live {
+        match hooks().and_then(|h| (h.live)()) {
+            Some((revision, items)) => Live { revision: Some(revision), items: items.into_iter().map(|(k, _, broken)| (k, broken)).collect() },
+            None => Live::default(),
         }
-        #[cfg(feature = "desktop-tests")]
-        if faults::lose_wake() {
-            return;
+    }
+
+    fn remove(&mut self, keys: Vec<EntryKey>) {
+        if let Some(p) = page() {
+            apply(&p, CommandsEdit::Remove(keys), false);
         }
-        for _ in 0..3 {
-            // SAFETY: a post to the page host, by value; it carries no pointer, so a window that is gone loses nothing.
-            if unsafe { PostMessageW(Some(HWND(host as *mut _)), WM_COMMANDS_CHECKED, WPARAM(0), LPARAM(0)) }.is_ok() {
+    }
+
+    fn mark(&mut self, marks: Vec<(EntryKey, bool)>) {
+        if let Some(p) = page() {
+            apply(&p, CommandsEdit::Checked(marks), false);
+        }
+    }
+
+    fn take_answer(&mut self) -> Option<Result<Answer, Lost>> {
+        #[cfg(feature = "desktop-tests")]
+        if faults::taking_held() {
+            return None;
+        }
+        CHECKED.with(|c| {
+            let mut c = c.borrow_mut();
+            let got = c.as_ref()?.try_recv();
+            match got {
+                Ok(a) => {
+                    *c = None;
+                    Some(Ok(a))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *c = None;
+                    log("settings: the check before 全部移除 ended without an answer; nothing removed");
+                    Some(Err(Lost))
+                }
+            }
+        })
+    }
+
+    /// Whether each path exists is asked again off this thread, since a path on a share may take long to answer; the
+    /// thread only sends its answer and wakes the page, which decides.
+    fn start(&mut self, ticket: u64, keys: &[EntryKey]) -> bool {
+        let Some(host) = page().and_then(|p| p.host()) else { return false };
+        let Some((_, items)) = hooks().and_then(|h| (h.live)()) else { return false };
+        let items: Vec<(EntryKey, String)> = items.into_iter().filter(|(k, _, _)| keys.contains(k)).map(|(k, path, _)| (k, path)).collect();
+        let (tx, rx) = mpsc::channel::<Answer>();
+        CHECKED.with(|c| *c.borrow_mut() = Some(rx));
+        let host = host.0 as isize;
+        let spawned = std::thread::Builder::new().name("commands-check".into()).spawn(move || {
+            // Only `Ok(false)` is absence; an error says nothing (B1).
+            let answer: Vec<(EntryKey, Found)> = items.into_iter().map(|(k, path)| (k, Found::of(std::path::Path::new(&path).try_exists()))).collect();
+            #[cfg(feature = "desktop-tests")]
+            faults::hold();
+            if tx.send((ticket, answer)).is_err() {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        // The answer waits in the channel: the page's next refresh or click takes it (`drain`).
-        log("settings: the check before 全部移除 could not wake the page; its next refresh or click takes the answer");
-    });
-    if spawned.is_err() {
-        log("settings: the check before 全部移除 could not start; nothing removed");
-        STATE.with(|st| st.borrow_mut().bulk.abandon());
-        CHECKED.with(|c| *c.borrow_mut() = None);
-        p.say(text::CHECK_LOST);
-    }
-}
-
-/// The page's wake for the check's answer.
-pub fn rechecked() {
-    drain();
-}
-
-/// Takes the pending check's answer, if one has come, on this thread: at the wake, and at every refresh and click of
-/// the page, so a lost wake is made up at the next one and never blocks a retry (B3). An empty wake leaves a pending
-/// check alone; a check whose thread ended without an answer is abandoned and removes nothing.
-fn drain() {
-    let Some(p) = page() else { return };
-    let got = CHECKED.with(|c| c.borrow().as_ref().map(|rx| rx.try_recv()));
-    let (ticket, answer) = match got {
-        None | Some(Err(mpsc::TryRecvError::Empty)) => return,
-        Some(Err(mpsc::TryRecvError::Disconnected)) => {
+            #[cfg(feature = "desktop-tests")]
+            if faults::lose_wake() {
+                return;
+            }
+            for _ in 0..3 {
+                // SAFETY: a post to the page host, by value; it carries no pointer, so a window that is gone loses nothing.
+                if unsafe { PostMessageW(Some(HWND(host as *mut _)), WM_COMMANDS_CHECKED, WPARAM(0), LPARAM(0)) }.is_ok() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // The answer waits in the channel: the page's next refresh or click takes it.
+            log("settings: the check before 全部移除 could not wake the page; its next refresh or click takes the answer");
+        });
+        if spawned.is_err() {
+            log("settings: the check before 全部移除 could not start; nothing removed");
             CHECKED.with(|c| *c.borrow_mut() = None);
-            if STATE.with(|st| st.borrow().bulk.pending()) {
-                STATE.with(|st| st.borrow_mut().bulk.abandon());
-                log("settings: the check before 全部移除 ended without an answer; nothing removed");
-                p.say(text::CHECK_LOST);
-            }
-            return;
+            return false;
         }
-        Some(Ok(got)) => got,
-    };
-    let decision = STATE.with(|st| {
-        let mut st = st.borrow_mut();
-        let generation = st.generation;
-        st.bulk.answer(ticket, &answer, generation)
-    });
-    let Some(decision) = decision else { return };
-    // The pending check ended with this answer: its channel goes with it.
-    CHECKED.with(|c| *c.borrow_mut() = None);
-    log(&format!("settings: the check before 全部移除 answered: {}", decision_name(&decision)));
-    match decision {
-        // Removed here, on this thread, right after the decision: nothing ran in between (B1).
-        Decision::Remove(keys) => apply(&p, CommandsEdit::Remove(keys), false),
-        Decision::AskAgain { marks } => {
-            apply(&p, CommandsEdit::Checked(marks), false);
-            ask_again(text::BROKEN_CHANGED);
-        }
-        Decision::Unknown { marks, unknown } => {
-            if !marks.is_empty() {
-                apply(&p, CommandsEdit::Checked(marks), false);
+        true
+    }
+
+    fn say(&mut self, line: Said) {
+        let Some(p) = page() else { return };
+        let unknown;
+        let t = match line {
+            Said::Checking => text::CHECKING,
+            Said::CheckPending => text::CHECK_PENDING,
+            Said::CheckLost => text::CHECK_LOST,
+            Said::NoBroken => text::NO_BROKEN,
+            Said::BrokenChanged => text::BROKEN_CHANGED,
+            Said::ItemChanged => text::ITEM_CHANGED,
+            Said::Gone => text::GONE,
+            Said::ChangedDuringCheck => text::CHANGED_DURING_CHECK,
+            Said::Unknown(n) => {
+                unknown = text::unknown_paths(n);
+                unknown.as_str()
             }
-            if let Some(p) = page() {
-                p.say(&text::unknown_paths(unknown));
-            }
+        };
+        log(&format!("settings: 全部移除 flow: {line:?}"));
+        p.say(t);
+    }
+
+    fn show(&mut self, row: Option<&Confirm>) {
+        if let Some(p) = page() {
+            p.show_confirm(row);
         }
-        Decision::Stale => ask_again(text::BROKEN_CHANGED),
     }
 }
 
-fn decision_name(d: &Decision) -> String {
-    match d {
-        Decision::Remove(k) => format!("remove {}", k.len()),
-        Decision::AskAgain { marks } => format!("ask again ({} checked)", marks.len()),
-        Decision::Unknown { unknown, .. } => format!("{unknown} could not be checked; nothing removed"),
-        Decision::Stale => "the user items changed since it started; nothing removed".to_string(),
-    }
-}
-
-/// Nothing was removed: the row asks again with the items failed now, at the generation now, or says none is.
-fn ask_again(line: &str) {
-    let Some(p) = page() else { return };
-    let (broken, generation) = STATE.with(|st| {
-        let st = st.borrow();
-        (commands::broken_items(&st.rows), st.generation)
-    });
-    if broken.is_empty() {
-        p.say(text::NO_BROKEN);
-    } else {
-        p.say(line);
-        p.show_confirm(Some(Confirm::Broken(broken, generation)));
-    }
-}
-
-/// Test builds only: faults the desktop tests set through the page's script, to force a slow check and a lost wake.
+/// Test builds only: faults the desktop tests set through the page's script, to force a slow check and a lost wake,
+/// and the signals that say each took effect.
 #[cfg(feature = "desktop-tests")]
 mod faults {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static HOLD: AtomicBool = AtomicBool::new(false);
+    static HELD: AtomicBool = AtomicBool::new(false);
     static LOSE_WAKE: AtomicBool = AtomicBool::new(false);
+    static SKIPPED: AtomicBool = AtomicBool::new(false);
+    static HOLD_TAKING: AtomicBool = AtomicBool::new(false);
+
+    /// While on, the page takes no answer of the check: a test sees the state before any step of the page takes it.
+    pub fn set_hold_taking(on: bool) {
+        HOLD_TAKING.store(on, Ordering::SeqCst);
+    }
+
+    pub fn taking_held() -> bool {
+        HOLD_TAKING.load(Ordering::SeqCst)
+    }
 
     pub fn set_hold(on: bool) {
         HOLD.store(on, Ordering::SeqCst);
     }
 
     pub fn set_lose_wake() {
+        SKIPPED.store(false, Ordering::SeqCst);
         LOSE_WAKE.store(true, Ordering::SeqCst);
     }
 
-    /// The check's thread waits here, after it has its answer, while a test holds it; at most 60 s.
+    /// The check's thread waits here, after it has its answer, while a test holds it; at most 60 s. `held()` says so
+    /// while it waits.
     pub fn hold() {
         let mut waited = 0;
         while HOLD.load(Ordering::SeqCst) && waited < 3000 {
+            HELD.store(true, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(20));
             waited += 1;
         }
+        HELD.store(false, Ordering::SeqCst);
     }
 
-    /// Whether this check's wake is to be lost (once).
+    /// Whether this check's wake is to be lost (once); `skipped()` says so from then on.
     pub fn lose_wake() -> bool {
-        LOSE_WAKE.swap(false, Ordering::SeqCst)
+        let lose = LOSE_WAKE.swap(false, Ordering::SeqCst);
+        if lose {
+            SKIPPED.store(true, Ordering::SeqCst);
+        }
+        lose
+    }
+
+    pub fn held() -> bool {
+        HELD.load(Ordering::SeqCst)
+    }
+
+    pub fn skipped() -> bool {
+        SKIPPED.load(Ordering::SeqCst)
     }
 }
 
@@ -1193,7 +1191,7 @@ pub fn test_lines(esc: impl Fn(&str) -> String) -> String {
         let st = st.borrow();
         let shown: Vec<String> = st.shown.iter().map(|&i| format!("{}\t{}", st.rows[i].line1(), st.rows[i].line2())).collect();
         let aliases: Vec<String> = st.aliases.iter().map(AliasRow::line).collect();
-        (shown, aliases, st.confirm.is_some(), st.query.clone(), commands::filter_title(st.filter), st.lines.clone())
+        (shown, aliases, st.row_open, st.query.clone(), commands::filter_title(st.filter), st.lines.clone())
     });
     out.push_str(&format!("commands_query\t{}\n", esc(&query)));
     out.push_str(&format!("commands_filter\t{filter}\n"));
@@ -1253,17 +1251,24 @@ pub fn kept_line() -> String {
     let shown = page().is_some();
     let (rows, aliases, confirm, checking) = STATE.with(|st| {
         let st = st.borrow();
-        (st.rows.len(), st.aliases.len(), st.confirm.is_some(), st.bulk.pending())
+        (st.rows.len(), st.aliases.len(), st.row_open, st.checking)
     });
     let matcher = MATCHER.with(|m| m.borrow().is_some());
     let waiting = CHECKED.with(|c| c.borrow().is_some());
-    format!(
+    let kept = format!(
         "commands_kept\t{}\t{rows}\t{aliases}\t{}\t{}\t{}\n",
         u8::from(shown),
         u8::from(confirm),
         u8::from(matcher),
         u8::from(checking || waiting)
-    )
+    );
+    kept + &faults_line()
+}
+
+/// Test builds only: whether the check's thread is held with its answer, and whether a wake was skipped.
+#[cfg(feature = "desktop-tests")]
+pub fn faults_line() -> String {
+    format!("commands_faults\t{}\t{}\n", u8::from(faults::held()), u8::from(faults::skipped()))
 }
 
 /// Test builds only: runs a script of the page's own steps, one per line, `step\targument`: `query` (types the search
@@ -1322,8 +1327,10 @@ pub fn test_script(script: &str) -> bool {
             "hold_check" => faults::set_hold(true),
             "release_check" => faults::set_hold(false),
             "lose_wake" => faults::set_lose_wake(),
+            "hold_taking" => faults::set_hold_taking(true),
+            "release_taking" => faults::set_hold_taking(false),
             "confirm" => {
-                if STATE.with(|st| st.borrow().confirm.is_none()) {
+                if !STATE.with(|st| st.borrow().row_open) {
                     return false;
                 }
                 // SAFETY: a plain query of our own control's id.
