@@ -440,6 +440,10 @@ fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi
 /// The height `text` takes wrapped at `width` in `font`.
 fn label_height(text: &str, width: i32, font: HFONT) -> i32 {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
+    // An empty slice reaches DrawTextW as a dangling pointer with a count of 0: an empty text measures nothing.
+    if wide.is_empty() {
+        return 0;
+    }
     let mut r = RECT { left: 0, top: 0, right: width.max(1), bottom: 0 };
     // SAFETY: measuring on the screen's device context with our own font, released here.
     unsafe {
