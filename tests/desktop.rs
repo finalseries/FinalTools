@@ -798,6 +798,9 @@ fn clear_history_through_the_window_menu_cancelled_keeps_usage() {
     let l = setup.start();
     l.summon();
     l.search("tool");
+    // Enter only once Tool is the selected row and the input window is in front.
+    l.wait("Tool selected", |s| matches!(&s.pick, Some((list, i)) if list == "row" && s.rows.get(*i).is_some_and(|r| r.name == "Tool")));
+    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Enter; {}", desk_report());
     press(VK_RETURN);
     assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()));
     close_targets();
