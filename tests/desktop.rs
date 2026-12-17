@@ -11030,6 +11030,12 @@ mod preferences {
                 p.get("commands_kept").split('\t').nth(5).unwrap_or("")
             }
 
+            /// The test-only fault signals: whether the check's thread is held with its answer, whether a wake was skipped.
+            fn faults(p: &Page) -> (bool, bool) {
+                let mut f = p.get("commands_faults").split('\t').map(|v| v == "1");
+                (f.next().unwrap_or(false), f.next().unwrap_or(false))
+            }
+
             /// Re-check B1 to B3, the review's schedule: a.txt and b.txt missing, 全部移除 accepted, its check held
             /// after it has found both absent. While it is held, a second 移除全部失效项 is refused; a.txt comes back,
             /// is removed on its own and added again, pinned and given an alias. Released, the old answer is stale:
@@ -11052,10 +11058,12 @@ mod preferences {
                 run(&l, &setup, &[("hold_check", ""), ("click", "移除全部失效项")]);
                 page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
                 run(&l, &setup, &[("confirm", "")]);
-                let p = page(&l, &setup, "the check pending", |p| p.get("commands_status") == "正在确认这些条目是否仍然失效…");
+                // The thread has its answer (both absent) and is held with it, before anything changes.
+                let p = page(&l, &setup, "the answer held", |p| faults(p).0);
+                assert_eq!(p.get("commands_status"), "正在确认这些条目是否仍然失效…");
                 assert_eq!(checking(&p), "1", "B2: one check pending: {}", p.get("commands_kept"));
                 run(&l, &setup, &[("click", "移除全部失效项")]);
-                let p = page(&l, &setup, "a second 移除全部失效项 refused", |p| p.get("commands_status") == "上一次的确认还没有结束，请稍候。");
+                let p = page(&l, &setup, "a second 移除全部失效项 refused", |p| p.get("commands_status") == "上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。");
                 assert!(p.get("commands_confirm").starts_with("0\t"), "B2: no second row while one check is pending");
 
                 std::fs::write(&a, b"back").unwrap();
@@ -11067,7 +11075,8 @@ mod preferences {
                 let p = page(&l, &setup, "the replacement pinned with an alias", |p| {
                     p.rows.iter().any(|r| r.0.starts_with("a.txt") && r.0.contains("已固定")) && p.aliases.iter().any(|a| a.starts_with("zqa　→　a.txt"))
                 });
-                assert_eq!(checking(&p), "1", "still held: {}", p.get("commands_kept"));
+                assert_eq!(checking(&p), "1", "still pending: {}", p.get("commands_kept"));
+                assert!(faults(&p).0, "still held with its answer");
 
                 run(&l, &setup, &[("release_check", "")]);
                 let p = page(&l, &setup, "the stale answer dropped", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
@@ -11102,10 +11111,9 @@ mod preferences {
                 run(&l, &setup, &[("lose_wake", ""), ("click", "移除全部失效项")]);
                 page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
                 run(&l, &setup, &[("confirm", "")]);
-                page(&l, &setup, "the check pending", |p| p.get("commands_status") == "正在确认这些条目是否仍然失效…");
-                // The thread has long had its answer; with no wake, nothing took it.
-                std::thread::sleep(Duration::from_millis(500));
-                let p = page(&l, &setup, "still pending without a wake", |p| p.get("commands_status") == "正在确认这些条目是否仍然失效…");
+                // The thread sent its answer and skipped the wake; no step of the page has taken the answer since.
+                let p = page(&l, &setup, "the wake skipped", |p| faults(p).1);
+                assert_eq!(p.get("commands_status"), "正在确认这些条目是否仍然失效…", "nothing took the answer without a wake");
                 assert_eq!(checking(&p), "1", "{}", p.get("commands_kept"));
                 assert_eq!(p.names(), ["c.txt", "d.txt"]);
                 let mut last = None;

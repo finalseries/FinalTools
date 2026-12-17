@@ -714,7 +714,7 @@ pub fn run(opts: Options) -> i32 {
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
     settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
-    settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply });
+    settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply, live: commands_live });
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     start_engine(&opts.data_dir, clip_settings, h.hwnd);
@@ -1068,9 +1068,48 @@ fn commands_current() -> Option<settings::CommandsNow> {
         settings::CommandsNow {
             rows: ft_prefs_core::commands::rows(&inputs),
             aliases: ft_prefs_core::commands::alias_rows(a.session.entries(), a.session.user(), a.session.catalog().all_scanned()),
-            user_items: a.session.user().user_items.iter().map(|u| (EntryKey::for_user_item(&u.path), u.path.clone())).collect(),
         }
     })
+}
+
+thread_local! {
+    /// The revision of the user items and of what belongs to them, for the 指令 page's confirm rows and its check
+    /// before 全部移除: advanced by [`dispatch`] in the same step as every change (`ft_prefs_core::bulk::advances`).
+    static USER_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The user items now, for the 指令 page: the revision, and each item's key, path and 已失效 mark, read live.
+fn commands_live() -> Option<settings::UserItemsNow> {
+    with(|a| {
+        let items = a
+            .session
+            .user()
+            .user_items
+            .iter()
+            .map(|u| {
+                let key = EntryKey::for_user_item(&u.path);
+                let broken = a.session.entries().get(&key).is_some_and(|i| i.entry.broken);
+                (key, u.path.clone(), broken)
+            })
+            .collect();
+        (USER_REVISION.with(|r| r.get()), items)
+    })
+}
+
+/// Whether `event`, about to go to the session, is a check that changes a user item's 已失效 mark.
+fn changes_marks(a: &App, event: &Event) -> bool {
+    match event {
+        Event::UserItemsChecked(list) => ft_prefs_core::bulk::marks_change(list, |k| a.session.entries().get(k).map(|i| i.entry.broken)),
+        _ => false,
+    }
+}
+
+/// Advances the user items' revision if the step that gave `effects` changed them (or panicked, which may have).
+fn advance_revision(marks: bool, effects: Option<&[Effect]>) {
+    let saves = effects.is_none_or(|e| e.iter().any(|e| matches!(e, Effect::SaveUserData)));
+    if ft_prefs_core::bulk::advances(saves, marks) {
+        USER_REVISION.with(|r| r.set(r.get() + 1));
+    }
 }
 
 /// The hub of the 指令 page: one edit, through 01's session for the user data, `preferences.json` for a disabled
@@ -1845,7 +1884,11 @@ fn dispatch(event: Event) {
     );
     let effects = with(|a| {
         let now = a.start.elapsed().as_millis() as u64;
-        guarded("session event", || a.session.handle(now, event))
+        let marks = changes_marks(a, &event);
+        let effects = guarded("session event", || a.session.handle(now, event));
+        // In the same step as the change: nothing runs between the session's change and the revision's advance.
+        advance_revision(marks, effects.as_deref());
+        effects
     })
     .flatten()
     .unwrap_or_default();
@@ -3019,7 +3062,10 @@ fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::Hotkeys
 fn dispatch_saved(event: Event) {
     let effects = with(|a| {
         let now = a.start.elapsed().as_millis() as u64;
-        guarded("session event", || a.session.handle(now, event))
+        let marks = changes_marks(a, &event);
+        let effects = guarded("session event", || a.session.handle(now, event));
+        advance_revision(marks, effects.as_deref());
+        effects
     })
     .flatten()
     .unwrap_or_default();

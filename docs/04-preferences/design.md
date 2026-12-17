@@ -540,7 +540,7 @@ feature, hook or timer is added. One short-lived thread checks the paths before 
 | The model | `ft-prefs-core/src/commands.rs` | Pure. The rows (system entries, user items, the named actions this build runs, the content actions), the category filter and the search with 01's matcher over the names and aliases, what each row allows (设置 is never disabled, a content action is never pinned or aliased, only a user item is removed), a row's full details, the alias list with its owners, and every text of the page. |
 | The page | `ft-launcher-win/src/settings/commands.rs` | 查找 and the category list; the overview, an owner-drawn list of two lines a row; under it the selected row whole (名称, 类别 with its marks, 位置, 别名, 快捷键), wrapped; 固定 / 停用 / 移除 for the selected row, 添加文件… / 添加文件夹… / 移除全部失效项 for the list; the alias list with its field, 新增别名, 修改, 删除; one status line under each block. Files dropped on the page are added (`DragAcceptFiles` on the page host while the page shows). |
 | The picker | `ft-launcher-win/src/dialogs.rs` (`pick_files`, `collect_picked`) | 添加文件… takes several files at once: 01's file dialog with `FOS_ALLOWMULTISELECT`, read through `GetResults`. The original 01 picker (`pick_path`) and its launcher caller are unchanged; the 指令 page calls `pick_files` for 添加文件… and `pick_path` for 添加文件夹…, so folders stay one per pick. |
-| The hub | `app.rs` (`commands_apply`) | One edit of the page: pins, user items and aliases go to 01's session as its own commands; an entry's 停用 changes `preferences.json` and an action's changes `actions.json`, each under the store's generation as the other pages do; a removed user item leaves the disabled set too; the paths checked before 全部移除 go to 01's session as its own check does. The overview is read again after each edit and when the catalog, 01's user data or a settings file changes. |
+| The hub | `app.rs` (`commands_apply`) | One edit of the page: pins, user items and aliases go to 01's session as its own commands; an entry's 停用 changes `preferences.json` and an action's changes `actions.json`, each under the store's generation as the other pages do; a removed user item leaves the disabled set too; the paths checked before 全部移除 go to 01's session as its own check does; `commands_live` gives the page the user items with the revision `dispatch` advances. The overview is read again after each edit and when the catalog, 01's user data or a settings file changes. |
 
 ### 8.1 Choices and their reasons
 
@@ -550,27 +550,38 @@ feature, hook or timer is added. One short-lived thread checks the paths before 
   writes that one, so 03's own settings and the page cannot disagree.
 - **Confirm rows, not dialogs** (SAFE-404). 移除 and 移除全部失效项 open a row under the buttons with 取消 focused. No
   nested message loop is entered, so the tray, 退出 and the hotkeys need nothing new, and a held Enter lands on 取消.
-- **全部移除 checks first.** 已失效 is 01's last check, which may be older than the row: a file can come back while the
-  row is open. So 全部移除 asks again whether each named path exists, on a thread of its own (a path on a share may
-  take long to answer, so a check on the UI thread at the click could not be bounded). The decision is pure
-  (`ft-prefs-core/src/bulk.rs`, `Bulk`) and holds three rules:
-  - **B1, only what was confirmed, only when surely absent.** The thread asks `Path::try_exists`; only `Ok(false)`
-    is absence. An error (access denied to a parent, a share that does not answer, a name the system refuses) for
-    any item removes nothing, and the status line counts the items that could not be checked. The items are removed
-    on the UI thread, right after the decision, and only the keys the row named; nothing is removed from the thread.
-  - **B2, one check, and any change cancels it.** At most one check is pending; 移除全部失效项 while one is pending
-    says so and opens no row. The page keeps a generation, bumped at every refresh that changes the user items, their
-    paths or their 已失效 marks (an add, a removal, the same path added again, a recovery). The check carries the
-    generation it started at; an answer that arrives at another generation removes nothing, and the row asks again
-    with the items failed now (or says none is). A current answer in which an item exists removes nothing either:
-    01's session takes the marks as it takes its own check, and the row asks again.
-  - **B3, the pending check always ends.** When its answer is taken, when the thread cannot start, when the thread
-    ends without an answer, and when the page goes (`dispose`). The answer goes into a channel and the thread posts a
-    wake to the page host (up to three tries, 50 ms apart); the page also takes a waiting answer at every refresh and
-    every click, so a wake that was lost is made up at the next one. A wake with nothing waiting leaves the pending
-    check alone.
-  Two fault seams exist only in test builds: one holds the thread after it has its answer, one loses its wake once;
-  the desktop tests use them to force the review's schedule and a failed post.
+- **Confirm rows act as they were shown; 全部移除 checks first.** 已失效 is 01's last check, which may be older than
+  the row: a file can come back while the row is open. So 全部移除 asks again whether each named path exists, on a
+  thread of its own (a path on a share may take long to answer, so a check on the UI thread at the click could not be
+  bounded). The page's handlers step one pure state machine (`ft-prefs-core/src/bulk.rs`, `Flow`) through a small
+  interface to the page (`World`), so the order below is the tested order:
+  - **One revision, advanced where things change.** `app.rs` keeps one counter for the user items and what belongs to
+    them, advanced in `dispatch`, in the same step as the change, before anything else runs: when 01's session
+    answers an event with `SaveUserData` (every add, removal, re-add, pin, unpin, alias add, rename or removal, the
+    usage history, from the page or the input window alike) or the event is a check that changes an item's 已失效
+    mark (`advances`, `marks_change`). Nothing in 01's session changes: a test drives 01's own `Session` through
+    random schedules of every command, the input window's menu, launches and their outcomes, checks and catalog
+    replacements, and shows that no step changes the user data or a mark without advancing the revision.
+  - **A row acts as it was shown.** Each confirm row carries what it names and the revision it was shown at. A click
+    on its 移除 or 全部移除 goes to the flow before any answer is taken; if the revision or what the row names differs
+    from the live state, the click removes nothing and the row is shown again with the live state (这个条目有变化，请重新
+    确认。 or 已失效的条目有变化，请重新确认。). No refresh or answer puts another row in place of an open one, so a click on
+    移除 can never accept a 全部移除 row, nor the reverse.
+  - **The decision reads the revision live; removal follows in the same step** (B1). When an answer is taken, the
+    revision is read then and compared with the one the check started at. Only if they are equal and every confirmed
+    path was found surely absent (`Path::try_exists` returned `Ok(false)`) are the confirmed keys removed, right then,
+    with no refresh, answer or message in between. An error for any item removes nothing, and the status line counts
+    the items that could not be checked. A moved revision removes nothing, and the 全部移除 row asks again with the live
+    count; if another confirm row is open then, it stays and the status line says 确认期间自添条目有变化，未移除任何条目。.
+  - **One check, and it always ends** (B2, B3). 移除全部失效项 while a check is pending opens no row and says so. The
+    check ends when its answer is taken, when its thread cannot start, when the thread ends without an answer, and
+    when the page goes (`dispose`). The thread sends its answer to a channel and posts a wake to the page host (three
+    tries, 50 ms apart); every refresh and click of the page also takes a waiting answer. An empty wake changes
+    nothing.
+  The model's tests run random schedules over the person's steps, the thread's answers (absent, present, error) and
+  its death, every kind of change, files coming and going, 01's checks, refreshes and disposal, and assert at every
+  removal that a confirmation allows it. Two fault seams exist only in test builds (the thread held with its answer,
+  one wake skipped), each with a signal in the test state, for the desktop tests.
 - **The page lets go when it goes.** One function (`dispose`) drops the rows, the indexed names, the aliases, the
   confirm row, a pending check and the matcher's scratch. It runs when the page is switched away and when the window
   is destroyed (`WM_DESTROY`, before its children go), so a later refresh finds no page and sends nothing to a
@@ -610,5 +621,11 @@ feature, hook or timer is added. One short-lived thread checks the paths before 
   the page. A new alias equal to them after folding is refused, and a rename keeps the rule.
 - The Microsoft pages do not say whether a drop on a child control reaches the window that accepted files; a real
   drag and a real multiple pick are the owner's hand checks, and the desktop tests add through the page's script seam.
+- **A page that keeps saying 正在确认….** If a path's check never comes back (a network share that never answers),
+  or its answer came but every wake failed and the page is left idle, the status line keeps saying
+  正在确认这些条目是否仍然失效… and nothing is removed. In the second case any click or change on the page shows the
+  result. In the first, 移除全部失效项 says 上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。;
+  switching to another page and back, or closing and reopening settings, drops the check, and the person can try
+  again. No time limit is added (the coordinator's ruling).
 - The 绑定快捷键 button of REQ-425 comes with PR 8; this page shows the bound hotkeys.
 - A usage change made in the input window while the page shows is seen at the page's next refresh.
