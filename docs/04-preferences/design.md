@@ -1130,9 +1130,14 @@ overwritten.
   history itself. When a restore or an import makes a history limit smaller, the entries beyond it go only through
   PR 9's confirmed step, with the count the confirm step named, as when the limit is lowered on the page (owner's
   item 26; the clipboard limits rule in 12.1).
-- **D11 on restore defaults.** The restored summon and history hotkeys are registered first and win. A command
-  hotkey equal to one of them is not deleted: PR 8's table shows it unavailable (`bindings::clashes`), and the notice
-  names the command, the hotkey and where to change it.
+- **D11 on restore defaults.** The restored summon and history hotkeys are adopted before the command list, and
+  each takes its value from a command row that holds it (PR 8's table, `take_from_commands`). That command hotkey
+  is not deleted: it stays in the list, unregistered, as `SameAs(Summon)` or `SameAs(History)`, shown unavailable,
+  and a restart comes to the same table. The notice is read from the table after the replacement
+  (`backup::taken_by_globals`) and names the command, the hotkey and where to change it, so a pair kept by the swap
+  rule below names no row. After every import or restore the rows the system refused are tried again once
+  (`retry_unavailable`): a value the replacement left as it was is not adopted again, so a default another program
+  held earlier is registered here once it is free.
 - **The order of the two global hotkeys.** When both change, the one whose new value the other holds now goes
   second. When the new values are exactly the current ones swapped, neither changes and the notice names both: a
   swap would need a moment with one of them free, and REQ-416 allows none.

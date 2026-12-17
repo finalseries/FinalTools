@@ -527,6 +527,23 @@ pub fn hotkey_order(summon_now: Hotkey, history_now: Hotkey, summon_new: Hotkey,
     }
 }
 
+/// D11 after a restore, from the table itself (review 13): each command row the summon or the history took its value
+/// from, in list order, as `(index, of_history)`. The row stays in the list and is unavailable; the notice names it.
+/// A row that waits on an earlier command row is not one of them.
+pub fn taken_by_globals(table: &crate::table::HotkeyTable) -> Vec<(usize, bool)> {
+    use crate::table::{Slot, Status, Why};
+    table
+        .commands()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c.row.status {
+            Status::Unavailable(Why::SameAs(Slot::Summon)) => Some((i, false)),
+            Status::Unavailable(Why::SameAs(Slot::History)) => Some((i, true)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The startup entry as an import or a restore reaches it (J5a): the raw Run value and its approval twin, read
 /// together, written and removed. The approval value is never written (D6).
 pub trait StartupIo {
@@ -660,13 +677,11 @@ pub mod text {
         format!("呼出快捷键 {summon_new} 与剪贴板历史快捷键 {history_new} 正好与现在的互换，两者都没有更改，仍使用原来的快捷键。")
     }
 
-    /// D11: a kept command hotkey equal to the restored summon or history hotkey (`bindings::clashes`). It stays in
-    /// the list, unregistered, and its row shows it unavailable; `index` counts from 0, `target` is its command's name.
-    pub fn restore_clash(index: usize, hotkey: &str, target: &str, with: crate::table::Slot) -> String {
-        let other = match with {
-            crate::table::Slot::Summon => "呼出快捷键",
-            crate::table::Slot::History => "剪贴板历史快捷键",
-        };
+    /// D11: a kept command hotkey equal to the restored summon or history hotkey, as the table holds it after the
+    /// restore ([`super::taken_by_globals`]). It stays in the list, unregistered, and its row shows it unavailable;
+    /// `index` counts from 0, `target` is its command's name.
+    pub fn restore_clash(index: usize, hotkey: &str, target: &str, of_history: bool) -> String {
+        let other = if of_history { "剪贴板历史快捷键" } else { "呼出快捷键" };
         format!("第 {} 个指令快捷键 {hotkey}（{}）与恢复默认后的{other}相同，现在不可用；请在设置的「快捷键」页更换。", index + 1, short(target))
     }
 
@@ -1107,9 +1122,125 @@ mod tests {
         assert_eq!(at, vec![(1, crate::table::Slot::Summon), (2, crate::table::Slot::History)]);
         assert_eq!(r.prefs.command_hotkeys.iter().count(), 4, "none is dropped");
         assert_eq!(
-            text::restore_clash(1, "Alt+Space", "睡眠", crate::table::Slot::Summon),
+            text::restore_clash(1, "Alt+Space", "睡眠", false),
             "第 2 个指令快捷键 Alt+Space（睡眠）与恢复默认后的呼出快捷键相同，现在不可用；请在设置的「快捷键」页更换。"
         );
+        assert_eq!(
+            text::restore_clash(2, "Alt+V", "a", true),
+            "第 3 个指令快捷键 Alt+V（a）与恢复默认后的剪贴板历史快捷键相同，现在不可用；请在设置的「快捷键」页更换。"
+        );
+    }
+
+    /// The system as these tests see it: one holder per combination, a row of ours by its id or another program
+    /// (`None`). RegisterHotKey fails for a combination anyone holds; UnregisterHotKey for an id it does not know.
+    #[derive(Default)]
+    struct System {
+        held: Vec<(Option<crate::table::HotkeyId>, Hotkey)>,
+    }
+
+    impl System {
+        fn holder(&self, hk: Hotkey) -> Option<Option<crate::table::HotkeyId>> {
+            self.held.iter().find(|(_, h)| *h == hk).map(|(id, _)| *id)
+        }
+    }
+
+    impl crate::table::Registrar for System {
+        fn register(&mut self, id: crate::table::HotkeyId, hk: Hotkey) -> Result<(), crate::table::RegisterError> {
+            if self.holder(hk).is_some() {
+                return Err(crate::table::RegisterError { code: 1409 });
+            }
+            self.held.push((Some(id), hk));
+            Ok(())
+        }
+
+        fn unregister(&mut self, id: crate::table::HotkeyId) -> Result<(), crate::table::RegisterError> {
+            let before = self.held.len();
+            self.held.retain(|(i, _)| *i != Some(id));
+            if self.held.len() == before {
+                return Err(crate::table::RegisterError { code: 1419 });
+            }
+            Ok(())
+        }
+    }
+
+    /// Review 13: a restore applies the summon, then the history, then the command list, as the app's drain does. The
+    /// restored summon and history take their values from the command rows that held them; those rows stay in the
+    /// list, unavailable, and the system holds each value for its fixed slot. A restart reads the files the restore
+    /// wrote into a new table in the start's order and comes to the same table. The notice is read from the table.
+    #[test]
+    fn the_restored_globals_take_their_values_from_the_command_rows() {
+        use crate::table::{HotkeyTable, Slot, Status, Why};
+        let (summon, history) = (Hotkey::DEFAULT, ClipSettings::HOTKEY);
+        let (own_summon, own_history) = (Hotkey { virtual_key: 0x59, ..CTRL_ALT_K }, Hotkey { virtual_key: 0x5A, ..CTRL_ALT_K });
+        let mut prefs = Prefs::default();
+        prefs.command_hotkeys = CommandHotkeys::new(vec![command(CTRL_ALT_X, "action|lock"), command(summon, "action|sleep"), command(history, "item|a")]).unwrap();
+        // Before: the person's own summon and history, every command row held.
+        let mut sys = System::default();
+        let mut table = HotkeyTable::start(own_summon, own_history, &mut sys);
+        table.adopt_commands(&prefs.command_hotkeys, &mut sys);
+        assert!(table.commands().iter().all(|c| matches!(c.row.status, Status::Registered(_))), "{:?}", table.commands());
+        assert_eq!(sys.held.len(), 5);
+        let r = restore_defaults(&ActionSettings::default(), &prefs, summon, history);
+        assert_eq!(hotkey_order(own_summon, own_history, r.launcher.hotkey, r.clipboard.hotkey), HotkeyOrder::SummonFirst);
+        let _ = table.adopt(Slot::Summon, r.launcher.hotkey, &mut sys);
+        let _ = table.adopt(Slot::History, r.clipboard.hotkey, &mut sys);
+        table.adopt_commands(&r.prefs.command_hotkeys, &mut sys);
+        let check = |table: &HotkeyTable, sys: &System, when: &str| {
+            let status: Vec<Status> = table.commands().iter().map(|c| c.row.status).collect();
+            assert!(matches!(status[0], Status::Registered(_)), "{when}: {status:?}");
+            assert_eq!(status[1], Status::Unavailable(Why::SameAs(Slot::Summon)), "{when}");
+            assert_eq!(status[2], Status::Unavailable(Why::SameAs(Slot::History)), "{when}");
+            assert_eq!(table.command_list(), r.prefs.command_hotkeys, "{when}: every command hotkey kept, in order");
+            for (slot, hk) in [(Slot::Summon, summon), (Slot::History, history)] {
+                let Status::Registered(id) = table.row(slot).status else { panic!("{when}: {slot:?} {:?}", table.row(slot)) };
+                assert_eq!(table.row(slot).stored, hk, "{when}");
+                assert_eq!(sys.holder(hk), Some(Some(id)), "{when}: the system holds {slot:?}'s value for it");
+            }
+            assert_eq!(sys.held.len(), 3, "{when}: the summon, the history and the one free command row, nothing else");
+            assert_eq!(taken_by_globals(table), vec![(1, false), (2, true)], "{when}");
+        };
+        check(&table, &sys, "after the restore");
+        let mut sys = System::default();
+        let mut table = HotkeyTable::start(r.launcher.hotkey, r.clipboard.hotkey, &mut sys);
+        table.adopt_commands(&r.prefs.command_hotkeys, &mut sys);
+        check(&table, &sys, "after a restart");
+    }
+
+    /// Review 13: a pair the restore exchanges keeps the values in effect (`HotkeyOrder::Swapped`), so no command
+    /// row equal to a wanted value is taken and the notice, read from the table, names none.
+    #[test]
+    fn a_swapped_pair_takes_no_command_row() {
+        use crate::table::{HotkeyTable, Slot, Status};
+        let (summon, history) = (Hotkey::DEFAULT, ClipSettings::HOTKEY);
+        let mut prefs = Prefs::default();
+        prefs.command_hotkeys = CommandHotkeys::new(vec![command(CTRL_ALT_X, "action|lock")]).unwrap();
+        let mut sys = System::default();
+        // In effect: the summon at the history's default and the other way round.
+        let mut table = HotkeyTable::start(history, summon, &mut sys);
+        table.adopt_commands(&prefs.command_hotkeys, &mut sys);
+        assert_eq!(hotkey_order(history, summon, summon, history), HotkeyOrder::Swapped);
+        // The values in effect stay: adopting them again changes nothing.
+        let _ = table.adopt(Slot::Summon, history, &mut sys);
+        let _ = table.adopt(Slot::History, summon, &mut sys);
+        assert!(matches!(table.commands()[0].row.status, Status::Registered(_)));
+        assert_eq!(taken_by_globals(&table), Vec::new());
+    }
+
+    /// Review 13: a default another program held at start is unavailable; a restore to the same value is `Same` and
+    /// registers nothing, so the app tries the unavailable rows again after the replacement (`retry_unavailable`).
+    /// Once the other program has let it go, that retry holds it.
+    #[test]
+    fn an_unchanged_unavailable_default_is_held_by_the_retry() {
+        use crate::table::{Adopted, HotkeyTable, Slot, Status, Why};
+        let mut sys = System::default();
+        sys.held.push((None, Hotkey::DEFAULT));
+        let mut table = HotkeyTable::start(Hotkey::DEFAULT, ClipSettings::HOTKEY, &mut sys);
+        assert_eq!(table.row(Slot::Summon).status, Status::Unavailable(Why::Taken));
+        sys.held.retain(|(id, _)| id.is_some());
+        assert_eq!(table.adopt(Slot::Summon, Hotkey::DEFAULT, &mut sys), Adopted::Same, "the same value: nothing registered");
+        assert_eq!(table.row(Slot::Summon).status, Status::Unavailable(Why::Taken));
+        let Some(Status::Registered(id)) = table.retry(Slot::Summon, &mut sys) else { panic!("{:?}", table.row(Slot::Summon)) };
+        assert_eq!(sys.holder(Hotkey::DEFAULT), Some(Some(id)));
     }
 
     #[test]

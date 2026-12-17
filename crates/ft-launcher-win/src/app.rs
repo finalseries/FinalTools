@@ -1861,6 +1861,9 @@ fn replace_settings(
     }
     // The links were posted to: applied now, so what follows sees the new values.
     drain_mailboxes();
+    // Review 13: a value the replacement left as it was is not adopted again (the table answers Same), so a row the
+    // system refused earlier, such as a default another program held, is tried again here.
+    retry_unavailable("settings replaced");
     if let Some(now) = general_current() {
         settings::general_changed(&now);
     }
@@ -2006,7 +2009,7 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
 /// command hotkeys, search engines and the do-not-summon list (D11). `confirm` is asked first (default 取消). The kept
 /// values are taken after it, from the values in effect, with the generations they were accepted at, and the
 /// replacement is refused if one was accepted since (finding 11): then they are taken again, once. The D11 lines come
-/// from the same values. The clipboard history's limits go to their defaults through PR 9's confirmed step after the
+/// from the hotkey table after the replacement (review 13). The clipboard history's limits go to their defaults through PR 9's confirmed step after the
 /// files, with the count the confirm step names ([`LimitsStep`]). The answer is the notice; an empty refusal means
 /// the user cancelled.
 fn restore_defaults(mut confirm: impl FnMut(&str) -> bool) -> Result<String, String> {
@@ -2027,20 +2030,24 @@ fn restore_defaults(mut confirm: impl FnMut(&str) -> bool) -> Result<String, Str
         drain_mailboxes();
         let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
         let r = backup::restore_defaults(&actions, &prefs, settings::hotkeys::default_of(HotkeySlot::Summon), settings::hotkeys::default_of(HotkeySlot::History));
-        // D11 (the owner's main plan): the restored summon and history hotkeys win in the table; a kept command hotkey
-        // equal to one stays in the list, unregistered and shown unavailable, and the notice names it.
-        let clashes: Vec<String> = ft_prefs_core::bindings::clashes(&r.prefs.command_hotkeys, r.launcher.hotkey, r.clipboard.hotkey)
-            .into_iter()
-            .filter_map(|c| {
-                let command = r.prefs.command_hotkeys.iter().nth(c.index)?;
-                Some(backup::text::restore_clash(c.index, &hotkey_text(command.hotkey), &command_name(command.target.key()), c.with))
-            })
-            .collect();
         let values = vec![Value::Launcher(r.launcher), Value::Clipboard(r.clipboard), Value::Actions(r.actions), Value::Preferences(r.prefs)];
         match replace_settings(values, None, Some(r.autostart), expect, || {}) {
             Err(t) if t == backup::text::STALE && attempt == 0 => log("restore defaults: a kept value changed meanwhile; taken again"),
             Err(t) => return Err(t),
             Ok(lines) => {
+                // D11 (the owner's main plan, review 13): the restored summon and history were adopted before the
+                // command list, each taking its value from a command row that held it; that row stays in the list,
+                // unregistered and shown unavailable. The notice names the rows the table holds so, read from it.
+                let clashes: Vec<String> = with(|a| {
+                    backup::taken_by_globals(&a.table)
+                        .into_iter()
+                        .filter_map(|(i, of_history)| a.table.commands().get(i).map(|c| (i, c.row.stored, c.target.key().clone(), of_history)))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(i, hk, key, of_history)| backup::text::restore_clash(i, &hotkey_text(hk), &command_name(&key), of_history))
+                .collect();
                 let kept = limits.apply(&mut confirm);
                 log(&format!("restore defaults: done; {} command hotkeys clash", clashes.len()));
                 return Ok(format!("{}{lines}{}{kept}", backup::text::RESTORED, clashes.concat()));

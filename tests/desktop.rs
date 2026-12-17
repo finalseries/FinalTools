@@ -13276,6 +13276,7 @@ mod backup {
     fn restore_defaults_keeps_what_d11_keeps() {
         let _one = serial();
         let (setup, l) = started("restore");
+        hotkey_rows(&l, &setup, "before: the command row holds F16", |c, _| c.len() == 1 && c[0].len() == 5 && c[0][1] == F16_NAME && c[0][3].starts_with("registered "));
         let user_before = std::fs::read(setup.data.join(USER_DATA_FILE)).unwrap();
         let actions_before = file(&setup, Group::Actions);
         let (code, result) = backup(&l, &setup, 3);
@@ -13303,7 +13304,60 @@ mod backup {
         assert_eq!(fake.command, None, "D2: the startup entry is removed");
         assert_eq!(std::fs::read(setup.data.join(USER_DATA_FILE)).unwrap(), user_before, "the command data is not a setting");
         assert!(!setup.data.join("import.pending").exists());
+        // Review 13: the restored summon took F16 from the command row before the list was adopted again; the row is
+        // kept, unregistered and unavailable, and a restart reads the files into the same table.
+        let taken = |c: &[Vec<String>], s: &[String]| {
+            c.len() == 1 && c[0].len() == 5 && c[0][1] == F16_NAME && c[0][2] == "action|lock" && c[0][3] == "same" && s.len() == 2 && s[0] == F16_NAME && s[1].starts_with("registered ")
+        };
+        hotkey_rows(&l, &setup, "after the restore", taken);
         l.quit();
+        let l = setup.start_as_written();
+        hotkey_rows(&l, &setup, "after a restart", taken);
+        l.quit();
+    }
+
+    /// Review 13: the summon at its default, held by another holder at start, is unavailable. A restore leaves the same
+    /// value, which the table answers with Same and does not register; the retry after the replacement registers it
+    /// once the other holder has let it go.
+    #[test]
+    fn restore_defaults_tries_an_unavailable_default_again() {
+        use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS;
+        let _one = serial();
+        let held = hold_chord(HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0), u32::from(F16.virtual_key));
+        assert!(held.granted, "this test holds F16");
+        let mut setup = Setup::new("restore-retry");
+        setup.settings.hotkey = F16;
+        setup.write_settings();
+        let l = setup.start_as_written();
+        hotkey_rows(&l, &setup, "the summon taken at start", |_, s| s.len() == 2 && s[0] == F16_NAME && s[1] == "taken");
+        drop(held);
+        let (code, result) = backup(&l, &setup, 3);
+        assert_eq!(code, 1, "{result}");
+        hotkey_rows(&l, &setup, "the summon held after the restore", |_, s| s.len() == 2 && s[0] == F16_NAME && s[1].starts_with("registered "));
+        l.quit();
+    }
+
+    /// The name the program gives [`F16`] in its state lines and notices.
+    const F16_NAME: &str = "Ctrl+Alt+Shift+F16";
+
+    /// Review 13: waits until the state file's `command` lines (binding, hotkey, target key, status, target state) and
+    /// the summon's `hotkey` line (hotkey, status) satisfy `want`; fails with the last ones seen.
+    fn hotkey_rows(l: &Launcher, setup: &Setup, what: &str, want: impl Fn(&[Vec<String>], &[String]) -> bool) {
+        let split = |rest: &str| rest.split('\t').map(str::to_string).collect::<Vec<_>>();
+        let mut last = None;
+        let ok = wait_until(WAIT, || {
+            let _ = l.state();
+            let Ok(text) = std::fs::read_to_string(setup.state_file()) else { return false };
+            if !text.lines().any(|x| x.starts_with("catalog\t")) {
+                return false;
+            }
+            let commands: Vec<Vec<String>> = text.lines().filter_map(|x| x.strip_prefix("command\t")).map(split).collect();
+            let summon = text.lines().find_map(|x| x.strip_prefix("hotkey\tsummon\t")).map(split).unwrap_or_default();
+            let done = want(&commands, &summon);
+            last = Some((commands, summon));
+            done
+        });
+        assert!(ok, "{what}: not reached; last {last:?}");
     }
 
     /// Finding 12's half this head has: the confirm step's 取消 changes nothing, for an import and for restore defaults,
