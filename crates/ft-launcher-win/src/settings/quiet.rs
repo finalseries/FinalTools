@@ -147,6 +147,8 @@ pub fn menu(names: impl IntoIterator<Item = String>, list: &NoSummonList) -> Vec
     out.into_iter().collect()
 }
 
+/// The list's row, as the other pages' lists (`settings/mod.rs` `CHOICE_ROW_DIP`).
+const ROW_DIP: i32 = 24;
 const ID_FULLSCREEN: u16 = 180;
 const ID_FULLSCREEN_NOTE: u16 = 181;
 const ID_LIST_LABEL: u16 = 182;
@@ -162,6 +164,7 @@ const ID_LINE: u16 = 190;
 pub const ID_FULLSCREEN_PUB: u16 = ID_FULLSCREEN;
 pub const ID_ADD_PUB: u16 = ID_ADD;
 pub const ID_REMOVE_PUB: u16 = ID_REMOVE;
+pub const ID_PICK_PUB: u16 = ID_PICK;
 
 const CHECK_DIP: i32 = 22;
 const LABEL_DIP: i32 = 20;
@@ -265,10 +268,13 @@ impl Page {
         [self.list]
     }
 
-    pub fn set_font(&self, font: HFONT) {
+    /// The font at `dpi`, and what follows from it: the list's row height (as the other pages' lists, so a name is not
+    /// clipped after a DPI change) and its horizontal extent.
+    pub fn set_font(&self, font: HFONT, dpi: u32) {
         for c in self.all() {
             controls::set_font(c, font);
         }
+        controls::set_row_height(self.list, s(ROW_DIP, dpi));
         self.set_extent(font);
     }
 

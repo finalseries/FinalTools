@@ -1513,6 +1513,71 @@ mod pr6_tests {
         (t, f)
     }
 
+    /// Sketch 12.1: PR 5's long walk with PR 6's operations added: reconciles under a random block with a fresh or a
+    /// repeated foreground, a rival that takes and lets go of a combination, a stuck release. PR 5's walk
+    /// (`a_long_walk_keeps_the_invariants`) stays as it is. After every step: no id is registered twice (the fake
+    /// refuses a second registration of a held combination), the two slots store different values, the table and the
+    /// system agree on what is held, a yielded row is not held, and a refused change leaves its row as it was.
+    #[test]
+    fn a_long_walk_with_reconcile_keeps_the_invariants() {
+        let (mut t, mut sys) = started();
+        let keys = [k(0x78), k(0x7A), k(0x7C), k(0x7D), k(0x7E), k(0x07)];
+        let index = |s: Slot| Slot::ALL.iter().position(|x| *x == s).unwrap_or(0) as u32;
+        let mut seed = 0x9E37_79B9u32;
+        // Yielded, returned, lost, recovered: each must come up in the walk.
+        let mut seen = [0u32; 4];
+        for step in 0..8000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let slot = Slot::ALL[(seed % 2) as usize];
+            let hk = keys[(seed / 2 % keys.len() as u32) as usize];
+            let before = t.row(slot);
+            match seed / 16 % 7 {
+                0 => {
+                    let _ = t.adopt(slot, hk, &mut sys);
+                }
+                1 => {
+                    let fail = seed / 128 % 3 == 0;
+                    let out = t.change(slot, hk, before.stored, &mut sys, |_| if fail { Err(SaveRefused::Refused) } else { Ok(()) });
+                    if let Outcome::Refused(_) = out {
+                        assert_eq!(t.row(slot), before, "step {step}: a refused change leaves its row");
+                    }
+                }
+                2 => {
+                    let _ = t.retry(slot, &mut sys);
+                }
+                3..=5 => {
+                    let block = seed / 128 % 4;
+                    let fresh = seed / 512 % 2 == 0;
+                    let r = t.reconcile(|s| block & (1 << index(s)) == 0, fresh, &mut sys);
+                    for s in &r.yielded {
+                        assert_eq!(t.row(*s).status, Status::Yielded, "step {step}");
+                    }
+                    for (s, _) in &r.lost {
+                        assert_eq!(t.row(*s).status, Status::Unavailable(Why::Lost), "step {step}");
+                    }
+                    for s in r.returned.iter().chain(&r.recovered) {
+                        assert!(matches!(t.row(*s).status, Status::Registered(_)), "step {step}");
+                    }
+                    seen[0] += r.yielded.len() as u32;
+                    seen[1] += r.returned.len() as u32;
+                    seen[2] += r.lost.len() as u32;
+                    seen[3] += r.recovered.len() as u32;
+                }
+                _ if seed / 64 % 5 == 0 => sys.stuck = 1,
+                _ => sys.others = if sys.others.is_empty() { vec![hk] } else { vec![] },
+            }
+            assert_ne!(t.row(Slot::Summon).stored, t.row(Slot::History).stored, "step {step}");
+            let held: Vec<u16> = Slot::ALL.iter().filter_map(|s| match t.row(*s).status { Status::Registered(id) => Some(id.0), _ => None }).collect();
+            assert_eq!(held.len() + t.aside().len(), sys.ours.len(), "step {step}: the table and the system agree");
+            for id in &held {
+                assert!(sys.ours.contains_key(id), "step {step}: a held row's id is registered");
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 0), "yielded, returned, lost and recovered all came up: {seen:?}");
+    }
+
     #[test]
     fn a_blocked_row_is_yielded_and_returns_under_a_fresh_id() {
         let (mut t, mut f) = started();

@@ -113,7 +113,7 @@ impl Page {
             Page::Launcher(p) => p.set_font(font, dpi),
             Page::Appearance(p) => p.set_font(font, dpi),
             Page::Hotkeys(p) => p.set_font(font, dpi),
-            Page::Quiet(p) => p.set_font(font),
+            Page::Quiet(p) => p.set_font(font, dpi),
         }
     }
 

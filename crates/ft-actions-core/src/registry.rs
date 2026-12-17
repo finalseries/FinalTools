@@ -20,7 +20,7 @@ pub enum Named {
     ClipboardHistory,
     Screenshot,
     ColorPicker,
-    /// 04-preferences' 加入不呼出名单 (its REQ-421): the origin window's program goes on the do-not-summon list.
+    /// 04-preferences' 加入不呼出名单 (its REQ-422): the origin window's program goes on the do-not-summon list.
     NoSummonAdd,
     /// 04-preferences' 退出 (its REQ-407): the one close path of the program.
     Quit,

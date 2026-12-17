@@ -2289,7 +2289,7 @@ fn run_tool(ticket: u64, tool: Tool) {
                 tool_not_started(ticket, started);
             }
         }
-        // 04-preferences' REQ-421: the origin window's program goes on the list; one notice says what happened.
+        // 04-preferences' REQ-422: the origin window's program goes on the list; one notice says what happened.
         Tool::NoSummon => {
             // 03's REQ-306 for a tool with no window (B6): the input window hides at once and the focus goes back to
             // the origin, on every path, before anything is read or said; then the one notice.
