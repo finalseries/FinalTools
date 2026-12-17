@@ -5,9 +5,10 @@
 
 #[path = "desktop/kit.rs"]
 mod kit;
-/// 04-preferences PR 9's pages.
-#[path = "desktop/pr9.rs"]
-mod pr9;
+/// 04-preferences PR 9's pages, in `desktop/pr9.rs` (an inline module of the crate root, so no path attribute).
+mod desktop {
+    pub mod pr9;
+}
 
 use std::time::{Duration, Instant};
 
