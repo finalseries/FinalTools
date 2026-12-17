@@ -778,7 +778,10 @@ pub fn run(opts: Options) -> i32 {
         START_NOTICE.with(|s| *s.borrow_mut() = with(|a| a.notice.clone()));
     }
     // 04's PR 10 (J5c, owner item 26): a settled import record is closed only now that the notice has told about it.
-    with(|a| a.store.close_journal());
+    // Fix round 4, G2 A: not removed, the next backup flow tries again ([`earlier_record`]).
+    if with(|a| a.store.close_journal()) == Some(false) {
+        FLOW.with(|c| c.set(Flow { left_open: true, ..c.get() }));
+    }
 
     let mut msg = MSG::default();
     // SAFETY: the standard message loop of this thread.
@@ -1715,6 +1718,8 @@ fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Res
 struct LimitsStep {
     wanted: ft_prefs_core::cliphold::Limits,
     asked: LimitsAsked,
+    /// The stored limits the question was asked on (fix round 4, M1): changed since, its answer is not used.
+    seen: ft_prefs_core::cliphold::Limits,
 }
 
 /// What the confirm step said of the clipboard history's limits.
@@ -1774,7 +1779,7 @@ impl LimitsStep {
                 None => LimitsAsked::Unknown,
             }
         };
-        Some(LimitsStep { wanted: want, asked })
+        Some(LimitsStep { wanted: want, asked, seen: Limits::of(&stored) })
     }
 
     /// Whether the question says that items of the clipboard history go (G2 2): then it does not also say the history
@@ -1801,16 +1806,37 @@ impl LimitsStep {
     /// wanted limits, nothing to do; otherwise the count first. Unknown keeps the limits and says so, a raise too
     /// (L3); zero applies; a positive count the person has not agreed to is asked first. A count that moved is asked
     /// again only while another attempt remains (G2 3).
+    ///
+    /// Fix round 4. M2: a question that said the count is unknown promised the limits stay; they stay for the run,
+    /// also when a count can be had by now. M1: the value handed to PR 9 is built on the settings read after the last
+    /// question, so a field changed from outside meanwhile (recording switched off) is carried, not overwritten; an
+    /// answer given on limits that changed from outside since is not used: asked again on the new count while a round
+    /// remains, else the limits are kept.
     fn apply_with(self, host: &mut impl LimitsHost, ask: &mut dyn FnMut(&str) -> bool) -> String {
         use ft_prefs_core::backup::text;
         use ft_prefs_core::cliphold::Limits;
+        let not_saved = || format!("{}{}", pr9::text::NOT_SAVED, text::LIMITS_KEPT);
+        if self.asked == LimitsAsked::Unknown {
+            let Some(base) = host.clip() else { return not_saved() };
+            if Limits::of(&base) == self.wanted {
+                return String::new();
+            }
+            log("settings replace: the question said the count is unknown; the clipboard limits stay as stored");
+            return text::LIMITS_UNKNOWN_KEPT.to_string();
+        }
         let mut agreed = match self.asked {
             LimitsAsked::Count(n) => Some(n),
             LimitsAsked::Nothing | LimitsAsked::Unknown => None,
         };
+        let mut seen = self.seen;
         for _ in 0..LIMITS_ROUNDS {
-            let Some(base) = host.clip() else { return format!("{}{}", pr9::text::NOT_SAVED, text::LIMITS_KEPT) };
-            let new = self.wanted.on(base);
+            let Some(base) = host.clip() else { return not_saved() };
+            if Limits::of(&base) != seen {
+                // The limits the last answer was given on changed from outside: that answer is not used.
+                agreed = None;
+                seen = Limits::of(&base);
+            }
+            let mut new = self.wanted.on(base);
             if Limits::of(&new) == Limits::of(&base) {
                 return String::new();
             }
@@ -1824,6 +1850,13 @@ impl LimitsStep {
                     return text::LIMITS_KEPT.to_string();
                 }
                 agreed = Some(n);
+                // M1: the settings again after the question; the value is built on them.
+                let Some(now) = host.clip() else { return not_saved() };
+                if Limits::of(&now) != seen {
+                    log("settings replace: the clipboard limits changed from outside while asked; not applied on that answer");
+                    continue;
+                }
+                new = self.wanted.on(now);
             }
             match host.apply(new, n) {
                 pr9::Agreed::Applied => {
@@ -1842,6 +1875,9 @@ impl LimitsStep {
                 }
             }
         }
+        if host.clip().is_some_and(|c| Limits::of(&c) == self.wanted) {
+            return String::new();
+        }
         format!("{}{}", pr9::text::BUSY, text::LIMITS_KEPT)
     }
 }
@@ -1856,7 +1892,7 @@ fn replace_settings(
     mut values: Vec<ft_prefs_core::groups::Value>,
     user: Option<&ft_launcher_core::user::UserData>,
     autostart: Option<bool>,
-    expect: Vec<(Group, u64)>,
+    mut expect: Vec<(Group, u64)>,
     committed: impl FnOnce(),
 ) -> Result<String, String> {
     use crate::storage::{Replacement, ReplaceError};
@@ -1864,7 +1900,11 @@ fn replace_settings(
     use ft_prefs_core::groups::Value;
     let not_written = || backup::text::NOT_WRITTEN.to_string();
     // PR 9's hold (04's integration): the journal writes `clipboard.json` with the three limits as stored now; the
-    // run applies the wanted ones afterwards, once, through the engine's confirmed step ([`LimitsStep`]).
+    // run applies the wanted ones afterwards, once, through the engine's confirmed step ([`LimitsStep`]). Fix round 4,
+    // M1: the clipboard file is guarded by the generation taken before the drain, so a value accepted from outside
+    // after the copy below refuses the replacement (STALE) instead of being written over.
+    let Some(clip_seen) = with(|a| a.store.accepted(Group::Clipboard)) else { return Err(not_written()) };
+    expect.push((Group::Clipboard, clip_seen));
     drain_mailboxes();
     let Some(stored) = with(|a| a.clip) else { return Err(not_written()) };
     for v in &mut values {
@@ -1997,7 +2037,7 @@ fn earlier_record(replaces: bool) -> Result<(), String> {
         return Ok(());
     }
     if with(|a| a.store.close_journal_on_disk(FLUSH_WITHIN)).unwrap_or(false) {
-        log("backup: what an earlier flow saved is on disk now; its record is closed");
+        log("backup: a record an earlier flow or the start of this run left is closed now");
         FLOW.with(|c| c.set(Flow { left_open: false, ..c.get() }));
         return Ok(());
     }
@@ -2147,7 +2187,9 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
     let user = b.commands.apply_to(&live);
     let values = vec![Value::Launcher(b.launcher.clone()), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
     let commands = b.commands.clone();
-    let lines = replace_settings(values, Some(&user), Some(b.autostart), Vec::new(), move || session_takes_command_data(commands))?;
+    // M1: refused when the clipboard settings were accepted from outside after the replacement read them.
+    let lines = replace_settings(values, Some(&user), Some(b.autostart), Vec::new(), move || session_takes_command_data(commands))
+        .map_err(|t| if t == backup::text::STALE { backup::text::IMPORT_STALE.to_string() } else { t })?;
     let kept = limits.apply(&mut confirm);
     log("backup: imported");
     Ok(format!("{}{lines}{kept}", backup::text::IMPORTED))
@@ -7325,6 +7367,55 @@ mod tests {
         assert!(asked.is_empty(), "agreed at the question");
         assert_eq!(host.applied, vec![(items(200), 30)]);
         assert_eq!(line, "");
+    }
+
+    /// Fix round 4, M1: recording switched off from outside while the recount question is open, then yes: the value
+    /// handed to PR 9 is built on the settings read after the question, so recording stays off.
+    #[test]
+    fn m1_recording_switched_off_during_the_recount_question_stays_off() {
+        let off = ClipSettings { record: false, ..items(100) };
+        let mut host = FakeLimits::new(vec![items(100), items(100), items(100), off], vec![Some(5), Some(5), Some(6)], vec![pr9::Agreed::Recount(6)]);
+        let (_, asked, line) = run(items(50), &mut host, true);
+        assert_eq!(asked, vec![pr9::text::remove(6)]);
+        assert_eq!(host.applied, vec![(items(50), 5), (ClipSettings { max_items: 50, ..off }, 6)]);
+        assert!(!host.applied[1].0.record, "recording stays off");
+        assert_eq!(line, "");
+    }
+
+    /// Fix round 4, M1: the three limits changed from outside while a question is open: that answer is not used; the
+    /// new count is asked while a round remains, and applied on the new settings. Changed at every question until
+    /// the rounds are used up: nothing is applied and the result says the limits were kept.
+    #[test]
+    fn m1_an_answer_on_limits_changed_meanwhile_is_not_used() {
+        use ft_prefs_core::backup::text;
+        let moved = pr9::Agreed::Recount(7);
+        let mut host = FakeLimits::new(vec![items(100), items(100), items(100), items(80), items(80), items(80)], vec![Some(5), Some(5), Some(7), Some(3)], vec![moved]);
+        let (_, asked, line) = run(items(50), &mut host, true);
+        assert_eq!(asked, vec![pr9::text::remove(7), pr9::text::remove(3)], "asked again on the new count");
+        assert_eq!(host.applied, vec![(items(50), 5), (items(50), 3)], "never with the answer to 7");
+        assert_eq!(line, "");
+        let clips = vec![items(100), items(100), items(110), items(110), items(120), items(120), items(130), items(130), items(140)];
+        let mut host = FakeLimits::new(clips, vec![Some(1), Some(2)], Vec::new());
+        let (_, asked, line) = run(items(50), &mut host, true);
+        assert_eq!(asked.len(), LIMITS_ROUNDS);
+        assert!(host.applied.is_empty());
+        assert_eq!(line, format!("{}{}", pr9::text::BUSY, text::LIMITS_KEPT));
+    }
+
+    /// Fix round 4, M2: the question said the count is unknown (no engine yet), and the engine attaches while it is
+    /// open, so the count at the step is 0. The limits stay for the run, and the result is the unknown-count line;
+    /// the same for an import's raise and a restore's defaults (lower than the stored).
+    #[test]
+    fn m2_an_unknown_count_at_the_question_keeps_the_limits_for_the_run() {
+        use ft_prefs_core::backup::text;
+        for (what, stored, wanted) in [("import", items(100), items(200)), ("restore", items(3000), ClipSettings::default())] {
+            let mut host = FakeLimits::new(vec![stored], vec![None, Some(0)], Vec::new());
+            let (step, asked, line) = run(wanted, &mut host, true);
+            assert_eq!(step.asked, LimitsAsked::Unknown, "{what}");
+            assert_eq!(step.ask_line(), text::LIMITS_UNKNOWN, "{what}");
+            assert!(asked.is_empty() && host.applied.is_empty(), "{what}: PR 9's step is not called");
+            assert_eq!(line, text::LIMITS_UNKNOWN_KEPT, "{what}");
+        }
     }
 
     /// G2 3: a count that keeps moving. Each question after the first answer is followed by an attempt with it;

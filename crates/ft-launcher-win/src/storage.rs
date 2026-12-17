@@ -437,15 +437,18 @@ impl Store {
 
     /// Removes a finished journal once what became of its startup entry is told (J5): after the notice of an import
     /// or a restore whose [`Committed::autostart`] is `Some`, or of [`ReplaceError::Earlier`], and after the start
-    /// notice. Only a manifest whose files are all in place goes ([`journal::close`]); none is no error.
-    pub fn close_journal(&self) {
-        close_journal(&self.dir, &self.files);
+    /// notice. Only a manifest whose files are all in place goes ([`journal::close`]); none is no error. Whether
+    /// nothing is left for a later close (PR 10's fix round 4, G2 A): `false` when the manifest could not be removed,
+    /// and the caller tries again later. A frozen journal is not this close's: the replacement refuses by itself.
+    pub fn close_journal(&self) -> bool {
+        close_journal(&self.dir, &self.files)
     }
 
     /// PR 10's L1 (fix round 3): the run's journal closed only once everything saved so far is on disk, the clipboard
     /// limits its last step saved among it: the store's own flush, at most `within`, then [`Self::close_journal`].
-    /// Whether the flush confirmed it. Not confirmed: the manifest stays, and the next start says that the limits
-    /// may not have been applied (`Report::LimitsNotApplied`); a later call can close it once the bytes are there.
+    /// Whether the manifest is gone: the flush confirmed and the removal succeeded (G2 A). Not confirmed or not
+    /// removed: the manifest stays, and the next start says that the limits may not have been applied
+    /// (`Report::LimitsNotApplied`); a later call can close it once the bytes are there and the file is free.
     pub fn close_journal_on_disk(&self, within: Duration) -> bool {
         close_journal_on_disk(&self.dir, &self.files, &self.shared, within)
     }
@@ -659,13 +662,17 @@ fn keep_name(dir: &Path, name: &str) -> String {
 }
 
 /// [`Store::replace`].
-fn close_journal(dir: &Path, files: &Mutex<Files>) {
+fn close_journal(dir: &Path, files: &Mutex<Files>) -> bool {
     let f = lock(files);
     if f.journal == Journal::Pending {
-        return;
+        return true;
     }
-    if let Err(e) = journal::close(&mut FolderDisk::new(dir)) {
-        log(&format!("import journal: the finished manifest is not removed ({e}); the next start tells about it again"));
+    match journal::close(&mut FolderDisk::new(dir)) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("import journal: the finished manifest is not removed ({e}); it is tried again at the next backup flow, and the next start tells about it again"));
+            false
+        }
     }
 }
 
@@ -674,8 +681,7 @@ fn close_journal_on_disk(dir: &Path, files: &Mutex<Files>, shared: &Arc<Shared>,
         log("import journal: what the run saved is not confirmed on disk yet; its manifest stays");
         return false;
     }
-    close_journal(dir, files);
-    true
+    close_journal(dir, files)
 }
 
 fn replace(dir: &Path, files_lock: &Mutex<Files>, shared: &Shared, r: Replacement<'_>, set_autostart: &mut dyn FnMut(Intent) -> bool) -> Result<Committed, ReplaceError> {
@@ -2803,6 +2809,21 @@ mod tests {
             assert!(!h.path(Group::Launcher).exists(), "nothing written");
         }
 
+        /// Fix round 4, M1: the clipboard file under the generation the run read it at; a value accepted from outside
+        /// since (200 between the drain and the files lock) refuses the replacement, and 200 stays.
+        #[test]
+        fn replace_refuses_a_clipboard_value_taken_before_an_outside_change() {
+            let h = Hand::started("replace-stale-clip", &Value::Clipboard(ClipSettings { max_items: 100, ..ClipSettings::default() }));
+            let seen = accepted_of(&h.files, Group::Clipboard);
+            let outside = Value::Clipboard(ClipSettings { max_items: 200, ..ClipSettings::default() });
+            std::fs::write(h.path(Group::Clipboard), outside.encode()).unwrap();
+            assert_eq!(h.check(Group::Clipboard), Ok(()));
+            let r = replace(&h.dir, &h.files, &h.shared, Replacement { values: new_values(), user: None, autostart: None, expect: vec![(Group::Clipboard, seen)] }, &mut |_| true);
+            assert!(matches!(r, Err(ReplaceError::Stale)), "{r:?}");
+            assert_eq!(h.on_disk(Group::Clipboard), outside, "200 stays");
+            assert!(!h.path(Group::Launcher).exists() && !h.dir.join(journal::MANIFEST).exists(), "nothing written");
+        }
+
         fn folder(tag: &str) -> PathBuf {
             static N: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!("ft-store-j-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
@@ -3020,7 +3041,7 @@ mod tests {
                 .unwrap();
             assert_eq!((c.autostart, calls), (Some(false), 1));
             assert!(dir.join(journal::MANIFEST).exists(), "kept until the result is told");
-            store.close_journal();
+            assert!(store.close_journal());
             assert!(!dir.join(journal::MANIFEST).exists(), "J5a: no intent outlives the run");
             drop(store);
             let next = Store::open(&dir).unwrap();
@@ -3208,6 +3229,23 @@ mod tests {
                 assert!(told || file == Value::Clipboard(lowered), "stop {stop}: record {record}, file {file:?}");
                 assert_eq!(record, stop < 2, "stop {stop}");
             }
+        }
+
+        /// Fix round 4, G2 A: the flush confirms but the manifest cannot be removed (held open with no sharing): the
+        /// close answers that it is not gone, so the caller keeps trying; once the file is free the next call closes it.
+        #[test]
+        fn g2_a_a_close_that_could_not_remove_the_record_says_so() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let (h, _, lowered) = l1_run("g2-a");
+            assert!(h.flush().iter().all(|s| *s == Step::Written));
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(h.dir.join(journal::MANIFEST)).unwrap();
+            assert!(!close_journal_on_disk(&h.dir, &h.files, &h.shared, Duration::from_secs(1)), "on disk, but the record is not gone");
+            assert!(!close_journal(&h.dir, &h.files), "the plain close says the same");
+            drop(held);
+            assert!(h.dir.join(journal::MANIFEST).exists(), "the record stays while it is held");
+            assert!(close_journal_on_disk(&h.dir, &h.files, &h.shared, Duration::from_secs(1)), "the file free: closed");
+            assert!(!h.dir.join(journal::MANIFEST).exists());
+            assert_eq!(h.on_disk(Group::Clipboard), Value::Clipboard(lowered));
         }
 
         /// J2, J4: a manifest not of this build's form (review 3's record, a file without its `keep`) is left byte for

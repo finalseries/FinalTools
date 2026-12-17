@@ -1115,13 +1115,20 @@ overwritten.
   - An export when the entry cannot be read, or in a build with no startup entry, is refused with its reason.
 - **The clipboard history's limits** (the integration with PR 9; J5's rule a second time). The journal's set keeps
   `clipboard.json`, with the backup's or the defaults' values and its three limits (最大条数, 保留天数, 图片总量上限)
-  left as stored, so the history hotkey and every other value are all or nothing with the rest. The wanted limits
+  left as stored, so the history hotkey and every other value are all or nothing with the rest. The clipboard file is
+  guarded like the other replaced files: the generation is read before the links are drained and the stored limits
+  copied, and a value accepted from outside since refuses the replacement (fix round 4, M1; an import with
+  `IMPORT_STALE`, a restore takes its values again once). The wanted limits
   are kept for every run, and the run that finished its files decides at its limits step, on the clipboard settings
   in effect then: equal, nothing to do; different, the count first (`removal_count`). Zero applies; a positive count
   the person did not agree to in the confirm step is asked first; a count that moves under PR 9's step is asked again
   only while another attempt remains (four in all, as PR 9's own). Whenever the count cannot be had (no engine, the
   lookup failed), a raise too, the limits stay as stored, `apply_agreed` is not called, and the question and the
-  result say so. Declined, or the step not done, the limits stay and the result names them; PR 9's Waiting (the new
+  result say so; when the question said so, the limits stay for that run even if a count can be had by the step (M2).
+  Whatever the run hands to PR 9's step is built on the clipboard settings read after the last question, so a field
+  changed from outside while a question was open (recording switched off) is carried, not written over; an answer
+  given on limits that were changed from outside since is not used: the new count is asked while a round remains,
+  else the limits stay (M1). Declined, or the step not done, the limits stay and the result names them; PR 9's Waiting (the new
   limits stored and held after a failed put-back) is said in PR 9's own words alone. A start never applies them; its
   notice says, in one fixed sentence beside the startup warning, that the limits from the backup or the defaults were
   not applied if they differ, and where to check them. The journal never reads or writes `clipboard-hold.json`, and
@@ -1134,10 +1141,13 @@ overwritten.
   manifest stays: a stop before the bytes arrive is told by the next start (`Report::LimitsNotApplied`), and the next
   backup flow of the same run asks the flush again first and removes the manifest once it answers; until then an
   import or a restore is refused with the notice of an earlier run that is not finished. No timer and no polling.
+  A manifest whose removal fails (the flush confirmed, the file busy), at the end of a flow or at start, is treated
+  the same: it is not logged as closed, and the next flow tries the removal again (fix round 4, G2 A).
 - **One backup flow at a time** (L4). From the first file dialog to the last result no second export, import or
   restore starts: the 数据 page's buttons and the test command do nothing while one is open (no dialog, no text).
   Only the flow whose journal finished closes a manifest, after its result is placed; a refusal, an export or a
-  cancellation closes none, an earlier one included.
+  cancellation closes none. The one exception is a close this run already made and that did not complete (L1's
+  unconfirmed flush, G2 A's failed removal, at the end of a flow or at start): each next flow tries it again first.
 - **What a start has to tell stays on screen** (L5). The start's report (the startup-entry warning, kept files, the
   clipboard limits sentence) is not replaced by PR 9's hold reminder: while it is still the notice on screen, the
   reminder is placed after it on the same notice; otherwise the reminder shows alone, as before. This is the one
@@ -1175,6 +1185,5 @@ overwritten.
   that the limits may not have been applied and where to check them; the removed items do not come back. PR 9's page
   has the same window when a save the store accepted is lost, and tells nothing (PR 9's accepted limit). Between PR
   10's count and PR 9's own count inside its step the engine can go away; PR 9's step then stores a raise without a
-  count, which removes nothing (PR 9's accepted behaviour). A manifest left by an earlier run whose files are in place
-  and whose startup entry is untold (its close failed) is not closed by a later flow of the same run (L4): imports and
-  restores are refused with its notice until the next start tells it.
+  count, which removes nothing (PR 9's accepted behaviour). The 2-second bound is the flush wait's only: taking the
+  files lock and removing the manifest are not timed (fix round 4, G3).

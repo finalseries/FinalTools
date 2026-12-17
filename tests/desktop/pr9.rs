@@ -281,6 +281,14 @@ fn with_days(v: &Value, d: u32) -> Value {
     }
 }
 
+/// `v` with 最大条数 `n`.
+fn with_items(v: &Value, n: u32) -> Value {
+    match v {
+        Value::Clipboard(c) => Value::Clipboard(Limits { max_items: n, ..Limits::of(c) }.on(*c)),
+        other => other.clone(),
+    }
+}
+
 /// `clipboard.json` written from outside, whole (a rename over the file), with this value.
 fn write_clip(setup: &Setup, v: &Value) {
     let tmp = setup.data.join("clipboard.json.outside");
@@ -1373,6 +1381,64 @@ fn a_second_backup_flow_does_not_start_while_one_is_open() {
     confirm_with(prompt, "导入");
     wait_closed(&l, "Tab, Enter on 导入备份");
     query(&l, &setup, "imported", |m| form(m, ids::DATA_LINE).starts_with("已导入备份。"));
+    assert!(!setup.data.join("import.pending").exists(), "the flow closed its own record");
+    close_settings(&l);
+}
+
+/// PR 10's fix round 4, L4 (G2 C), at the flow's level: the first import's run has written its record and stopped in
+/// the limits step's question (asked again there, since the limits were changed from outside, 2000 to 3000, while the
+/// confirm was open). An invalid import and a valid one posted then start nothing: no other dialog, the page's line
+/// as it was, the first record still there. Answered, the first flow applies its 4 items on the new settings and
+/// closes its own record.
+#[test]
+fn no_backup_flow_starts_while_one_is_in_its_limits_question() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr10-one-flow-step");
+    std::fs::write(setup.data.join("test-clip-seed.txt"), "10").unwrap();
+    let path = setup.root.0.join("backup.json");
+    let set_path = |p: &std::path::Path| std::fs::write(setup.data.join("backup-path.txt"), p.to_string_lossy().as_bytes()).unwrap();
+    set_path(&path);
+    let l = setup.start_test_build();
+    let base = clip_file(&setup, "the start", |c| max_items(c) == 2000);
+    open_page(&l, &setup, "数据");
+    click(&l, ids::EXPORT);
+    let m = query(&l, &setup, "exported", |m| form(m, ids::DATA_LINE).starts_with("已导出备份："));
+    let line = form(&m, ids::DATA_LINE).to_string();
+    // The backup keeps 4 items: 6 of the 10 go.
+    let mut b = ft_prefs_core::backup::decode(&std::fs::read(&path).unwrap()).unwrap();
+    b.clipboard.max_items = 4;
+    std::fs::write(&path, ft_prefs_core::backup::encode(&b)).unwrap();
+
+    click(&l, ids::IMPORT);
+    let first = wait_dialog(&l, "导入备份");
+    write_clip(&setup, &with_items(&base, 3000));
+    l.wait("3000 taken while the confirm is open", |s| {
+        s.settings.get("clipboard").and_then(|t| decode(Group::Clipboard, t).ok()).is_some_and(|v| max_items(&v) == 3000)
+    });
+    confirm_with(first, ft_prefs_core::backup::text::IMPORT_YES);
+    wait_log(&l, "the limits step asks again", |t| t.contains("settings replace: the clipboard limits would remove 6 items; asked"));
+    let second = wait_dialog(&l, "导入备份");
+    assert!(setup.data.join("import.pending").exists(), "the first run's record is written");
+
+    let bad = setup.root.0.join("bad.json");
+    std::fs::write(&bad, "{").unwrap();
+    set_path(&bad);
+    click(&l, ids::IMPORT);
+    wait_log(&l, "the invalid import does not start", |t| t.matches("another backup flow is open").count() >= 1);
+    set_path(&path);
+    click(&l, ids::IMPORT);
+    let log = wait_log(&l, "the valid import does not start", |t| t.matches("another backup flow is open").count() >= 2);
+    assert!(!log.contains("backup: import refused"), "the invalid file was never read");
+    assert_eq!(front_prompt(&l), second, "the limits question is the only prompt");
+    let m = query(&l, &setup, "the line as it was", |_| true);
+    assert_eq!(form(&m, ids::DATA_LINE), line);
+    assert!(setup.data.join("import.pending").exists(), "the first run's record is still there");
+
+    confirm_with(second, ft_prefs_core::backup::text::IMPORT_YES);
+    wait_closed(&l, "Tab, Enter on the limits question");
+    query(&l, &setup, "imported", |m| form(m, ids::DATA_LINE).starts_with("已导入备份。"));
+    clip_file(&setup, "4 items on the settings taken meanwhile", |c| max_items(c) == 4);
     assert!(!setup.data.join("import.pending").exists(), "the flow closed its own record");
     close_settings(&l);
 }

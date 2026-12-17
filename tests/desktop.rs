@@ -13337,25 +13337,26 @@ mod backup {
         l.quit();
     }
 
-    /// PR 10's fix round 3, L5: a start with a kept file (an unusable `clipboard.json`) and a pending reduction (five
-    /// items older than the default retention). PR 9's reminder arrives while the start's report is on screen: the
-    /// published notice holds both, the report first.
+    /// PR 10's fix rounds 3 and 4, L5 (G2 C): a start that finds an interrupted run (its record finished, the
+    /// clipboard file still in its temporary place, holding the defaults) and a pending reduction (five items older
+    /// than the default retention). The start report carries the fixed sentence of `Report::LimitsNotApplied`; PR 9's
+    /// reminder arrives while it is on screen: the published notice holds both, the report first. No hotkey is held
+    /// by the test (G2 B): the desktop launcher already refuses the default history hotkey.
     #[test]
     fn the_start_report_stays_with_the_hold_reminder() {
-        use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS;
         let _one = serial();
-        // 02's default history hotkey, which the reset brings, held by the test.
-        let held = hold_chord(HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0), 0x56);
         let setup = Setup::new("start-report-reminder");
         setup.write_settings();
-        std::fs::write(setup.data.join("clipboard.json"), "这不是设置 {").unwrap();
+        std::fs::write(setup.data.join("clipboard.json.import-tmp"), Value::default_for(Group::Clipboard).encode()).unwrap();
+        std::fs::write(setup.data.join("import.pending"), r#"{"v":1,"files":[{"name":"clipboard.json","keep":null}],"autostart":null}"#).unwrap();
         std::fs::write(setup.data.join("test-clip-seed.txt"), "5,400").unwrap();
+        let fixed = ft_prefs_core::notice::LIMITS_NOT_APPLIED;
         let l = setup.start_as_written();
-        let s = l.wait("the start report with the reminder", |s| s.notice.as_deref().is_some_and(|n| n.contains("设置无法读取") && n.contains("暂未生效")));
+        let s = l.wait("the start report with the reminder", |s| s.notice.as_deref().is_some_and(|n| n.contains(fixed) && n.contains("暂未生效")));
         let n = s.notice.unwrap_or_default();
-        assert!(n.find("设置无法读取") < n.find("暂未生效"), "the report first: {n}");
+        assert!(n.find(fixed) < n.find("暂未生效"), "the report first: {n}");
+        assert!(!setup.data.join("import.pending").exists(), "the interrupted run's record is gone once the start told");
         l.quit();
-        drop(held);
     }
 
     /// The name the program gives [`F16`] in its state lines and notices.

@@ -649,6 +649,8 @@ pub mod text {
     pub const EXPORT_IN_DATA_FOLDER: &str = "不能把备份保存在数据文件夹里，请选择其他位置。";
     pub const EXPORT_PLACE_UNKNOWN: &str = "无法确认所选位置不在数据文件夹里，未导出备份；请选择其他位置。";
     pub const STALE: &str = "设置刚刚被其他方式更改，没有恢复默认设置；请再试一次。";
+    /// An import whose clipboard settings were accepted from outside after it read them (fix round 4, M1).
+    pub const IMPORT_STALE: &str = "设置刚刚被其他方式更改，没有导入备份；请再试一次。";
     pub const UNFINISHED: &str = "设置文件只替换了一部分，下次启动时会完成替换；在此之前不保存任何设置更改。";
     pub const PENDING: &str = "上次的导入或恢复默认设置还没有完成，下次启动时会完成；在此之前不能导入或恢复默认设置。";
 
