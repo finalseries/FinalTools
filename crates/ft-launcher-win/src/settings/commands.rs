@@ -757,14 +757,17 @@ pub fn command(said: CommandsSaid) {
 /// takes its step.
 fn click(p: &Page, id: u16) {
     match id {
-        ID_CONFIRM_OK => {
-            flow_step(|f, w| f.accept(w));
-            focus(p.list);
-            return;
-        }
-        ID_CONFIRM_CANCEL => {
-            flow_step(|f, w| f.close(w));
-            focus(p.list);
+        ID_CONFIRM_OK | ID_CONFIRM_CANCEL => {
+            if id == ID_CONFIRM_OK {
+                flow_step(|f, w| f.accept(w));
+            } else {
+                flow_step(|f, w| f.close(w));
+            }
+            // The list takes the focus only when no row is open: a row shown again (a stale click, or 全部移除 asking
+            // again) keeps it on 取消, its default (SAFE-404).
+            if page().is_some() && !STATE.with(|st| st.borrow().row_open) {
+                focus(p.list);
+            }
             return;
         }
         _ => {}
@@ -904,6 +907,10 @@ impl World for PageWorld {
     }
 
     fn take_answer(&mut self) -> Option<Result<Answer, Lost>> {
+        #[cfg(feature = "desktop-tests")]
+        if faults::taking_held() {
+            return None;
+        }
         CHECKED.with(|c| {
             let mut c = c.borrow_mut();
             let got = c.as_ref()?.try_recv();
@@ -999,6 +1006,16 @@ mod faults {
     static HELD: AtomicBool = AtomicBool::new(false);
     static LOSE_WAKE: AtomicBool = AtomicBool::new(false);
     static SKIPPED: AtomicBool = AtomicBool::new(false);
+    static HOLD_TAKING: AtomicBool = AtomicBool::new(false);
+
+    /// While on, the page takes no answer of the check: a test sees the state before any step of the page takes it.
+    pub fn set_hold_taking(on: bool) {
+        HOLD_TAKING.store(on, Ordering::SeqCst);
+    }
+
+    pub fn taking_held() -> bool {
+        HOLD_TAKING.load(Ordering::SeqCst)
+    }
 
     pub fn set_hold(on: bool) {
         HOLD.store(on, Ordering::SeqCst);
@@ -1274,6 +1291,8 @@ pub fn test_script(script: &str) -> bool {
             "hold_check" => faults::set_hold(true),
             "release_check" => faults::set_hold(false),
             "lose_wake" => faults::set_lose_wake(),
+            "hold_taking" => faults::set_hold_taking(true),
+            "release_taking" => faults::set_hold_taking(false),
             "confirm" => {
                 if !STATE.with(|st| st.borrow().row_open) {
                     return false;

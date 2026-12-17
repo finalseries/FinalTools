@@ -11108,25 +11108,86 @@ mod preferences {
                 to_commands(&l, &setup);
                 run(&l, &setup, &[("filter", "2")]);
                 page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
-                run(&l, &setup, &[("lose_wake", ""), ("click", "移除全部失效项")]);
+                run(&l, &setup, &[("lose_wake", ""), ("hold_taking", ""), ("click", "移除全部失效项")]);
                 page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
                 run(&l, &setup, &[("confirm", "")]);
-                // The thread sent its answer and skipped the wake; no step of the page has taken the answer since.
+                // The thread sent its answer and skipped the wake; the page takes no answer until the test lets it, so
+                // what is seen here is the state with the answer waiting and no wake.
                 let p = page(&l, &setup, "the wake skipped", |p| faults(p).1);
                 assert_eq!(p.get("commands_status"), "正在确认这些条目是否仍然失效…", "nothing took the answer without a wake");
                 assert_eq!(checking(&p), "1", "{}", p.get("commands_kept"));
                 assert_eq!(p.names(), ["c.txt", "d.txt"]);
-                let mut last = None;
-                let ok = wait_until(WAIT, || {
-                    run(&l, &setup, &[("query", "")]);
-                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1);
-                    last = read(&setup);
-                    last.as_ref().is_some_and(|p| p.one.get("commands_status").is_some_and(|s| s == "已移除 2 个自添条目。"))
-                });
-                assert!(ok, "the next step took the answer; last {:?}", last.map(|p| p.one));
-                let p = last.unwrap();
+                // Let go, then the next step of the page takes the answer.
+                run(&l, &setup, &[("release_taking", ""), ("query", "")]);
+                let p = page(&l, &setup, "the next step took the answer", |p| p.get("commands_status") == "已移除 2 个自添条目。");
                 assert!(p.names().is_empty(), "{:?}", p.rows);
                 assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
+                l.quit();
+            }
+
+            /// Review 4, SAFE-404: 移除 opened for a.txt, then a drop adds c.txt, which moves the revision. The click on
+            /// the row's 移除 removes nothing: the row is shown again with the focus on 取消, its default. Accepted
+            /// again, a.txt goes.
+            #[test]
+            fn a_stale_remove_click_asks_again_with_the_focus_on_cancel() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-stale");
+                let a = setup.root.dir("资料").join("a.txt");
+                let b = setup.root.dir("资料").join("b.txt");
+                let c = setup.root.dir("资料").join("c.txt");
+                for f in [&a, &b, &c] {
+                    std::fs::write(f, b"stale").unwrap();
+                }
+                let c_s = c.display().to_string();
+                setup.write_user_data(&user_with(&[(&a, false), (&b, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_stale_remove_click_asks_again_with_the_focus_on_cancel", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", "a.txt"), ("click", "移除")]);
+                page(&l, &setup, "the confirm row for a.txt", |p| p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"));
+                run(&l, &setup, &[("drop", &c_s)]);
+                let p = page(&l, &setup, "c.txt added, the row still open", |p| p.names().contains(&"c.txt"));
+                assert!(p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"), "{}", p.get("commands_confirm"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the row shown again", |p| p.get("commands_status") == "这个条目有变化，请重新确认。");
+                assert!(p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"), "{}", p.get("commands_confirm"));
+                assert_eq!(p.get("commands_focus"), "confirm_cancel", "SAFE-404: 取消 keeps the focus");
+                assert_eq!(p.names(), ["a.txt", "b.txt", "c.txt"], "nothing removed by the stale click");
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "a.txt removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert_eq!(p.names(), ["b.txt", "c.txt"]);
+                assert_eq!(p.get("commands_focus"), "list", "with no row open, the list has the focus");
+                l.quit();
+            }
+
+            /// Review 4: 全部移除 for missing a.txt, its check held with its answer; the person opens 移除 for a.txt.
+            /// Released, the answer removes a.txt, and the 移除 row closes with it: no row asks for an item that is gone.
+            #[test]
+            fn a_remove_row_closes_when_the_check_removes_its_item() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-dead");
+                let a = setup.root.dir("资料").join("a.txt");
+                setup.write_user_data(&user_with(&[(&a, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_remove_row_closes_when_the_check_removes_its_item", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "a.txt failed", |p| p.rows.len() == 1 && p.rows[0].0.contains("已失效"));
+                run(&l, &setup, &[("hold_check", ""), ("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for one", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                page(&l, &setup, "the answer held", |p| faults(p).0);
+                run(&l, &setup, &[("select", "a.txt"), ("click", "移除")]);
+                page(&l, &setup, "the 移除 row for a.txt", |p| p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"));
+                run(&l, &setup, &[("release_check", "")]);
+                let p = page(&l, &setup, "a.txt removed by the check", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert!(p.names().is_empty(), "{:?}", p.rows);
+                assert_eq!(p.get("commands_confirm"), "0\t", "the 移除 row closed with its item");
+                assert_eq!(p.get("commands_kept").split('\t').nth(3), Some("0"), "{}", p.get("commands_kept"));
                 l.quit();
             }
 

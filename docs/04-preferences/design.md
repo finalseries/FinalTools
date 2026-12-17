@@ -564,13 +564,13 @@ feature, hook or timer is added. One short-lived thread checks the paths before 
     replacements, and shows that no step changes the user data or a mark without advancing the revision.
   - **A row acts as it was shown.** Each confirm row carries what it names and the revision it was shown at. A click
     on its 移除 or 全部移除 goes to the flow before any answer is taken; if the revision or what the row names differs
-    from the live state, the click removes nothing and the row is shown again with the live state (这个条目有变化，请重新
+    from the live state, the click removes nothing and the row is shown again with the live state, the focus on 取消 (这个条目有变化，请重新
     确认。 or 已失效的条目有变化，请重新确认。). No refresh or answer puts another row in place of an open one, so a click on
     移除 can never accept a 全部移除 row, nor the reverse.
   - **The decision reads the revision live; removal follows in the same step** (B1). When an answer is taken, the
     revision is read then and compared with the one the check started at. Only if they are equal and every confirmed
     path was found surely absent (`Path::try_exists` returned `Ok(false)`) are the confirmed keys removed, right then,
-    with no refresh, answer or message in between. An error for any item removes nothing, and the status line counts
+    with no refresh, answer or message in between; an open 移除 row for one of them closes in that same step. An error for any item removes nothing, and the status line counts
     the items that could not be checked. A moved revision removes nothing, and the 全部移除 row asks again with the live
     count; if another confirm row is open then, it stays and the status line says 确认期间自添条目有变化，未移除任何条目。.
   - **One check, and it always ends** (B2, B3). 移除全部失效项 while a check is pending opens no row and says so. The

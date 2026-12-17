@@ -198,7 +198,10 @@ impl Flow {
         let live = w.live();
         match live.revision {
             Some(revision) if live.has(&key) => self.set_row(w, Some(Row::Remove { key, name, revision })),
-            _ => w.say(Said::Gone),
+            _ => {
+                self.set_row(w, None);
+                w.say(Said::Gone);
+            }
         }
         self.drain(w);
     }
@@ -206,6 +209,8 @@ impl Flow {
     /// The person's 移除全部失效项: its row for the items failed now, unless a check is pending.
     pub fn open_broken(&mut self, w: &mut impl World) {
         if self.pending.is_some() {
+            // The person's click closes an open row, as any other click of theirs does.
+            self.set_row(w, None);
             w.say(Said::CheckPending);
         } else {
             let live = w.live();
@@ -259,12 +264,17 @@ impl Flow {
     /// Any other event of the page (a refresh, the check's wake, a notification): a 移除 row whose item is gone
     /// closes; then a waiting answer is taken. Nothing else of an open row changes here.
     pub fn refresh(&mut self, w: &mut impl World) {
+        self.close_gone(w);
+        self.drain(w);
+    }
+
+    /// A 移除 row whose item is gone closes.
+    fn close_gone(&mut self, w: &mut impl World) {
         if let Some(Row::Remove { key, .. }) = &self.row {
             if !w.live().has(key) {
                 self.set_row(w, None);
             }
         }
-        self.drain(w);
     }
 
     /// The page went: the row and the pending check go with it; a late answer finds nothing.
@@ -302,7 +312,12 @@ impl Flow {
         let Some(p) = self.pending.take() else { return };
         // The revision is read here, at the decision; the removal follows with nothing in between.
         match decide(&p.keys, p.revision, &answer, w.live().revision) {
-            Decision::Remove(keys) => w.remove(keys),
+            Decision::Remove(keys) => {
+                w.remove(keys);
+                // An open 移除 row for one of them would ask for an item that is gone: it closes now, not at a later
+                // refresh (the page's own refresh during the removal does not step the flow again).
+                self.close_gone(w);
+            }
             Decision::AskAgain { marks } => {
                 w.mark(marks);
                 self.ask_again(w);
@@ -689,6 +704,23 @@ mod tests {
         assert_eq!(sim.removed, [k("gone")]);
     }
 
+    /// Review 4: 全部移除 for missing A is pending; the person opens 移除 for A; the answer removes A. The 移除 row
+    /// closes in that same step, so no row keeps asking for an item that is gone on an idle page.
+    #[test]
+    fn a_remove_row_for_an_item_the_check_removed_closes() {
+        let mut sim = Sim::new(&[("a", false, true)]);
+        let mut flow = Flow::default();
+        person(&mut sim, |sim| flow.open_broken(sim));
+        accept(&mut flow, &mut sim);
+        person(&mut sim, |sim| flow.open_remove(sim, k("a"), "a".into()));
+        assert!(matches!(flow.row(), Some(Row::Remove { .. })));
+        sim.worker_answers(None);
+        flow.refresh(&mut sim);
+        assert_eq!(sim.removed, [k("a")]);
+        assert_eq!(flow.row(), None, "the dead 移除 row closed");
+        assert_eq!(sim.shown, None);
+    }
+
     #[test]
     fn a_second_bulk_click_while_pending_is_refused_and_a_lost_check_ends() {
         let mut sim = Sim::new(&[("a", false, true)]);
@@ -836,6 +868,12 @@ mod tests {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let s = step(&mut rng, &mut flow, &mut sim);
                     assert_eq!(flow.row(), sim.shown.as_ref().map(|(r, _)| r), "the row shown is the flow's");
+                    // After any step of the flow, no 移除 row asks for an item that is gone.
+                    if ["open", "close", "accept", "refresh", "dispose"].iter().any(|w| s.starts_with(w)) {
+                        if let Some(Row::Remove { key, .. }) = flow.row() {
+                            assert!(sim.items.contains_key(key), "a 移除 row left open for {key:?}, which is gone");
+                        }
+                    }
                     assert!(!flow.pending() || sim.worker.is_some() || !sim.inbox.is_empty(), "a pending check with no thread and no answer");
                     s
                 }));
