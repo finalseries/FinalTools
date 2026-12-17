@@ -557,9 +557,9 @@ fn about() -> AboutNow {
     AboutNow { version: env!("CARGO_PKG_VERSION"), licence: text::LICENCE, notices: NOTICES }
 }
 
-/// Test builds only: when `test-clip-seed.txt` in the data folder holds a number n, n text items (`seed-1` to
-/// `seed-n`, a second apart, the last a minute ago) are put in the clipboard history's store before the engine
-/// opens it, as if copied from another program. No clipboard is written; the file is removed.
+/// Test builds only: when `test-clip-seed.txt` in the data folder holds `n` or `n,days`, n text items (`seed-1` to
+/// `seed-n`, a second apart, the last a minute and `days` days ago) are put in the clipboard history's store before
+/// the engine opens it, as if copied from another program. No clipboard is written; the file is removed.
 #[cfg(feature = "desktop-tests")]
 pub(super) fn seed_history(data_dir: &Path, settings: ClipSettings) {
     use ft_clip_core::capture::{Clipboard, Shape};
@@ -586,17 +586,20 @@ pub(super) fn seed_history(data_dir: &Path, settings: ClipSettings) {
     }
 
     let file = data_dir.join("test-clip-seed.txt");
-    let Some(n) = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse::<i64>().ok()) else { return };
+    let Ok(text) = std::fs::read_to_string(&file) else { return };
     let _ = std::fs::remove_file(&file);
+    // `n`, or `n,days`: the items that many days older.
+    let mut parts = text.trim().split(',').map(|p| p.trim().parse::<i64>().ok());
+    let (Some(Some(n)), days) = (parts.next(), parts.next().flatten().unwrap_or(0)) else { return };
     let mut opened = ft_clip_win::store::FileStore::open(&ft_clip_win::store::clipboard_dir(data_dir), settings);
     let _ = opened.store.put_source(SourceId(1), "seed.exe");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     for i in 1..=n {
         let text = TextBody::new(format!("seed-{i}").encode_utf16().collect());
-        let at = Time(now - 60_000 - (n - i) * 1_000);
+        let at = Time(now - days * 24 * Time::HOUR - 60_000 - (n - i) * 1_000);
         let _ = opened.history.collect(&Seed(text), at, &mut opened.store);
     }
-    log(&format!("test: {n} clipboard items seeded"));
+    log(&format!("test: {n} clipboard items seeded, {days} days old"));
 }
 
 #[cfg(test)]

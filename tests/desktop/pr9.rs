@@ -136,6 +136,8 @@ fn k423_a_smaller_limit_asks_before_history_goes() {
     let before = max_items(&setup);
     let field = ids::CLIP_FIELD;
     open_page(&l, &setup, "剪贴板历史");
+    // A normal start holds nothing: no line, and the field shows the stored value.
+    query(&l, &setup, "no hold", |m| form(m, ids::HELD) == "hidden" && form(m, field) == before.to_string());
     show_page(&l, &setup, "数据");
     query(&l, &setup, "ten items", |m| form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 10 条"));
     show_page(&l, &setup, "剪贴板历史");
@@ -319,5 +321,206 @@ fn the_other_confirms_default_to_cancel() {
     wait_closed(&l, "Tab, Enter on 清空日志");
     query(&l, &setup, "cleared", |m| form(m, ids::DATA_LINE) == "已清空日志。");
     assert!(!l.log_text().contains("confirm 「清空日志」 cancelled"), "the earlier lines went");
+    close_settings(&l);
+}
+
+/// The prompt of this launcher in front, once there is one.
+fn front_prompt(l: &Launcher) -> HWND {
+    let mut h = HWND::default();
+    assert!(
+        wait_until(WAIT, || {
+            h = foreground();
+            pid_of(h) == l.pid() && class_of(h) == ft_launcher_win::dialogs::PROMPT_CLASS
+        }),
+        "a prompt of this launcher in front\n{}",
+        desk_report()
+    );
+    h
+}
+
+fn window_text(h: HWND) -> String {
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut buf = [0u16; 256];
+    // SAFETY: the buffer outlives the call, which writes at most its length.
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// The children of `dialog` of window class `class`, in z order, each with its text and its rectangle in the
+/// dialog's client coordinates.
+fn children(dialog: HWND, class: &str) -> Vec<(String, ft_launcher_win::windows::Win32::Foundation::RECT)> {
+    use ft_launcher_win::windows::core::HSTRING;
+    use ft_launcher_win::windows::Win32::Foundation::{POINT, RECT};
+    use ft_launcher_win::windows::Win32::Graphics::Gdi::ScreenToClient;
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowRect};
+    let mut out = Vec::new();
+    let mut after = HWND::default();
+    loop {
+        // SAFETY: plain queries on a window of this test's launcher.
+        let next = unsafe { FindWindowExW(Some(dialog), Some(after), &HSTRING::from(class), None) }.unwrap_or_default();
+        if next.is_invalid() {
+            return out;
+        }
+        let mut r = RECT::default();
+        // SAFETY: as above.
+        unsafe {
+            let _ = GetWindowRect(next, &mut r);
+            let mut a = POINT { x: r.left, y: r.top };
+            let mut b = POINT { x: r.right, y: r.bottom };
+            let _ = ScreenToClient(dialog, &mut a);
+            let _ = ScreenToClient(dialog, &mut b);
+            r = RECT { left: a.x, top: a.y, right: b.x, bottom: b.y };
+        }
+        out.push((window_text(next), r));
+        after = next;
+    }
+}
+
+/// 02's clear dialog after PR 9 gave it a shared body: the same title, texts, check box, size (400 by 156 DIP) and
+/// places as on main; only D1's default changed (Enter on the check box cancels). Its dark style is
+/// `appearance_captures_are_saved`'s capture, unchanged.
+#[test]
+fn the_clear_dialog_keeps_its_layout() {
+    use ft_launcher_win::windows::Win32::Foundation::RECT;
+    use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let _one = serial();
+    let setup = Setup::new("pr9-clear-layout");
+    std::fs::write(setup.data.join("test-clip-seed.txt"), "2").unwrap();
+    let l = setup.start_test_build();
+    l.history();
+    l.choose_clear("清空全部");
+    let prompt = front_prompt(&l);
+    // SAFETY: plain queries on a window of this test's launcher.
+    let dpi = unsafe { GetDpiForWindow(prompt) } as i32;
+    let px = |dip: i32| dip * dpi / 96;
+    let mut r = RECT::default();
+    // SAFETY: as above.
+    unsafe { GetWindowRect(prompt, &mut r) }.expect("the dialog's rectangle");
+    assert_eq!((r.right - r.left, r.bottom - r.top), (px(400), px(156)), "the size on main");
+    assert_eq!(window_text(prompt), "清空剪贴板历史");
+    let labels = children(prompt, "Static");
+    assert_eq!(labels.len(), 1, "{labels:?}");
+    assert_eq!(labels[0].0, "清空全部历史项？置顶的条目默认保留。");
+    let w = px(400) - 2;
+    let near = |a: RECT, b: (i32, i32, i32, i32)| (a.left - b.0).abs() <= 1 && (a.top - b.1).abs() <= 1 && (a.right - a.left - b.2).abs() <= 1 && (a.bottom - a.top - b.3).abs() <= 1;
+    assert!(near(labels[0].1, (px(12), px(12), px(400) - px(24), px(28))), "the label's place: {:?}", labels[0].1);
+    let buttons = children(prompt, "Button");
+    let names: Vec<&str> = buttons.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(names, ["同时移除置顶项", "清空", "取消"], "the controls in tab order");
+    assert!(near(buttons[0].1, (px(12), px(48), px(400) - px(24), px(28))), "the check box's place: {:?}", buttons[0].1);
+    let h = px(156) - 2;
+    assert!(near(buttons[1].1, (px(400) - px(196), px(156) - px(52), px(88), px(32))), "清空's place: {:?} ({w}, {h})", buttons[1].1);
+    assert!(near(buttons[2].1, (px(400) - px(100), px(156) - px(52), px(88), px(32))), "取消's place: {:?}", buttons[2].1);
+    // D1: Enter on the focused check box cancels, and the history stays.
+    press(VK_RETURN);
+    l.wait("the dialog closed", |s| s.dialog.is_none());
+    assert!(l.shown(), "the history stays");
+    press(VK_ESCAPE);
+    l.wait_hidden("the history hid");
+    // The 数据 page opens the same dialog; Space ticks 同时移除置顶项, Tab reaches 清空.
+    open_page(&l, &setup, "数据");
+    query(&l, &setup, "two items", |m| form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 2 条"));
+    act(&l, &setup, ids::CLEAR_CLIPBOARD, CLICK, "");
+    wait_dialog(&l, "清空剪贴板历史");
+    let prompt = front_prompt(&l);
+    let names: Vec<String> = children(prompt, "Button").into_iter().map(|(t, _)| t).collect();
+    assert_eq!(names, ["同时移除置顶项", "清空", "取消"]);
+    press(ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE);
+    press(VK_TAB);
+    press(VK_RETURN);
+    wait_closed(&l, "Space, Tab, Enter");
+    let m = query(&l, &setup, "cleared", |m| form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 0 条"));
+    assert_eq!(form(&m, ids::DATA_LINE), "已移除 2 条剪贴板历史。");
+    close_settings(&l);
+}
+
+/// Starts a launcher whose clipboard.json cannot be used, with five items 400 days old (past 02's default of 90
+/// days to keep, inside the hold's 3650). The reset brings 02's default history hotkey, Alt+Shift+V, so the test
+/// holds it first, as K-429 does, and the launcher registers nothing on the desktop for it.
+fn start_reset(setup: &Setup) -> (Launcher, HeldChord) {
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_ALT, MOD_SHIFT};
+    let held = hold_chord(HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0), 0x56);
+    setup.write_settings();
+    std::fs::write(setup.data.join("clipboard.json"), "这不是设置 {").unwrap();
+    std::fs::write(setup.data.join("test-clip-seed.txt"), "5,400").unwrap();
+    let l = setup.start_as_written();
+    assert_eq!(l.state().build.as_deref(), Some("desktop-tests"), "not a desktop-tests build: no input is sent");
+    (l, held)
+}
+
+fn items(l: &Launcher, setup: &Setup, n: u32, what: &str) {
+    show_page(l, setup, "数据");
+    query(l, setup, what, |m| form(m, ids::CLIPBOARD).starts_with(&format!("剪贴板历史：共 {n} 条")));
+    show_page(l, setup, "剪贴板历史");
+}
+
+/// The hold after a reset: nothing goes at the start; 按当前设置整理历史 cancelled changes nothing and keeps the hold;
+/// a 记录 edit is saved and keeps the hold; the trim confirmed removes what the defaults remove and ends the hold.
+#[test]
+fn a_reset_holds_history_until_the_trim_is_confirmed() {
+    let _one = serial();
+    let setup = Setup::new("pr9-hold");
+    let (l, _held) = start_reset(&setup);
+    l.wait_notice("the reset notice", "设置无法读取");
+    open_page(&l, &setup, "数据");
+    items(&l, &setup, 5, "five items kept at the start");
+    let m = query(&l, &setup, "the hold line", |m| form(m, ids::HELD) != "hidden" && !form(m, ids::HELD).is_empty());
+    assert_eq!(form(&m, ids::CLIP_FIELD), "2000", "the page shows the defaults");
+
+    act(&l, &setup, ids::TIDY, CLICK, "");
+    wait_dialog(&l, "移除剪贴板历史");
+    wait_log(&l, "the dry run counted five", |t| t.contains("would remove 5 items"));
+    press(VK_RETURN);
+    wait_closed(&l, "Enter");
+    items(&l, &setup, 5, "cancelled: five items");
+    query(&l, &setup, "cancelled: the hold stays", |m| form(m, ids::HELD) != "hidden");
+
+    act(&l, &setup, ids::RECORD, CLICK, "");
+    query(&l, &setup, "记录 off", |m| form(m, ids::RECORD) == "off" && form(m, ids::HELD) != "hidden");
+    match clip_file(&setup) {
+        Value::Clipboard(c) => assert!(!c.record, "记录 saved"),
+        other => panic!("{other:?}"),
+    }
+    items(&l, &setup, 5, "a 记录 edit keeps the hold: five items");
+    act(&l, &setup, ids::RECORD, CLICK, "");
+    query(&l, &setup, "记录 on", |m| form(m, ids::RECORD) == "on");
+
+    act(&l, &setup, ids::TIDY, CLICK, "");
+    wait_dialog(&l, "移除剪贴板历史");
+    press(VK_TAB);
+    press(VK_RETURN);
+    wait_closed(&l, "Tab, Enter");
+    query(&l, &setup, "the hold ended", |m| form(m, ids::HELD) == "hidden");
+    items(&l, &setup, 0, "the trim removed the five");
+    assert_eq!(max_items(&setup), 2000, "the limits are the defaults");
+    close_settings(&l);
+}
+
+/// The hold after a reset ends when the person sets one of the held limits: a value that removes nothing is saved
+/// with no confirm, and the history stays; a later value that would remove asks, and 取消 leaves it as it was.
+#[test]
+fn setting_a_held_limit_ends_the_hold() {
+    let _one = serial();
+    let setup = Setup::new("pr9-hold-edit");
+    let (l, _held) = start_reset(&setup);
+    l.wait_notice("the reset notice", "设置无法读取");
+    open_page(&l, &setup, "数据");
+    items(&l, &setup, 5, "five items kept at the start");
+    let retention = ids::CLIP_FIELD + 3;
+    act(&l, &setup, retention, TYPE_AND_COMMIT, "3650");
+    query(&l, &setup, "saved, the hold ended", |m| form(m, retention) == "3650" && form(m, ids::HELD) == "hidden");
+    match clip_file(&setup) {
+        Value::Clipboard(c) => assert_eq!(ClipField::RetentionDays.value(&c), 3650),
+        other => panic!("{other:?}"),
+    }
+    items(&l, &setup, 5, "nothing removed");
+    act(&l, &setup, retention, TYPE_AND_COMMIT, "90");
+    wait_dialog(&l, "移除剪贴板历史");
+    wait_log(&l, "the dry run counted five", |t| t.contains("would remove 5 items"));
+    press(VK_RETURN);
+    wait_closed(&l, "Enter");
+    query(&l, &setup, "the value in effect back", |m| form(m, retention) == "3650" && form(m, ids::HELD) == "hidden");
+    items(&l, &setup, 5, "cancelled: five items");
     close_settings(&l);
 }
