@@ -580,6 +580,20 @@ PR 10 adds 导出备份…, 导入备份… and 恢复默认设置… on the 数
 
 ### 10.1 What the journal must hold
 
+**The fault model these properties are claimed for.** In scope: the process stops at any step; one I/O failure at
+any step, once or from then on; a second start of the app; whatever the person does in the app afterwards. Out of
+scope, as known limits:
+
+- another program creating or changing files in the data folder under the names FinalTools reserves for the journal,
+  between a stop and the next start. The reserved names are `settings.json.import-tmp`, `clipboard.json.import-tmp`,
+  `actions.json.import-tmp`, `preferences.json.import-tmp`, `userdata.json.import-tmp`, `import.pending`,
+  `import.pending.tmp` and `import.staging`. In a person's words: do not put files with these names in the data
+  folder;
+- a second, independent failure while a failure is being handled.
+
+Out of scope never means anything goes: in every case nothing outside the exact names of J4 is deleted, moved or
+overwritten.
+
 - **J1, all old or all new.** After a stop at any point of an import or a restore, and after the next start, the group
   files (and `userdata.json` for an import) are all the old ones or all the new ones. Before the commit no original
   file is moved, renamed or changed: a file kept aside is moved by a step the manifest records, after the commit. A
@@ -589,18 +603,36 @@ PR 10 adds 导出备份…, 导入备份… and 恢复默认设置… on the 数
   the journal stays and no group file is written in this run: in the run that made the import, the notice says the
   files were only partly replaced and that nothing is saved until the next start; at a start that cannot finish it,
   every group runs its defaults and the start notice says the import is not finished and will be at the next start.
-- **J3, one owner.** `Store::open` changes nothing in the folder; recovery and clean-up run at the first load, which
-  only the process that owns the folder makes. A second start hands over without touching it.
+- **J3, one owner.** `Store::open` changes nothing in the folder; recovery and clean-up run at the first load, or
+  before the first batch of saves, which only the process that owns the folder makes. A second start hands over
+  without touching the journal or the data files (the log is outside this claim: an existing log line of the start
+  is written before the ownership decision). The writer looks at the journal before any batch with a save in it and
+  drops the batch while a committed journal is unfinished; a batch with nothing in it looks at nothing, so a second
+  start's store, opened and dropped, does not recover.
 - **J4, only its own files.** Recovery and clean-up act only on the four group files, `userdata.json`, their
   temporary and keep names, the manifest and the staging record. A manifest or staging record naming anything else,
   an absolute or parent path, a name twice, or of a form this build does not know, is refused, logged and left in
-  place; nothing is deleted on its account, and no import runs while it is there. A temporary file is removed only
-  when a staging record names it; one that exists already makes the run refuse before it creates anything.
-- **J5, the startup entry.** It cannot be atomic with the files. The committed intent, with the entry's state at the
-  commit, stays in the manifest until the entry is set: a refused write is tried again at the next start, and the
-  notice says once that the startup setting could not be changed yet. The user's own change of 开机启动 drops the
-  intent at once, and the next start also drops it when the entry is no longer in its state at the commit, so an old
-  choice is never replayed over a newer one. An export when the entry cannot be read is refused with its reason.
+  place; nothing is deleted on its account, and no import runs while it is there. The manifest, the staging record,
+  each file entry and the startup entry must be JSON objects of the written form; a positional array or any other
+  form is refused the same way. A temporary file is removed only when a staging record names it; one that exists
+  already makes the run refuse before it creates anything. A staging record that is a strict beginning of one this
+  build writes (a stop while it was being created) is removed alone; any other text that is not a whole record is
+  refused and left.
+- **J5, the startup entry** (owner item 26). It cannot be atomic with the files, and it never outlives them.
+  - **J5a.** The startup entry is applied only by the run that finished its own files, once, by the 常规 page's
+    rule: the raw entry, the executable it names and its approval are told apart; switching on an entry the system
+    switched off is refused, as on the page; applied means the requested state was read back.
+  - **J5b.** If it was not applied (refused, failed, or not confirmed), the operation's own notice says so by name
+    and where to set it. Nothing tries it again.
+  - **J5c.** In every other case it is not applied and the person is told: a start that finishes the files of a
+    journal with a startup entry, or finds them all in place, applies nothing; its start notice says the startup
+    setting from the backup may not have been applied and where to check it. So an old startup choice is never
+    applied over a later choice of the person.
+  - The manifest is removed only after the notice that tells what became of the entry is placed, so a stop between
+    deciding and telling is told at the next start. A new import or restore starts only when no journal is there:
+    one whose files are in place is told about first (that attempt changes nothing), and while one is unfinished
+    the new operation is refused with the pending notice.
+  - An export when the entry cannot be read, or in a build with no startup entry, is refused with its reason.
 
 ### 10.2 Choices and their reasons
 
@@ -614,8 +646,9 @@ PR 10 adds 导出备份…, 导入备份… and 恢复默认设置… on the 数
   second. When the new values are exactly the current ones swapped, neither changes and the notice names both: a
   swap would need a moment with one of them free, and REQ-416 allows none.
 - **The startup entry, in a person's words.** If Windows refuses to change 开机启动 during an import or a restore,
-  every other setting is already in effect; FinalTools says so, tries again at its next start, and stops trying as
-  soon as the user changes 开机启动 themselves.
+  every other setting is already in effect; FinalTools says so and says where to set it. It does not try again
+  later, so it can never undo a choice the person made in the meantime. If FinalTools was ended in the middle of an
+  import, the next start finishes the files and says that the startup setting may not have been applied.
 - **The data folder is made absolute at start** (owner approved), so the Open dialog, which may change the current
   directory ("This flag is ineffective for GetOpenFileName", OPENFILENAMEW on `OFN_NOCHANGEDIR`), cannot move where
   the files are read and written.

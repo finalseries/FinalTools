@@ -26,7 +26,7 @@ use ft_launcher_core::persist::SETTINGS_FILE;
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
 use ft_prefs_core::groups::{self, Group, Holder, Refused, Value};
-use ft_prefs_core::journal::{self, Committed, Entry, Intent, NotRun, Plan, Recovered, Waited};
+use ft_prefs_core::journal::{self, Committed, Entry, Intent, NotRun, Plan, Recovered};
 use ft_prefs_core::prefs::Prefs;
 use ft_win_common::files::write_replace;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -97,6 +97,9 @@ struct Pending {
     renamed: u64,
     /// The window and message a newly kept file is announced with.
     announce: Option<(isize, u32)>,
+    /// An import or a restore passed its commit point and could not be finished (J2): no group file and no
+    /// `userdata.json` is written in this run. Set and read under this lock, so no save is queued after it is set.
+    frozen: bool,
 }
 
 impl Pending {
@@ -127,8 +130,6 @@ struct Shared {
     wake: Condvar,
     /// Signalled whenever the writer finishes a batch, and when an accepted change drops a queued save.
     written: Condvar,
-    /// An import or a restore passed its commit point and could not be finished (J2): nothing is saved in this run.
-    frozen: AtomicBool,
 }
 
 /// What the store last saw in a group's file.
@@ -189,6 +190,8 @@ struct Files {
     /// The groups' links, set by [`Store::connect`]; `None` when nothing in this process applies settings.
     links: Option<Links>,
     journal: Journal,
+    /// The journal found at start set the startup entry to this, which was not applied (J5c): the start notice says so.
+    startup_untold: Option<bool>,
 }
 
 impl Files {
@@ -199,6 +202,7 @@ impl Files {
             user: Startup::Missing,
             links: None,
             journal: Journal::Unchecked,
+            startup_untold: None,
         }
     }
 
@@ -271,8 +275,7 @@ pub struct Store {
 
 impl Store {
     /// Opens the data folder. Nothing in it is changed here: the import journal is looked at before the first load,
-    /// save or replacement, which only the process that owns the folder makes (J3); a startup entry it waits for is
-    /// set by [`Store::finish_import`].
+    /// save or replacement, which only the process that owns the folder makes (J3).
     pub fn open(dir: &Path) -> io::Result<Store> {
         std::fs::create_dir_all(dir)?;
         let shared = Arc::new(Shared {
@@ -281,7 +284,6 @@ impl Store {
             pending: Mutex::new(Pending::default()),
             wake: Condvar::new(),
             written: Condvar::new(),
-            frozen: AtomicBool::new(false),
         });
         let files = Arc::new(Mutex::new(Files::new()));
         let (inner, held) = (shared.clone(), files.clone());
@@ -296,7 +298,8 @@ impl Store {
 
     /// 01's settings, `settings.json`, with D5's ranges.
     pub fn load_settings(&self) -> Settings {
-        launcher_of(load_group(&self.dir, &self.files, &self.shared, Group::Launcher))
+        self.journal_first();
+        launcher_of(load_group(&self.dir, &self.files, Group::Launcher))
     }
 
     pub fn load_user_data(&self) -> UserData {
@@ -325,17 +328,20 @@ impl Store {
 
     /// The clipboard history's settings, `clipboard.json` (02's REQ-297), checked by 02's own decoder.
     pub fn load_clip_settings(&self) -> ClipSettings {
-        clip_of(load_group(&self.dir, &self.files, &self.shared, Group::Clipboard))
+        self.journal_first();
+        clip_of(load_group(&self.dir, &self.files, Group::Clipboard))
     }
 
     /// 03's settings, `actions.json` (spec 2.8), checked by 03's own decoder.
     pub fn load_action_settings(&self) -> ActionSettings {
-        actions_of(load_group(&self.dir, &self.files, &self.shared, Group::Actions))
+        self.journal_first();
+        actions_of(load_group(&self.dir, &self.files, Group::Actions))
     }
 
     /// 04's settings, `preferences.json` (spec 2.9).
     pub fn load_prefs(&self) -> Prefs {
-        prefs_of(load_group(&self.dir, &self.files, &self.shared, Group::Preferences))
+        self.journal_first();
+        prefs_of(load_group(&self.dir, &self.files, Group::Preferences))
     }
 
     /// Saves 01's settings through the save boundary; a value it refuses is logged and not saved.
@@ -412,27 +418,21 @@ impl Store {
         Flusher(self.shared.clone())
     }
 
-    /// Sets the startup entry a finished import or restore still keeps (J5): `set` answers whether it set it, or
-    /// `None` when the entry was changed since the commit. `None` when nothing waited.
-    pub fn finish_import(&self, set: &mut dyn FnMut(Intent) -> Option<bool>) -> Option<Waited> {
-        let mut f = lock(&self.files);
-        if ensure(&self.dir, &mut f, &self.shared) == Journal::Pending {
-            return None;
-        }
-        journal::finish(&mut FolderDisk::new(&self.dir), set).unwrap_or_else(|e| {
-            log(&format!("import journal: {e}; tried again at the next start"));
-            None
-        })
+    /// The import journal, looked at before a load (J2, J3): see [`ensure`].
+    fn journal_first(&self) {
+        ensure(&self.dir, &mut lock(&self.files), &self.shared);
     }
 
-    /// The user changed the startup entry: a startup entry the journal still keeps is dropped, so it is never set over
-    /// the newer choice (J5).
-    pub fn drop_startup_intent(&self) {
-        let _f = lock(&self.files);
-        match journal::drop_intent(&mut FolderDisk::new(&self.dir)) {
-            Ok(true) => log("import journal: the startup entry it kept is dropped; the user changed the entry"),
-            Ok(false) => {}
-            Err(e) => log(&format!("import journal: the startup entry it keeps could not be dropped ({e})")),
+    /// Removes a finished journal once what became of its startup entry is told (J5): after the notice of an import
+    /// or a restore whose [`Committed::autostart`] is `Some`, or of [`ReplaceError::Earlier`], and after the start
+    /// notice. Only a manifest whose files are all in place goes ([`journal::close`]); none is no error.
+    pub fn close_journal(&self) {
+        let f = lock(&self.files);
+        if f.journal == Journal::Pending {
+            return;
+        }
+        if let Err(e) = journal::close(&mut FolderDisk::new(&self.dir)) {
+            log(&format!("import journal: the finished manifest is not removed ({e}); the next start tells about it again"));
         }
     }
 
@@ -449,11 +449,11 @@ impl Store {
     }
 
     fn write(&self, name: &'static str, snapshot: Snapshot) {
-        if self.shared.frozen.load(Ordering::SeqCst) {
-            log(&format!("{name} not saved: an import waits to be finished at the next start"));
-            return;
-        }
         if let Ok(mut p) = self.shared.pending.lock() {
+            if p.frozen {
+                log(&format!("{name} not saved: an import waits to be finished at the next start"));
+                return;
+            }
             p.files.insert(name, snapshot);
             self.shared.wake.notify_one();
         }
@@ -591,8 +591,12 @@ fn ensure(dir: &Path, f: &mut Files, shared: &Shared) -> Journal {
             log(&format!("import journal: a manifest that is not this program's is in the data folder ({why}); no import runs until it is gone"));
             Journal::Clear
         }
-        Ok(Recovered::Finished { files, kept, waits }) => {
-            log(&format!("import journal: finished at start: {files:?}; kept {kept:?}; startup entry waits: {waits:?}"));
+        Ok(Recovered::Finished { files, kept, startup }) => {
+            log(&format!("import journal: finished at start: {files:?}; kept {kept:?}; startup entry: {startup:?}"));
+            // J5c: a start never applies the entry; the start notice tells, then the journal is closed.
+            if let journal::Startup::NotApplied(on) = startup {
+                f.startup_untold = Some(on);
+            }
             if let Ok(mut p) = shared.pending.lock() {
                 for (name, keep) in kept {
                     p.keep(Kept { holder: holder_of(&name), name: keep, unread: false, saved: true });
@@ -615,8 +619,8 @@ fn holder_of(name: &str) -> Holder {
 
 /// No group file and no `userdata.json` is written in this run from now on (J2).
 fn freeze(shared: &Shared) {
-    shared.frozen.store(true, Ordering::SeqCst);
     if let Ok(mut p) = shared.pending.lock() {
+        p.frozen = true;
         p.files.clear();
         p.protect.clear();
         shared.written.notify_all();
@@ -641,6 +645,21 @@ fn replace(dir: &Path, files_lock: &Mutex<Files>, shared: &Shared, r: Replacemen
     let mut f = lock(files_lock);
     if ensure(dir, &mut f, shared) == Journal::Pending {
         return Err(ReplaceError::Pending);
+    }
+    // A new run starts only when no journal is there. One that is there now has its files in place (it would have
+    // frozen the store otherwise) and was not closed: what became of its startup entry is told first.
+    if dir.join(journal::MANIFEST).exists() || dir.join(journal::STAGING).exists() {
+        match journal::recover(&mut FolderDisk::new(dir), &mut |n| log(&format!("import journal: {n}"))) {
+            Ok(Recovered::Nothing | Recovered::Finished { startup: journal::Startup::Untouched, .. }) => {}
+            Ok(Recovered::Finished { startup: journal::Startup::NotApplied(on), .. }) => return Err(ReplaceError::Earlier(on)),
+            Ok(Recovered::Refused(_)) => return Err(ReplaceError::InTheWay(journal::MANIFEST.to_string())),
+            Err(e) => {
+                log(&format!("import journal: a committed import could not be finished ({e}); nothing is saved in this run"));
+                freeze(shared);
+                f.journal = Journal::Pending;
+                return Err(ReplaceError::Pending);
+            }
+        }
     }
     for (g, seen) in &r.expect {
         if f.group(*g).accepted != *seen {
@@ -725,6 +744,9 @@ pub enum ReplaceError {
     Unfinished,
     /// An earlier import waits to be finished: nothing is written in this run.
     Pending,
+    /// An earlier import or restore is finished, and the startup entry it set (this state) may not have been applied
+    /// (J5c): nothing was written. Tell it, then [`Store::close_journal`]; a new attempt then runs.
+    Earlier(bool),
 }
 
 /// Why a generation-checked save was not queued.
@@ -753,10 +775,6 @@ fn save_unless_accepted_since(files: &Mutex<Files>, shared: &Shared, v: Value, s
 /// The save boundary: the value's text must decode under the group's own decoder to be queued.
 fn queue_save(shared: &Shared, v: Value) -> Result<(), Refused> {
     let g = v.group();
-    if shared.frozen.load(Ordering::SeqCst) {
-        log(&format!("{} not saved: an import waits to be finished at the next start", g.file()));
-        return Ok(());
-    }
     let text = v.encode();
     let value = match groups::decode(g, &text) {
         Ok(value) => value,
@@ -766,6 +784,10 @@ fn queue_save(shared: &Shared, v: Value) -> Result<(), Refused> {
         }
     };
     if let Ok(mut p) = shared.pending.lock() {
+        if p.frozen {
+            log(&format!("{} not saved: an import waits to be finished at the next start", g.file()));
+            return Ok(());
+        }
         p.files.insert(g.file(), Snapshot::Group(Checked { value, text }));
         shared.wake.notify_one();
     }
@@ -773,9 +795,9 @@ fn queue_save(shared: &Shared, v: Value) -> Result<(), Refused> {
 }
 
 /// A group's load: its file through the group's decoder, recorded as what the store knows and how the group starts.
-fn load_group(dir: &Path, files: &Mutex<Files>, shared: &Shared, g: Group) -> Value {
+fn load_group(dir: &Path, files: &Mutex<Files>, g: Group) -> Value {
     let mut f = lock(files);
-    if ensure(dir, &mut f, shared) == Journal::Pending {
+    if f.journal == Journal::Pending {
         let gf = f.group(g);
         gf.startup = Startup::Pending;
         gf.start = Value::default_for(g);
@@ -835,6 +857,9 @@ fn cutoff(files: &Mutex<Files>) -> Start {
         Startup::InPlace => report.push((Holder::UserData, Report::Defaults(USER_DATA_FILE.to_string()))),
         Startup::Pending => report.push((Holder::UserData, Report::ImportPending)),
         _ => {}
+    }
+    if let Some(on) = f.startup_untold {
+        report.push((Holder::Group(Group::Preferences), Report::StartupNotApplied(on)));
     }
     let [l, c, a, p] = &f.groups;
     Start {
@@ -1130,6 +1155,9 @@ fn batch(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Round {
     drop(p);
     #[cfg(test)]
     between();
+    // G1-1: no group file is written before the journal is looked at, nor while a committed one is unfinished (J2).
+    // An empty batch (a store opened and dropped by a second start) looks at nothing (J3).
+    let taken = if !taken.is_empty() && ensure(dir, &mut f, shared) == Journal::Pending { refuse_batch(taken) } else { taken };
     let mut steps = Vec::new();
     let mut failed = Vec::new();
     for (name, snapshot) in taken {
@@ -1167,6 +1195,14 @@ fn batch(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Round {
     Round { steps, failed: !failed.is_empty(), stop }
 }
 
+/// A batch taken while the journal waits to be finished: dropped, as the freeze drops what was queued (J2).
+fn refuse_batch(taken: BTreeMap<&'static str, Snapshot>) -> BTreeMap<&'static str, Snapshot> {
+    for name in taken.keys() {
+        log(&format!("{name} not saved: an import waits to be finished at the next start"));
+    }
+    BTreeMap::new()
+}
+
 /// At shutdown, after a batch with a failed write: one more try of whatever is still pending, still busy, so no flush
 /// sees the writer idle. A save that fails now is lost.
 fn last_try(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Vec<(&'static str, Step)> {
@@ -1175,6 +1211,7 @@ fn last_try(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Vec<(&'static 
         shared.pending.lock().map(|mut p| (std::mem::take(&mut p.files), p.protect.clone(), p.renamed)).unwrap_or_default();
     #[cfg(test)]
     between();
+    let last = if !last.is_empty() && ensure(dir, &mut f, shared) == Journal::Pending { refuse_batch(last) } else { last };
     let mut lost = false;
     let mut wrote = Vec::new();
     let mut steps = Vec::new();
@@ -1277,7 +1314,6 @@ mod tests {
             pending: Mutex::new(Pending::default()),
             wake: Condvar::new(),
             written: Condvar::new(),
-            frozen: AtomicBool::new(false),
         })
     }
 
@@ -1357,7 +1393,6 @@ mod tests {
                     pending: Mutex::new(Pending::default()),
                     wake: Condvar::new(),
                     written: Condvar::new(),
-                    frozen: AtomicBool::new(false),
                 });
                 let links = Links::new();
                 let mut files = Files::new();
@@ -1386,7 +1421,7 @@ mod tests {
             }
 
             fn load(&self, g: Group) -> Value {
-                load_group(&self.dir, &self.files, &self.shared, g)
+                load_group(&self.dir, &self.files, g)
             }
 
             fn save(&self, v: &Value) -> Result<(), Refused> {
@@ -2627,11 +2662,13 @@ mod tests {
 
         fn replace_all(h: &Hand, values: Vec<Value>, user: Option<&UserData>, autostart: Option<bool>) -> (Result<Committed, ReplaceError>, Vec<bool>) {
             let mut set = Vec::new();
-            let autostart = autostart.map(|on| Intent { on, from: Some(!on) });
+            let autostart = autostart.map(|on| Intent { on });
             let r = replace(&h.dir, &h.files, &h.shared, Replacement { values, user, autostart, expect: Vec::new() }, &mut |i| {
                 set.push(i.on);
                 true
             });
+            // The notice is placed, then the journal closed, as the app does.
+            journal::close(&mut FolderDisk::new(&h.dir)).unwrap();
             (r, set)
         }
 
@@ -2703,7 +2740,7 @@ mod tests {
             std::fs::write(h.path(Group::Clipboard), "{ broken again").unwrap();
             assert!(h.check(Group::Clipboard).is_err());
             let (r, _) = replace_all(&h, new_values(), Some(&UserData::default()), None);
-            assert!(r.as_ref().is_ok_and(|c| c.finished && c.kept.len() == 2), "{r:?}");
+            assert!(r.as_ref().is_ok_and(|c| c.finished && c.autostart.is_none() && c.kept.len() == 2), "{r:?}");
             let kept = h.take_kept();
             assert_eq!(kept.iter().map(|k| k.holder).collect::<Vec<_>>(), vec![Holder::Group(Group::Clipboard), Holder::UserData]);
             assert_eq!(std::fs::read_to_string(h.dir.join(&kept[0].name)).unwrap(), "{ broken again");
@@ -2747,21 +2784,84 @@ mod tests {
             let _ = store.load_prefs();
         }
 
-        /// J3: a second start opens the store and hands over without loading: nothing in the folder changes, the
-        /// first process's staging files included. The owner's first load cleans them.
+        /// Where a paused run waits (G2-2): the folder it pauses in, and whether it paused and may go on.
+        struct Gate {
+            dir: Option<PathBuf>,
+            paused: bool,
+            resumed: bool,
+        }
+
+        static GATE: (Mutex<Gate>, Condvar) = (Mutex::new(Gate { dir: None, paused: false, resumed: false }), Condvar::new());
+
+        /// [`crate::backup_disk::AFTER_CREATE`]: a run in the gate's folder pauses after its first temporary file.
+        fn pause_after_one_temp(dir: &Path, name: &str) {
+            let (m, cv) = &GATE;
+            let mut g = m.lock().unwrap();
+            if g.dir.as_deref() != Some(dir) || g.paused || !name.ends_with(journal::TMP_SUFFIX) {
+                return;
+            }
+            g.paused = true;
+            cv.notify_all();
+            while !g.resumed {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        /// The journal's files and the data files, by name: what J3 says a second start leaves alone. The log is not
+        /// among them.
+        fn journal_and_data(dir: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+            listing(dir).into_iter().filter(|(n, _)| !n.ends_with(".log")).collect()
+        }
+
+        /// J3 with a real first owner: the owner's replacement pauses after its first temporary file; a second start
+        /// opens the store, goes through the ownership decision (it hands over) and drops the store: the journal and
+        /// the data files are as the paused owner left them. The owner then goes on and the whole new set is in place,
+        /// with nothing of the journal's left.
         #[test]
-        fn j3_a_second_start_changes_nothing_in_the_folder() {
-            let dir = folder("second");
-            std::fs::write(dir.join("settings.json"), Value::Launcher(Settings::default()).encode()).unwrap();
-            std::fs::write(dir.join(journal::STAGING), r#"{"v":1,"temps":["settings.json.import-tmp","import.pending.tmp"]}"#).unwrap();
-            std::fs::write(dir.join("settings.json.import-tmp"), "the first process's").unwrap();
-            let before = listing(&dir);
-            drop(Store::open(&dir).unwrap());
-            assert_eq!(listing(&dir), before, "J3: nothing changed before the hand-over");
+        fn j3_a_second_start_changes_nothing_while_the_owner_runs() {
+            use crate::instance::{acquire, Acquired, Handover};
+            let dir = start_folder("second");
+            let Acquired::First(owner_instance) = acquire(&dir, Handover::Silent) else { panic!("the first start owns the folder") };
             let owner = Store::open(&dir).unwrap();
-            let _ = owner.load_settings();
-            assert_eq!(listing(&dir).into_iter().map(|(n, _)| n).collect::<Vec<_>>(), vec!["settings.json"]);
+            load_all(&owner);
+            {
+                let mut g = GATE.0.lock().unwrap();
+                *g = Gate { dir: Some(dir.clone()), paused: false, resumed: false };
+            }
+            *crate::backup_disk::AFTER_CREATE.lock().unwrap() = Some(pause_after_one_temp);
+            std::thread::scope(|scope| {
+                let run = scope.spawn(|| owner.replace(Replacement { values: new_values(), user: Some(&UserData::default()), autostart: None, expect: Vec::new() }, &mut |_| true));
+                {
+                    let (m, cv) = &GATE;
+                    let mut g = m.lock().unwrap();
+                    while !g.paused {
+                        g = cv.wait(g).unwrap();
+                    }
+                }
+                let paused = journal_and_data(&dir);
+                assert!(paused.iter().any(|(n, _)| n == journal::STAGING), "paused inside the run: {paused:?}");
+                let second = Store::open(&dir).unwrap();
+                assert!(matches!(acquire(&dir, Handover::Silent), Acquired::HandedOver), "the second start hands over");
+                drop(second);
+                assert_eq!(journal_and_data(&dir), paused, "J3: the second start changed nothing");
+                {
+                    let (m, cv) = &GATE;
+                    m.lock().unwrap().resumed = true;
+                    cv.notify_all();
+                }
+                let c = run.join().unwrap();
+                assert!(c.as_ref().is_ok_and(|c| c.finished), "{c:?}");
+            });
+            *crate::backup_disk::AFTER_CREATE.lock().unwrap() = None;
+            GATE.0.lock().unwrap().dir = None;
+            for v in new_values() {
+                assert_eq!(groups::decode(v.group(), &std::fs::read_to_string(dir.join(v.group().file())).unwrap()).unwrap(), v, "the whole new set");
+            }
+            assert_eq!(std::fs::read_to_string(dir.join(USER_DATA_FILE)).unwrap(), encode_user_data(&UserData::default()));
+            let names: Vec<String> = journal_and_data(&dir).into_iter().map(|(n, _)| n).collect();
+            assert_eq!(names, vec!["actions.json", "clipboard.json", "preferences.json", "settings.json", "userdata.json"], "nothing of the journal's left");
             drop(owner);
+            drop(owner_instance);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -2844,26 +2944,128 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// J5 and the owner's line in the 常规 page: a startup entry the system refused stays in the journal; the
-        /// user's change, made twice (on, then back), drops it, and the next start replays nothing.
+        /// J5a, J5b: the run applies the startup entry once after its files; refused, the result is the run's to tell,
+        /// the journal stays only until it is told, and nothing is tried again at the next start.
         #[test]
-        fn j5_the_users_change_and_change_back_leave_no_intent() {
+        fn j5_the_run_applies_the_startup_entry_once() {
             let dir = start_folder("intent");
             let store = Store::open(&dir).unwrap();
             load_all(&store);
-            let c = store.replace(Replacement { values: new_launcher_and_clip(), user: None, autostart: Some(Intent { on: true, from: Some(false) }), expect: Vec::new() }, &mut |_| false).unwrap();
-            assert_eq!(c.autostart, Some(false));
-            assert!(dir.join(journal::MANIFEST).exists(), "kept until the entry is set");
-            store.drop_startup_intent();
-            store.drop_startup_intent();
-            assert!(!dir.join(journal::MANIFEST).exists(), "the user's change dropped it");
-            assert_eq!(store.finish_import(&mut |_| panic!("J5: nothing replayed")), None);
+            let mut calls = 0;
+            let c = store
+                .replace(Replacement { values: new_launcher_and_clip(), user: None, autostart: Some(Intent { on: true }), expect: Vec::new() }, &mut |_| {
+                    calls += 1;
+                    false
+                })
+                .unwrap();
+            assert_eq!((c.autostart, calls), (Some(false), 1));
+            assert!(dir.join(journal::MANIFEST).exists(), "kept until the result is told");
+            store.close_journal();
+            assert!(!dir.join(journal::MANIFEST).exists(), "J5a: no intent outlives the run");
             drop(store);
             let next = Store::open(&dir).unwrap();
-            let _ = next.load_settings();
-            assert_eq!(next.finish_import(&mut |_| panic!("J5: nothing replayed")), None);
+            assert_eq!(next.load_settings(), launcher_9());
+            assert!(next.cutoff().report.is_empty(), "J5b: nothing is told or tried again");
             drop(next);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// J5c: a start that finds a journal with a startup entry, its files left to finish or all in place, finishes
+        /// the files, applies nothing, and its start notice tells; the record goes once closed. A replacement while
+        /// such a record is still there tells about it first and changes nothing.
+        #[test]
+        fn j5_a_start_never_applies_the_startup_entry() {
+            for left in [true, false] {
+                let dir = start_folder(if left { "j5c-left" } else { "j5c-settled" });
+                let manifest = r#"{"v":1,"files":[{"name":"settings.json","keep":null}],"autostart":{"on":true}}"#;
+                std::fs::write(dir.join(journal::MANIFEST), manifest).unwrap();
+                let new = Value::Launcher(launcher_9()).encode();
+                if left {
+                    std::fs::write(dir.join(journal::tmp("settings.json")), &new).unwrap();
+                } else {
+                    std::fs::write(dir.join("settings.json"), &new).unwrap();
+                }
+                let store = Store::open(&dir).unwrap();
+                load_all(&store);
+                assert_eq!(store.load_settings(), launcher_9());
+                let start = store.cutoff();
+                assert_eq!(start.report, vec![(Holder::Group(Group::Preferences), Report::StartupNotApplied(true))]);
+                assert!(ft_prefs_core::notice::report_notice(&start.report).unwrap().contains("可能没有应用"));
+                assert!(dir.join(journal::MANIFEST).exists(), "kept until the start notice is placed");
+                let r = store.replace(Replacement { values: new_values(), user: None, autostart: None, expect: Vec::new() }, &mut |_| panic!("J5c"));
+                assert!(matches!(r, Err(ReplaceError::Earlier(true))), "{r:?}");
+                assert_eq!(store.load_settings(), launcher_9(), "nothing changed");
+                store.close_journal();
+                assert!(!dir.join(journal::MANIFEST).exists());
+                assert!(store.replace(Replacement { values: new_values(), user: None, autostart: None, expect: Vec::new() }, &mut |_| panic!("J5c")).is_ok());
+                drop(store);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        /// G1-1, save first: a committed journal waits (its launcher file already renamed, its clipboard rename
+        /// blocked), and a save is made and flushed before any load. The writer looks at the journal before the batch,
+        /// cannot finish it, freezes the store and drops the save: the committed launcher file is not overwritten.
+        #[test]
+        fn g1_1_a_save_before_the_first_load_waits_for_the_journal() {
+            let dir = start_folder("save-first");
+            std::fs::write(dir.join(journal::MANIFEST), r#"{"v":1,"files":[{"name":"settings.json","keep":null},{"name":"clipboard.json","keep":null}],"autostart":null}"#).unwrap();
+            std::fs::write(dir.join("settings.json"), Value::Launcher(launcher_9()).encode()).unwrap();
+            std::fs::write(dir.join(journal::tmp("clipboard.json")), Value::Clipboard(ClipSettings { max_items: 30, ..ClipSettings::default() }).encode()).unwrap();
+            let held = hold(&dir.join("clipboard.json"));
+            let on_disk = listing(&dir);
+            let store = Store::open(&dir).unwrap();
+            store.save_settings(&Settings { pinned_limit: 4, ..Settings::default() });
+            store.save_user_data(&UserData::default());
+            assert!(store.flush(Duration::from_secs(5)));
+            assert_eq!(listing(&dir), on_disk, "J2: nothing written before or after the journal was looked at");
+            assert_eq!(store.load_settings(), Settings::default(), "frozen: not loaded");
+            store.save_settings(&Settings { pinned_limit: 5, ..Settings::default() });
+            assert!(store.flush(Duration::from_secs(5)));
+            assert_eq!(listing(&dir), on_disk);
+            drop(store);
+            drop(held);
+            let next = Store::open(&dir).unwrap();
+            assert_eq!(next.load_settings(), launcher_9());
+            assert_eq!(next.load_clip_settings().max_items, 30);
+            drop(next);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// G1-1, the barrier across the freeze: saves race a replacement that commits and cannot finish. Whatever the
+        /// order, no save is queued after the freeze and none is written after the replacement.
+        #[test]
+        fn g1_1_no_save_crosses_the_freeze() {
+            for round in 0..5 {
+                let dir = start_folder(&format!("barrier-{round}"));
+                let store = Arc::new(Store::open(&dir).unwrap());
+                load_all(&store);
+                let held = hold(&dir.join("clipboard.json"));
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let saver = {
+                    let (store, barrier) = (store.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        for n in 0..40 {
+                            store.save_settings(&Settings { pinned_limit: 1 + n % 8, ..Settings::default() });
+                        }
+                    })
+                };
+                barrier.wait();
+                let r = store.replace(Replacement { values: new_launcher_and_clip(), user: None, autostart: None, expect: Vec::new() }, &mut |_| true);
+                assert!(matches!(r, Err(ReplaceError::Unfinished)), "{r:?}");
+                saver.join().unwrap();
+                assert!(store.shared.pending.lock().unwrap().files.is_empty(), "no save queued after the freeze");
+                let on_disk = listing(&dir);
+                assert!(store.flush(Duration::from_secs(5)));
+                assert_eq!(listing(&dir), on_disk, "nothing written after the freeze");
+                drop(held);
+                drop(Arc::try_unwrap(store).ok().unwrap());
+                let next = Store::open(&dir).unwrap();
+                assert_eq!(next.load_settings(), launcher_9(), "the committed import, not a racing save");
+                drop(next);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
 
         fn wait_for(within: Duration, mut f: impl FnMut() -> bool) -> bool {

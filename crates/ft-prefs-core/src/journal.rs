@@ -1,33 +1,37 @@
 //! The roll-forward journal that makes an import, or a restore, all or nothing (SAFE-405): after a failure, a power
 //! cut or the program being ended, the settings and command data are wholly the old or wholly the new.
 //!
-//! What must hold (design section 10, J1 to J5):
+//! What must hold (design section 10, J1 to J5), within the fault model of section 10.1:
 //! - **J1, all old or all new.** Before the commit point no original file is moved, renamed or changed. A file that
 //!   must be kept under another name is moved by a step the manifest records, after the commit.
 //! - **J2, committed means finished first.** A committed manifest is rolled forward before anything is loaded; a
 //!   roll-forward that cannot finish leaves the journal in place (the store then writes no group file in this run).
 //! - **J3, one owner.** The journal runs only in the process that owns the data folder (the store's first load).
 //! - **J4, only its own files.** Every pass acts only on [`FILES`], their temporary names, their keep names, the
-//!   manifest and the staging record. A manifest or staging record naming anything else, or of a form this build does
-//!   not know, is refused and left in place; nothing is deleted on its account. Temporary files are created
+//!   manifest and the staging record. A manifest or staging record naming anything else, or not of the form this
+//!   build writes, is refused and left in place; nothing is deleted on its account. Temporary files are created
 //!   exclusively, and only those a staging record names are ever removed.
-//! - **J5, the startup entry.** It cannot be atomic with the files: the committed intent stays in the manifest until
-//!   the entry is set, and is dropped when the entry was changed since the commit.
+//! - **J5, the startup entry.** It cannot be atomic with the files, and it never outlives them. It is applied only by
+//!   the run that finished its own files, once (J5a); in every other case it is not applied and the person is told
+//!   (J5b, J5c). A start never applies it. The manifest is removed ([`close`]) once what became of the entry is told,
+//!   so a stop before that is told at the next start.
 //!
 //! One run, over a [`Disk`] (the data folder):
-//! 1. Nothing of the journal's may be in the way: no staging record, no temporary or keep name, and no manifest
-//!    unless one whose files are all in place (only a startup entry waits), which is removed first.
+//! 1. Nothing of the journal's may be in the way: no manifest (the store finishes one first), no staging record, no
+//!    temporary or keep name.
 //! 2. `import.staging` names the temporary files the run will create; it is created exclusively and forced to disk.
 //! 3. Each file's new text goes to `<file>.import-tmp`, created exclusively and forced to disk.
 //! 4. The manifest goes to `import.pending.tmp`, then is renamed to `import.pending`. **This is the commit point.**
 //! 5. The staging record is removed; each file is moved to its keep name if the manifest says so, then each
 //!    temporary file is renamed over its file, every rename forced to disk before the next.
-//! 6. The startup entry is set; the manifest is removed once it is.
+//! 6. The startup entry is applied once. Without one the manifest is removed at once; with one, by [`close`] once
+//!    the notice that tells its result is placed, so a stop before that tells at the next start.
 
 use std::collections::BTreeSet;
 use std::io;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// The files a run may replace: the four group files and `userdata.json`.
 pub const FILES: [&str; 5] = ["settings.json", "clipboard.json", "actions.json", "preferences.json", "userdata.json"];
@@ -70,12 +74,11 @@ pub struct Entry {
     pub keep: Option<String>,
 }
 
-/// The startup entry a run sets: `on`, and the state it had when the run began, if known.
+/// The startup entry a run sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Intent {
     pub on: bool,
-    pub from: Option<bool>,
 }
 
 /// What one run writes.
@@ -131,8 +134,10 @@ fn is_keep_name(name: &str, keep: &str) -> bool {
     digits(secs) && (n.is_none() || digits(n)) && parts.next().is_none()
 }
 
-fn temps_allowed() -> BTreeSet<String> {
-    FILES.iter().map(|n| tmp(n)).chain([MANIFEST_TMP.to_string()]).collect()
+/// The temporary files a run over `names` creates, in the order its staging record lists them: the files' in the
+/// order of [`FILES`], then the manifest's.
+fn temps_for(names: &BTreeSet<&str>) -> Vec<String> {
+    FILES.iter().filter(|n| names.contains(*n)).map(|n| tmp(n)).chain([MANIFEST_TMP.to_string()]).collect()
 }
 
 fn check_files(files: &[ManifestFile]) -> Result<(), String> {
@@ -156,10 +161,30 @@ fn check_files(files: &[ManifestFile]) -> Result<(), String> {
     Ok(())
 }
 
+/// The form this build writes, before the typed reading (which alone would also take a positional array for a
+/// record): the record an object, each file and the intent an object (or the intent `null`), the list of temporary
+/// files an array of strings.
+fn written_form(bytes: &[u8], manifest: bool) -> Result<(), String> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON text ({e})"))?;
+    let Value::Object(o) = &v else { return Err("not an object".into()) };
+    let ok = if manifest {
+        matches!(o.get("files"), Some(Value::Array(a)) if a.iter().all(Value::is_object))
+            && matches!(o.get("autostart"), Some(Value::Null | Value::Object(_)))
+    } else {
+        matches!(o.get("temps"), Some(Value::Array(a)) if a.iter().all(Value::is_string))
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("not of the written form".into())
+    }
+}
+
 fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     if bytes.len() > RECORD_CAP {
         return Err("too large".into());
     }
+    written_form(bytes, true)?;
     let m: Manifest = serde_json::from_slice(bytes).map_err(|e| format!("not a manifest ({e})"))?;
     if m.v != VERSION {
         return Err(format!("version {}", m.v));
@@ -168,26 +193,36 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     Ok(m)
 }
 
-/// Why a staging record is not taken. `torn`: it is not whole JSON text, which only a stop while it was being created
-/// leaves; no temporary file existed yet then, so the record alone is removed.
+/// Why a staging record is not taken. `torn`: it is a strict beginning of a record this build writes, which only a
+/// stop while it was being created leaves; no temporary file existed yet then, so the record alone is removed.
 struct StagingRefused {
     torn: bool,
     why: String,
 }
 
+/// `bytes` is a strict beginning of a staging record this build writes, for some set of files.
+fn torn_staging(bytes: &[u8]) -> bool {
+    (1u32..1 << FILES.len()).any(|set| {
+        let names: BTreeSet<&str> = FILES.iter().enumerate().filter(|(i, _)| set & (1 << i) != 0).map(|(_, n)| *n).collect();
+        let whole = json(&Staging { v: VERSION, temps: temps_for(&names) });
+        bytes.len() < whole.len() && whole.starts_with(bytes)
+    })
+}
+
 fn parse_staging(bytes: &[u8]) -> Result<Staging, StagingRefused> {
     let refused = |why: String| StagingRefused { torn: false, why };
+    if torn_staging(bytes) {
+        return Err(StagingRefused { torn: true, why: format!("cut short after {} bytes", bytes.len()) });
+    }
     if bytes.len() > RECORD_CAP {
         return Err(refused("too large".into()));
     }
-    let s: Staging = serde_json::from_slice(bytes).map_err(|e| StagingRefused {
-        torn: matches!(e.classify(), serde_json::error::Category::Eof | serde_json::error::Category::Syntax),
-        why: format!("not a staging record ({e})"),
-    })?;
+    written_form(bytes, false).map_err(refused)?;
+    let s: Staging = serde_json::from_slice(bytes).map_err(|e| refused(format!("not a staging record ({e})")))?;
     if s.v != VERSION {
         return Err(refused(format!("version {}", s.v)));
     }
-    let allowed = temps_allowed();
+    let allowed: BTreeSet<String> = FILES.iter().map(|n| tmp(n)).chain([MANIFEST_TMP.to_string()]).collect();
     let mut seen = BTreeSet::new();
     for t in &s.temps {
         if !allowed.contains(t) {
@@ -202,16 +237,6 @@ fn parse_staging(bytes: &[u8]) -> Result<Staging, StagingRefused> {
 
 fn json<T: Serialize>(v: &T) -> Vec<u8> {
     serde_json::to_vec(v).expect("plain data serializes")
-}
-
-/// Every file of the manifest is in place: no temporary file of it is left.
-fn settled(disk: &dyn Disk, m: &Manifest) -> io::Result<bool> {
-    for f in &m.files {
-        if disk.exists(&tmp(&f.name))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// Why a run did not reach its commit point. Either way nothing changed.
@@ -232,39 +257,30 @@ impl From<io::Error> for NotRun {
 /// What a committed run did after the commit point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Committed {
-    /// Every file is in place. When not, the manifest stays and the next start finishes the renames (J2).
+    /// Every file is in place. When not, the manifest stays: the next start finishes the renames (J2) and tells that
+    /// the startup entry was not applied (J5c).
     pub finished: bool,
-    /// `Some(set)` when the plan sets the startup entry and the files are in place. When the entry was not set, the
-    /// manifest stays, so the next start tries again (J5).
+    /// `Some(applied)` when the plan sets the startup entry and the files are finished: it was applied once, and
+    /// `applied` says whether the requested state was read back (J5a). Tell it, then [`close`].
     pub autostart: Option<bool>,
     /// The files moved to their keep names, as `(file, keep name)`.
     pub kept: Vec<(String, String)>,
 }
 
-/// Runs `plan`. `set_autostart` sets the startup entry and says whether it succeeded.
+/// Runs `plan`. `set_autostart` applies the startup entry once and says whether the requested state was read back.
 pub fn run(disk: &mut dyn Disk, plan: &Plan, set_autostart: &mut dyn FnMut(Intent) -> bool) -> Result<Committed, NotRun> {
     let files: Vec<ManifestFile> = plan.files.iter().map(|e| ManifestFile { name: e.name.clone(), keep: e.keep.clone() }).collect();
     check_files(&files).map_err(|e| NotRun::Failed(io::Error::other(format!("the plan {e}"))))?;
-    // 1. Nothing in the way. A settled manifest only keeps a startup intent, which this run supersedes.
-    let mut superseded = false;
-    if let Some(b) = disk.read(MANIFEST)? {
-        match parse_manifest(&b) {
-            Ok(m) if settled(disk, &m)? => superseded = true,
-            _ => return Err(NotRun::InTheWay(MANIFEST.into())),
-        }
-    }
-    let temps: Vec<String> = files.iter().map(|f| tmp(&f.name)).chain([MANIFEST_TMP.to_string()]).collect();
+    // 1. Nothing in the way.
+    let temps = temps_for(&files.iter().map(|f| f.name.as_str()).collect());
     let keeps = files.iter().filter_map(|f| f.keep.clone());
-    for name in [STAGING.to_string()].into_iter().chain(temps.iter().cloned()).chain(keeps) {
+    for name in [MANIFEST.to_string(), STAGING.to_string()].into_iter().chain(temps.iter().cloned()).chain(keeps) {
         if disk.exists(&name)? {
             return Err(NotRun::InTheWay(name));
         }
     }
-    if superseded {
-        disk.remove(MANIFEST)?;
-    }
     // 2. The staging record, before any temporary file exists.
-    match disk.create_synced(STAGING, &json(&Staging { v: VERSION, temps: temps.clone() })) {
+    match disk.create_synced(STAGING, &json(&Staging { v: VERSION, temps })) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(NotRun::InTheWay(STAGING.into())),
         Err(e) => {
@@ -276,8 +292,8 @@ pub fn run(disk: &mut dyn Disk, plan: &Plan, set_autostart: &mut dyn FnMut(Inten
     let mut made: Vec<String> = Vec::new();
     let manifest = Manifest { v: VERSION, files: files.clone(), autostart: plan.autostart };
     let mut prepare = || -> Result<(), NotRun> {
-        for (e, t) in plan.files.iter().zip(&temps) {
-            create(disk, t, e.text.as_bytes(), &mut made)?;
+        for e in &plan.files {
+            create(disk, &tmp(&e.name), e.text.as_bytes(), &mut made)?;
         }
         create(disk, MANIFEST_TMP, &json(&manifest), &mut made)?;
         disk.replace(MANIFEST_TMP, MANIFEST)?;
@@ -297,9 +313,10 @@ pub fn run(disk: &mut dyn Disk, plan: &Plan, set_autostart: &mut dyn FnMut(Inten
     // 5. Committed: from here on the new state is the one a restart finishes.
     let _ = disk.remove(STAGING);
     let Ok(kept) = roll(disk, &files) else { return Ok(Committed { finished: false, autostart: None, kept: Vec::new() }) };
-    // 6.
+    // 6. Once, whatever the result (J5a). The manifest is settled now: a start finds nothing to finish in it and
+    // applies nothing (J5c).
     let autostart = plan.autostart.map(&mut *set_autostart);
-    if autostart != Some(false) {
+    if autostart.is_none() {
         let _ = disk.remove(MANIFEST);
     }
     Ok(Committed { finished: true, autostart, kept })
@@ -339,20 +356,31 @@ fn roll(disk: &mut dyn Disk, files: &[ManifestFile]) -> io::Result<Vec<(String, 
     Ok(kept)
 }
 
+/// The startup entry of a manifest found at a start (J5c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Startup {
+    /// The manifest sets none; it is removed.
+    Untouched,
+    /// The manifest sets the entry to `on`. A start never applies it, whether this start finished files or the run
+    /// stopped after its last rename: tell the person that the startup setting from the backup may not have been
+    /// applied and where to set it, then [`close`].
+    NotApplied(bool),
+}
+
 /// What [`recover`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Recovered {
     /// No manifest.
     Nothing,
-    /// A committed run is finished: these files hold its texts. `waits`: the startup entry still to be set by
-    /// [`finish`]; the manifest stays until then.
-    Finished { files: Vec<String>, kept: Vec<(String, String)>, waits: Option<Intent> },
+    /// A committed run is finished: these files hold its texts.
+    Finished { files: Vec<String>, kept: Vec<(String, String)>, startup: Startup },
     /// A manifest this build does not take, left in place (J4): why. The files are left as they are.
     Refused(String),
 }
 
-/// At the first load, in the process that owns the data folder (J3). `Err`: a committed run could not be finished;
-/// the manifest stays (J2). Clean-up problems are only noted: they leave the files whole.
+/// At the first load, in the process that owns the data folder (J3), and before a new run when a manifest is there.
+/// `Err`: a committed run could not be finished; the manifest stays (J2). Clean-up problems are only noted: they leave
+/// the files whole.
 pub fn recover(disk: &mut dyn Disk, note: &mut dyn FnMut(String)) -> io::Result<Recovered> {
     let outcome = match disk.read(MANIFEST)? {
         None => Recovered::Nothing,
@@ -363,17 +391,32 @@ pub fn recover(disk: &mut dyn Disk, note: &mut dyn FnMut(String)) -> io::Result<
             }
             Ok(m) => {
                 let kept = roll(disk, &m.files)?;
-                if m.autostart.is_none() {
+                let startup = m.autostart.map_or(Startup::Untouched, |i| Startup::NotApplied(i.on));
+                if startup == Startup::Untouched {
                     if let Err(e) = disk.remove(MANIFEST) {
                         note(format!("{MANIFEST} not removed ({e}); its files are in place"));
                     }
                 }
-                Recovered::Finished { files: m.files.into_iter().map(|f| f.name).collect(), kept, waits: m.autostart }
+                Recovered::Finished { files: m.files.into_iter().map(|f| f.name).collect(), kept, startup }
             }
         },
     };
     clean(disk, note);
     Ok(outcome)
+}
+
+/// Removes a settled manifest once what became of its startup entry is told (J5a, J5c): after a run whose
+/// [`Committed::autostart`] is `Some`, or a start whose [`Startup`] is `NotApplied`. Removed or not, nothing is applied
+/// from it: its files are in place.
+pub fn close(disk: &mut dyn Disk) -> io::Result<()> {
+    let Some(b) = disk.read(MANIFEST)? else { return Ok(()) };
+    let m = parse_manifest(&b).map_err(|why| io::Error::other(format!("{MANIFEST} refused, left in place: {why}")))?;
+    for f in &m.files {
+        if disk.exists(&tmp(&f.name))? {
+            return Err(io::Error::other(format!("{MANIFEST} still has {} to finish", f.name)));
+        }
+    }
+    disk.remove(MANIFEST)
 }
 
 /// Removes the temporary files a staging record names, then the record.
@@ -405,62 +448,6 @@ fn clean(disk: &mut dyn Disk, note: &mut dyn FnMut(String)) {
             note(format!("{STAGING} not removed ({e})"));
         }
     }
-}
-
-/// What became of a startup entry a manifest kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Waited {
-    /// Set to this state; the manifest is gone.
-    Set(bool),
-    /// Still not set to this state; the manifest stays for the next start.
-    Failed(bool),
-    /// The entry was changed since the commit: the intent is dropped with the manifest.
-    Dropped,
-}
-
-/// Sets the startup entry a settled manifest keeps. `set` answers `Some(set)`, or `None` when the entry was changed
-/// since the commit. `None` when nothing waited.
-pub fn finish(disk: &mut dyn Disk, set: &mut dyn FnMut(Intent) -> Option<bool>) -> io::Result<Option<Waited>> {
-    let Some(b) = disk.read(MANIFEST)? else { return Ok(None) };
-    let Ok(m) = parse_manifest(&b) else { return Ok(None) };
-    if !settled(disk, &m)? {
-        return Ok(None);
-    }
-    let Some(i) = m.autostart else {
-        disk.remove(MANIFEST)?;
-        return Ok(None);
-    };
-    let waited = match set(i) {
-        Some(true) => Waited::Set(i.on),
-        Some(false) => return Ok(Some(Waited::Failed(i.on))),
-        None => Waited::Dropped,
-    };
-    disk.remove(MANIFEST)?;
-    Ok(Some(waited))
-}
-
-/// The user changed the startup entry: a kept intent must never be replayed over it (J5). True when one was dropped.
-pub fn drop_intent(disk: &mut dyn Disk) -> io::Result<bool> {
-    let Some(b) = disk.read(MANIFEST)? else { return Ok(false) };
-    let Ok(m) = parse_manifest(&b) else { return Ok(false) };
-    if m.autostart.is_none() {
-        return Ok(false);
-    }
-    if settled(disk, &m)? {
-        disk.remove(MANIFEST)?;
-    } else {
-        // The files still wait: the manifest is written again without the intent.
-        let mut made = Vec::new();
-        create(disk, MANIFEST_TMP, &json(&Manifest { autostart: None, ..m }), &mut made).map_err(|e| match e {
-            NotRun::Failed(e) => e,
-            NotRun::InTheWay(n) => io::Error::other(format!("{n} is in the way")),
-        })?;
-        if let Err(e) = disk.replace(MANIFEST_TMP, MANIFEST) {
-            let _ = disk.remove(MANIFEST_TMP);
-            return Err(e);
-        }
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -675,8 +662,8 @@ pub(crate) mod tests {
     }
 
     fn cases() -> Vec<Case> {
-        let on = Some(Intent { on: true, from: Some(false) });
-        let off = Some(Intent { on: false, from: Some(true) });
+        let on = Some(Intent { on: true });
+        let off = Some(Intent { on: false });
         let mut v = Vec::new();
         for import in [true, false] {
             for keep in [false, true] {
@@ -688,78 +675,158 @@ pub(crate) mod tests {
         v
     }
 
-    /// The startup entry, in the same power as the disk: setting it is a step of its own, so a stop falls just before
-    /// or just after it.
+    /// The startup entry: its state, and what was told about it.
     struct Entry0 {
         state: bool,
+        /// A notice said the backup's startup setting was not applied, or may not have been.
+        told: bool,
     }
 
-    /// The next start: recovery, then the startup entry once the app has its seam. The entry is changed only when it
-    /// still holds the state the run began from.
-    fn restart(disk: &mut MemDisk, entry: &mut Entry0) {
-        let r = recover(disk, &mut |_| {}).expect("recovery on a working disk");
-        assert!(!matches!(r, Recovered::Refused(_)), "J4: our own manifest is never refused: {r:?}");
-        finish(disk, &mut |i| {
-            if i.from.is_some_and(|f| f != entry.state) {
-                return None;
+    impl Entry0 {
+        /// The entry before the run: the opposite of what the run sets.
+        fn new(case: Case) -> Entry0 {
+            Entry0 { state: !case.autostart.is_some_and(|i| i.on), told: false }
+        }
+
+        /// Sets the entry as one step in `power`, the same power as the disk: a stop falls just before or just after
+        /// it, and a failure there leaves the entry as it was.
+        fn set(&mut self, power: &MemDisk, i: Intent) -> bool {
+            if power.dark() || power.step() != Go::Ok {
+                return false;
             }
-            entry.state = i.on;
-            Some(true)
-        })
-        .expect("finish on a working disk");
+            self.state = i.on;
+            true
+        }
     }
 
-    /// J1 and J5: a run stopped after each of its steps (creation, write and forcing to disk each a step, the startup
+    /// A start, as the store and the app run it: recovery at the first load, the startup notice, and the manifest
+    /// closed. `disk` may fail or lose its power; the outcome of what it reached is in `disk` and `entry`. A notice is
+    /// placed only while the power lasts. A [`Mutant`] start applies the backup's entry instead of telling, which J5
+    /// forbids; the model must catch it.
+    fn start_as(disk: &mut MemDisk, entry: &mut Entry0, mutant: Mutant) -> io::Result<Recovered> {
+        let left = FILES.iter().any(|n| disk.files.contains_key(&tmp(n)));
+        let r = recover(disk, &mut |_| {})?;
+        let power = disk.clone();
+        match r {
+            Recovered::Finished { startup: Startup::NotApplied(on), .. } => {
+                let wrong = match mutant {
+                    Mutant::None => false,
+                    Mutant::WhenItFinishes => left,
+                    Mutant::Always => true,
+                };
+                let applied = wrong && entry.set(&power, Intent { on });
+                if !power.dark() {
+                    entry.told |= !applied;
+                    let _ = close(disk);
+                }
+            }
+            Recovered::Refused(ref why) => panic!("J4: our own manifest is never refused: {why}"),
+            _ => {}
+        }
+        Ok(r)
+    }
+
+    /// A start that applies the backup's startup entry, which J5 forbids.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mutant {
+        None,
+        /// When it finishes files (the first ruling's J5c).
+        WhenItFinishes,
+        /// Whenever a manifest sets one.
+        Always,
+    }
+
+    fn start(disk: &mut MemDisk, entry: &mut Entry0) -> io::Result<Recovered> {
+        start_as(disk, entry, Mutant::None)
+    }
+
+    /// A start on a working disk.
+    fn restart(disk: &mut MemDisk, entry: &mut Entry0) {
+        start(disk, entry).expect("a start on a working disk");
+    }
+
+    /// The run, as the store and the app run it, with the entry set as a step in the disk's power, then the run's
+    /// notice (placed only while the power lasts) and the manifest closed.
+    fn run_case(disk: &mut MemDisk, case: Case, entry: &mut Entry0) -> Result<Committed, NotRun> {
+        let power = disk.clone();
+        let r = run(disk, &case.plan(), &mut |i| entry.set(&power, i));
+        if let Ok(Committed { autostart: Some(applied), .. }) = &r {
+            if !power.dark() {
+                entry.told |= !applied;
+                let _ = close(disk);
+            }
+        }
+        r
+    }
+
+    /// J5 after a start: the entry holds the new state only when the files are new, and when the files are new
+    /// without it, that was told.
+    fn j5_entry(case: Case, files: &str, entry: &Entry0, what: &str) {
+        let Some(i) = case.autostart else { return };
+        if files == "old" {
+            assert_ne!(entry.state, i.on, "J5 ({case:?}, {what}): nothing is applied without the files");
+            assert!(!entry.told, "J5 ({case:?}, {what}): nothing to tell without a commit");
+        } else {
+            assert!(entry.state == i.on || entry.told, "J5b, J5c ({case:?}, {what}): an entry not applied is told");
+        }
+    }
+
+    /// The steps of a working run, the startup entry's included.
+    fn steps(case: Case) -> usize {
+        let mut disk = MemDisk::working(case.before());
+        let mut entry = Entry0::new(case);
+        run_case(&mut disk, case, &mut entry).expect("a working run");
+        assert_eq!(case.j1_whole(&disk.files, "a working run"), "new");
+        disk.taken.get()
+    }
+
+    /// J1, J5: a run stopped after each of its steps (creation, write and forcing to disk each a step, the startup
     /// entry one too), with half writes or not, then the next start: the files are wholly old or wholly new, nothing of
-    /// the journal's is left, and the entry holds the new state exactly when the files are new. A second start
-    /// changes nothing.
+    /// the journal's is left, and the entry follows J5. A second start changes nothing and tells nothing.
     #[test]
     fn j1_j5_stopped_after_each_step_then_reopened() {
         for case in cases() {
             let mut seen = BTreeMap::new();
             for tear in [false, true] {
-                for after in 1..40 {
-                    let before = case.autostart.and_then(|i| i.from).unwrap_or(false);
+                for after in 1..=steps(case) + 1 {
                     let mut disk = MemDisk::new(case.before(), Fault::Cut { after, tear });
-                    let mut entry = Entry0 { state: before };
-                    let probe = disk.clone();
-                    let _ = run(&mut disk, &case.plan(), &mut |i| {
-                        if probe.dark() || probe.step() != Go::Ok {
-                            return false;
-                        }
-                        entry.state = i.on;
-                        true
-                    });
-                    let mut after_disk = MemDisk::working(disk.files.clone());
-                    restart(&mut after_disk, &mut entry);
-                    let state = case.j1_whole(&after_disk.files, &format!("cut after {after}, tear {tear}"));
-                    if let Some(i) = case.autostart {
-                        assert_eq!(entry.state == i.on, state == "new", "J5 ({case:?}, cut after {after}): the entry follows the files");
-                    }
+                    let mut entry = Entry0::new(case);
+                    let _ = run_case(&mut disk, case, &mut entry);
+                    let mut next = MemDisk::working(disk.files.clone());
+                    restart(&mut next, &mut entry);
+                    let what = format!("cut after {after}, tear {tear}");
+                    let state = case.j1_whole(&next.files, &what);
+                    j5_entry(case, state, &entry, &what);
                     *seen.entry(state).or_insert(0) += 1;
-                    let files = after_disk.files.clone();
-                    restart(&mut after_disk, &mut entry);
-                    assert_eq!(after_disk.files, files, "a second start changes nothing ({case:?}, {after})");
+                    let (files, on) = (next.files.clone(), entry.state);
+                    entry.told = false;
+                    restart(&mut next, &mut entry);
+                    assert_eq!((&next.files, entry.state, entry.told), (&files, on, false), "a second start changes nothing ({case:?}, {what})");
                 }
             }
             assert!(seen.contains_key("old") && seen.contains_key("new"), "{case:?}: {seen:?}");
         }
     }
 
-    /// J1: the recovery itself stopped after each of its steps, then run again: still all or nothing.
+    /// J1, J5c: the start itself stopped after each of its steps (the startup entry one of them), then started again:
+    /// still all or nothing, and the entry follows J5.
     #[test]
     fn j1_recovery_stopped_after_each_step() {
         for case in cases() {
-            for after in 1..30 {
+            for after in 1..=steps(case) + 1 {
                 let mut disk = MemDisk::new(case.before(), Fault::Cut { after, tear: true });
-                let _ = run(&mut disk, &case.plan(), &mut |_| true);
-                for again in 1..15 {
-                    let mut second = MemDisk::new(disk.files.clone(), Fault::Cut { after: again, tear: false });
-                    let _ = recover(&mut second, &mut |_| {});
+                let mut entry = Entry0::new(case);
+                let _ = run_case(&mut disk, case, &mut entry);
+                let left = (disk.files.clone(), entry.state, entry.told);
+                for again in 1..20 {
+                    let mut entry = Entry0 { state: left.1, told: left.2 };
+                    let mut second = MemDisk::new(left.0.clone(), Fault::Cut { after: again, tear: false });
+                    let _ = start(&mut second, &mut entry);
                     let mut last = MemDisk::working(second.files.clone());
-                    let mut entry = Entry0 { state: case.autostart.and_then(|i| i.from).unwrap_or(false) };
                     restart(&mut last, &mut entry);
-                    case.j1_whole(&last.files, &format!("run cut after {after}, recovery after {again}"));
+                    let what = format!("run cut after {after}, start after {again}");
+                    let state = case.j1_whole(&last.files, &what);
+                    j5_entry(case, state, &entry, &what);
                 }
             }
         }
@@ -789,39 +856,150 @@ pub(crate) mod tests {
         }
     }
 
-    /// J2: a rename after the commit fails once: the run says unfinished and the manifest stays; the next start
-    /// finishes it. It fails from then on: the next start cannot finish either and says so, the journal stays, and
-    /// a later start that can finishes it.
+    /// J1, J2, J5: one failure at each step through the last write of a run (the startup entry's included), once or
+    /// from then on; then a start that may still fail (a persistent failure), then a working one. A run that did
+    /// not commit leaves the old files; a committed one leaves the new files after the restart, whatever failed after
+    /// the commit, and the entry follows J5. A second working start changes nothing.
     #[test]
-    fn j2_a_failure_after_the_commit_is_finished_first() {
+    fn j2_one_failure_at_each_step_then_reopened() {
         for case in cases() {
-            let commit = 3 + case.names().len() * 3 + 3;
-            for k in [commit + 1, commit + 2, commit + 3] {
-                let mut disk = MemDisk::new(case.before(), Fault::Once(k));
-                let c = run(&mut disk, &case.plan(), &mut |_| true).unwrap_or_else(|e| panic!("{case:?} {k}: {e:?}"));
-                if !c.finished {
-                    assert!(disk.files.contains_key(MANIFEST), "J2: an unfinished run keeps its manifest");
+            for k in 0..steps(case) {
+                for persistent in [false, true] {
+                    let fault = if persistent { Fault::From(k) } else { Fault::Once(k) };
+                    let mut disk = MemDisk::new(case.before(), fault);
+                    let mut entry = Entry0::new(case);
+                    let r = run_case(&mut disk, case, &mut entry);
+                    let what = format!("{fault:?}");
+                    if let Ok(c) = &r {
+                        if !c.finished {
+                            assert!(disk.files.contains_key(MANIFEST), "J2 ({case:?}, {what}): an unfinished run keeps its manifest");
+                        }
+                    }
+                    if persistent {
+                        let mut broken = MemDisk::new(disk.files.clone(), Fault::From(0));
+                        if start(&mut broken, &mut entry).is_err() {
+                            assert!(broken.files.contains_key(MANIFEST), "J2 ({case:?}, {what}): a start that cannot finish keeps the journal");
+                        }
+                        disk = broken;
+                    }
+                    let mut next = MemDisk::working(disk.files.clone());
+                    restart(&mut next, &mut entry);
+                    let state = case.j1_whole(&next.files, &what);
+                    assert_eq!(state, if r.is_ok() { "new" } else { "old" }, "J1, J2 ({case:?}, {what}): the outcome is the run's: {r:?}");
+                    j5_entry(case, state, &entry, &what);
+                    let (files, on) = (next.files.clone(), entry.state);
+                    restart(&mut next, &mut entry);
+                    assert_eq!((&next.files, entry.state), (&files, on), "a second start changes nothing ({case:?}, {what})");
                 }
-                let mut next = MemDisk::working(disk.files.clone());
-                let mut entry = Entry0 { state: case.autostart.and_then(|i| i.from).unwrap_or(false) };
-                restart(&mut next, &mut entry);
-                assert_eq!(case.j1_whole(&next.files, "after a one-off failure"), "new", "J2 ({case:?}, {k})");
             }
-            let mut disk = MemDisk::new(case.before(), Fault::From(commit + 1));
-            let c = run(&mut disk, &case.plan(), &mut |_| true).unwrap();
-            assert!(!c.finished && disk.files.contains_key(MANIFEST), "J2: {c:?}");
-            let mut broken = MemDisk::new(disk.files.clone(), Fault::From(0));
-            assert!(recover(&mut broken, &mut |_| {}).is_err(), "J2: a recovery that cannot finish says so");
-            assert!(broken.files.contains_key(MANIFEST), "J2: and keeps the journal");
-            let mut entry = Entry0 { state: case.autostart.and_then(|i| i.from).unwrap_or(false) };
-            let mut next = MemDisk::working(broken.files.clone());
-            restart(&mut next, &mut entry);
-            assert_eq!(case.j1_whole(&next.files, "after a persistent failure"), "new");
         }
     }
 
+    /// The schedules, in the fault model, in which a later start undoes the person's own choice: one failure at any
+    /// step of a run (once or from then on), the app runs on and the person sets the startup entry on the 常规 page,
+    /// then the next start. Also returns how many of the runs were committed but unfinished.
+    fn later_choice_undone(mutant: Mutant) -> (Vec<String>, usize) {
+        let (mut schedules, mut unfinished) = (Vec::new(), 0);
+        for case in cases().into_iter().filter(|c| c.autostart.is_some()) {
+            for k in 0..steps(case) {
+                for fault in [Fault::Once(k), Fault::From(k)] {
+                    for chosen in [false, true] {
+                        let mut disk = MemDisk::new(case.before(), fault);
+                        let mut entry = Entry0::new(case);
+                        let r = run_case(&mut disk, case, &mut entry);
+                        unfinished += usize::from(chosen && matches!(r, Ok(Committed { finished: false, .. })));
+                        entry.state = chosen;
+                        let mut next = MemDisk::working(disk.files.clone());
+                        start_as(&mut next, &mut entry, mutant).expect("a start on a working disk");
+                        if entry.state != chosen {
+                            schedules.push(format!("{case:?}, {fault:?}, run {r:?}, person chose {chosen}, the next start set {}", entry.state));
+                        }
+                    }
+                }
+            }
+        }
+        (schedules, unfinished)
+    }
+
+    /// J5 in the fault model, the re-check's schedule: a rename after the commit fails, the run is committed but
+    /// unfinished, the person sets the startup entry in the app, and the next start finishes the files. It tells; it
+    /// never applies the backup's setting over the person's choice. 88 such runs.
+    #[test]
+    fn j5_the_persons_later_choice_stands_after_an_unfinished_run() {
+        let (schedules, unfinished) = later_choice_undone(Mutant::None);
+        assert_eq!(unfinished, 88, "the schedule's runs are all visited");
+        assert!(schedules.is_empty(), "{} schedules:\n{}", schedules.len(), schedules.join("\n"));
+    }
+
+    /// The model catches the mutant "a start applies the backup's entry": applying it when the start finishes files
+    /// undoes the person's choice in exactly the 88 runs of the schedule; applying it from any manifest, in more.
+    #[test]
+    fn j5_a_start_that_applies_the_entry_is_caught() {
+        let (schedules, _) = later_choice_undone(Mutant::WhenItFinishes);
+        assert_eq!(schedules.len(), 88, "{}", schedules.join("
+"));
+        assert!(schedules.iter().all(|s| s.contains("finished: false")));
+        assert!(later_choice_undone(Mutant::Always).0.len() > 88);
+    }
+
+    /// J5a, J5b: the entry is applied once after the files; refused or failed, it is told, and the journal goes all
+    /// the same. J5c: a start applies nothing, whether it finishes files or finds them all in place; it tells, and
+    /// the manifest goes.
+    #[test]
+    fn j5_the_startup_entry_once() {
+        let case = Case { import: false, keep: false, autostart: Some(Intent { on: false }) };
+        let mut disk = MemDisk::working(case.before());
+        let mut calls = 0;
+        let c = run(&mut disk, &case.plan(), &mut |_| {
+            calls += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!((c, calls), (Committed { finished: true, autostart: Some(false), kept: Vec::new() }, 1));
+        assert!(disk.files.contains_key(MANIFEST), "kept until the result is told");
+        close(&mut disk).unwrap();
+        assert_eq!(disk.files, case.after(), "J5a: no intent is kept");
+        assert_eq!(recover(&mut disk, &mut |_| {}).unwrap(), Recovered::Nothing, "J5b: nothing is retried");
+        // Settled: the stop fell between the last rename and the removal of the manifest.
+        let mut files = case.after();
+        files.insert(MANIFEST.into(), json(&Manifest { v: VERSION, files: case.names().iter().map(|n| ManifestFile { name: n.to_string(), keep: None }).collect(), autostart: case.autostart }));
+        let mut disk = MemDisk::working(files);
+        let r = recover(&mut disk, &mut |_| {}).unwrap();
+        assert_eq!(r, Recovered::Finished { files: case.names().iter().map(|n| n.to_string()).collect(), kept: Vec::new(), startup: Startup::NotApplied(false) });
+        close(&mut disk).unwrap();
+        assert_eq!(disk.files, case.after(), "J5c: not applied, the manifest goes once told");
+        // Closing a manifest with files still to finish, or one not of this build's, does nothing.
+        for (name, text) in [(tmp("settings.json"), b"new".to_vec()), ("x".into(), Vec::new())] {
+            let mut files = case.before();
+            files.insert(MANIFEST.into(), if name == "x" { b"[1]".to_vec() } else { json(&Manifest { v: VERSION, files: vec![ManifestFile { name: "settings.json".into(), keep: None }], autostart: None }) });
+            files.insert(name, text);
+            let mut disk = MemDisk::working(files.clone());
+            assert!(close(&mut disk).is_err());
+            assert_eq!(disk.files, files);
+        }
+    }
+
+    /// A new run starts only when no journal is there: one that is there is finished first.
+    #[test]
+    fn a_new_run_waits_for_the_journal_to_be_finished() {
+        let case = Case { import: true, keep: false, autostart: Some(Intent { on: true }) };
+        let commit = 3 + case.names().len() * 3 + 3;
+        let mut disk = MemDisk::new(case.before(), Fault::Once(commit + 2));
+        let mut entry = Entry0::new(case);
+        assert!(!run_case(&mut disk, case, &mut entry).unwrap().finished);
+        let mut disk = MemDisk::working(disk.files.clone());
+        let left = disk.files.clone();
+        let other = Case { import: false, keep: false, autostart: None };
+        assert!(matches!(run(&mut disk, &other.plan(), &mut |_| panic!()), Err(NotRun::InTheWay(n)) if n == MANIFEST));
+        assert_eq!(disk.files, left, "refused, nothing changed");
+        restart(&mut disk, &mut entry);
+        assert!(!entry.state && entry.told && !disk.files.contains_key(MANIFEST), "J5c: finished, told, not applied");
+        assert!(run(&mut disk, &other.plan(), &mut |_| panic!()).unwrap().finished);
+    }
+
     /// J4: unrelated files, a temporary name that exists already, and manifests or staging records this build does
-    /// not take: nothing of them is changed or removed, and the manifest is left in place as evidence.
+    /// not take, or not of the form it writes: nothing of them is changed or removed, and the record is left in place
+    /// as evidence.
     #[test]
     fn j4_only_its_own_files() {
         let case = Case { import: true, keep: false, autostart: None };
@@ -848,6 +1026,11 @@ pub(crate) mod tests {
             r#"{"v":1,"files":[{"name":"settings.json","keep":null}],"autostart":null,"more":1}"#.into(),
             r#"{"v":1,"v":1,"files":[{"name":"settings.json","keep":null}],"autostart":null}"#.into(),
             r#"{"v":1,"files":[],"autostart":null}"#.into(),
+            // G1-3: positional forms, which the typed reading alone would take.
+            r#"[1,[["settings.json",null]],null]"#.into(),
+            r#"{"v":1,"files":[["settings.json",null]],"autostart":null}"#.into(),
+            r#"{"v":1,"files":[{"name":"settings.json","keep":null}],"autostart":[true,null]}"#.into(),
+            r#"{"v":1,"files":[{"name":"settings.json","keep":null}]}"#.into(),
         ];
         for m in bad {
             let mut files = case.before();
@@ -860,69 +1043,48 @@ pub(crate) mod tests {
             assert_eq!(disk.files, files, "J4: a refused manifest is left in place and nothing changes ({m})");
             assert!(notes.iter().any(|n| n.contains("refused")), "J4: and logged ({m})");
             assert!(matches!(run(&mut disk, &case.plan(), &mut |_| true), Err(NotRun::InTheWay(_))), "no run over it");
-            assert_eq!(finish(&mut disk, &mut |_| Some(true)).unwrap(), None);
-            assert!(!drop_intent(&mut disk).unwrap());
             assert_eq!(disk.files, files, "J4 ({m})");
         }
-        for s in [r#"{"v":1,"temps":["history.db"]}"#, r#"{"v":1,"temps":["..\\settings.json.import-tmp"]}"#, r#"{"v":1,"temps":[],"x":0}"#] {
+        let bad_staging = [
+            r#"{"v":1,"temps":["history.db"]}"#,
+            r#"{"v":1,"temps":["..\\settings.json.import-tmp"]}"#,
+            r#"{"v":1,"temps":[],"x":0}"#,
+            // G1-3: a positional form, and text that is not a beginning of a written record.
+            r#"[1,["settings.json.import-tmp"]]"#,
+            r#"{"v":1,"temps":[["settings.json.import-tmp"]]}"#,
+            r#"{"v":1,"temps":["settings.json.import-tmp"],}"#,
+            r##"{"v":1,"temps":["settings.json.import-tmp"""##,
+            r#"{"v":1,"temps":["actions.json.import-tmp","settings.js"#,
+        ];
+        for s in bad_staging {
             let mut files = case.before();
             files.insert(STAGING.into(), s.as_bytes().to_vec());
             files.insert(tmp("settings.json"), b"new".to_vec());
             let mut disk = MemDisk::working(files.clone());
-            assert_eq!(recover(&mut disk, &mut |_| {}).unwrap(), Recovered::Nothing);
-            assert_eq!(disk.files, files, "J4: a staging record naming another file is left, and removes nothing ({s})");
+            let mut notes = Vec::new();
+            assert_eq!(recover(&mut disk, &mut |n| notes.push(n)).unwrap(), Recovered::Nothing);
+            assert_eq!(disk.files, files, "J4: a staging record not of the written form is left, and removes nothing ({s})");
+            assert!(notes.iter().any(|n| n.contains("refused")), "{s}: {notes:?}");
         }
         // A record cut short is removed alone: nothing it would name exists yet, and nothing else goes with it.
-        let mut files = case.before();
-        files.insert(STAGING.into(), br#"{"v":1,"temps":["settings.js"#.to_vec());
-        files.insert(tmp("settings.json"), b"someone else's".to_vec());
-        let mut disk = MemDisk::working(files.clone());
-        assert_eq!(recover(&mut disk, &mut |_| {}).unwrap(), Recovered::Nothing);
-        files.remove(STAGING);
-        assert_eq!(disk.files, files, "J4: only the torn record goes");
+        for torn in [&br#"{"v":1,"temps":["settings.js"#[..], b"", br#"{"v":1,"temps":["settings.json.import-tmp","import.pend"#] {
+            let mut files = case.before();
+            files.insert(STAGING.into(), torn.to_vec());
+            files.insert(tmp("settings.json"), b"someone else's".to_vec());
+            let mut disk = MemDisk::working(files.clone());
+            assert_eq!(recover(&mut disk, &mut |_| {}).unwrap(), Recovered::Nothing);
+            files.remove(STAGING);
+            assert_eq!(disk.files, files, "J4: only the torn record goes");
+        }
+        // Every beginning of every record this build writes is told torn; the whole record is not.
+        let whole = json(&Staging { v: VERSION, temps: temps_for(&FILES[..4].iter().copied().collect()) });
+        assert!((0..whole.len()).all(|n| torn_staging(&whole[..n])) && !torn_staging(&whole));
         // The names the journal may replace are exactly the stores' files.
         let mut store: Vec<&str> = crate::groups::Group::ALL.iter().map(|g| g.file()).collect();
         store.push("userdata.json");
         assert_eq!(store, FILES.to_vec());
         assert!(is_keep_name("settings.json", "settings.json.unreadable-17") && is_keep_name("settings.json", &keep_name_for("settings.json", 17, 2)));
         assert!(!is_keep_name("settings.json", "settings.json.unreadable-") && !is_keep_name("settings.json", "settings.json.unreadable-1\\..\\x"));
-    }
-
-    /// J5: a refused startup entry keeps the intent in the journal; the next start tries again and then lets it go.
-    /// An entry changed since the commit, or the user's change, drops it, so an old choice is never replayed. A new
-    /// run supersedes a waiting intent.
-    #[test]
-    fn j5_the_startup_intent() {
-        let case = Case { import: false, keep: false, autostart: Some(Intent { on: false, from: Some(true) }) };
-        let mut disk = MemDisk::working(case.before());
-        let c = run(&mut disk, &case.plan(), &mut |_| false).unwrap();
-        assert_eq!(c, Committed { finished: true, autostart: Some(false), kept: Vec::new() });
-        assert_eq!(case.j1_whole(&{ let mut f = disk.files.clone(); f.remove(MANIFEST); f }, "files"), "new");
-        assert!(disk.files.contains_key(MANIFEST), "J5: kept until the entry is set");
-        assert_eq!(recover(&mut disk, &mut |_| {}).unwrap(), Recovered::Finished { files: case.names().iter().map(|n| n.to_string()).collect(), kept: Vec::new(), waits: case.autostart });
-        assert_eq!(finish(&mut disk, &mut |_| Some(false)).unwrap(), Some(Waited::Failed(false)));
-        assert!(disk.files.contains_key(MANIFEST), "J5: a second refusal keeps it again");
-        assert_eq!(finish(&mut disk, &mut |_| Some(true)).unwrap(), Some(Waited::Set(false)));
-        assert_eq!(disk.files, case.after(), "J5: set, then the journal goes");
-        // Changed since the commit: dropped.
-        let mut disk = MemDisk::working(case.before());
-        run(&mut disk, &case.plan(), &mut |_| false).unwrap();
-        assert_eq!(finish(&mut disk, &mut |_| None).unwrap(), Some(Waited::Dropped));
-        assert_eq!(disk.files, case.after());
-        // The user's change drops it at once.
-        let mut disk = MemDisk::working(case.before());
-        run(&mut disk, &case.plan(), &mut |_| false).unwrap();
-        assert!(drop_intent(&mut disk).unwrap());
-        assert_eq!(disk.files, case.after(), "J5: the user's change leaves no intent");
-        assert!(!drop_intent(&mut disk).unwrap());
-        assert_eq!(finish(&mut disk, &mut |_| panic!("J5: nothing replayed")).unwrap(), None);
-        // A new run supersedes a waiting intent.
-        let mut disk = MemDisk::working(case.before());
-        run(&mut disk, &case.plan(), &mut |_| false).unwrap();
-        let other = Case { import: true, keep: false, autostart: None };
-        let c = run(&mut disk, &other.plan(), &mut |_| panic!("J5: the old intent is not replayed")).unwrap();
-        assert!(c.finished);
-        assert!(!disk.files.contains_key(MANIFEST));
     }
 
     /// The clean-up fails: the staging record stays with what it names, and the next clean-up removes them.

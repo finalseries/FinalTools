@@ -19,11 +19,19 @@ pub enum Report {
     Recovered(String),
     /// Not loaded: an import or a restore defaults passed its commit point and could not be finished yet (J2).
     ImportPending,
+    /// The import or restore finished at this start set the startup entry to this state, which a start never applies
+    /// (J5c): the person sets it.
+    StartupNotApplied(bool),
 }
 
 /// The start notice's sentence for [`Report::ImportPending`], once whatever the holders.
 pub const IMPORT_PENDING: &str =
     "FinalTools：上次的导入或恢复默认设置还没有完成，设置文件暂时无法替换。本次运行使用默认设置，不保存任何更改；下次启动时会再完成。";
+
+/// The start notice's sentence for [`Report::StartupNotApplied`].
+pub fn startup_not_applied(on: bool) -> String {
+    format!("FinalTools：上次导入备份或恢复默认设置时的开机启动（{}）可能没有应用，请在设置的「常规」页确认。", if on { "开启" } else { "关闭" })
+}
 
 /// The holder's name in notices.
 pub fn label(h: Holder) -> &'static str {
@@ -53,14 +61,14 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Defaults(name) => Some((h, name.as_str())),
-            Report::Recovered(_) | Report::ImportPending => None,
+            Report::Recovered(_) | Report::ImportPending | Report::StartupNotApplied(_) => None,
         })
         .collect();
     let recovered: Vec<(&Holder, &str)> = found
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Recovered(name) => Some((h, name.as_str())),
-            Report::Defaults(_) | Report::ImportPending => None,
+            Report::Defaults(_) | Report::ImportPending | Report::StartupNotApplied(_) => None,
         })
         .collect();
     let mut parts = Vec::new();
@@ -79,6 +87,9 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
         }
         let names: Vec<&str> = defaults.iter().map(|(_, n)| *n).collect();
         parts.push(format!("FinalTools：{}。原来的内容仍在数据文件夹中：{}。", clauses.join("；"), names.join("、")));
+    }
+    if let Some(on) = found.iter().find_map(|(_, r)| if let Report::StartupNotApplied(on) = r { Some(*on) } else { None }) {
+        parts.push(startup_not_applied(on));
     }
     if !recovered.is_empty() {
         let names: Vec<&str> = recovered.iter().map(|(_, n)| *n).collect();

@@ -446,10 +446,11 @@ pub fn check(b: &Backup) -> Result<(), ImportError> {
             return Err(invalid(Item::UserItem { index }, Why::Duplicate));
         }
     }
-    // Aliases (REQ-425, REQ-427, D4): on entries only, not on named actions; not blank; no two of one entry equal
-    // after 01's REQ-41 folding, compared through 01's own key, one set per entry (finding 9).
+    // Aliases (REQ-425, REQ-427, D4): on entries only, not on actions, named or content (G1-9; an id no action of this
+    // build has stays as it is); not blank; no two of one entry equal after 01's REQ-41 folding, compared through
+    // 01's own key, one set per entry (finding 9).
     for (entry, (key, list)) in b.commands.aliases.iter().enumerate() {
-        if key.named().is_some() {
+        if key.as_str().strip_prefix("action|").and_then(Builtin::from_id).is_some() {
             return Err(invalid(Item::AliasEntry { entry }, Why::ActionAlias));
         }
         let mut seen = BTreeSet::new();
@@ -547,6 +548,7 @@ pub mod text {
     pub const EXPORT_STARTUP_UNREAD: &str = "无法读取开机启动状态，未导出备份。";
     pub const EXPORT_TOO_LARGE: &str = "这份备份超过 4 MiB，导入时会被拒绝，未导出。";
     pub const EXPORT_IN_DATA_FOLDER: &str = "不能把备份保存在数据文件夹里，请选择其他位置。";
+    pub const EXPORT_PLACE_UNKNOWN: &str = "无法确认所选位置不在数据文件夹里，未导出备份；请选择其他位置。";
     pub const STALE: &str = "设置刚刚被其他方式更改，没有恢复默认设置；请再试一次。";
     pub const UNFINISHED: &str = "设置文件只替换了一部分，下次启动时会完成替换；在此之前不保存任何设置更改。";
     pub const PENDING: &str = "上次的导入或恢复默认设置还没有完成，下次启动时会完成；在此之前不能导入或恢复默认设置。";
@@ -591,10 +593,20 @@ pub mod text {
         format!("第 {} 个指令快捷键 {hotkey}（{}）与恢复默认后的{other}相同，现在不可用；请在设置的「快捷键」页更换。", index + 1, short(target))
     }
 
-    /// 开机启动 could not be changed by an import or a restore: the rest stands.
-    /// J5: the startup entry could not be set yet; the next start tries again.
-    pub fn autostart_failed(on: bool) -> String {
-        format!("开机启动暂时未能{}，下次启动时会再试；其余设置已生效。", if on { "开启" } else { "关闭" })
+    /// J5b: the startup entry an import or a restore asked for was not applied, and nothing tries it again; the rest
+    /// stands. `disabled`: the system switched the entry off.
+    pub fn autostart_not_applied(on: bool, disabled: bool) -> String {
+        if disabled {
+            "开机启动已被系统禁用，没有改为开启；其余设置已生效。请在任务管理器的「启动应用」中启用。".to_string()
+        } else {
+            format!("开机启动没有改为{}；其余设置已生效。请在设置的「常规」页设置开机启动。", if on { "开启" } else { "关闭" })
+        }
+    }
+
+    /// J5c: an earlier import or restore is finished, and its startup entry may not have been applied; this time
+    /// nothing was changed.
+    pub fn earlier_startup(on: bool) -> String {
+        format!("上次导入备份或恢复默认设置时的开机启动（{}）可能没有应用，请在设置的「常规」页确认。这次没有进行任何更改，请再试一次。", if on { "开启" } else { "关闭" })
     }
 
     fn reason(e: &ImportError, oem: &OemNames) -> String {
@@ -1067,6 +1079,10 @@ mod tests {
         let lock = EntryKey::for_named(Named::Lock);
         let aliased = edited(|d| d["commands"]["aliases"] = serde_json::json!({ lock.as_str(): ["sp"] }));
         assert_eq!(refusal(&aliased), invalid(Item::AliasEntry { entry: 0 }, Why::ActionAlias));
+        // G1-9: a content action has no aliases either; an id no action of this build has keeps the approved handling.
+        let content_alias = edited(|d| d["commands"]["aliases"] = serde_json::json!({ "action|web-search": ["ws"] }));
+        assert_eq!(refusal(&content_alias), invalid(Item::AliasEntry { entry: 0 }, Why::ActionAlias));
+        assert!(decode(edited(|d| d["commands"]["aliases"] = serde_json::json!({ "action|from-a-newer-build": ["nb"] })).as_bytes()).is_ok());
         // G2-1: an empty command target is named as empty, not as a content action.
         let empty = edited(|d| d["preferences"]["data"]["command_hotkeys"][0]["target"] = serde_json::json!(""));
         assert_eq!(refusal(&empty), invalid(Item::CommandTarget { index: 0 }, Why::Blank));

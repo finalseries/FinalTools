@@ -42,9 +42,24 @@ fn create_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     f.sync_all()
 }
 
+/// Unit tests only: called after each file the journal creates, with its folder and name, so a test can pause a run
+/// there (G2-2).
+#[cfg(test)]
+pub(crate) static AFTER_CREATE: std::sync::Mutex<Option<CreateHook>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+pub(crate) type CreateHook = fn(&Path, &str);
+
 impl Disk for FolderDisk {
     fn create_synced(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        create_synced(&self.dir.join(name), bytes)
+        create_synced(&self.dir.join(name), bytes)?;
+        #[cfg(test)]
+        {
+            let hook = *AFTER_CREATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hook) = hook {
+                hook(&self.dir, name);
+            }
+        }
+        Ok(())
     }
 
     fn replace(&mut self, from: &str, to: &str) -> io::Result<()> {
@@ -88,13 +103,16 @@ impl Disk for FolderDisk {
 pub enum WriteRefused {
     /// The chosen file is in the data folder, where the live files, the history and the journal are.
     InDataFolder,
+    /// The folder of the chosen file, or the data folder, could not be resolved as the file system names it, so it
+    /// cannot be told that the one is outside the other (G1-8).
+    Unresolved(io::Error),
     Failed(io::Error),
 }
 
-/// The folder `path` is in, as the file system names it; the path itself when it cannot be resolved.
-fn real_parent(path: &Path) -> PathBuf {
+/// The folder `path` is in, as the file system names it.
+fn real_parent(path: &Path) -> io::Result<PathBuf> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+    std::fs::canonicalize(parent)
 }
 
 /// Writes an export to `dest` (REQ-433): to a temporary file beside it, created exclusively under a name no other
@@ -102,8 +120,8 @@ fn real_parent(path: &Path) -> PathBuf {
 /// other file is touched. A destination in the data folder is refused, so no live, history or journal file can be
 /// replaced by a backup.
 pub fn write_backup(dest: &Path, data_dir: &Path, bytes: &[u8]) -> Result<(), WriteRefused> {
-    let data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    if real_parent(dest).starts_with(&data) {
+    let data = std::fs::canonicalize(data_dir).map_err(WriteRefused::Unresolved)?;
+    if real_parent(dest).map_err(WriteRefused::Unresolved)?.starts_with(&data) {
         return Err(WriteRefused::InDataFolder);
     }
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -161,7 +179,7 @@ mod tests {
                 Entry { name: "clipboard.json".into(), text: "new 2".into(), keep: Some("clipboard.json.unreadable-5".into()) },
                 Entry { name: "userdata.json".into(), text: "new 3".into(), keep: None },
             ],
-            autostart: Some(journal::Intent { on: true, from: Some(false) }),
+            autostart: Some(journal::Intent { on: true }),
         };
         let mut set = None;
         let c = journal::run(&mut disk, &plan, &mut |i| {
@@ -171,6 +189,8 @@ mod tests {
         .unwrap();
         assert!(c.finished);
         assert_eq!(set, Some(true));
+        assert!(dir.join(MANIFEST).exists(), "kept until the result is told");
+        journal::close(&mut disk).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), "new 1");
         assert_eq!(std::fs::read_to_string(dir.join("clipboard.json")).unwrap(), "new 2");
         assert_eq!(std::fs::read_to_string(dir.join("clipboard.json.unreadable-5")).unwrap(), "unusable");
@@ -212,6 +232,11 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(data.join("userdata.json")).unwrap(), "live");
         assert_eq!(names(&data), vec!["userdata.json"]);
+        // G1-8: either folder unresolved, on its own: refused, nothing written.
+        let gone = root.join("gone");
+        assert!(matches!(write_backup(&gone.join("x.json"), &data, b"backup"), Err(WriteRefused::Unresolved(_))), "the destination's folder");
+        assert!(matches!(write_backup(&root.join("y.json"), &gone, b"backup"), Err(WriteRefused::Unresolved(_))), "the data folder");
+        assert_eq!(names(&root), vec!["data", "report.json", "report.json.tmp"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

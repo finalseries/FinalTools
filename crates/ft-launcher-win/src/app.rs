@@ -630,10 +630,6 @@ pub fn run(opts: Options) -> i32 {
     };
     #[cfg(not(feature = "desktop-tests"))]
     let startup = opts.startup;
-    // An import or a restore finished at the store's opening may still wait to set the startup entry (D2).
-    if let Some(waited) = store.finish_import(&mut |i| startup_intent_set(startup, i)) {
-        log(&format!("import journal: the startup entry it kept, at start: {waited:?}"));
-    }
     let app = App {
         session,
         history,
@@ -740,6 +736,8 @@ pub fn run(opts: Options) -> i32 {
         log(&format!("notice: {r}"));
     }
     release_notices(report.as_deref());
+    // 04's PR 10 (J5c, owner item 26): a settled import record is closed only now that the notice has told about it.
+    with(|a| a.store.close_journal());
 
     let mut msg = MSG::default();
     // SAFETY: the standard message loop of this thread.
@@ -1496,51 +1494,73 @@ fn read_startup(seam: Option<&'static dyn StartupEntry>) -> Result<ft_prefs_core
     Ok(state)
 }
 
-/// Sets the startup entry for an import or a restore (D2): written for this executable, or removed; whether it
-/// succeeded. The approval value is never written (D6).
-fn set_startup_entry(seam: Option<&'static dyn StartupEntry>, on: bool) -> bool {
-    let Some(seam) = seam else { return false };
-    let result = if on {
-        match std::env::current_exe().map_err(|_| StartupError::Unavailable).and_then(|exe| ft_prefs_core::startup::command_line(&exe).map_err(|_| StartupError::Unavailable)) {
-            Ok(command) => seam.write(&command),
-            Err(e) => Err(e),
-        }
-    } else {
-        seam.remove()
-    };
-    log(&format!("startup (import or restore): {} -> {result:?}", if on { "write" } else { "remove" }));
-    result.is_ok()
-}
-
 /// Whether the entry starts this program at sign-in, as the 常规 page's switch shows it.
 fn entry_on(s: &ft_prefs_core::startup::StartupState) -> bool {
     matches!(&s.entry, Some(e) if e.approval != ft_prefs_core::startup::Approval::Disabled)
 }
 
-/// The startup entry an import or a restore keeps in its journal (J5): `Some(set)`, or `None` when the entry is no
-/// longer in the state the run began from, so a newer choice is never overwritten. Already in the wanted state: set.
-fn startup_intent_set(seam: Option<&'static dyn StartupEntry>, i: ft_prefs_core::journal::Intent) -> Option<bool> {
-    if let Ok(now) = read_startup(seam).map(|s| entry_on(&s)) {
-        if now == i.on {
-            return Some(true);
-        }
-        if i.from.is_some_and(|from| from != now) {
-            log("startup: changed since the import or restore; its kept state is dropped");
-            return None;
-        }
+/// Why the startup entry an import or a restore asked for was not applied (J5b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupNotApplied {
+    /// The system switched the entry off: the 常规 page does not switch it on either (Q6 a).
+    Disabled,
+    /// Not read, not written, or not read back in the requested state.
+    Failed,
+}
+
+/// Applies the startup entry once for an import or a restore (J5a, D2), by the 常规 page's rule: on writes the entry
+/// for this executable and is refused when the system switched the entry off; off removes the entry, whichever
+/// program it names. The raw entry, the executable it names and the approval are told apart: an entry already in the
+/// requested state is left, and applied means the requested state was read back (on: an entry for this executable
+/// that runs, with no approval value or an enabled one; off: no entry). The approval value is never written (D6).
+fn apply_startup(seam: Option<&'static dyn StartupEntry>, on: bool) -> Result<(), StartupNotApplied> {
+    use ft_prefs_core::startup::{Approval, StartupState};
+    let wanted = |s: &StartupState| match &s.entry {
+        Some(e) => on && e.matches_this && matches!(e.approval, Approval::Absent | Approval::Enabled),
+        None => !on,
+    };
+    let read = |seam| {
+        read_startup(seam).map_err(|e| {
+            log(&format!("startup (import or restore): not read ({e:?}); not applied"));
+            StartupNotApplied::Failed
+        })
+    };
+    let now = read(seam)?;
+    if wanted(&now) {
+        return Ok(());
     }
-    Some(set_startup_entry(seam, i.on))
+    if on && matches!(&now.entry, Some(e) if e.approval == Approval::Disabled) {
+        log("startup (import or restore): switched off by the system; not switched on from here");
+        return Err(StartupNotApplied::Disabled);
+    }
+    let Some(entry) = seam else { return Err(StartupNotApplied::Failed) };
+    let result = if on {
+        match std::env::current_exe().map_err(|_| StartupError::Unavailable).and_then(|exe| ft_prefs_core::startup::command_line(&exe).map_err(|_| StartupError::Unavailable)) {
+            Ok(command) => entry.write(&command),
+            Err(e) => Err(e),
+        }
+    } else {
+        entry.remove()
+    };
+    log(&format!("startup (import or restore): {} -> {result:?}", if on { "write" } else { "remove" }));
+    result.map_err(|_| StartupNotApplied::Failed)?;
+    if wanted(&read(seam)?) {
+        Ok(())
+    } else {
+        log("startup (import or restore): written, but not read back in the requested state; not applied");
+        Err(StartupNotApplied::Failed)
+    }
 }
 
 /// What a backup holds now (REQ-433): the values in effect, the startup entry as the 常规 page shows it (D2), and the
-/// command data. A startup entry that cannot be read refuses the export (J5), rather than writing it as off.
+/// command data. A startup entry that cannot be read, or a build with no startup entry, refuses the export rather
+/// than writing it as off.
 #[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
 fn backup_now() -> Result<ft_prefs_core::backup::Backup, String> {
     use ft_prefs_core::backup;
     let seam = with(|a| a.startup).ok_or_else(|| backup::text::NOT_WRITTEN.to_string())?;
     let autostart = match read_startup(seam) {
         Ok(s) => entry_on(&s),
-        Err(StartupError::NotProvided) => false,
         Err(e) => {
             log(&format!("backup: the startup entry cannot be read ({e:?}); not exported"));
             return Err(backup::text::EXPORT_STARTUP_UNREAD.to_string());
@@ -1583,6 +1603,10 @@ fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Res
         Err(crate::backup_disk::WriteRefused::InDataFolder) => {
             log("backup: the chosen file is in the data folder; not exported");
             Err(backup::text::EXPORT_IN_DATA_FOLDER.to_string())
+        }
+        Err(crate::backup_disk::WriteRefused::Unresolved(e)) => {
+            log(&format!("backup: the folders could not be resolved ({e}); not exported"));
+            Err(backup::text::EXPORT_PLACE_UNKNOWN.to_string())
         }
         Err(crate::backup_disk::WriteRefused::Failed(e)) => {
             log(&format!("backup: export failed: {e}"));
@@ -1630,12 +1654,17 @@ fn replace_settings(
             }
         }
     }
-    // J5: an entry this build cannot set is not kept in the journal; its state at the start goes with the intent.
-    let intent = match (autostart, read_startup(seam)) {
-        (None, _) | (_, Err(StartupError::NotProvided)) => None,
-        (Some(on), now) => Some(ft_prefs_core::journal::Intent { on, from: now.ok().map(|s| entry_on(&s)) }),
+    // J5a: applied once by the run, after its files; why it was not is told (J5b).
+    let intent = autostart.map(|on| ft_prefs_core::journal::Intent { on });
+    let mut why = None;
+    let mut apply = |i: ft_prefs_core::journal::Intent| match apply_startup(seam, i.on) {
+        Ok(()) => true,
+        Err(w) => {
+            why = Some(w);
+            false
+        }
     };
-    let done = with(|a| a.store.replace(Replacement { values, user, autostart: intent, expect }, &mut |i| startup_intent_set(seam, i) != Some(false)));
+    let done = with(|a| a.store.replace(Replacement { values, user, autostart: intent, expect }, &mut apply));
     let result = match done {
         Some(Ok(c)) => c,
         Some(Err(e)) => {
@@ -1646,6 +1675,7 @@ fn replace_settings(
                 ReplaceError::Stale => backup::text::STALE.to_string(),
                 ReplaceError::Unfinished => backup::text::UNFINISHED.to_string(),
                 ReplaceError::Pending => backup::text::PENDING.to_string(),
+                ReplaceError::Earlier(on) => backup::text::earlier_startup(on),
             });
         }
         None => return Err(not_written()),
@@ -1661,8 +1691,8 @@ fn replace_settings(
     if let Some(now) = general_current() {
         settings::general_changed(&now);
     }
-    if let (Some(i), Some(false)) = (intent, result.autostart) {
-        lines.push_str(&backup::text::autostart_failed(i.on));
+    if let (Some(on), Some(false)) = (autostart, result.autostart) {
+        lines.push_str(&backup::text::autostart_not_applied(on, why == Some(StartupNotApplied::Disabled)));
     }
     Ok(lines)
 }
@@ -1689,6 +1719,8 @@ fn with_notices_held(flow: impl FnOnce() -> Result<String, String>) -> Result<St
     } else if !line.is_empty() {
         show_notice(line);
     }
+    // J5: what became of the startup entry is placed in the notice; only now does a finished journal go.
+    with(|a| a.store.close_journal());
     r
 }
 
@@ -1739,8 +1771,10 @@ fn test_backup(wp: usize) -> isize {
     let r = match wp & 0xFF {
         1 => with_notices_held(|| export_backup(&path, confirm)),
         2 => {
-            if let Some(folder) = path.parent() {
-                let _ = std::env::set_current_dir(folder);
+            // The change must happen for the test to say anything: one that fails is answered as such.
+            if path.parent().is_none_or(|folder| std::env::set_current_dir(folder).is_err()) {
+                let _ = std::fs::write(dir.join("backup-result.txt"), "no-directory-change		");
+                return 4;
             }
             with_notices_held(|| import_backup(&path, confirm))
         }
@@ -1916,8 +1950,6 @@ fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> s
                 };
                 return refused(reason);
             }
-            // 04's PR 10 (J5, owner approved): the user's choice drops a startup entry an import still keeps.
-            with(|a| a.store.drop_startup_intent());
         }
     }
     let now = general_current().unwrap_or_else(|| shown.clone());

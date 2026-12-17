@@ -11034,6 +11034,43 @@ mod backup {
         l.quit();
     }
 
+    /// Findings 8 and 9 through the app: each item the import refuses (a repeated member, 「设置」 switched off, an
+    /// alias on a named action, an alias on a content action, a blank alias) refuses with its reason, and no file
+    /// and nothing in effect changes.
+    #[test]
+    fn each_refused_item_changes_nothing() {
+        let _one = serial();
+        let (setup, l) = started("refused-items");
+        let out = setup.root.0.join("whole.json");
+        use_path(&setup, &out);
+        assert_eq!(backup(&l, &setup, 1).0, 1, "export");
+        let whole = std::fs::read_to_string(&out).unwrap();
+        let before = snapshot(&setup);
+        let state_before: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        let key = format!("\"{}\": [", EntryKey::for_user_item(r"C:\FT-Test\Tool.exe").as_str().replace('\\', "\\\\"));
+        let disabled = if whole.contains("\"disabled\": []") { whole.replace("\"disabled\": []", "\"disabled\": [\"settings\"]") } else { whole.replacen("\"disabled\": [", "\"disabled\": [\"settings\",", 1) };
+        let cases = [
+            ("member", whole.replacen("\"v\": 1,", "\"v\": 2,\n  \"v\": 1,", 1), "「v」重复"),
+            ("settings", disabled, "「设置」不能停用"),
+            ("named", whole.replacen(&key, "\"action|lock\": [", 1), "只有条目可以有别名"),
+            ("content", whole.replacen(&key, "\"action|web-search\": [", 1), "只有条目可以有别名"),
+            ("blank", whole.replacen("\"zb\"", "\" \"", 1), "为空"),
+        ];
+        for (name, text, why) in cases {
+            assert_ne!(text, whole, "{name}: the edit applies");
+            let path = setup.root.0.join(format!("{name}.json"));
+            std::fs::write(&path, text).unwrap();
+            use_path(&setup, &path);
+            let (code, result) = backup(&l, &setup, 2);
+            assert_eq!(code, 2, "{name}: {result}");
+            assert!(result.starts_with("refused	无法导入：") && result.contains(why) && result.ends_with("什么都没有改变。"), "{name}: {result}");
+            assert_eq!(snapshot(&setup), before, "{name}: no file changed");
+        }
+        let state_after: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(state_after, state_before, "nothing in effect changed");
+        l.quit();
+    }
+
     /// REQ-433, REQ-434 (the parts of K-425 this PR's base has): the backup holds no usage history; after restore
     /// defaults, the import brings every setting back without a restart, replaces the command data and keeps the
     /// usage history (D3), and sets the startup entry again (D2).
