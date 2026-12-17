@@ -527,3 +527,30 @@ the program the person types in, and a page already shown re-reads names at its 
 - The guard that keeps a press from a recording field while a nested loop of ours runs cannot be reached on the
   desktop, since entering any such loop ends the recording first (a focus loss, a deactivation, the window's move,
   size or menu loop); a unit test covers its decision and a hand check its wiring.
+
+## 10. Backup, import and restore defaults (PR 10)
+
+PR 10 adds 导出备份…, 导入备份… and 恢复默认设置… on the 数据 page (REQ-433 to REQ-435, SAFE-405). No crate,
+`windows` feature, hook, thread or timer is added.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The backup | `ft-prefs-core/src/backup.rs` | Pure. One JSON file: `format` `finaltools-backup`, `v` 1, the four group files' objects as the store writes them, the startup entry as a flag, and the command data (user items, aliases, pinned). No clipboard history, usage history, recents or window position (D3). `decode` reads a file of at most 4 MiB, runs each group's own decoder and then `check`, which refuses the whole file on the first rule it breaks and names the item: a hotkey of a bad form, two equal global hotkeys, a custom command missing when it is chosen, a blank or repeated user item, an alias PR 7's rule refuses, a repeated or content-action pin. Import never loosens a rule: every value goes through the rule a hand edit goes through. Export runs the same `check` first and warns when the file would be refused. |
+| The journal | `ft-prefs-core/src/journal.rs`, `ft-launcher-win/src/backup_disk.rs` | All or nothing across files (SAFE-405). Each new file is written as `<name>.import-tmp` and forced to disk; then `import.pending` names them (written as `.tmp` and renamed, the commit point); then each temporary file replaces its file (`MoveFileExW` with `MOVEFILE_WRITE_THROUGH`), the startup entry is set, and the manifest is removed. A stop before the commit point leaves every old file; a stop after it is finished at the next start (`Store::open`, before the writer runs), the startup entry once the app's seam exists (`Store::finish_import`). |
+| The store | `ft-launcher-win/src/storage.rs` (`Store::replace`) | Under the files lock: each value through the save boundary, a group file that cannot be read set aside as today (the notice names it), the journal run, then each group accepted as if read anew, with queued saves dropped and the value delivered through its link, as a hand edit's is. |
+| The session | `ft-launcher-core/src/session.rs` (`Command::ReplaceCommandData`, owner approved) | Replaces the user items, aliases and pinned list whole; recents and usage history stay, a dropped item's too, so an item imported back finds its history again. |
+| The hub | `app.rs` (`export_backup`, `import_backup`, `restore_defaults`, `backup_ui`) | Confirm, then replace. The session takes its command data inside the commit, before the mailboxes are drained, so its next save cannot write the old data back. |
+
+### 10.1 Choices and their reasons
+
+- **REQ-435 and the clipboard history.** Backup, import and restore defaults never clear or overwrite the clipboard
+  history itself. When a restore or an import makes the history limit smaller, the entries beyond the new limit are
+  trimmed by 02's rule, exactly as when the limit is lowered by hand (owner's ruling).
+- **D11 on restore defaults.** The restored summon and history hotkeys are registered first and win. A command
+  hotkey equal to one of them is not deleted: PR 8's table shows it unavailable (`bindings::clashes`), and the notice
+  names the command, the hotkey and where to change it.
+- **The order of the two global hotkeys.** When both change, the one whose new value the other holds now goes
+  second. When the new values are exactly the current ones swapped, neither changes and the notice names both: a
+  swap would need a moment with one of them free, and REQ-416 allows none.
+- **The startup entry.** It is set after every file is in place and is not rolled back when it fails; the notice says
+  so and the rest stays in effect.
