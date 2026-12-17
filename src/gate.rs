@@ -478,7 +478,7 @@ mod tests {
         let feature = ["Win32_System_", "Registry"].concat();
         let feature_allowed = [manifest.clone(), root.join("crates/ft-launcher-win/Cargo.toml"), root.join("crates/ft-actions-win/Cargo.toml")];
         // Each inclusion as it stands today: the file (relative, `/` separators) and the literal it names.
-        let includes_allowed: [(&str, &str); 13] = [
+        let includes_allowed: [(&str, &str); 20] = [
             ("crates/ft-clip-core/tests/common/mod.rs", "../../../../specs/02-clipboard.md"),
             ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/02-clipboard.md"),
             ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/01-launcher.md"),
@@ -492,6 +492,13 @@ mod tests {
             ("crates/ft-clip-win/tests/h_vectors.rs", "../../ft-clip-core/tests/common/mod.rs"),
             ("tests/desktop.rs", "desktop/kit.rs"),
             ("tests/perf.rs", "desktop/kit.rs"),
+            ("build.rs", "crates/ft-launcher-win/src/base64.rs"),
+            ("crates/ft-launcher-win/src/logo.rs", "../../../assets/brand/in-app-logo-28.bgra.b64"),
+            ("crates/ft-launcher-win/src/logo.rs", "../../../assets/brand/in-app-logo-35.bgra.b64"),
+            ("crates/ft-launcher-win/src/logo.rs", "../../../assets/brand/in-app-logo-42.bgra.b64"),
+            ("crates/ft-launcher-win/src/logo.rs", "../../../assets/brand/in-app-logo-49.bgra.b64"),
+            ("crates/ft-launcher-win/src/logo.rs", "../../../assets/brand/in-app-logo-56.bgra.b64"),
+            ("tests/desktop/brand.rs", "../../assets/brand/app-icon.ico.b64"),
         ];
         // Each inclusion by a computed path allowed for one file, as a whole expression in the scan's stripped
         // lower-case form: 04-preferences' generated notices (D13). Built by concatenation, as the needles are.
