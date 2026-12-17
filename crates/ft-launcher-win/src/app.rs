@@ -612,6 +612,7 @@ pub fn run(opts: Options) -> i32 {
         unsafe {
             windows::Win32::UI::Input::Ime::ImmAssociateContext(h.edit, windows::Win32::UI::Input::Ime::HIMC::default());
         }
+        settings::detach_input_method();
     }
     let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
@@ -736,6 +737,7 @@ pub fn run(opts: Options) -> i32 {
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
     settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
+    settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply, live: commands_live });
     // PR 6: the 免打扰 page (REQ-420 to REQ-422); its menu's candidates come from the windows open now.
     settings::install_quiet(settings::QuietHooks { current: quiet_current, apply: quiet_apply, candidates: crate::guard::candidates });
     settings::install_command_hotkeys(settings::command_hotkeys::CommandHooks {
@@ -744,7 +746,6 @@ pub fn run(opts: Options) -> i32 {
         apply: cmd_hotkeys_apply,
         detach_input_method: detach,
     });
-    settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply, live: commands_live });
     pr9::install();
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();

@@ -39,6 +39,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{SetScrollInfo, DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT, ODT_BUTTON};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, HIMC, IACE_CHILDREN};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -219,38 +220,11 @@ pub fn pages_shown() -> Vec<PageId> {
             PageId::General => GENERAL.with(|g| g.get().is_some()),
             PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
             PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
-            PageId::Quiet => QUIET.with(|q| q.get().is_some()),
             PageId::Commands => commands::installed(),
+            PageId::Quiet => QUIET.with(|q| q.get().is_some()),
             PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::installed(),
         })
         .collect()
-}
-
-/// Installs the 免打扰 page's hooks; from then on the window lists 免打扰, fifth (Q6 a). Called once, before the message
-/// loop.
-pub fn install_quiet(hooks: QuietHooks) {
-    QUIET.with(|q| q.set(Some(hooks)));
-}
-
-/// The 免打扰 page's hooks, once installed.
-pub fn quiet_hooks() -> Option<QuietHooks> {
-    QUIET.with(|q| q.get())
-}
-
-fn quiet_now() -> Option<QuietNow> {
-    QUIET.with(|q| q.get()).and_then(|h| (h.current)())
-}
-
-thread_local! {
-    static QUIET: Cell<Option<QuietHooks>> = const { Cell::new(None) };
-    /// Each add the 免打扰 page sent to the hub since start (8.3): session-wide, kept outside the page, so a test can
-    /// read it across a page change and with the window closed.
-    static QUIET_COMMITS: Cell<u64> = const { Cell::new(0) };
-}
-
-/// The adds the 免打扰 page sent to the hub since start (`quiet_commits` in the test state).
-pub fn quiet_commits() -> u64 {
-    QUIET_COMMITS.with(|c| c.get())
 }
 
 /// Installs the 指令 page's hooks; from then on the window lists 指令. Called once, before the message loop.
@@ -276,6 +250,33 @@ fn reveal(ctls: &[HWND]) {
 /// The settings window, if it is open: the owner of a dialog a page opens.
 fn window() -> Option<HWND> {
     slot().map(|w| w.hwnd)
+}
+
+/// Installs the 免打扰 page's hooks; from then on the window lists 免打扰, last, after 指令 (decisions.md, page
+/// order). Called once, before the message loop.
+pub fn install_quiet(hooks: QuietHooks) {
+    QUIET.with(|q| q.set(Some(hooks)));
+}
+
+/// The 免打扰 page's hooks, once installed.
+pub fn quiet_hooks() -> Option<QuietHooks> {
+    QUIET.with(|q| q.get())
+}
+
+fn quiet_now() -> Option<QuietNow> {
+    QUIET.with(|q| q.get()).and_then(|h| (h.current)())
+}
+
+thread_local! {
+    static QUIET: Cell<Option<QuietHooks>> = const { Cell::new(None) };
+    /// Each add the 免打扰 page sent to the hub since start (8.3): session-wide, kept outside the page, so a test can
+    /// read it across a page change and with the window closed.
+    static QUIET_COMMITS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The adds the 免打扰 page sent to the hub since start (`quiet_commits` in the test state).
+pub fn quiet_commits() -> u64 {
+    QUIET_COMMITS.with(|c| c.get())
 }
 
 /// Installs the 快捷键 page's hooks; from then on the window lists 快捷键. Called once, before the message loop.
@@ -1624,6 +1625,7 @@ fn create(
             )
             .ok()?;
             let page = Page::create(id, host, now, general, appearance, hotkeys, quiet)?;
+            detach_page_input_method(host);
             Some((pages, host, page))
         })();
         let Some((pages, host, page)) = made else {
@@ -1853,6 +1855,11 @@ pub fn pre_translate(msg: &MSG) -> bool {
             return true;
         }
     }
+    if let Page::Commands(_) = w.page {
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) && commands::enter(msg.hwnd) {
+            return true;
+        }
+    }
     if let Page::Quiet(p) = w.page {
         // Enter in the 程序文件名 box is 加入; Esc clears it and never closes (Q11 a). Enter on a focused button of the
         // page is its click (finding 10): the generic arm below would take it and do nothing.
@@ -1870,11 +1877,6 @@ pub fn pre_translate(msg: &MSG) -> bool {
                 on_command(id, BN_CLICKED, msg.hwnd);
                 return true;
             }
-        }
-    }
-    if let Page::Commands(_) = w.page {
-        if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) && commands::enter(msg.hwnd) {
-            return true;
         }
     }
     if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) {
@@ -2094,6 +2096,7 @@ fn switch_to(id: PageId) {
             }
         }
     };
+    detach_page_input_method(w.host);
     modify(w.hwnd, |s| {
         s.page = page;
         s.scroll = 0;
@@ -2544,18 +2547,6 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                 Page::Hotkeys(p) if p.cmd.button_text(d.hwndItem).is_some() => {
                     controls::draw_button(d, p.cmd.button_text(d.hwndItem).unwrap_or_default(), &w.palette, w.font, w.dpi);
                 }
-                Page::Quiet(p) if p.button_text(d.hwndItem).is_some() => {
-                    // A disabled 移除 draws its text in `secondary`.
-                    let mut palette = w.palette;
-                    if d.itemState.0 & windows::Win32::UI::Controls::ODS_DISABLED.0 != 0 {
-                        palette.text = palette.secondary;
-                    }
-                    controls::draw_button(d, p.button_text(d.hwndItem).unwrap_or_default(), &palette, w.font, w.dpi);
-                }
-                Page::Quiet(p) if d.hwndItem == p.list => {
-                    let row = if d.itemID == u32::MAX { String::new() } else { controls::row_text(d.hwndItem, d.itemID as usize) };
-                    quiet::draw_row(d, &row, &w.palette, w.font, w.dpi);
-                }
                 Page::Commands(p) if d.hwndItem == p.list => {
                     commands::draw_row(d, &w.palette, w.font, w.dpi);
                 }
@@ -2567,6 +2558,18 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                         palette.text = palette.secondary;
                     }
                     controls::draw_button(d, &text, &palette, w.font, w.dpi);
+                }
+                Page::Quiet(p) if p.button_text(d.hwndItem).is_some() => {
+                    // A disabled 移除 draws its text in `secondary`.
+                    let mut palette = w.palette;
+                    if d.itemState.0 & windows::Win32::UI::Controls::ODS_DISABLED.0 != 0 {
+                        palette.text = palette.secondary;
+                    }
+                    controls::draw_button(d, p.button_text(d.hwndItem).unwrap_or_default(), &palette, w.font, w.dpi);
+                }
+                Page::Quiet(p) if d.hwndItem == p.list => {
+                    let row = if d.itemID == u32::MAX { String::new() } else { controls::row_text(d.hwndItem, d.itemID as usize) };
+                    quiet::draw_row(d, &row, &w.palette, w.font, w.dpi);
                 }
                 Page::Appearance(p) if d.hwndItem == p.pick => {
                     controls::draw_button(d, appearance::text::PICK, &w.palette, w.font, w.dpi);
@@ -2695,6 +2698,8 @@ pub fn test_lines() -> String {
     if let Some(h) = &s.hotkeys {
         out.push_str(&hotkeys_lines(h));
     }
+    out.push_str(&commands::test_lines(esc));
+    out.push_str(&commands::kept_line());
     if let Some(q) = &s.quiet {
         out.push_str(&format!("settings_quiet_line\t{}\n", esc(&q.line)));
         out.push_str(&format!("settings_quiet_selected\t{}\n", esc(&q.selected)));
@@ -2708,8 +2713,6 @@ pub fn test_lines() -> String {
     out.push_str(&format!("settings_menu_measured\t{measured}\n"));
     let drawn: Vec<String> = drawn.iter().map(|l| esc(l)).collect();
     out.push_str(&format!("settings_menu_drawn\t{}\n", drawn.join("\t")));
-    out.push_str(&commands::test_lines(esc));
-    out.push_str(&commands::kept_line());
     // Every open page (S8): the recorder's lines are not the 快捷键 page's, so a page switch reads `none` there.
     out.push_str(&recorder_lines());
     out.push_str(&palette_line());
@@ -2741,13 +2744,13 @@ pub fn test_lines() -> String {
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.field), "cmd_field"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.find), "cmd_find"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.picks), "cmd_picks"),
+        (commands::query_field(), "commands_query"),
         (s.quiet.as_ref().map_or(HWND::default(), |q| q.fullscreen), "fullscreen"),
         (s.quiet.as_ref().map_or(HWND::default(), |q| q.list), "list"),
         (s.quiet.as_ref().map_or(HWND::default(), |q| q.remove), "remove"),
         (s.quiet.as_ref().map_or(HWND::default(), |q| q.name), "name"),
         (s.quiet.as_ref().map_or(HWND::default(), |q| q.add), "add"),
         (s.quiet.as_ref().map_or(HWND::default(), |q| q.pick), "pick"),
-        (commands::query_field(), "commands_query"),
     ];
     // No focus is `none` before the comparison: a page control that does not exist is a null handle too.
     let name = if focus.is_invalid() {
@@ -3196,7 +3199,7 @@ pub fn snapshot() -> Option<Snapshot> {
         let (general, autostart_check, tray_check, general_line, appearance) = match w.page {
             Page::General(g) => (Some((controls::checked(g.autostart), controls::checked(g.tray))), g.autostart, g.tray, g.line(), None),
             Page::Appearance(a) => (None, none, none, String::new(), Some(appearance_shown(&a))),
-            Page::Hotkeys(_) | Page::Quiet(_) | Page::Commands(_) | Page::Form(_) => (None, none, none, String::new(), None),
+            Page::Hotkeys(_) | Page::Commands(_) | Page::Quiet(_) | Page::Form(_) => (None, none, none, String::new(), None),
             Page::Launcher(_) => return None,
         };
         return Some(Snapshot {
@@ -3270,9 +3273,51 @@ pub fn snapshot() -> Option<Snapshot> {
     })
 }
 
+/// The launcher's test-only `--no-ime` for the settings window (decisions.md item 26): set by `app.rs` only in a
+/// desktop-tests build started with it, so a normal start never sets it and the window keeps its input method.
+pub fn detach_input_method() {
+    DETACH_IME.with(|d| d.set(true));
+}
+
+/// Under `--no-ime`, the page host's child windows get no input method, so a test's typed letters reach an edit as
+/// typed. Called after each page is built: `IACE_CHILDREN` "associates the input method context only with child
+/// windows" present at the call, and "any child window that is created after this function has been called will not
+/// be affected" (Microsoft, ImmAssociateContextEx). The page's controls are the host's direct children.
+fn detach_page_input_method(host: HWND) {
+    if !DETACH_IME.with(|d| d.get()) {
+        return;
+    }
+    IME_CALLS.with(|c| c.set(c.get() + 1));
+    // SAFETY: our own window, on the thread that created it.
+    unsafe {
+        let _ = ImmAssociateContextEx(host, HIMC::default(), IACE_CHILDREN);
+    }
+}
+
+thread_local! {
+    /// `--no-ime` (see [`detach_input_method`]); false in a normal start.
+    static DETACH_IME: Cell<bool> = const { Cell::new(false) };
+    /// The `ImmAssociateContextEx` calls made, for the unit test that a normal start makes none.
+    static IME_CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_normal_start_detaches_no_input_method() {
+        // A fresh thread is a normal start: the flag is unset, so building a page makes no call.
+        std::thread::spawn(|| {
+            detach_page_input_method(HWND::default());
+            assert_eq!(IME_CALLS.with(|c| c.get()), 0, "no ImmAssociateContextEx call without --no-ime");
+            detach_input_method();
+            detach_page_input_method(HWND::default());
+            assert_eq!(IME_CALLS.with(|c| c.get()), 1, "one call per page built under --no-ime");
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn dark_is_read_from_the_background() {
