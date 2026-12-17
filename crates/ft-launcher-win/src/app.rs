@@ -147,6 +147,11 @@ pub const WM_TEST_PICK: u32 = WM_APP + 0x39;
 /// Shift, Win; wParam 0x8000_0000 | slot << 16 is 恢复默认. Returns 1 if the page is shown, else 0.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_RECORD: u32 = WM_APP + 0x3A;
+/// Test builds only (04's PR 10, plan 9): wParam 1 exports, 2 imports, 3 restores defaults, each confirmed at once,
+/// with the backup's path read from `backup-path.txt` in the data folder (`backup.json` there when absent). The
+/// result goes to `backup-result.txt`: `ok` or `refused`, a tab, the notice. Returns 1 done, 2 refused, 0 unknown.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_BACKUP: u32 = WM_APP + 0x50;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
 const HOTKEY_LINK: &str = "点击此提示，打开设置";
 const NOTICE_CLASS: &str = "FinalTools.Notice";
@@ -1296,7 +1301,7 @@ fn set_startup_entry(seam: Option<&'static dyn StartupEntry>, on: bool) -> bool 
 
 /// What a backup holds now (REQ-433): the values in effect, the startup entry as the 常规 page shows it (D2), and the
 /// command data.
-#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
+#[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
 fn backup_now() -> Option<ft_prefs_core::backup::Backup> {
     let autostart = general_current().is_some_and(|n| settings::general::note(&n).0);
     with(|a| ft_prefs_core::backup::Backup {
@@ -1311,7 +1316,7 @@ fn backup_now() -> Option<ft_prefs_core::backup::Backup> {
 
 /// Writes the backup to `path` (REQ-433). `warn` is asked first when what it would write breaks a rule import holds
 /// it to, with the reason (PR 1's Q2), and the export stops unless it answers true. The answer is the notice to show.
-#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
+#[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
 fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup;
     let Some(b) = backup_now() else { return Err(backup::text::NOT_WRITTEN.to_string()) };
@@ -1395,22 +1400,41 @@ fn replace_settings(
     Ok(lines)
 }
 
-/// Seam: the session takes the command data of an import, keeping recents and usage history (D3). Waits for the
-/// owner's answer on the session's command for it; until then import is not offered.
-fn session_takes_command_data(_commands: &ft_prefs_core::backup::CommandData) -> bool {
-    false
+/// Test builds only: [`WM_TEST_BACKUP`].
+#[cfg(feature = "desktop-tests")]
+fn test_backup(wp: usize) -> isize {
+    let Some(dir) = with(|a| a.store.dir().to_path_buf()) else { return 0 };
+    let path = std::fs::read_to_string(dir.join("backup-path.txt")).map(|p| std::path::PathBuf::from(p.trim())).unwrap_or_else(|_| dir.join("backup.json"));
+    let yes = |_: &str| true;
+    let r = match wp {
+        1 => export_backup(&path, |_| true),
+        2 => import_backup(&path, yes),
+        3 => restore_defaults(yes),
+        _ => return 0,
+    };
+    let (code, word, text) = match &r {
+        Ok(t) => (1, "ok", t),
+        Err(t) => (2, "refused", t),
+    };
+    let _ = std::fs::write(dir.join("backup-result.txt"), format!("{word}	{text}"));
+    if !text.is_empty() {
+        show_notice(text);
+    }
+    code
 }
 
-/// Seam: how many clipboard history items `next` would remove (02's REQ-237), from PR 9's dry run; `None` when not
-/// known. The confirm steps of import and restore say it when it is not zero (wording waits for the owner).
-fn history_removed_by(_next: &ClipSettings) -> Option<usize> {
-    None
+/// The session takes the command data of an import, keeping recents and usage history (D3); then the user items'
+/// paths are checked again, so one missing on this machine shows as invalid (01's REQ-32).
+fn session_takes_command_data(c: ft_prefs_core::backup::CommandData) {
+    dispatch(Event::Command(ft_launcher_core::session::Command::ReplaceCommandData { user_items: c.user_items, aliases: c.aliases, pinned: c.pinned }));
+    let user_items = user_item_paths();
+    with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
 }
 
 /// 导入备份 (REQ-434): the file read and checked whole, then `confirm` asked with the question (default 取消), then
 /// replaced through the journal. The answer is the notice; an empty refusal means the user cancelled.
-#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
-fn import_backup(path: &std::path::Path, confirm: impl FnOnce(&str, Option<usize>) -> bool) -> Result<String, String> {
+#[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
+fn import_backup(path: &std::path::Path, confirm: impl FnOnce(&str) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup::{self, ImportError};
     use ft_prefs_core::groups::Value;
     let oem = crate::hotkeys::layout_names();
@@ -1425,30 +1449,24 @@ fn import_backup(path: &std::path::Path, confirm: impl FnOnce(&str, Option<usize
     }
     let bytes = std::fs::read(path).map_err(|e| refused(ImportError::Unread(e.to_string())))?;
     let b = backup::decode(&bytes).map_err(refused)?;
-    if !confirm(backup::text::IMPORT_ASK, history_removed_by(&b.clipboard)) {
+    if !confirm(backup::text::IMPORT_ASK) {
         return Err(String::new());
-    }
-    if !session_takes_command_data(&backup::CommandData::default()) {
-        log("backup: import is not available until the session takes command data");
-        return Err(backup::text::NOT_WRITTEN.to_string());
     }
     let Some(live) = with(|a| a.session.user().clone()) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let user = b.commands.apply_to(&live);
     let values = vec![Value::Launcher(b.launcher.clone()), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
     let commands = b.commands.clone();
-    let lines = replace_settings(values, Some(&user), Some(b.autostart), move || {
-        session_takes_command_data(&commands);
-    })?;
+    let lines = replace_settings(values, Some(&user), Some(b.autostart), move || session_takes_command_data(commands))?;
     log("backup: imported");
     Ok(format!("{}{lines}", backup::text::IMPORTED))
 }
 
 /// 恢复默认设置 (REQ-435): every setting to its default and the startup entry off (D2); kept: the disabled set,
-/// command hotkeys, search engines and the do-not-summon list (D11). `confirm` is asked first (default 取消), with
-/// how many history items the default limits would remove. The answer is the notice; an empty refusal means the user
-/// cancelled.
-#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
-fn restore_defaults(confirm: impl FnOnce(&str, Option<usize>) -> bool) -> Result<String, String> {
+/// command hotkeys, search engines and the do-not-summon list (D11). `confirm` is asked first (default 取消).
+/// A smaller clipboard limit trims the history by 02's own rule, as when it is lowered by hand (the owner's reading of
+/// REQ-435). The answer is the notice; an empty refusal means the user cancelled.
+#[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
+fn restore_defaults(confirm: impl FnOnce(&str) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup;
     use ft_prefs_core::groups::Value;
     let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
@@ -1458,7 +1476,7 @@ fn restore_defaults(confirm: impl FnOnce(&str, Option<usize>) -> bool) -> Result
     if !clashes.is_empty() {
         log(&format!("restore defaults: kept command hotkeys {clashes:?} equal the restored summon or history hotkey"));
     }
-    if !confirm(backup::text::RESTORE_ASK, history_removed_by(&r.clipboard)) {
+    if !confirm(backup::text::RESTORE_ASK) {
         return Err(String::new());
     }
     let values = vec![Value::Launcher(r.launcher), Value::Clipboard(r.clipboard), Value::Actions(r.actions), Value::Preferences(r.prefs)];
@@ -5188,6 +5206,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let done = settings::test_record(wp.0);
             write_test_state();
             Some(LRESULT(isize::from(done)))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_BACKUP => {
+            let done = test_backup(wp.0);
+            write_test_state();
+            Some(LRESULT(done))
         }
         #[cfg(feature = "desktop-tests")]
         WM_TEST_PICK => {

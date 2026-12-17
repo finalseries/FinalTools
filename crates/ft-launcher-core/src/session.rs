@@ -22,7 +22,7 @@ use crate::placement::{dragged, place, primary_index, MonitorInfo, PlaceInput, P
 use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
 use crate::settings::{Hotkey, InputRetention, Settings};
 use crate::text::Query;
-use crate::user::UserData;
+use crate::user::{UserData, UserItem};
 
 pub struct AllowAll;
 
@@ -320,6 +320,9 @@ pub enum Command {
     RemoveAlias { key: EntryKey, alias: String },
     /// 04-preferences' REQ-427: the entry's alias `old` becomes `new`, in its place, under [`crate::user::check_alias`].
     RenameAlias { key: EntryKey, old: String, new: String },
+    /// 04-preferences' REQ-434: an import replaces the user items, the aliases and the pinned list whole. Recents and
+    /// usage history stay as they are, so a user item the import drops keeps its usage history (its D3).
+    ReplaceCommandData { user_items: Vec<UserItem>, aliases: BTreeMap<EntryKey, Vec<String>>, pinned: Vec<EntryKey> },
     ClearHistory,
     Pin(EntryKey),
     Unpin(EntryKey),
@@ -1403,6 +1406,15 @@ impl Session {
             }
             Command::RemoveAlias { key, alias } => set_changed = self.user.remove_alias(&key, &alias),
             Command::RenameAlias { key, old, new } => set_changed = self.user.rename_alias(&key, &old, &new).is_ok(),
+            Command::ReplaceCommandData { user_items, aliases, pinned } => {
+                self.user.user_items = user_items;
+                self.user.aliases = aliases;
+                self.user.pinned = pinned;
+                // A path marked missing belongs to an item that may be gone; the next check marks the new ones.
+                let keys: HashSet<EntryKey> = self.user.user_items.iter().map(|u| EntryKey::for_user_item(&u.path)).collect();
+                self.missing.retain(|k| keys.contains(k));
+                set_changed = true;
+            }
             Command::ClearHistory => self.user.clear_history(),
             Command::Pin(key) => {
                 if self.resolve(&key).is_none() {
