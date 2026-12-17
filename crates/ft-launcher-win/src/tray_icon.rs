@@ -1,5 +1,7 @@
-//! The program's icon, drawn at run time (04-preferences' REQ-411; the owner's Q1): a rounded tile in the accent with
-//! a bold "F". The program has no icon resource, so the settings window's class and the tray take theirs from here.
+//! The program's icon (04-preferences' REQ-411): the owner's brand icon, which the root package's build script embeds
+//! in `finaltools.exe` as icon group [`ICON_ID`] (16 to 256 pixels, the small sizes redrawn for the pixel grid). The
+//! settings window's class and the tray load it from there at the side they need. A binary without the resource (a
+//! test binary of this crate) gets the earlier drawn tile instead: a rounded tile in the accent with a bold "F".
 //! One owner per handle: the two process-life icons are never destroyed; a remake after a DPI change belongs to the
 //! tray, which retires and destroys it once the shell has let go of it.
 
@@ -8,16 +10,22 @@ use std::sync::OnceLock;
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
+use windows::core::PCWSTR;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, SM_CXSMICON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, LoadImageW, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON,
+};
 
 use crate::theme::Rgb;
 
 /// The tile's colour: the fixed accent of the light palette.
 pub const FILL: Rgb = Rgb(0x00, 0x5F, 0xB8);
 pub const GLYPH: Rgb = Rgb(0xFF, 0xFF, 0xFF);
-/// The large icon's side.
+/// The large icon's side when the system gives none.
 pub const LARGE_PX: i32 = 32;
+/// The icon group's resource id in `finaltools.exe`; the root package's `build.rs` writes the same number.
+pub const ICON_ID: u16 = 1;
 
 /// The pixels of the icon at `px` a side, premultiplied BGRA, top-down. Pure, so the shape is testable.
 pub fn pixels(px: i32, fill: Rgb, glyph: Rgb) -> Vec<u32> {
@@ -115,6 +123,25 @@ pub fn draw(px: i32, fill: Rgb, glyph: Rgb) -> Option<HICON> {
     }
 }
 
+/// The brand icon at `px` a side from the program's own icon group, or `None` in a binary without it. The group has
+/// 16, 20, 24, 32, 40, 48, 64 and 256 pixels; the desktop tests check that an exact side comes out as its own entry.
+/// Not shared (`LR_SHARED` is for standard sizes only), so the HICON is the caller's.
+pub fn brand(px: i32) -> Option<HICON> {
+    let px = px.max(1);
+    // SAFETY: the module handle of this process, never freed; the resource is named by its integer id
+    // (`MAKEINTRESOURCE`), which `LoadImageW` takes in place of a string pointer.
+    unsafe {
+        let module = GetModuleHandleW(None).ok()?;
+        let h = LoadImageW(Some(module.into()), PCWSTR(usize::from(ICON_ID) as *const u16), IMAGE_ICON, px, px, LR_DEFAULTCOLOR).ok()?;
+        (!h.is_invalid()).then_some(HICON(h.0))
+    }
+}
+
+/// The program's icon at `px` a side: the brand icon, else the drawn tile. The HICON is the caller's.
+pub fn make(px: i32) -> Option<HICON> {
+    brand(px).or_else(|| draw(px, FILL, GLYPH))
+}
+
 /// The primary monitor's DPI as the monitors module reads it, else the system's.
 pub fn primary_dpi() -> u32 {
     crate::monitors::complete_now()
@@ -122,6 +149,13 @@ pub fn primary_dpi() -> u32 {
         // SAFETY: a plain query.
         .unwrap_or_else(|| unsafe { GetDpiForSystem() })
         .max(96)
+}
+
+/// The large icon's side at the primary monitor's DPI (Alt+Tab shows it).
+pub fn large_px() -> i32 {
+    // SAFETY: a plain query.
+    let n = unsafe { GetSystemMetricsForDpi(SM_CXICON, primary_dpi()) };
+    if n <= 0 { LARGE_PX } else { n }
 }
 
 /// The small icon's side at the primary monitor's DPI.
@@ -135,9 +169,9 @@ static LARGE: OnceLock<usize> = OnceLock::new();
 /// The small icon's handle and the side it was drawn at.
 static SMALL: OnceLock<(usize, i32)> = OnceLock::new();
 
-/// The process-life large icon (32 px), drawn at first use and never destroyed.
+/// The process-life large icon at the primary DPI of its first use, made at first use and never destroyed.
 pub fn large() -> HICON {
-    HICON(*LARGE.get_or_init(|| draw(LARGE_PX, FILL, GLYPH).map_or(0, |h| h.0 as usize)) as *mut _)
+    HICON(*LARGE.get_or_init(|| make(large_px()).map_or(0, |h| h.0 as usize)) as *mut _)
 }
 
 /// The process-life small icon at the primary DPI of its first use, never destroyed, with the side it was drawn at:
@@ -145,7 +179,7 @@ pub fn large() -> HICON {
 pub fn small_with_side() -> (HICON, i32) {
     let &(h, side) = SMALL.get_or_init(|| {
         let px = small_px();
-        (draw(px, FILL, GLYPH).map_or(0, |h| h.0 as usize), px)
+        (make(px).map_or(0, |h| h.0 as usize), px)
     });
     (HICON(h as *mut _), side)
 }
@@ -155,7 +189,7 @@ pub fn small() -> HICON {
     small_with_side().0
 }
 
-/// Draws the pair now: the program calls this once at start, so every later user finds it made.
+/// Makes the pair now: the program calls this once at start, so every later user finds it made.
 pub fn make_now() {
     large();
     small();

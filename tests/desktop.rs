@@ -5,8 +5,10 @@
 
 #[path = "desktop/kit.rs"]
 mod kit;
-/// 04-preferences PR 9's pages, in `desktop/pr9.rs` (an inline module of the crate root, so no path attribute).
+/// 04-preferences PR 9's pages, in `desktop/pr9.rs` (an inline module of the crate root, so no path attribute), and
+/// the brand icon in `desktop/brand.rs`.
 mod desktop {
+    pub mod brand;
     pub mod pr9;
 }
 

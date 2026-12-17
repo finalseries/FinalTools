@@ -2,6 +2,8 @@
 
 pub mod app;
 mod backup_dialogs;
+/// Compile-time base64, for the committed brand assets.
+pub mod base64;
 mod backup_disk;
 pub mod copy;
 pub mod dialogs;
@@ -15,6 +17,7 @@ pub mod info;
 pub mod instance;
 pub mod launch;
 pub mod live;
+pub mod logo;
 pub mod paste_slot;
 pub mod picker;
 /// Test builds only: where the process's private bytes are, for the memory measurement.
