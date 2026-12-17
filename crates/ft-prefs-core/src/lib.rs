@@ -39,6 +39,7 @@ pub mod actionfields;
 pub mod backup;
 pub mod bindings;
 pub mod clipfields;
+pub mod cliphold;
 pub mod commands;
 pub mod diagnostics;
 pub mod fields;

@@ -62,6 +62,8 @@ const TITLE: &str = "FinalTools 设置";
 /// Posted when a number field loses the focus: the hub runs at the next turn of a message loop, never inside the
 /// call that moved the focus.
 const WM_SETTINGS_COMMIT: u32 = WM_APP + 21;
+/// PR 9's pages take the app's values again (the engine was attached after the page opened, G2-10).
+const WM_SETTINGS_MORE_REFRESH: u32 = WM_APP + 22;
 const ID_PAGES: u16 = 100;
 const FONT_DIP: i32 = 15;
 const PAGE_ROW_DIP: i32 = 28;
@@ -157,6 +159,8 @@ thread_local! {
     /// R11: the commit made by this close or page switch refused the typed colour. Cleared at the top of
     /// `close_asked` and `switch_to`, as `REFUSED` is; a reason line on show (a `Stale` line included) holds nothing.
     static APPEARANCE_REFUSED: Cell<bool> = const { Cell::new(false) };
+    /// PR 9's pages: a commit of typed text refused, or its confirm cancelled, at the close or page switch asked.
+    static MORE_REFUSED: Cell<bool> = const { Cell::new(false) };
     /// R12: the last custom colour of this opening of the window, which the 自定义 row commits; cleared when the
     /// window is destroyed.
     static LAST_CUSTOM: Cell<Option<Rgb>> = const { Cell::new(None) };
@@ -1108,6 +1112,7 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     APPEARANCE_REFUSED.with(|r| r.set(false));
+    MORE_REFUSED.with(|r| r.set(false));
     LAST_CUSTOM.with(|l| {
         l.set(match appearance.map(|a| a.accent) {
             Some(ft_prefs_core::prefs::Accent::Custom(c)) => Some(c.into()),
@@ -1313,6 +1318,11 @@ fn destroy_now() {
     }
 }
 
+/// The settings window, when it is open (PR 9's confirms are owned by it).
+pub fn window() -> Option<HWND> {
+    slot().map(|w| w.hwnd)
+}
+
 /// PR 9's pages: scrolls `ctls` into view.
 fn scroll_into_view(ctls: &[HWND]) {
     ensure_visible(ctls);
@@ -1322,6 +1332,14 @@ fn scroll_into_view(ctls: &[HWND]) {
 fn post_commit_now() {
     if let Some(w) = slot() {
         post_commit(w.hwnd);
+    }
+}
+
+/// PR 9's pages refresh once the message in hand is done: the app's state is then whole.
+pub fn post_more_refresh() {
+    if let Some(w) = slot() {
+        // SAFETY: posting to our own window.
+        let _ = unsafe { PostMessageW(Some(w.hwnd), WM_SETTINGS_MORE_REFRESH, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -1348,6 +1366,9 @@ pub fn pre_translate(msg: &MSG) -> bool {
         return swallowed || unsafe { IsDialogMessageW(w.hwnd, msg).as_bool() };
     }
     if hotkeys_enter(&w, msg) {
+        return true;
+    }
+    if matches!(w.page, Page::Form(_)) && more::pre_translate(msg) {
         return true;
     }
     if let Page::Appearance(p) = w.page {
@@ -1439,7 +1460,7 @@ pub fn finish_front(done: Done) {
 fn refusal_shown() -> bool {
     let Some(w) = slot() else { return false };
     let refused = REFUSED.with(|r| r.borrow().clone());
-    refused.iter().any(|f| w.page.shows_reason(*f)) || APPEARANCE_REFUSED.with(|r| r.get())
+    refused.iter().any(|f| w.page.shows_reason(*f)) || APPEARANCE_REFUSED.with(|r| r.get()) || MORE_REFUSED.with(|r| r.get())
 }
 
 /// The hub: the waiting changes in order, front first, each resolved over the values in effect when its turn comes.
@@ -1529,6 +1550,7 @@ fn close_asked(hwnd: HWND) {
     cancel_recording("close");
     REFUSED.with(|r| r.borrow_mut().clear());
     APPEARANCE_REFUSED.with(|r| r.set(!appearance_commit_typed()));
+    MORE_REFUSED.with(|r| r.set(!more::commit_typed()));
     pending(|p| p.left());
     if RUNNING.with(|r| r.get()) {
         CLOSE_WAITS.with(|c| c.set(true));
@@ -1557,6 +1579,7 @@ fn close_if_done(hwnd: HWND) {
 fn switch_to(id: PageId) {
     REFUSED.with(|r| r.borrow_mut().clear());
     APPEARANCE_REFUSED.with(|r| r.set(!appearance_commit_typed()));
+    MORE_REFUSED.with(|r| r.set(!more::commit_typed()));
     pending(|p| p.left());
     run_hub();
     let Some(w) = slot() else { return };
@@ -1635,6 +1658,10 @@ fn on_command(id: u16, code: u32, ctl: HWND) {
     }
     if let Some(edit) = w.page.general_command(id, code) {
         general_click(edit);
+        return;
+    }
+    if let Page::Form(_) = w.page {
+        more::command(id, code);
         return;
     }
     if let Some(now) = SHOWN_APPEARANCE.with(|s| s.get()) {
@@ -1876,9 +1903,16 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        WM_SETTINGS_MORE_REFRESH => {
+            if !CLOSING.with(|c| c.get()) {
+                more::refresh();
+            }
+            Some(LRESULT(0))
+        }
         WM_SETTINGS_COMMIT => {
             if !CLOSING.with(|c| c.get()) {
                 appearance_commit_left();
+                more::commit_left();
                 run_hub();
             }
             Some(LRESULT(0))
@@ -1919,6 +1953,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 w
             });
             if let Some(w) = gone {
+                // PR 9's form: its controls went with the window (G2-3).
+                more::forget();
                 // SAFETY: the window and its children are gone; nothing selects these any more.
                 unsafe {
                     let _ = DeleteObject(w.font.into());
@@ -1987,6 +2023,9 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                 Page::Commands(p) if p.is_button(d.hwndItem) => {
                     let text = crate::dialogs::text_of(d.hwndItem);
                     controls::draw_button(d, &text, &w.palette, w.font, w.dpi);
+                }
+                Page::Form(_) if more::is_button(d.hwndItem) => {
+                    controls::draw_button(d, &crate::dialogs::text_of(d.hwndItem), &w.palette, w.font, w.dpi);
                 }
                 Page::Appearance(p) if d.hwndItem == p.pick => {
                     controls::draw_button(d, appearance::text::PICK, &w.palette, w.font, w.dpi);
@@ -2062,6 +2101,7 @@ pub fn test_lines() -> String {
     let mut out = String::new();
     out.push_str(&format!("settings_hwnd\t{}\n", s.hwnd.0 as usize));
     out.push_str(&format!("settings_page\t{}\n", s.page.title()));
+    out.push_str(&format!("settings_pages\t{}\n", pages_shown().iter().map(|p| p.title()).collect::<Vec<_>>().join(",")));
     out.push_str(&format!("settings_position\t{}\n", s.position.map_or(-1, |r| r as i64)));
     out.push_str(&format!("settings_retention\t{}\n", s.retention.map_or(-1, |r| r as i64)));
     out.push_str(&format!("settings_search_apps\t{}\n", s.search_apps));
@@ -2136,8 +2176,13 @@ pub fn test_lines() -> String {
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_default), "history_default"),
     ];
     // No focus is `none` before the comparison: a page control that does not exist is a null handle too.
-    let name = if focus.is_invalid() { "none" } else { named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n) };
+    let name = if focus.is_invalid() {
+        "none"
+    } else {
+        named.iter().find(|(h, _)| *h == focus).map(|(_, n)| *n).or_else(|| more::focus_name(focus)).unwrap_or("none")
+    };
     out.push_str(&format!("settings_focus\t{name}\n"));
+    out.push_str(&more::test_lines());
     out
 }
 

@@ -1495,3 +1495,72 @@ fn long_random_orders_run_only_by_a_deliberate_choice() {
     }
     assert!(ran > 100, "the orders reach an action: {ran}");
 }
+
+/// User data with something to clear: a pin, a recent and a learned use.
+fn used() -> UserData {
+    let mut u = pinned(&[Named::ShutDown]);
+    u.record_open(Some("lock"), &key(Named::Lock));
+    assert!(!u.recents.is_empty() && !u.history.totals.is_empty());
+    u
+}
+
+/// 04-preferences' SAFE-404 (G1-2): the window menu's 清空使用历史 opens the named action's confirm step, Cancel
+/// chosen, and clears nothing yet.
+#[test]
+fn the_window_menus_clear_asks_first_with_cancel_chosen() {
+    let mut h = H::new(used(), &[]);
+    let before = h.user_bytes();
+    let fx = h.ev(Event::WindowMenuChosen(ft_launcher_core::session::WindowItem::ClearHistory));
+    assert_eq!(fx, [Effect::Redraw]);
+    assert_eq!(h.s.confirm(), asking(Named::ClearUsageHistory, Choice::Cancel));
+    assert_eq!(h.user_bytes(), before, "nothing cleared before the confirm");
+}
+
+/// Enter on the default and Escape each leave recents and learned data untouched.
+#[test]
+fn the_window_menus_clear_cancelled_by_enter_or_escape_keeps_everything() {
+    for k in [Key::Enter, Key::Escape] {
+        let mut h = H::new(used(), &[]);
+        let before = h.user_bytes();
+        h.ev(Event::WindowMenuChosen(ft_launcher_core::session::WindowItem::ClearHistory));
+        let fx = h.key(k);
+        assert_eq!(h.s.confirm(), None, "{k:?} closes the step");
+        assert!(!fx.contains(&Effect::SaveUserData), "{k:?}: {fx:?}");
+        assert_eq!(h.user_bytes(), before, "{k:?}: recents and learned data untouched");
+    }
+}
+
+/// An Enter held down from the menu repeats as held keys: they never choose, even on 清空使用历史.
+#[test]
+fn the_window_menus_clear_ignores_a_held_enter() {
+    let mut h = H::new(used(), &[]);
+    let before = h.user_bytes();
+    h.ev(Event::WindowMenuChosen(ft_launcher_core::session::WindowItem::ClearHistory));
+    let held = || Event::KeyMade { key: Key::Enter, composing: false, held: true, made: 0 };
+    for _ in 0..5 {
+        assert!(h.ev(held()).is_empty());
+    }
+    h.key(Key::Down);
+    for _ in 0..5 {
+        assert!(h.ev(held()).is_empty());
+    }
+    assert_eq!(h.s.confirm(), asking(Named::ClearUsageHistory, Choice::Proceed));
+    assert_eq!(h.user_bytes(), before);
+}
+
+/// Down then a fresh Enter clears as the menu choice did before: recents and learned data go, pins stay, the window
+/// stays shown and nothing is recorded.
+#[test]
+fn the_window_menus_clear_confirmed_clears_and_the_window_stays() {
+    let mut h = H::new(used(), &[]);
+    h.ev(Event::WindowMenuChosen(ft_launcher_core::session::WindowItem::ClearHistory));
+    h.key(Key::Down);
+    let fx = h.key(Key::Enter);
+    assert!(fx.contains(&Effect::SaveUserData), "{fx:?}");
+    assert!(ran(&fx).is_none());
+    assert_eq!(h.s.confirm(), None);
+    assert!(h.s.visible(), "the window stays");
+    assert!(h.s.user().recents.is_empty());
+    assert!(h.s.user().history.totals.is_empty());
+    assert_eq!(h.s.user().pinned, vec![key(Named::ShutDown)]);
+}

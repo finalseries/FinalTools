@@ -663,3 +663,230 @@ overwritten.
   the files are read and written.
 - **Export** writes through a temporary file of its own beside the chosen one, created exclusively, and refuses a
   destination in the data folder and a file larger than import takes.
+## 8. The 剪贴板历史, 动作, 数据 and 关于 pages; diagnostics and the log (PR 9)
+
+PR 9 builds the plan's PR-10 and PR-11. No crate, `windows` feature, hook, thread or timer is added. The four pages are
+appended after 快捷键 (the owner's ruling of 2026-12-17: new pages go at the end while the PRs are in flight), so no
+earlier page's row moves.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The pages | `settings/form.rs`, `settings/more.rs` | One column of labels, switches, lists, fields, buttons and a read-only text box, made and placed by `Form`. A page holds no value of its own: it shows what the app's `MoreHooks` give and sends each edit back against the values it showed. Typed text is committed on Enter, when the focus leaves (a posted commit), at a page switch and at a close; Esc puts the value in effect back. A refusal, a stale answer or a cancelled confirm at a switch or close keeps the window open with the reason showing. |
+| 02's fields | `ft-prefs-core/src/clipfields.rs` | 最大条数, 保留天数 and the four size limits, with 02's own ranges. A size takes an integer with an optional unit `B`, `KB`, `MB` or `GB` (1024-based; no unit is MB, full-width digits accepted) and shows exactly (`1 MB`, `512 KB`, `1000 B`). |
+| The dry run and the one step | `ft-clip-core/src/history.rs`, `ft-clip-win/src/engine.rs` | `History::would_remove` counts `removals` itself, so the count and what `set_settings` removes cannot differ; a property test over 300 generated histories checks it. `History::set_settings_if(settings, agreed, now, store)` applies only when that count, at the same `now`, is zero or `agreed`, and otherwise returns the count and changes nothing. `Engine::set_settings_if` runs it in one call on the engine thread, so no copy and no clock tick comes between count and removal. Both are additions; nothing existing changed. |
+| The hold | `ft-prefs-core/src/cliphold.rs`, `app/pr9.rs` | The two records and the decisions of section 8.3 over a `Host` trait, so tests can force any order of events; the app is the real host. |
+| 03's fields | `ft-prefs-core/src/actionfields.rs` | 带入时限, one switch per built-in action but 设置, the engine list and the terminal. Every rule is 03's: `Engine::new` and `TerminalSetting::new` decide, and the page shows their reasons. |
+| The hub | `app/pr9.rs` | Each edit reads the store's generation, then drains the mailboxes, compares with the values the page showed, and saves under that generation. A clipboard edit that is stale is declined. 详细日志 and 03's edits are rebuilt once on the newer values, as `general_apply` does. |
+| Diagnostics | `ft-prefs-core/src/diagnostics.rs` | Built from numbers only: version, Windows version (the product version of `kernel32.dll`), each monitor's size and DPI, and counts. The type holds no string from user data. |
+| Notices | `ft-launcher-win/build.rs` | Generated into `OUT_DIR` from `Cargo.lock` and Cargo's unpacked registry sources (D13), so no licence text of another project is committed and `--offline` builds work. |
+
+### 8.1 Choices and their reasons
+
+- **Confirm before history goes (REQ-429, SAFE-404).** Every edit of 剪贴板历史 that changes a limit first asks the
+  engine how many items it would remove. More than none opens a confirm that defaults to 取消 and names the count.
+  After the confirm, the stored settings are read again, and a changed file declines the edit (H4). The new limits are
+  then stored, and only after that applied through the engine's one step with the confirmed count (T4 in section
+  8.3). A count that moved is asked again; 取消 then, or a refusal, stores the earlier limits again. When the count
+  cannot be had (no engine, still starting), only a change that lowers nothing is made. Any other is refused, with
+  剪贴板历史还在启动，请稍后再试。 or 剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。 (H3).
+- **Every other path holds (H2).** See section 8.3. 记录剪贴板历史 stays on after a reset, as REQ-408 and K-429 say.
+- **The default button of every confirm is 取消 (D1).** The prompt answers `DM_GETDEFID` with 取消: "If a default
+  push button exists, the high-order word of the return value contains the value DC_HASDEFID and the low-order word
+  contains the control identifier" (Microsoft Learn, DM_GETDEFID). 取消 also carries `BS_DEFPUSHBUTTON`.
+- **`trace()` at runtime (REQ-437).** It writes when 详细日志 is on. Test builds write it always, as before, unless the
+  data folder holds `test-verbose-rule.txt`. Every trace line was read: windows are named by process id and class,
+  and no line holds clipboard content or typed text.
+- **Clearing the log.** `launcher.log` is cut to nothing through a handle of its own and `launcher.log.1` is removed.
+  The log thread opened the file to append, and for such a handle "write operations will not overwrite existing data"
+  (Microsoft Learn, File Access Rights Constants, FILE_APPEND_DATA), so its next line lands at the start of the
+  emptied file.
+- **The engine draft (G1-4, the third fix round's R3, the fourth's S3).** The 名称 and 地址模板 fields are a draft of
+  the row they were filled from (`actionfields::draft`). What was typed on a row is saved onto that row or onto none.
+  The product gets it by construction: every engine edit that names a row (保存修改, 删除, 上移, 下移, 启用/停用)
+  carries the row it was built from (`actionfields::row_edit`), and `actionfields::apply` refuses it as stale when
+  the row at that index is not that row, so no ordering of a pending commit, an outside change drained in between or
+  a late refresh can put text onto another row. The page makes every pending commit (a typed 自定义终端命令) before
+  it builds the edit, so the stale refusal is the exception. Only an applied 新增 or 保存修改 loads its row; on a stale
+  or refused edit the draft goes back as it was and the ordinary rule below remaps or clears it, and a save refused for
+  its content keeps the typed text on its row. The page's own applied edit carries the row once, by its own indices,
+  from the list it was applied to: a move follows the row, a removal
+  of it or 恢复默认 drops the draft, and the list the edit itself shows again does not move it a second time (the draft
+  is out of the page while the edit is applied). A list changed elsewhere keeps the row only where its name and template
+  were the only such pair before and are the only such pair in the new list, with the same switch (rows that differ
+  only in their switch, turned the other way round elsewhere, would otherwise look like the same row); otherwise the
+  draft and its fields are cleared and the page says 搜索引擎列表已在别处更改，无法确定刚才选中的是哪一项，请重新选择。
+  Known limit: a change elsewhere that removes the draft's row and adds one with the same name, template and switch
+  cannot be told from no change to that row, so a later 保存修改 goes onto the new row, which holds exactly what the
+  draft's row held.
+- **Seams.** 打开数据目录, 打开日志文件夹 and 复制诊断信息 open the folder through the shell and copy through 02's
+  engine (03's copy path) in a normal build. A desktop-tests build only appends what it was handed to
+  `desk-handed.txt`. Clipboard history for the desktop tests is seeded into the store before the engine starts
+  (`test-clip-seed.txt`), so no test writes the clipboard.
+
+### 8.2 Limits
+
+- In normal operation the log is bounded by 01's rotation: two files of about 1 MB each, and the 数据 page shows how
+  many there are and their size together. Two cases are known and not fixed here, because the fix is in sealed
+  `ft-win-common/src/util.rs`:
+  - A batch the log thread already queued can be written after a clear (review G2-1).
+  - A failed rotation lets `launcher.log` grow past its bound (review G2-2).
+
+  After a clear, the log thread's own size count is stale, so the next rotation can come early; that costs only older
+  lines. The log is not anonymous. With 详细日志 off it holds no clipboard content or typed text, but on faults 01's
+  and 02's existing lines name files and folders, which can contain the user name.
+- 使用历史's size on the 数据 page is an estimate: the length of its compact JSON, not its share of the file as
+  written.
+- The Windows version in diagnostics is `major.minor.build.revision`. The display version (such as 24H2) is not shown,
+  because no Microsoft page documents where to read it.
+- A confirm that is cancelled while the window is closing, or while a page is switching, keeps the window open on the
+  page with the value in effect.
+
+### 8.3 The clipboard hold: two records
+
+What must hold is SAFE-404 for the three limits whose lowering removes recorded items (最大条数, 保留天数,
+图片总量上限): "在任何路径下都不会未经确认就执行". The second fix round (pr9-fix2.md) rules it with two records that are
+never mixed:
+
+- **Asked**: the limits in `clipboard.json`, 02's file: what the person or an outside edit asks for.
+- **Applied**: the limits the engine runs with. 04 keeps them in `clipboard-hold.json` in the data folder, outside
+  02's file and outside any backup (REQ-433, the owner's approval), and writes the file whenever they change:
+  `{"v":2,"applied":{...},"told":...}`. `told` is the asked limits the person was told are held, so a restart does
+  not tell them again.
+
+A hold is not a third thing. It is "asked is lower than applied in some bound" (`cliphold::held`), and the page shows
+it with 按当前设置整理历史….
+
+**Properties.** They keep H1 to H4 and close the holes the re-check found (A, C, D).
+
+- **T1. Applied goes down only through `set_settings_if`**, with count 0 or the count the person just confirmed. The
+  engine starts on the higher of asked and the recorded applied limits, each limit on its own (`cliphold::start`, the
+  third fix round's R1). A start never lowers anything, and a raise never removes anything, so taking the higher is
+  always safe: a stale lower record that comes back starts on asked, a raise stored but not yet in force comes into
+  force at the next start at the latest, and a hold survives a restart (asked lower than applied starts on applied).
+  When the start is above the record on disk, the record is written first; if that write fails, the file is removed
+  (S1), the engine starts anyway, and each reconcile tries the write again. A raise is recorded before the engine runs on it and a lowering
+  after. If a raise cannot be recorded, the engine is not raised, and the next reconcile tries again.
+- **T2. Unknown applied.** A missing, unreadable, damaged, other-format or out-of-range file is unknown. With a
+  history store there (the `clipboard` folder), unknown is the range maxima, and the attachment's reconcile works from
+  there. A folder verified absent (`try_exists` answering `Ok(false)`) is a first run whatever else is on disk (S2):
+  the engine starts on asked, the record is written with it and `told` is cleared, even if a record survives from a
+  run that stopped before the store was made, so copies taken before the windows attach cannot make a false hold. An
+  error from `try_exists` takes the history path. A store that exists and holds no items is treated as a history:
+  telling it apart before the engine starts would mean opening the store a second time.
+- **T3. Reconcile** (`cliphold::reconcile`). Asked equal to what the engine runs on: only the record is checked, and
+  written if it differs from the file (the file is read again each time, so one deleted or changed by hand is
+  written again). Asked removing nothing: applied through the zero-count step and recorded. Otherwise held: the
+  engine keeps its limits, raised where asked raises them, with every other value asked's, and the person is told by
+  a notice unless already told of these limits. It runs at every engine attachment (also when the stored settings
+  give what it started on), whenever settings arrive, whenever the 剪贴板历史 or 数据 page is shown or refreshed,
+  after 整理, and after a clear.
+- **T4. No item is removed unless the count was zero or the person confirmed that count, and no lowering reaches the
+  engine when the save was refused or stale at the call** (restated in the third fix round, R4). A change of the
+  limits (`cliphold::change`) is asked first, then stored, then applied with the confirmed count. A refused or stale
+  save stops before anything is lowered. A count that moved after the save is a valid hold, and the person is asked again. 取消 then, a refusal or
+  too many moves store the earlier limits again. If that save fails as well, the new limits stay stored and held
+  (设置 says they wait for 整理). A raise whose record cannot be written, followed by a failed put-back, leaves the
+  raise stored and not yet in force; it removes nothing, and the next reconcile applies it.
+- **T5. A verified unchanged start expires as 02 always did.** Asked equal to the recorded applied limits: the engine
+  starts on them and ordinary expiry by age and count runs, with no question and no notice.
+
+**The record's fault model (the fourth fix round's S1, final).** Guaranteed: a start never runs the engine below
+what it last ran on, and nothing is removed without a zero count or a confirmed count, across any order of stops,
+outside edits of `clipboard.json`, failed reads and failed writes of the record. A write of the record that fails
+removes the file: an absent record reads as unknown, which starts on the maxima over a history and asks before
+anything goes, so a failed write never leaves an older, lower record to be believed. This holds for every write: the
+prewrite at a start, the write before a raise, the write after a lowering, and the retries. **Excluded, the one named
+limit:** a record file that can be neither written nor removed for the rest of a run in which the engine ran above it,
+and that is readable again at a later start. Also outside the model: `clipboard-hold.json` edited by hand.
+
+H3 (unknown or refused means unchanged) and H4 (the generation is read before the mailboxes are drained and the save
+is made under it) stand as before. Arrivals during a change (the change's own save, an outside edit under the
+question) are reconciled once, at the change's end.
+
+**Known limits.**
+
+- The excluded class of the fault model above: then the start can be lower than the engine ran on, and items above
+  the old record's limits go without a question.
+- With a history present and the record unknown (the first start of this build over an older history, or a lost
+  record), the engine starts on the maxima and the first reconcile asks before it removes anything, including items
+  that the old build would have expired silently at that start. It asks once; nothing is removed unasked.
+- A save the store accepted and its writer later fails to put on disk is the settings writer's general limit (PR 10
+  is rewriting that writer), and applies to every setting. For this one: the removal the person confirmed has
+  happened; after a restart the setting shows the old, higher value again, and by T1 the engine starts on it. PR 9
+  builds no wait for the write.
+- Between two reconciles, a change of the history alone does not end a hold. With 10 lowered to 3
+from outside and four items, deleting one in the history window and copying again leaves four under 10 until the next
+reconcile. The hold only ever keeps more items, never fewer. Ending it at once would need a line in the sealed
+history notification in `app.rs`, which is not approved. `cliphold::tests::known_limit_a_history_change_alone_does_not_end_a_hold_until_the_next_reconcile`
+shows it.
+
+**PR 10.** An import or a restore of the defaults that changes clipboard settings:
+
+1. calls `pr9::removal_count(new)` for the count its own confirm names;
+2. after that confirm, calls `pr9::apply_agreed(new, count)`, which stores `clipboard.json`, applies through the one
+   step and records the applied limits. `Agreed::Recount(n)`: the count moved and nothing changed, so ask again with
+   `n`. `Agreed::NotDone(text)` says why nothing changed;
+3. never writes `clipboard.json` or `clipboard-hold.json` itself, and never imports, restores or backs up
+   `clipboard-hold.json`.
+
+A clipboard group written any other way arrives as an outside edit, and is held if it would remove items.
+
+**Tests.** `cliphold::tests` holds the model: an engine of items with identities and ages; the store with refusals,
+staleness, and saves accepted then written, failed or superseded by an outside edit (lost at a stop); the record on
+disk with failed writes (each removing the file, or, with a removal fault, leaving it), deletion, damage, and a read
+fault that hides valid bytes for one start and shows them again later; engine refusals; stops split from starts, so
+`clipboard.json` and the record change offline in between; starts with copies taken before the windows attach,
+attached or not; starts whose engine does not start; a first run with no history store; and the person's answers.
+
+- 3,000 random schedules of 60 steps, with faults at every step, assert:
+  - a start is never lower than the engine last ran on, outside the excluded class, which the test defines as above
+    from the fake's own fault history (the last write of the record failed and so did its removal, nothing succeeded
+    since, and the record it holds is readable at the start and lower than the limits the engine last ran on) and
+    counts;
+  - no start outside that class removes an item the engine's last limits kept;
+  - every lowering reaches the engine only for the accepted limits, and every removal was confirmed or counted zero
+    (T4 as restated);
+  - after a fault-free reconcile, T3;
+  - after a change that did not apply, checked directly against the asked limits, the engine's limits and the items
+    from before the step: nothing removed by a lowering, every item the earlier limits kept still there, and either
+    asked as before or a hold, each engine limit between its earlier value and asked's; or, on its exact fault
+    sequence (the save done, a record write that failed or an engine refusal that happened, the put-back refused),
+    the attempted value stored, strictly above the engine's limits, which are exactly as before.
+- Named tests cover:
+  - the start rule: the higher of asked and applied, unknown with and without a history;
+  - R1: the reviewer's two-restart schedule (record 3 unreadable and unwritable, asked 10, a fourth copy, the record
+    readable again: all four items survive);
+  - S1: record 3, asked 10 offline, the prewrite fails, a fourth copy, a stop before the first retry, asked back to 3
+    offline: the start finds no record, takes the maxima and holds the fourth item (all four ids survive); and the
+    excluded class shown to be reachable when the removal fails too;
+  - R2 and S2: a first run with two copies before the first reconcile and 最大条数 1: no hold, also over a record that
+    survived from a run that stopped before the store was made, and after a start whose engine did not start;
+  - a completed save that supersedes an older pending one, through a restart;
+  - R4: a confirmed save accepted and lost on disk: the removal stands, the restart shows and runs the old value,
+    nothing more goes; a pending save superseded by an outside edit is not written;
+  - a raise stored and not in force on its exact fault sequence: nothing removed, in force at the next start;
+  - the offline edit of `clipboard.json`;
+  - the record deleted after a cancel;
+  - a failed record write, then a restart;
+  - an outside lowering with no engine, then a restart;
+  - the stale and the refused save with five 400-day items;
+  - the offline raise back;
+  - T5;
+  - the hold ending on a confirmed trim, on limits that go back, and on a count that fell to zero;
+  - the known limit.
+
+`actionfields::draft::tests` checks R3 and S3: 5,000 random sequences over lists of three names with switches, so
+equal rows are common, with local moves, removals, toggles, 新增, 保存修改 and 恢复默认 and changes elsewhere that the
+page sees at once or only later, so edits are built from an older snapshot than the one they are applied to and are
+refused as stale when their row moved; each row has an identity the page never sees, and a kept draft is always on
+its own row. Named: row 0 of [必应, Google, 百度, 必应] typed on and removed; A typed on in [A, B], moved down and
+saved. `actionfields::tests` holds the reviewer's two S3 sequences where the page builds the edit: 保存修改 built on
+[A, B] for A is stale against [B, A] and lands on A after the remap; against [B] alone it is stale and the draft is
+cleared.
+
+`ft-clip-core/tests/dry_run.rs` covers the one-day boundary and a copy during the question on the real `History`.
+The desktop tests cover the same paths through the window, with restarts: the offline edit, the record deleted after
+a cancel, the offline raise back, and an outside edit with no engine; and on the 动作 page, two engines of one name
+(the twin switched off and checked so in the file, then equal again before the removal), a draft moved down then
+saved, and every engine removed with the empty list then given the focus (the empty-text paint of PR 7's guard,
+52f2a27): the launcher still answers.

@@ -373,10 +373,16 @@ fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi
         let mut owner_rect = RECT::default();
         let _ = GetWindowRect(owner, &mut owner_rect);
         let w = px(400);
-        let label_h = label_height(label, w - px(24), font).max(px(28));
-        let check_h = if check.is_some() { px(36) } else { 0 };
-        // The clear dialog keeps 02's height of 156.
-        let h = (px(12) + label_h + px(8) + check_h + px(32) + px(20)).max(if check.is_some() { px(156) } else { 0 });
+        // The clear dialog keeps 02's layout exactly: a one-line label 28 high, the check box at 48 and a height of
+        // 156, each scaled on its own as on main. A confirm's label is measured, so a longer text wraps inside the
+        // dialog.
+        let (label_h, h) = match check {
+            Some(_) => (px(28), px(156)),
+            None => {
+                let l = label_height(label, w - px(24), font).max(px(28));
+                (l, px(12) + l + px(8) + px(32) + px(20))
+            }
+        };
         let x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
         let dialog = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -401,7 +407,7 @@ fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi
         // A label shows `&&` as `&` and would take a single one for an access key.
         let label_w = child(w!("STATIC"), &HSTRING::from(label.replace('&', "&&")), WINDOW_STYLE(0), px(12), px(12), w - px(24), label_h, 0);
         let check_w = match check {
-            Some(text) => Some(child(w!("BUTTON"), &HSTRING::from(text), WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), px(12), px(12) + label_h + px(8), w - px(24), px(28), ID_PINNED_TOO)?),
+            Some(text) => Some(child(w!("BUTTON"), &HSTRING::from(text), WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), px(12), px(48), w - px(24), px(28), ID_PINNED_TOO)?),
             None => None,
         };
         let ok_w = child(w!("BUTTON"), &HSTRING::from(ok), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), w - px(196), h - px(52), px(88), px(32), ID_OK);

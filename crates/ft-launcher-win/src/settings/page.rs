@@ -43,6 +43,7 @@ impl PageId {
         PageId::Launcher,
         PageId::Appearance,
         PageId::Hotkeys,
+        // PR 9's pages come after the earlier ones, as PR 6's 免打扰 does (its Q6), so no page's row moves.
         PageId::Clipboard,
         PageId::Actions,
         PageId::Data,
