@@ -899,17 +899,84 @@ fn quiet_pick() {
     let Some(w) = slot() else { return };
     let Page::Quiet(p) = w.page else { return };
     let entries = quiet_menu();
-    let labels = if entries.is_empty() { vec![quiet::text::PICK_NONE.to_string()] } else { quiet::labels(&entries) };
     let mut r = RECT::default();
     // SAFETY: a plain query of our own control.
     let _ = unsafe { GetWindowRect(p.pick, &mut r) };
-    let chosen = crate::dialogs::track_menu(w.hwnd, &labels, POINT { x: r.left, y: r.bottom });
+    let at = POINT { x: r.left, y: r.bottom };
+    if entries.is_empty() {
+        empty_pick_menu(w.hwnd, at);
+        return;
+    }
+    let chosen = crate::dialogs::track_menu(w.hwnd, &quiet::labels(&entries), at);
     if slot().is_none() {
         return;
     }
     if let Some(name) = chosen.and_then(|i| entries.get(i).cloned()) {
         let _ = quiet_add(name);
     }
+}
+
+/// The pick menu with nothing to offer (8.1): its one row 没有可加入的程序。, disabled, so it cannot be chosen. A plain
+/// system menu: the owner-drawn menus of `dialogs` have no disabled item. While it is open the thread is in popup-menu
+/// mode, which the tray's and 退出's nested-loop check reads (`app.rs` `gui_thread_in_loop`).
+fn empty_pick_menu(owner: HWND, at: POINT) {
+    let text: Vec<u16> = quiet::text::PICK_NONE.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a menu created, shown and destroyed here; the owner is our window; the text outlives the append.
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        if AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, PCWSTR(text.as_ptr())).is_ok() {
+            let _ = SetForegroundWindow(owner);
+            let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
+            let _ = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None);
+            let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        let _ = DestroyMenu(menu);
+    }
+}
+
+/// An owner-drawn menu item of ours (the pick menu, shown by `dialogs::track_menu` with the settings window as owner):
+/// measured by the menus' own helper. `wParam` is 0 for a menu; the helper answers false for anything else.
+fn menu_measured(lp: LPARAM) -> bool {
+    // SAFETY: the structure the system handed us for this message.
+    let m = unsafe { &mut *(lp.0 as *mut MEASUREITEMSTRUCT) };
+    let done = crate::dialogs::measure_menu_item(m);
+    #[cfg(feature = "desktop-tests")]
+    if done {
+        MENU_SEEN.with(|s| s.borrow_mut().0 += 1);
+    }
+    done
+}
+
+/// The same for drawing.
+fn menu_drawn(lp: LPARAM) -> bool {
+    // SAFETY: the structure the system handed us for this message.
+    let d = unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) };
+    let done = crate::dialogs::draw_menu_item(d);
+    #[cfg(feature = "desktop-tests")]
+    if done && d.itemData != 0 {
+        // The item data begins with MSAAMENUINFO (the MSAA convention `dialogs` follows): its label, as drawn.
+        // SAFETY: our own item data, alive while the menu is tracked; the label has `cchWText` units there.
+        let label = unsafe {
+            let info = &*(d.itemData as *const windows::Win32::UI::Accessibility::MSAAMENUINFO);
+            (info.dwMSAASignature == windows::Win32::UI::Accessibility::MSAA_MENU_SIG as u32 && !info.pszWText.is_null())
+                .then(|| String::from_utf16_lossy(std::slice::from_raw_parts(info.pszWText.0, info.cchWText as usize)))
+        };
+        if let Some(label) = label {
+            MENU_SEEN.with(|s| {
+                let mut s = s.borrow_mut();
+                if !s.1.contains(&label) {
+                    s.1.push(label);
+                }
+            });
+        }
+    }
+    done
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// Test builds only: menu items the settings window measured since start, and the labels it drew, each once.
+    static MENU_SEEN: std::cell::RefCell<(u64, Vec<String>)> = const { std::cell::RefCell::new((0, Vec::new())) };
 }
 
 thread_local! {
@@ -1953,6 +2020,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             None
         }
         WM_CTLCOLORLISTBOX => w.map(|w| colour(&w, HDC(wp.0 as *mut _), HWND(lp.0 as *mut _))),
+        WM_MEASUREITEM if wp.0 == 0 && menu_measured(lp) => Some(LRESULT(1)),
+        WM_DRAWITEM if wp.0 == 0 && menu_drawn(lp) => Some(LRESULT(1)),
         WM_MEASUREITEM => Some(measure(hwnd, lp, PAGE_ROW_DIP)),
         WM_DRAWITEM => {
             let w = w?;
@@ -2129,6 +2198,8 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
             w.map(|w| colour(&w, HDC(wp.0 as *mut _), HWND(lp.0 as *mut _)))
         }
+        WM_MEASUREITEM if wp.0 == 0 && menu_measured(lp) => Some(LRESULT(1)),
+        WM_DRAWITEM if wp.0 == 0 && menu_drawn(lp) => Some(LRESULT(1)),
         WM_MEASUREITEM => Some(measure(hwnd, lp, CHOICE_ROW_DIP)),
         WM_DRAWITEM => {
             let w = w?;
@@ -2279,6 +2350,10 @@ pub fn test_lines() -> String {
         let menu: Vec<String> = quiet_menu().iter().map(|n| esc(n.as_str())).collect();
         out.push_str(&format!("settings_quiet_menu\t{}\n", menu.join("\t")));
     }
+    let (measured, drawn) = MENU_SEEN.with(|s| s.borrow().clone());
+    out.push_str(&format!("settings_menu_measured\t{measured}\n"));
+    let drawn: Vec<String> = drawn.iter().map(|l| esc(l)).collect();
+    out.push_str(&format!("settings_menu_drawn\t{}\n", drawn.join("\t")));
     // Every open page (S8): the recorder's lines are not the 快捷键 page's, so a page switch reads `none` there.
     out.push_str(&recorder_lines());
     out.push_str(&palette_line());
@@ -2408,7 +2483,7 @@ pub fn test_quiet(wp: usize) -> isize {
             None => 0,
         };
     }
-    let Some(Window { page: Page::Quiet(p), .. }) = slot() else { return 0 };
+    let Some(Window { page: Page::Quiet(p), host: w_host, .. }) = slot() else { return 0 };
     let click = |id: u16, ctl: HWND| {
         on_command(id, BN_CLICKED, ctl);
         1
@@ -2431,6 +2506,13 @@ pub fn test_quiet(wp: usize) -> isize {
             }
             remember_focus(p.name);
             1
+        }
+        // 从当前有窗口的程序中选择… clicked: posted, so the menu's own loop runs from the window's queue and this
+        // command returns at once.
+        8 => {
+            // SAFETY: posting to our own window.
+            let posted = unsafe { PostMessageW(Some(w_host), WM_COMMAND, WPARAM(((BN_CLICKED as usize) << 16) | usize::from(quiet::ID_PICK_PUB)), LPARAM(p.pick.0 as isize)) };
+            isize::from(posted.is_ok())
         }
         6 => match shown_quiet() {
             Some(now) if n < now.list.iter().count() => {

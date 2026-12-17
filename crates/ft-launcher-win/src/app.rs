@@ -2245,7 +2245,7 @@ fn run_tool(ticket: u64, tool: Tool) {
                 tool_not_started(ticket, started);
             }
         }
-        // 04-preferences' REQ-421: the origin window's program goes on the list; one notice says what happened.
+        // 04-preferences' REQ-422: the origin window's program goes on the list; one notice says what happened.
         Tool::NoSummon => {
             // 03's REQ-306 for a tool with no window (B6): the input window hides at once and the focus goes back to
             // the origin, on every path, before anything is read or said; then the one notice.
@@ -3111,7 +3111,7 @@ fn retry_unavailable(why: &str) {
     let h = handles();
     let mut changed = false;
     for slot in HotkeySlot::ALL {
-        let Some((tried, stored)) = with(|a| (a.table.retry(slot, &mut crate::hotkeys::System { hwnd: h.hwnd }), a.table.row(slot).stored)) else { break };
+        let Some((tried, stored)) = with(|a| (a.table.retry(slot, &mut crate::hotkeys::System { hwnd: h.hwnd }), a.table.row(slot).stored)) else { return };
         let Some(status) = tried else { continue };
         let result = match status {
             RowStatus::Registered(id) => {

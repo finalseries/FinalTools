@@ -536,7 +536,7 @@ PR 6 builds the design of `pr6-sketch-v4.md` as the owner approved it (its bound
 | Part | Where | What |
 | --- | --- | --- |
 | The rule and the guard | `ft-prefs-core/src/dnd.rs` | Pure. `fullscreen(&Geometry, Rule)` (REQ-421, D14): not minimized or cloaked, the client area and the visible frame both cover the monitor, and not a maximized window with a caption or a sizing border. `Guard` decides each press and each evaluation from a settled read: the raw foreground, its facts, the raw foreground again, up to three tries. It keeps the window of the last settled reconcile, the pending request and the note of a dropped evaluation (`finish`). |
-| Rows | `ft-prefs-core/src/table.rs` | `Status::Yielded`: released for the program in front, held again under a fresh id. `Why::Lost`: the return was refused, so another program took the combination meanwhile. `reconcile(wants, fresh_front, reg)` yields, returns and retries Lost rows, at most one try per row for each new foreground. |
+| Rows | `ft-prefs-core/src/table.rs` | `Status::Yielded`: released for the program in front, held again under a fresh id. `Why::Lost`: the return was refused, most often because another program took the combination meanwhile, but any refusal of the registration is Lost. `reconcile(wants, fresh_front, reg)` yields, returns and retries Lost rows, at most one try per row for each new foreground. |
 | The system side | `ft-launcher-win/src/guard.rs` | Two out-of-context `SetWinEventHook` hooks: the foreground change, and location changes of the window in front, installed only while it matters. The callback posts one `WM_GUARD`; the evaluation runs in that message. The window's facts are its client area (`GetClientRect`, mapped to the screen), DWM's extended frame and cloak, the style bits, the monitor (`MonitorFromWindow`), and the program's file name, read with limited rights. |
 | Presses | `app.rs` (`on_hotkey`) | After the colour-dialog veto and the table's check, a press is asked of the guard while anything is watched: a blocked one, or one whose read does not settle, shows nothing and leaves one evaluation on its way. With nothing watched it is delivered at once with no read. |
 | The 免打扰 page | `settings/quiet.rs`, `settings/mod.rs`, `settings/page.rs` | The fifth page: the switch 全屏免打扰 with its note; 不呼出名单 with its note, the list (full names, horizontal scroll) and 移除; 程序文件名 with 加入; 从当前有窗口的程序中选择…; and a result line. Each add or removal goes to the hub as one guarded edit and saves `preferences.json` at once. |
@@ -583,17 +583,36 @@ These were measured by the probe runs of 2026-12-17 (`pr6-probe-results.md` in t
   plain key (52 of 52, 69 of 69). Every read settled at the first try.
 - **L2, a rival.** The return was refused with 1409 in 30 of 30 trials, and the rival got the press while it held the
   combination. The row came back at the first fresh foreground that wants it in 30 of 30, 1.87 ms median (2.33 max)
-  after that switch began.
+  after that switch began. A row is Lost for any refusal of the return, not only a rival's: the system's answer does
+  not say why, so the notice names no cause.
 - **L3, a change with no event.** Every geometry or style step raised a location event within 0.13 to 5.5 ms (median per
   step). Cloaking or uncloaking in place raises only `OBJECT_CLOAKED` / `OBJECT_UNCLOAKED`, which the hook does not
   take. Such a change is seen at the next event, switch or press. Leaving full screen in place with no event leaves
   the rows yielded until then (`k413_leaving_full_screen_in_place_with_no_trigger_is_a_named_limit` logs which case it
-  saw).
+  saw). A released key cannot itself bring that evaluation: while a row is yielded its combination is not registered,
+  so a press goes to the program in front and nothing asks the guard. An elevated window whose events do not arrive is
+  the same case (P3).
+- **L3, a Store app's identity found late (Q5).** A frame whose hosted process is not yet its child when the frame is
+  read is judged with no program until the first successful identity read for a decision: the list does not match it
+  until then. A press's own read can be that first read; a row is released only by a settled evaluation that sees the
+  name.
+- **Unreadable names.** A window whose program cannot be read never matches 不呼出名单, for as long as it runs. The
+  full-screen rule does not need the program, so such a window in full screen still blocks when its geometry is read.
 - **L5, a failed post.** An evaluation can be skipped, and the next event or press asks again. One failed re-ask after a
   stale drop, while a newer request is still queued, clears the pending bit; that queued request still runs
   (`a_failed_reask_after_a_stale_drop_leaves_the_queued_request_to_run`).
-- **L6 and L7.** A release the system refuses keeps the row registered, guarded by N1, and it is tried again at the next
-  evaluation. A hook that cannot be installed narrows detection to presses, and the install is tried again.
+- **L6, a stuck release.** A release the system refuses keeps the row registered, guarded by N1 (the press check drops
+  a press that should have gone to the program), and it is tried again at the next evaluation. An id set aside after a
+  failed release in a change or an adoption stays registered until a later reconcile releases it.
+- **L7, a hook that cannot be installed.** With no foreground hook nothing is released; presses are still read and
+  checked, so SAFE-408 holds. A missing location hook narrows detection to foreground changes and presses (as L3). The
+  install is tried again at the next evaluation; with no foreground hook that is a blocked press, a settings change or
+  a table change.
+- **A refused unhook.** When `UnhookWinEvent` fails, the hook is kept as unresolved and possibly live: its callback can
+  still be called. Before close such a call can at most add an evaluation (it never changes a row by itself); after
+  close it does nothing. The removal is tried again at each evaluation and at close. Its first refusal writes one
+  `launcher.log` line.
+- L4 is not used: the three accepted gaps are L1 to L3, and L5 to L7 are failures of system calls.
 - **The owner's checks.** These stay with the owner: an elevated program (P3) and real programs and games (P4); two
-  screens; 150 %; the tray menu really opened over a full-screen program; K-412's and K-416's command-hotkey halves
-  (after PR 8).
+  screens; 150 %; the tray menu really opened over a full-screen program; the pick menu looked at; K-412's and
+  K-416's command-hotkey halves (after PR 8).

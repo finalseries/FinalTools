@@ -249,7 +249,7 @@ impl NoSummonList {
         self.0.iter()
     }
 
-    /// PR 6 (REQ-421, 加入不呼出名单 and the page's 加入): the list with `name`, and whether it was already there (its
+    /// PR 6 (REQ-422, 加入不呼出名单 and the page's 加入): the list with `name`, and whether it was already there (its
     /// first spelling then stays).
     pub fn with(&self, name: ProgramName) -> (NoSummonList, Listed) {
         let mut set = self.0.clone();
@@ -534,6 +534,21 @@ pub(crate) mod tests {
         assert_eq!(listed, Listed::Already);
         assert_eq!(list.iter().map(ProgramName::as_str).collect::<Vec<_>>(), ["É.exe"]);
         assert!(list.contains("é.exe"));
+    }
+
+    /// PR 6 (sketch 12.1, 移除): a removal named in another case takes that one entry off, whatever its spelling, and
+    /// keeps every other name with its own spelling; a name not listed changes nothing.
+    #[test]
+    fn a_removal_in_another_case_takes_one_entry_and_keeps_the_others() {
+        let names = ["Game.exe", "obs64.exe", "Steam.EXE"].map(|n| ProgramName::new(n).unwrap());
+        let list = NoSummonList::new(names);
+        let after = list.without("gAME.EXE");
+        assert_eq!(after.iter().map(ProgramName::as_str).collect::<Vec<_>>(), ["obs64.exe", "Steam.EXE"]);
+        assert!(!after.contains("game.exe"));
+        let after = after.without(" STEAM.exe ");
+        assert_eq!(after.iter().map(ProgramName::as_str).collect::<Vec<_>>(), ["obs64.exe"], "trimmed and folded as `contains` does");
+        assert_eq!(after.without("Games.exe").iter().map(ProgramName::as_str).collect::<Vec<_>>(), ["obs64.exe"], "an unlisted name removes nothing");
+        assert_eq!(list.iter().count(), 3, "the original list is not changed");
     }
 
     #[test]
