@@ -82,6 +82,8 @@ pub struct Scene {
     pub lines: Vec<SceneLine>,
     /// The chip of what is attached, in the input row left of the input box (03's REQ-329).
     pub chip: Option<Chip>,
+    /// The brand logo at this end of the input row.
+    pub logo: Option<crate::logo::Side>,
 }
 
 /// The chip as it is drawn: its label and the room it has, in DIP from the left of the input row. `Debug` shows the
@@ -247,6 +249,9 @@ impl Renderer {
             let border = brush(p.border)?;
             let input = INPUT_HEIGHT_DIP as f32;
             t.DrawLine(point(0.0, input - 0.5), point(width, input - 0.5), &border, 1.0, None);
+            if let Some(side) = scene.logo {
+                self.logo(t, side, width, scene.dpi);
+            }
             if let Some(c) = &scene.chip {
                 let r = rect(c.left, c.top, c.left + c.width, c.top + c.height);
                 t.FillRectangle(&r, &brush(p.placeholder)?);
@@ -334,6 +339,18 @@ impl Renderer {
             rt.DrawTextLayout(point(r.left, r.top), &layout, &base, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         Ok(())
+    }
+
+    /// The brand logo: its pre-rendered picture for the DPI in its whole-pixel box (`logo::rect_px`), so at the five
+    /// scales it is drawn one to one. Nothing is drawn when the bitmap cannot be made.
+    fn logo(&self, t: &ID2D1HwndRenderTarget, side: crate::logo::Side, width_dip: f32, dpi: u32) {
+        let scale = dpi.max(1) as f32 / 96.0;
+        let (left, top, n) = crate::logo::rect_px(side, (width_dip * scale).round() as i32, dpi);
+        let (pixels, src) = crate::logo::for_dpi(dpi);
+        let Some(b) = self.bitmap(t, pixels, src) else { return };
+        let r = rect(left as f32 / scale, top as f32 / scale, (left + n) as f32 / scale, (top + n) as f32 / scale);
+        // SAFETY: drawing inside BeginDraw / EndDraw on a target we own.
+        unsafe { t.DrawBitmap(&b, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
     }
 
     fn bitmap(&self, t: &ID2D1HwndRenderTarget, pixels: &[u8], px: u32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {

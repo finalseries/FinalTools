@@ -5301,9 +5301,22 @@ fn layout_edit(width: i32, dpi: u32) {
     }
 }
 
-/// The input box's rectangle in the input row: `room` pixels on its left hold the chip.
+/// The brand logo's end of the input row (the owner's choice, 2026-12-18): left of the input box and the chip.
+const LOGO_SIDE: crate::logo::Side = crate::logo::Side::Left;
+
+/// The logo's room on the left of the input box, and on its right, in pixels.
+fn logo_rooms(dpi: u32) -> (i32, i32) {
+    let room = crate::logo::room_px(dpi);
+    match LOGO_SIDE {
+        crate::logo::Side::Left => (room, 0),
+        crate::logo::Side::Right => (0, room),
+    }
+}
+
+/// The input box's rectangle in the input row: the logo's room at its end, and `room` pixels on its left for the chip.
 fn edit_rect(width: i32, dpi: u32, room: i32) -> (i32, i32, i32, i32) {
-    (px(dpi, EDIT_LEFT) + room, px(dpi, EDIT_TOP), width - 2 * px(dpi, EDIT_LEFT) - room, px(dpi, EDIT_HEIGHT))
+    let (lr, rr) = logo_rooms(dpi);
+    (px(dpi, EDIT_LEFT) + lr + room, px(dpi, EDIT_TOP), width - 2 * px(dpi, EDIT_LEFT) - lr - rr - room, px(dpi, EDIT_HEIGHT))
 }
 
 /// The chip's widest box, in DIP (the operator's item 12).
@@ -5331,7 +5344,8 @@ struct ChipBox {
 fn chip_px(a: &App, label: Option<&str>, width: i32, dpi: u32) -> Option<ChipBox> {
     let label = label?;
     let scale = dpi as f32 / 96.0;
-    let row_dip = (width - 2 * px(dpi, EDIT_LEFT)) as f32 / scale;
+    let (lr, rr) = logo_rooms(dpi);
+    let row_dip = (width - 2 * px(dpi, EDIT_LEFT) - lr - rr) as f32 / scale;
     let label_dip = a.renderer.as_ref().map_or(label.chars().count() as f32 * 12.0, |r| r.label_width(label));
     let room_dip = chip_room(label_dip, row_dip);
     if room_dip <= 0.0 {
@@ -5339,7 +5353,7 @@ fn chip_px(a: &App, label: Option<&str>, width: i32, dpi: u32) -> Option<ChipBox
     }
     let chip = Chip {
         label: label.to_string(),
-        left: EDIT_LEFT as f32,
+        left: (px(dpi, EDIT_LEFT) + lr) as f32 / scale,
         top: EDIT_TOP as f32 + 4.0,
         width: room_dip - CHIP_GAP_DIP,
         height: EDIT_HEIGHT as f32 - 8.0,
@@ -5489,7 +5503,7 @@ fn scene(a: &App, dpi: u32) -> Scene {
         chip_px(a, chip_label(a).as_deref(), rc.right - rc.left, dpi).map(|c| c.chip)
     };
     if let Some(c) = a.session.confirm() {
-        return Scene { palette: a.palette, dpi, lines: confirm_scene(c), chip };
+        return Scene { palette: a.palette, dpi, lines: confirm_scene(c), chip, logo: Some(LOGO_SIDE) };
     }
     let one_line = a.session.attachment().is_some();
     let v = a.session.view();
@@ -5549,7 +5563,7 @@ fn scene(a: &App, dpi: u32) -> Scene {
             }
         });
     }
-    Scene { palette: a.palette, dpi, lines, chip }
+    Scene { palette: a.palette, dpi, lines, chip, logo: Some(LOGO_SIDE) }
 }
 
 pub fn status_text(s: Status) -> String {
@@ -8359,12 +8373,14 @@ mod tests {
         assert_eq!(chip_room(40.0, 2.0 * (2.0 * CHIP_PAD + CHIP_GAP_DIP)), 0.0, "no room for the chip itself");
     }
 
-    /// With no chip the input box is where it was before PR 4, at every scale.
+    /// With no chip the input box is where it was before PR 4, at every scale, less the brand logo's room on its
+    /// left (the owner's approval of 2026-12-18).
     #[test]
     fn without_a_chip_the_edit_rect_is_mains() {
         for dpi in [96, 120, 144, 192] {
             let width = 600 * dpi as i32 / 96;
-            let main = (px(dpi, EDIT_LEFT), px(dpi, EDIT_TOP), width - 2 * px(dpi, EDIT_LEFT), px(dpi, EDIT_HEIGHT));
+            let room = crate::logo::room_px(dpi);
+            let main = (px(dpi, EDIT_LEFT) + room, px(dpi, EDIT_TOP), width - 2 * px(dpi, EDIT_LEFT) - room, px(dpi, EDIT_HEIGHT));
             assert_eq!(edit_rect(width, dpi, 0), main, "dpi {dpi}");
             let (x, _, w, _) = edit_rect(width, dpi, 50);
             assert_eq!((x, w), (main.0 + 50, main.2 - 50));

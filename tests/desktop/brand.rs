@@ -1,6 +1,7 @@
-//! The brand icon: the icon group the root build script embeds in `finaltools.exe`, the side the system takes from
-//! it, and the icons the running program gives the settings window's class (the tray shows the same small icon,
-//! `tray_icon::small`). The group is compared byte for byte with the committed `assets/brand/app-icon.ico.b64`.
+//! The brand PR: the icon group the root build script embeds in `finaltools.exe`, the side the system takes from it,
+//! the icons the running program gives the settings window's class (the tray shows the same small icon,
+//! `tray_icon::small`), and the logo at the left end of the input row. The group is compared byte for byte with the
+//! committed `assets/brand/app-icon.ico.b64`; the logo's pixels on screen with its pre-rendered picture.
 
 use ft_launcher_win::windows::core::{HSTRING, PCWSTR};
 use ft_launcher_win::windows::Win32::Foundation::{FreeLibrary, HMODULE, HWND};
@@ -201,4 +202,119 @@ fn the_settings_window_carries_the_brand_icons() {
     }
     close(hwnd);
     l.quit();
+}
+
+
+/// The window's pixels in a rectangle of the screen, BGRA rows top first.
+fn screen_pixels(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+    use ft_launcher_win::windows::Win32::Graphics::Gdi::{BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, SelectObject, SRCCOPY};
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    // SAFETY: a memory DC and bitmap made, used and deleted here; the buffer holds `h` rows of `w` 32-bit pixels.
+    unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp.into());
+        BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).expect("the screen copies");
+        SelectObject(mem, old);
+        let rows = GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        assert_eq!(rows, h, "every row read");
+    }
+    px
+}
+
+/// The largest difference of a colour channel between the screen and the picture drawn over `bg`.
+fn largest_difference(screen: &[u8], premultiplied: &[u8], bg: [u8; 3]) -> i32 {
+    screen
+        .chunks_exact(4)
+        .zip(premultiplied.chunks_exact(4))
+        .flat_map(|(s, p)| {
+            let a = i32::from(p[3]);
+            // B, G, R: the picture over the background, as Direct2D blends a premultiplied bitmap.
+            (0..3).map(move |c| {
+                let want = i32::from(p[c]) + (i32::from(bg[2 - c]) * (255 - a) + 127) / 255;
+                (i32::from(s[c]) - want).abs()
+            })
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The logo at the left end of the input row, at this machine's scale (the only one this desk can show), in the
+/// light and the dark theme: the screen in its whole-pixel box is the pre-rendered picture over the theme's
+/// background, each channel within 3; the input box starts right of it by the logo's room, holds the keyboard focus
+/// after the summon, and takes typed text; the logo's box answers a hit test as the rest of the row does (it is not
+/// a control); the logo is still there after the typing.
+#[test]
+fn the_logo_is_drawn_left_of_the_input_box() {
+    use ft_launcher_core::placement::Dpi;
+    use ft_launcher_win::logo::{self, Side};
+    use ft_launcher_win::windows::Win32::Foundation::{LPARAM, WPARAM};
+    use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageW, GUITHREADINFO, WM_NCHITTEST,
+    };
+    let _one = serial();
+    let _desk = Desk::new();
+    for (theme, json, bg) in [
+        ("light", r#"{"v":1,"data":{"theme":"light"}}"#, [0xFF, 0xFF, 0xFF]),
+        ("dark", r#"{"v":1,"data":{"theme":"dark"}}"#, [0x20, 0x20, 0x20]),
+    ] {
+        let setup = Setup::new(&format!("brand-logo-{theme}"));
+        std::fs::write(setup.data.join(ft_prefs_core::groups::Group::Preferences.file()), json).unwrap();
+        let l = setup.start_test_build();
+        l.summon();
+        // SAFETY: plain query on this test's launcher window.
+        let dpi = unsafe { GetDpiForWindow(l.hwnd) };
+        let win = rect_of(l.hwnd);
+        let (left, top, n) = logo::rect_px(Side::Left, win.right - win.left, dpi);
+        println!("{theme}: dpi {dpi}, the logo's box {n} px at ({left}, {top})");
+        let (picture, side) = logo::for_dpi(dpi);
+        assert_eq!(side as i32, n, "dpi {dpi}: an exact pre-rendered picture");
+        let mut worst = i32::MAX;
+        let drawn = wait_until(WAIT, || {
+            worst = largest_difference(&screen_pixels(win.left + left, win.top + top, n, n), picture, bg);
+            worst <= 3
+        });
+        assert!(drawn, "{theme}: the logo is drawn in its box (largest channel difference {worst})\n{}", desk_report());
+        let edit = rect_of(l.edit());
+        let d = Dpi(dpi);
+        assert_eq!(edit.left - win.left, d.px(16) + logo::room_px(dpi), "{theme}: the input box starts after the logo's room");
+        assert!(edit.left - win.left >= left + n + d.px(logo::GAP_DIP), "{theme}: the box does not cover the logo");
+        assert_eq!(edit.right - win.left, (win.right - win.left) - d.px(16), "{theme}: the box still ends where it did");
+        assert!(wait_until(WAIT, || foreground() == l.hwnd), "{theme}: the input window in front\n{}", desk_report());
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        // SAFETY: plain queries on this test's launcher window's thread; the structure is sized.
+        unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(l.hwnd, None), &mut gui) }.expect("the thread's GUI state");
+        assert_eq!(gui.hwndFocus, l.edit(), "{theme}: the focus is in the input box");
+        let hit = |x: i32, y: i32| {
+            let at = (((win.top + y) as u32 as isize) << 16) | ((win.left + x) as u16 as isize);
+            // SAFETY: a hit test sent to this test's launcher window; no pointers.
+            unsafe { SendMessageW(l.hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(LPARAM(at))) }.0
+        };
+        assert_eq!(hit(left + n / 2, top + n / 2), hit(d.px(6), d.px(28)), "{theme}: the logo answers as the row around it");
+        type_text("ab");
+        l.wait("the box takes text", |s| s.text == "ab");
+        // SAFETY: as above.
+        unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(l.hwnd, None), &mut gui) }.expect("the thread's GUI state");
+        assert_eq!(gui.hwndFocus, l.edit(), "{theme}: the focus stays in the input box");
+        let still = largest_difference(&screen_pixels(win.left + left, win.top + top, n, n), picture, bg);
+        assert!(still <= 3, "{theme}: the logo is still drawn after the typing ({still})");
+        l.quit();
+    }
 }

@@ -94,6 +94,18 @@ mod tests {
         assert_eq!(for_dpi(72).1, 28);
     }
 
+    /// The box is whole pixels, centred in the input row, `EDGE_DIP` in from its end, at every scale; the room is the
+    /// side and the gap.
+    #[test]
+    fn the_box_sits_at_its_end_of_the_row() {
+        for (dpi, side, row, edge, gap) in [(96, 28, 56, 16, 8), (120, 35, 70, 20, 10), (144, 42, 84, 24, 12), (168, 49, 98, 28, 14), (192, 56, 112, 32, 16)] {
+            let width = 640 * dpi as i32 / 96;
+            assert_eq!(rect_px(Side::Left, width, dpi), (edge, (row - side) / 2, side), "dpi {dpi}");
+            assert_eq!(rect_px(Side::Right, width, dpi), (width - edge - side, (row - side) / 2, side), "dpi {dpi}");
+            assert_eq!(room_px(dpi), side + gap, "dpi {dpi}");
+        }
+    }
+
     /// The pictures are a round logo: premultiplied (no channel above alpha), transparent with zero colour at the
     /// corners, opaque in the middle, and with no faint haze outside the circle.
     #[test]
