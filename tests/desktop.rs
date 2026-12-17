@@ -7360,13 +7360,22 @@ mod preferences {
                     last
                 }
 
-                /// An observation interval: fresh states for up to `within`, ended early once `done` holds; the
-                /// foreground is read with each one. Ends with one more fresh state. `disturbed` when the foreground was
-                /// anything but `f` at any read.
-                fn observe(l: &Launcher, setup: &Setup, f: &Fixture, within: Duration, done: impl Fn(&BTreeMap<String, String>) -> bool) -> (BTreeMap<String, String>, bool) {
+                /// An observation interval, begun after the shape's acknowledgement: fresh states for up to `within`,
+                /// ended early once `done` holds; the foreground is read with each one. Returns the first state (taken
+                /// right after the acknowledgement), one more fresh state at the end, and `disturbed` when the
+                /// foreground was anything but `f` at any read.
+                fn observe(
+                    l: &Launcher,
+                    setup: &Setup,
+                    f: &Fixture,
+                    within: Duration,
+                    done: impl Fn(&BTreeMap<String, String>) -> bool,
+                ) -> (BTreeMap<String, String>, BTreeMap<String, String>, bool) {
                     let start = Instant::now();
                     let mut disturbed = foreground() != f.hwnd;
-                    let mut last = fresh(l, setup);
+                    let first = fresh(l, setup);
+                    disturbed |= foreground() != f.hwnd;
+                    let mut last = first.clone();
                     while !done(&last) && start.elapsed() < within {
                         std::thread::sleep(Duration::from_millis(25));
                         last = fresh(l, setup);
@@ -7374,7 +7383,41 @@ mod preferences {
                     }
                     let last = fresh(l, setup);
                     disturbed |= foreground() != f.hwnd;
-                    (last, disturbed)
+                    (first, last, disturbed)
+                }
+
+                /// How an in-place interval ended, for rows that should go from `from` to `to` (the shape acknowledged
+                /// before `first`, `base` the settled state before the shape message).
+                enum InPlace {
+                    /// The rows reached `to` (an already completed transition included).
+                    Done,
+                    /// No evaluation ran from `base` to the end, and the rows stayed `from`: the named limit.
+                    NoTrigger,
+                    /// Only the transition interval (from `base` to `first`) saw a run, the rows unchanged: that run may
+                    /// have read the old shape, so the interval is retried.
+                    Ambiguous,
+                }
+
+                fn classify(
+                    base: &BTreeMap<String, String>,
+                    first: &BTreeMap<String, String>,
+                    last: &BTreeMap<String, String>,
+                    from: impl Fn(&BTreeMap<String, String>) -> bool,
+                    to: impl Fn(&BTreeMap<String, String>) -> bool,
+                ) -> InPlace {
+                    if to(last) {
+                        return InPlace::Done;
+                    }
+                    assert!(from(last), "the rows are in neither state after the shape: {last:?}");
+                    assert!(
+                        count(last, "guard_runs") == count(first, "guard_runs"),
+                        "an evaluation ran after the shape was acknowledged and left the rows unchanged: first {first:?}, last {last:?}"
+                    );
+                    if count(first, "guard_runs") > count(base, "guard_runs") {
+                        InPlace::Ambiguous
+                    } else {
+                        InPlace::NoTrigger
+                    }
                 }
 
                 /// A press of Ctrl+Alt+Shift+`vk` over `f` that the guard hands to `f`: `f` in front with its focus
@@ -7404,7 +7447,7 @@ mod preferences {
                 fn summon_shows(l: &Launcher, setup: &Setup, vk: u16) {
                     let shows = count(&fresh(l, setup), "shows");
                     hotkey_with(VIRTUAL_KEY(vk));
-                    state(l, setup, &format!("{} shows the input window", name_of(vk)), |m| count(m, "shows") > shows && is(m, "visible", "1"));
+                    state(l, setup, &format!("{} shows the input window", name_of(vk)), |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
                     assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Esc; {}", desk_report());
                     press(VK_ESCAPE);
                     state(l, setup, "hidden after Esc", |m| is(m, "visible", "0"));
@@ -7415,7 +7458,7 @@ mod preferences {
                 /// (`None`: no origin, `-`), from a fresh state.
                 fn shown_from(l: &Launcher, setup: &Setup, shows: u64, origin: Option<HWND>) {
                     let want = origin.map_or("-".to_string(), |h| (h.0 as isize).to_string());
-                    state(l, setup, &format!("shown with origin {want}"), |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "origin", &want));
+                    state(l, setup, &format!("shown with origin {want}"), |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher") && is(m, "origin", &want));
                     assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front; {}", desk_report());
                 }
 
@@ -7495,8 +7538,9 @@ mod preferences {
                 /// K-413 in place: the fixture, full screen in front with both rows yielded and the guard idle, leaves
                 /// full screen with no switch. Covered when the rows are registered within the interval (an already
                 /// completed transition included); then F9 summons. L3 when no evaluation ran after the shape and the
-                /// rows stay yielded (logged; F9 goes to the fixture). A run after the shape that left the rows yielded,
-                /// or rows in any other state, fails. An interval the foreground left is discarded and tried again.
+                /// rows stay yielded (logged; F9 goes to the fixture). A run after the first state taken past the shape's
+                /// acknowledgement that left the rows yielded, or rows in any other state, fails ([`classify`]). An
+                /// interval the foreground left, or one where only the transition saw a run, is tried again.
                 #[test]
                 fn k413_leaving_full_screen_in_place_with_no_trigger_is_a_named_limit() {
                     let _one = serial();
@@ -7512,27 +7556,29 @@ mod preferences {
                         let base = settled(&l, &setup);
                         assert!(rows(&base, "yielded") && foreground() == full.hwnd, "the baseline: both rows yielded over the fixture: {base:?}");
                         full.shape(FRAMED);
-                        let (last, disturbed) = observe(&l, &setup, &full, INTERVAL, registered);
+                        let (first, last, disturbed) = observe(&l, &setup, &full, INTERVAL, registered);
                         if disturbed {
                             println!("K-413 in place, try {attempt}: the foreground left the fixture during the interval; discarded");
                             continue;
                         }
-                        let ran = count(&last, "guard_runs") > count(&base, "guard_runs");
-                        if registered(&last) {
-                            println!("K-413 in place: covered, the rows registered after the shape (runs {} to {})", need(&base, "guard_runs"), need(&last, "guard_runs"));
-                            summon_shows(&l, &setup, F9);
-                        } else if !rows(&last, "yielded") {
-                            panic!("the rows are neither registered nor yielded after the shape: {last:?}");
-                        } else if ran {
-                            panic!("an evaluation ran after the shape with the fixture framed in front and left the rows yielded: {last:?}");
-                        } else {
-                            println!("PR6-LIMIT L3: no evaluation ran after the shape; the rows stay yielded until the next event");
-                            goes_to(&l, &setup, &full, F9);
+                        match classify(&base, &first, &last, |m| rows(m, "yielded"), registered) {
+                            InPlace::Done => {
+                                println!("K-413 in place: covered, the rows registered after the shape (runs {} to {})", need(&base, "guard_runs"), need(&last, "guard_runs"));
+                                summon_shows(&l, &setup, F9);
+                            }
+                            InPlace::NoTrigger => {
+                                println!("PR6-LIMIT L3: no evaluation ran after the shape; the rows stay yielded until the next event");
+                                goes_to(&l, &setup, &full, F9);
+                            }
+                            InPlace::Ambiguous => {
+                                println!("K-413 in place, try {attempt}: only the transition saw a run and the rows stayed yielded; ambiguous, retried");
+                                continue;
+                            }
                         }
                         close_clean(l);
                         return;
                     }
-                    panic!("every interval of {TRIES} was disturbed by a foreground change; {}", desk_report());
+                    panic!("every interval of {TRIES} was disturbed by a foreground change or ambiguous; {}", desk_report());
                 }
 
                 /// K-413 by a switch: away from full screen to an unlisted program, F9 at once has one of three outcomes
@@ -7564,7 +7610,7 @@ mod preferences {
                     });
                     println!("PR6 K-413: the first press after the switch: {}", if outcome.is_empty() { "consumed with no key line (N1, L1)" } else { outcome });
                     if outcome == "delivered" {
-                        state(&l, &setup, "the first press's window shown", |m| is(m, "visible", "1"));
+                        state(&l, &setup, "the first press's window shown", |m| is(m, "visible", "1") && is(m, "mode", "launcher"));
                         assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Esc; {}", desk_report());
                         press(VK_ESCAPE);
                         state(&l, &setup, "hidden after Esc", |m| is(m, "visible", "0"));
@@ -7774,7 +7820,7 @@ mod preferences {
                     let shows = count(&wait_rows(&l, &setup, "yielded"), "shows");
                     assert_eq!(foreground(), listed.hwnd, "the listed program in front before the click");
                     tray_click(&l);
-                    state(&l, &setup, "the tray summons over the listed program", |m| count(m, "shows") > shows && is(m, "visible", "1"));
+                    state(&l, &setup, "the tray summons over the listed program", |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
                     println!("K-416: the Ctrl+Alt+X half waits for PR 8");
                     close_clean(l);
                 }
@@ -7865,13 +7911,18 @@ mod preferences {
                 #[test]
                 fn the_pick_menu_is_drawn_with_the_program_names() {
                     let _one = serial();
-                    let _desk = Desk::new();
+                    let desk = Desk::new();
                     let setup = setup("pr6-pick-menu");
                     let l = setup.start_test_build();
                     let _evidence = Evidence::new("the_pick_menu_is_drawn_with_the_program_names", &setup, &l);
                     let _listed = Fixture::listed(&setup);
                     let _other = Fixture::other(&setup);
-                    let settings = open_settings(&l, &setup);
+                    // Opened by the tray's 设置, so no hotkey is sent before its ownership is known.
+                    tray_ready(&l);
+                    assert_eq!(l.tray(TRAY_SETTINGS), 1, "the tray's 设置");
+                    let m = state(&l, &setup, "the settings window open", |m| m.contains_key("settings_hwnd"));
+                    let settings = HWND(need(&m, "settings_hwnd").parse::<usize>().expect("a handle") as *mut _);
+                    give(&desk, settings);
                     let m = to_quiet(&l, &setup);
                     let (commits, measured) = (count(&m, "quiet_commits"), count(&m, "settings_menu_measured"));
                     state(&l, &setup, "the menu offers both fixtures", |m| {
@@ -8003,7 +8054,7 @@ mod preferences {
                     give(&desk, settings);
                     let shows = count(&wait_registered(&l, &setup), "shows");
                     hotkey();
-                    let m = state(&l, &setup, "the input window shown", |m| count(m, "shows") > shows && is(m, "visible", "1"));
+                    let m = state(&l, &setup, "the input window shown", |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
                     assert!(registered(&m), "both rows registered with the input window shown: {m:?}");
                     assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Esc; {}", desk_report());
                     assert!(registered(&fresh(&l, &setup)), "both rows registered with the input window in front");
@@ -8043,7 +8094,7 @@ mod preferences {
                     state(&l, &setup, "the input window hidden", |m| is(m, "visible", "0"));
                     let shows = reset();
                     tray_click(&l);
-                    state(&l, &setup, "the tray click summons", |m| count(m, "shows") > shows && is(m, "visible", "1"));
+                    state(&l, &setup, "the tray click summons", |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
                     hide_by_tray(&l, &setup);
                     let shows = reset();
                     tray_ready(&l);
@@ -8051,7 +8102,7 @@ mod preferences {
                     let s = l.wait("the menu's labels", |s| s.tray_menu.is_some());
                     assert_eq!(s.tray_menu.unwrap(), MENU_LABELS, "the tray menu's labels");
                     assert_eq!(l.tray(TRAY_SHOW_INPUT), 1, "显示输入窗");
-                    state(&l, &setup, "显示输入窗 summons", |m| count(m, "shows") > shows && is(m, "visible", "1"));
+                    state(&l, &setup, "显示输入窗 summons", |m| count(m, "shows") > shows && is(m, "visible", "1") && is(m, "mode", "launcher"));
                     hide_by_tray(&l, &setup);
                     close_clean(l);
                 }
@@ -8071,7 +8122,7 @@ mod preferences {
                     let m = state(&l, &setup, "the summon taken", |m| m.get("hotkey summon").is_some_and(|v| v.ends_with("\ttaken")));
                     l.wait("the tray icon not shown", |s| s.tray.as_ref().is_some_and(|t| !t.shown));
                     second_start(&setup);
-                    state(&l, &setup, "shown by the second start", |s| count(s, "shows") > count(&m, "shows") && is(s, "visible", "1"));
+                    state(&l, &setup, "shown by the second start", |s| count(s, "shows") > count(&m, "shows") && is(s, "visible", "1") && is(s, "mode", "launcher"));
                     assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front; {}", desk_report());
                     l.search("shezhi");
                     press(VK_RETURN);
@@ -8113,8 +8164,9 @@ mod preferences {
                 /// F3's desktop check, the reverse of K-413 in place: the fixture framed in front with both rows seen
                 /// registered for it and the guard idle goes full screen in place. Seen when the rows are yielded within
                 /// the interval (an already completed transition included). OPEN-CLAIM OC6 (logged) only when no
-                /// evaluation ran after the shape; a run that left the rows registered, or rows in any other state,
-                /// fails. An interval the foreground left is discarded and tried again.
+                /// evaluation ran after the shape; a run after the first state taken past the acknowledgement that left
+                /// the rows registered, or rows in any other state, fails ([`classify`]). An interval the foreground
+                /// left, or one where only the transition saw a run, is tried again.
                 #[test]
                 fn full_screen_in_place_is_seen() {
                     let _one = serial();
@@ -8136,25 +8188,23 @@ mod preferences {
                         let base = settled(&l, &setup);
                         assert!(registered(&base) && foreground() == full.hwnd, "the baseline: both rows registered over the framed fixture: {base:?}");
                         full.shape(FULL);
-                        let (last, disturbed) = observe(&l, &setup, &full, INTERVAL, |m| rows(m, "yielded"));
+                        let (first, last, disturbed) = observe(&l, &setup, &full, INTERVAL, |m| rows(m, "yielded"));
                         if disturbed {
                             println!("F3, try {attempt}: the foreground left the fixture during the interval; discarded");
                             continue;
                         }
-                        let ran = count(&last, "guard_runs") > count(&base, "guard_runs");
-                        if rows(&last, "yielded") {
-                            println!("F3: full screen in place seen, both rows yielded");
-                        } else if !registered(&last) {
-                            panic!("the rows are neither yielded nor registered after the shape: {last:?}");
-                        } else if ran {
-                            panic!("an evaluation ran after the shape with the fixture full screen in front and left the rows registered: {last:?}");
-                        } else {
-                            println!("OPEN-CLAIM OC6: no evaluation ran after going full screen in place within {INTERVAL:?}");
+                        match classify(&base, &first, &last, registered, |m| rows(m, "yielded")) {
+                            InPlace::Done => println!("F3: full screen in place seen, both rows yielded"),
+                            InPlace::NoTrigger => println!("OPEN-CLAIM OC6: no evaluation ran after going full screen in place within {INTERVAL:?}"),
+                            InPlace::Ambiguous => {
+                                println!("F3, try {attempt}: only the transition saw a run and the rows stayed registered; ambiguous, retried");
+                                continue;
+                            }
                         }
                         close_clean(l);
                         return;
                     }
-                    panic!("every interval of {TRIES} was disturbed by a foreground change; {}", desk_report());
+                    panic!("every interval of {TRIES} was disturbed by a foreground change or ambiguous; {}", desk_report());
                 }
 
                 /// N9: with 全屏免打扰 off and an empty list nothing is watched, so no hook is installed.
