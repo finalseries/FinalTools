@@ -768,7 +768,9 @@ No crate or `windows` feature is added, and there is no hook, thread or timer.
   and puts both back. From a shown window, a cancel (取消, Esc, a click elsewhere, typing) shows the query, the
   attachment and the placement it had, with the hide time untouched. If the monitors changed during the step, the
   saved placement is checked again by the rule for a visible window after such a change (`placed_again`). It is kept
-  exactly when the monitors did not change. Then a summon or a deactivation acts on that window as usual, and typing
+  exactly when the monitors did not change. The results are built again for the attachment brought back, since a
+  refresh during the step (a scan, the user items checked) built them without it; the selection is kept when its row
+  is still there. Then a summon or a deactivation acts on that window as usual, and typing
   is dropped. A confirmed step hides the window as from hidden, the hide time as it was before the step. An ordinary
   Enter's step is unchanged.
 - **A held chord (K-410).** `MOD_NOREPEAT` gives one `WM_HOTKEY`; once the confirm-only window is in front, the held key

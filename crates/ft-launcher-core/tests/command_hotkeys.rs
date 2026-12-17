@@ -10,7 +10,7 @@ use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, RawItem, RawTarget, Sc
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionSettings, Attachment, Choice, Command, Copied, Effect, Event, Key, LaunchOutcome, Notice, PastedPaths,
-    Session, TargetKind, TargetState,
+    Pick, Session, TargetKind, TargetState,
 };
 use ft_launcher_core::settings::{Hotkey, InputRetention, Settings};
 use ft_launcher_core::user::UserData;
@@ -376,6 +376,80 @@ fn d8_a_cancel_after_the_queries_monitor_went_shows_it_on_one_that_exists() {
     assert!(r.left >= w.left && r.right <= w.right && r.top >= w.top && r.bottom <= w.bottom, "inside the monitor that is left: {p:?}");
     assert_eq!(h.s.placement().copied(), Some(p));
     assert!(fx.contains(&Effect::SetText("alp".into())) && h.s.visible() && !h.s.confirm_only(), "{fx:?}");
+}
+
+/// The catalog scanned with `apps` as the user's Start menu items.
+fn scanned(apps: &[&str]) -> Event {
+    let mut b = CatalogBuilder::new();
+    for src in SOURCES {
+        let items = if src == SourceId::StartMenuUser { apps.iter().map(|a| app(a)).collect() } else { Vec::new() };
+        b.apply(src, ScanOutcome::Ok(items));
+    }
+    Event::CatalogReady(Arc::new(b.build()))
+}
+
+/// What the view shows: each line, and which pick is selected, by label.
+fn shown(s: &Session) -> (Vec<String>, Option<String>) {
+    let v = s.view();
+    let label = |p: Pick<'_>| match p {
+        Pick::Entry(r) => format!("entry {}", r.entry.name.display),
+        Pick::Action(a) => format!("action {}", a.action.display()),
+    };
+    let picks: Vec<String> = v.picks().map(|(_, p)| label(p)).collect();
+    let selected = v.selected.and_then(|n| v.pick(n)).map(label);
+    (picks, selected)
+}
+
+/// What Enter does, without its ticket.
+fn enter_target(fx: &[Effect]) -> String {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::Launch { request, .. } => Some(format!("launch {request:?}")),
+            Effect::Run { action, .. } => Some(format!("run {action:?}")),
+            Effect::Tool { tool, .. } => Some(format!("tool {tool:?}")),
+            _ => None,
+        })
+        .unwrap_or_else(|| "nothing".to_string())
+}
+
+/// The review's G1 (closing read): a catalog scan finishing during a confirm-only step over a shown window with a file
+/// attached, then Esc. The results are those of the session as it now is, attachment included, and Enter acts on
+/// them: never on the pinned application the scan's own refresh listed without the attachment. Checked with an empty
+/// query and with a typed address, each against a session that never had the step.
+#[test]
+fn d8_a_cancel_after_a_refresh_shows_the_results_for_the_attachment_brought_back() {
+    let enter = Event::KeyMade { key: Key::Enter, composing: false, held: false, made: 5_000 };
+    for typed in ["", "https://example.com"] {
+        let build = || {
+            let mut h = H::plain(&["Alpha"]);
+            let alpha = h.key_of("Alpha");
+            h.ev(Event::Command(Command::Pin(alpha)));
+            h.ev(Event::Hotkey { focused: false, at: AT });
+            h.ev(Event::Pasted(PastedPaths(vec![r"C:\Docs\private.txt".into()])));
+            if !typed.is_empty() {
+                h.ev(Event::TextChanged(typed.into()));
+            }
+            assert!(h.s.attachment().is_some(), "{typed:?}: a file attached");
+            h
+        };
+        let mut fresh = build();
+        let want = shown(&fresh.s);
+        assert!(!want.0.contains(&"entry Alpha".to_string()), "{typed:?}: the attachment's results hold no pinned app: {want:?}");
+        let mut h = build();
+        assert_eq!(shown(&h.s), want);
+        let on_b = PlaceInput { pointer_monitor: 1, foreground_monitor: 0 };
+        h.ev(Event::CommandHotkey { key: EntryKey::for_named(Named::Restart), hotkey: HK, at: on_b });
+        assert!(h.s.confirm_only() && h.s.attachment().is_none());
+        // The scan's refresh during the step builds the results without the attachment.
+        h.ev(scanned(&["Alpha"]));
+        assert!(h.s.confirm_only(), "{typed:?}: the step stays through the scan");
+        h.ev(Event::KeyMade { key: Key::Escape, composing: false, held: false, made: 1 });
+        assert!(!h.s.confirm_only() && h.s.attachment().is_some(), "{typed:?}: the attachment is back");
+        assert_eq!(shown(&h.s), want, "{typed:?}: the results equal a fresh build of the same session");
+        let got = enter_target(&h.ev(enter.clone()));
+        assert_eq!(got, enter_target(&fresh.ev(enter.clone())), "{typed:?}: Enter acts as in the fresh session");
+        assert!(!got.starts_with("launch"), "{typed:?}: no application opened with a file attached: {got}");
+    }
 }
 
 #[test]

@@ -1184,7 +1184,8 @@ impl Session {
     /// The end of a confirm-only showing over a shown window, cancelled: the window shows the query, the attachment and
     /// the place it had, and the hide time is as it was (D8). The saved placement is kept exactly unless the monitors
     /// changed during the step; then it is checked again by the rule a visible window follows after such a change
-    /// ([`Session::placed_again`]).
+    /// ([`Session::placed_again`]). The results are built again for the attachment brought back, since a refresh during
+    /// the step built them without it; the selection is kept when its row is still there.
     fn back_to_shown(&mut self, p: Placement, out: &mut Vec<Effect>) {
         let mut p = p;
         if let Some(c) = self.confirm_only.take() {
@@ -1195,6 +1196,12 @@ impl Session {
             }
         }
         self.placement = Some(p);
+        let kept = self.view.selected.and_then(|n| self.pick_id(n));
+        self.rebuild_view();
+        if let Some(n) = kept.and_then(|id| (0..self.view.pick_count()).find(|&n| self.pick_id(n).as_ref() == Some(&id))) {
+            self.view.selected = Some(n);
+        }
+        self.view.reveal(p.max_lines as usize);
         out.push(Effect::Move(p));
         out.push(Effect::SetText(self.text.clone()));
         out.push(Effect::Redraw);

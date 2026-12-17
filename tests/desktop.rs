@@ -8322,6 +8322,15 @@ mod preferences {
                         assert!(ok, "the command rows {want:?} registered and ready: not reached; last {last:?}");
                     }
 
+                    /// The live pick's own overlay, `overlay`, holds the foreground: that very window, the only overlay, and
+                    /// the pick still up. Checked right before a key meant for it, so a pick ended by a deactivation never
+                    /// passes as one ended by the key.
+                    fn overlay_in_front(l: &Launcher, overlay: HWND, what: &str) {
+                        assert_eq!(foreground(), overlay, "{what}: the live overlay in front; {}", desk_report());
+                        assert_eq!(windows_of_process(ft_launcher_win::picker::CLASS, l.pid()), [overlay], "{what}: the same overlay");
+                        assert_eq!(l.state().picker.as_deref(), Some("up"), "{what}: the pick is live");
+                    }
+
                     /// C3: the command presses dropped so far, as the state says.
                     fn dropped(l: &Launcher, setup: &Setup) -> u64 {
                         count(&state(l, setup, "the presses dropped", |m| m.contains_key("presses_dropped")), "presses_dropped")
@@ -8386,8 +8395,8 @@ mod preferences {
                     /// repeats reach the edit as Alt+F4 key-downs with their previous-state bit set is not established by
                     /// any documented contract: the two arms of the repeat filter are proved by `app.rs`'s unit tests, and
                     /// this test prints the launcher's counter as `PR8-OPEN-CLAIM repeats delivered: <n>` either way. A
-                    /// fresh Alt+F4 then closes the step and hides the window, and the counter does not move for it. The
-                    /// query retained before is there at the next summon.
+                    /// fresh Alt+F4 then closes the step and hides the window. The query retained before is there at the
+                    /// next summon.
                     #[test]
                     fn k410_a_held_command_hotkey_shows_the_confirm_step_and_a_fresh_alt_f4_closes_it() {
                         let _one = serial();
@@ -8440,7 +8449,9 @@ mod preferences {
                         assert!(l.state().ran.is_empty(), "nothing shut down after Alt+F4");
                         let m = state(&l, &setup, "the confirm-only state ended", |m| is(m, "confirm_only", "0"));
                         assert_eq!(need(&m, "visible"), "0");
-                        assert_eq!(count(&m, "repeats_swallowed"), swallowed, "the fresh Alt+F4 was not swallowed");
+                        // The close above is the fresh arm observed; that a fresh Alt+F4 is never swallowed is
+                        // `repeated_close`'s unit test. The counter is not compared here: a repeat still queued can be
+                        // counted after the sample above.
                         let s = l.summon();
                         assert_eq!(s.text, "kept", "D8: the retained query and its clock were left alone");
                         assert!(wait_until(WAIT, || text_of(l.edit()) == "kept"), "the box shows it again");
@@ -8807,8 +8818,10 @@ mod preferences {
                         front(&desk, &a);
                         hotkey_with(VIRTUAL_KEY(F19));
                         l.wait("C2: the pick up", |s| s.picker.as_deref() == Some("up"));
-                        assert_eq!(windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).len(), 1, "one overlay");
+                        let overlays = windows_of_process(ft_launcher_win::picker::CLASS, l.pid());
+                        assert_eq!(overlays.len(), 1, "one overlay");
                         std::thread::sleep(double_click_time() + Duration::from_millis(150));
+                        overlay_in_front(&l, overlays[0], "C2: before Esc");
                         press(VK_ESCAPE);
                         assert!(wait_until(WAIT, || windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).is_empty()), "the pick ended");
                         l.wait("the pick gone", |s| s.picker.is_none());
@@ -8906,12 +8919,14 @@ mod preferences {
                         assert_eq!(overlays.len(), 1, "one overlay");
                         let notices = count(&state(&l, &setup, "the notices before", |m| m.contains_key("notices")), "notices");
                         let before = dropped(&l, &setup);
+                        overlay_in_front(&l, overlays[0], "C3: before the second press");
                         hotkey_with(VIRTUAL_KEY(F19));
                         let m = state(&l, &setup, "C3: the second press dropped", |m| count(m, "presses_dropped") > before);
                         assert_eq!(count(&m, "presses_dropped"), before + 1, "C3: one press, one drop");
                         assert_eq!(l.state().picker.as_deref(), Some("up"), "C3: the pick is still live");
                         assert_eq!(windows_of_process(ft_launcher_win::picker::CLASS, l.pid()), overlays, "C3: the same overlay, not destroyed");
                         std::thread::sleep(double_click_time() + Duration::from_millis(150));
+                        overlay_in_front(&l, overlays[0], "C3: before Esc");
                         press(VK_ESCAPE);
                         assert!(wait_until(WAIT, || windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).is_empty()), "Esc ends the pick");
                         l.wait("the pick gone", |s| s.picker.is_none());
