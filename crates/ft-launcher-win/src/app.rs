@@ -1334,34 +1334,121 @@ fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Res
 }
 
 /// The settings groups replaced together through the store's journal, then applied at once through their links
-/// (REQ-434, REQ-435, SAFE-405). The answer is the line to add to the notice when the startup entry was not set.
-#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
-fn replace_settings(values: Vec<ft_prefs_core::groups::Value>, user: Option<&ft_launcher_core::user::UserData>, autostart: Option<bool>) -> Result<Option<String>, String> {
-    let Some(seam) = with(|a| a.startup) else { return Err(ft_prefs_core::backup::text::NOT_WRITTEN.to_string()) };
+/// (REQ-434, REQ-435, SAFE-405). `committed` runs right after the commit, before anything is applied, so the session
+/// takes the command data before any of its effects could save the old. The summon and history hotkeys reach the
+/// program in the order that works; exchanged, both keep the values in effect (`backup::HotkeyOrder`). The answer is
+/// the lines to add to the notice.
+fn replace_settings(
+    mut values: Vec<ft_prefs_core::groups::Value>,
+    user: Option<&ft_launcher_core::user::UserData>,
+    autostart: Option<bool>,
+    committed: impl FnOnce(),
+) -> Result<String, String> {
+    use ft_prefs_core::backup::{self, HotkeyOrder};
+    use ft_prefs_core::groups::Value;
+    let not_written = || backup::text::NOT_WRITTEN.to_string();
+    let Some((seam, summon_now, history_now)) = with(|a| (a.startup, a.table.row(HotkeySlot::Summon).stored, a.table.row(HotkeySlot::History).stored)) else {
+        return Err(not_written());
+    };
+    let new_of = |values: &[Value]| {
+        let summon = values.iter().find_map(|v| if let Value::Launcher(s) = v { Some(s.hotkey) } else { None }).unwrap_or(summon_now);
+        let history = values.iter().find_map(|v| if let Value::Clipboard(c) = v { Some(c.hotkey) } else { None }).unwrap_or(history_now);
+        (summon, history)
+    };
+    let (summon_new, history_new) = new_of(&values);
+    let order = backup::hotkey_order(summon_now, history_now, summon_new, history_new);
+    let mut lines = String::new();
+    if order == HotkeyOrder::Swapped {
+        log("settings replace: the summon and history hotkeys are exchanged; both keep the values in effect");
+        lines.push_str(&backup::text::swapped(&hotkey_text(summon_new), &hotkey_text(history_new)));
+        for v in &mut values {
+            match v {
+                Value::Launcher(s) => s.hotkey = summon_now,
+                Value::Clipboard(c) => c.hotkey = history_now,
+                _ => {}
+            }
+        }
+    }
     let done = with(|a| a.store.replace(values, user, autostart, &mut |on| set_startup_entry(seam, on)));
-    let committed = match done {
+    let result = match done {
         Some(Ok(c)) => c,
         Some(Err(e)) => {
             log(&format!("settings replace: {e:?}"));
-            return Err(ft_prefs_core::backup::text::NOT_WRITTEN.to_string());
+            return Err(not_written());
         }
-        None => return Err(ft_prefs_core::backup::text::NOT_WRITTEN.to_string()),
+        None => return Err(not_written()),
     };
+    committed();
+    if order == HotkeyOrder::HistoryFirst {
+        if let Some(c) = with(|a| a.clip_link.take()).flatten() {
+            apply_clip_settings(c);
+        }
+    }
     // The links were posted to: applied now, so what follows sees the new values.
     drain_mailboxes();
     if let Some(now) = general_current() {
         settings::general_changed(&now);
     }
-    Ok(match (autostart, committed.autostart) {
-        (Some(on), None) => Some(ft_prefs_core::backup::text::autostart_failed(on)),
-        _ => None,
-    })
+    if let (Some(on), None) = (autostart, result.autostart) {
+        lines.push_str(&backup::text::autostart_failed(on));
+    }
+    Ok(lines)
+}
+
+/// Seam: the session takes the command data of an import, keeping recents and usage history (D3). Waits for the
+/// owner's answer on the session's command for it; until then import is not offered.
+fn session_takes_command_data(_commands: &ft_prefs_core::backup::CommandData) -> bool {
+    false
+}
+
+/// Seam: how many clipboard history items `next` would remove (02's REQ-237), from PR 9's dry run; `None` when not
+/// known. The confirm steps of import and restore say it when it is not zero (wording waits for the owner).
+fn history_removed_by(_next: &ClipSettings) -> Option<usize> {
+    None
+}
+
+/// 导入备份 (REQ-434): the file read and checked whole, then `confirm` asked with the question (default 取消), then
+/// replaced through the journal. The answer is the notice; an empty refusal means the user cancelled.
+#[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
+fn import_backup(path: &std::path::Path, confirm: impl FnOnce(&str, Option<usize>) -> bool) -> Result<String, String> {
+    use ft_prefs_core::backup::{self, ImportError};
+    use ft_prefs_core::groups::Value;
+    let oem = crate::hotkeys::layout_names();
+    let refused = |e: ImportError| {
+        log(&format!("backup: import refused: {e:?}"));
+        backup::text::refused(&e, &oem)
+    };
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > backup::SIZE_CAP => return Err(refused(ImportError::TooLarge)),
+        Ok(_) => {}
+        Err(e) => return Err(refused(ImportError::Unread(e.to_string()))),
+    }
+    let bytes = std::fs::read(path).map_err(|e| refused(ImportError::Unread(e.to_string())))?;
+    let b = backup::decode(&bytes).map_err(refused)?;
+    if !confirm(backup::text::IMPORT_ASK, history_removed_by(&b.clipboard)) {
+        return Err(String::new());
+    }
+    if !session_takes_command_data(&backup::CommandData::default()) {
+        log("backup: import is not available until the session takes command data");
+        return Err(backup::text::NOT_WRITTEN.to_string());
+    }
+    let Some(live) = with(|a| a.session.user().clone()) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
+    let user = b.commands.apply_to(&live);
+    let values = vec![Value::Launcher(b.launcher.clone()), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
+    let commands = b.commands.clone();
+    let lines = replace_settings(values, Some(&user), Some(b.autostart), move || {
+        session_takes_command_data(&commands);
+    })?;
+    log("backup: imported");
+    Ok(format!("{}{lines}", backup::text::IMPORTED))
 }
 
 /// 恢复默认设置 (REQ-435): every setting to its default and the startup entry off (D2); kept: the disabled set,
-/// command hotkeys, search engines and the do-not-summon list (D11). The answer is the notice to show.
+/// command hotkeys, search engines and the do-not-summon list (D11). `confirm` is asked first (default 取消), with
+/// how many history items the default limits would remove. The answer is the notice; an empty refusal means the user
+/// cancelled.
 #[allow(dead_code)] // WIP: called by the 数据 page once PR 9 is in.
-fn restore_defaults() -> Result<String, String> {
+fn restore_defaults(confirm: impl FnOnce(&str, Option<usize>) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup;
     use ft_prefs_core::groups::Value;
     let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
@@ -1371,13 +1458,13 @@ fn restore_defaults() -> Result<String, String> {
     if !clashes.is_empty() {
         log(&format!("restore defaults: kept command hotkeys {clashes:?} equal the restored summon or history hotkey"));
     }
+    if !confirm(backup::text::RESTORE_ASK, history_removed_by(&r.clipboard)) {
+        return Err(String::new());
+    }
     let values = vec![Value::Launcher(r.launcher), Value::Clipboard(r.clipboard), Value::Actions(r.actions), Value::Preferences(r.prefs)];
-    let extra = replace_settings(values, None, Some(r.autostart))?;
+    let lines = replace_settings(values, None, Some(r.autostart), || {})?;
     log("restore defaults: done");
-    Ok(match extra {
-        Some(line) => format!("{}{line}", backup::text::RESTORED),
-        None => backup::text::RESTORED.to_string(),
-    })
+    Ok(format!("{}{lines}", backup::text::RESTORED))
 }
 
 /// The hub of the 常规 page (04's PR 3, 8.2): one click, applied against the values the page showed, under the

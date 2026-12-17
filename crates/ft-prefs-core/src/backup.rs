@@ -18,10 +18,9 @@ use ft_actions_core::settings::{self as actions, ActionSettings, TerminalSetting
 use ft_actions_core::terminal::{CommandError, Terminal};
 use ft_clip_core::settings::{self as clip, ClipSettings};
 use ft_common::summon::Hotkey;
-use ft_common::text::Query;
 use ft_launcher_core::catalog::EntryKey;
 use ft_launcher_core::settings::Settings;
-use ft_launcher_core::user::{UserData, UserItem};
+use ft_launcher_core::user::{check_alias, AliasError, UserData, UserItem};
 use serde::{Deserialize, Serialize};
 
 use crate::groups::{self, Field, Group, Refused, Value};
@@ -351,15 +350,14 @@ pub fn check(b: &Backup) -> Result<(), ImportError> {
             return Err(invalid(Item::UserItem { index }, Why::Duplicate));
         }
     }
-    // Aliases (REQ-427, D4): not blank; no two of one entry equal after 01's REQ-41 folding.
+    // Aliases (REQ-427, D4): not blank; no two of one entry equal after 01's REQ-41 folding, by 01's own rule.
     for (entry, list) in b.commands.aliases.values().enumerate() {
-        let mut seen = BTreeSet::new();
+        let mut kept: Vec<String> = Vec::new();
         for alias in list {
-            let Some(q) = Query::parse(alias) else {
-                return Err(invalid(Item::Alias { entry, alias: alias.clone() }, Why::Blank));
-            };
-            if !seen.insert(q.key) {
-                return Err(invalid(Item::Alias { entry, alias: alias.clone() }, Why::Duplicate));
+            match check_alias(&kept, alias, None) {
+                Ok(a) => kept.push(a),
+                Err(AliasError::Empty) => return Err(invalid(Item::Alias { entry, alias: alias.clone() }, Why::Blank)),
+                Err(_) => return Err(invalid(Item::Alias { entry, alias: alias.clone() }, Why::Duplicate)),
             }
         }
     }
@@ -418,6 +416,28 @@ pub fn clashes(r: &Restored) -> Vec<usize> {
         .collect()
 }
 
+/// How a replace's summon and history hotkeys reach the program. The apply path refuses a summon hotkey equal to the
+/// history hotkey in effect, and the other way round (02's REQ-249), so the order matters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyOrder {
+    SummonFirst,
+    /// The new summon hotkey is the history hotkey in effect: the history's changes first.
+    HistoryFirst,
+    /// The two are exchanged: neither order works. Both keep the values in effect, written so too, so the files and
+    /// the program agree; the notice names both ([`text::swapped`]).
+    Swapped,
+}
+
+pub fn hotkey_order(summon_now: Hotkey, history_now: Hotkey, summon_new: Hotkey, history_new: Hotkey) -> HotkeyOrder {
+    if summon_new != summon_now && summon_new == history_now && history_new == summon_now {
+        HotkeyOrder::Swapped
+    } else if summon_new != summon_now && summon_new == history_now {
+        HotkeyOrder::HistoryFirst
+    } else {
+        HotkeyOrder::SummonFirst
+    }
+}
+
 /// The user-visible texts (REQ-433 to REQ-435, SAFE-404).
 pub mod text {
     use super::*;
@@ -451,6 +471,11 @@ pub mod text {
     /// The refusal, ending in 什么都没有改变 (REQ-434).
     pub fn refused(e: &ImportError, oem: &OemNames) -> String {
         format!("无法导入：{}。什么都没有改变。", reason(e, oem))
+    }
+
+    /// The summon and history hotkeys of a backup or of the defaults exchange the two in effect: both stay.
+    pub fn swapped(summon_new: &str, history_new: &str) -> String {
+        format!("呼出快捷键 {summon_new} 与剪贴板历史快捷键 {history_new} 正好与现在的互换，两者都没有更改，仍使用原来的快捷键。")
     }
 
     /// 开机启动 could not be changed by an import or a restore: the rest stands.
@@ -871,5 +896,22 @@ mod tests {
         assert_eq!(clashes(&r), vec![1, 2]);
         let none = restore_defaults(&ActionSettings::default(), &Prefs::default(), summon, history);
         assert!(clashes(&none).is_empty());
+    }
+
+    #[test]
+    fn the_order_of_the_two_hotkeys() {
+        let (a, b, c) = (CTRL_ALT_K, CTRL_ALT_X, Hotkey { virtual_key: 0x59, ..CTRL_ALT_K });
+        assert_eq!(hotkey_order(a, b, a, b), HotkeyOrder::SummonFirst, "unchanged");
+        assert_eq!(hotkey_order(a, b, c, b), HotkeyOrder::SummonFirst);
+        assert_eq!(hotkey_order(a, b, b, c), HotkeyOrder::HistoryFirst, "the summon takes the history's");
+        assert_eq!(hotkey_order(a, b, c, a), HotkeyOrder::SummonFirst, "the history takes the summon's: summon first frees it");
+        assert_eq!(hotkey_order(a, b, b, a), HotkeyOrder::Swapped);
+        assert_eq!(text::swapped("Ctrl+Alt+X", "Ctrl+Alt+K"), "呼出快捷键 Ctrl+Alt+X 与剪贴板历史快捷键 Ctrl+Alt+K 正好与现在的互换，两者都没有更改，仍使用原来的快捷键。");
+    }
+
+    #[test]
+    fn inner_white_space_makes_another_alias() {
+        let b = edited(|d| d["commands"]["aliases"] = serde_json::json!({"item|x": ["foo bar", "foobar"]}));
+        assert!(decode(b.as_bytes()).is_ok(), "01's rule: inner white space is kept");
     }
 }
