@@ -360,6 +360,10 @@ pub mod text {
     pub const CHECKING: &str = "正在确认这些条目是否仍然失效…";
     /// The failed items are no longer the ones the confirm row named: it asks again with the new count.
     pub const BROKEN_CHANGED: &str = "已失效的条目有变化，请重新确认。";
+    /// 移除全部失效项 while its last check is still pending.
+    pub const CHECK_PENDING: &str = "上一次的确认还没有结束，请稍候。";
+    /// The check could not start, or ended without an answer.
+    pub const CHECK_LOST: &str = "确认没有完成，未移除任何条目。";
     pub const ALIAS_EMPTY: &str = "别名不能为空。";
     pub const GONE: &str = "这个指令已经不在了。";
 
@@ -386,6 +390,11 @@ pub mod text {
 
     pub fn removed(n: usize) -> String {
         format!("已移除 {n} 个自添条目。")
+    }
+
+    /// Items the check could not say were gone: nothing is removed.
+    pub fn unknown_paths(n: usize) -> String {
+        format!("有 {n} 个条目无法确认是否仍然失效，未移除任何条目。")
     }
 
     /// Picked items the system gave no file system path for, left out.
@@ -566,5 +575,6 @@ mod tests {
         assert_eq!(text::confirm_remove_broken(3), "移除全部 3 个已失效的自添条目？它们的别名、固定与使用历史会一并删除。");
         assert_eq!(FILTERS.map(filter_title), ["全部", "系统条目", "自添条目", "命名动作", "内容动作"]);
         assert_eq!(text::unreadable(2), "2 个所选项目没有文件路径，未添加。");
+        assert_eq!(text::unknown_paths(1), "有 1 个条目无法确认是否仍然失效，未移除任何条目。");
     }
 }

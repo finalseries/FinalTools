@@ -10598,6 +10598,8 @@ mod preferences {
                 rows: Vec<(String, String)>,
                 aliases: Vec<String>,
                 fits: BTreeMap<String, (i32, i32)>,
+                /// Each wrapped label's own text as the control holds it, escaped as the state writes it.
+                shown: BTreeMap<String, String>,
             }
 
             impl Page {
@@ -10620,7 +10622,7 @@ mod preferences {
                 if !text.lines().any(|l| l.starts_with("catalog\t")) {
                     return None;
                 }
-                let mut p = Page { one: BTreeMap::new(), rows: Vec::new(), aliases: Vec::new(), fits: BTreeMap::new() };
+                let mut p = Page { one: BTreeMap::new(), rows: Vec::new(), aliases: Vec::new(), fits: BTreeMap::new(), shown: BTreeMap::new() };
                 for line in text.lines() {
                     let Some((k, v)) = line.split_once('\t') else { continue };
                     let rest = v.split_once('\t').map_or("", |(_, r)| r);
@@ -10634,6 +10636,10 @@ mod preferences {
                             let label = v.split('\t').next().unwrap_or("").to_string();
                             let (h, need) = rest.split_once('\t').unwrap_or(("0", "0"));
                             p.fits.insert(label, (h.parse().unwrap_or(0), need.parse().unwrap_or(-1)));
+                        }
+                        "commands_shown" => {
+                            let label = v.split('\t').next().unwrap_or("").to_string();
+                            p.shown.insert(label, rest.to_string());
                         }
                         _ => {
                             p.one.insert(k.to_string(), v.to_string());
@@ -10675,6 +10681,39 @@ mod preferences {
             /// Whether `label` is as high as its wrapped text needs, and that is more than nothing.
             fn whole(p: &Page, label: &str) -> bool {
                 p.fits.get(label).is_some_and(|(h, need)| *need > 0 && h >= need)
+            }
+
+            /// A state value back to its text: `\n`, `\r`, `\t` and `\\` as the state escapes them.
+            fn unescape(s: &str) -> String {
+                let mut out = String::new();
+                let mut it = s.chars();
+                while let Some(c) = it.next() {
+                    if c != '\\' {
+                        out.push(c);
+                        continue;
+                    }
+                    match it.next() {
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some(other) => out.push(other),
+                        None => out.push('\\'),
+                    }
+                }
+                out
+            }
+
+            /// The label `label` holds `logical` (escaped, as the state writes it) broken into lines by the page: the
+            /// same characters once whitespace is set aside, nothing replaced by U+FFFD, and the page's own CR-LF
+            /// breaks in it, more lines than the logical text has.
+            fn assert_shown(p: &Page, label: &str, logical: &str) {
+                let shown = unescape(p.shown.get(label).unwrap_or_else(|| panic!("no commands_shown {label}: {:?}", p.shown)));
+                let logical = unescape(logical);
+                let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                assert!(!shown.contains('\u{FFFD}'), "{label}: a character was lost: {shown:?}");
+                assert_eq!(bare(&shown), bare(&logical), "{label}: the control holds the whole text");
+                assert!(shown.contains("\r\n"), "{label}: the page broke it into lines: {shown:?}");
+                assert!(shown.split("\r\n").count() > logical.split('\n').count(), "{label}: wrapped, not only its own lines: {shown:?}");
             }
 
             /// Runs the page's script steps, each `(step, argument)`; every step must name something on the page.
@@ -10956,13 +10995,15 @@ mod preferences {
             }
 
             /// Review finding 4: a user item with a long name; its confirm question is measured and wrapped, so the
-            /// warning after the name is not cut; the details under the overview show its whole path.
+            /// warning after the name is not cut; the details under the overview show its whole path. The name has a
+            /// long segment with no break in it and a supplementary character (U+20000): the labels themselves hold
+            /// the whole text, broken into lines, with no character halved.
             #[test]
             fn a_long_name_keeps_the_whole_warning_and_details() {
                 let _one = serial();
                 let _desk = Desk::new();
                 let setup = setup("pr7-long");
-                let name = format!("{}.txt", "很长的自添条目名称".repeat(8));
+                let name = format!("{}{}\u{20000}{}.txt", "很长的自添条目名称".repeat(4), "LongUnbrokenSegment".repeat(6), "名称");
                 let item = setup.root.dir("资料").join(&name);
                 std::fs::write(&item, b"long").unwrap();
                 setup.write_user_data(&user_with(&[(&item, false)]));
@@ -10974,11 +11015,137 @@ mod preferences {
                 let p = page(&l, &setup, "the details", |p| p.get("commands_details").starts_with(&format!("名称：{name}")));
                 assert!(p.get("commands_details").contains(&format!("位置：{}", item.display()).replace('\\', "\\\\")), "{}", p.get("commands_details"));
                 assert!(whole(&p, "details"), "the details are not cut: {:?}", p.fits);
+                assert_shown(&p, "details", p.get("commands_details"));
                 run(&l, &setup, &[("click", "移除")]);
                 let p = page(&l, &setup, "the confirm row", |p| p.get("commands_confirm").starts_with("1\t"));
                 assert!(p.get("commands_confirm").ends_with("它的别名、固定与使用历史会一并删除。"), "{}", p.get("commands_confirm"));
                 assert!(whole(&p, "confirm"), "the warning is not cut: {:?}", p.fits);
                 assert!(p.fits["confirm"].1 > p.fits["status"].0, "premise: the question takes more than one line: {:?}", p.fits);
+                assert_shown(&p, "confirm", &p.get("commands_confirm")["1\t".len()..]);
+                l.quit();
+            }
+
+            /// The `commands_kept` field that says a check is pending.
+            fn checking(p: &Page) -> &str {
+                p.get("commands_kept").split('\t').nth(5).unwrap_or("")
+            }
+
+            /// Re-check B1 to B3, the review's schedule: a.txt and b.txt missing, 全部移除 accepted, its check held
+            /// after it has found both absent. While it is held, a second 移除全部失效项 is refused; a.txt comes back,
+            /// is removed on its own and added again, pinned and given an alias. Released, the old answer is stale:
+            /// nothing is removed, the replacement keeps its pin and alias, and the row asks again for b.txt alone.
+            #[test]
+            fn a_held_answer_after_a_change_removes_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-hold");
+                let a = setup.root.dir("资料").join("a.txt");
+                let b = setup.root.dir("资料").join("b.txt");
+                let a_s = a.display().to_string();
+                setup.write_user_data(&user_with(&[(&a, false), (&b, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_held_answer_after_a_change_removes_nothing", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("hold_check", ""), ("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the check pending", |p| p.get("commands_status") == "正在确认这些条目是否仍然失效…");
+                assert_eq!(checking(&p), "1", "B2: one check pending: {}", p.get("commands_kept"));
+                run(&l, &setup, &[("click", "移除全部失效项")]);
+                let p = page(&l, &setup, "a second 移除全部失效项 refused", |p| p.get("commands_status") == "上一次的确认还没有结束，请稍候。");
+                assert!(p.get("commands_confirm").starts_with("0\t"), "B2: no second row while one check is pending");
+
+                std::fs::write(&a, b"back").unwrap();
+                run(&l, &setup, &[("select", "a.txt"), ("click", "移除"), ("confirm", "")]);
+                page(&l, &setup, "a.txt removed on its own", |p| p.names() == ["b.txt"]);
+                run(&l, &setup, &[("drop", &a_s)]);
+                page(&l, &setup, "a.txt added again", |p| p.get("commands_status") == "已添加 1 个条目。" && p.names().contains(&"a.txt"));
+                run(&l, &setup, &[("select", "a.txt"), ("click", "固定"), ("alias_text", "zqa"), ("click", "新增别名")]);
+                let p = page(&l, &setup, "the replacement pinned with an alias", |p| {
+                    p.rows.iter().any(|r| r.0.starts_with("a.txt") && r.0.contains("已固定")) && p.aliases.iter().any(|a| a.starts_with("zqa　→　a.txt"))
+                });
+                assert_eq!(checking(&p), "1", "still held: {}", p.get("commands_kept"));
+
+                run(&l, &setup, &[("release_check", "")]);
+                let p = page(&l, &setup, "the stale answer dropped", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
+                assert_eq!(p.get("commands_status"), "已失效的条目有变化，请重新确认。");
+                assert_eq!(p.names(), ["a.txt", "b.txt"], "B1: nothing removed by the stale answer");
+                let (line1, line2) = p.row("a.txt");
+                assert!(line1.contains("已固定") && !line1.contains("已失效"), "the replacement and its pin survive: {line1}");
+                assert!(line2.contains("别名：zqa"), "and its alias: {line2}");
+                assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "b.txt removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert_eq!(p.names(), ["a.txt"], "only the item still missing goes");
+                l.quit();
+            }
+
+            /// Re-check B3, a failed post: the check's wake is lost once. The answer waits in its channel; the page's
+            /// next step takes it, removes the two surely missing items and ends the pending check.
+            #[test]
+            fn a_lost_wake_is_made_up_at_the_next_step() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-wake");
+                let c = setup.root.dir("资料").join("c.txt");
+                let d = setup.root.dir("资料").join("d.txt");
+                setup.write_user_data(&user_with(&[(&c, false), (&d, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_lost_wake_is_made_up_at_the_next_step", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("lose_wake", ""), ("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                page(&l, &setup, "the check pending", |p| p.get("commands_status") == "正在确认这些条目是否仍然失效…");
+                // The thread has long had its answer; with no wake, nothing took it.
+                std::thread::sleep(Duration::from_millis(500));
+                let p = page(&l, &setup, "still pending without a wake", |p| p.get("commands_status") == "正在确认这些条目是否仍然失效…");
+                assert_eq!(checking(&p), "1", "{}", p.get("commands_kept"));
+                assert_eq!(p.names(), ["c.txt", "d.txt"]);
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    run(&l, &setup, &[("query", "")]);
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1);
+                    last = read(&setup);
+                    last.as_ref().is_some_and(|p| p.one.get("commands_status").is_some_and(|s| s == "已移除 2 个自添条目。"))
+                });
+                assert!(ok, "the next step took the answer; last {:?}", last.map(|p| p.one));
+                let p = last.unwrap();
+                assert!(p.names().is_empty(), "{:?}", p.rows);
+                assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
+                l.quit();
+            }
+
+            /// Re-check B1, an answer that cannot say: one item's path is a name the system refuses (`try_exists` gives
+            /// an error, ERROR_INVALID_NAME), the other surely missing. Nothing is removed, not even the missing one,
+            /// and the notice counts the item that could not be checked.
+            #[test]
+            fn an_item_that_cannot_be_checked_removes_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-unknown");
+                let gone = setup.root.dir("资料").join("gone.txt");
+                let refused = setup.root.dir("资料").join("bad<name>.txt");
+                setup.write_user_data(&user_with(&[(&gone, false), (&refused, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("an_item_that_cannot_be_checked_removes_nothing", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the notice", |p| p.get("commands_status") == "有 1 个条目无法确认是否仍然失效，未移除任何条目。");
+                assert_eq!(p.rows.len(), 2, "B1: nothing removed: {:?}", p.rows);
+                assert!(p.get("commands_confirm").starts_with("0\t"), "no row asks: {}", p.get("commands_confirm"));
+                assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
                 l.quit();
             }
         }

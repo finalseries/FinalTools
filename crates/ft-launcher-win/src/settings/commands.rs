@@ -11,6 +11,8 @@ use std::sync::mpsc;
 
 use ft_common::matcher::Matcher;
 use ft_launcher_core::catalog::EntryKey;
+use ft_prefs_core::bulk::{Bulk, Decision, Found};
+use ft_prefs_core::wrap::break_lines;
 use ft_prefs_core::commands::{self, text, AliasRow, Category, CommandId, Op, Row, FILTERS};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, SIZE, WPARAM};
@@ -123,7 +125,8 @@ pub struct CommandsHooks {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Confirm {
     Remove(EntryKey, String),
-    Broken(Vec<EntryKey>),
+    /// The failed items, and the generation of the user items when the row opened.
+    Broken(Vec<EntryKey>, u64),
 }
 
 #[derive(Default)]
@@ -138,9 +141,14 @@ struct State {
     user_items: Vec<(EntryKey, String)>,
     /// The texts of the wrapped labels as written, by [`Line`]; the labels hold them wrapped to the page's width.
     lines: [String; 4],
-    /// The check 全部移除 is waiting for: its number and the items the confirm row named.
-    recheck: Option<(u64, Vec<EntryKey>)>,
-    checks: u64,
+    /// The one check 全部移除 may have pending, and what its answer allows.
+    bulk: Bulk,
+    /// Bumped at every change to the user items or to their 已失效 marks the page sees (an add, a removal, the same
+    /// path added again, a check that changes a mark): a pending check's answer counts only at the generation it
+    /// started at (B2).
+    generation: u64,
+    /// The user items and their marks at the last refresh, which the generation is bumped from.
+    fingerprint: Vec<(EntryKey, String, bool)>,
 }
 
 /// The labels the page wraps itself: a static control truncates a word longer than its width.
@@ -152,8 +160,8 @@ enum Line {
     Details = 3,
 }
 
-/// One answer of the check before 全部移除: its number, and each item with whether its path exists.
-type Checked = (u64, Vec<(EntryKey, bool)>);
+/// One answer of the check before 全部移除: its ticket, and what it found for each item.
+type Checked = (u64, Vec<(EntryKey, Found)>);
 
 thread_local! {
     static HOOKS: Cell<Option<CommandsHooks>> = const { Cell::new(None) };
@@ -499,6 +507,18 @@ impl Page {
             st.rows = now.rows;
             st.aliases = now.aliases;
             st.user_items = now.user_items;
+            // Any change to the user items or their marks is a new generation: a pending check's answer then counts
+            // for nothing (B2). Each edit of the page and of the input window refreshes the page, so a removal and the
+            // same path added again are two refreshes and two generations.
+            let fingerprint: Vec<(EntryKey, String, bool)> = st
+                .user_items
+                .iter()
+                .map(|(k, path)| (k.clone(), path.clone(), st.rows.iter().any(|r| r.id == CommandId::Entry(k.clone()) && r.broken)))
+                .collect();
+            if fingerprint != st.fingerprint {
+                st.fingerprint = fingerprint;
+                st.generation += 1;
+            }
             let shown = MATCHER.with(|m| {
                 let mut m = m.borrow_mut();
                 let m = m.get_or_insert_with(Matcher::new);
@@ -507,13 +527,14 @@ impl Page {
             st.shown = shown.clone();
             let lines: Vec<String> = shown.iter().map(|&i| format!("{}　{}", st.rows[i].line1(), st.rows[i].line2())).collect();
             let alias_lines: Vec<String> = st.aliases.iter().map(AliasRow::line).collect();
-            // A confirm row whose item is gone closes; one whose failed items are no longer the ones it named asks
-            // again with the items failed now, or closes when none is.
+            // A confirm row whose item is gone closes; a 全部移除 row opened at an older generation asks again with the
+            // items failed now, or closes when none is.
+            let generation = st.generation;
             let ask = match &st.confirm {
                 Some(Confirm::Remove(k, _)) if !st.rows.iter().any(|r| r.id == CommandId::Entry(k.clone())) => Some(None),
-                Some(Confirm::Broken(keys)) => {
+                Some(Confirm::Broken(_, at)) if *at != generation => {
                     let now = commands::broken_items(&st.rows);
-                    (!same_items(keys, &now)).then(|| (!now.is_empty()).then_some(Confirm::Broken(now)))
+                    Some((!now.is_empty()).then_some(Confirm::Broken(now, generation)))
                 }
                 _ => None,
             };
@@ -541,7 +562,7 @@ impl Page {
                 self.show_confirm(Some(again));
             }
             Some(None) => {
-                if STATE.with(|st| matches!(st.borrow().confirm, Some(Confirm::Broken(_)))) {
+                if STATE.with(|st| matches!(st.borrow().confirm, Some(Confirm::Broken(..)))) {
                     self.say(text::NO_BROKEN);
                 }
                 self.show_confirm(None);
@@ -587,7 +608,7 @@ impl Page {
         if let Some(c) = &c {
             let (question, ok) = match c {
                 Confirm::Remove(_, name) => (text::confirm_remove(name), text::REMOVE),
-                Confirm::Broken(keys) => (text::confirm_remove_broken(keys.len()), text::REMOVE_ALL),
+                Confirm::Broken(keys, _) => (text::confirm_remove_broken(keys.len()), text::REMOVE_ALL),
             };
             STATE.with(|st| st.borrow_mut().lines[Line::Confirm as usize] = question);
             controls::set_own_text(self.confirm_ok, ok);
@@ -623,23 +644,19 @@ impl Page {
     }
 }
 
-/// Whether two lists name the same items, in any order.
-fn same_items(a: &[EntryKey], b: &[EntryKey]) -> bool {
-    let set = |l: &[EntryKey]| l.iter().cloned().collect::<std::collections::BTreeSet<_>>();
-    set(a) == set(b)
-}
-
-/// `text` broken into lines that each fit `width` pixels in `h`'s font, with the height they take. A static control
-/// breaks lines only between words and cuts a word longer than its width ("Words that are longer than the width of the
-/// control are truncated", SS_LEFT), so a long path would lose its end: each line here ends after the last space,
-/// path separator or CJK character that fits, else after the last character that fits, and the lines are joined by
-/// CR-LF ("A carriage return-line feed sequence also breaks the line", DT_WORDBREAK). The height is DrawTextW's own
-/// for the joined text (DT_CALCRECT). Empty text takes no height.
+/// `text` broken into lines that each fit `width` pixels in `h`'s font, joined by CR-LF, with the height they take. A
+/// static control breaks lines only between words and cuts a word longer than its width ("Words that are longer than
+/// the width of the control are truncated", SS_LEFT), so the lines are made by [`break_lines`] (never inside a
+/// surrogate pair, always progressing) from `GetTextExtentExPointW`'s fit, and joined by CR-LF ("A carriage
+/// return-line feed sequence also breaks the line", DT_WORDBREAK). A measurement that fails keeps its line whole. The
+/// height is DrawTextW's own for the joined text (DT_CALCRECT), or, if that fails, the lines at the measured line
+/// height. Empty text takes no height.
 fn wrap(h: HWND, text: &str, width: i32) -> (String, i32) {
     if text.is_empty() || width <= 0 {
         return (text.to_string(), 0);
     }
-    // SAFETY: a device context of our own control, released below; the font is the control's own, selected back.
+    // SAFETY: a device context of our own control, released below; the font is the control's own, selected back; each
+    // measured slice outlives its call.
     unsafe {
         let dc = GetDC(Some(h));
         if dc.is_invalid() {
@@ -647,48 +664,26 @@ fn wrap(h: HWND, text: &str, width: i32) -> (String, i32) {
         }
         let font = HGDIOBJ(SendMessageW(h, WM_GETFONT, None, None).0 as *mut _);
         let old = (!font.is_invalid()).then(|| SelectObject(dc, font));
-        let mut out: Vec<String> = Vec::new();
-        for logical in text.split('\n') {
-            let mut rest: Vec<u16> = logical.encode_utf16().collect();
-            loop {
-                let mut fit = 0i32;
-                let mut size = SIZE::default();
-                let _ = GetTextExtentExPointW(dc, windows::core::PCWSTR(rest.as_ptr()), rest.len() as i32, width, Some(&mut fit), None, &mut size);
-                let fit = usize::try_from(fit).unwrap_or(0).clamp(1, rest.len().max(1));
-                if fit >= rest.len() {
-                    out.push(String::from_utf16_lossy(&rest));
-                    break;
-                }
-                let mut cut = rest[..fit].iter().rposition(|&c| breaks_after(c)).map_or(fit, |i| i + 1);
-                // Never between the two halves of a surrogate pair.
-                if cut > 1 && (0xD800..0xDC00).contains(&rest[cut - 1]) {
-                    cut -= 1;
-                }
-                out.push(String::from_utf16_lossy(&rest[..cut]).trim_end().to_string());
-                rest.drain(..cut);
-                while rest.first() == Some(&0x20) {
-                    rest.remove(0);
-                }
-                if rest.is_empty() {
-                    break;
-                }
-            }
-        }
-        let joined = out.join("\r\n");
+        let mut line_h = 0;
+        let lines = break_lines(text, |units| {
+            let mut fit = 0i32;
+            let mut size = SIZE::default();
+            let len = i32::try_from(units.len()).ok()?;
+            GetTextExtentExPointW(dc, windows::core::PCWSTR(units.as_ptr()), len, width, Some(&mut fit), None, &mut size).ok().ok()?;
+            line_h = line_h.max(size.cy);
+            usize::try_from(fit).ok()
+        });
+        let joined = lines.join("\r\n");
         let mut wide: Vec<u16> = joined.encode_utf16().collect();
         let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
-        DrawTextW(dc, &mut wide, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        let drawn = DrawTextW(dc, &mut wide, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
         if let Some(o) = old {
             SelectObject(dc, o);
         }
         ReleaseDC(Some(h), dc);
-        (joined, r.bottom - r.top)
+        let height = if drawn > 0 { r.bottom - r.top } else { line_h * lines.len() as i32 };
+        (joined, height)
     }
-}
-
-/// A line may end after this character: a space, a path separator, CJK punctuation or a CJK character.
-fn breaks_after(c: u16) -> bool {
-    matches!(c, 0x20 | 0x5C | 0x2F | 0x3000 | 0x3001 | 0x3002 | 0xFF0C | 0xFF1A) || (0x3400..=0x9FFF).contains(&c)
 }
 
 /// Buttons left to right, each as wide as its text, wrapping to a new line when the page is too narrow. Returns the
@@ -736,6 +731,7 @@ pub fn query_field() -> HWND {
 
 /// The app's values changed (the catalog, the user data, a settings file): the page shows them, if it is shown.
 pub fn changed() {
+    drain();
     let Some(p) = page() else { return };
     let Some(now) = hooks().and_then(|h| (h.current)()) else { return };
     p.take(now, None, None);
@@ -764,6 +760,7 @@ fn apply(p: &Page, edit: CommandsEdit, alias: bool) {
 
 /// What the page does with a notification.
 pub fn command(said: CommandsSaid) {
+    drain();
     let Some(p) = page() else { return };
     match said {
         CommandsSaid::Nothing => {}
@@ -792,7 +789,16 @@ pub fn command(said: CommandsSaid) {
     }
 }
 
-fn click(p: &Page, id: u16) {
+/// A click on the page `_shown`; the page is read again after the drain, which may have changed it.
+fn click(_shown: &Page, id: u16) {
+    // A check's answer that came without its wake is taken first (B3). If that changed the confirm row, a click on the
+    // row's buttons was for a row that is gone, and does nothing.
+    let before = STATE.with(|st| st.borrow().confirm.clone());
+    drain();
+    let Some(p) = &page() else { return };
+    if matches!(id, ID_CONFIRM_OK | ID_CONFIRM_CANCEL) && STATE.with(|st| st.borrow().confirm != before) {
+        return;
+    }
     // Any other click closes an open confirm row first.
     if !matches!(id, ID_CONFIRM_OK | ID_CONFIRM_CANCEL) && STATE.with(|st| st.borrow().confirm.is_some()) {
         p.show_confirm(None);
@@ -828,11 +834,13 @@ fn click(p: &Page, id: u16) {
                 log(&format!("settings: {} picked items had no file system path; left out", picked.unreadable));
             }
             let Some(p) = page() else { return };
+            // The line starts empty, so a pick of only unreadable items does not repeat an earlier result.
+            let mut line = String::new();
             if !picked.paths.is_empty() {
                 apply(&p, CommandsEdit::Add(picked.paths.into_iter().map(|path| (path, false)).collect()), false);
+                line = STATE.with(|st| st.borrow().lines[Line::Status as usize].clone());
             }
             if picked.unreadable > 0 {
-                let line = STATE.with(|st| st.borrow().lines[Line::Status as usize].clone());
                 p.say(&format!("{line}{}", text::unreadable(picked.unreadable)));
             }
         }
@@ -845,12 +853,19 @@ fn click(p: &Page, id: u16) {
             }
         }
         ID_REMOVE_BROKEN => {
-            let broken = STATE.with(|st| commands::broken_items(&st.borrow().rows));
+            // One check at a time (B2): while one is pending the row is not offered again.
+            if STATE.with(|st| st.borrow().bulk.pending()) {
+                return refuse(text::CHECK_PENDING);
+            }
+            let (broken, generation) = STATE.with(|st| {
+                let st = st.borrow();
+                (commands::broken_items(&st.rows), st.generation)
+            });
             if broken.is_empty() {
                 return refuse(text::NO_BROKEN);
             }
             p.say("");
-            p.show_confirm(Some(Confirm::Broken(broken)));
+            p.show_confirm(Some(Confirm::Broken(broken, generation)));
         }
         ID_CONFIRM_CANCEL => {
             p.show_confirm(None);
@@ -861,8 +876,9 @@ fn click(p: &Page, id: u16) {
             p.show_confirm(None);
             match c {
                 Confirm::Remove(k, _) => apply(p, CommandsEdit::Remove(vec![k]), false),
-                // The items may have come back since the row opened: they are checked again first (see `rechecked`).
-                Confirm::Broken(keys) => recheck(p, keys),
+                // Something changed since the row opened: it asks again. Otherwise the items are checked again first.
+                Confirm::Broken(_, at) if at != STATE.with(|st| st.borrow().generation) => ask_again(text::BROKEN_CHANGED),
+                Confirm::Broken(keys, _) => recheck(p, keys),
             }
             focus(p.list);
         }
@@ -889,63 +905,156 @@ fn click(p: &Page, id: u16) {
     }
 }
 
-/// 全部移除 accepted for `keys`: whether each path exists is asked again, off this thread, since a path on a share
-/// may take long to answer; the answer comes back as [`WM_COMMANDS_CHECKED`] and [`rechecked`] acts on it. Nothing is
-/// removed until then.
+/// 全部移除 accepted for `keys`, confirmed at the generation the row opened at. Whether each path exists is asked
+/// again, off this thread, since a path on a share may take long to answer; nothing is removed until [`drain`] takes
+/// the answer on this thread and [`Bulk::answer`] allows it. At most one check is pending (B2).
 fn recheck(p: &Page, keys: Vec<EntryKey>) {
     let Some(host) = p.host() else { return };
-    let (ticket, items) = STATE.with(|st| {
+    let started = STATE.with(|st| {
         let mut st = st.borrow_mut();
-        st.checks += 1;
+        let generation = st.generation;
         let items: Vec<(EntryKey, String)> = st.user_items.iter().filter(|(k, _)| keys.contains(k)).cloned().collect();
-        st.recheck = Some((st.checks, keys.clone()));
-        (st.checks, items)
+        st.bulk.start(generation, keys).map(|ticket| (ticket, items))
     });
-    let (tx, rx) = mpsc::channel();
+    let Some((ticket, items)) = started else { return p.say(text::CHECK_PENDING) };
+    let (tx, rx) = mpsc::channel::<Checked>();
     CHECKED.with(|c| *c.borrow_mut() = Some(rx));
     p.say(text::CHECKING);
     let host = host.0 as isize;
     let spawned = std::thread::Builder::new().name("commands-check".into()).spawn(move || {
-        let answer: Vec<(EntryKey, bool)> = items.into_iter().map(|(k, path)| (k, crate::sources::path_exists(&path))).collect();
-        if tx.send((ticket, answer)).is_ok() {
-            // SAFETY: a post to the page host, by value; if the window is gone the post fails and nothing waits for it.
-            let _ = unsafe { PostMessageW(Some(HWND(host as *mut _)), WM_COMMANDS_CHECKED, WPARAM(0), LPARAM(0)) };
+        // Only `Ok(false)` is absence; an error says nothing (B1).
+        let answer: Vec<(EntryKey, Found)> = items.into_iter().map(|(k, path)| (k, Found::of(std::path::Path::new(&path).try_exists()))).collect();
+        #[cfg(feature = "desktop-tests")]
+        faults::hold();
+        if tx.send((ticket, answer)).is_err() {
+            return;
         }
+        #[cfg(feature = "desktop-tests")]
+        if faults::lose_wake() {
+            return;
+        }
+        for _ in 0..3 {
+            // SAFETY: a post to the page host, by value; it carries no pointer, so a window that is gone loses nothing.
+            if unsafe { PostMessageW(Some(HWND(host as *mut _)), WM_COMMANDS_CHECKED, WPARAM(0), LPARAM(0)) }.is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // The answer waits in the channel: the page's next refresh or click takes it (`drain`).
+        log("settings: the check before 全部移除 could not wake the page; its next refresh or click takes the answer");
     });
     if spawned.is_err() {
         log("settings: the check before 全部移除 could not start; nothing removed");
-        STATE.with(|st| st.borrow_mut().recheck = None);
-        p.say(super::general::text::NOT_SAVED);
+        STATE.with(|st| st.borrow_mut().bulk.abandon());
+        CHECKED.with(|c| *c.borrow_mut() = None);
+        p.say(text::CHECK_LOST);
     }
 }
 
-/// The check before 全部移除 answered. 01's session takes the answer (so 已失效 follows it); then the items are
-/// removed only if the failed ones are exactly those the confirm row named. Otherwise nothing is removed and the row
-/// asks again with the items failed now, or says that none is; keys are never put in place of the ones confirmed.
+/// The page's wake for the check's answer.
 pub fn rechecked() {
+    drain();
+}
+
+/// Takes the pending check's answer, if one has come, on this thread: at the wake, and at every refresh and click of
+/// the page, so a lost wake is made up at the next one and never blocks a retry (B3). An empty wake leaves a pending
+/// check alone; a check whose thread ended without an answer is abandoned and removes nothing.
+fn drain() {
     let Some(p) = page() else { return };
-    let answers: Vec<Checked> = CHECKED.with(|c| c.borrow().as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default());
-    for (ticket, answer) in answers {
-        let Some(keys) = STATE.with(|st| {
-            let mut st = st.borrow_mut();
-            match &st.recheck {
-                Some((t, _)) if *t == ticket => st.recheck.take().map(|(_, k)| k),
-                _ => None,
+    let got = CHECKED.with(|c| c.borrow().as_ref().map(|rx| rx.try_recv()));
+    let (ticket, answer) = match got {
+        None | Some(Err(mpsc::TryRecvError::Empty)) => return,
+        Some(Err(mpsc::TryRecvError::Disconnected)) => {
+            CHECKED.with(|c| *c.borrow_mut() = None);
+            if STATE.with(|st| st.borrow().bulk.pending()) {
+                STATE.with(|st| st.borrow_mut().bulk.abandon());
+                log("settings: the check before 全部移除 ended without an answer; nothing removed");
+                p.say(text::CHECK_LOST);
             }
-        }) else {
-            continue;
-        };
-        let failed: Vec<EntryKey> = answer.iter().filter(|(_, exists)| !exists).map(|(k, _)| k.clone()).collect();
-        apply(&p, CommandsEdit::Checked(answer), false);
-        let Some(p) = page() else { return };
-        if same_items(&keys, &failed) {
-            apply(&p, CommandsEdit::Remove(keys), false);
-        } else if failed.is_empty() {
-            p.say(text::NO_BROKEN);
-        } else {
-            p.say(text::BROKEN_CHANGED);
-            p.show_confirm(Some(Confirm::Broken(failed)));
+            return;
         }
+        Some(Ok(got)) => got,
+    };
+    let decision = STATE.with(|st| {
+        let mut st = st.borrow_mut();
+        let generation = st.generation;
+        st.bulk.answer(ticket, &answer, generation)
+    });
+    let Some(decision) = decision else { return };
+    // The pending check ended with this answer: its channel goes with it.
+    CHECKED.with(|c| *c.borrow_mut() = None);
+    log(&format!("settings: the check before 全部移除 answered: {}", decision_name(&decision)));
+    match decision {
+        // Removed here, on this thread, right after the decision: nothing ran in between (B1).
+        Decision::Remove(keys) => apply(&p, CommandsEdit::Remove(keys), false),
+        Decision::AskAgain { marks } => {
+            apply(&p, CommandsEdit::Checked(marks), false);
+            ask_again(text::BROKEN_CHANGED);
+        }
+        Decision::Unknown { marks, unknown } => {
+            if !marks.is_empty() {
+                apply(&p, CommandsEdit::Checked(marks), false);
+            }
+            if let Some(p) = page() {
+                p.say(&text::unknown_paths(unknown));
+            }
+        }
+        Decision::Stale => ask_again(text::BROKEN_CHANGED),
+    }
+}
+
+fn decision_name(d: &Decision) -> String {
+    match d {
+        Decision::Remove(k) => format!("remove {}", k.len()),
+        Decision::AskAgain { marks } => format!("ask again ({} checked)", marks.len()),
+        Decision::Unknown { unknown, .. } => format!("{unknown} could not be checked; nothing removed"),
+        Decision::Stale => "the user items changed since it started; nothing removed".to_string(),
+    }
+}
+
+/// Nothing was removed: the row asks again with the items failed now, at the generation now, or says none is.
+fn ask_again(line: &str) {
+    let Some(p) = page() else { return };
+    let (broken, generation) = STATE.with(|st| {
+        let st = st.borrow();
+        (commands::broken_items(&st.rows), st.generation)
+    });
+    if broken.is_empty() {
+        p.say(text::NO_BROKEN);
+    } else {
+        p.say(line);
+        p.show_confirm(Some(Confirm::Broken(broken, generation)));
+    }
+}
+
+/// Test builds only: faults the desktop tests set through the page's script, to force a slow check and a lost wake.
+#[cfg(feature = "desktop-tests")]
+mod faults {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static HOLD: AtomicBool = AtomicBool::new(false);
+    static LOSE_WAKE: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_hold(on: bool) {
+        HOLD.store(on, Ordering::SeqCst);
+    }
+
+    pub fn set_lose_wake() {
+        LOSE_WAKE.store(true, Ordering::SeqCst);
+    }
+
+    /// The check's thread waits here, after it has its answer, while a test holds it; at most 60 s.
+    pub fn hold() {
+        let mut waited = 0;
+        while HOLD.load(Ordering::SeqCst) && waited < 3000 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            waited += 1;
+        }
+    }
+
+    /// Whether this check's wake is to be lost (once).
+    pub fn lose_wake() -> bool {
+        LOSE_WAKE.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -1073,6 +1182,8 @@ pub fn test_lines(esc: impl Fn(&str) -> String) -> String {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(h, &mut r) };
         let (_, needed) = wrap(h, &texts[line as usize], r.right - r.left);
         out.push_str(&format!("commands_fits\t{name}\t{}\t{needed}\n", r.bottom - r.top));
+        // And the label's own text, as the control holds it, with the breaks the page put in.
+        out.push_str(&format!("commands_shown\t{name}\t{}\n", esc(&crate::dialogs::text_of(h))));
     }
     for (i, a) in aliases.iter().take(40).enumerate() {
         out.push_str(&format!("commands_alias\t{i}\t{}\n", esc(a)));
@@ -1106,7 +1217,7 @@ pub fn kept_line() -> String {
     let shown = page().is_some();
     let (rows, aliases, confirm, checking) = STATE.with(|st| {
         let st = st.borrow();
-        (st.rows.len(), st.aliases.len(), st.confirm.is_some(), st.recheck.is_some())
+        (st.rows.len(), st.aliases.len(), st.confirm.is_some(), st.bulk.pending())
     });
     let matcher = MATCHER.with(|m| m.borrow().is_some());
     let waiting = CHECKED.with(|c| c.borrow().is_some());
@@ -1171,6 +1282,10 @@ pub fn test_script(script: &str) -> bool {
                 }
             }
             "drop" => dropped.push(arg.to_string()),
+            // The check before 全部移除: held after it has its answer until released, or its wake lost once.
+            "hold_check" => faults::set_hold(true),
+            "release_check" => faults::set_hold(false),
+            "lose_wake" => faults::set_lose_wake(),
             "confirm" => {
                 if STATE.with(|st| st.borrow().confirm.is_none()) {
                     return false;
