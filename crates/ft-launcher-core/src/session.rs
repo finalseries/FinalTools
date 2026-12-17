@@ -1172,7 +1172,7 @@ impl Session {
                     }
                     self.steps += 1;
                     let shown = Confirm { action: n, choice: Choice::Cancel };
-                    self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query: None });
+                    self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query: None, from_menu: false });
                     out.push(Effect::Redraw);
                 } else {
                     // A tool opened while hidden takes its place from the press, as a summon there would.
