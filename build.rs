@@ -131,8 +131,12 @@ fn fixed_file_info(v: [u16; 4]) -> Vec<u8> {
 fn version_res(version: &str, parts: [u16; 4]) -> Vec<u8> {
     let table_key = format!("{LANGUAGE:04X}{CODE_PAGE:04X}");
     let strings = [
+        // No FileDescription: 02 names a copy's program by that string (`crates/ft-clip-win/src/source.rs`,
+        // `description`) and falls back to the file name, and "FinalTools" is its label for the launcher's own
+        // writes (REQ-209); with the string absent an ordinary copy made from the launcher's window keeps the
+        // file name as its source, as on main. Task Manager and Explorer show the file name where a description
+        // would be.
         string("CompanyName", COMPANY_NAME),
-        string("FileDescription", PRODUCT_NAME),
         string("FileVersion", version),
         string("InternalName", "finaltools"),
         string("LegalCopyright", &format!("Copyright {COMPANY_NAME}")),

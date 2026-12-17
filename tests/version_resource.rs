@@ -60,7 +60,10 @@ fn the_launcher_carries_the_version_cargo_toml_names() {
     assert_eq!(get("ProductBuildPart"), parts[2]);
     assert_eq!(get("ProductPrivatePart"), "0");
     assert_eq!(get("ProductName"), "FinalTools");
-    assert_eq!(get("FileDescription"), "FinalTools");
+    // FileDescription is left out on purpose: 02 names a copy's program by it (`crates/ft-clip-win/src/source.rs`,
+    // `description`), and "FinalTools" is its label for the launcher's own writes, so an ordinary copy made from
+    // the launcher's window would be recorded as FinalTools' own; PowerShell reports an absent string as empty.
+    assert_eq!(get("FileDescription"), "", "no FileDescription, so 02 falls back to the file name");
     assert_eq!(get("CompanyName"), "The FinalTools contributors");
     assert_eq!(get("OriginalFilename"), "finaltools.exe");
     assert_eq!(get("InternalName"), "finaltools");
