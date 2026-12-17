@@ -1400,6 +1400,42 @@ fn replace_settings(
     Ok(lines)
 }
 
+/// What a button of the 数据 page asks for (REQ-433 to REQ-435).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupAsk {
+    Export,
+    Import,
+    Restore,
+}
+
+/// A button of the 数据 page: the dialog for the file, the confirm step over `owner` (default 取消), then the flow. The
+/// answer is the line for the page and the notice; `None` when the user cancelled.
+#[allow(dead_code)] // WIP: the 数据 page calls it once PR 9's page wiring is in.
+pub fn backup_ui(ask: BackupAsk, owner: HWND, dpi: u32, font: windows::Win32::Graphics::Gdi::HFONT) -> Option<String> {
+    use ft_prefs_core::backup::text;
+    let dir = with(|a| a.store.dir().to_path_buf())?;
+    let confirm = |title: &'static str, ok: &'static str| move |q: &str| crate::dialogs::ask_confirm(owner, title, q, ok, dpi, font);
+    let r = match ask {
+        BackupAsk::Export => {
+            let path = crate::backup_dialogs::save_path(owner, &dir)?;
+            export_backup(&path, confirm("导出备份", text::EXPORT_ANYWAY))
+        }
+        BackupAsk::Import => {
+            let path = crate::backup_dialogs::open_path(owner, &dir)?;
+            import_backup(&path, confirm("导入备份", text::IMPORT_YES))
+        }
+        BackupAsk::Restore => restore_defaults(confirm("恢复默认设置", text::RESTORE_YES)),
+    };
+    let line = match r {
+        Ok(t) | Err(t) => t,
+    };
+    if line.is_empty() {
+        return None;
+    }
+    show_notice(&line);
+    Some(line)
+}
+
 /// A command's name in a notice: a named action's display text, an entry's name, else its key.
 fn command_name(key: &ft_launcher_core::catalog::EntryKey) -> String {
     if let Some(n) = key.named() {
@@ -1412,7 +1448,7 @@ fn command_name(key: &ft_launcher_core::catalog::EntryKey) -> String {
 #[cfg(feature = "desktop-tests")]
 fn test_backup(wp: usize) -> isize {
     let Some(dir) = with(|a| a.store.dir().to_path_buf()) else { return 0 };
-    let path = std::fs::read_to_string(dir.join("backup-path.txt")).map(|p| std::path::PathBuf::from(p.trim())).unwrap_or_else(|_| dir.join("backup.json"));
+    let path = std::fs::read_to_string(dir.join(crate::backup_dialogs::PATH_FILE)).map(|p| std::path::PathBuf::from(p.trim())).unwrap_or_else(|_| dir.join("backup.json"));
     let yes = |_: &str| true;
     let r = match wp {
         1 => export_backup(&path, |_| true),
