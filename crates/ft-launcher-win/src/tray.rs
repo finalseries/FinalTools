@@ -249,7 +249,7 @@ impl Tray {
             self.px = side;
         }
         if self.icon.is_invalid() || px != self.px {
-            if let Some(h) = tray_icon::draw(px, tray_icon::FILL, tray_icon::GLYPH) {
+            if let Some(h) = tray_icon::make(px) {
                 if self.icon_is_remake {
                     self.retired.push(self.icon);
                 }
