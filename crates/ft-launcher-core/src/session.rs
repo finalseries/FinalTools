@@ -309,6 +309,8 @@ pub enum Tool {
     ColorPicker,
     /// 04-preferences' settings window (its REQ-401 way 1).
     Settings,
+    /// 04-preferences' 加入不呼出名单: reads the origin window's program (D12) and adds it to the list.
+    NoSummon,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1661,6 +1663,7 @@ fn route(n: Named) -> Option<Route> {
         Named::WindowInfo => Some(Route::Tool(Tool::WindowInfo)),
         Named::ClipboardHistory => Some(Route::Tool(Tool::ClipboardHistory)),
         Named::ColorPicker => Some(Route::Tool(Tool::ColorPicker)),
+        Named::NoSummonAdd => Some(Route::Tool(Tool::NoSummon)),
         Named::Quit => Some(Route::Quit),
         Named::Settings => Some(Route::Tool(Tool::Settings)),
     }

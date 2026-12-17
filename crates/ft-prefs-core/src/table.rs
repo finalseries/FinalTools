@@ -13,6 +13,23 @@ pub enum Slot {
 
 impl Slot {
     pub const ALL: [Slot; 2] = [Slot::Summon, Slot::History];
+
+    /// Which rules can block it (PR 6): both summon a window, so full-screen do-not-disturb and the do-not-summon
+    /// list both do. PR 8's command hotkeys will be `Class::Command`.
+    pub fn class(self) -> Class {
+        match self {
+            Slot::Summon | Slot::History => Class::Summons,
+        }
+    }
+}
+
+/// Which rule can block a slot (REQ-420, REQ-422).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Summons a window of ours: the full-screen rule and the list both block it.
+    Summons,
+    /// Runs a command (PR 8): only the full-screen rule blocks it (REQ-422: 指令快捷键不受名单影响).
+    Command,
 }
 
 /// The id passed to RegisterHotKey: 0x0000 through 0xBFFF for an application, from a counter, never 0.
@@ -38,12 +55,18 @@ pub enum Why {
     Taken,
     /// Equal to what another slot has stored (REQ-416 ①).
     SameAs(Slot),
+    /// PR 6: refused when it was to be registered again after it was given to the foreground program. Any refusal
+    /// counts (B12, F11): another program taking it meanwhile (the owner's accepted gap 2) is the usual cause, not
+    /// the only one, so no text names a cause.
+    Lost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Registered(HotkeyId),
     Unavailable(Why),
+    /// PR 6: given to the foreground program (REQ-420, REQ-422); nothing is registered, nothing is wrong.
+    Yielded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +156,28 @@ pub enum Adopted {
     RefusedSameAs(Slot),
     /// After 退出: nothing is registered any more.
     Closed,
+}
+
+/// What one reconcile did (PR 6), for the log and the notices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    /// Released because the foreground blocks them now.
+    pub yielded: Vec<Slot>,
+    /// The release failed: the row stays registered, and the next reconcile tries again.
+    pub yield_failed: Vec<(Slot, RegisterError)>,
+    /// Registered again under a fresh id.
+    pub returned: Vec<Slot>,
+    /// Refused when registered again: now `Unavailable(Lost)`, one notice each.
+    pub lost: Vec<(Slot, RegisterError)>,
+    /// A `Lost` row held again at a change of foreground.
+    pub recovered: Vec<Slot>,
+}
+
+impl Reconciled {
+    /// Nothing was yielded, returned, lost or recovered, and no release failed.
+    pub fn is_empty(&self) -> bool {
+        self.yielded.is_empty() && self.yield_failed.is_empty() && self.returned.is_empty() && self.lost.is_empty() && self.recovered.is_empty()
+    }
 }
 
 /// An id whose release failed for the first time, and the error the system gave (S10).
@@ -329,7 +374,7 @@ impl HotkeyTable {
                 self.release(old, reg);
                 Some(old)
             }
-            Status::Unavailable(_) => None,
+            Status::Unavailable(_) | Status::Yielded => None,
         };
         *self.row_mut(slot) = Row { stored: new, status: Status::Registered(id) };
         let retried = self.retry_waiting(slot, reg);
@@ -358,7 +403,7 @@ impl HotkeyTable {
                 self.release(old, reg);
                 Some(old)
             }
-            Status::Unavailable(_) => None,
+            Status::Unavailable(_) | Status::Yielded => None,
         };
         *self.row_mut(slot) = Row { stored: hk, status: now };
         let retried = self.retry_waiting(slot, reg);
@@ -369,12 +414,59 @@ impl HotkeyTable {
     /// row is not waiting on the system.
     pub fn retry(&mut self, slot: Slot, reg: &mut impl Registrar) -> Option<Status> {
         let row = self.row(slot);
-        if self.closed || row.status != Status::Unavailable(Why::Taken) {
+        if self.closed || !matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost)) {
             return None;
         }
-        let held = self.try_hold(row.stored, reg);
+        let held = match self.register(row.stored, reg) {
+            Ok(id) => Status::Registered(id),
+            Err(_) => row.status,
+        };
         self.row_mut(slot).status = held;
         Some(held)
+    }
+
+    /// PR 6: each row as the foreground wants it now. `wants(slot)` false: a registered row is released
+    /// (`Yielded`); if the release fails it stays registered and the next reconcile tries again. `wants(slot)` true:
+    /// a yielded row is registered again under a fresh id, or becomes `Unavailable(Lost)`; a `Lost` row is tried
+    /// again only when `fresh_front`. Form, SameAs and Taken rows are left to PR 5's paths.
+    /// Ids set aside after a failed release (PR 5's change and adopt) are released again first: their combination is
+    /// no row's value any more, so no foreground wants it held (limit L6 while the release keeps failing).
+    pub fn reconcile(&mut self, wants: impl Fn(Slot) -> bool, fresh_front: bool, reg: &mut impl Registrar) -> Reconciled {
+        let mut done = Reconciled::default();
+        if self.closed {
+            return done;
+        }
+        self.release_aside(reg);
+        for slot in Slot::ALL {
+            let row = self.row(slot);
+            match (wants(slot), row.status) {
+                (false, Status::Registered(id)) => match reg.unregister(id) {
+                    Ok(()) => {
+                        self.row_mut(slot).status = Status::Yielded;
+                        done.yielded.push(slot);
+                    }
+                    Err(e) => done.yield_failed.push((slot, e)),
+                },
+                (true, Status::Yielded) => match self.register(row.stored, reg) {
+                    Ok(id) => {
+                        self.row_mut(slot).status = Status::Registered(id);
+                        done.returned.push(slot);
+                    }
+                    Err(e) => {
+                        self.row_mut(slot).status = Status::Unavailable(Why::Lost);
+                        done.lost.push((slot, e));
+                    }
+                },
+                (true, Status::Unavailable(Why::Lost)) if fresh_front => {
+                    if let Ok(id) = self.register(row.stored, reg) {
+                        self.row_mut(slot).status = Status::Registered(id);
+                        done.recovered.push(slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+        done
     }
 
     /// Quit: every id released (REQ-407), the ids kept aside again, and the table closed: nothing registers after
@@ -732,5 +824,248 @@ mod tests {
             let held: Vec<_> = Slot::ALL.iter().filter_map(|s| match t.row(*s).status { Status::Registered(id) => Some(id.0), _ => None }).collect();
             assert_eq!(held.len() + t.aside().len(), sys.ours.len(), "step {step}: the table and the system agree");
         }
+    }
+}
+
+/// PR 6's tests of the table (ported from the design's model, sketch v4 12.1; the model had a third slot for PR 8,
+/// the real table has two).
+#[cfg(test)]
+mod pr6_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Fake {
+        ours: BTreeMap<u16, Hotkey>,
+        others: Vec<Hotkey>,
+        stuck: u32,
+        /// Every RegisterHotKey attempt, failed ones included.
+        tries: Vec<Hotkey>,
+        /// Every UnregisterHotKey call, failed ones included.
+        releases: u32,
+    }
+
+    impl Registrar for Fake {
+        fn register(&mut self, id: HotkeyId, hk: Hotkey) -> Result<(), RegisterError> {
+            self.tries.push(hk);
+            if self.others.contains(&hk) || self.ours.values().any(|h| *h == hk) {
+                return Err(RegisterError { code: 1409 });
+            }
+            self.ours.insert(id.0, hk);
+            Ok(())
+        }
+        fn unregister(&mut self, id: HotkeyId) -> Result<(), RegisterError> {
+            self.releases += 1;
+            if self.stuck > 0 {
+                self.stuck -= 1;
+                return Err(RegisterError { code: 5 });
+            }
+            self.ours.remove(&id.0).map(|_| ()).ok_or(RegisterError { code: 1419 })
+        }
+    }
+
+    fn k(vk: u16) -> Hotkey {
+        Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: vk }
+    }
+
+    fn started() -> (HotkeyTable, Fake) {
+        let mut f = Fake::default();
+        let t = HotkeyTable::start(k(0x7C), k(0x7D), &mut f);
+        (t, f)
+    }
+
+    /// Sketch 12.1: PR 5's long walk with PR 6's operations added: reconciles under a random block with a fresh or a
+    /// repeated foreground, a rival that takes and lets go of a combination, a stuck release. PR 5's walk
+    /// (`a_long_walk_keeps_the_invariants`) stays as it is. After every step: no id is registered twice (the fake
+    /// refuses a second registration of a held combination), the two slots store different values, the table and the
+    /// system agree on what is held, a yielded row is not held, and a refused change leaves its row as it was.
+    #[test]
+    fn a_long_walk_with_reconcile_keeps_the_invariants() {
+        let (mut t, mut sys) = started();
+        let keys = [k(0x78), k(0x7A), k(0x7C), k(0x7D), k(0x7E), k(0x07)];
+        let index = |s: Slot| Slot::ALL.iter().position(|x| *x == s).unwrap_or(0) as u32;
+        let mut seed = 0x9E37_79B9u32;
+        // Yielded, returned, lost, recovered: each must come up in the walk.
+        let mut seen = [0u32; 4];
+        for step in 0..8000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let slot = Slot::ALL[(seed % 2) as usize];
+            let hk = keys[(seed / 2 % keys.len() as u32) as usize];
+            let before = t.row(slot);
+            match seed / 16 % 7 {
+                0 => {
+                    let _ = t.adopt(slot, hk, &mut sys);
+                }
+                1 => {
+                    let fail = seed / 128 % 3 == 0;
+                    let out = t.change(slot, hk, before.stored, &mut sys, |_| if fail { Err(SaveRefused::Refused) } else { Ok(()) });
+                    if let Outcome::Refused(_) = out {
+                        assert_eq!(t.row(slot), before, "step {step}: a refused change leaves its row");
+                    }
+                }
+                2 => {
+                    let _ = t.retry(slot, &mut sys);
+                }
+                3..=5 => {
+                    let block = seed / 128 % 4;
+                    let fresh = seed / 512 % 2 == 0;
+                    let r = t.reconcile(|s| block & (1 << index(s)) == 0, fresh, &mut sys);
+                    for s in &r.yielded {
+                        assert_eq!(t.row(*s).status, Status::Yielded, "step {step}");
+                    }
+                    for (s, _) in &r.lost {
+                        assert_eq!(t.row(*s).status, Status::Unavailable(Why::Lost), "step {step}");
+                    }
+                    for s in r.returned.iter().chain(&r.recovered) {
+                        assert!(matches!(t.row(*s).status, Status::Registered(_)), "step {step}");
+                    }
+                    seen[0] += r.yielded.len() as u32;
+                    seen[1] += r.returned.len() as u32;
+                    seen[2] += r.lost.len() as u32;
+                    seen[3] += r.recovered.len() as u32;
+                }
+                _ if seed / 64 % 5 == 0 => sys.stuck = 1,
+                _ => sys.others = if sys.others.is_empty() { vec![hk] } else { vec![] },
+            }
+            assert_ne!(t.row(Slot::Summon).stored, t.row(Slot::History).stored, "step {step}");
+            let held: Vec<u16> = Slot::ALL.iter().filter_map(|s| match t.row(*s).status { Status::Registered(id) => Some(id.0), _ => None }).collect();
+            assert_eq!(held.len() + t.aside().len(), sys.ours.len(), "step {step}: the table and the system agree");
+            for id in &held {
+                assert!(sys.ours.contains_key(id), "step {step}: a held row's id is registered");
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 0), "yielded, returned, lost and recovered all came up: {seen:?}");
+    }
+
+    #[test]
+    fn a_blocked_row_is_yielded_and_returns_under_a_fresh_id() {
+        let (mut t, mut f) = started();
+        let r = t.reconcile(|_| false, true, &mut f);
+        assert_eq!(r.yielded, [Slot::Summon, Slot::History]);
+        assert_eq!(t.row(Slot::Summon).status, Status::Yielded);
+        assert_eq!(t.pressed(1, k(0x7C)), Err(Dropped::Released(HotkeyId(1))), "an old WM_HOTKEY of a yielded row is dropped");
+        assert!(f.ours.is_empty(), "both rows released: nothing held");
+        let r = t.reconcile(|_| true, true, &mut f);
+        assert_eq!(r.returned, [Slot::Summon, Slot::History]);
+        assert_eq!(t.row(Slot::Summon).status, Status::Registered(HotkeyId(3)), "a fresh id, never the old one");
+    }
+
+    #[test]
+    fn a_release_that_fails_keeps_the_row_registered_and_is_tried_again() {
+        let (mut t, mut f) = started();
+        f.stuck = 1;
+        let r = t.reconcile(|_| false, true, &mut f);
+        assert_eq!(r.yield_failed, [(Slot::Summon, RegisterError { code: 5 })]);
+        assert_eq!(t.row(Slot::Summon).status, Status::Registered(HotkeyId(1)), "never recorded as released");
+        let r = t.reconcile(|_| false, false, &mut f);
+        assert_eq!(r.yielded, [Slot::Summon]);
+        assert!(f.ours.is_empty());
+    }
+
+    #[test]
+    fn a_combination_taken_while_yielded_is_lost_then_held_again_at_a_new_foreground() {
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        f.others.push(k(0x7C));
+        let r = t.reconcile(|_| true, true, &mut f);
+        assert_eq!(r.lost, [(Slot::Summon, RegisterError { code: 1409 })]);
+        assert_eq!(t.row(Slot::Summon).status, Status::Unavailable(Why::Lost));
+        f.others.clear();
+        assert!(t.reconcile(|_| true, false, &mut f).is_empty(), "the same foreground: not tried again");
+        assert_eq!(t.reconcile(|_| true, true, &mut f).recovered, [Slot::Summon]);
+        assert!(matches!(t.row(Slot::Summon).status, Status::Registered(_)));
+    }
+
+    #[test]
+    fn a_lost_row_is_tried_once_per_reconcile() {
+        // D3 of review round 2: no retry inside one reconcile (section 7: no loop).
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        f.others.push(k(0x7C));
+        t.reconcile(|_| true, true, &mut f);
+        assert_eq!(t.row(Slot::Summon).status, Status::Unavailable(Why::Lost));
+        f.tries.clear();
+        assert!(t.reconcile(|_| true, true, &mut f).recovered.is_empty(), "still held by the other program");
+        assert_eq!(f.tries.iter().filter(|h| **h == k(0x7C)).count(), 1, "one attempt at a fresh foreground: {:?}", f.tries);
+        f.tries.clear();
+        t.reconcile(|_| true, false, &mut f);
+        assert!(f.tries.is_empty(), "none at the same foreground");
+    }
+
+    #[test]
+    fn same_as_yielded() {
+        // Review round 2, finding 7: recording a yielded row's own combination while another row stores the same
+        // combination is refused as PR 5's SameAs; the row stays yielded and nothing is released.
+        let mut f = Fake::default();
+        let h = k(0x7C);
+        let mut t = HotkeyTable::start(h, h, &mut f);
+        let history = t.row(Slot::History);
+        t.reconcile(|s| s != Slot::Summon, true, &mut f);
+        assert_eq!(t.row(Slot::Summon).status, Status::Yielded);
+        let held = f.ours.clone();
+        let tries = f.tries.len();
+        let releases = f.releases;
+        assert_eq!(t.change(Slot::Summon, h, h, &mut f, |_| Ok(())), Outcome::Refused(Refusal::SameAs(Slot::History)));
+        // Mutant "same" of review round 3: not even a transient attempt is made.
+        assert_eq!((f.tries.len(), f.releases), (tries, releases), "a registrar call before the refusal");
+        assert_eq!(t.row(Slot::Summon).status, Status::Yielded, "the refused change leaves the row intact");
+        assert_eq!(t.row(Slot::History), history);
+        assert_eq!(f.ours, held, "nothing released, nothing registered");
+    }
+
+    #[test]
+    fn a_refused_change_leaves_a_yielded_row_yielded() {
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        f.others.push(k(0x80));
+        let before = t.row(Slot::Summon);
+        assert_eq!(t.change(Slot::Summon, k(0x80), k(0x7C), &mut f, |_| Ok(())), Outcome::Refused(Refusal::Taken(RegisterError { code: 1409 })));
+        assert_eq!(t.row(Slot::Summon), before);
+        assert_eq!(t.change(Slot::Summon, k(0x7D), k(0x7C), &mut f, |_| Ok(())), Outcome::Refused(Refusal::SameAs(Slot::History)), "a yielded row still owns its combination");
+    }
+
+    #[test]
+    fn a_change_or_a_hand_edit_of_a_yielded_row_releases_nothing() {
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        let out = t.change(Slot::Summon, k(0x81), k(0x7C), &mut f, |_| Ok(()));
+        assert!(matches!(out, Outcome::Changed { released: None, .. }), "{out:?}");
+        let out = t.adopt(Slot::History, k(0x82), &mut f);
+        assert!(matches!(out, Adopted::Held { released: None, .. }), "{out:?}");
+    }
+
+    #[test]
+    fn pr5_retry_tries_a_lost_row() {
+        // With nothing watched there is no evaluation at a new foreground: PR 5's retries are the way back.
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        f.others.push(k(0x7C));
+        t.reconcile(|_| true, true, &mut f);
+        assert_eq!(t.row(Slot::Summon).status, Status::Unavailable(Why::Lost));
+        f.others.clear();
+        assert!(matches!(t.retry(Slot::Summon, &mut f), Some(Status::Registered(_))));
+    }
+
+    #[test]
+    fn an_id_set_aside_is_released_at_the_next_reconcile() {
+        let (mut t, mut f) = started();
+        f.stuck = 1;
+        let _ = t.adopt(Slot::Summon, k(0x81), &mut f);
+        assert_eq!(t.aside(), [HotkeyId(1)]);
+        t.reconcile(|_| true, false, &mut f);
+        assert!(t.aside().is_empty());
+        assert!(!f.ours.values().any(|h| *h == k(0x7C)), "the old combination is free again");
+    }
+
+    #[test]
+    fn nothing_is_yielded_or_returned_after_close() {
+        let (mut t, mut f) = started();
+        t.reconcile(|s| s != Slot::Summon, true, &mut f);
+        t.release_all(&mut f);
+        assert!(f.ours.is_empty());
+        assert!(t.reconcile(|_| true, true, &mut f).is_empty());
+        assert!(f.ours.is_empty());
     }
 }

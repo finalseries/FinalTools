@@ -29,6 +29,12 @@
 //! releases. It alone of the modes is Per-Monitor v2 aware, so `x`, `y` and `size` are physical pixels; if that
 //! awareness cannot be set it exits with status 2 and an error on stderr.
 //!
+//! `ft-probe fullscreen <title>`: 04's PR 6 fixture, a full-screen program. A popup window over the primary monitor,
+//! Per-Monitor v2 aware, with its own class and window procedure. `WM_APP + 2` to it changes its shape: wParam 0 a
+//! framed window (not full screen), 1 full screen in place, 2 maximized and framed; `WM_APP + 1` gives the foreground as
+//! in every mode. With `FT_PROBE_LOG` set it logs its key-downs (`probe: key {vk}`), its activation changes (`probe:
+//! activate 0|1`), its focus changes (`probe: focus 0|1`) and each shape taken (`probe: shape {n}`).
+//!
 //! Any other arguments: stands in for a launched app. When `FT_PROBE_RECORD` names a file, it writes its start
 //! directory and arguments there first, then shows a window titled `ft-probe target` for 20 seconds. A copy named
 //! `ftchain.exe` (03's K-26 marker) writes no record; it leaves `ftchain.ran` beside itself instead, a file that stays
@@ -60,6 +66,9 @@ fn main() {
         let rgb = args.get(4).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0x1E90FF);
         let topmost = args.get(6).map(String::as_str) != Some("plain");
         swatch(&title, n(2, 600), n(3, 120), rgb, n(5, 160), topmost);
+    } else if mode == "fullscreen" {
+        let title = args.get(1).cloned().unwrap_or_else(|| "ft-probe fullscreen".into());
+        fullscreen(&title);
     } else if matches!(mode, "editor" | "raw" | "richedit") {
         let title = args.get(1).cloned().unwrap_or_else(|| format!("ft-probe {mode}"));
         let x = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(120);
@@ -188,6 +197,129 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+const FULL_CLASS: PCWSTR = w!("FtFull");
+const WM_PROBE_SHAPE: u32 = WM_APP + 2;
+
+/// 04's PR 6 fixture: a popup over the primary monitor, full screen from the start. Per-Monitor v2 aware, so the
+/// monitor's rectangle and the window's are the same physical pixels; if that awareness cannot be set it exits with
+/// status 2 and says why on stderr.
+fn fullscreen(title: &str) {
+    use ft_launcher_win::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    // SAFETY: a plain call, made once before this process creates any window.
+    if let Err(e) = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
+        eprintln!("ft-probe fullscreen: Per-Monitor v2 awareness could not be set: {e}");
+        std::process::exit(2);
+    }
+    // SAFETY: a window of this test process and its message loop.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(fullscreen_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut _),
+            lpszClassName: FULL_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let m = primary_monitor();
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            FULL_CLASS,
+            &HSTRING::from(title),
+            WS_POPUP | WS_VISIBLE,
+            m.left,
+            m.top,
+            m.right - m.left,
+            m.bottom - m.top,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .expect("full-screen window");
+        plog(&format!("probe: full {:#x}", hwnd.0 as usize));
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// The primary monitor's rectangle, in physical pixels.
+fn primary_monitor() -> ft_launcher_win::windows::Win32::Foundation::RECT {
+    use ft_launcher_win::windows::Win32::Foundation::{POINT, RECT};
+    use ft_launcher_win::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+    // SAFETY: plain queries; the structure outlives the call.
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            RECT { left: 0, top: 0, right: 1280, bottom: 720 }
+        }
+    }
+}
+
+/// Puts the full-screen fixture in shape `n`: 0 framed, 1 full screen in place, 2 maximized and framed.
+fn shape(hwnd: HWND, n: usize) {
+    // SAFETY: style and place changes of this process's own window.
+    unsafe {
+        let m = primary_monitor();
+        match n {
+            1 => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+                let _ = SetWindowPos(hwnd, None, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            2 => {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize);
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            _ => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize);
+                let (w, h) = ((m.right - m.left) / 2, (m.bottom - m.top) / 2);
+                let _ = SetWindowPos(hwnd, None, m.left + w / 4, m.top + h / 4, w, h, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+    plog(&format!("probe: shape {n}"));
+}
+
+unsafe extern "system" fn fullscreen_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => plog(&format!("probe: key {}", wp.0)),
+        WM_ACTIVATE => plog(&format!("probe: activate {}", u8::from(wp.0 & 0xFFFF != 0))),
+        WM_SETFOCUS => plog("probe: focus 1"),
+        WM_KILLFOCUS => plog("probe: focus 0"),
+        _ => {}
+    }
+    // SAFETY: messages of this process's own window.
+    unsafe {
+        match msg {
+            WM_PROBE_SHAPE => {
+                shape(hwnd, wp.0);
+                LRESULT(1)
+            }
+            WM_GIVE_FOREGROUND => LRESULT(SetForegroundWindow(HWND(wp.0 as *mut _)).0 as isize),
+            // F10 and Alt would open a system menu loop that holds the keys; a game takes them as keys.
+            WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR => LRESULT(0),
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
