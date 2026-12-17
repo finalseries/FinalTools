@@ -1400,6 +1400,14 @@ fn replace_settings(
     Ok(lines)
 }
 
+/// A command's name in a notice: a named action's display text, an entry's name, else its key.
+fn command_name(key: &ft_launcher_core::catalog::EntryKey) -> String {
+    if let Some(n) = key.named() {
+        return n.row().display.to_string();
+    }
+    with(|a| a.session.entries().get(key).map(|i| i.entry.name.display.to_string())).flatten().unwrap_or_else(|| key.as_str().to_string())
+}
+
 /// Test builds only: [`WM_TEST_BACKUP`].
 #[cfg(feature = "desktop-tests")]
 fn test_backup(wp: usize) -> isize {
@@ -1471,18 +1479,22 @@ fn restore_defaults(confirm: impl FnOnce(&str) -> bool) -> Result<String, String
     use ft_prefs_core::groups::Value;
     let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let r = backup::restore_defaults(&actions, &prefs, settings::hotkeys::default_of(HotkeySlot::Summon), settings::hotkeys::default_of(HotkeySlot::History));
-    // D11: command hotkeys are registered from PR 8 on; until then a clash is only named in the log.
-    let clashes = backup::clashes(&r);
-    if !clashes.is_empty() {
-        log(&format!("restore defaults: kept command hotkeys {clashes:?} equal the restored summon or history hotkey"));
-    }
+    // D11 (the owner's main plan): the restored summon and history hotkeys win in the table; a kept command hotkey
+    // equal to one stays in the list, unregistered and shown unavailable, and the notice names it.
+    let clashes: Vec<String> = ft_prefs_core::bindings::clashes(&r.prefs.command_hotkeys, r.launcher.hotkey, r.clipboard.hotkey)
+        .into_iter()
+        .filter_map(|c| {
+            let command = r.prefs.command_hotkeys.iter().nth(c.index)?;
+            Some(backup::text::restore_clash(c.index, &hotkey_text(command.hotkey), &command_name(command.target.key()), c.with))
+        })
+        .collect();
     if !confirm(backup::text::RESTORE_ASK) {
         return Err(String::new());
     }
     let values = vec![Value::Launcher(r.launcher), Value::Clipboard(r.clipboard), Value::Actions(r.actions), Value::Preferences(r.prefs)];
     let lines = replace_settings(values, None, Some(r.autostart), || {})?;
-    log("restore defaults: done");
-    Ok(format!("{}{lines}", backup::text::RESTORED))
+    log(&format!("restore defaults: done; {} command hotkeys clash", clashes.len()));
+    Ok(format!("{}{lines}{}", backup::text::RESTORED, clashes.concat()))
 }
 
 /// The hub of the 常规 page (04's PR 3, 8.2): one click, applied against the values the page showed, under the

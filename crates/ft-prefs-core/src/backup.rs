@@ -404,18 +404,6 @@ pub fn restore_defaults(now_actions: &ActionSettings, now_prefs: &Prefs, summon:
     }
 }
 
-/// D11's seam: the kept command hotkeys (by index) equal to the restored summon or history hotkey. Command hotkeys are
-/// registered from PR 8 on; until then the result is only logged.
-pub fn clashes(r: &Restored) -> Vec<usize> {
-    r.prefs
-        .command_hotkeys
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.hotkey == r.launcher.hotkey || c.hotkey == r.clipboard.hotkey)
-        .map(|(i, _)| i)
-        .collect()
-}
-
 /// How a replace's summon and history hotkeys reach the program. The apply path refuses a summon hotkey equal to the
 /// history hotkey in effect, and the other way round (02's REQ-249), so the order matters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,6 +464,16 @@ pub mod text {
     /// The summon and history hotkeys of a backup or of the defaults exchange the two in effect: both stay.
     pub fn swapped(summon_new: &str, history_new: &str) -> String {
         format!("呼出快捷键 {summon_new} 与剪贴板历史快捷键 {history_new} 正好与现在的互换，两者都没有更改，仍使用原来的快捷键。")
+    }
+
+    /// D11: a kept command hotkey equal to the restored summon or history hotkey (`bindings::clashes`). It stays in
+    /// the list, unregistered, and its row shows it unavailable; `index` counts from 0, `target` is its command's name.
+    pub fn restore_clash(index: usize, hotkey: &str, target: &str, with: crate::table::Slot) -> String {
+        let other = match with {
+            crate::table::Slot::Summon => "呼出快捷键",
+            crate::table::Slot::History => "剪贴板历史快捷键",
+        };
+        format!("第 {} 个指令快捷键 {hotkey}（{}）与恢复默认后的{other}相同，现在不可用；请在设置的「快捷键」页更换。", index + 1, short(target))
     }
 
     /// 开机启动 could not be changed by an import or a restore: the rest stands.
@@ -893,9 +891,15 @@ mod tests {
         let history = ClipSettings::HOTKEY;
         prefs.command_hotkeys = CommandHotkeys::new(vec![command(CTRL_ALT_X, "action|lock"), command(summon, "action|sleep"), command(history, "item|a"), command(CTRL_ALT_K, "item|b")]).unwrap();
         let r = restore_defaults(&ActionSettings::default(), &prefs, summon, history);
-        assert_eq!(clashes(&r), vec![1, 2]);
-        let none = restore_defaults(&ActionSettings::default(), &Prefs::default(), summon, history);
-        assert!(clashes(&none).is_empty());
+        // PR 8's check, over what the restore keeps: the clashing command hotkeys stay in the list.
+        let found = crate::bindings::clashes(&r.prefs.command_hotkeys, r.launcher.hotkey, r.clipboard.hotkey);
+        let at: Vec<(usize, crate::table::Slot)> = found.iter().map(|c| (c.index, c.with)).collect();
+        assert_eq!(at, vec![(1, crate::table::Slot::Summon), (2, crate::table::Slot::History)]);
+        assert_eq!(r.prefs.command_hotkeys.iter().count(), 4, "none is dropped");
+        assert_eq!(
+            text::restore_clash(1, "Alt+Space", "睡眠", crate::table::Slot::Summon),
+            "第 2 个指令快捷键 Alt+Space（睡眠）与恢复默认后的呼出快捷键相同，现在不可用；请在设置的「快捷键」页更换。"
+        );
     }
 
     #[test]
