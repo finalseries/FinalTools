@@ -1,6 +1,5 @@
 //! The brand PR: the icon group the root build script embeds in `finaltools.exe`, the side the system takes from it,
-//! the icons the running program gives the settings window's class (the tray shows the same small icon,
-//! `tray_icon::small`), and the logo at the left end of the input row. The group is compared byte for byte with the
+//! the icons the running program gives the settings window's class, and the logo at the left end of the input row. The group is compared byte for byte with the
 //! committed `assets/brand/app-icon.ico.b64`; the logo's pixels on screen with its pre-rendered picture.
 
 use ft_launcher_win::windows::core::{HSTRING, PCWSTR};
@@ -11,8 +10,10 @@ use ft_launcher_win::windows::Win32::Graphics::Gdi::{
 use ft_launcher_win::windows::Win32::System::LibraryLoader::{
     FindResourceW, LoadLibraryExW, LoadResource, LockResource, SizeofResource, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
 };
+use ft_launcher_win::windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetClassLongPtrW, GetIconInfo, LoadImageW, GCLP_HICON, GCLP_HICONSM, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
+    SM_CXICON, SM_CXSMICON,
 };
 
 use crate::kit::*;
@@ -168,8 +169,9 @@ fn each_side_loads_as_its_own_entry() {
     }
 }
 
-/// The running program gives the settings window's class the brand icons at the sides the system asks for: the
-/// small one (which the tray shows too) and the large one (Alt+Tab).
+/// The running program gives the settings window's class the brand icons at the sides the system asks for at the
+/// primary monitor's DPI: the large one (Alt+Tab) at `SM_CXICON` and the small one at `SM_CXSMICON`, each the brand
+/// icon of that side pixel for pixel. The tray's own image is not read here.
 #[test]
 fn the_settings_window_carries_the_brand_icons() {
     let _one = serial();
@@ -190,9 +192,13 @@ fn the_settings_window_carries_the_brand_icons() {
     // SAFETY: plain queries of a window of this test's launcher.
     let (big, small) = unsafe { (GetClassLongPtrW(hwnd, GCLP_HICON), GetClassLongPtrW(hwnd, GCLP_HICONSM)) };
     assert!(big != 0 && small != 0, "the class has both icons");
+    let primary = ft_launcher_win::monitors::enumerate().infos.iter().find(|m| m.primary).map_or(96, |m| m.dpi.0);
+    // SAFETY: plain queries.
+    let (large_side, small_side) = unsafe { (GetSystemMetricsForDpi(SM_CXICON, primary), GetSystemMetricsForDpi(SM_CXSMICON, primary)) };
     let exe = Exe::open();
-    for (what, handle) in [("large", big), ("small", small)] {
+    for (what, handle, asked) in [("large", big, large_side), ("small", small, small_side)] {
         let (side, got) = icon_pixels(HICON(handle as *mut _));
+        assert_eq!(side as i32, asked, "the class's {what} icon has the side the system asks for at DPI {primary}");
         let want = exe.icon(side);
         let (_, expected) = icon_pixels(want);
         // SAFETY: the icon this test loaded.
@@ -255,9 +261,58 @@ fn largest_difference(screen: &[u8], premultiplied: &[u8], bg: [u8; 3]) -> i32 {
         .unwrap_or(0)
 }
 
+/// Whether the screen's `n`-pixel box shows the pre-rendered picture of `side` pixels over `bg`. Same sides: every
+/// channel of every pixel within 3. Other sides (a scale between or beyond the five, drawn scaled): the corners are
+/// the background, and interior points where the picture is opaque and even (a 5-by-5 neighbourhood of the picture
+/// within 8 per channel) show that colour within 12; at least four such points.
+fn logo_on_screen(screen: &[u8], n: i32, picture: &[u8], side: u32, bg: [u8; 3]) -> Result<(), String> {
+    if side as i32 == n {
+        let worst = largest_difference(screen, picture, bg);
+        return if worst <= 3 { Ok(()) } else { Err(format!("one to one: largest channel difference {worst}")) };
+    }
+    let n = n as usize;
+    let s = side as usize;
+    let at = |buf: &[u8], w: usize, x: usize, y: usize| -> [i32; 4] {
+        let i = (y * w + x) * 4;
+        [i32::from(buf[i]), i32::from(buf[i + 1]), i32::from(buf[i + 2]), i32::from(buf[i + 3])]
+    };
+    for (x, y) in [(0, 0), (n - 1, 0), (0, n - 1), (n - 1, n - 1)] {
+        let p = at(screen, n, x, y);
+        if (0..3).any(|c| (p[c] - i32::from(bg[2 - c])).abs() > 3) {
+            return Err(format!("scaled {side} to {n}: corner ({x}, {y}) is {p:?}, not the background"));
+        }
+    }
+    let mut checked = 0;
+    for gy in 0..9 {
+        for gx in 0..9 {
+            let (x, y) = (n * (2 + gx) / 13, n * (2 + gy) / 13);
+            let (sx, sy) = ((2 * x + 1) * s / (2 * n), (2 * y + 1) * s / (2 * n));
+            if sx < 2 || sy < 2 || sx + 2 >= s || sy + 2 >= s {
+                continue;
+            }
+            let centre = at(picture, s, sx, sy);
+            let even = (sy - 2..=sy + 2).all(|j| {
+                (sx - 2..=sx + 2).all(|i| {
+                    let q = at(picture, s, i, j);
+                    q[3] == 255 && (0..3).all(|c| (q[c] - centre[c]).abs() <= 8)
+                })
+            });
+            if !even {
+                continue;
+            }
+            let got = at(screen, n, x, y);
+            if (0..3).any(|c| (got[c] - centre[c]).abs() > 12) {
+                return Err(format!("scaled {side} to {n}: ({x}, {y}) is {got:?}, the picture there {centre:?}"));
+            }
+            checked += 1;
+        }
+    }
+    if checked < 4 { Err(format!("scaled {side} to {n}: only {checked} even points")) } else { Ok(()) }
+}
+
 /// The logo at the left end of the input row, at this machine's scale (the only one this desk can show), in the
 /// light and the dark theme: the screen in its whole-pixel box is the pre-rendered picture over the theme's
-/// background, each channel within 3; the input box starts right of it by the logo's room, holds the keyboard focus
+/// background (`logo_on_screen`: exact at the five scales, sampled where the picture is drawn scaled); the input box starts right of it by the logo's room, holds the keyboard focus
 /// after the summon, and takes typed text; the logo's box answers a hit test as the rest of the row does (it is not
 /// a control); the logo is still there after the typing.
 #[test]
@@ -285,13 +340,13 @@ fn the_logo_is_drawn_left_of_the_input_box() {
         let (left, top, n) = logo::rect_px(Side::Left, win.right - win.left, dpi);
         println!("{theme}: dpi {dpi}, the logo's box {n} px at ({left}, {top})");
         let (picture, side) = logo::for_dpi(dpi);
-        assert_eq!(side as i32, n, "dpi {dpi}: an exact pre-rendered picture");
-        let mut worst = i32::MAX;
+        println!("{theme}: the picture used is {side} px ({})", if side as i32 == n { "one to one" } else { "scaled" });
+        let mut last = Ok(());
         let drawn = wait_until(WAIT, || {
-            worst = largest_difference(&screen_pixels(win.left + left, win.top + top, n, n), picture, bg);
-            worst <= 3
+            last = logo_on_screen(&screen_pixels(win.left + left, win.top + top, n, n), n, picture, side, bg);
+            last.is_ok()
         });
-        assert!(drawn, "{theme}: the logo is drawn in its box (largest channel difference {worst})\n{}", desk_report());
+        assert!(drawn, "{theme}: the logo is drawn in its box ({last:?})\n{}", desk_report());
         let edit = rect_of(l.edit());
         let d = Dpi(dpi);
         assert_eq!(edit.left - win.left, d.px(16) + logo::room_px(dpi), "{theme}: the input box starts after the logo's room");
@@ -313,8 +368,8 @@ fn the_logo_is_drawn_left_of_the_input_box() {
         // SAFETY: as above.
         unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(l.hwnd, None), &mut gui) }.expect("the thread's GUI state");
         assert_eq!(gui.hwndFocus, l.edit(), "{theme}: the focus stays in the input box");
-        let still = largest_difference(&screen_pixels(win.left + left, win.top + top, n, n), picture, bg);
-        assert!(still <= 3, "{theme}: the logo is still drawn after the typing ({still})");
+        let still = logo_on_screen(&screen_pixels(win.left + left, win.top + top, n, n), n, picture, side, bg);
+        assert!(still.is_ok(), "{theme}: the logo is still drawn after the typing ({still:?})");
         l.quit();
     }
 }

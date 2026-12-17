@@ -5304,8 +5304,22 @@ fn layout_edit(width: i32, dpi: u32) {
 /// The brand logo's end of the input row (the owner's choice, 2026-12-18): left of the input box and the chip.
 const LOGO_SIDE: crate::logo::Side = crate::logo::Side::Left;
 
-/// The logo's room on the left of the input box, and on its right, in pixels.
-fn logo_rooms(dpi: u32) -> (i32, i32) {
+/// The input box's narrowest width with the logo, in DIP: ten characters of the box's 20-DIP font. Where the logo's
+/// room would leave the box narrower (a work area narrower than the launcher, WIN-06), the logo is not drawn and
+/// takes no room, so the box is as wide as it was before the logo.
+const LOGO_MIN_EDIT_DIP: u32 = 10 * EDIT_FONT_DIP;
+
+/// Whether a window `width` pixels wide shows the logo: the input box keeps at least [`LOGO_MIN_EDIT_DIP`] with the
+/// logo's room taken. One decision for the input box, the chip and the drawing.
+fn logo_shown(width: i32, dpi: u32) -> bool {
+    width - 2 * px(dpi, EDIT_LEFT) - crate::logo::room_px(dpi) >= px(dpi, LOGO_MIN_EDIT_DIP)
+}
+
+/// The logo's room on the left of the input box, and on its right, in pixels; none when the logo is not shown.
+fn logo_rooms(width: i32, dpi: u32) -> (i32, i32) {
+    if !logo_shown(width, dpi) {
+        return (0, 0);
+    }
     let room = crate::logo::room_px(dpi);
     match LOGO_SIDE {
         crate::logo::Side::Left => (room, 0),
@@ -5315,7 +5329,7 @@ fn logo_rooms(dpi: u32) -> (i32, i32) {
 
 /// The input box's rectangle in the input row: the logo's room at its end, and `room` pixels on its left for the chip.
 fn edit_rect(width: i32, dpi: u32, room: i32) -> (i32, i32, i32, i32) {
-    let (lr, rr) = logo_rooms(dpi);
+    let (lr, rr) = logo_rooms(width, dpi);
     (px(dpi, EDIT_LEFT) + lr + room, px(dpi, EDIT_TOP), width - 2 * px(dpi, EDIT_LEFT) - lr - rr - room, px(dpi, EDIT_HEIGHT))
 }
 
@@ -5344,7 +5358,7 @@ struct ChipBox {
 fn chip_px(a: &App, label: Option<&str>, width: i32, dpi: u32) -> Option<ChipBox> {
     let label = label?;
     let scale = dpi as f32 / 96.0;
-    let (lr, rr) = logo_rooms(dpi);
+    let (lr, rr) = logo_rooms(width, dpi);
     let row_dip = (width - 2 * px(dpi, EDIT_LEFT) - lr - rr) as f32 / scale;
     let label_dip = a.renderer.as_ref().map_or(label.chars().count() as f32 * 12.0, |r| r.label_width(label));
     let room_dip = chip_room(label_dip, row_dip);
@@ -5493,17 +5507,19 @@ fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
 }
 
 fn scene(a: &App, dpi: u32) -> Scene {
-    let chip = {
+    let width = {
         let h = handles();
         let mut rc = RECT::default();
         // SAFETY: plain query on our window.
         unsafe {
             let _ = GetWindowRect(h.hwnd, &mut rc);
         }
-        chip_px(a, chip_label(a).as_deref(), rc.right - rc.left, dpi).map(|c| c.chip)
+        rc.right - rc.left
     };
+    let chip = chip_px(a, chip_label(a).as_deref(), width, dpi).map(|c| c.chip);
+    let logo = logo_shown(width, dpi).then_some(LOGO_SIDE);
     if let Some(c) = a.session.confirm() {
-        return Scene { palette: a.palette, dpi, lines: confirm_scene(c), chip, logo: Some(LOGO_SIDE) };
+        return Scene { palette: a.palette, dpi, lines: confirm_scene(c), chip, logo };
     }
     let one_line = a.session.attachment().is_some();
     let v = a.session.view();
@@ -5563,7 +5579,7 @@ fn scene(a: &App, dpi: u32) -> Scene {
             }
         });
     }
-    Scene { palette: a.palette, dpi, lines, chip, logo: Some(LOGO_SIDE) }
+    Scene { palette: a.palette, dpi, lines, chip, logo }
 }
 
 pub fn status_text(s: Status) -> String {
@@ -8355,6 +8371,26 @@ mod tests {
         assert!(!backspace_removes(0, true, true, false, false), "an input method composes");
         assert!(!backspace_removes(0, true, false, true, false), "Ctrl or Alt");
         assert!(!backspace_removes(0, true, false, false, true), "held");
+    }
+
+    /// The logo and its room go together, decided at one width: at the narrowest window that keeps the box
+    /// `LOGO_MIN_EDIT_DIP` wide with the room taken, the logo shows and the box is exactly that wide; one pixel
+    /// narrower, no logo and the box as it was before the logo. At 100 % and 150 %.
+    #[test]
+    fn the_logo_gives_way_below_the_narrowest_box() {
+        for dpi in [96, 144] {
+            let room = crate::logo::room_px(dpi);
+            let edge = 2 * px(dpi, EDIT_LEFT) + room + px(dpi, LOGO_MIN_EDIT_DIP);
+            assert!(logo_shown(edge, dpi), "dpi {dpi}: at the boundary");
+            assert_eq!(logo_rooms(edge, dpi), (room, 0));
+            assert_eq!(edit_rect(edge, dpi, 0), (px(dpi, EDIT_LEFT) + room, px(dpi, EDIT_TOP), px(dpi, LOGO_MIN_EDIT_DIP), px(dpi, EDIT_HEIGHT)));
+            let narrow = edge - 1;
+            assert!(!logo_shown(narrow, dpi), "dpi {dpi}: one pixel narrower");
+            assert_eq!(logo_rooms(narrow, dpi), (0, 0));
+            assert_eq!(edit_rect(narrow, dpi, 0), (px(dpi, EDIT_LEFT), px(dpi, EDIT_TOP), narrow - 2 * px(dpi, EDIT_LEFT), px(dpi, EDIT_HEIGHT)));
+            // The review's case: a 102-pixel work area at 144 DPI keeps the box as wide as before the logo.
+            assert_eq!(edit_rect(102, 144, 0).2, 102 - 2 * px(144, EDIT_LEFT));
+        }
     }
 
     /// REQ-329: the chip never takes more than half the input row, nor more than its widest; a label that leaves it
