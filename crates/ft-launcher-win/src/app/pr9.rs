@@ -3,12 +3,11 @@
 //! under the store's generation, as the 常规 page's ([`super::general_apply`]); anything that removes data is
 //! confirmed first in a dialog that defaults to 取消 (SAFE-404).
 //!
-//! It also holds two pieces of state: whether 详细日志 is on, which [`super::trace`] reads, and the clipboard hold
-//! ([`cliphold`]). Stored limits that would remove recorded items and reach the app by any path but the person's
-//! confirmed step (a reset at start, an outside edit, a save of another field) are held: the engine keeps what it
-//! ran on, raised where the file raises it, and the hold is kept in `clipboard-hold.json` so a restart holds too. It
-//! ends when the removal is confirmed (按当前设置整理历史, or an edit of a limit) or when the stored limits remove
-//! nothing.
+//! It also holds two pieces of state: whether 详细日志 is on, which [`super::trace`] reads, and the record of the
+//! limits the clipboard engine runs with ([`cliphold`]), kept in `clipboard-hold.json`. The engine starts on the
+//! recorded limits; stored limits that would remove recorded items and reach the app by any path but the person's
+//! confirmed step (a reset, an outside edit, an edit made while it was not running) are held until the removal is
+//! confirmed (按当前设置整理历史, or an edit of a limit) or the stored limits remove nothing.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -27,7 +26,7 @@ use ft_clip_core::settings::ClipSettings;
 use ft_prefs_core::actionfields::{self, ActionsEdit};
 use ft_clip_win::engine::Engine;
 use ft_prefs_core::clipfields::ClipEdit;
-use ft_prefs_core::cliphold::{self, Arrival, Host, Limits, NotDone, Outcome};
+use ft_prefs_core::cliphold::{self, Arrival, Host, Limits, NotDone, Outcome, Record};
 use ft_prefs_core::diagnostics::{self, readout, ClipCounts, Counts, Facts, Monitor, Os};
 use ft_prefs_core::groups::{Group, Holder, Value};
 use ft_prefs_core::notice::Report;
@@ -44,9 +43,10 @@ static VERBOSE: AtomicBool = AtomicBool::new(false);
 static TRACE_ALWAYS: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// The clipboard hold: the limits the engine runs on while stored ones that would remove items wait for the
-    /// person; a copy of `clipboard-hold.json`.
-    static KEPT: Cell<Option<Limits>> = const { Cell::new(None) };
+    /// The record of the limits the engine runs with, as this run last set it ([`cliphold::Record`]).
+    static RECORD: Cell<Record> = const { Cell::new(Record::UNKNOWN) };
+    /// Inside a change of the 剪贴板历史 page or PR 10's apply: arrivals are reconciled once, at its end.
+    static IN_CHANGE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The log's file names, in the data folder ([`ft_win_common::util::open_log`]'s).
@@ -64,6 +64,8 @@ pub(super) mod text {
     pub const UNKNOWN: &str = "剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。";
     pub const ENGINE_REFUSED: &str = "剪贴板历史没有接受这项更改，设置保持原样。";
     pub const BUSY: &str = "剪贴板历史一直在变化，这项更改没有进行，请稍后再试。";
+    pub const NOT_RECORDED: &str = "没能写入 clipboard-hold.json，这项更改没有进行，请稍后再试。";
+    pub const WAITING: &str = "新的设置已保存，但会移除历史的部分暂未生效：确认“按当前设置整理历史”后才会移除。";
     pub fn held(n: usize) -> String {
         format!("FinalTools：剪贴板历史的新设置会移除 {n} 条已有历史，暂未生效。到 设置 › 剪贴板历史 确认整理后才会移除。")
     }
@@ -110,57 +112,55 @@ pub(super) fn prefs_changed(verbose: bool) {
     more::refresh();
 }
 
-/// What a read of `clipboard-hold.json` gave: no file, its text, or a file that could not be read.
-fn read_kept(data_dir: &Path) -> Option<Result<String, ()>> {
-    match std::fs::read_to_string(data_dir.join(cliphold::FILE)) {
-        Ok(t) => Some(Ok(t)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => Some(Err(())),
-    }
+fn record_file(data_dir: &Path) -> PathBuf {
+    data_dir.join(cliphold::FILE)
 }
 
-/// At start, before the engine: the kept hold, and the cutoff's report. A clipboard group that runs its defaults
-/// because its file could not be used is held at what the engine last ran on if a hold says so, else at the range
-/// maxima; a hold file that cannot be read holds at the maxima ([`cliphold::kept`]).
+/// The record `clipboard-hold.json` holds; `None` when it is missing, cannot be read or is not a valid record.
+fn read_record(data_dir: &Path) -> Option<Record> {
+    cliphold::decode(std::fs::read_to_string(record_file(data_dir)).ok().as_deref())
+}
+
+/// At start, before the engine: the record of the limits it ran with. Not known (no file, unreadable, damaged): the
+/// range maxima (T2), written at the attachment's reconcile.
 pub(super) fn hold_from(data_dir: &Path, report: &[(Holder, Report)]) {
-    let mut kept = cliphold::kept(read_kept(data_dir));
+    let read = read_record(data_dir);
+    let r = read.unwrap_or(Record::UNKNOWN);
+    RECORD.with(|c| c.set(r));
     let reset = report.iter().any(|(h, r)| *h == Holder::Group(Group::Clipboard) && matches!(r, Report::Defaults(_)));
-    if reset && kept.is_none() {
-        kept = Some(Limits::MAX);
-        write_kept(data_dir, kept);
-    }
-    KEPT.with(|k| k.set(kept));
-    if let Some(k) = kept {
-        log(&format!(
-            "clipboard history: held at {} items, {} days, {} bytes of images until a removal is confirmed{}",
-            k.max_items,
-            k.retention_days,
-            k.image_total,
-            if reset { " (the settings were reset)" } else { "" }
-        ));
-    }
+    let l = r.applied;
+    log(&format!(
+        "clipboard history: starts on {} items, {} days, {} bytes of images ({}){}",
+        l.max_items,
+        l.retention_days,
+        l.image_total,
+        if read.is_some() { "as recorded" } else { "no record: the range maxima" },
+        if reset { "; the settings were reset" } else { "" }
+    ));
 }
 
+/// The limits the engine runs with: the engine's, or the record's while it is not attached.
+fn applied() -> Limits {
+    super::with(|a| a.history.engine.clone()).flatten().map_or_else(|| RECORD.with(|c| c.get()).applied, |e| Limits::of(&e.settings()))
+}
+
+/// Whether the stored clipboard settings are held: lower than the applied limits in some bound.
 pub(super) fn held() -> bool {
-    KEPT.with(|k| k.get()).is_some()
+    super::with(|a| a.clip).is_some_and(|c| cliphold::held(&c, applied()))
 }
 
-/// The settings the engine runs on for stored settings `c`: `c`, or `c` raised to the hold.
+/// The settings the engine starts on for stored settings `c`: `c` with the recorded limits (T1).
 pub(super) fn engine_view(c: ClipSettings) -> ClipSettings {
-    cliphold::view(c, KEPT.with(|k| k.get()))
+    cliphold::start(c, RECORD.with(|r| r.get()))
 }
 
-fn write_kept(data_dir: &Path, k: Option<Limits>) {
-    let file = data_dir.join(cliphold::FILE);
-    let r = match k {
-        Some(l) => ft_win_common::files::write_replace(&file, &cliphold::encode(l)),
-        None => match std::fs::remove_file(&file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        },
-    };
-    if let Err(e) = r {
-        log(&format!("clipboard history: {} not {} ({e})", cliphold::FILE, if k.is_some() { "written" } else { "removed" }));
+fn write_record(data_dir: &Path, r: Record) -> bool {
+    match ft_win_common::files::write_replace(&record_file(data_dir), &cliphold::encode(r)) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("clipboard history: {} not written ({e}); tried again at the next check", cliphold::FILE));
+            false
+        }
     }
 }
 
@@ -211,7 +211,8 @@ impl Host for App {
         let Some(r) = super::with(|a| a.store.save_unless_accepted_since(Value::Clipboard(s), generation)) else { return cliphold::Saved::Refused };
         match r {
             Ok(()) => {
-                // In force at once, as a hand edit's (the link brings the same value again later).
+                // The app takes it at once, as a hand edit's (the link brings the same value again later); the engine
+                // gets it from the change's reconcile, not from this arrival (IN_CHANGE).
                 super::history_settings_saved(s);
                 cliphold::Saved::Done
             }
@@ -227,19 +228,23 @@ impl Host for App {
         }
     }
 
-    fn kept(&self) -> Option<Limits> {
-        KEPT.with(|k| k.get())
+    fn record(&self) -> Record {
+        RECORD.with(|c| c.get())
     }
 
-    fn keep(&mut self, k: Option<Limits>) {
-        KEPT.with(|c| c.set(k));
-        if let Some(dir) = data_dir() {
-            write_kept(&dir, k);
+    fn written(&self) -> bool {
+        data_dir().is_some_and(|d| read_record(&d) == Some(RECORD.with(|c| c.get())))
+    }
+
+    fn store_record(&mut self, r: Record) -> bool {
+        let before = RECORD.with(|c| c.replace(r));
+        if before.told != r.told {
+            match r.told {
+                Some(l) => log(&format!("clipboard history: held, {} items, {} days, {} bytes of images stored", l.max_items, l.retention_days, l.image_total)),
+                None => log("clipboard history: nothing held"),
+            }
         }
-        match k {
-            Some(l) => log(&format!("clipboard history: held at {} items, {} days, {} bytes of images", l.max_items, l.retention_days, l.image_total)),
-            None => log("clipboard history: the hold ended"),
-        }
+        data_dir().is_some_and(|d| write_record(&d, r))
     }
 
     fn tell(&mut self, n: usize) {
@@ -247,32 +252,54 @@ impl Host for App {
     }
 }
 
-/// Stored clipboard settings reached the app (an outside edit, a save of the page or of the history hotkey): in force
-/// when they remove nothing, held otherwise (H2). The pages show the outcome.
-pub(super) fn arrive(c: ClipSettings) -> Arrival {
-    let r = cliphold::arrive(&mut App::now(), c);
-    if r == Arrival::Refused {
-        log("clipboard history: the engine refused the stored settings; it keeps what it runs on");
+/// T3 on `host` for the stored settings as they are, unless a change is under way (it reconciles at its end).
+fn reconcile_on(host: &mut App) -> Option<Arrival> {
+    if IN_CHANGE.with(|c| c.get()) {
+        return None;
     }
-    more::refresh();
-    r
+    let c = super::with(|a| a.clip)?;
+    let r = cliphold::reconcile(host, c, false);
+    match r {
+        Arrival::Refused => log("clipboard history: the engine refused the stored settings; it keeps what it runs on"),
+        Arrival::NotRecorded => log("clipboard history: a raise waits until the record can be written"),
+        _ => {}
+    }
+    Some(r)
 }
 
-/// The started engine, started on `started`, is being attached: the stored settings as they are now reach it, held
-/// as at any arrival. When they give what it started on, nothing is asked of it, as before this module.
-pub(super) fn attached(engine: &Arc<Engine>, started: ClipSettings) {
-    let Some(c) = super::with(|a| a.clip) else { return };
-    if engine_view(c) != started {
-        let _ = cliphold::arrive(&mut App { engine: Some(engine.clone()) }, c);
-    }
+fn reconcile() {
+    let _ = reconcile_on(&mut App::now());
+}
+
+/// Stored clipboard settings reached the app (an outside edit, a save of the history hotkey): reconciled (T3). The
+/// pages show the outcome.
+pub(super) fn arrive(_c: ClipSettings) {
+    reconcile();
+    more::refresh();
+}
+
+/// The started engine is being attached: reconciled at once, also when the stored settings give what it started on,
+/// so a record that differs is written and a hold shows (T3).
+pub(super) fn attached(engine: &Arc<Engine>, _started: ClipSettings) {
+    let _ = reconcile_on(&mut App { engine: Some(engine.clone()) });
     // 数据 and 剪贴板历史 read the engine once it is the history's, after this message (G2-10).
     crate::settings::post_more_refresh();
 }
 
+/// One change through [`cliphold::change`], with arrivals in between reconciled once at its end.
+fn change(edit: impl Fn(&ClipSettings) -> ClipSettings, base: ClipSettings, tidy: bool, host: &mut impl Host) -> Outcome {
+    IN_CHANGE.with(|c| c.set(true));
+    let out = cliphold::change(host, base, edit, tidy, None);
+    IN_CHANGE.with(|c| c.set(false));
+    out
+}
+
 /// What 04's PR 10 calls to apply clipboard settings the person agreed to elsewhere (an import, a restore of the
 /// defaults): `count` is the number of items its own confirm named. It goes through the engine's one step like a page
-/// edit, so a count that moved is not applied: [`Agreed::Recount`] gives the new one to ask again with. On
-/// [`Agreed::Applied`] the settings are saved and in force and no hold is left.
+/// edit: stored first, then applied through the engine's one step with `count`, then recorded in
+/// `clipboard-hold.json`. A count that moved is not applied and the earlier stored settings are put back:
+/// [`Agreed::Recount`] gives the new one to ask again with. On [`Agreed::Applied`] the settings are stored, in force
+/// and recorded, and nothing is held.
 #[allow(dead_code)] // PR 10's.
 pub(crate) fn apply_agreed(new: ClipSettings, count: usize) -> Agreed {
     struct NoAsk {
@@ -299,11 +326,14 @@ pub(crate) fn apply_agreed(new: ClipSettings, count: usize) -> Agreed {
         fn save(&mut self, s: ClipSettings, generation: u64) -> cliphold::Saved {
             self.app.save(s, generation)
         }
-        fn kept(&self) -> Option<Limits> {
-            self.app.kept()
+        fn record(&self) -> Record {
+            self.app.record()
         }
-        fn keep(&mut self, k: Option<Limits>) {
-            self.app.keep(k)
+        fn written(&self) -> bool {
+            self.app.written()
+        }
+        fn store_record(&mut self, r: Record) -> bool {
+            self.app.store_record(r)
         }
         fn tell(&mut self, n: usize) {
             self.app.tell(n)
@@ -311,13 +341,16 @@ pub(crate) fn apply_agreed(new: ClipSettings, count: usize) -> Agreed {
     }
     let Some(base) = super::with(|a| a.clip) else { return Agreed::NotDone(text::NOT_SAVED) };
     let mut host = NoAsk { app: App::now(), moved: None };
+    IN_CHANGE.with(|c| c.set(true));
     let out = cliphold::change(&mut host, base, |_| new, false, Some(count));
+    IN_CHANGE.with(|c| c.set(false));
     more::refresh();
     match out {
         Outcome::Applied(_) | Outcome::Same => Agreed::Applied,
         Outcome::Cancelled => host.moved.map_or(Agreed::NotDone(text::BUSY), Agreed::Recount),
         Outcome::Stale => Agreed::NotDone(text::FILE_CHANGED),
         Outcome::NotDone(why) => Agreed::NotDone(not_done_text(why)),
+        Outcome::Waiting => Agreed::NotDone(text::WAITING),
     }
 }
 
@@ -344,6 +377,7 @@ fn not_done_text(why: NotDone) -> &'static str {
         NotDone::Refused => text::ENGINE_REFUSED,
         NotDone::NotSaved => text::NOT_SAVED,
         NotDone::Busy => text::BUSY,
+        NotDone::NotRecorded => text::NOT_RECORDED,
     }
 }
 
@@ -424,17 +458,14 @@ fn save(group: Group, mut seen: u64, value: &Value, still: impl Fn(&super::App) 
 // 剪贴板历史
 
 fn clip_current() -> Option<ClipNow> {
-    // A hold whose count fell to zero (items deleted, the history cleared) ends here, as the page opens or refreshes.
-    if held() {
-        let c = super::with(|a| a.clip)?;
-        let _ = cliphold::arrive(&mut App::now(), c);
-    }
+    // T3 as the page opens or refreshes: a hold whose count fell to zero ends, a record not written is written.
+    reconcile();
     let stored = super::with(|a| a.clip)?;
     Some(ClipNow { stored, held: held() })
 }
 
 fn clip_apply(edit: ClipEdit, base: ClipSettings) -> Done<ClipNow> {
-    let out = cliphold::change(&mut App::now(), base, |s| edit.apply(s), edit == ClipEdit::Tidy, None);
+    let out = change(|s| edit.apply(s), base, edit == ClipEdit::Tidy, &mut App::now());
     let now = clip_current().unwrap_or(ClipNow { stored: base, held: held() });
     match out {
         Outcome::Applied(_) => Done::Applied(now),
@@ -445,6 +476,7 @@ fn clip_apply(edit: ClipEdit, base: ClipSettings) -> Done<ClipNow> {
             Done::Stale(now)
         }
         Outcome::NotDone(why) => Done::Refused { reason: not_done_text(why).to_string(), now },
+        Outcome::Waiting => Done::Refused { reason: text::WAITING.to_string(), now },
     }
 }
 
@@ -506,6 +538,8 @@ fn counts(clip: Option<ClipCounts>) -> Option<Counts> {
 }
 
 fn data_current() -> DataNow {
+    // T3 as the page opens or refreshes.
+    reconcile();
     let Some(dir) = data_dir() else { return DataNow::default() };
     let clip = clip_readouts();
     let c = counts(clip.map(|(k, _, _)| k)).unwrap_or_default();
@@ -569,10 +603,8 @@ fn clear(what: Clearing) -> (String, bool) {
             match engine.clear(Clear { kind: None, pinned_too }) {
                 Ok(n) => {
                     log(&format!("settings: clipboard history cleared ({n} items, pinned too: {pinned_too})"));
-                    // A hold with nothing left to remove ends.
-                    if let Some(c) = super::with(|a| a.clip).filter(|_| held()) {
-                        let _ = cliphold::arrive(&mut App::now(), c);
-                    }
+                    // T3 after a clear: a hold with nothing left to remove ends.
+                    reconcile();
                     (text::clipboard_done(n), true)
                 }
                 Err(r) => {
@@ -832,52 +864,33 @@ mod tests {
     }
 
     #[test]
-    fn with_no_reset_the_engine_runs_the_stored_settings_unchanged() {
-        let d = temp("normal");
+    fn with_no_record_the_engine_starts_on_the_maxima() {
+        // On 66e0966 a missing file read as no hold and the engine started on the stored limits.
+        let d = temp("none-record");
         let c = ClipSettings { max_items: 3, retention_days: 1, record: false, ..ClipSettings::default() };
-        for report in [vec![], vec![(Holder::UserData, Report::Defaults("userdata.json.bad".into()))]] {
+        for report in [vec![], vec![(Holder::Group(Group::Clipboard), Report::Defaults("clipboard.json.bad".into()))]] {
             hold_from(&d, &report);
-            assert!(!held());
-            assert_eq!(engine_view(c), c);
-            assert_eq!(engine_view(ClipSettings::default()), ClipSettings::default());
-            assert!(!d.join(cliphold::FILE).exists(), "nothing written");
+            assert_eq!(engine_view(c), Limits::MAX.on(c));
         }
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn the_hold_follows_a_reset_of_the_clipboard_group_only_and_is_kept() {
-        let d = temp("reset");
-        hold_from(&d, &[(Holder::Group(Group::Actions), Report::Defaults("actions.json.bad".into()))]);
-        assert!(!held());
-        hold_from(&d, &[(Holder::Group(Group::Clipboard), Report::Recovered("clipboard.json.bad".into()))]);
-        assert!(!held());
-        hold_from(&d, &[(Holder::Group(Group::Clipboard), Report::Defaults("clipboard.json.bad".into()))]);
-        assert!(held());
-        let c = ClipSettings::default();
-        assert_eq!(engine_view(c), Limits::MAX.on(c));
-        assert!(d.join(cliphold::FILE).exists(), "the hold is kept for a restart");
-        // The restart: no reset now, the kept hold still holds.
-        hold_from(&d, &[]);
-        assert_eq!(engine_view(c), Limits::MAX.on(c));
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_kept_hold_survives_a_restart_and_a_damaged_one_holds_at_the_maxima() {
-        let d = temp("kept");
-        let l = Limits { max_items: 2000, retention_days: 3650, image_total: 1 << 30 };
-        write_kept(&d, Some(l));
+    fn the_engine_starts_on_the_recorded_limits_and_a_damaged_record_on_the_maxima() {
+        let d = temp("record");
+        let r = Record { applied: Limits { max_items: 2000, retention_days: 3650, image_total: 1 << 30 }, told: None };
+        assert!(write_record(&d, r));
+        assert_eq!(read_record(&d), Some(r));
         hold_from(&d, &[]);
         let low = ClipSettings { retention_days: 90, ..ClipSettings::default() };
-        assert_eq!(engine_view(low).retention_days, 3650, "held at what the engine ran on");
-        std::fs::write(d.join(cliphold::FILE), "{damaged").unwrap();
-        hold_from(&d, &[]);
-        assert_eq!(engine_view(low), Limits::MAX.on(low), "a damaged hold file never lowers anything");
-        write_kept(&d, None);
-        assert!(!d.join(cliphold::FILE).exists(), "ending the hold removes the file");
-        hold_from(&d, &[]);
-        assert_eq!(engine_view(low), low);
+        assert_eq!(engine_view(low).retention_days, 3650, "an offline lowering starts on what the engine ran on");
+        let high = ClipSettings { retention_days: 3650, max_items: 2000, ..ClipSettings::default() };
+        assert_eq!(engine_view(high), high, "an unchanged start runs the stored settings (T5)");
+        for damaged in ["{damaged", r#"{"v":1,"held":{"max_items":5,"retention_days":5,"image_total":5}}"#] {
+            std::fs::write(record_file(&d), damaged).unwrap();
+            hold_from(&d, &[]);
+            assert_eq!(engine_view(low), Limits::MAX.on(low), "a damaged record never lowers anything");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

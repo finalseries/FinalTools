@@ -539,7 +539,7 @@ earlier page's row moves.
 | The pages | `settings/form.rs`, `settings/more.rs` | One column of labels, switches, lists, fields, buttons and a read-only text box, made and placed by `Form`. A page holds no value of its own: it shows what the app's `MoreHooks` give and sends each edit back against the values it showed. Typed text is committed on Enter, when the focus leaves (a posted commit), at a page switch and at a close; Esc puts the value in effect back. A refusal, a stale answer or a cancelled confirm at a switch or close keeps the window open with the reason showing. |
 | 02's fields | `ft-prefs-core/src/clipfields.rs` | 最大条数, 保留天数 and the four size limits, with 02's own ranges. A size takes an integer with an optional unit `B`, `KB`, `MB` or `GB` (1024-based; no unit is MB, full-width digits accepted) and shows exactly (`1 MB`, `512 KB`, `1000 B`). |
 | The dry run and the one step | `ft-clip-core/src/history.rs`, `ft-clip-win/src/engine.rs` | `History::would_remove` counts `removals` itself, so the count and what `set_settings` removes cannot differ; a property test over 300 generated histories checks it. `History::set_settings_if(settings, agreed, now, store)` applies only when that count, at the same `now`, is zero or `agreed`, and otherwise returns the count and changes nothing. `Engine::set_settings_if` runs it in one call on the engine thread, so no copy and no clock tick comes between count and removal. Both are additions; nothing existing changed. |
-| The hold | `ft-prefs-core/src/cliphold.rs`, `app/pr9.rs` | The decisions of section 8.3 over a `Host` trait, so tests can force any order of events; the app is the real host. |
+| The hold | `ft-prefs-core/src/cliphold.rs`, `app/pr9.rs` | The two records and the decisions of section 8.3 over a `Host` trait, so tests can force any order of events; the app is the real host. |
 | 03's fields | `ft-prefs-core/src/actionfields.rs` | 带入时限, one switch per built-in action but 设置, the engine list and the terminal. Every rule is 03's: `Engine::new` and `TerminalSetting::new` decide, and the page shows their reasons. |
 | The hub | `app/pr9.rs` | Each edit reads the store's generation, then drains the mailboxes, compares with the values the page showed, and saves under that generation. A clipboard edit that is stale is declined. 详细日志 and 03's edits are rebuilt once on the newer values, as `general_apply` does. |
 | Diagnostics | `ft-prefs-core/src/diagnostics.rs` | Built from numbers only: version, Windows version (the product version of `kernel32.dll`), each monitor's size and DPI, and counts. The type holds no string from user data. |
@@ -549,10 +549,10 @@ earlier page's row moves.
 
 - **Confirm before history goes (REQ-429, SAFE-404).** Every edit of 剪贴板历史 that changes a limit first asks the
   engine how many items it would remove. More than none opens a confirm that defaults to 取消 and names the count.
-  After the confirm, the stored settings and the count are read again. A changed file declines the edit (H4). A
-  changed count is asked again. The engine's one step then applies with the agreed count. The save comes after the
-  engine has taken the change, so 取消 at any question leaves everything as before. When the count cannot be had
-  (no engine, still starting), only a change that lowers nothing is made. Any other is refused, with
+  After the confirm, the stored settings are read again, and a changed file declines the edit (H4). The new limits are
+  then stored, and only after that applied through the engine's one step with the confirmed count (T4 in section
+  8.3). A count that moved is asked again; 取消 then, or a refusal, stores the earlier limits again. When the count
+  cannot be had (no engine, still starting), only a change that lowers nothing is made. Any other is refused, with
   剪贴板历史还在启动，请稍后再试。 or 剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。 (H3).
 - **Every other path holds (H2).** See section 8.3. 记录剪贴板历史 stays on after a reset, as REQ-408 and K-429 say.
 - **The default button of every confirm is 取消 (D1).** The prompt answers `DM_GETDEFID` with 取消: "If a default
@@ -588,67 +588,91 @@ earlier page's row moves.
 - A confirm that is cancelled while the window is closing, or while a page is switching, keeps the window open on the
   page with the value in effect.
 
-### 8.3 The clipboard hold (H1 to H4)
+### 8.3 The clipboard hold: two records
 
 What must hold is SAFE-404 for the three limits whose lowering removes recorded items (最大条数, 保留天数,
-图片总量上限): "在任何路径下都不会未经确认就执行".
+图片总量上限): "在任何路径下都不会未经确认就执行". The second fix round (pr9-fix2.md) rules it with two records that are
+never mixed:
 
-- **H1, one step with the agreed count.** The engine's limits go down only through `set_settings_if`. It applies when
-  the change removes nothing, or exactly the count the person confirmed. On another count (the clock moved, a copy
-  arrived) nothing is applied, and the person is asked again with the new count.
-- **H2, every other path holds.** Stored settings reach the app by other paths too: an edit of `clipboard.json` from
-  outside, a save of another field (记录, 默认取用动作, the history hotkey) that rewrites the file, a reset at start, or
-  a restart. Each goes through `cliphold::arrive`:
-  1. It first tries `set_settings_if(stored, 0)`. When that applies, nothing would be removed and any hold ends.
-  2. Otherwise the hold is the limits the engine ran on, raised where the file raises them. It is written to
-     `clipboard-hold.json` before the engine is touched.
-  3. Then the engine moves to the stored settings with those limits, a step that removes nothing.
-  4. The person is told by a notice and on the page (the line and 按当前设置整理历史…). The file keeps its values.
+- **Asked**: the limits in `clipboard.json`, 02's file: what the person or an outside edit asks for.
+- **Applied**: the limits the engine runs with. 04 keeps them in `clipboard-hold.json` in the data folder, outside
+  02's file and outside any backup (REQ-433, the owner's approval), and writes the file whenever they change:
+  `{"v":2,"applied":{...},"told":...}`. `told` is the asked limits the person was told are held, so a restart does
+  not tell them again.
 
-  A hold ends only by H1's step (the trim or an edit of a limit, confirmed) or when the stored limits remove nothing.
-  The app rechecks that at each arrival, when the 剪贴板历史 page opens or refreshes, and after the history is
-  cleared from 数据. A cancel changes nothing.
-- **H3, unknown or refused means unchanged.** A refusal from the engine leaves the hold and the values as they were, and
-  the page says so. Success shows only after the engine took the change. When the store refuses the save, or a newer
-  value was accepted first, the engine is put back on what the stored settings give, through `arrive`.
-- **H4, a save never undoes a newer accepted value.** The generation is read before the mailboxes are drained, and the
-  save is made under it.
+A hold is not a third thing. It is "asked is lower than applied in some bound" (`cliphold::held`), and the page shows
+it with 按当前设置整理历史….
 
-**Where the hold is kept.** In `clipboard-hold.json` in the data folder, 04's own file: `{"v":1,"held":{...}}`, the
-three limits the engine runs on. It is not a settings file and not part of a backup (REQ-433). Module 02's file and
-decoder are unchanged. It is written with `ft_win_common::files::write_replace`, and removed when the hold ends.
+**Properties.** They keep H1 to H4 and close the holes the re-check found (A, C, D).
 
-**Reading it at start** (`cliphold::kept`):
+- **T1. Applied goes down only through `set_settings_if`**, with count 0 or the count the person just confirmed. The
+  engine starts on the recorded applied limits (`cliphold::start`), never lower. A raise is recorded before the engine
+  runs on it and a lowering after, so the file never holds less than the engine ran on, and a restart after any
+  failed write starts at or above what ran before. If a raise cannot be recorded, the engine is not raised, and the
+  next reconcile tries again.
+- **T2. Unknown applied is the range maxima.** A missing, unreadable, damaged, other-format or out-of-range file starts
+  the engine on the maxima, and the attachment's reconcile works from there. With no stored history that reconcile
+  applies the asked limits at once, since they remove nothing. This withdraws "a missing hold file reads as no hold":
+  the first start after an update with items past the asked limits shows a hold once, instead of expiring them.
+- **T3. Reconcile** (`cliphold::reconcile`). Asked equal to what the engine runs on: only the record is checked, and
+  written if it differs from the file (the file is read again each time, so one deleted or changed by hand is
+  written again). Asked removing nothing: applied through the zero-count step and recorded. Otherwise held: the
+  engine keeps its limits, raised where asked raises them, with every other value asked's, and the person is told by
+  a notice unless already told of these limits. It runs at every engine attachment (also when the stored settings
+  give what it started on), whenever settings arrive, whenever the 剪贴板历史 or 数据 page is shown or refreshed,
+  after 整理, and after a clear.
+- **T4. No item is removed for limits that are not stored.** A change of the limits (`cliphold::change`) is asked
+  first, then stored, then applied with the confirmed count. A refused, stale or failed save stops before anything is
+  lowered. A count that moved after the save is a valid hold, and the person is asked again. 取消 then, a refusal or
+  too many moves store the earlier limits again. If that save fails as well, the new limits stay stored and held
+  (设置 says they wait for 整理). A raise whose record cannot be written, followed by a failed put-back, leaves the
+  raise stored and not yet in force; it removes nothing, and the next reconcile applies it.
+- **T5. A verified unchanged start expires as 02 always did.** Asked equal to the recorded applied limits: the engine
+  starts on them and ordinary expiry by age and count runs, with no question and no notice.
 
-- No file is the normal start. Nothing is pending, and the stored settings pass through unchanged. That is the start
-  as it was before this module: items due by the stored settings go by 02's own rule.
-- A file that is there but cannot be read, is damaged, has another format or holds a value out of range never lowers
-  anything. What the engine last ran on is not known, so it holds at the range maxima.
-- A reset of the clipboard group at start holds at what the file says, else at the maxima.
+H3 (unknown or refused means unchanged) and H4 (the generation is read before the mailboxes are drained and the save
+is made under it) stand as before. Arrivals during a change (the change's own save, an outside edit under the
+question) are reconciled once, at the change's end.
 
-The engine starts on `cliphold::view(stored, kept)`.
+**Known limit.** Between two reconciles, a change of the history alone does not end a hold. With 10 lowered to 3
+from outside and four items, deleting one in the history window and copying again leaves four under 10 until the next
+reconcile. The hold only ever keeps more items, never fewer. Ending it at once would need a line in the sealed
+history notification in `app.rs`, which is not approved. `cliphold::tests::known_limit_a_history_change_alone_does_not_end_a_hold_until_the_next_reconcile`
+shows it.
 
-**PR 10.** An import or a restore of the defaults that changes clipboard settings calls:
+**PR 10.** An import or a restore of the defaults that changes clipboard settings:
 
-1. `pr9::removal_count(new)`, for the count its own confirm names.
-2. After that confirm, `pr9::apply_agreed(new, count)`, instead of saving `clipboard.json` itself. It goes through the
-   same one step, saves, and leaves no hold file on `Agreed::Applied`. `Agreed::Recount(n)` means the count moved, so
-   ask again with `n`. `Agreed::NotDone(text)` says why nothing changed.
+1. calls `pr9::removal_count(new)` for the count its own confirm names;
+2. after that confirm, calls `pr9::apply_agreed(new, count)`, which stores `clipboard.json`, applies through the one
+   step and records the applied limits. `Agreed::Recount(n)`: the count moved and nothing changed, so ask again with
+   `n`. `Agreed::NotDone(text)` says why nothing changed;
+3. never writes `clipboard.json` or `clipboard-hold.json` itself, and never imports, restores or backs up
+   `clipboard-hold.json`.
 
-A clipboard group saved any other way arrives as an outside edit and is held if it would remove items.
+A clipboard group written any other way arrives as an outside edit, and is held if it would remove items.
 
-**Tests.** The decisions over a fake host (`cliphold::tests`) cover:
+**Tests.** `cliphold::tests` holds the model: an engine of aged items, the store with refusals and staleness, the
+record on disk with failed writes, deletion and damage, engine refusals, restarts, and the person's answers.
 
-- cancel;
-- a 记录 save while held, then a restart;
-- outside edits to 3650 and then 90;
-- an edit arriving under the question;
-- a copy during a 10 to 3 question;
-- no engine;
-- a refused removal;
-- the stale save;
-- the hold file going on a confirmed trim, on limits that go back, and on a count that fell to zero;
-- damaged, unreadable and missing hold files.
+- 3,000 random schedules of 60 steps, with faults at every step, assert after every step:
+  - the file never holds less than the engine runs on;
+  - a restart never starts lower than the engine ran on before;
+  - every lowering has its limits stored, and every removal was confirmed or counted zero;
+  - after a fault-free reconcile, T3;
+  - after a failed change, either nothing changed or a hold, apart from the raise-only case above.
+- Three deliberate faults are caught by the schedules: the engine started on the stored limits, a lowering before the
+  save, and a raise not recorded first.
+- Named tests cover:
+  - the offline edit of `clipboard.json`;
+  - the record deleted after a cancel;
+  - a failed record write, then a restart;
+  - an outside lowering with no engine, then a restart;
+  - the stale and the refused save with five 400-day items;
+  - the offline raise back;
+  - T5;
+  - the hold ending on a confirmed trim, on limits that go back, and on a count that fell to zero;
+  - the known limit.
 
 `ft-clip-core/tests/dry_run.rs` covers the one-day boundary and a copy during the question on the real `History`.
-The desktop tests cover the same paths through the window, a restart included.
+The desktop tests cover the same paths through the window, with restarts: the offline edit, the record deleted after
+a cancel, the offline raise back, and an outside edit with no engine.
