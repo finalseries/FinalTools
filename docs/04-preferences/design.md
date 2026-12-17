@@ -573,12 +573,36 @@ PR 10 adds 导出备份…, 导入备份… and 恢复默认设置… on the 数
 | Part | Where | What |
 | --- | --- | --- |
 | The backup | `ft-prefs-core/src/backup.rs` | Pure. One JSON file: `format` `finaltools-backup`, `v` 1, the four group files' objects as the store writes them, the startup entry as a flag, and the command data (user items, aliases, pinned). No clipboard history, usage history, recents or window position (D3). `decode` reads a file of at most 4 MiB, runs each group's own decoder and then `check`, which refuses the whole file on the first rule it breaks and names the item: a hotkey of a bad form, two equal global hotkeys, a custom command missing when it is chosen, a blank or repeated user item, an alias PR 7's rule refuses, a repeated or content-action pin. Import never loosens a rule: every value goes through the rule a hand edit goes through. Export runs the same `check` first and warns when the file would be refused. |
-| The journal | `ft-prefs-core/src/journal.rs`, `ft-launcher-win/src/backup_disk.rs` | All or nothing across files (SAFE-405). Each new file is written as `<name>.import-tmp` and forced to disk; then `import.pending` names them (written as `.tmp` and renamed, the commit point); then each temporary file replaces its file (`MoveFileExW` with `MOVEFILE_WRITE_THROUGH`), the startup entry is set, and the manifest is removed. A stop before the commit point leaves every old file; a stop after it is finished at the next start (`Store::open`, before the writer runs), the startup entry once the app's seam exists (`Store::finish_import`). |
-| The store | `ft-launcher-win/src/storage.rs` (`Store::replace`) | Under the files lock: each value through the save boundary, a group file that cannot be read set aside as today (the notice names it), the journal run, then each group accepted as if read anew, with queued saves dropped and the value delivered through its link, as a hand edit's is. |
+| The journal | `ft-prefs-core/src/journal.rs`, `ft-launcher-win/src/backup_disk.rs` | All or nothing across files (SAFE-405), by the five properties below. A run: nothing of a journal's in the way; `import.staging` names the temporary files the run will create (created exclusively, forced to disk); each new file as `<name>.import-tmp`, created exclusively and forced; `import.pending` written as `.tmp` and renamed (the commit point); then each file moved to its keep name if the manifest says so, each temporary file renamed over its file (`MoveFileExW` with `MOVEFILE_WRITE_THROUGH`), the startup entry set, the manifest removed once it is. |
+| The store | `ft-launcher-win/src/storage.rs` (`Store::replace`) | Under the files lock: the generations the caller took its values at (a group accepted since refuses), each value through the save boundary, a group file that could not be used or read given a keep name for the journal to move after the commit, the journal run, then each group accepted as if read anew, with queued saves dropped and the value delivered through its link, as a hand edit's is. The journal is looked at once, before the first load, save or replacement. |
 | The session | `ft-launcher-core/src/session.rs` (`Command::ReplaceCommandData`, owner approved) | Replaces the user items, aliases and pinned list whole; recents and usage history stay, a dropped item's too, so an item imported back finds its history again. |
 | The hub | `app.rs` (`export_backup`, `import_backup`, `restore_defaults`, `backup_ui`) | Confirm, then replace. The session takes its command data inside the commit, before the mailboxes are drained, so its next save cannot write the old data back. |
 
-### 10.1 Choices and their reasons
+### 10.1 What the journal must hold
+
+- **J1, all old or all new.** After a stop at any point of an import or a restore, and after the next start, the group
+  files (and `userdata.json` for an import) are all the old ones or all the new ones. Before the commit no original
+  file is moved, renamed or changed: a file kept aside is moved by a step the manifest records, after the commit. A
+  failure before the commit leaves the folder as it was, and the notice says nothing changed.
+- **J2, committed means finished first.** A committed manifest is rolled forward at the store's first load, before
+  any group is loaded, before the session and the hotkeys are built, and before any save. If a rename keeps failing,
+  the journal stays and no group file is written in this run: in the run that made the import, the notice says the
+  files were only partly replaced and that nothing is saved until the next start; at a start that cannot finish it,
+  every group runs its defaults and the start notice says the import is not finished and will be at the next start.
+- **J3, one owner.** `Store::open` changes nothing in the folder; recovery and clean-up run at the first load, which
+  only the process that owns the folder makes. A second start hands over without touching it.
+- **J4, only its own files.** Recovery and clean-up act only on the four group files, `userdata.json`, their
+  temporary and keep names, the manifest and the staging record. A manifest or staging record naming anything else,
+  an absolute or parent path, a name twice, or of a form this build does not know, is refused, logged and left in
+  place; nothing is deleted on its account, and no import runs while it is there. A temporary file is removed only
+  when a staging record names it; one that exists already makes the run refuse before it creates anything.
+- **J5, the startup entry.** It cannot be atomic with the files. The committed intent, with the entry's state at the
+  commit, stays in the manifest until the entry is set: a refused write is tried again at the next start, and the
+  notice says once that the startup setting could not be changed yet. The user's own change of 开机启动 drops the
+  intent at once, and the next start also drops it when the entry is no longer in its state at the commit, so an old
+  choice is never replayed over a newer one. An export when the entry cannot be read is refused with its reason.
+
+### 10.2 Choices and their reasons
 
 - **REQ-435 and the clipboard history.** Backup, import and restore defaults never clear or overwrite the clipboard
   history itself. When a restore or an import makes the history limit smaller, the entries beyond the new limit are
@@ -589,5 +613,11 @@ PR 10 adds 导出备份…, 导入备份… and 恢复默认设置… on the 数
 - **The order of the two global hotkeys.** When both change, the one whose new value the other holds now goes
   second. When the new values are exactly the current ones swapped, neither changes and the notice names both: a
   swap would need a moment with one of them free, and REQ-416 allows none.
-- **The startup entry.** It is set after every file is in place and is not rolled back when it fails; the notice says
-  so and the rest stays in effect.
+- **The startup entry, in a person's words.** If Windows refuses to change 开机启动 during an import or a restore,
+  every other setting is already in effect; FinalTools says so, tries again at its next start, and stops trying as
+  soon as the user changes 开机启动 themselves.
+- **The data folder is made absolute at start** (owner approved), so the Open dialog, which may change the current
+  directory ("This flag is ineffective for GetOpenFileName", OPENFILENAMEW on `OFN_NOCHANGEDIR`), cannot move where
+  the files are read and written.
+- **Export** writes through a temporary file of its own beside the chosen one, created exclusively, and refuses a
+  destination in the data folder and a file larger than import takes.
