@@ -82,6 +82,15 @@ use crate::render::{Chip, Marked, Renderer, Scene, SceneLine, CHIP_PAD, FONT, IC
 use crate::sources::SourceDirs;
 
 mod pr9;
+/// PR B: the update (the owner's decisions of 2026-12-18), its clock, threads and the pages' hooks.
+mod update;
+pub use update::UpdateOptions;
+#[cfg(feature = "desktop-tests")]
+pub use update::TEST_FILE as UPDATE_TEST_FILE;
+/// PR B: the update crates, reachable from the program's tests through this library (the root manifest names no
+/// other crate; decision 17 approved the dependency here).
+pub use ft_update_core as update_core;
+pub use ft_update_win as update_win;
 use crate::storage::{Flusher, Start, Store};
 use crate::theme::{self, Palette};
 use crate::util::{flush_log, guarded, log, open_log, Apartment};
@@ -200,6 +209,9 @@ pub struct Options {
     /// `--data-dir` was given on the command line. A test build refuses to run without it, so no test build ever
     /// touches the real data folder.
     pub data_dir_given: bool,
+    /// PR B: the update's options, handed over by the program's binary: its version and whether 03's gate found a
+    /// development build; a test build adds its server, key and clock.
+    pub update: UpdateOptions,
     /// Test builds only: detach the input method from the input boxes, so injected letters are not composed.
     #[cfg(feature = "desktop-tests")]
     pub detach_input_method: bool,
@@ -222,6 +234,7 @@ impl Options {
             startup: None,
             autostart: false,
             data_dir_given: false,
+            update: UpdateOptions::default(),
             #[cfg(feature = "desktop-tests")]
             detach_input_method: false,
             #[cfg(feature = "desktop-tests")]
@@ -755,6 +768,9 @@ pub fn run(opts: Options) -> i32 {
         detach_input_method: detach,
     });
     pr9::install();
+    // PR B: the update's switches on 常规 and its clock; its buttons on 关于 went in with PR 9's hooks.
+    settings::general::install_update(settings::general::UpdateHooks { current: update::switches_current, apply: update::switches_apply });
+    update::start(opts.update.clone(), &opts.data_dir, opts.data_dir_given, h.hwnd);
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     // PR 6: after the start notices, as PR 5 registered; then the first evaluation places the hooks.
@@ -945,6 +961,8 @@ fn drain_mailboxes() {
 }
 
 fn drain_mailboxes_held() {
+    // PR B: a check or download whose post failed arrives here.
+    update::drain();
     let Some((outcomes, acted, settings, clip, actions, prefs, kept)) = with(|a| {
         (a.launched.drain(), a.acted.drain(), a.settings_link.take(), a.clip_link.take(), a.actions_link.take(), a.prefs_link.take(), a.store.take_kept())
     }) else {
@@ -6319,6 +6337,15 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             write_test_state();
             Some(LRESULT(0))
         }
+        // PR B: the update's clock, and a check or download that came back.
+        WM_TIMER if wp.0 == update::UPDATE_TIMER => {
+            update::tick();
+            Some(LRESULT(0))
+        }
+        update::WM_UPDATE => {
+            update::drain();
+            Some(LRESULT(0))
+        }
         // D10: Alt+F4 or a close asked of the input window as a window acts as Esc on the shown mode; the program ends
         // through 退出 and `WM_CLOSE` alone.
         WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
@@ -6705,7 +6732,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             } else {
                 String::new()
             };
-            let done = settings::more::test_act(id, action, row, &text);
+            // PR B: a click on an update switch of 常规, which has no form of its own.
+            let done = settings::more::test_act(id, action, row, &text) || (action == 0 && settings::general::test_click(id));
             write_test_state();
             Some(LRESULT(isize::from(done)))
         }
@@ -7215,6 +7243,7 @@ fn write_test_state() {
         // 03's tools: window info's values while it is up, and the pick's phase.
         out.push_str(&info::test_lines());
         out.push_str(&settings::test_lines());
+        out.push_str(&update::test_lines());
         out.push_str(&appearance_test_lines(a.palette));
         if let Some(phase) = picker::test_phase() {
             out.push_str(&format!("picker\t{phase}\n"));

@@ -10,6 +10,7 @@ mod kit;
 mod desktop {
     pub mod brand;
     pub mod pr9;
+    pub mod update;
 }
 
 use std::time::{Duration, Instant};

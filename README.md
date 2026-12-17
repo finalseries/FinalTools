@@ -16,6 +16,16 @@ unrecognized file the first time: compare its SHA-256 with `SHA256SUMS.txt` from
 「更多信息」→「仍要运行」. Settings and history live in `%LOCALAPPDATA%\FinalTools\launcher`; uninstalling asks whether
 to keep them (the default keeps them). Silent install: `FinalTools-<version>-Setup.exe /VERYSILENT /NORESTART`.
 
+## Updates
+
+FinalTools checks for a new version by itself (设置 → 常规 → 自动检查更新, on by default): three minutes after it starts
+and then once a day it fetches one small signed file, `FinalTools-update.json`, from the latest release of this
+repository and sends nothing but its own name and version. That is the only network request the program makes;
+with the switch off it makes none. A new version is announced in a notice and on 设置 → 关于, where 检查更新,
+立即安装 and 打开下载页面 are. 发现新版本时自动安装 (off by default) lets an installed copy download the installer,
+verify it against the signed manifest, and run it silently once FinalTools is idle; the new version starts by itself.
+The state lives in `%LOCALAPPDATA%\FinalTools\launcher\update.json`. Details in `docs/06-update/design.md`.
+
 ## Making a release
 
 Needs Rust (as for any build), Inno Setup 7 (`winget install --id JRSoftware.InnoSetup.7 --exact`) and, to publish,
@@ -27,8 +37,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1
 ```
 
 which builds offline from the lockfile, runs the non-desktop tests, builds `target\installer\FinalTools-<version>-Setup.exe`
-and `SHA256SUMS.txt`, and prints the publish command. Publishing is a separate, explicit step:
-`scripts\release.ps1 -Publish -Notes <release notes file>`. Details in `docs/05-installer/design.md`.
+and `SHA256SUMS.txt`, writes and signs `FinalTools-update.json` (the release signing key is read from the maintainer's
+1Password with one `op read`; `-SkipSign` for a dry run without it), and prints the publish command. Publishing is a
+separate, explicit step: `scripts\release.ps1 -Publish -Notes <release notes file>`, which uploads all three files.
+Details in `docs/05-installer/design.md` and `docs/06-update/design.md`.
 
 ## How this repository is built
 

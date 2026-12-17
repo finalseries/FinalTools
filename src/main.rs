@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use ft_launcher_win::app::{run, Options};
+use ft_launcher_win::app::{run, Options, UpdateOptions};
 use ft_launcher_win::sources::SourceDirs;
 #[cfg(not(feature = "desktop-tests"))]
 use ft_launcher_win::startup::StartupEntry;
@@ -33,6 +33,17 @@ const POWER: Option<fn(ft_launcher_core::session::Power) -> ft_launcher_core::se
 const STARTUP: Option<&'static dyn StartupEntry> = Some(&autostart::Registry);
 #[cfg(all(test, not(feature = "desktop-tests")))]
 const STARTUP: Option<&'static dyn StartupEntry> = None;
+
+/// PR B: whether this is a development build, which never installs an update on its own: a normal build asks 03's
+/// gate; a test build of this binary has no gate to ask and counts as one.
+#[cfg(all(not(test), not(feature = "desktop-tests")))]
+fn dev_build() -> bool {
+    gate::this_process().is_err()
+}
+#[cfg(all(test, not(feature = "desktop-tests")))]
+fn dev_build() -> bool {
+    true
+}
 
 /// What the command line says about the data folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,10 +125,23 @@ fn main() {
             let (w, h) = v.split_once('x')?;
             Some((w.parse().ok()?, h.parse().ok()?))
         });
+        // PR B: the program's version for 关于 and the manifest. A test build is no development build to the update
+        // (03's gate is not compiled into it) and no installed copy either; its server, key and clock come from a
+        // file in its data folder (`update-test.txt`).
+        opts.update = UpdateOptions { version: env!("CARGO_PKG_VERSION"), dev_build: false };
         opts
     };
     #[cfg(not(feature = "desktop-tests"))]
-    let opts = Options { power: POWER, startup: STARTUP, autostart, data_dir_given, ..Options::new(data_dir, sources) };
+    let opts = Options {
+        power: POWER,
+        startup: STARTUP,
+        autostart,
+        data_dir_given,
+        // PR B: the program's version for 关于 and the manifest; a development build (03's gate) never installs an
+        // update on its own.
+        update: UpdateOptions { version: env!("CARGO_PKG_VERSION"), dev_build: dev_build() },
+        ..Options::new(data_dir, sources)
+    };
     std::process::exit(run(opts));
 }
 

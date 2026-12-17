@@ -431,6 +431,8 @@ pub(super) fn install() {
         copy_diagnostics,
         about,
         backup,
+        update_current: super::update::current,
+        update_act: super::update::act,
     });
 }
 
@@ -731,7 +733,7 @@ fn set_verbose(on: bool) -> Option<String> {
 /// Test builds: what a seam was handed, a line in `desk-handed.txt` in the data folder; nothing opens and the
 /// clipboard is not written.
 #[cfg(feature = "desktop-tests")]
-fn hand(kind: &str, what: &str) -> bool {
+pub(super) fn hand(kind: &str, what: &str) -> bool {
     let Some(dir) = data_dir() else { return false };
     let line = format!("{kind}\t{}\n", what.replace('\\', "\\\\").replace('\n', "\\n"));
     std::fs::OpenOptions::new().create(true).append(true).open(dir.join("desk-handed.txt")).and_then(|mut f| f.write_all(line.as_bytes())).is_ok()
@@ -793,7 +795,8 @@ fn facts() -> Option<Facts> {
             .collect::<Vec<_>>()
     })?;
     Some(Facts {
-        version: env!("CARGO_PKG_VERSION"),
+        // PR B: the program's version, handed over by its binary (this library's own is 0.0.0).
+        version: super::update::version(),
         os: os_version(),
         monitors,
         counts: counts(clip)?,
@@ -831,7 +834,7 @@ fn copy_diagnostics() -> String {
 }
 
 fn about() -> AboutNow {
-    AboutNow { version: env!("CARGO_PKG_VERSION"), licence: text::LICENCE, notices: NOTICES }
+    AboutNow { version: super::update::version(), licence: text::LICENCE, notices: NOTICES }
 }
 
 /// Test builds only: when `test-clip-seed.txt` in the data folder holds `n`, `n,days` or `n,days,text`, n text items

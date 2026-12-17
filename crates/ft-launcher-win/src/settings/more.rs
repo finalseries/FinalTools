@@ -16,8 +16,8 @@ use ft_prefs_core::actionfields::draft::{self, Draft};
 use ft_prefs_core::actionfields::{self, ActionsEdit, RowOp, BRING_IN, TERMINALS};
 use ft_prefs_core::clipfields::{self, ClipEdit, ClipField, TAKE_MODES};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{BN_CLICKED, BN_DOUBLECLICKED, EN_CHANGE, EN_KILLFOCUS, EN_MAXTEXT, LBN_SELCHANGE, MSG, WM_KEYDOWN};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, BN_CLICKED, BN_DOUBLECLICKED, EN_CHANGE, EN_KILLFOCUS, EN_MAXTEXT, LBN_SELCHANGE, MSG, SW_HIDE, SW_SHOWNA, WM_KEYDOWN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
 
 use super::controls;
 use super::form::{Form, Kind};
@@ -77,6 +77,13 @@ pub mod ids {
     pub const COPY_DIAGNOSTICS: u16 = 505;
     pub const OPEN_LOG: u16 = 506;
     pub const ABOUT_LINE: u16 = 507;
+    // PR B: the update's status line and its three buttons (the owner's decision 10 of 2026-12-18).
+    pub const UPDATE_LINE: u16 = 508;
+    pub const CHECK_UPDATE: u16 = 509;
+    pub const INSTALL_UPDATE: u16 = 510;
+    pub const OPEN_RELEASE: u16 = 511;
+    /// The note under the licence (it was `VERSION + 2`, which is also `NOTICES - 1`, the licence notices' label).
+    pub const ABOUT_NOTE: u16 = 512;
 }
 
 /// The texts of PR 9's pages.
@@ -181,6 +188,23 @@ pub struct AboutNow {
     pub notices: &'static str,
 }
 
+/// PR B: the update as the 关于 page shows it: the status line and which of its buttons show.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct UpdateNow {
+    pub line: String,
+    pub can_check: bool,
+    pub can_install: bool,
+    pub can_open: bool,
+}
+
+/// PR B: one of the 关于 page's update buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateAct {
+    Check,
+    Install,
+    OpenPage,
+}
+
 /// A backup button of the 数据 page (04's PR 10, REQ-433 to REQ-435).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backup {
@@ -218,6 +242,9 @@ pub struct MoreHooks {
     pub backup: fn(Backup) -> BackupLine,
     pub copy_diagnostics: fn() -> String,
     pub about: fn() -> AboutNow,
+    /// PR B: the update's status and buttons, and one button pressed; each answers with what the page shows then.
+    pub update_current: fn() -> UpdateNow,
+    pub update_act: fn(UpdateAct) -> UpdateNow,
 }
 
 /// The page shown, with what it last took from the app.
@@ -396,7 +423,12 @@ fn build_about(f: &mut Form, host: HWND, about: &AboutNow) {
     f.label(host, ids::VERSION - 1, text::PRODUCT, Role::Text, 1);
     f.label(host, ids::VERSION, &format!("版本 {}", about.version), Role::Secondary, 1);
     f.label(host, ids::VERSION + 1, &format!("许可证：{}", about.licence), Role::Secondary, 1);
-    f.label(host, ids::VERSION + 2, "本程序不联网，不检查更新，也不上报使用情况。", Role::Secondary, 2);
+    f.label(host, ids::ABOUT_NOTE, ft_update_core::text::ABOUT_NOTE, Role::Secondary, 2);
+    f.gap();
+    f.label(host, ids::UPDATE_LINE, "", Role::Text, 2);
+    f.button(host, ids::CHECK_UPDATE, ft_update_core::text::CHECK, 120, false);
+    f.button(host, ids::INSTALL_UPDATE, ft_update_core::text::INSTALL, 120, true);
+    f.button(host, ids::OPEN_RELEASE, ft_update_core::text::OPEN_PAGE, 140, true);
     f.gap();
     f.label(host, ids::NOTICES - 1, text::NOTICES, Role::Text, 1);
     f.text(host, ids::NOTICES, about.notices, 9);
@@ -465,9 +497,46 @@ fn show_all() {
             controls::set_label(hwnd(ids::LOG), &d.log);
             controls::set_checked(hwnd(ids::VERBOSE), d.verbose);
         }
-        Shown::About => {}
+        Shown::About => {
+            if let Some(h) = hooks() {
+                show_update(&(h.update_current)());
+            }
+        }
     }
     super::relayout();
+}
+
+/// PR B: the 关于 page's update line and buttons show `now`. The items are marked while the state is borrowed and the
+/// windows shown or hidden after it: hiding the focused button moves the focus, which comes back here through the
+/// window's notifications. A hidden button's focus goes to the first button still shown, 复制诊断信息 if none.
+fn show_update(now: &UpdateNow) {
+    controls::set_label(hwnd(ids::UPDATE_LINE), &now.line);
+    let wanted = [(ids::CHECK_UPDATE, now.can_check), (ids::INSTALL_UPDATE, now.can_install), (ids::OPEN_RELEASE, now.can_open)];
+    let changes: Vec<(HWND, bool)> = with_live(|l| {
+        wanted
+            .iter()
+            .filter_map(|(id, on)| {
+                let i = l.form.items.iter_mut().find(|i| i.id == *id)?;
+                if i.hidden != *on {
+                    return None;
+                }
+                i.hidden = !on;
+                Some((i.hwnd, *on))
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    // SAFETY: plain queries and calls on our own controls.
+    unsafe {
+        let focus = GetFocus();
+        for (h, on) in &changes {
+            let _ = ShowWindow(*h, if *on { SW_SHOWNA } else { SW_HIDE });
+        }
+        if changes.iter().any(|(h, on)| !on && *h == focus) {
+            let next = wanted.iter().find(|(_, on)| *on).map(|(id, _)| hwnd(*id)).unwrap_or_else(|| hwnd(ids::COPY_DIAGNOSTICS));
+            let _ = SetFocus(Some(next));
+        }
+    }
 }
 
 /// The draft's row in `a`'s list ([`Draft::against`]): the list it was taken from keeps it; a list changed elsewhere
@@ -541,6 +610,8 @@ pub fn refresh() {
         PageId::Clipboard => (h.clip_current)().map(Shown::Clip),
         PageId::Actions => (h.actions_current)().map(Shown::Actions),
         PageId::Data => Some(Shown::Data((h.data_current)())),
+        // PR B: the update's state changed (a check came back, a download ended): the line and buttons follow.
+        PageId::About => Some(Shown::About),
         _ => None,
     };
     if let Some(s) = shown {
@@ -928,6 +999,15 @@ pub fn command(id: u16, code: u32) -> bool {
         PageId::About => match id {
             ids::COPY_DIAGNOSTICS if clicked => say(ids::ABOUT_LINE, &(h.copy_diagnostics)()),
             ids::OPEN_LOG if clicked => say(ids::ABOUT_LINE, &(h.open)(Folder::Log)),
+            ids::CHECK_UPDATE | ids::INSTALL_UPDATE | ids::OPEN_RELEASE if clicked => {
+                let act = match id {
+                    ids::CHECK_UPDATE => UpdateAct::Check,
+                    ids::INSTALL_UPDATE => UpdateAct::Install,
+                    _ => UpdateAct::OpenPage,
+                };
+                show_update(&(h.update_act)(act));
+                super::relayout();
+            }
             _ => {}
         },
         _ => {}
