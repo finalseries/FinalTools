@@ -667,9 +667,9 @@ mod tests {
             let r = next();
             b.launcher.pinned_limit = (r % 60) as u16;
             b.launcher.hotkey.virtual_key = 0x41 + (r >> 8) as u16 % 26;
-            b.launcher.hotkey.ctrl = r & 1 << 20 != 0;
+            b.launcher.hotkey.ctrl = r & (1 << 20) != 0;
             b.clipboard.max_items = (r >> 24) as u32 % 12_000;
-            b.autostart = r & 1 << 40 != 0;
+            b.autostart = r & (1 << 40) != 0;
             b.prefs.theme = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark][(r >> 41) as usize % 3];
             let n = (r >> 44) as usize % 4;
             b.commands.user_items = (0..n).map(|i| UserItem { path: format!("C:\\x\\{}.exe", (r >> (i * 3)) % 5), is_dir: i % 2 == 0 }).collect();
