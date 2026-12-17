@@ -10,7 +10,7 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
 |---|---|---|
 | Version | `Cargo.toml` `[package] version` | The one source. `build.rs` writes it into the launcher's `VS_VERSIONINFO` resource (file and product version `a.b.c.0`, strings in a zh-CN Unicode table); 关于 shows `CARGO_PKG_VERSION`; the release script passes it to the installer as `/DAppVersion` and names the files after it. |
 | Installer script | `installer/FinalTools.iss` | Inno Setup 7; `PrivilegesRequired=lowest`, `{userpf}\FinalTools` = `%LOCALAPPDATA%\Programs\FinalTools`, x64 Setup, Simplified Chinese (the official `ChineseSimplified.isl` bundled with Inno Setup), Start-menu shortcut, uninstall entry under HKCU. |
-| Release steps | `scripts/release.ps1` | Clean tree, offline locked release build, the non-desktop tests, the version read back from both executables, ISCC, `SHA256SUMS.txt`. Publishes only with `-Publish -Notes <file>`, which the owner runs. |
+| Release steps | `scripts/release.ps1` | Clean tree; the tag `v<version>` points at HEAD and names HEAD on `finalseries/FinalTools` too (`git ls-remote`, the peeled tag; `-SkipTagCheck` for a local dry run, refused with `-Publish`); offline locked release build, the executable taken from cargo's own artifact report (`--message-format=json`), so another target folder cannot hand over a stale file; the non-desktop tests; the version read back from both executables; ISCC; `SHA256SUMS.txt`. Publishes only with `-Publish -Notes <file>`, which the owner runs; the `gh` command names `-R finalseries/FinalTools`. |
 | Program folder | `%LOCALAPPDATA%\Programs\FinalTools` | `finaltools.exe`, the two licence files, `unins000.exe`/`.dat`. |
 | User data | `%LOCALAPPDATA%\FinalTools\launcher` | Unchanged: `storage::default_data_dir` does not depend on where the exe is, so an installed copy and an earlier loose copy share it. |
 
@@ -28,19 +28,28 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
 - The startup entry (04's REQ-410) is never written by the installer. On uninstall the Run value `FinalTools` is
   deleted only when its command's executable is `{app}\finaltools.exe` (the same reading as `startup::exe_of`);
   an entry that starts another copy is kept and 04's page keeps saying 开机启动的是另一个位置的 FinalTools。
-- User data on uninstall: the wizard asks (default 否, keep); a silent uninstall keeps unless `/DELETEDATA=1`.
+- A FinalTools that does not close within 10 s stops Setup (at `ssInstall`, before any file is replaced) and the
+  uninstaller (at `usUninstall`) with 「FinalTools 仍在运行，无法继续」: `Abort` from those two events ends them (the
+  Abort help topic); the message is suppressed in silent runs, the log says why.
+- User data on uninstall: the wizard asks (default 否, keep); a silent uninstall keeps unless `/DELETEDATA=1`. Deleting
+  removes exactly the folders the program creates under `%LOCALAPPDATA%inaltools` (today one, `launcher`, which
+  holds every module's settings, the clipboard history and the log); anything the user put beside it stays, and the
+  root is removed only when it is empty afterwards.
 - Silent runs: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=<file>` on both Setup and the uninstaller.
 
 ## Tests
 
 - `tests/version_resource.rs`: the launcher cargo built is read with `FileVersionInfo` (PowerShell, i.e.
   `GetFileVersionInfo`): versions, parts and strings.
-- `tests/installer.rs`: ISCC compiles the script with `/DTEST` (AppId `FinalToolsTest`, `CreateUninstallRegKey=no`,
-  no `[Icons]`, no `[Run]`, a window class nothing uses, the Run key `HKCU\Software\FinalTools\TestRun`, the data
-  folder beside the install folder); installs into `%TEMP%\ft-installer-test-<pid>\app`, checks the files and that no
-  uninstall entry exists, then uninstalls twice: a foreign Run value and the data folder are kept; the own Run value is
-  removed and `/DELETEDATA=1` removes the data folder. The test cleans the folder and the test key up. It needs Inno
-  Setup on the machine and fails with a message when it is absent.
+- `tests/installer.rs`: ISCC compiles the script with `/DTEST /DTestRunKey=Software\FinalTools\TestRun-<pid>` (AppId
+  `FinalToolsTest`, `CreateUninstallRegKey=no`, no `[Icons]`, no `[Run]`, a window class nothing uses, a Run key of this
+  run alone, the data root beside the install folder), twice: this version and the next patch. It installs into
+  `%TEMP%\ft-installer-test-<pid>\app`, checks the files and that no uninstall entry exists; upgrades in place with the
+  next version (same folder, one uninstall log, a stray file untouched); then uninstalls three times: a foreign Run
+  value and the whole data root are kept; the own Run value is removed and `/DELETEDATA=1` removes `launcher` while
+  the user's file beside it and the root stay; with only `launcher` under the root, the root goes too. The folder and
+  the key are removed at the end, after a failing run too (`HKCU\Software\FinalTools` only when nothing else is under
+  it). It needs Inno Setup on the machine and fails with a message when it is absent.
 - The gate (`src/gate.rs`) scans `Cargo.toml`, `build.rs`, `crates`, `src` and `tests`; `installer/` and `scripts/`
   are outside it, and the new tests name no registry function and no Run key path.
 

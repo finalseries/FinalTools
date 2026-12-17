@@ -5,9 +5,10 @@
 ; {localappdata}\Programs), the uninstall entry under the current user, a Start-menu shortcut, no desktop icon.
 ; User data stays where the program keeps it today, %LOCALAPPDATA%\FinalTools\launcher, whatever copy wrote it.
 ;
-; /DTEST builds the variant tests\installer.rs installs into a temporary folder: another AppId, no uninstall entry
-; (CreateUninstallRegKey=no), no shortcut, no start at the end, a window class no program uses, a test Run key under
-; HKCU\Software\FinalTools\TestRun, and a test data folder beside the install folder. Nothing it touches is real.
+; /DTEST /DTestRunKey=<key under HKCU> builds the variant tests\installer.rs installs into a temporary folder: another
+; AppId, no uninstall entry (CreateUninstallRegKey=no), no shortcut, no start at the end, a window class no program
+; uses, the given test Run key instead of the real one, and a test data root beside the install folder. Nothing it
+; touches is real.
 
 #ifndef AppVersion
   #error AppVersion is not defined: pass /DAppVersion=x.y.z
@@ -16,9 +17,12 @@
   #error ExePath is not defined: pass /DExePath=<path to finaltools.exe>
 #endif
 #ifdef TEST
+  #ifndef TestRunKey
+    #error TEST needs TestRunKey: pass /DTestRunKey=Software\FinalTools\TestRun-<id>
+  #endif
   #define MyAppId "FinalToolsTest"
   #define LauncherClass "FinalTools.LauncherTest"
-  #define RunKey "Software\FinalTools\TestRun"
+  #define RunKey TestRunKey
 #else
   #define MyAppId "FinalTools"
   ; The launcher window's class (ft-launcher-win's instance::CLASS): one window per running FinalTools.
@@ -52,8 +56,9 @@ WizardStyle=modern
 ShowLanguageDialog=no
 UninstallDisplayName=FinalTools
 UninstallDisplayIcon={app}\finaltools.exe
-; A running FinalTools is asked to close by [Code] first; Restart Manager is the net ("Setup uses Windows Restart
-; Manager to detect, close, and restart applications"). The restart is ours ([Run]), not Restart Manager's.
+; A running FinalTools is asked to close by [Code] first, and Setup stops if it does not; Restart Manager stays as the
+; net for anything else holding the files ("Setup uses Windows Restart Manager to detect, close, and restart
+; applications"). The restart is ours ([Run]), not Restart Manager's.
 CloseApplications=yes
 RestartApplications=no
 #ifdef SetupIcon
@@ -82,6 +87,7 @@ Filename: "{app}\finaltools.exe"; Description: "{cm:LaunchProgram,FinalTools}"; 
 
 [CustomMessages]
 zh_cn.DeleteData=是否同时删除 FinalTools 的用户数据（设置、剪贴板历史、日志）？%n%n选择「否」将保留这些数据。
+zh_cn.StillRunning=FinalTools 仍在运行，无法继续。请先退出 FinalTools，再重试。
 
 [Code]
 const
@@ -103,9 +109,9 @@ function CloseHandle(Handle: THandle): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
 
 { Asks every running FinalTools to close the way its 退出 does (WM_CLOSE to the launcher window, REQ-407's one close
-  path, so its data is written), and waits for each process to end. Restart Manager only sends session-end messages
-  and forces the process after 30 s; this is gentler and first. }
-procedure CloseRunningLaunchers;
+  path, so its data is written), and waits for each process to end. True when none is left. Restart Manager only sends
+  session-end messages and forces the process after 30 s; this is gentler and first. }
+function CloseRunningLaunchers: Boolean;
 var
   Wnd: HWND;
   Pid: DWORD;
@@ -134,13 +140,27 @@ begin
       Sleep(1000);
     Wnd := FindWindowByClassName('{#LauncherClass}');
   end;
+  Result := Wnd = 0;
+end;
+
+{ A FinalTools that did not close stops Setup or Uninstall here, before any file is touched: Abort from
+  CurStepChanged(ssInstall) and from CurUninstallStepChanged(usUninstall) ends them (the Abort help topic). The
+  message is suppressed in a silent run; the log says why. }
+procedure CloseLaunchersOrStop;
+begin
+  if not CloseRunningLaunchers then
+  begin
+    Log('FinalTools is still running; stopping before any file is replaced or removed');
+    SuppressibleMsgBox(CustomMessage('StillRunning'), mbCriticalError, MB_OK, IDOK);
+    Abort;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   { Just before the files are replaced; a failure before this leaves the running program untouched. }
   if CurStep = ssInstall then
-    CloseRunningLaunchers;
+    CloseLaunchersOrStop;
 end;
 
 { The executable a Run value's command names: the quoted first token, or the first token up to a space (the same
@@ -186,13 +206,43 @@ begin
   end;
 end;
 
-function DataFolder: String;
+{ The root the program's data folders live under: %LOCALAPPDATA%\FinalTools (ft-launcher-win's
+  storage::default_data_dir is <root>\launcher). The test variant uses a folder beside the install folder. }
+function DataRoot: String;
 begin
 #ifdef TEST
   Result := AddBackslash(ExtractFileDir(ExpandConstant('{app}'))) + 'testdata';
 #else
   Result := ExpandConstant('{localappdata}\FinalTools');
 #endif
+end;
+
+{ Removes one folder the program owns under the data root, if it exists. }
+procedure DeleteOwnedFolder(const Name: String);
+var
+  Folder: String;
+begin
+  Folder := AddBackslash(DataRoot) + Name;
+  if not DirExists(Folder) then
+    Exit;
+  if DelTree(Folder, True, True, True) then
+    Log('user data removed: ' + Name)
+  else
+    Log('user data not fully removed: ' + Name);
+end;
+
+{ Exactly the folders the program creates under the root (today one: launcher, holding every module's settings, the
+  clipboard history and the log); anything the user put beside them stays, and the root goes only when it is empty. }
+procedure DeleteOwnedData;
+begin
+  DeleteOwnedFolder('launcher');
+  if DirExists(DataRoot) then
+  begin
+    if RemoveDir(DataRoot) then
+      Log('data root removed (it was empty)')
+    else
+      Log('data root kept (not empty)');
+  end;
 end;
 
 { Keep is the default: a silent uninstall keeps unless /DELETEDATA=1 was given; the wizard asks, No preselected. }
@@ -210,17 +260,12 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   case CurUninstallStep of
     usUninstall:
-      CloseRunningLaunchers;
+      CloseLaunchersOrStop;
     usPostUninstall:
       begin
         RemoveOwnStartupEntry;
         if WantsDataDeleted then
-        begin
-          if DelTree(DataFolder, True, True, True) then
-            Log('user data removed')
-          else
-            Log('user data not fully removed');
-        end;
+          DeleteOwnedData;
       end;
   end;
 end;
