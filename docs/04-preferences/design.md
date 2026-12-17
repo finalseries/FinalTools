@@ -572,6 +572,10 @@ schedules, which assert these rules after every step.
 - **A Lost row has a cause-neutral notice.** The system's refusal does not say who holds the combination.
 - **Leaving the box adds nothing (Q11 a).** Only Enter in the box, or 加入 by click, Space or Enter, adds. Esc clears the
   box, and a page change, a close or 退出 discards it.
+- **The test-only `--no-ime` covers the settings window (decisions.md item 26).** In a desktop-tests build started with
+  `--no-ime`, every edit of the settings window has no input method: after each page is built, the page host's
+  children are detached (`ImmAssociateContextEx` with `IACE_CHILDREN`, which does not reach children created later),
+  so letters a test types reach the field as typed. A normal start never sets the flag and makes no call.
 
 ### 8.3 Limits, with the measured numbers
 

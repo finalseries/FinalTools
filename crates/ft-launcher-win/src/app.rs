@@ -594,6 +594,7 @@ pub fn run(opts: Options) -> i32 {
         unsafe {
             windows::Win32::UI::Input::Ime::ImmAssociateContext(h.edit, windows::Win32::UI::Input::Ime::HIMC::default());
         }
+        settings::detach_input_method();
     }
     let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);

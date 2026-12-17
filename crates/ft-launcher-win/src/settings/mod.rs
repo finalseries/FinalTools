@@ -35,6 +35,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{SetScrollInfo, DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT, ODT_BUTTON};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, HIMC, IACE_CHILDREN};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -1383,6 +1384,7 @@ fn create(
             )
             .ok()?;
             let page = Page::create(id, host, now, general, appearance, hotkeys, quiet)?;
+            detach_page_input_method(host);
             Some((pages, host, page))
         })();
         let Some((pages, host, page)) = made else {
@@ -1797,6 +1799,7 @@ fn switch_to(id: PageId) {
             }
         }
     };
+    detach_page_input_method(w.host);
     modify(w.hwnd, |s| {
         s.page = page;
         s.scroll = 0;
@@ -2872,9 +2875,51 @@ pub fn snapshot() -> Option<Snapshot> {
     })
 }
 
+/// The launcher's test-only `--no-ime` for the settings window (decisions.md item 26): set by `app.rs` only in a
+/// desktop-tests build started with it, so a normal start never sets it and the window keeps its input method.
+pub fn detach_input_method() {
+    DETACH_IME.with(|d| d.set(true));
+}
+
+/// Under `--no-ime`, the page host's child windows get no input method, so a test's typed letters reach an edit as
+/// typed. Called after each page is built: `IACE_CHILDREN` "associates the input method context only with child
+/// windows" present at the call, and "any child window that is created after this function has been called will not
+/// be affected" (Microsoft, ImmAssociateContextEx). The page's controls are the host's direct children.
+fn detach_page_input_method(host: HWND) {
+    if !DETACH_IME.with(|d| d.get()) {
+        return;
+    }
+    IME_CALLS.with(|c| c.set(c.get() + 1));
+    // SAFETY: our own window, on the thread that created it.
+    unsafe {
+        let _ = ImmAssociateContextEx(host, HIMC::default(), IACE_CHILDREN);
+    }
+}
+
+thread_local! {
+    /// `--no-ime` (see [`detach_input_method`]); false in a normal start.
+    static DETACH_IME: Cell<bool> = const { Cell::new(false) };
+    /// The `ImmAssociateContextEx` calls made, for the unit test that a normal start makes none.
+    static IME_CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_normal_start_detaches_no_input_method() {
+        // A fresh thread is a normal start: the flag is unset, so building a page makes no call.
+        std::thread::spawn(|| {
+            detach_page_input_method(HWND::default());
+            assert_eq!(IME_CALLS.with(|c| c.get()), 0, "no ImmAssociateContextEx call without --no-ime");
+            detach_input_method();
+            detach_page_input_method(HWND::default());
+            assert_eq!(IME_CALLS.with(|c| c.get()), 1, "one call per page built under --no-ime");
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn dark_is_read_from_the_background() {
