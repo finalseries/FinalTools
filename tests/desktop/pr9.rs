@@ -432,6 +432,45 @@ fn custom_terminal_is_reached_from_the_defaults() {
     close_settings(&l);
 }
 
+/// Review 5: with 自定义命令 chosen and a changed command typed but not committed, a different 带入时限 selected is
+/// saved: the pending command is committed first and the selection is not lost to that commit's redraw.
+#[test]
+fn a_bring_in_choice_with_a_command_typed_is_saved() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-bring-in");
+    let l = setup.start_test_build();
+    open_page(&l, &setup, "动作");
+    query(&l, &setup, "the defaults", |m| form(m, ids::COMMAND) == "hidden");
+    let custom = ft_prefs_core::actionfields::TERMINALS.iter().position(|(_, n)| *n == "自定义命令").expect("the 自定义命令 row");
+    post(&l, ids::TERMINAL, 2 | (custom << 8));
+    query(&l, &setup, "a pending 自定义命令 with its field", |m| form(m, ids::COMMAND) != "hidden");
+    let first = r#""C:\T\t.exe" -d {path}"#;
+    typed(&l, &setup, ids::COMMAND, TYPE_AND_COMMIT, first);
+    let stored = |setup: &Setup| {
+        let text = std::fs::read_to_string(setup.data.join(Group::Actions.file())).ok()?;
+        let Value::Actions(a) = decode(Group::Actions, &text).ok()? else { return None };
+        let row = ft_prefs_core::actionfields::BRING_IN.iter().position(|(b, _)| *b == a.bring_in)?;
+        Some((row, a.terminal.choice() == ft_prefs_core::actionfields::TERMINALS[custom].0, a.terminal.custom_command().to_string()))
+    };
+    let mut last = None;
+    assert!(wait_until(WAIT, || {
+        last = stored(&setup);
+        last.as_ref().is_some_and(|(_, c, cmd)| *c && cmd == first)
+    }), "自定义命令 saved: {last:?}");
+    let was = last.as_ref().map(|(r, _, _)| *r).unwrap();
+    let want = (was + 1) % ft_prefs_core::actionfields::BRING_IN.len();
+    let second = r#""C:\T\t.exe" -d {path} -x"#;
+    typed(&l, &setup, ids::COMMAND, TYPE, second);
+    post(&l, ids::BRING_IN, 2 | (want << 8));
+    assert!(wait_until(WAIT, || {
+        last = stored(&setup);
+        last == Some((want, true, second.to_string()))
+    }), "the typed command and the 带入时限 asked for ({want}) both saved: {last:?}");
+    query(&l, &setup, "the list shows it", |m| form(m, ids::BRING_IN).starts_with(&format!("{want}\t")));
+    close_settings(&l);
+}
+
 /// G1-4: the selected engine removed, the selection and its draft are both cleared, so 保存修改 cannot write the
 /// removed row's draft over the row that took its place.
 #[test]

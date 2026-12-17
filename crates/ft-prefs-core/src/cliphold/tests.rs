@@ -83,7 +83,7 @@ struct Fake {
     engine_refusals: usize,
     copies_in_change: usize,
     last_running: Option<Limits>,
-    /// Starts in the excluded class (see [`Fake::excluded_now`]), and how many of them started lower.
+    /// Engine starts in the excluded class (see [`Fake::excluded_now`]), and how many of them started lower.
     excluded: usize,
     excluded_lower: usize,
     violations: Vec<String>,
@@ -272,10 +272,8 @@ impl Fake {
         if !self.stopped {
             self.stop();
         }
+        // Read before the prewrite below changes the file; counted only once the engine starts (review 5).
         let excluded = self.excluded_now();
-        if excluded {
-            self.excluded += 1;
-        }
         // What the limits the engine last ran on keep at the items' ages now (time may have passed while stopped).
         let kept = self.kept_under(self.last_running);
         self.stored = self.asked_disk;
@@ -288,6 +286,9 @@ impl Fake {
         }
         if !engine_starts {
             return None;
+        }
+        if excluded {
+            self.excluded += 1;
         }
         self.stopped = false;
         if let Some(last) = self.last_running {
@@ -1259,7 +1260,7 @@ fn random_schedules_with_faults_keep_the_properties() {
     }
     assert!(tally.questions > 1000, "the schedules asked questions ({})", tally.questions);
     println!(
-        "{runs} schedules of {steps} steps: {} questions, {} starts; {} schedules ({} starts, {} of them lower) in the excluded class; {} raises stored and not in force; {} saves lost after acceptance",
+        "{runs} schedules of {steps} steps: {} questions, {} engine starts; {} schedules ({} engine starts, {} of them lower) in the excluded class; {} raises stored and not in force; {} saves lost after acceptance",
         tally.questions, tally.restarts, tally.excluded_schedules, tally.excluded, tally.excluded_lower, tally.raise_only, tally.lost_saves
     );
 }

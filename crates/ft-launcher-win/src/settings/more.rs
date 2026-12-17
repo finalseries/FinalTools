@@ -743,7 +743,9 @@ pub fn command(id: u16, code: u32) -> bool {
         }
         PageId::Actions => {
             // S3: every pending commit of the page first (a typed 自定义终端命令, as a list edit commits typed text on
-            // the other pages), so the edit is built on the values as they stand after it.
+            // the other pages), so the edit is built on the values as they stand after it. The 带入时限 asked for is
+            // read before that commit, whose redraw shows the stored choice again in the list.
+            let bring_in = (selected && id == ids::BRING_IN).then(|| controls::selected_row(hwnd(id)).and_then(|r| BRING_IN.get(r)).map(|(b, _)| *b)).flatten();
             if (clicked || (selected && id == ids::BRING_IN)) && with_live(|l| l.typed.contains(&ids::COMMAND)).unwrap_or(false) {
                 commit(ids::COMMAND);
             }
@@ -752,7 +754,7 @@ pub fn command(id: u16, code: u32) -> bool {
             let name = || crate::dialogs::text_of(hwnd(ids::ENGINE_NAME));
             let template = || crate::dialogs::text_of(hwnd(ids::ENGINE_TEMPLATE));
             let edit = match id {
-                ids::BRING_IN if selected => controls::selected_row(hwnd(id)).and_then(|r| BRING_IN.get(r)).filter(|(b, _)| *b != base.bring_in).map(|(b, _)| ActionsEdit::BringIn(*b)),
+                ids::BRING_IN if selected => bring_in.filter(|b| *b != base.bring_in).map(ActionsEdit::BringIn),
                 ids::TERMINAL if selected => match controls::selected_row(hwnd(id)).and_then(|r| TERMINALS.get(r)).map(|(t, _)| *t) {
                     // G1-3: 自定义命令 with a stored command that does not pass: a pending choice with its field,
                     // saved once a command passes.
