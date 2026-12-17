@@ -549,10 +549,12 @@ feature, hook, thread or timer is added.
   writes that one, so 03's own settings and the page cannot disagree.
 - **Confirm rows, not dialogs** (SAFE-404). 移除 and 移除全部失效项 open a row under the buttons with 取消 focused. No
   nested message loop is entered, so the tray, 退出 and the hotkeys need nothing new, and a held Enter lands on 取消.
-- **Drops.** "If the value of the iFile parameter is 0xFFFFFFFF, DragQueryFile returns a count of the files dropped"
-  and "If the lpszFile buffer address is NULL, the return value is the required size, in characters, of the buffer,
-  not including the terminating null character" (Microsoft Learn, DragQueryFileW). Every path of one drop is one
-  add, so its status counts them together.
+- **Drops.** Of `iFile`: "If the value of this parameter is 0xFFFFFFFF, DragQueryFile returns a count of the files
+  dropped." Of the return value: "If the index value is between zero and the total number of dropped files, and the
+  lpszFile buffer address is NULL, the return value is the required size, in characters, of the buffer, not
+  including the terminating null character." (Microsoft Learn, DragQueryFileW.) DragAcceptFiles says only that a
+  window that calls it with TRUE "has identified itself as able to process the WM_DROPFILES message from File
+  Manager". Every path of one drop is one add, so its status counts them together.
 
 ### 8.2 Limits
 
