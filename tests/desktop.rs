@@ -2924,22 +2924,24 @@ mod history_actions {
         assert_eq!(clipboard_text().as_deref(), Some("B"), "CT-06: the clipboard still holds B");
         std::thread::sleep(Duration::from_millis(1_000));
         expect(&l, "CT-06 B stays gone", &["C"], &["A", "F1"]);
-        // CT-07: 取消, reached with Tab from the check box past 清空.
+        // CT-07: 取消, the default on every path (04-preferences' D1): Enter on the check box cancels.
         l.choose_clear("清空文件");
-        press(VK_TAB);
-        press(VK_TAB);
         press(VK_RETURN);
         l.wait("CT-07 dialog closed", |s| s.dialog.is_none());
         assert!(l.shown(), "CT-07: the history stays");
         expect(&l, "CT-07", &["C"], &["A", "F1"]);
+        // CT-08 to CT-10: 清空, reached with Tab from the check box (D1).
         l.choose_clear("清空文件");
+        press(VK_TAB);
         press(VK_RETURN);
         expect(&l, "CT-08", &["C"], &["A"]);
         l.choose_clear("清空全部");
+        press(VK_TAB);
         press(VK_RETURN);
         expect(&l, "CT-09", &["C"], &[]);
         l.choose_clear("清空全部");
         press(VK_SPACE);
+        press(VK_TAB);
         press(VK_RETURN);
         expect(&l, "CT-10", &[], &[]);
         press(VK_ESCAPE);

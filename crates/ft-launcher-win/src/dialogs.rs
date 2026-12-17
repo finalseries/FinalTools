@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::Controls::BST_CHECKED;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsDialogMessageW, BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, HMENU, WM_COMMAND, WS_TABSTOP,
+    IsDialogMessageW, BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, DC_HASDEFID, DM_GETDEFID, HMENU, WM_COMMAND, WS_TABSTOP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
@@ -34,7 +34,7 @@ use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, MonitorFromPoint, RedrawWindow, ReleaseDC, SelectObject,
     SetBkColor, SetBkMode, SetTextColor, BACKGROUND_MODE, CLR_INVALID, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, LOGFONTW,
-    MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT,
+    MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT, DT_WORDBREAK,
 };
 use windows::Win32::UI::Accessibility::{MSAAMENUINFO, MSAA_MENU_SIG};
 use windows::Win32::UI::Controls::Dialogs::CHOOSECOLORW;
@@ -202,6 +202,9 @@ unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return r;
             }
         }
+        // D1: 取消 is the default of the clear dialog and of every confirm step, so the dialog manager's Enter on a
+        // control that is not a push button chooses it (`IsDialogMessageW` asks for the default with `DM_GETDEFID`).
+        DM_GETDEFID => return LRESULT(((DC_HASDEFID as isize) << 16) | ID_CANCEL as isize),
         // The clear dialog's buttons; Enter and Esc arrive here the same way (`IsDialogMessageW`).
         WM_COMMAND if matches!(wp.0 & 0xFFFF, ID_OK | ID_CANCEL) => {
             PROMPT_DONE.with(|d| d.set(Some(wp.0 & 0xFFFF == ID_OK)));
@@ -335,9 +338,26 @@ const ID_CANCEL: usize = 2;
 const ID_PINNED_TOO: usize = 3;
 
 /// The clear dialog (REQ-292, REQ-293; plan 1.6): what is cleared, the check box 同时移除置顶项 (off, and
-/// focused so Space ticks it), 清空 and 取消. Enter confirms unless 取消 has the focus; Esc cancels, and so does
-/// activating another application. `scope` names what is cleared. `Some(pinned_too)` when confirmed.
+/// focused so Space ticks it), 清空 and 取消. 取消 is the default on every path (04-preferences' D1, SAFE-404): Enter
+/// cancels unless 清空 has the focus; Esc cancels, and so does activating another application. `scope` names what is
+/// cleared. `Some(pinned_too)` when confirmed.
 pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool> {
+    // 400 wide, so the sentence (18 characters of the 20 DIP font, 360 DIP) stands on the label's one line.
+    let label = format!("{scope}？置顶的条目默认保留。");
+    ask("清空剪贴板历史", &label, Some("同时移除置顶项"), "清空", owner, dpi, font)
+}
+
+/// 04-preferences' confirm step (SAFE-404, REQ-429, REQ-432): `text`, then `ok` and 取消, 取消 the default and
+/// focused, so Enter or Space at once cancels; Esc cancels, and so does activating another application. True only
+/// when `ok` was chosen.
+pub fn ask_confirm(owner: HWND, title: &str, text: &str, ok: &str, dpi: u32, font: HFONT) -> bool {
+    ask(title, text, None, ok, owner, dpi, font).is_some()
+}
+
+/// The two dialogs' one body: `label` over an optional check box, then `ok` and 取消 at the bottom right. 取消 is
+/// the default button and the prompt answers `DM_GETDEFID` with it, so Enter on anything but `ok` cancels.
+/// `Some(checked)` when `ok` was chosen.
+fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi: u32, font: HFONT) -> Option<bool> {
     let _modal = Modal::enter();
     let px = |dip: i32| dip * dpi as i32 / 96;
     // SAFETY: windows created, run and destroyed here; every string outlives its call.
@@ -346,13 +366,16 @@ pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool
         register_prompt_class(instance);
         let mut owner_rect = RECT::default();
         let _ = GetWindowRect(owner, &mut owner_rect);
-        // 400 wide, so the sentence (18 characters of the 20 DIP font, 360 DIP) stands on the label's one line.
-        let (w, h) = (px(400), px(156));
+        let w = px(400);
+        let label_h = label_height(label, w - px(24), font).max(px(28));
+        let check_h = if check.is_some() { px(36) } else { 0 };
+        // The clear dialog keeps 02's height of 156.
+        let h = (px(12) + label_h + px(8) + check_h + px(32) + px(20)).max(if check.is_some() { px(156) } else { 0 });
         let x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
         let dialog = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             &HSTRING::from(PROMPT_CLASS),
-            w!("清空剪贴板历史"),
+            &HSTRING::from(title),
             WS_POPUP | WS_BORDER,
             x,
             owner_rect.top + px(56),
@@ -369,18 +392,21 @@ pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool
         let child = |class: PCWSTR, text: &HSTRING, style: WINDOW_STYLE, x: i32, y: i32, cw: i32, ch: i32, id: usize| {
             CreateWindowExW(WINDOW_EX_STYLE(0), class, text, WS_CHILD | WS_VISIBLE | style, x, y, cw, ch, Some(dialog), Some(HMENU(id as *mut _)), Some(instance), None).ok()
         };
-        let label = HSTRING::from(format!("{scope}？置顶的条目默认保留。"));
-        let label_w = child(w!("STATIC"), &label, WINDOW_STYLE(0), px(12), px(12), w - px(24), px(28), 0);
-        let check = child(w!("BUTTON"), &HSTRING::from("同时移除置顶项"), WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), px(12), px(48), w - px(24), px(28), ID_PINNED_TOO)?;
-        let ok = child(w!("BUTTON"), &HSTRING::from("清空"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), w - px(196), h - px(52), px(88), px(32), ID_OK);
-        let cancel = child(w!("BUTTON"), &HSTRING::from("取消"), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), w - px(100), h - px(52), px(88), px(32), ID_CANCEL);
-        for c in [label_w, Some(check), ok, cancel].into_iter().flatten() {
+        // A label shows `&&` as `&` and would take a single one for an access key.
+        let label_w = child(w!("STATIC"), &HSTRING::from(label.replace('&', "&&")), WINDOW_STYLE(0), px(12), px(12), w - px(24), label_h, 0);
+        let check_w = match check {
+            Some(text) => Some(child(w!("BUTTON"), &HSTRING::from(text), WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), px(12), px(12) + label_h + px(8), w - px(24), px(28), ID_PINNED_TOO)?),
+            None => None,
+        };
+        let ok_w = child(w!("BUTTON"), &HSTRING::from(ok), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), w - px(196), h - px(52), px(88), px(32), ID_OK);
+        let cancel = child(w!("BUTTON"), &HSTRING::from("取消"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), w - px(100), h - px(52), px(88), px(32), ID_CANCEL)?;
+        for c in [label_w, check_w, ok_w, Some(cancel)].into_iter().flatten() {
             SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }
         PROMPT_DONE.with(|d| d.set(None));
         let _ = ShowWindow(dialog, SW_SHOW);
         let _ = SetForegroundWindow(dialog);
-        let _ = SetFocus(Some(check));
+        let _ = SetFocus(Some(check_w.unwrap_or(cancel)));
         let mut msg = MSG::default();
         let confirmed = loop {
             if let Some(done) = PROMPT_DONE.with(|d| d.get()) {
@@ -400,9 +426,24 @@ pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         };
-        let pinned_too = SendMessageW(check, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize;
-        confirmed.then_some(pinned_too)
+        let checked = check_w.is_some_and(|c| SendMessageW(c, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize);
+        confirmed.then_some(checked)
     }
+}
+
+/// The height `text` takes wrapped at `width` in `font`.
+fn label_height(text: &str, width: i32, font: HFONT) -> i32 {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut r = RECT { left: 0, top: 0, right: width.max(1), bottom: 0 };
+    // SAFETY: measuring on the screen's device context with our own font, released here.
+    unsafe {
+        let dc = GetDC(None);
+        let old = SelectObject(dc, font.into());
+        DrawTextW(dc, &mut wide, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT);
+        SelectObject(dc, old);
+        ReleaseDC(None, dc);
+    }
+    r.bottom - r.top
 }
 
 /// The text of an edit control.
