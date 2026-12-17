@@ -266,6 +266,28 @@ impl Engine {
         self.call(|core| *core.history.settings()).unwrap_or_default()
     }
 
+    /// 04-preferences' REQ-429: how many items [`Engine::set_settings`] with `settings` would remove now, removing
+    /// nothing for them; `None` when the engine has stopped. Items expired by now are removed first, for good, as at
+    /// every read of the history (REQ-234), so they are not counted.
+    pub fn would_remove(&self, settings: ClipSettings) -> Option<usize> {
+        self.call(move |core| {
+            core.with_store(|h, s, now| {
+                let _ = h.at(now, s);
+                h.would_remove(&settings, now)
+            })
+        })
+    }
+
+    /// REQ-298's readouts, for 04-preferences' data page, without the rows; `None` when the engine has stopped.
+    /// Items expired by now are removed first, as by [`Engine::snapshot`].
+    pub fn readouts(&self) -> Option<Readouts> {
+        self.call(|core| {
+            let mut r = core.with_store(|h, s, now| h.at(now, s).readouts(0));
+            r.disk_bytes = core.store.disk_bytes();
+            r
+        })
+    }
+
     /// A write FinalTools makes at the user's request (REQ-209): collected like another program's copy, with
     /// the source FinalTools.
     pub fn copy_for_user(&self, content: Content) -> WriteOutcome {

@@ -296,6 +296,12 @@ impl History {
         Ok(())
     }
 
+    /// 04-preferences' REQ-429: how many items [`History::set_settings`] with `settings` would remove at `now`,
+    /// removing nothing. The count is the one `set_settings` takes, so the confirm step names what really goes.
+    pub fn would_remove(&self, settings: &ClipSettings, now: Time) -> usize {
+        self.removals(now, settings, None, &[]).len()
+    }
+
     /// REQ-243: a text item whose kept content the preview or a take found missing or damaged. It is removed
     /// as a delete removes it (REQ-290), whichever zone it is in (REQ-235); the removal is applied even when
     /// the store cannot record it, since the content is already lost. Any other kind is left as it is and

@@ -13,10 +13,12 @@
 
 pub mod appearance;
 mod controls;
+mod form;
 pub mod general;
 pub mod hotkeys;
 mod launcher;
 pub mod layout;
+pub mod more;
 pub mod page;
 
 use std::cell::{Cell, RefCell};
@@ -206,6 +208,7 @@ pub fn pages_shown() -> Vec<PageId> {
             PageId::General => GENERAL.with(|g| g.get().is_some()),
             PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
             PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
+            PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::installed(),
         })
         .collect()
 }
@@ -1279,6 +1282,23 @@ fn destroy_now() {
         unsafe {
             let _ = DestroyWindow(w.hwnd);
         }
+    }
+}
+
+/// PR 9's pages: lays the page out again after a control showed or hid.
+fn relayout() {
+    layout_page();
+}
+
+/// PR 9's pages: scrolls `ctls` into view.
+fn scroll_into_view(ctls: &[HWND]) {
+    ensure_visible(ctls);
+}
+
+/// PR 9's pages: a commit of typed text after the focus left a field, posted so the focus change finishes first.
+fn post_commit_now() {
+    if let Some(w) = slot() {
+        post_commit(w.hwnd);
     }
 }
 
@@ -2391,7 +2411,7 @@ pub fn snapshot() -> Option<Snapshot> {
         let (general, autostart_check, tray_check, general_line, appearance) = match w.page {
             Page::General(g) => (Some((controls::checked(g.autostart), controls::checked(g.tray))), g.autostart, g.tray, g.line(), None),
             Page::Appearance(a) => (None, none, none, String::new(), Some(appearance_shown(&a))),
-            Page::Hotkeys(_) => (None, none, none, String::new(), None),
+            Page::Hotkeys(_) | Page::Form(_) => (None, none, none, String::new(), None),
             Page::Launcher(_) => return None,
         };
         return Some(Snapshot {

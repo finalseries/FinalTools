@@ -1,5 +1,8 @@
 //! The settings model of 04-preferences that needs no operating-system call (`specs/04-preferences.md`).
 //!
+//! - [`actionfields`]: the settings window's edits of 03's settings and why one is refused (REQ-430).
+//! - [`clipfields`]: the settings window's fields for 02's settings, and the hold of a reset clipboard group.
+//! - [`diagnostics`]: the text 复制诊断信息 copies, built from numbers only (REQ-436, SAFE-406).
 //! - [`fields`]: the settings window's fields for 01's settings: how each is set, read, refused and committed.
 //! - [`groups`]: the four settings groups (01's, 02's, 03's and this module's), each with its file and its own
 //!   decoder and encoder, and the checks that decide when a whole group starts from its defaults (REQ-408, SAFE-403).
@@ -29,6 +32,9 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod actionfields;
+pub mod clipfields;
+pub mod diagnostics;
 pub mod fields;
 pub mod groups;
 pub mod hotkey;
