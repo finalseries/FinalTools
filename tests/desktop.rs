@@ -7975,6 +7975,323 @@ mod preferences {
                     state(&l, &setup, "no hook installed", |m| is(m, "guard_hooks", "0\t0") && is(m, "quiet_dnd", "0"));
                     l.quit();
                 }
+
+                /// PR 8: command hotkeys (04-preferences' REQ-417 to REQ-419; K-409, K-410, K-411, K-412's third press,
+                /// K-416's command half; D8, D11). Each row is written in `preferences.json` with a chord no person uses
+                /// here, its target a named action the test build records instead of running (03's recorder) or a copy
+                /// of the probe as a user item, whose start writes the setup's record file. A row's state is the
+                /// `command` line of the state file: binding, hotkey, target key, status, and the target's state.
+                mod commands {
+                    use super::*;
+                    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME;
+
+                    const F4: u16 = 0x73;
+                    const F18: u16 = 0x81;
+                    const F20: u16 = 0x83;
+                    const LOCK: &str = "action|lock";
+                    const SHUT_DOWN: &str = "action|shut-down";
+
+                    /// A hotkey as `preferences.json` writes it.
+                    fn hk(ctrl: bool, alt: bool, shift: bool, vk: u16) -> String {
+                        format!(r#"{{"ctrl":{ctrl},"alt":{alt},"shift":{shift},"win":false,"virtual_key":{vk}}}"#)
+                    }
+
+                    fn json_str(s: &str) -> String {
+                        s.replace('\\', "\\\\").replace('"', "\\\"")
+                    }
+
+                    /// The `command_hotkeys` member with one row: `hotkey` (as [`hk`] writes it) runs `target`.
+                    fn one_command(hotkey: &str, target: &str) -> String {
+                        format!(r#""command_hotkeys":[{{"hotkey":{hotkey},"target":"{}"}}]"#, json_str(target))
+                    }
+
+                    /// A copy of the probe as a user item of `setup`: its path, and its key as the session keys it.
+                    fn user_item(setup: &Setup, name: &str) -> (PathBuf, String) {
+                        let exe = setup.root.0.join("Apps").join(name);
+                        probe_copy(&exe);
+                        let key = EntryKey::for_user_item(&exe.display().to_string()).as_str().to_string();
+                        setup.write_user_data(&crate::user_with(&[(&exe, false)]));
+                        (exe, key)
+                    }
+
+                    /// The one `command` line, split.
+                    fn command(m: &BTreeMap<String, String>) -> Vec<String> {
+                        need(m, "command").split('\t').map(str::to_string).collect()
+                    }
+
+                    /// The one command row's status starts with `status` and its target is `target_state`.
+                    fn command_is(m: &BTreeMap<String, String>, status: &str, target_state: &str) -> bool {
+                        m.get("command").is_some_and(|v| {
+                            let f: Vec<&str> = v.split('\t').collect();
+                            f.len() == 5 && f[3].starts_with(status) && f[4] == target_state
+                        })
+                    }
+
+                    /// The probe started by a launch has written its record.
+                    fn opened(setup: &Setup) -> bool {
+                        wait_until(WAIT, || crate::record(setup).is_some())
+                    }
+
+                    /// Tab (or Shift+Tab when `back`) until the settings window's focus is on `name`; each key seen to move
+                    /// the focus before the next.
+                    fn focus_to(l: &Launcher, setup: &Setup, name: &str, back: bool) {
+                        for _ in 0..16 {
+                            let m = state(l, setup, "the focus", |m| m.contains_key("settings_focus"));
+                            let now = need(&m, "settings_focus").to_string();
+                            if now == name {
+                                return;
+                            }
+                            if back {
+                                send_keys(&[key_input(VK_SHIFT, false), key_input(VK_TAB, false), key_input(VK_TAB, true), key_input(VK_SHIFT, true)]);
+                            } else {
+                                press(VK_TAB);
+                            }
+                            state(l, setup, &format!("the focus moved from {now}"), |m| m.get("settings_focus").is_some_and(|f| *f != now));
+                        }
+                        panic!("the focus never reached {name}");
+                    }
+
+                    /// K-409: the command hotkey for 锁屏 pressed with the input window hidden: the session is locked (the
+                    /// recorder logs `lock`), and the input window is never shown.
+                    #[test]
+                    fn k409_a_command_hotkey_locks_with_the_input_window_hidden() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-k409");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F18), LOCK)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("k409_a_command_hotkey_locks_with_the_input_window_hidden", &setup, &l);
+                        let before = state(&l, &setup, "the row registered", |m| command_is(m, "registered", "ready") && m.contains_key("shows"));
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let s = l.wait("K-409: locked", |s| !s.ran.is_empty());
+                        assert_eq!(s.ran, ["lock"]);
+                        let after = state(&l, &setup, "the counts after the lock", |m| m.contains_key("shows"));
+                        assert_eq!(count(&after, "shows"), count(&before, "shows"), "K-409: the input window was never shown");
+                        assert!(!l.shown(), "K-409: the input window stays hidden");
+                        assert_eq!(need(&after, "confirm_only"), "0");
+                        l.quit();
+                    }
+
+                    /// K-410 and D8: the command hotkey for 关机 (Alt+Shift+F4) held down for two seconds, its F4 repeating
+                    /// into the input window once that window is in front: the confirm step shows in the confirm-only
+                    /// state, 取消 selected, the box empty; nothing is shut down. The repeats are Alt+F4 key-downs with
+                    /// their previous-state bit set, which PR 3's SC_CLOSE-as-Esc would take; only those are swallowed: a
+                    /// fresh Alt+F4 then closes the step and hides the window. The query retained before is still there
+                    /// at the next summon.
+                    #[test]
+                    fn k410_a_held_command_hotkey_shows_the_confirm_step_and_a_fresh_alt_f4_closes_it() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let mut setup = setup("pr8-k410");
+                        setup.settings.input_retention = InputRetention::After { seconds: 30 };
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(false, true, true, F4), SHUT_DOWN)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("k410_a_held_command_hotkey_shows_the_confirm_step_and_a_fresh_alt_f4_closes_it", &setup, &l);
+                        state(&l, &setup, "the row registered", |m| command_is(m, "registered", "ready"));
+                        l.summon();
+                        type_text("kept");
+                        l.wait("the query typed", |s| s.text == "kept");
+                        press(VK_ESCAPE);
+                        l.wait_hidden("hidden with the query retained");
+                        front_editor_if_needed();
+                        let mut keys = KeysHeld::press(&[VK_MENU, VK_SHIFT, VIRTUAL_KEY(F4)]);
+                        l.wait_shown("K-410: the confirm step", |s| s.confirm.is_some());
+                        let start = Instant::now();
+                        let mut repeats = 0;
+                        while start.elapsed() < Duration::from_secs(2) {
+                            if foreground() == l.hwnd {
+                                send_keys(&[key_input(VIRTUAL_KEY(F4), false)]);
+                                repeats += 1;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        keys.release(&[VIRTUAL_KEY(F4), VK_SHIFT, VK_MENU]);
+                        println!("K-410: {repeats} repeated key-downs of F4 sent while the input window was in front");
+                        assert!(repeats > 0, "K-410: the input window took the foreground, so the held key repeated into it");
+                        let s = l.wait_shown("the step still shown after the hold", |s| s.confirm.is_some());
+                        assert_eq!(s.confirm, Some(("shut-down".to_string(), "cancel".to_string())), "K-410: 取消 selected");
+                        assert_eq!(s.text, "", "D8: the box is empty in the confirm-only state");
+                        assert!(s.ran.is_empty(), "K-410: nothing shut down: {:?}", s.ran);
+                        let m = state(&l, &setup, "the confirm-only state", |m| m.contains_key("confirm_only"));
+                        assert_eq!(need(&m, "confirm_only"), "1");
+                        // A fresh Alt+F4: PR 3's SC_CLOSE as Esc closes the step, and the confirm-only window hides.
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Alt+F4");
+                        send_keys(&[key_input(VK_MENU, false), key_input(VIRTUAL_KEY(F4), false), key_input(VIRTUAL_KEY(F4), true), key_input(VK_MENU, true)]);
+                        l.wait_hidden("a fresh Alt+F4 ends the step and hides the window");
+                        assert!(l.state().ran.is_empty(), "nothing shut down after Alt+F4");
+                        let m = state(&l, &setup, "the confirm-only state ended", |m| is(m, "confirm_only", "0"));
+                        assert_eq!(need(&m, "visible"), "0");
+                        let s = l.summon();
+                        assert_eq!(s.text, "kept", "D8: the retained query and its clock were left alone");
+                        press(VK_ESCAPE);
+                        l.wait_hidden("hidden");
+                        l.quit();
+                    }
+
+                    /// K-411 and REQ-419: the command hotkey for user item X; X removed through its menu; the hotkey
+                    /// pressed: a failure notice names the hotkey, nothing opens, the launcher lives on; on 快捷键 the row
+                    /// is marked 目标已失效 and stays.
+                    #[test]
+                    fn k411_a_removed_target_gives_a_notice_and_the_row_is_marked() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-k411");
+                        let (_exe, key) = user_item(&setup, "ft-x.exe");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F20), &key)));
+                        let mut l = setup.start_test_build();
+                        let _evidence = Evidence::new("k411_a_removed_target_gives_a_notice_and_the_row_is_marked", &setup, &l);
+                        state(&l, &setup, "the row registered, its target there", |m| command_is(m, "registered", "ready"));
+                        l.summon();
+                        let s = l.search("ft-x");
+                        assert_eq!(s.names().first(), Some(&"ft-x.exe"), "X found: {:?}", s.names());
+                        l.choose("移除条目");
+                        l.wait_shown("X removed", |s| !s.names().contains(&"ft-x.exe"));
+                        press(VK_ESCAPE);
+                        l.wait_hidden("hidden");
+                        state(&l, &setup, "the row still registered, its target gone", |m| command_is(m, "registered", "gone"));
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        let s = l.wait("K-411: the failure notice", |s| s.notice.as_deref().is_some_and(|n| n.contains(&name_of(F20)) && n.contains("已不存在")));
+                        println!("K-411: notice {:?}", s.notice);
+                        assert!(crate::record(&setup).is_none(), "K-411: nothing opened");
+                        assert!(!l.shown(), "the input window stays hidden");
+                        assert!(l.alive(), "K-411: the launcher lives on");
+                        open_settings(&l, &setup);
+                        to_hotkeys(&l, &setup);
+                        let m = state(&l, &setup, "K-411: the row marked", |m| m.get("settings_cmd_rows").is_some_and(|r| r.contains("（目标已失效）")));
+                        assert!(need(&m, "settings_cmd_rows").starts_with(&name_of(F20)), "the row names its hotkey: {m:?}");
+                        l.quit();
+                    }
+
+                    /// REQ-419 with REQ-425: a disabled target gives the failure notice; enabled again by a hand edit of
+                    /// `preferences.json`, the same row (the same binding) opens it, with no new binding.
+                    #[test]
+                    fn a_target_that_comes_back_works_again_without_a_new_binding() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-back");
+                        let (_exe, key) = user_item(&setup, "ft-x.exe");
+                        let command_json = one_command(&hk(true, true, true, F20), &key);
+                        prefs_file(&setup, &format!(r#"{{"disabled_entries":["{}"],{command_json}}}"#, json_str(&key)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("a_target_that_comes_back_works_again_without_a_new_binding", &setup, &l);
+                        let m = state(&l, &setup, "the row registered, its target disabled", |m| command_is(m, "registered", "disabled"));
+                        let binding = command(&m)[0].clone();
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        l.wait("the failure notice", |s| s.notice.as_deref().is_some_and(|n| n.contains(&name_of(F20)) && n.contains("已停用")));
+                        assert!(crate::record(&setup).is_none(), "a disabled target opens nothing");
+                        prefs_file(&setup, &format!("{{{command_json}}}"));
+                        let m = state(&l, &setup, "the target enabled again", |m| command_is(m, "registered", "ready"));
+                        assert_eq!(command(&m)[0], binding, "the same row: no new binding");
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        assert!(opened(&setup), "the same hotkey opens the target that came back");
+                        crate::close_targets();
+                        l.quit();
+                    }
+
+                    /// K-412's third press: over a full-screen program, the command hotkey is handed to it as the summon
+                    /// and history are (PR 6's guard before the command press): nothing shows and nothing is locked.
+                    #[test]
+                    fn k412_a_command_hotkey_over_full_screen_is_handed_to_the_program() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-k412");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F18), LOCK)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("k412_a_command_hotkey_over_full_screen_is_handed_to_the_program", &setup, &l);
+                        let full = Fixture::full(&setup);
+                        front(&desk, &full);
+                        state(&l, &setup, "every row yielded", |m| rows(m, "yielded") && command_is(m, "yielded", "ready"));
+                        goes_to(&l, &setup, &full, F18);
+                        assert!(l.state().ran.is_empty(), "K-412: nothing was locked");
+                        l.quit();
+                    }
+
+                    /// K-416's command half (REQ-422): ft-listed.exe on the do-not-summon list and in front, the summon and
+                    /// history yielded to it and the command row still registered; the command hotkey for user item X
+                    /// opens X; then a click on the tray icon shows the input window.
+                    #[test]
+                    fn k416_the_do_not_summon_list_never_blocks_a_command_hotkey() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-k416");
+                        let (_exe, key) = user_item(&setup, "ft-x.exe");
+                        prefs_file(&setup, &format!(r#"{{"no_summon":["{LISTED}"],{}}}"#, one_command(&hk(true, true, true, F20), &key)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("k416_the_do_not_summon_list_never_blocks_a_command_hotkey", &setup, &l);
+                        let listed = Fixture::listed(&setup);
+                        front(&desk, &listed);
+                        state(&l, &setup, "the summon and history yielded, the command row registered", |m| rows(m, "yielded") && command_is(m, "registered", "ready"));
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        assert!(opened(&setup), "K-416: X opened over the listed program");
+                        crate::close_targets();
+                        tray_click(&l);
+                        l.wait_shown("K-416: the tray click shows the input window", |_| true);
+                        hide_by_tray(&l);
+                        l.quit();
+                    }
+
+                    /// D11 at start: a command row equal to the summon hotkey waits; the summon is registered first and
+                    /// summons; the row is kept, not registered, and marked 不可用 on 快捷键 with the line naming the summon.
+                    #[test]
+                    fn d11_a_command_row_equal_to_the_summon_waits_and_the_summon_wins() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-d11");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F9), LOCK)));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("d11_a_command_row_equal_to_the_summon_waits_and_the_summon_wins", &setup, &l);
+                        let m = state(&l, &setup, "the summon registered, the row waiting", |m| registered(m) && command_is(m, "same", "ready"));
+                        assert_eq!(command(&m)[1], name_of(F9));
+                        summons(&l, F9, "launcher");
+                        assert!(l.state().ran.is_empty(), "D11: the summon summoned; nothing was locked");
+                        open_settings(&l, &setup);
+                        to_hotkeys(&l, &setup);
+                        let m = state(&l, &setup, "the row marked", |m| m.get("settings_cmd_rows").is_some_and(|r| r.contains("（不可用）")));
+                        assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}锁屏（不可用）", name_of(F9)));
+                        l.quit();
+                    }
+
+                    /// REQ-417 on the page: 锁屏 found through 查找指令, 新增… then records Ctrl+Alt+Shift+F18; the row is
+                    /// listed and saved, the hotkey works at once (the recorder logs `lock`), and again after a restart.
+                    #[test]
+                    fn the_page_adds_a_command_hotkey_that_works_at_once_and_after_a_restart() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-page");
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("the_page_adds_a_command_hotkey_that_works_at_once_and_after_a_restart", &setup, &l);
+                        open_settings(&l, &setup);
+                        to_hotkeys(&l, &setup);
+                        let m = state(&l, &setup, "the empty list and every named action", |m| m.contains_key("settings_cmd_rows"));
+                        assert_eq!(need(&m, "settings_cmd_rows"), "还没有指令快捷键。");
+                        assert!(need(&m, "settings_cmd_picks").contains("锁屏\u{3000}命名动作"), "empty 查找指令 lists the named actions: {m:?}");
+                        focus_to(&l, &setup, "cmd_find", false);
+                        type_text("锁屏");
+                        state(&l, &setup, "锁屏 first among the matches", |m| m.get("settings_cmd_picks").is_some_and(|p| p.starts_with("锁屏\u{3000}命名动作")));
+                        focus_to(&l, &setup, "cmd_picks", false);
+                        press(VK_HOME);
+                        state(&l, &setup, "锁屏 picked", |m| is(m, "settings_cmd_picked", "锁屏"));
+                        focus_to(&l, &setup, "cmd_add", true);
+                        press(VK_RETURN);
+                        state(&l, &setup, "the new row recording", |m| is(m, "settings_recording", "command new") && is(m, "settings_cmd_status", "请按下「锁屏」的快捷键…"));
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let done = format!("已为「锁屏」新增 {}。", name_of(F18));
+                        let m = state(&l, &setup, "the row added", |m| is(m, "settings_cmd_status", &done) && command_is(m, "registered", "ready"));
+                        assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}锁屏", name_of(F18)));
+                        assert!(String::from_utf8_lossy(&prefs_bytes(&setup)).contains(LOCK), "saved in preferences.json");
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        l.wait("locked at once", |s| s.ran == ["lock"]);
+                        l.quit();
+                        let l = setup.start_test_build();
+                        let m = state(&l, &setup, "the row after a restart", |m| command_is(m, "registered", "ready"));
+                        assert_eq!(command(&m)[2], LOCK);
+                        l.quit();
+                    }
+                }
             }
         }
         /// K-431's declared values: the fallback time after closing; the line for the second readings, taken after the

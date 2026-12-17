@@ -2474,6 +2474,13 @@ pub fn test_lines() -> String {
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.summon_default), "summon_default"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_field), "history"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_default), "history_default"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.list), "cmd_list"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.add), "cmd_add"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.retarget), "cmd_retarget"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.remove), "cmd_remove"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.field), "cmd_field"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.find), "cmd_find"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.picks), "cmd_picks"),
         (s.quiet.as_ref().map_or(HWND::default(), |q| q.fullscreen), "fullscreen"),
         (s.quiet.as_ref().map_or(HWND::default(), |q| q.list), "list"),
         (s.quiet.as_ref().map_or(HWND::default(), |q| q.remove), "remove"),
@@ -2790,6 +2797,9 @@ pub struct HotkeysShown {
     pub cmd_reason: String,
     pub cmd_status: String,
     pub cmd_picks: Vec<String>,
+    /// The match selected in the picker, by its name.
+    pub cmd_picked: String,
+    pub cmd: commands::Block,
 }
 
 #[cfg(feature = "desktop-tests")]
@@ -2811,6 +2821,8 @@ fn hotkeys_shown(p: &hotkeys::Page) -> HotkeysShown {
         cmd_reason: p.cmd.reason_text(),
         cmd_status: p.cmd.status_text(),
         cmd_picks: (0..controls::rows(p.cmd.picks)).map(|i| controls::row_text(p.cmd.picks, i)).collect(),
+        cmd_picked: p.cmd.picked().map(|k| k.name).unwrap_or_default(),
+        cmd: p.cmd,
     }
 }
 
@@ -2836,6 +2848,7 @@ fn hotkeys_lines(h: &HotkeysShown) -> String {
     out.push_str(&format!("settings_cmd_reason\t{}\n", esc(&h.cmd_reason)));
     out.push_str(&format!("settings_cmd_status\t{}\n", esc(&h.cmd_status)));
     out.push_str(&format!("settings_cmd_picks\t{}\n", esc(&h.cmd_picks.join(" | "))));
+    out.push_str(&format!("settings_cmd_picked\t{}\n", esc(&h.cmd_picked)));
     out
 }
 

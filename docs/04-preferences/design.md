@@ -597,3 +597,39 @@ These were measured by the probe runs of 2026-12-17 (`pr6-probe-results.md` in t
 - **The owner's checks.** These stay with the owner: an elevated program (P3) and real programs and games (P4); two
   screens; 150 %; the tray menu really opened over a full-screen program; K-412's and K-416's command-hotkey halves
   (after PR 8).
+
+## 9. Command hotkeys, the target picker and the confirm-only step (PR 8)
+
+PR 8 adds 指令快捷键 (REQ-417 to REQ-419) with D8 and the owner's D11 ruling. No crate or `windows` feature is added,
+and there is no hook, thread or timer.
+
+| Part | Where | What |
+| --- | --- | --- |
+| Rows | `ft-prefs-core/src/table.rs` | `Slot::Command(Binding)`: each command hotkey is a row of PR 5's table, registered, refused, retried, yielded and returned by the same code as the summon and history (`Class::Command` for PR 6). Order: summon, history, then the list's order. A row equal to a row ahead of it is `Unavailable(SameAs(that row))`, kept, and tried again when that row moves. New calls: `adopt_commands` (start, and every hand edit: the file wins), `add` (register, then save), `retarget`, `remove` (save, release, retry the rows that waited). |
+| D11 | `table.rs`, `ft-prefs-core/src/bindings.rs` | The summon and history win. At start they are registered first. A hand edit (and PR 10's restore) of either to a value a command row holds takes it from that row: the row is released, marked `SameAs(Summon)` or `SameAs(History)`, keeps its setting and is shown 不可用. `bindings::clashes` is the pure check PR 10 calls. A change made on the page to another row's value is refused and names it (REQ-416 ①). |
+| The event | `ft-launcher-core/src/session.rs` | `Event::CommandHotkey { key, hotkey, at }`, the effect of Enter on the target (REQ-418): a missing or disabled target gives `Notice::CommandTarget` (REQ-419); an entry launches; a named action runs; a hidden window is never hidden again, so 01's `hidden_at` and input retention are untouched. A confirm action with the window hidden opens the confirm-only state (D8). |
+| The press | `app.rs` (`on_hotkey`, `command_press`) | After the colour-dialog veto, the table's check and PR 6's guard, a command row's press reads the foreground (the origin, none when it is ours) and the pointer's monitor at the press, then dispatches the event. |
+| The page | `settings/commands.rs`, `settings/hotkeys.rs`, `settings/mod.rs` | Under the two slots: the list (`{快捷键}　{目标}` and 目标已失效, 已停用 or 不可用), 新增…, 更改目标, 删除, one recording field (PR 5's field and recorder) with its line, 查找指令 with its matches (01's own search, entries and named actions, never a content action), and a status line. |
+
+### 9.1 Choices and their reasons
+
+- **Rows of the one table, not a second registrar.** SAFE-402's order (register, save, release) and REQ-416's refusals
+  then hold for command rows with no copy, and PR 6's guard yields and returns them as any row.
+- **The picker is always on the page.** 新增… adds for the match selected in it and then records the hotkey; 更改目标
+  sets the selected row's target to it. No dialog and no second recorder.
+- **The confirm-only state keeps the session's text and `hidden_at`.** The box shows empty while the step shows; every
+  way the step ends hides the window and puts both back, so the retained query and its clock are as before (D8). The
+  summon hotkey during the step shows the input window as a summon would.
+- **A held chord (K-410).** `MOD_NOREPEAT` gives one `WM_HOTKEY`; once the confirm-only window is in front, the held key
+  repeats into it. A held Enter never confirms (03). A repeated `WM_SYSKEYDOWN` of F4 (previous-state bit set) is
+  swallowed while a confirm step shows, so PR 3's SC_CLOSE-as-Esc does not close the step at the first repeat; a fresh
+  Alt+F4 still does.
+- **A row's target is kept by key.** A target that goes (uninstalled, removed, disabled) leaves the row registered and
+  marked; when it comes back the same row works with no new binding (REQ-419).
+
+### 9.2 Limits
+
+- A row unavailable at start has no notice of its own (REQ-416 ③ asks only for the summon's and history's); its line on
+  the page says it.
+- A target missing at start because the catalog is still scanning counts as missing until the scan ends.
+- A gone target is named from its key: a user item's file name as the key holds it (upper case, `FT-X.EXE`).
