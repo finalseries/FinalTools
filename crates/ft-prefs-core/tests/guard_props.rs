@@ -1503,7 +1503,7 @@ fn add(t: &mut Counts, c: &Counts) {
 fn sweep(name: &str, elevated_events: bool, elevated_readable: bool, runs: u64, steps: u32) -> Counts {
     let mut total = Counts { r4_least_room: u64::MAX, ..Counts::default() };
     for seed in 1..=runs {
-        let mut sim = Sim::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ u64::from(elevated_events) << 1 ^ u64::from(elevated_readable) << 2, elevated_events, elevated_readable);
+        let mut sim = Sim::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ (u64::from(elevated_events) << 1) ^ (u64::from(elevated_readable) << 2), elevated_events, elevated_readable);
         sim.run(steps);
         add(&mut total, &sim.c);
     }
