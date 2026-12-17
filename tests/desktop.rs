@@ -8278,6 +8278,66 @@ mod preferences {
                         wait_until(WAIT, || crate::record(setup).is_some())
                     }
 
+                    /// How long a check that nothing opened watches the record file.
+                    const NOTHING_FOR: Duration = Duration::from_secs(3);
+
+                    /// Nothing opened: the record file stays absent for [`NOTHING_FOR`]. A probe that wrote it fails the
+                    /// test, and so does a read error other than "not found", which is never taken for absence.
+                    fn nothing_opened(setup: &Setup, why: &str) {
+                        let start = Instant::now();
+                        while start.elapsed() < NOTHING_FOR {
+                            match std::fs::metadata(&setup.record) {
+                                Ok(_) => panic!("{why}: the target opened: {:?}", crate::record(setup)),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => panic!("{why}: the record file could not be read: {e}"),
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+
+                    /// Every `command` line of one complete state file, each split; the shared `raw` keeps only the last
+                    /// line of a key.
+                    fn command_rows(setup: &Setup) -> Option<Vec<Vec<String>>> {
+                        let text = std::fs::read_to_string(setup.state_file()).ok()?;
+                        if !text.lines().any(|l| l.starts_with("catalog\t")) {
+                            return None;
+                        }
+                        Some(text.lines().filter_map(|l| l.strip_prefix("command\t")).map(|v| v.split('\t').map(str::to_string).collect()).collect())
+                    }
+
+                    /// G2 4: before any chord is sent, the command lines are exactly `want` (chord, target), in order, each
+                    /// registered and its target ready; asked for within the wait, failing with the last lines seen.
+                    fn rows_ready(l: &Launcher, setup: &Setup, want: &[(String, &str)]) {
+                        let mut last = None;
+                        let ok = wait_until(WAIT, || {
+                            assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                            last = command_rows(setup);
+                            last.as_ref().is_some_and(|rows| {
+                                rows.len() == want.len()
+                                    && rows.iter().zip(want).all(|(r, (chord, target))| {
+                                        r.len() == 5 && r[1] == *chord && r[2] == *target && r[3].starts_with("registered ") && r[4] == "ready"
+                                    })
+                            })
+                        });
+                        assert!(ok, "the command rows {want:?} registered and ready: not reached; last {last:?}");
+                    }
+
+                    /// C3: the command presses dropped so far, as the state says.
+                    fn dropped(l: &Launcher, setup: &Setup) -> u64 {
+                        count(&state(l, setup, "the presses dropped", |m| m.contains_key("presses_dropped")), "presses_dropped")
+                    }
+
+                    /// The press after `before` drops was dropped (C3), and the confirm step for `action` shows as it did:
+                    /// confirm-only, 取消 selected, nothing run.
+                    fn dropped_with_the_step_kept(l: &Launcher, setup: &Setup, before: u64, action: &str, what: &str) {
+                        let m = state(l, setup, &format!("C3: {what} dropped"), |m| count(m, "presses_dropped") > before);
+                        assert_eq!(count(&m, "presses_dropped"), before + 1, "C3: {what}: one press, one drop");
+                        assert_eq!(need(&m, "confirm_only"), "1", "C3: {what}: the step stays");
+                        let s = l.state();
+                        assert_eq!(s.confirm, Some((action.to_string(), "cancel".to_string())), "C3: {what}: 取消 still selected");
+                        assert!(s.ran.is_empty(), "C3: {what}: nothing run: {:?}", s.ran);
+                    }
+
                     /// Tab (or Shift+Tab when `back`) until the settings window's focus is on `name`; each key seen to move
                     /// the focus before the next.
                     fn focus_to(l: &Launcher, setup: &Setup, name: &str, back: bool) {
@@ -8322,10 +8382,12 @@ mod preferences {
                     /// K-410 and D8: the command hotkey for 关机, Ctrl+Alt+F4 as K-410 says, held down for two seconds over
                     /// an isolated fixture, its F4 repeating into the input window once that window shows the step and is in
                     /// front: the confirm step shows in the confirm-only state, 取消 selected, the box (the control itself)
-                    /// empty while the session keeps the retained query; nothing is shut down. The repeats are Alt+F4
-                    /// key-downs with their previous-state bit set: the launcher's own counter shows the repeat arm
-                    /// swallowed them. A fresh Alt+F4 then closes the step and hides the window, and the counter does not
-                    /// move for it. The query retained before is there at the next summon.
+                    /// empty while the session keeps the retained query; nothing is shut down. Whether the held key's
+                    /// repeats reach the edit as Alt+F4 key-downs with their previous-state bit set is not established by
+                    /// any documented contract: the two arms of the repeat filter are proved by `app.rs`'s unit tests, and
+                    /// this test prints the launcher's counter as `PR8-OPEN-CLAIM repeats delivered: <n>` either way. A
+                    /// fresh Alt+F4 then closes the step and hides the window, and the counter does not move for it. The
+                    /// query retained before is there at the next summon.
                     #[test]
                     fn k410_a_held_command_hotkey_shows_the_confirm_step_and_a_fresh_alt_f4_closes_it() {
                         let _one = serial();
@@ -8369,8 +8431,8 @@ mod preferences {
                         let m = state(&l, &setup, "the confirm-only state and the counter", |m| m.contains_key("confirm_only") && m.contains_key("repeats_swallowed"));
                         assert_eq!(need(&m, "confirm_only"), "1");
                         let swallowed = count(&m, "repeats_swallowed");
-                        println!("K-410: {} repeated Alt+F4 key-downs swallowed", swallowed - before);
-                        assert!(swallowed > before, "K-410: the repeat arm ran: the repeats were swallowed, not taken as a close");
+                        // G2 2: evidence only; the gate report quotes this line.
+                        println!("PR8-OPEN-CLAIM repeats delivered: {}", swallowed - before);
                         // A fresh Alt+F4: PR 3's SC_CLOSE as Esc closes the step, and the confirm-only window hides.
                         assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Alt+F4");
                         send_keys(&[key_input(VK_MENU, false), key_input(VIRTUAL_KEY(F4), false), key_input(VIRTUAL_KEY(F4), true), key_input(VK_MENU, true)]);
@@ -8415,7 +8477,7 @@ mod preferences {
                         let notice = s.notice.unwrap_or_default();
                         println!("K-411: notice {notice:?}");
                         assert!(notice.contains("「FT-X.EXE」"), "K-411: the notice names X: {notice}");
-                        assert!(crate::record(&setup).is_none(), "K-411: nothing opened");
+                        nothing_opened(&setup, "K-411");
                         assert!(!l.shown(), "the input window stays hidden");
                         assert!(l.alive(), "K-411: the launcher lives on");
                         open_settings(&l, &setup);
@@ -8451,7 +8513,7 @@ mod preferences {
                         hotkey_with(VIRTUAL_KEY(F20));
                         let s = l.wait("the failure notice", |s| s.notice.as_deref().is_some_and(|n| n.contains(&name_of(F20)) && n.contains("已停用")));
                         assert!(s.notice.unwrap_or_default().contains("「ft-x.exe」"), "the notice names the target");
-                        assert!(crate::record(&setup).is_none(), "a disabled target opens nothing");
+                        nothing_opened(&setup, "a disabled target");
                         prefs_file(&setup, &format!("{{{command_json}}}"));
                         let m = state(&l, &setup, "the target enabled again", |m| command_is(m, "registered", "ready"));
                         assert_eq!(command(&m)[0], binding, "the same row: no new binding");
@@ -8529,6 +8591,7 @@ mod preferences {
                         let _evidence = Evidence::new("d11_a_command_row_equal_to_the_summon_waits_and_the_summon_wins", &setup, &l);
                         let m = state(&l, &setup, "the summon registered, the row waiting", |m| registered(m) && command_is(m, "same", "ready"));
                         assert_eq!(command(&m)[1], name_of(F9));
+                        let binding = command(&m)[0].clone();
                         front_editor_if_needed();
                         summon_shows(&l, &setup, F9);
                         assert!(l.state().ran.is_empty(), "D11: the summon summoned; nothing was locked");
@@ -8538,8 +8601,10 @@ mod preferences {
                         assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}锁屏（不可用）", name_of(F9)));
                         focus_to(&l, &setup, "cmd_list", false);
                         press(VK_HOME);
-                        let m = state(&l, &setup, "the row selected and its reason", |m| m.get("settings_cmd_selected").is_some_and(|s| s != "-"));
-                        assert_eq!(need(&m, "settings_cmd_reason"), "与呼出快捷键相同，现在不可用。请录制另一个快捷键。", "D11: the line names the summon");
+                        // The row's own binding and its reason, together: no other selection or line passes.
+                        state(&l, &setup, "D11: the row selected and its line naming the summon", |m| {
+                            is(m, "settings_cmd_selected", &binding) && is(m, "settings_cmd_reason", "与呼出快捷键相同，现在不可用。请录制另一个快捷键。")
+                        });
                         l.quit();
                     }
 
@@ -8651,9 +8716,9 @@ mod preferences {
                     }
 
                     /// C1: summoned from A, then the 加入不呼出名单 hotkey pressed with the input window in front: the press
-                    /// had no outside window, so A is never added. Then a second command during a confirm-only step, the
-                    /// step's window in front: it carries its own press, again no outside window, and A is not added;
-                    /// nothing is shut down.
+                    /// had no outside window, so A is never added. Then the same hotkey during a confirm-only step over A:
+                    /// the press is dropped (C3), the step stays with 取消 selected, A is not added and nothing is shut
+                    /// down.
                     #[test]
                     fn c1_a_command_hotkey_acts_on_the_window_in_front_at_its_own_press() {
                         let _one = serial();
@@ -8667,7 +8732,8 @@ mod preferences {
                         prefs_file(&setup, &format!("{{{rows}}}"));
                         let l = setup.start_test_build();
                         let _evidence = Evidence::new("c1_a_command_hotkey_acts_on_the_window_in_front_at_its_own_press", &setup, &l);
-                        state(&l, &setup, "the rows registered", |m| m.get("command").is_some());
+                        state(&l, &setup, "the summon and history registered", registered);
+                        rows_ready(&l, &setup, &[(name_of(F18), NO_SUMMON), (name_of(F20), SHUT_DOWN)]);
                         let a = Fixture::other(&setup);
                         front(&desk, &a);
                         hotkey();
@@ -8679,16 +8745,25 @@ mod preferences {
                         let m = state(&l, &setup, "C1: the no-window notice", |m| count(m, "notices") > notices && m.contains_key("quiet_list"));
                         assert!(l.state().notice.unwrap_or_default().contains(NO_WINDOW), "C1: no outside window at the press");
                         assert_eq!(need(&m, "quiet_list"), "0", "C1: A was not added");
-                        // The second command during a confirm-only step.
+                        // The same hotkey during a confirm-only step over A, the window hidden first: dropped.
+                        if l.shown() {
+                            assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before the toggle; {}", desk_report());
+                            hotkey();
+                            l.wait_hidden("hidden by the summon hotkey");
+                        }
                         front(&desk, &a);
                         hotkey_with(VIRTUAL_KEY(F20));
                         l.wait_step("the confirm-only step");
                         assert!(wait_until(WAIT, || foreground() == l.hwnd), "the step's window in front; {}", desk_report());
                         let notices = count(&state(&l, &setup, "the notices before", |m| m.contains_key("notices")), "notices");
+                        let before = dropped(&l, &setup);
                         hotkey_with(VIRTUAL_KEY(F18));
-                        let m = state(&l, &setup, "the second command's notice", |m| count(m, "notices") > notices && is(m, "confirm_only", "0"));
-                        assert!(l.state().notice.unwrap_or_default().contains(NO_WINDOW), "C1: the second command's own press had no outside window");
+                        dropped_with_the_step_kept(&l, &setup, before, "shut-down", "加入不呼出名单 during the step");
+                        let m = state(&l, &setup, "the list and the notices after", |m| m.contains_key("quiet_list") && m.contains_key("notices"));
                         assert_eq!(need(&m, "quiet_list"), "0", "C1: A was not added");
+                        assert_eq!(count(&m, "notices"), notices, "C1: the dropped press said nothing");
+                        press(VK_ESCAPE);
+                        l.wait_hidden("Esc ends the step");
                         assert!(l.state().ran.is_empty(), "nothing shut down");
                         assert!(!saved_with(&setup, OTHER), "the list in preferences.json never names A");
                         l.quit();
@@ -8712,7 +8787,11 @@ mod preferences {
                         prefs_file(&setup, &format!("{{{rows}}}"));
                         let l = setup.start_test_build();
                         let _evidence = Evidence::new("c2_the_named_tools_work_from_a_hidden_launcher", &setup, &l);
-                        state(&l, &setup, "the rows registered", |m| m.get("command").is_some());
+                        rows_ready(
+                            &l,
+                            &setup,
+                            &[(name_of(F18), "action|window-info"), (name_of(F19), "action|color-picker"), (name_of(F20), "action|settings")],
+                        );
                         let a = Fixture::other(&setup);
                         let shows = count(&state(&l, &setup, "the showings before", |m| m.contains_key("shows")), "shows");
                         // 窗口信息: A's facts.
@@ -8753,6 +8832,92 @@ mod preferences {
                         assert_eq!(count(&m, "shows"), shows, "C2: the input window never showed");
                         assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE_SETTINGS), 1);
                         assert!(wait_until(WAIT, || live(&l).into_iter().all(|h| !is_shown(h))), "the settings window closed");
+                        l.quit();
+                    }
+
+                    /// C3 with the recorder: 关机's confirm-only step over A (K-410's Ctrl+Alt+F4), then the hotkeys of 设置,
+                    /// 取色 and 加入不呼出名单 in turn: each press is dropped, the step stays with 取消 selected, no settings
+                    /// window opens, no pick starts, A is not added, nothing is shut down. Esc then ends the step.
+                    #[test]
+                    fn c3_command_presses_during_a_confirm_step_start_nothing() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-c3-step");
+                        let rows = format!(
+                            r#""command_hotkeys":[{{"hotkey":{},"target":"{SHUT_DOWN}"}},{{"hotkey":{},"target":"action|settings"}},{{"hotkey":{},"target":"action|color-picker"}},{{"hotkey":{},"target":"{NO_SUMMON}"}}]"#,
+                            hk(true, true, false, F4),
+                            hk(true, true, true, F18),
+                            hk(true, true, true, F19),
+                            hk(true, true, true, F20)
+                        );
+                        prefs_file(&setup, &format!("{{{rows}}}"));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("c3_command_presses_during_a_confirm_step_start_nothing", &setup, &l);
+                        rows_ready(
+                            &l,
+                            &setup,
+                            &[
+                                ("Ctrl+Alt+F4".to_string(), SHUT_DOWN),
+                                (name_of(F18), "action|settings"),
+                                (name_of(F19), "action|color-picker"),
+                                (name_of(F20), NO_SUMMON),
+                            ],
+                        );
+                        let a = Fixture::other(&setup);
+                        front(&desk, &a);
+                        let f4 = VIRTUAL_KEY(F4);
+                        send_keys(&[key_input(VK_CONTROL, false), key_input(VK_MENU, false), key_input(f4, false), key_input(f4, true), key_input(VK_MENU, true), key_input(VK_CONTROL, true)]);
+                        l.wait_step("关机's confirm-only step");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the step's window in front; {}", desk_report());
+                        for (vk, what) in [(F18, "设置"), (F19, "取色"), (F20, "加入不呼出名单")] {
+                            let before = dropped(&l, &setup);
+                            hotkey_with(VIRTUAL_KEY(vk));
+                            dropped_with_the_step_kept(&l, &setup, before, "shut-down", what);
+                            assert!(live(&l).into_iter().all(|h| !is_shown(h)), "C3: {what}: no settings window");
+                            assert!(windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).is_empty(), "C3: {what}: no pick");
+                            assert!(l.state().picker.is_none(), "C3: {what}: no pick");
+                        }
+                        let m = state(&l, &setup, "the list after", |m| m.contains_key("quiet_list"));
+                        assert_eq!(need(&m, "quiet_list"), "0", "C3: A was not added");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the step's window in front before Esc");
+                        press(VK_ESCAPE);
+                        l.wait_hidden("Esc ends the step");
+                        assert!(l.state().ran.is_empty(), "nothing shut down: {:?}", l.state().ran);
+                        l.quit();
+                    }
+
+                    /// C3 with a live pick: 取色's hotkey twice over A. The first starts the pick; the second is dropped and
+                    /// the same pick stays live, one overlay; Esc ends it with no colour taken. Nothing here writes the
+                    /// clipboard: the test sends no copy and the pick ends by Esc.
+                    #[test]
+                    fn c3_a_second_pick_press_leaves_the_live_pick() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-c3-pick");
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F19), "action|color-picker")));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("c3_a_second_pick_press_leaves_the_live_pick", &setup, &l);
+                        rows_ready(&l, &setup, &[(name_of(F19), "action|color-picker")]);
+                        let a = Fixture::other(&setup);
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F19));
+                        l.wait("the pick up", |s| s.picker.as_deref() == Some("up"));
+                        let overlays = windows_of_process(ft_launcher_win::picker::CLASS, l.pid());
+                        assert_eq!(overlays.len(), 1, "one overlay");
+                        let notices = count(&state(&l, &setup, "the notices before", |m| m.contains_key("notices")), "notices");
+                        let before = dropped(&l, &setup);
+                        hotkey_with(VIRTUAL_KEY(F19));
+                        let m = state(&l, &setup, "C3: the second press dropped", |m| count(m, "presses_dropped") > before);
+                        assert_eq!(count(&m, "presses_dropped"), before + 1, "C3: one press, one drop");
+                        assert_eq!(l.state().picker.as_deref(), Some("up"), "C3: the pick is still live");
+                        assert_eq!(windows_of_process(ft_launcher_win::picker::CLASS, l.pid()), overlays, "C3: the same overlay, not destroyed");
+                        std::thread::sleep(double_click_time() + Duration::from_millis(150));
+                        press(VK_ESCAPE);
+                        assert!(wait_until(WAIT, || windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).is_empty()), "Esc ends the pick");
+                        l.wait("the pick gone", |s| s.picker.is_none());
+                        let m = state(&l, &setup, "the notices after", |m| m.contains_key("notices"));
+                        assert_eq!(count(&m, "notices"), notices, "no colour taken: no notice");
+                        assert!(!l.state().notice.unwrap_or_default().contains("已复制颜色值"), "no colour taken");
                         l.quit();
                     }
                 }

@@ -541,12 +541,17 @@ pub struct Session {
 }
 
 /// The session as it was before a confirm-only showing (D8).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ConfirmOnly {
     hidden_at: Option<u64>,
     /// The window's placement when it showed before the step; `None` when it was hidden. The query is the session's
     /// text, which the step never changes.
     was_shown: Option<Placement>,
+    /// What was attached when the step opened over a shown window: out of the scene while the step shows, back on a
+    /// cancel.
+    attached: Option<Attachment>,
+    /// The monitors when the step opened: a cancel checks the saved placement again only when they changed.
+    monitors: Vec<MonitorInfo>,
 }
 
 /// The front window's rows: a new `generation` for every change of them, and per row (bit 0 copy path, bit 1 open in
@@ -830,7 +835,7 @@ impl Session {
                 ToConfirm::Keeps => {}
                 // D8 over a shown window: the step goes and the window shows the query and the place it had; then the
                 // event acts on that window, except an edit of the box, so the query comes back exactly.
-                ToConfirm::Cancels { swallowed } if self.confirm_only.is_some_and(|c| c.was_shown.is_some()) => {
+                ToConfirm::Cancels { swallowed } if self.confirm_only.as_ref().is_some_and(|c| c.was_shown.is_some()) => {
                     self.close_step(&mut out);
                     let edits = matches!(
                         event,
@@ -845,7 +850,6 @@ impl Session {
                 // query and a deactivation gives no focus back.
                 ToConfirm::Cancels { .. } if self.confirm_only.is_some() => match event {
                     Event::Hotkey { .. } | Event::SecondInstance { .. } => self.leave_confirm_only(),
-                    Event::CommandHotkey { .. } => self.close_step(&mut out),
                     Event::Deactivated => {
                         self.end_step();
                         self.hide(now_ms, false, &mut out);
@@ -1138,12 +1142,15 @@ impl Session {
                         return;
                     };
                     let was_shown = if self.visible { self.placement } else { None };
-                    self.confirm_only = Some(ConfirmOnly { hidden_at: self.hidden_at, was_shown });
+                    // The attachment leaves the scene with the query; a hidden window has none (03's REQ-330).
+                    let attached = if self.visible { self.attached.take() } else { None };
+                    self.confirm_only = Some(ConfirmOnly { hidden_at: self.hidden_at, was_shown, attached, monitors: self.monitors.clone() });
                     self.placement = Some(p);
                     if self.visible {
-                        // The box shows empty and the window moves; the session's text, the query, stays.
-                        out.push(Effect::Move(p));
+                        // First the box shows empty, with no chip, then the window moves; the session's text, the query,
+                        // stays.
                         out.push(Effect::SetText(String::new()));
+                        out.push(Effect::Move(p));
                     } else {
                         self.visible = true;
                         out.push(Effect::Show { placement: p, text: String::new() });
@@ -1174,11 +1181,18 @@ impl Session {
         }
     }
 
-    /// The end of a confirm-only showing over a shown window, cancelled: the window shows the query and the place it
-    /// had, and the hide time is as it was (D8).
+    /// The end of a confirm-only showing over a shown window, cancelled: the window shows the query, the attachment and
+    /// the place it had, and the hide time is as it was (D8). The saved placement is kept exactly unless the monitors
+    /// changed during the step; then it is checked again by the rule a visible window follows after such a change
+    /// ([`Session::placed_again`]).
     fn back_to_shown(&mut self, p: Placement, out: &mut Vec<Effect>) {
+        let mut p = p;
         if let Some(c) = self.confirm_only.take() {
             self.hidden_at = c.hidden_at;
+            self.attached = c.attached;
+            if c.monitors != self.monitors {
+                p = Placement { new_remembered: None, ..self.placed_again(p, &self.monitors) };
+            }
         }
         self.placement = Some(p);
         out.push(Effect::Move(p));
@@ -1466,7 +1480,7 @@ impl Session {
     /// it was when it opened over a shown one (D8).
     fn close_step(&mut self, out: &mut Vec<Effect>) {
         if self.end_step().is_some() {
-            match self.confirm_only.map(|c| c.was_shown) {
+            match self.confirm_only.as_ref().map(|c| c.was_shown) {
                 Some(Some(p)) => self.back_to_shown(p, out),
                 Some(None) => self.hide(0, true, out),
                 None => out.push(Effect::Redraw),
@@ -1920,9 +1934,11 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::ActionSettingsChanged(_)
         | Event::DisabledEntries(_)
         | Event::LastCopy(_) => ToConfirm::Keeps,
+        // 04-preferences' C3: the app drops a command hotkey's press while a step shows; one that came here anyway is
+        // the step's, which does nothing with it.
+        Event::CommandHotkey { .. } => ToConfirm::Acts,
         Event::Hotkey { .. }
         | Event::SecondInstance { .. }
-        | Event::CommandHotkey { .. }
         | Event::TextChanged(_)
         | Event::Deactivated
         | Event::DragEnded { .. } => {

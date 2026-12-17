@@ -5042,6 +5042,8 @@ fn repeated_close(message: u32, wparam: usize, lp: LPARAM, confirm_shows: impl F
 thread_local! {
     /// Test builds only: the repeated Alt+F4 messages [`repeated_close`] swallowed since start (K-410).
     static REPEATS_SWALLOWED: Cell<u64> = const { Cell::new(0) };
+    /// Test builds only: the command hotkey presses C3 dropped since start, counted after the log line.
+    static PRESSES_DROPPED: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Whether a key-down message repeats a key already down: bit 30 of its `lParam`, the key's previous state.
@@ -5161,14 +5163,22 @@ fn on_hotkey(wp: WPARAM, lp: LPARAM) {
 }
 
 /// A command hotkey's press, checked by the table and let through by PR 6's guard in [`on_hotkey`] (REQ-418): the
-/// effect of Enter on its target, the launcher shown or not. The window
-/// in front at the press is read here, before anything changes, and is the origin of what the command runs; a
-/// window of FinalTools is no origin. A confirm step shows on the pointer's monitor as it was at the press (D8).
+/// effect of Enter on its target, the launcher shown or not. While something of ours asks for an answer or holds the
+/// screen, the press starts nothing (C3). The window in front at the press is read here, before anything changes,
+/// and gives the origin of what the command runs as a summon from it would (C1). A confirm step shows on the
+/// pointer's monitor as it was at the press (D8).
 fn command_press(b: table::Binding, pressed: Hotkey) {
+    let step = with(|a| a.session.confirm().is_some()).unwrap_or(false);
+    if let Some(why) = press_dropped(step, picker::overlay().is_some()) {
+        log(&format!("hotkeys: command {} {} dropped ({why})", b.get(), hotkey_text(pressed)));
+        #[cfg(feature = "desktop-tests")]
+        PRESSES_DROPPED.with(|c| c.set(c.get() + 1));
+        return;
+    }
     let Some(key) = with(|a| a.table.command(b).map(|c| c.target.key().clone())).flatten() else { return };
-    // SAFETY: plain query.
-    let fg = unsafe { GetForegroundWindow() };
-    let origin = (!fg.is_invalid() && !counts_as_ours(fg)).then_some(fg);
+    // The one reading of the window in front a summon makes, classified the same way (D9 included).
+    let fg = foreground();
+    let Press { front: fg, origin } = press_at(fg);
     refresh_monitors();
     let pointer = Monitors::pointer_of_message();
     let Some((at, known, visible)) = with(|a| (a.monitors.place_input(pointer), !a.monitors.infos.is_empty(), a.surface.shown() == Some(Mode::Launcher))) else {
@@ -5190,13 +5200,37 @@ fn command_press(b: table::Binding, pressed: Hotkey) {
     with(|a| a.press = None);
 }
 
+/// C3: why a command hotkey press starts nothing, if it does not: a confirm step shows (a command's or an ordinary
+/// one), or the picker's overlay holds the screen. Nobody can press Enter on a second command then, so the press
+/// cannot either (REQ-418).
+fn press_dropped(confirm_step: bool, picker_up: bool) -> Option<&'static str> {
+    if confirm_step {
+        Some("a confirm step shows")
+    } else if picker_up {
+        Some("the picker is live")
+    } else {
+        None
+    }
+}
+
+/// C1: the press for the window in front as [`foreground`] classifies it. Its origin is the one a summon from hidden
+/// would take from the same window (`ft_common::surface`'s `origin_of`): another program's window, or the settings
+/// window, which D9 counts as another window; none for a window of FinalTools or no window.
+fn press_at(fg: Foreground<HWND>) -> Press {
+    match fg {
+        Foreground::None => Press { front: HWND::default(), origin: None },
+        Foreground::Ours(w) => Press { front: w, origin: None },
+        Foreground::Other(w) => Press { front: w, origin: Some(w) },
+    }
+}
+
 /// What a command hotkey acts on (04's REQ-418, rule C1), taken in its press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Press {
     /// The window in front at the press, whatever it was: a tool that needs the foreground starts only while it still
     /// is.
     front: HWND,
-    /// That window when it is outside FinalTools; `None` is "no outside window", a value of its own.
+    /// The origin a summon from that window would have had; `None` is "no outside window", a value of its own.
     origin: Option<HWND>,
 }
 
@@ -6286,8 +6320,8 @@ fn hotkey_lines(a: &App) -> String {
 }
 
 /// Test builds only: PR 8's lines, after the lines above: each command row (`command`, its binding, hotkey, target
-/// key, status and the target's state now), whether a confirm-only step shows, and the repeated Alt+F4 messages
-/// swallowed (K-410).
+/// key, status and the target's state now), whether a confirm-only step shows, the repeated Alt+F4 messages
+/// swallowed (K-410) and the command presses C3 dropped.
 #[cfg(feature = "desktop-tests")]
 fn command_lines(a: &App) -> String {
     let mut out = String::new();
@@ -6306,13 +6340,11 @@ fn command_lines(a: &App) -> String {
             RowStatus::Unavailable(Why::Lost) => "lost".to_string(),
             RowStatus::Yielded => "yielded".to_string(),
         };
-        out.push_str(&format!("command	{}	{}	{}	{status}	{state}
-", c.binding.get(), hotkey_text(c.row.stored), key.as_str()));
+        out.push_str(&format!("command\t{}\t{}\t{}\t{status}\t{state}\n", c.binding.get(), hotkey_text(c.row.stored), key.as_str()));
     }
-    out.push_str(&format!("confirm_only	{}
-", u8::from(a.session.confirm_only())));
-    out.push_str(&format!("repeats_swallowed	{}
-", REPEATS_SWALLOWED.with(|c| c.get())));
+    out.push_str(&format!("confirm_only\t{}\n", u8::from(a.session.confirm_only())));
+    out.push_str(&format!("repeats_swallowed\t{}\n", REPEATS_SWALLOWED.with(|c| c.get())));
+    out.push_str(&format!("presses_dropped\t{}\n", PRESSES_DROPPED.with(|c| c.get())));
     out
 }
 
@@ -7059,11 +7091,52 @@ mod tests {
         let b = HWND(0x40 as _);
         assert_eq!(tool_target(Some(Press { front: b, origin: Some(b) }), None, launcher), ToolTarget { origin: Some(b), front: b });
         assert_eq!(tool_target(Some(Press { front: b, origin: Some(b) }), Some(a), launcher), ToolTarget { origin: Some(b), front: b });
-        // Our own settings window in front: no outside window; the settings window is what is in front.
-        assert_eq!(tool_target(Some(Press { front: settings, origin: None }), Some(a), launcher), ToolTarget { origin: None, front: settings });
+        // Our own settings window in front, built as the press builds it: D9 counts it as another window, so the tool
+        // acts on it, as an ordinary Enter after a summon from it does.
+        let press = press_at(Foreground::Other(settings));
+        assert_eq!(tool_target(Some(press), Some(a), launcher), ToolTarget { origin: Some(settings), front: settings });
         // An ordinary Enter: the surface's origin, the launcher in front.
         assert_eq!(tool_target(None, Some(a), launcher), ToolTarget { origin: Some(a), front: launcher });
         assert_eq!(tool_target(None, None, launcher), ToolTarget { origin: None, front: launcher });
+    }
+
+    /// C1 restated: for every kind of window in front, the press's origin is the one a summon from hidden takes from
+    /// it. Each window is given as [`foreground`] classifies it: `counts_as_ours` is false for the settings window
+    /// once it is up (D9) and true for every other window of the process.
+    #[test]
+    fn a_press_takes_the_origin_an_ordinary_summon_from_the_same_window_has() {
+        let (outside, launcher, settings, overlay, dialog) = (HWND(0x10 as _), HWND(0x20 as _), HWND(0x30 as _), HWND(0x40 as _), HWND(0x50 as _));
+        let cases = [
+            ("an outside window", Foreground::Other(outside)),
+            ("the desktop or none", Foreground::None),
+            ("the input window", Foreground::Ours(launcher)),
+            ("the settings window", Foreground::Other(settings)),
+            // The history shows in the input window's own window.
+            ("the history window", Foreground::Ours(launcher)),
+            ("the picker overlay", Foreground::Ours(overlay)),
+            ("a dialog of ours", Foreground::Ours(dialog)),
+        ];
+        for (what, fg) in cases {
+            for mode in [Mode::Launcher, Mode::History] {
+                let mut s: Surface<HWND> = Surface::new();
+                s.handle(surface::Event::Shown { mode, foreground: fg });
+                assert_eq!(press_at(fg).origin, s.origin(), "{what}, summoned as {mode:?}");
+            }
+            let front = match fg {
+                Foreground::None => HWND::default(),
+                Foreground::Ours(w) | Foreground::Other(w) => w,
+            };
+            assert_eq!(press_at(fg).front, front, "{what}: the window in front is the one to check");
+        }
+    }
+
+    /// C3: a press while any confirm step shows or while the picker is live starts nothing.
+    #[test]
+    fn a_press_during_a_confirm_step_or_a_live_picker_is_dropped() {
+        assert_eq!(press_dropped(false, false), None);
+        assert_eq!(press_dropped(true, false), Some("a confirm step shows"));
+        assert_eq!(press_dropped(false, true), Some("the picker is live"));
+        assert_eq!(press_dropped(true, true), Some("a confirm step shows"));
     }
 
     fn handles_for_test() -> Handles {

@@ -729,7 +729,7 @@ No crate or `windows` feature is added, and there is no hook, thread or timer.
 | Rows | `ft-prefs-core/src/table.rs` | `Slot::Command(Binding)`: each command hotkey is a row of PR 5's table, registered, refused, retried, yielded and returned by the same code as the summon and history (`Class::Command` for PR 6). Order: summon, history, then the list's order. A row equal to a row ahead of it is `Unavailable(SameAs(that row))`, kept, and tried again when that row moves. New calls: `adopt_commands` (start, and every hand edit: the file wins), `add` (register, then save), `retarget`, `remove` (save, release, retry the rows that waited). |
 | D11 | `table.rs`, `ft-prefs-core/src/bindings.rs` | The summon and history win. At start they are registered first. A hand edit (and PR 10's restore) of either to a value a command row holds takes it from that row: the row is released, marked `SameAs(Summon)` or `SameAs(History)`, keeps its setting and is shown 不可用. `bindings::clashes` is the pure check PR 10 calls. A change made on the page to another row's value is refused and names it (REQ-416 ①). |
 | The event | `ft-launcher-core/src/session.rs` | `Event::CommandHotkey { key, hotkey, at }`, the effect of Enter on the target (REQ-418): a missing or disabled target gives `Notice::CommandTarget` (REQ-419); an entry launches; a named action runs; a hidden window is never hidden again, so 01's `hidden_at` and input retention are untouched. A confirm action opens the confirm-only state (D8), the window hidden or shown. |
-| The press | `app.rs` (`on_hotkey`, `command_press`, `run_tool`) | After the colour-dialog veto, the table's check and PR 6's guard, a command row's press reads the window in front and the pointer's monitor, then dispatches the event with that press (`Press`) held for exactly that dispatch (rule C1). |
+| The press | `app.rs` (`on_hotkey`, `command_press`, `press_at`, `run_tool`) | After the colour-dialog veto, the table's check and PR 6's guard, a command row's press is dropped while a confirm step shows or the picker is live (rule C3). Otherwise it reads the window in front as a summon reads it and the pointer's monitor, then dispatches the event with that press (`Press`) held for exactly that dispatch (rule C1). |
 | The page | `settings/command_hotkeys.rs`, `settings/hotkeys.rs`, `settings/mod.rs` | Under the two slots: the list (`{快捷键}　{目标}` and its marks), 新增…, 更改目标, 删除, one recording field (PR 5's field and recorder) with its line, 查找指令 with its matches (01's own search, entries and named actions, never a content action), and a status line. |
 | 绑定快捷键 | `settings/commands.rs` (PR 7's page), `ft-prefs-core/src/commands.rs` (`Op::Bind`) | A button beside 停用, enabled for every row but a content action. It opens 快捷键 with the row chosen in the picker and starts its 新增. |
 
@@ -737,12 +737,23 @@ No crate or `windows` feature is added, and there is no hook, thread or timer.
 
 - **Rows of the one table, not a second registrar.** SAFE-402's order (register, save, release) and REQ-416's refusals
   then hold for command rows with no copy, and PR 6's guard yields and returns them as any row.
-- **What a command acts on is its own press (C1).** `command_press` reads the window in front before anything changes
-  and sets `Press { front, origin }` (`origin` is that window when it is outside FinalTools; `None` is "no outside
-  window", a value of its own). `Press` is set only around the dispatch of the press's own event and taken by the tool
-  it runs, so no remembered origin is ever used: not a summon's, not the history surface's, not an earlier command's.
-  A second command during a confirm step has its own press. Only an ordinary Enter uses the surface's origin
-  (`tool_target`). Where the focus returns after a failure (D9, `hidden_origin`) is kept apart from this.
+- **What a command acts on is its own press (C1).** `command_press` reads the window in front before anything changes,
+  with the same `foreground()` a summon uses. It sets `Press { front, origin }` by `press_at`. `origin` is the one a
+  summon from hidden would take from that window: another program's window, or the open settings window, which D9
+  counts as another window. `None` stands for "no outside window", a value of its own: a window of FinalTools (the
+  input window, the history, the picker's overlay, a dialog) or no window. So 窗口信息 by a command hotkey from 设置
+  shows the settings window's facts, as Enter after a summon from 设置 does. A unit test runs both paths over the same
+  windows. `Press` is set only around the dispatch of the press's own event and taken by the tool it runs, so no
+  remembered origin is ever used: not a summon's, not the history surface's, not an earlier command's. Only an
+  ordinary Enter uses the surface's origin (`tool_target`). Where the focus returns after a failure (D9,
+  `hidden_origin`) is kept apart from this.
+- **A press while we wait for an answer starts nothing (C3).** In the input window nobody can press Enter on a second
+  command while a confirm step shows, so by REQ-418 a press cannot either. A command hotkey pressed while any confirm
+  step shows (a command's or an ordinary one) or while the picker's overlay is up is dropped in `command_press`,
+  before its press is made, with one log line. The step stays as it is with 取消 selected, and the live pick stays.
+  A held or repeated chord therefore never restarts or answers a step. The session agrees: a `CommandHotkey` that
+  reached it during a step would be the step's, which does nothing with it. The summon and history hotkeys during a
+  step keep D8's behaviour.
 - **The named tools from a hidden launcher (C2).** 窗口信息 and 取色 check that the window in front at the press is
   still in front, where an ordinary Enter checks the launcher; their files are unchanged (the window to check was
   already a parameter). 设置 opens, or brings its window forward, through the tray's entry, which has no foreground
@@ -751,21 +762,27 @@ No crate or `windows` feature is added, and there is no hook, thread or timer.
   sets the selected row's target to it. No dialog and no second recorder. 绑定快捷键 on 指令 puts its row first among the
   matches when the search does not list it (a disabled entry).
 - **D8 without an exception.** A command hotkey's confirm step is confirm-only and on the pointer's monitor, whether the
-  window was hidden or showed a query. The box shows empty while the step shows and the session keeps its text and
-  `hidden_at`. From hidden, every way the step ends hides the window and puts both back. From a shown window, a cancel
-  (取消, Esc, a click elsewhere, typing, a second command) shows the query and the placement it had, with the hide time
-  untouched; then a summon, a deactivation or a second command acts on that window as usual, and typing is dropped. A
-  confirmed step hides the window as from hidden, the hide time as it was before the step. An ordinary Enter's step is
-  unchanged.
+  window was hidden or showed a query. The box shows empty and no attachment chip shows while the step shows, and
+  the session keeps its text, its attachment and `hidden_at`. Over a shown window the order is: the box is emptied
+  and the attachment leaves the scene, then the window moves. From hidden, every way the step ends hides the window
+  and puts both back. From a shown window, a cancel (取消, Esc, a click elsewhere, typing) shows the query, the
+  attachment and the placement it had, with the hide time untouched. If the monitors changed during the step, the
+  saved placement is checked again by the rule for a visible window after such a change (`placed_again`). It is kept
+  exactly when the monitors did not change. Then a summon or a deactivation acts on that window as usual, and typing
+  is dropped. A confirmed step hides the window as from hidden, the hide time as it was before the step. An ordinary
+  Enter's step is unchanged.
 - **A held chord (K-410).** `MOD_NOREPEAT` gives one `WM_HOTKEY`; once the confirm-only window is in front, the held key
   repeats into it. A held Enter never confirms (03). A repeated `WM_SYSKEYDOWN` of F4 (previous-state bit set) is
   swallowed while any confirm step shows, an ordinary Enter's too (`repeated_close`), so PR 3's SC_CLOSE-as-Esc does
   not close the step at the first repeat; a fresh Alt+F4 still does.
+  Whether the held key's repeats reach the input window as such messages is not established by the pages: the two arms
+  are proved by unit tests, and K-410's desktop test reports the count it saw as an open claim.
 - **The rows as they stand.** The command rows are published to the page with every change of the fixed rows (a
   change, a recovery, a retry, a non-empty reconcile, a hand edit), so the recorder's view of what is held is current.
 - **Marks and lines that fit.** A row's marks are its target's (目标已失效 or 已停用) and its hotkey's (不可用), both when
   both apply; they are drawn whole after the main part, which is cut with an ellipsis first. The reason and the status
-  line are as high as the text each says now (PR 5's estimate), so the page is laid out again when one changes.
+  line are as high as the text each says now (PR 5's estimate), so the page is laid out again when one changes. An
+  empty list draws its one row as 还没有指令快捷键。; a list with no item draws only its focus frame.
 - **A row's target is kept by key.** A target that goes (uninstalled, removed, disabled) leaves the row registered and
   marked; when it comes back the same row works with no new binding (REQ-419).
 
@@ -777,3 +794,10 @@ No crate or `windows` feature is added, and there is no hook, thread or timer.
 - A gone target is named from its key: a user item's file name as the key holds it (upper case, `FT-X.EXE`).
 - A disabled entry can be bound (REQ-425 with REQ-419): its row is marked 已停用 and a press gives the failure notice
   until it is enabled.
+- A summon over a confirm-only step that opened from hidden brings no copy in. The app asks the session whether a copy
+  may be brought in before the summon is handled (`may_bring_in`, 01 and 03's code), and the step still shows then.
+  The summon shows the retained query by its rule; the next summon from hidden brings a copy in as usual. Changing
+  this would change sealed code outside D8's lines (`d8_a_summon_over_a_hidden_origin_step_brings_no_copy_in`).
+- Over a shown window, the confirm-only step's move to the pointer's monitor can show one stale frame of the result
+  rows before the step is painted. The box is emptied and the chip removed before the move, and the code that moves
+  and paints the window is unchanged. This is cosmetic.

@@ -287,12 +287,21 @@ pub fn fit_row(main: i32, marks: i32, avail: i32) -> (i32, i32) {
     (main, main)
 }
 
+/// What the list's item `item` draws: a row's parts; for the one item of an empty list, its placeholder
+/// [`text::EMPTY`]; nothing for the focus frame of a list with no item (`u32::MAX`).
+pub fn drawn_parts(item: u32, shown: &[CommandLine]) -> (String, String) {
+    match item {
+        u32::MAX => Default::default(),
+        0 if shown.is_empty() => (text::EMPTY.to_string(), String::new()),
+        i => shown.get(i as usize).map(row_parts).unwrap_or_default(),
+    }
+}
+
 /// Draws a row of the list: the selection and focus as every list of the window draws them, the marks whole
 /// ([`fit_row`]).
 pub fn draw_row(d: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, palette: &crate::theme::Palette, font: windows::Win32::Graphics::Gdi::HFONT, pad: i32) {
     use windows::Win32::Graphics::Gdi::{DrawTextW, SelectObject, SetBkMode, SetTextColor, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT};
-    let line = if d.itemID == u32::MAX { None } else { SHOWN.with(|s| s.borrow().get(d.itemID as usize).cloned()) };
-    let (main, marks) = line.as_ref().map(row_parts).unwrap_or_default();
+    let (main, marks) = SHOWN.with(|s| drawn_parts(d.itemID, &s.borrow()));
     // The selection, the focus frame and the main part as any row; the marks drawn over the part's end.
     controls::draw_row(d, "", palette, font, pad);
     let selected = d.itemState.0 & windows::Win32::UI::Controls::ODS_SELECTED.0 != 0;
@@ -813,6 +822,17 @@ mod tests {
                 assert!(tall[6].bottom - tall[6].top > short[6].bottom - short[6].top, "{dpi} {width}: a long name makes the line taller");
             }
         }
+    }
+
+    /// G2 6: the empty list's one row is its placeholder, drawn; a list with no item draws only its focus frame.
+    #[test]
+    fn the_empty_list_draws_its_placeholder_and_no_item_draws_nothing() {
+        assert_eq!(drawn_parts(0, &[]), (text::EMPTY.to_string(), String::new()), "the empty list's one row");
+        assert_eq!(drawn_parts(u32::MAX, &[]), (String::new(), String::new()), "the focus frame with no item");
+        let rows = [line(held(), TargetState::Ready)];
+        assert_eq!(drawn_parts(0, &rows), row_parts(&rows[0]));
+        assert_eq!(drawn_parts(u32::MAX, &rows), (String::new(), String::new()));
+        assert_eq!(drawn_parts(1, &rows), (String::new(), String::new()), "past the rows");
     }
 
     /// A row's marks: the target's and the hotkey's both, each whole; the main part is cut first.
