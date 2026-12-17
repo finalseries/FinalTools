@@ -610,6 +610,14 @@ pub mod text {
     pub const RESTORE_ASK: &str = "全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单、使用历史与剪贴板历史不受影响。";
     pub const RESTORE_YES: &str = "恢复默认";
     pub const CANCEL: &str = "取消";
+    /// The confirm step's added line when a clipboard limit is lowered and the count cannot be had now (04's
+    /// integration with PR 9): the limits stay, the rest is changed.
+    pub const LIMITS_UNKNOWN: &str = "现在无法得知会移除多少条剪贴板历史，所以剪贴板历史的最大条数、保留天数和图片总量上限将保持原样，其他设置照常更改。";
+    /// The result's line for [`LIMITS_UNKNOWN`].
+    pub const LIMITS_UNKNOWN_KEPT: &str = "无法得知会移除多少条剪贴板历史，剪贴板历史的最大条数、保留天数和图片总量上限保持原样。";
+    /// The result's line when the clipboard limits were not applied after the files (declined on a recount, or the
+    /// engine's step not done; its own reason comes first).
+    pub const LIMITS_KEPT: &str = "剪贴板历史的最大条数、保留天数和图片总量上限保持原样。";
     pub const IMPORTED: &str = "已导入备份。";
     pub const RESTORED: &str = "已恢复默认设置。";
     /// Shown when the files could not be written: nothing changed.

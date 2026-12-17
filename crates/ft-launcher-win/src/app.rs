@@ -1544,7 +1544,6 @@ fn apply_startup(seam: Option<&'static dyn StartupEntry>, on: bool) -> Result<()
 /// What a backup holds now (REQ-433): the values in effect, the startup entry as the 常规 page shows it (D2), and the
 /// command data. A startup entry that cannot be read, or a build with no startup entry, refuses the export rather
 /// than writing it as off.
-#[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
 fn backup_now() -> Result<ft_prefs_core::backup::Backup, String> {
     use ft_prefs_core::backup;
     let seam = with(|a| a.startup).ok_or_else(|| backup::text::NOT_WRITTEN.to_string())?;
@@ -1569,7 +1568,6 @@ fn backup_now() -> Result<ft_prefs_core::backup::Backup, String> {
 /// Writes the backup to `path` (REQ-433). `warn` is asked first when what it would write breaks a rule import holds
 /// it to, with the reason (PR 1's Q2), and the export stops unless it answers true. A file import would refuse as too
 /// large is not written. The answer is the notice to show.
-#[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
 fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup;
     let b = backup_now()?;
@@ -1604,6 +1602,83 @@ fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Res
     }
 }
 
+/// The clipboard history's three limits in an import or a restore (04's integration with PR 9, the owner's item 26):
+/// the journal writes `clipboard.json` with the limits as stored ([`replace_settings`]); the run that finished the
+/// files then applies the wanted ones once through [`pr9::apply_agreed`], with the count the confirm step named. A
+/// start never applies them: its notice says they may not have been applied (J5c's rule, a second time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LimitsStep {
+    /// The limits as stored: nothing to apply.
+    Same,
+    /// Applied after the files; `count` is what the confirm step named (0: nothing goes).
+    Apply { wanted: ft_prefs_core::cliphold::Limits, count: usize },
+    /// A limit is lowered and the count cannot be had now: the limits stay as stored, and the notice says so.
+    Unknown,
+}
+
+impl LimitsStep {
+    /// For the clipboard settings an import or a restore brings, against the stored ones.
+    fn of(wanted: &ClipSettings) -> Option<LimitsStep> {
+        use ft_prefs_core::cliphold::Limits;
+        let stored = with(|a| a.clip)?;
+        let (want, now) = (Limits::of(wanted), Limits::of(&stored));
+        Some(if want == now {
+            LimitsStep::Same
+        } else {
+            match pr9::removal_count(want.on(stored)) {
+                Some(count) => LimitsStep::Apply { wanted: want, count },
+                // Raised only: nothing can go, the engine's step takes it without a count.
+                None if want.at_least(now) => LimitsStep::Apply { wanted: want, count: 0 },
+                None => LimitsStep::Unknown,
+            }
+        })
+    }
+
+    /// What the confirm step adds to its question.
+    fn ask_line(self) -> String {
+        match self {
+            LimitsStep::Apply { count, .. } if count > 0 => pr9::text::remove(count),
+            LimitsStep::Unknown => ft_prefs_core::backup::text::LIMITS_UNKNOWN.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// After the files: the limits applied through the engine's step, asked again with `ask` when the count moved (at
+    /// most as many times as a page edit asks). The line for the notice when they stayed as stored.
+    fn apply(self, ask: &mut dyn FnMut(&str) -> bool) -> String {
+        use ft_prefs_core::backup::text;
+        let (wanted, mut count) = match self {
+            LimitsStep::Same => return String::new(),
+            LimitsStep::Unknown => {
+                log("settings replace: the clipboard limits lower and the count is unknown; kept as stored");
+                return text::LIMITS_UNKNOWN_KEPT.to_string();
+            }
+            LimitsStep::Apply { wanted, count } => (wanted, count),
+        };
+        for _ in 0..4 {
+            let Some(base) = with(|a| a.clip) else { return format!("{}{}", pr9::text::NOT_SAVED, text::LIMITS_KEPT) };
+            match pr9::apply_agreed(wanted.on(base), count) {
+                pr9::Agreed::Applied => {
+                    log(&format!("settings replace: the clipboard limits applied ({count} items removed at most)"));
+                    return String::new();
+                }
+                pr9::Agreed::Recount(m) => {
+                    log(&format!("settings replace: the clipboard count moved to {m}; asked again"));
+                    if !ask(&pr9::text::remove(m)) {
+                        return text::LIMITS_KEPT.to_string();
+                    }
+                    count = m;
+                }
+                pr9::Agreed::NotDone(why) => {
+                    log(&format!("settings replace: the clipboard limits not applied: {why}"));
+                    return format!("{why}{}", text::LIMITS_KEPT);
+                }
+            }
+        }
+        format!("{}{}", pr9::text::BUSY, text::LIMITS_KEPT)
+    }
+}
+
 /// The settings groups replaced together through the store's journal, then applied at once through their links
 /// (REQ-434, REQ-435, SAFE-405). `expect`: the generations the values were taken at (a group accepted since refuses
 /// with [`backup::text::STALE`]). `committed` runs right after the files are in place, before anything is applied, so
@@ -1621,6 +1696,15 @@ fn replace_settings(
     use ft_prefs_core::backup::{self, HotkeyOrder};
     use ft_prefs_core::groups::Value;
     let not_written = || backup::text::NOT_WRITTEN.to_string();
+    // PR 9's hold (04's integration): the journal writes `clipboard.json` with the three limits as stored now; the
+    // run applies the wanted ones afterwards, once, through the engine's confirmed step ([`LimitsStep`]).
+    drain_mailboxes();
+    let Some(stored) = with(|a| a.clip) else { return Err(not_written()) };
+    for v in &mut values {
+        if let Value::Clipboard(c) = v {
+            *c = ft_prefs_core::cliphold::Limits::of(&stored).on(*c);
+        }
+    }
     let Some((seam, summon_now, history_now)) = with(|a| (a.startup, a.table.row(HotkeySlot::Summon).stored, a.table.row(HotkeySlot::History).stored)) else {
         return Err(not_written());
     };
@@ -1713,13 +1797,13 @@ fn with_notices_held(flow: impl FnOnce() -> Result<String, String>) -> Result<St
     r
 }
 
-/// A button of the 数据 page: the dialog for the file, the confirm step over `owner` (default 取消), then the flow. The
-/// answer is the line for the page and the notice; `None` when the user cancelled.
-#[allow(dead_code)] // WIP: the 数据 page calls it once PR 9's page wiring is in.
-pub fn backup_ui(ask: BackupAsk, owner: HWND, dpi: u32, font: windows::Win32::Graphics::Gdi::HFONT) -> Option<String> {
+/// A button of the 数据 page: the dialog for the file over `owner`, the confirm step through `confirm` (title, question,
+/// confirming button; default 取消), then the flow. The answer is the line for the page and the notice; `None` when
+/// the user cancelled.
+pub fn backup_ui(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> bool) -> Option<String> {
     use ft_prefs_core::backup::text;
     let dir = with(|a| a.store.dir().to_path_buf())?;
-    let confirm = |title: &'static str, ok: &'static str| move |q: &str| crate::dialogs::ask_confirm(owner, title, q, ok, dpi, font);
+    let confirm = |title: &'static str, ok: &'static str| move |q: &str| confirm(title, q, ok);
     let path = match ask {
         BackupAsk::Export => Some(crate::backup_dialogs::save_path(owner, &dir)?),
         BackupAsk::Import => Some(crate::backup_dialogs::open_path(owner, &dir)?),
@@ -1790,8 +1874,7 @@ fn session_takes_command_data(c: ft_prefs_core::backup::CommandData) {
 /// 导入备份 (REQ-434): the file read (at most the size cap and one byte) and checked whole, then `confirm` asked with
 /// the question (default 取消), then replaced through the journal. The answer is the notice; an empty refusal means
 /// the user cancelled.
-#[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
-fn import_backup(path: &std::path::Path, confirm: impl FnOnce(&str) -> bool) -> Result<String, String> {
+fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup::{self, ImportError};
     use ft_prefs_core::groups::Value;
     use std::io::Read;
@@ -1805,7 +1888,8 @@ fn import_backup(path: &std::path::Path, confirm: impl FnOnce(&str) -> bool) -> 
         .and_then(|f| f.take(backup::SIZE_CAP + 1).read_to_end(&mut bytes))
         .map_err(|e| refused(ImportError::Unread(e.to_string())))?;
     let b = backup::decode(&bytes).map_err(refused)?;
-    if !confirm(backup::text::IMPORT_ASK) {
+    let Some(limits) = LimitsStep::of(&b.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
+    if !confirm(&format!("{}{}", backup::text::IMPORT_ASK, limits.ask_line())) {
         return Err(String::new());
     }
     let Some(live) = with(|a| a.session.user().clone()) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
@@ -1813,21 +1897,26 @@ fn import_backup(path: &std::path::Path, confirm: impl FnOnce(&str) -> bool) -> 
     let values = vec![Value::Launcher(b.launcher.clone()), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
     let commands = b.commands.clone();
     let lines = replace_settings(values, Some(&user), Some(b.autostart), Vec::new(), move || session_takes_command_data(commands))?;
+    let kept = limits.apply(&mut confirm);
     log("backup: imported");
-    Ok(format!("{}{lines}", backup::text::IMPORTED))
+    Ok(format!("{}{lines}{kept}", backup::text::IMPORTED))
 }
 
 /// 恢复默认设置 (REQ-435): every setting to its default and the startup entry off (D2); kept: the disabled set,
 /// command hotkeys, search engines and the do-not-summon list (D11). `confirm` is asked first (default 取消). The kept
 /// values are taken after it, from the values in effect, with the generations they were accepted at, and the
 /// replacement is refused if one was accepted since (finding 11): then they are taken again, once. The D11 lines come
-/// from the same values. A smaller clipboard limit trims the history by 02's own rule, as when it is lowered by hand
-/// (the owner's reading of REQ-435). The answer is the notice; an empty refusal means the user cancelled.
-#[cfg_attr(not(feature = "desktop-tests"), allow(dead_code))] // WIP: the 数据 page calls it once PR 9 is in.
-fn restore_defaults(confirm: impl FnOnce(&str) -> bool) -> Result<String, String> {
+/// from the same values. The clipboard history's limits go to their defaults through PR 9's confirmed step after the
+/// files, with the count the confirm step names ([`LimitsStep`]). The answer is the notice; an empty refusal means
+/// the user cancelled.
+fn restore_defaults(mut confirm: impl FnMut(&str) -> bool) -> Result<String, String> {
     use ft_prefs_core::backup;
     use ft_prefs_core::groups::Value;
-    if !confirm(backup::text::RESTORE_ASK) {
+    // The defaults' clipboard limits, for the count the confirm step names.
+    let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
+    let defaults = backup::restore_defaults(&actions, &prefs, settings::hotkeys::default_of(HotkeySlot::Summon), settings::hotkeys::default_of(HotkeySlot::History));
+    let Some(limits) = LimitsStep::of(&defaults.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
+    if !confirm(&format!("{}{}", backup::text::RESTORE_ASK, limits.ask_line())) {
         return Err(String::new());
     }
     for attempt in 0..2 {
@@ -1852,8 +1941,9 @@ fn restore_defaults(confirm: impl FnOnce(&str) -> bool) -> Result<String, String
             Err(t) if t == backup::text::STALE && attempt == 0 => log("restore defaults: a kept value changed meanwhile; taken again"),
             Err(t) => return Err(t),
             Ok(lines) => {
+                let kept = limits.apply(&mut confirm);
                 log(&format!("restore defaults: done; {} command hotkeys clash", clashes.len()));
-                return Ok(format!("{}{lines}{}", backup::text::RESTORED, clashes.concat()));
+                return Ok(format!("{}{lines}{}{kept}", backup::text::RESTORED, clashes.concat()));
             }
         }
     }

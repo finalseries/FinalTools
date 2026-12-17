@@ -195,6 +195,9 @@ struct Files {
     /// The files the journal finished at start moved to their keep names, as `(holder, keep name)`: the start notice
     /// says so, once.
     kept_at_start: Vec<(Holder, String)>,
+    /// The journal found at start finished an import or a restore, or found one settled: its clipboard history limits
+    /// are never applied by a start, and the start notice says so (04's integration with PR 9).
+    limits_untold: bool,
     /// The journal is [`Journal::Pending`] because its manifest is not of this build's form: left byte for byte, so
     /// nothing says a later start finishes it (review 4, G3).
     manifest_refused: bool,
@@ -210,6 +213,7 @@ impl Files {
             journal: Journal::Unchecked,
             startup_untold: None,
             kept_at_start: Vec::new(),
+            limits_untold: false,
             manifest_refused: false,
         }
     }
@@ -609,6 +613,8 @@ fn ensure(dir: &Path, f: &mut Files, shared: &Shared) -> Journal {
             if let journal::Startup::NotApplied(on) = startup {
                 f.startup_untold = Some(on);
             }
+            // A start never applies the clipboard limits either, and cannot tell whether they differed.
+            f.limits_untold = true;
             // In the start notice with the startup warning, not as a kept-file announcement: the first drain of the
             // mailboxes would place that alone, over the warning (review 3, G1 2).
             f.kept_at_start.extend(kept.into_iter().map(|(name, keep)| (holder_of(&name), keep)));
@@ -872,6 +878,9 @@ fn cutoff(files: &Mutex<Files>) -> Start {
     }
     if let Some(on) = f.startup_untold {
         report.push((Holder::Group(Group::Preferences), Report::StartupNotApplied(on)));
+    }
+    if f.limits_untold {
+        report.push((Holder::Group(Group::Clipboard), Report::LimitsNotApplied));
     }
     report.extend(std::mem::take(&mut f.kept_at_start).into_iter().map(|(h, name)| (h, Report::KeptByImport(name))));
     let [l, c, a, p] = &f.groups;
@@ -2937,7 +2946,8 @@ mod tests {
             assert_eq!(next.load_settings(), launcher_9());
             assert_eq!(next.load_clip_settings().max_items, 30, "J1: the rest of the import, not the old file");
             let start = next.cutoff();
-            assert!(start.report.is_empty(), "{:?}", start.report);
+            // A start never applies clipboard limits, and says so (04's integration with PR 9).
+            assert_eq!(start.report, vec![(Holder::Group(Group::Clipboard), Report::LimitsNotApplied)]);
             drop(next);
             assert!(!dir.join(journal::MANIFEST).exists());
             let _ = std::fs::remove_dir_all(&dir);
@@ -3018,7 +3028,7 @@ mod tests {
                 load_all(&store);
                 assert_eq!(store.load_settings(), launcher_9());
                 let start = store.cutoff();
-                assert_eq!(start.report, vec![(Holder::Group(Group::Preferences), Report::StartupNotApplied(true))]);
+                assert_eq!(start.report, vec![(Holder::Group(Group::Preferences), Report::StartupNotApplied(true)), (Holder::Group(Group::Clipboard), Report::LimitsNotApplied)]);
                 assert!(ft_prefs_core::notice::report_notice(&start.report).unwrap().contains("可能没有应用"));
                 assert!(dir.join(journal::MANIFEST).exists(), "kept until the start notice is placed");
                 let r = store.replace(Replacement { values: new_values(), user: None, autostart: None, expect: Vec::new() }, &mut |_| panic!("J5c"));
@@ -3049,10 +3059,14 @@ mod tests {
             let start = store.cutoff();
             assert_eq!(
                 start.report,
-                vec![(Holder::Group(Group::Preferences), Report::StartupNotApplied(true)), (Holder::Group(Group::Clipboard), Report::KeptByImport(keep.clone()))]
+                vec![
+                    (Holder::Group(Group::Preferences), Report::StartupNotApplied(true)),
+                    (Holder::Group(Group::Clipboard), Report::LimitsNotApplied),
+                    (Holder::Group(Group::Clipboard), Report::KeptByImport(keep.clone()))
+                ]
             );
             let text = ft_prefs_core::notice::report_notice(&start.report).unwrap();
-            assert!(text.contains("可能没有应用") && text.contains(&keep), "{text}");
+            assert!(text.contains("可能没有应用") && text.contains("剪贴板历史的最大条数") && text.contains(&keep), "{text}");
             // The first drain holds the notices and releases them with nothing new: the start notice stays.
             assert_eq!(ft_prefs_core::notice::Held::new().release(&text, None), None);
             assert!(store.cutoff().report.iter().all(|(_, r)| !matches!(r, Report::KeptByImport(_))), "taken once");
@@ -3079,10 +3093,14 @@ mod tests {
                 load_all(&store);
                 assert_eq!(store.load_clip_settings().max_items, 30, "replaced {replaced}");
                 let start = store.cutoff();
-                assert_eq!(start.report, vec![(Holder::Group(Group::Clipboard), Report::KeptByImport(keep.clone()))], "replaced {replaced}");
+                assert_eq!(
+                    start.report,
+                    vec![(Holder::Group(Group::Clipboard), Report::LimitsNotApplied), (Holder::Group(Group::Clipboard), Report::KeptByImport(keep.clone()))],
+                    "replaced {replaced}"
+                );
                 let text = ft_prefs_core::notice::report_notice(&start.report).unwrap();
                 assert!(text.contains(&keep) && text.contains("剪贴板历史"), "{text}");
-                assert!(store.cutoff().report.is_empty(), "taken once");
+                assert!(store.cutoff().report.iter().all(|(_, r)| !matches!(r, Report::KeptByImport(_))), "taken once");
                 assert_eq!(std::fs::read_to_string(dir.join(&keep)).unwrap(), "{ unusable");
                 assert_eq!(std::fs::read_to_string(dir.join("clipboard.json")).unwrap(), new);
                 assert!(!dir.join(journal::tmp("clipboard.json")).exists() && !dir.join(journal::MANIFEST).exists());

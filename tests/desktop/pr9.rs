@@ -1295,3 +1295,53 @@ fn an_outside_lowering_with_no_engine_is_held_at_the_next_start() {
     items(&l, &setup, 5, "the start removed nothing");
     close_settings(&l);
 }
+
+/// 04's PR 10, review finding 12: the 数据 page's three backup buttons reach the flows through the page's own
+/// handler. 导出备份 writes the file the test names (`backup-path.txt`, beside the data folder); each confirm opens with
+/// 取消 the default, and Enter there changes nothing; the confirming button imports or restores; a file that is not a
+/// backup is refused before any confirm opens.
+#[test]
+fn the_backup_buttons_confirm_and_refuse_through_the_page() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr10-buttons");
+    let path = setup.root.0.join("backup.json");
+    std::fs::write(setup.data.join("backup-path.txt"), path.to_string_lossy().as_bytes()).unwrap();
+    let l = setup.start_test_build();
+    open_page(&l, &setup, "数据");
+
+    click(&l, ids::EXPORT);
+    query(&l, &setup, "exported", |m| form(m, ids::DATA_LINE).starts_with("已导出备份："));
+    assert!(path.is_file(), "the backup was written");
+
+    click(&l, ids::IMPORT);
+    let prompt = wait_dialog(&l, "导入备份");
+    enter_on_cancel(prompt);
+    wait_closed(&l, "Enter on 导入备份");
+    query(&l, &setup, "the import cancelled", |m| form(m, ids::DATA_LINE).is_empty());
+    click(&l, ids::IMPORT);
+    let prompt = wait_dialog(&l, "导入备份");
+    confirm_with(prompt, "导入");
+    wait_closed(&l, "Tab, Enter on 导入备份");
+    query(&l, &setup, "imported", |m| form(m, ids::DATA_LINE).starts_with("已导入备份。"));
+
+    std::fs::write(&path, "not a backup").unwrap();
+    click(&l, ids::IMPORT);
+    query(&l, &setup, "refused", |m| {
+        let line = form(m, ids::DATA_LINE);
+        !line.is_empty() && !line.starts_with("已导入备份")
+    });
+    wait_closed(&l, "a refused file opens no confirm");
+
+    click(&l, ids::RESTORE);
+    let prompt = wait_dialog(&l, "恢复默认设置");
+    enter_on_cancel(prompt);
+    wait_closed(&l, "Enter on 恢复默认设置");
+    query(&l, &setup, "the restore cancelled", |m| form(m, ids::DATA_LINE).is_empty());
+    click(&l, ids::RESTORE);
+    let prompt = wait_dialog(&l, "恢复默认设置");
+    confirm_with(prompt, "恢复默认");
+    wait_closed(&l, "Tab, Enter on 恢复默认设置");
+    query(&l, &setup, "restored", |m| form(m, ids::DATA_LINE).starts_with("已恢复默认设置。"));
+    close_settings(&l);
+}

@@ -636,14 +636,22 @@ pub(crate) mod tests {
     /// The keep names a run may use: up to two files kept aside, the clipboard's and the actions'.
     const KEEPS: [&str; 2] = ["clipboard.json.unreadable-7", "actions.json.unreadable-7"];
 
-    /// Which files a run replaces, how many are kept under another name first, and the startup entry it sets.
+    /// Which files a run replaces, how many are kept under another name first, the startup entry it sets, and whether
+    /// it changes the clipboard history's limits (04's integration with PR 9).
     #[derive(Clone, Copy, Debug)]
     struct Case {
         /// An import replaces all five files; a restore the four group files, `userdata.json` the sentinel.
         import: bool,
         keeps: usize,
         autostart: Option<Intent>,
+        /// The run's clipboard limits differ from the stored ones. The journal writes `clipboard.json` with the
+        /// limits as stored (its text, `new clipboard.json`); the run applies the new limits afterwards through PR 9's
+        /// step, which stores [`LIMITS`] in the file and then removes items with the confirmed count.
+        limits: bool,
     }
+
+    /// `clipboard.json` as PR 9's step stores it: the run's values with its new limits.
+    const LIMITS: &str = "new clipboard.json, its limits";
 
     impl Case {
         fn names(self) -> &'static [&'static str] {
@@ -682,11 +690,19 @@ pub(crate) mod tests {
             f
         }
 
-        /// J1: wholly the old or wholly the new, and nothing of the journal's left.
+        /// The folder after the run and PR 9's step: as [`Case::after`], with `clipboard.json` as that step stores it.
+        fn after_limits(self) -> BTreeMap<String, Vec<u8>> {
+            let mut f = self.after();
+            f.insert("clipboard.json".into(), LIMITS.as_bytes().to_vec());
+            f
+        }
+
+        /// J1: wholly the old or wholly the new, and nothing of the journal's left. The new may hold the run's new
+        /// clipboard limits only when it changes them: they are PR 9's step's, never the journal's.
         fn j1_whole(self, files: &BTreeMap<String, Vec<u8>>, what: &str) -> &'static str {
             if *files == self.before() {
                 "old"
-            } else if *files == self.after() {
+            } else if *files == self.after() || (self.limits && *files == self.after_limits()) {
                 "new"
             } else {
                 panic!("J1 broken ({what}, {self:?}): {:?}", files.iter().map(|(k, v)| (k, String::from_utf8_lossy(v))).collect::<Vec<_>>())
@@ -717,26 +733,35 @@ pub(crate) mod tests {
         for import in [true, false] {
             for keeps in 0..=2 {
                 for autostart in [None, on, off] {
-                    v.push(Case { import, keeps, autostart });
+                    v.push(Case { import, keeps, autostart, limits: false });
+                }
+                // The app's runs always set the startup entry (an import its backup's, a restore off).
+                for autostart in [on, off] {
+                    v.push(Case { import, keeps, autostart, limits: true });
                 }
             }
         }
         v
     }
 
-    /// The startup entry, and the warnings that it was not applied, or may not have been; and the keep names the
-    /// last start's recovery reported, as a mask over [`KEEPS`].
+    /// The startup entry, and the warnings that it was not applied, or may not have been; the keep names the last
+    /// start's recovery reported, as a mask over [`KEEPS`]; and the clipboard history: whether PR 9's step stored the
+    /// run's limits, whether it removed items with the confirmed count, and how often a notice said the limits were
+    /// not applied, or may not have been.
     #[derive(Clone, Copy, Debug)]
     struct Entry0 {
         state: bool,
         warnings: usize,
         kept_told: u8,
+        limits_stored: bool,
+        removed: bool,
+        limits_told: usize,
     }
 
     impl Entry0 {
         /// The entry before the run: the opposite of what the run sets.
         fn new(case: Case) -> Entry0 {
-            Entry0 { state: !case.autostart.is_some_and(|i| i.on), warnings: 0, kept_told: 0 }
+            Entry0 { state: !case.autostart.is_some_and(|i| i.on), warnings: 0, kept_told: 0, limits_stored: false, removed: false, limits_told: 0 }
         }
 
         /// The write, then its confirmation (the read back), each a step in `power`, the disk's power: a stop or a
@@ -750,12 +775,29 @@ pub(crate) mod tests {
         }
 
         /// Placing a notice, a step in `power`; `warns`: it says the startup setting was not applied, or may not have
-        /// been. Whether it was placed.
-        fn notice(&mut self, power: &MemDisk, warns: bool) -> bool {
+        /// been; `limits`: the same of the clipboard limits. Whether it was placed.
+        fn notice(&mut self, power: &MemDisk, warns: bool, limits: bool) -> bool {
             if power.dark() || power.step() != Go::Ok {
                 return false;
             }
             self.warnings += usize::from(warns);
+            self.limits_told += usize::from(limits);
+            true
+        }
+
+        /// PR 9's step after the run's files (`apply_agreed`): `clipboard.json` stored with the new limits, then the
+        /// engine's step with the confirmed count, which is the only place items go; each a step in `power`, the store
+        /// writing `disk`. Whether both were done.
+        fn agree(&mut self, power: &MemDisk, disk: &mut MemDisk) -> bool {
+            if power.dark() || power.step() != Go::Ok {
+                return false;
+            }
+            disk.files.insert("clipboard.json".into(), LIMITS.as_bytes().to_vec());
+            self.limits_stored = true;
+            if power.dark() || power.step() != Go::Ok {
+                return false;
+            }
+            self.removed = true;
             true
         }
     }
@@ -795,7 +837,8 @@ pub(crate) mod tests {
                     Mutant::Always => true,
                 };
                 let applied = wrong && entry.set(&power, Intent { on });
-                if entry.notice(&power, !applied) {
+                // The start notice always has the fixed clipboard sentence: a start never applies the limits.
+                if entry.notice(&power, !applied, true) {
                     let _ = close(disk);
                 }
             }
@@ -815,8 +858,14 @@ pub(crate) mod tests {
     fn restart(disk: &mut MemDisk, entry: &mut Entry0, case: Case, what: &str) {
         let manifest = disk.files.contains_key(MANIFEST);
         let expected = usize::from(case.autostart.is_some() && manifest);
+        let (stored, removed, told) = (entry.limits_stored, entry.removed, entry.limits_told);
         let warned = start(disk, entry).expect("a start on a working disk");
         assert_eq!(warned, expected, "J5c ({case:?}, {what}): warnings at this start");
+        assert_eq!((entry.limits_stored, entry.removed), (stored, removed), "({case:?}, {what}): a start applies no clipboard limit");
+        assert_eq!(entry.limits_told - told, expected, "({case:?}, {what}): the limits sentence with the startup warning");
+        if entry.limits_stored {
+            assert_eq!(disk.files.get("clipboard.json").map(Vec::as_slice), Some(LIMITS.as_bytes()), "({case:?}, {what}): the journal never writes over the limits PR 9's step stored");
+        }
         let all_keeps = (1u8 << case.keeps) - 1;
         assert_eq!(entry.kept_told, if manifest { all_keeps } else { 0 }, "({case:?}, {what}): the keeps this start reports");
         assert!(!disk.files.contains_key(MANIFEST), "({case:?}, {what}): a working start leaves no manifest");
@@ -827,9 +876,13 @@ pub(crate) mod tests {
     fn run_case(disk: &mut MemDisk, case: Case, entry: &mut Entry0) -> Result<Committed, NotRun> {
         let power = disk.clone();
         let r = run(disk, &case.plan(), &mut |i| entry.set(&power, i));
-        if let Ok(Committed { autostart: Some(applied), .. }) = &r {
-            if entry.notice(&power, !applied) {
-                let _ = close(disk);
+        if let Ok(Committed { finished: true, autostart, .. }) = &r {
+            // After the files: PR 9's step for the limits, then the run's notice, then the manifest closed.
+            let agreed = case.limits && entry.agree(&power, disk);
+            if let Some(applied) = autostart {
+                if entry.notice(&power, !applied, case.limits && !agreed) {
+                    let _ = close(disk);
+                }
             }
         }
         r
@@ -838,6 +891,7 @@ pub(crate) mod tests {
     /// J5 once the files are settled: the entry holds the new state only when the files are new, nothing is told
     /// without a commit, and new files without the new state were told.
     fn j5_entry(case: Case, files: &str, entry: &Entry0, what: &str) {
+        limits_property(case, files, entry, what);
         let Some(i) = case.autostart else {
             assert_eq!(entry.warnings, 0, "({case:?}, {what}): nothing to tell");
             return;
@@ -847,6 +901,22 @@ pub(crate) mod tests {
             assert_eq!(entry.warnings, 0, "J5 ({case:?}, {what}): nothing to tell without a commit");
         } else {
             assert!(entry.state == i.on || entry.warnings > 0, "J5b, J5c ({case:?}, {what}): an entry not applied is told");
+        }
+    }
+
+    /// The clipboard limits (04's integration with PR 9, condition 1): `clipboard.json` holds the limits from before
+    /// the run, or those PR 9's step stored, never the run's new limits written by the journal; items go only through
+    /// that step, after it stored them; and a run whose files are new without its limits applied told so.
+    fn limits_property(case: Case, files: &str, entry: &Entry0, what: &str) {
+        assert!(!entry.removed || entry.limits_stored, "({case:?}, {what}): items go only after the limits were stored by the step");
+        if !case.limits {
+            assert!(!entry.limits_stored && !entry.removed, "({case:?}, {what}): nothing of the clipboard's without new limits");
+            return;
+        }
+        if files == "old" {
+            assert!(!entry.limits_stored && !entry.removed, "({case:?}, {what}): no limit without the files");
+        } else {
+            assert!(entry.removed || entry.limits_told > 0, "({case:?}, {what}): limits not applied are told");
         }
     }
 
@@ -944,6 +1014,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// Condition 1 of the integration with PR 9, counted: every run that changes the clipboard limits, stopped after
+    /// each of its steps (half writes or not), then a working start. Each ends old (nothing of the limits), new with
+    /// the limits applied by PR 9's step, or new with the limits kept as stored and told; `limits_property` holds after
+    /// each, and the journal never writes over limits that step stored (`restart`). Prints the three counts.
+    #[test]
+    fn the_clipboard_limits_at_every_stop() {
+        let (mut old, mut applied, mut told, mut schedules) = (0, 0, 0, 0);
+        for case in cases().into_iter().filter(|c| c.limits) {
+            for tear in [false, true] {
+                for after in 1..=steps(case).0 + 1 {
+                    let mut disk = MemDisk::new(case.before(), Fault::Cut { after, tear });
+                    let mut entry = Entry0::new(case);
+                    let _ = run_case(&mut disk, case, &mut entry);
+                    let what = format!("cut after {after}, tear {tear}");
+                    let mut next = MemDisk::working(disk.files.clone());
+                    restart(&mut next, &mut entry, case, &what);
+                    let state = case.j1_whole(&next.files, &what);
+                    limits_property(case, state, &entry, &what);
+                    schedules += 1;
+                    match (state, entry.removed) {
+                        ("old", _) => old += 1,
+                        (_, true) => applied += 1,
+                        _ => {
+                            assert!(entry.limits_told > 0, "({case:?}, {what}): kept limits are told");
+                            told += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("clipboard limits: {schedules} stopped runs: {old} old, {applied} new with the limits applied, {told} new with the limits kept and told");
+        assert_eq!(old + applied + told, schedules);
+        assert!(old > 0 && applied > 0 && told > 0, "each outcome is reached");
+    }
+
     /// J1: a failure before the commit, once or from then on, leaves every original file as it was and nothing of
     /// the run's once the next start has cleaned; a one-off failure leaves nothing even before that.
     #[test]
@@ -1014,7 +1119,7 @@ pub(crate) mod tests {
     /// then the next start. Also returns how many of the runs were committed but unfinished.
     fn later_choice_undone(mutant: Mutant) -> (Vec<String>, usize) {
         let (mut schedules, mut unfinished) = (Vec::new(), 0);
-        for case in cases().into_iter().filter(|c| c.autostart.is_some() && c.keeps <= 1) {
+        for case in cases().into_iter().filter(|c| c.autostart.is_some() && c.keeps <= 1 && !c.limits) {
             for k in 0..steps(case).0 {
                 for fault in [Fault::Once(k), Fault::From(k)] {
                     for chosen in [false, true] {
@@ -1061,7 +1166,7 @@ pub(crate) mod tests {
     /// the manifest goes.
     #[test]
     fn j5_the_startup_entry_once() {
-        let case = Case { import: false, keeps: 0, autostart: Some(Intent { on: false }) };
+        let case = Case { import: false, keeps: 0, autostart: Some(Intent { on: false }), limits: false };
         let mut disk = MemDisk::working(case.before());
         let mut calls = 0;
         let c = run(&mut disk, &case.plan(), &mut |_| {
@@ -1096,14 +1201,14 @@ pub(crate) mod tests {
     /// A new run starts only when no journal is there: one that is there is finished first.
     #[test]
     fn a_new_run_waits_for_the_journal_to_be_finished() {
-        let case = Case { import: true, keeps: 0, autostart: Some(Intent { on: true }) };
+        let case = Case { import: true, keeps: 0, autostart: Some(Intent { on: true }), limits: false };
         let commit = 3 + case.names().len() * 3 + 3;
         let mut disk = MemDisk::new(case.before(), Fault::Once(commit + 2));
         let mut entry = Entry0::new(case);
         assert!(!run_case(&mut disk, case, &mut entry).unwrap().finished);
         let mut disk = MemDisk::working(disk.files.clone());
         let left = disk.files.clone();
-        let other = Case { import: false, keeps: 0, autostart: None };
+        let other = Case { import: false, keeps: 0, autostart: None, limits: false };
         assert!(matches!(run(&mut disk, &other.plan(), &mut |_| panic!()), Err(NotRun::InTheWay(n)) if n == MANIFEST));
         assert_eq!(disk.files, left, "refused, nothing changed");
         restart(&mut disk, &mut entry, case, "after an unfinished run");
@@ -1116,7 +1221,7 @@ pub(crate) mod tests {
     /// as evidence.
     #[test]
     fn j4_only_its_own_files() {
-        let case = Case { import: true, keeps: 0, autostart: None };
+        let case = Case { import: true, keeps: 0, autostart: None, limits: false };
         // A temporary name that is there already: the run refuses before creating anything, and nothing removes it.
         for stray in [tmp("settings.json"), MANIFEST_TMP.to_string(), STAGING.to_string()] {
             let mut files = case.before();
@@ -1218,7 +1323,7 @@ pub(crate) mod tests {
     /// The clean-up fails: the staging record stays with what it names, and the next clean-up removes them.
     #[test]
     fn a_clean_up_that_fails_is_done_later() {
-        let case = Case { import: true, keeps: 0, autostart: None };
+        let case = Case { import: true, keeps: 0, autostart: None, limits: false };
         // The run fails at the last temporary file, and the removal of the first after it fails too.
         let k = 3 + 4 * 3;
         let mut disk = MemDisk::new(case.before(), Fault::From(k));

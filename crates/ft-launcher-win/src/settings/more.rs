@@ -67,6 +67,10 @@ pub mod ids {
     pub const CLEAR_LOG: u16 = 409;
     pub const VERBOSE: u16 = 410;
     pub const DATA_LINE: u16 = 411;
+    // 04's PR 10: the backup's three buttons (REQ-433 to REQ-435).
+    pub const EXPORT: u16 = 420;
+    pub const IMPORT: u16 = 421;
+    pub const RESTORE: u16 = 422;
     // 关于
     pub const VERSION: u16 = 501;
     pub const NOTICES: u16 = 504;
@@ -102,6 +106,9 @@ pub mod text {
     pub const CLEAR_USAGE: &str = "清空使用历史…";
     pub const CLEAR_CLIPBOARD: &str = "清空剪贴板历史…";
     pub const CLEAR_LOG: &str = "清空日志…";
+    pub const EXPORT: &str = "导出备份…";
+    pub const IMPORT: &str = "导入备份…";
+    pub const RESTORE: &str = "恢复默认设置…";
     pub const VERBOSE: &str = "详细日志";
     pub const PRODUCT: &str = "FinalTools";
     pub const NOTICES: &str = "第三方组件许可声明";
@@ -174,6 +181,14 @@ pub struct AboutNow {
     pub notices: &'static str,
 }
 
+/// A backup button of the 数据 page (04's PR 10, REQ-433 to REQ-435).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backup {
+    Export,
+    Import,
+    Restore,
+}
+
 /// What the pages need from the app; installed once, before the message loop.
 #[derive(Clone, Copy)]
 pub struct MoreHooks {
@@ -189,6 +204,8 @@ pub struct MoreHooks {
     /// 详细日志; the line to show when it was not saved.
     pub verbose: fn(bool) -> Option<String>,
     pub open: fn(Folder) -> String,
+    /// 04's PR 10: the file dialog, the confirm (default 取消) and the flow; the line to show, `None` when cancelled.
+    pub backup: fn(Backup) -> Option<String>,
     pub copy_diagnostics: fn() -> String,
     pub about: fn() -> AboutNow,
 }
@@ -349,6 +366,9 @@ fn build_data(f: &mut Form, host: HWND) {
     f.button(host, ids::OPEN_DIR, text::OPEN_DIR, 120, false);
     f.gap();
     f.label(host, ids::SETTINGS_DATA, "", Role::Text, 3);
+    f.button(host, ids::EXPORT, text::EXPORT, 120, false);
+    f.button(host, ids::IMPORT, text::IMPORT, 120, true);
+    f.button(host, ids::RESTORE, text::RESTORE, 140, true);
     f.gap();
     f.label(host, ids::USAGE, "", Role::Text, 2);
     f.button(host, ids::CLEAR_USAGE, text::CLEAR_USAGE, 140, false);
@@ -858,6 +878,19 @@ pub fn command(id: u16, code: u32) -> bool {
         }
         PageId::Data => match id {
             ids::OPEN_DIR if clicked => say(ids::DATA_LINE, &(h.open)(Folder::Data)),
+            ids::EXPORT | ids::IMPORT | ids::RESTORE if clicked => {
+                let what = match id {
+                    ids::EXPORT => Backup::Export,
+                    ids::IMPORT => Backup::Import,
+                    _ => Backup::Restore,
+                };
+                let line = (h.backup)(what);
+                // REQ-431: the readouts again, the command data among them.
+                let now = (h.data_current)();
+                let _ = with_live(|l| l.shown = Shown::Data(now));
+                show_all();
+                say(ids::DATA_LINE, line.as_deref().unwrap_or(""));
+            }
             ids::CLEAR_USAGE | ids::CLEAR_CLIPBOARD | ids::CLEAR_LOG if clicked => {
                 let what = match id {
                     ids::CLEAR_USAGE => Clearing::Usage,

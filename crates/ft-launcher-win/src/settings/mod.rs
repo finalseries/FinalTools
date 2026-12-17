@@ -240,8 +240,8 @@ fn reveal(ctls: &[HWND]) {
     ensure_visible(ctls);
 }
 
-/// The settings window, if it is open: the owner of a dialog a page opens.
-fn window() -> Option<HWND> {
+/// The settings window, if it is open: the owner of a dialog a page opens (PR 7's pages; PR 9's confirms).
+pub fn window() -> Option<HWND> {
     slot().map(|w| w.hwnd)
 }
 
@@ -1316,11 +1316,6 @@ fn destroy_now() {
             let _ = DestroyWindow(w.hwnd);
         }
     }
-}
-
-/// The settings window, when it is open (PR 9's confirms are owned by it).
-pub fn window() -> Option<HWND> {
-    slot().map(|w| w.hwnd)
 }
 
 /// PR 9's pages: scrolls `ctls` into view.

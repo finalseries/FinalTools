@@ -642,12 +642,23 @@ overwritten.
     one whose files are in place is told about first (that attempt changes nothing), and while one is unfinished
     the new operation is refused with the pending notice.
   - An export when the entry cannot be read, or in a build with no startup entry, is refused with its reason.
+- **The clipboard history's limits** (the integration with PR 9; J5's rule a second time). The journal's set keeps
+  `clipboard.json`, with the backup's or the defaults' values and its three limits (最大条数, 保留天数, 图片总量上限)
+  left as stored, so the history hotkey and every other value are all or nothing with the rest. The run that finished
+  its files then applies the wanted limits once through PR 9's `apply_agreed`, with the count the confirm step named
+  (`removal_count` before it; asked again on a recount; the limits kept and named in the notice when declined, when
+  the count cannot be had and a limit lowers, or when the step is not done). A start never applies them; its notice
+  says, in one fixed sentence beside the startup warning, that the limits from the backup or the defaults were not
+  applied if they differ, and where to check them. The journal never reads or writes `clipboard-hold.json`, and no
+  backup holds it. So: all five files or none; the three limits and the startup entry after them, once, by the step
+  the person confirmed; nothing removed from the history except through that step with a zero or confirmed count.
 
 ### 10.2 Choices and their reasons
 
 - **REQ-435 and the clipboard history.** Backup, import and restore defaults never clear or overwrite the clipboard
-  history itself. When a restore or an import makes the history limit smaller, the entries beyond the new limit are
-  trimmed by 02's rule, exactly as when the limit is lowered by hand (owner's ruling).
+  history itself. When a restore or an import makes a history limit smaller, the entries beyond it go only through
+  PR 9's confirmed step, with the count the confirm step named, as when the limit is lowered on the page (owner's
+  item 26; the clipboard limits rule in 10.1).
 - **D11 on restore defaults.** The restored summon and history hotkeys are registered first and win. A command
   hotkey equal to one of them is not deleted: PR 8's table shows it unavailable (`bindings::clashes`), and the notice
   names the command, the hotkey and where to change it.
