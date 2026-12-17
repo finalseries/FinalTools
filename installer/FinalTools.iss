@@ -1,0 +1,226 @@
+; FinalTools installer, for Inno Setup 7 (https://jrsoftware.org/isinfo.php; a build-machine tool, not a dependency).
+; Compiled by scripts\release.ps1:
+;   ISCC.exe /DAppVersion=<x.y.z> /DExePath=<release finaltools.exe> [/DSetupIcon=<.ico>] [/O<output folder>] installer\FinalTools.iss
+; Per-user, no elevation: the program goes to %LOCALAPPDATA%\Programs\FinalTools ({userpf}, which Inno Setup maps to
+; {localappdata}\Programs), the uninstall entry under the current user, a Start-menu shortcut, no desktop icon.
+; User data stays where the program keeps it today, %LOCALAPPDATA%\FinalTools\launcher, whatever copy wrote it.
+;
+; /DTEST builds the variant tests\installer.rs installs into a temporary folder: another AppId, no uninstall entry
+; (CreateUninstallRegKey=no), no shortcut, no start at the end, a window class no program uses, a test Run key under
+; HKCU\Software\FinalTools\TestRun, and a test data folder beside the install folder. Nothing it touches is real.
+
+#ifndef AppVersion
+  #error AppVersion is not defined: pass /DAppVersion=x.y.z
+#endif
+#ifndef ExePath
+  #error ExePath is not defined: pass /DExePath=<path to finaltools.exe>
+#endif
+#ifdef TEST
+  #define MyAppId "FinalToolsTest"
+  #define LauncherClass "FinalTools.LauncherTest"
+  #define RunKey "Software\FinalTools\TestRun"
+#else
+  #define MyAppId "FinalTools"
+  ; The launcher window's class (ft-launcher-win's instance::CLASS): one window per running FinalTools.
+  #define LauncherClass "FinalTools.Launcher"
+  ; Where 04's 开机启动 keeps its Run value "FinalTools" (src\autostart.rs); read here, deleted only on uninstall.
+  #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+#endif
+
+[Setup]
+AppId={#MyAppId}
+AppName=FinalTools
+AppVersion={#AppVersion}
+AppVerName=FinalTools {#AppVersion}
+AppPublisher=The FinalTools contributors
+AppPublisherURL=https://github.com/finalseries/FinalTools
+AppSupportURL=https://github.com/finalseries/FinalTools/issues
+AppUpdatesURL=https://github.com/finalseries/FinalTools/releases
+VersionInfoVersion={#AppVersion}
+VersionInfoDescription=FinalTools Setup
+DefaultDirName={userpf}\FinalTools
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+SetupArchitecture=x64
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+OutputBaseFilename=FinalTools-{#AppVersion}-Setup
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ShowLanguageDialog=no
+UninstallDisplayName=FinalTools
+UninstallDisplayIcon={app}\finaltools.exe
+; A running FinalTools is asked to close by [Code] first; Restart Manager is the net ("Setup uses Windows Restart
+; Manager to detect, close, and restart applications"). The restart is ours ([Run]), not Restart Manager's.
+CloseApplications=yes
+RestartApplications=no
+#ifdef SetupIcon
+SetupIconFile={#SetupIcon}
+#endif
+#ifdef TEST
+CreateUninstallRegKey=no
+#endif
+
+[Languages]
+Name: "zh_cn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+
+[Files]
+Source: "{#ExePath}"; DestDir: "{app}"; DestName: "finaltools.exe"; Flags: ignoreversion
+Source: "{#SourcePath}\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+
+#ifndef TEST
+[Icons]
+Name: "{userprograms}\FinalTools"; Filename: "{app}\finaltools.exe"
+
+[Run]
+; Started in every mode, a silent update included (no skipifsilent); the wizard shows it as a checked box.
+Filename: "{app}\finaltools.exe"; Description: "{cm:LaunchProgram,FinalTools}"; Flags: nowait postinstall
+#endif
+
+[CustomMessages]
+zh_cn.DeleteData=是否同时删除 FinalTools 的用户数据（设置、剪贴板历史、日志）？%n%n选择「否」将保留这些数据。
+
+[Code]
+const
+  WM_CLOSE = $0010;
+  SYNCHRONIZE = $00100000;
+  WAIT_OBJECT_0 = 0;
+  { How long one FinalTools gets to end after WM_CLOSE: its one close path writes what waits, then exits. }
+  CLOSE_WAIT_MS = 10000;
+  { At most this many launcher windows are closed; each data folder has one. }
+  MAX_LAUNCHERS = 20;
+
+function GetWindowThreadProcessId(Wnd: HWND; var ProcessId: DWORD): DWORD;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+function OpenProcess(DesiredAccess: DWORD; InheritHandle: Integer; ProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+{ Asks every running FinalTools to close the way its 退出 does (WM_CLOSE to the launcher window, REQ-407's one close
+  path, so its data is written), and waits for each process to end. Restart Manager only sends session-end messages
+  and forces the process after 30 s; this is gentler and first. }
+procedure CloseRunningLaunchers;
+var
+  Wnd: HWND;
+  Pid: DWORD;
+  Proc: THandle;
+  Seen: Integer;
+begin
+  Seen := 0;
+  Wnd := FindWindowByClassName('{#LauncherClass}');
+  while (Wnd <> 0) and (Seen < MAX_LAUNCHERS) do
+  begin
+    Seen := Seen + 1;
+    Pid := 0;
+    GetWindowThreadProcessId(Wnd, Pid);
+    Log('FinalTools is running (process ' + IntToStr(Pid) + '); asking it to close');
+    PostMessage(Wnd, WM_CLOSE, 0, 0);
+    Proc := 0;
+    if Pid <> 0 then
+      Proc := OpenProcess(SYNCHRONIZE, 0, Pid);
+    if Proc <> 0 then
+    begin
+      if WaitForSingleObject(Proc, CLOSE_WAIT_MS) <> WAIT_OBJECT_0 then
+        Log('FinalTools process ' + IntToStr(Pid) + ' did not end within ' + IntToStr(CLOSE_WAIT_MS) + ' ms');
+      CloseHandle(Proc);
+    end
+    else
+      Sleep(1000);
+    Wnd := FindWindowByClassName('{#LauncherClass}');
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  { Just before the files are replaced; a failure before this leaves the running program untouched. }
+  if CurStep = ssInstall then
+    CloseRunningLaunchers;
+end;
+
+{ The executable a Run value's command names: the quoted first token, or the first token up to a space (the same
+  reading as ft-prefs-core's startup::exe_of). }
+function ExeOfCommand(const Command: String): String;
+var
+  S: String;
+  P: Integer;
+begin
+  S := TrimLeft(Command);
+  if (Length(S) > 0) and (S[1] = '"') then
+  begin
+    Delete(S, 1, 1);
+    P := Pos('"', S);
+    if P > 0 then
+      S := Copy(S, 1, P - 1);
+  end
+  else
+  begin
+    P := Pos(' ', S);
+    if P > 0 then
+      S := Copy(S, 1, P - 1);
+  end;
+  Result := S;
+end;
+
+{ 04's 开机启动 entry is removed only when it starts the copy being uninstalled; one that names another copy is kept. }
+procedure RemoveOwnStartupEntry;
+var
+  Command: String;
+begin
+  if RegQueryStringValue(HKEY_CURRENT_USER, '{#RunKey}', 'FinalTools', Command) then
+  begin
+    if SameText(ExeOfCommand(Command), ExpandConstant('{app}\finaltools.exe')) then
+    begin
+      if RegDeleteValue(HKEY_CURRENT_USER, '{#RunKey}', 'FinalTools') then
+        Log('startup entry removed')
+      else
+        Log('startup entry could not be removed');
+    end
+    else
+      Log('startup entry starts another copy; kept');
+  end;
+end;
+
+function DataFolder: String;
+begin
+#ifdef TEST
+  Result := AddBackslash(ExtractFileDir(ExpandConstant('{app}'))) + 'testdata';
+#else
+  Result := ExpandConstant('{localappdata}\FinalTools');
+#endif
+end;
+
+{ Keep is the default: a silent uninstall keeps unless /DELETEDATA=1 was given; the wizard asks, No preselected. }
+function WantsDataDeleted: Boolean;
+begin
+  if ExpandConstant('{param:DELETEDATA|0}') = '1' then
+    Result := True
+  else if UninstallSilent then
+    Result := False
+  else
+    Result := MsgBox(CustomMessage('DeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  case CurUninstallStep of
+    usUninstall:
+      CloseRunningLaunchers;
+    usPostUninstall:
+      begin
+        RemoveOwnStartupEntry;
+        if WantsDataDeleted then
+        begin
+          if DelTree(DataFolder, True, True, True) then
+            Log('user data removed')
+          else
+            Log('user data not fully removed');
+        end;
+      end;
+  end;
+end;
