@@ -1,0 +1,242 @@
+//! The installer script, compiled in its test variant (`/DTEST`, see `installer/FinalTools.iss`) and run for real
+//! into a temporary folder. The variant has another AppId, writes no uninstall entry, no shortcut, starts nothing,
+//! looks for a window class no program uses, reads a test Run key of this run alone
+//! (`HKCU\Software\FinalTools\TestRun-<pid>`) and a test data root beside the install folder: nothing here touches a
+//! real install, the real uninstall entries, the real startup entry or the real user data. The key and the folder
+//! are removed at the end, after a failing run too. Inno Setup must be on this machine (`FINALTOOLS_ISCC`, or its
+//! default folders); without it the test fails and says so.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// The Run value's name, as 04 writes it under the real Run key.
+const RUN_VALUE: &str = "FinalTools";
+
+fn iscc() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(p) = std::env::var_os("FINALTOOLS_ISCC") {
+        candidates.push(PathBuf::from(p));
+    }
+    for base in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(b) = std::env::var_os(base) {
+            let b = PathBuf::from(b);
+            let b = if base == "LOCALAPPDATA" { b.join("Programs") } else { b };
+            candidates.push(b.join("Inno Setup 7").join("ISCC.exe"));
+            candidates.push(b.join("Inno Setup 6").join("ISCC.exe"));
+        }
+    }
+    candidates.into_iter().find(|c| c.is_file()).expect(
+        "Inno Setup's ISCC.exe was not found: install Inno Setup 7 (winget install --id JRSoftware.InnoSetup.7 --exact) or set FINALTOOLS_ISCC",
+    )
+}
+
+/// Runs a program to its end and returns its output; panics with the output when it fails.
+fn run(what: &str, cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{what}: {e}"));
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{what} failed ({:?}):\n{text}", out.status.code());
+    text
+}
+
+fn reg(args: &[&str]) -> Option<String> {
+    let out = Command::new("reg.exe").args(args).output().expect("reg.exe runs");
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// This run's test Run key, under HKCU, and the same without the hive for the script's define.
+struct TestKey {
+    full: String,
+    relative: String,
+}
+
+impl TestKey {
+    fn new() -> TestKey {
+        let relative = format!(r"Software\FinalTools\TestRun-{}", std::process::id());
+        TestKey { full: format!(r"HKCU\{relative}"), relative }
+    }
+
+    fn set(&self, command: &str) {
+        reg(&["add", &self.full, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", command, "/f"]).expect("the test Run value is written");
+    }
+
+    fn value(&self) -> Option<String> {
+        reg(&["query", &self.full, "/v", RUN_VALUE])
+    }
+
+    /// Removes this run's key, and `HKCU\Software\FinalTools` when nothing else is left under it.
+    fn remove(&self) {
+        let _ = Command::new("reg.exe").args(["delete", &self.full, "/f"]).output();
+        let parent = r"HKCU\Software\FinalTools";
+        if let Some(listing) = reg(&["query", parent, "/s"]) {
+            let lines: Vec<&str> = listing.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            if lines.len() <= 1 {
+                let _ = Command::new("reg.exe").args(["delete", parent, "/f"]).output();
+            }
+        }
+    }
+}
+
+/// Setup and the uninstaller both hand the work to a second process (the loader to the real Setup, the uninstaller to a
+/// copy of itself in TEMP) and may return before it ends; each writes "Log closed." as its last log line.
+fn wait_log_closed(log: &Path) {
+    let end = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < end {
+        if std::fs::read_to_string(log).is_ok_and(|t| t.contains("Log closed.")) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!("{} was not closed within 120 s", log.display());
+}
+
+fn wait_gone(p: &Path) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while p.exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(!p.exists(), "{} is still there", p.display());
+}
+
+/// The temporary folder and the test key, removed when the test ends, however it ends.
+struct Scratch {
+    dir: PathBuf,
+    key: TestKey,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // A few tries: a log may still be open for a moment after a failing step.
+        for _ in 0..10 {
+            if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        self.key.remove();
+    }
+}
+
+/// Compiles the test variant for `version` into `out`; returns the installer's path.
+fn compile(scratch: &Scratch, version: &str, exe: &Path, out: &Path) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    run(
+        "ISCC",
+        Command::new(iscc()).args([
+            "/DTEST",
+            &format!("/DTestRunKey={}", scratch.key.relative),
+            &format!("/DAppVersion={version}"),
+            &format!("/DExePath={}", exe.display()),
+            &format!("/O{}", out.display()),
+            "/Qp",
+            &root.join("installer").join("FinalTools.iss").display().to_string(),
+        ]),
+    );
+    let setup = out.join(format!("FinalTools-{version}-Setup.exe"));
+    assert!(setup.is_file(), "{} was produced", setup.display());
+    setup
+}
+
+fn install(setup: &Path, app: &Path, log: &Path) {
+    run(
+        "setup",
+        Command::new(setup).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())]),
+    );
+    wait_log_closed(log);
+    assert!(app.join("finaltools.exe").is_file(), "the launcher was installed");
+    assert!(app.join("unins000.exe").is_file(), "the uninstaller was installed");
+}
+
+fn uninstall(app: &Path, log: &Path, extra: &[&str]) {
+    let unins = app.join("unins000.exe");
+    let mut cmd = Command::new(&unins);
+    cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", &format!("/LOG={}", log.display())]).args(extra);
+    let status = cmd.status().expect("the uninstaller runs");
+    if !status.success() {
+        std::thread::sleep(Duration::from_secs(2));
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        panic!("uninstall failed ({:?}); its log:\n{text}", status.code());
+    }
+    wait_log_closed(log);
+    wait_gone(&app.join("finaltools.exe"));
+}
+
+/// The names in a folder, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The data layout the uninstaller sees in the test variant: the root beside the install folder, the owned
+/// `launcher` folder with a settings file in it, and a file the user put beside it.
+fn lay_out_data(root: &Path) {
+    std::fs::create_dir_all(root.join("launcher")).unwrap();
+    std::fs::write(root.join("launcher").join("settings.json"), b"{}").unwrap();
+    std::fs::write(root.join("backup.json"), b"{}").unwrap();
+}
+
+#[test]
+fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
+    let version = env!("CARGO_PKG_VERSION");
+    let exe = Path::new(env!("CARGO_BIN_EXE_finaltools"));
+    let scratch = Scratch { dir: std::env::temp_dir().join(format!("ft-installer-test-{}", std::process::id())), key: TestKey::new() };
+    let tmp = &scratch.dir;
+    let _ = std::fs::remove_dir_all(tmp);
+    std::fs::create_dir_all(tmp).expect("the temporary folder is made");
+    scratch.key.remove();
+
+    // Two installers: this version and the next patch, for the upgrade in place.
+    let setup = compile(&scratch, version, exe, &tmp.join("out"));
+    let mut parts: Vec<u32> = version.split('.').map(|p| p.parse().expect("MAJOR.MINOR.PATCH")).collect();
+    assert_eq!(parts.len(), 3);
+    parts[2] += 1;
+    let next = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+    let setup_next = compile(&scratch, &next, exe, &tmp.join("out-next"));
+
+    // Install into the temporary folder: the launcher, the licences and the uninstaller; no uninstall entry.
+    let app = tmp.join("app");
+    install(&setup, &app, &tmp.join("setup-1.log"));
+    let size = std::fs::metadata(exe).unwrap().len();
+    assert_eq!(std::fs::metadata(app.join("finaltools.exe")).unwrap().len(), size, "the same file");
+    assert!(app.join("LICENSE-MIT").is_file() && app.join("LICENSE-APACHE").is_file(), "the licences");
+    assert!(reg(&["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FinalToolsTest_is1"]).is_none(), "no uninstall entry");
+
+    // An upgrade in place: the next version over the first, into the same folder, one uninstall log.
+    std::fs::write(app.join("stale.txt"), b"not ours").unwrap();
+    install(&setup_next, &app, &tmp.join("setup-upgrade.log"));
+    assert_eq!(std::fs::metadata(app.join("finaltools.exe")).unwrap().len(), size, "the launcher replaced in place");
+    let after = names(&app);
+    assert_eq!(after, ["LICENSE-APACHE", "LICENSE-MIT", "finaltools.exe", "stale.txt", "unins000.dat", "unins000.exe"], "one uninstall log, nothing doubled");
+
+    // Uninstall 1: a Run value that starts another copy is kept; without /DELETEDATA the data stays untouched.
+    let data = tmp.join("testdata");
+    lay_out_data(&data);
+    let other = format!("\"{}\" --autostart", tmp.join("elsewhere").join("finaltools.exe").display());
+    scratch.key.set(&other);
+    uninstall(&app, &tmp.join("unins-1.log"), &[]);
+    assert!(scratch.key.value().is_some_and(|v| v.contains("elsewhere")), "the foreign Run value is kept");
+    assert_eq!(names(&data), ["backup.json", "launcher"], "the data root is untouched");
+    assert!(data.join("launcher").join("settings.json").is_file());
+    assert!(!app.join("unins000.exe").exists() && !app.join("LICENSE-MIT").exists(), "the installed files are gone");
+    assert!(app.join("stale.txt").is_file(), "a file the installer did not put there stays");
+    std::fs::remove_dir_all(&app).unwrap();
+
+    // Uninstall 2: a Run value that starts the installed copy (the path spelt in another case) is removed, and
+    // /DELETEDATA=1 removes exactly the owned folder: the user's file beside it and the root stay.
+    install(&setup, &app, &tmp.join("setup-2.log"));
+    let own = format!("\"{}\" --autostart", app.join("FINALTOOLS.EXE").display().to_string().to_uppercase());
+    scratch.key.set(&own);
+    uninstall(&app, &tmp.join("unins-2.log"), &["/DELETEDATA=1"]);
+    assert!(scratch.key.value().is_none(), "the own Run value is removed");
+    assert_eq!(names(&data), ["backup.json"], "the owned folder is gone, the user's file stays");
+
+    // Uninstall 3: with nothing but the owned folder under the root, the root goes too.
+    install(&setup, &app, &tmp.join("setup-3.log"));
+    std::fs::remove_file(data.join("backup.json")).unwrap();
+    std::fs::create_dir_all(data.join("launcher")).unwrap();
+    std::fs::write(data.join("launcher").join("launcher.log"), b"").unwrap();
+    uninstall(&app, &tmp.join("unins-3.log"), &["/DELETEDATA=1"]);
+    assert!(!data.exists(), "the empty data root is removed");
+    assert!(!app.join("finaltools.exe").exists());
+}
