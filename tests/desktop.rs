@@ -775,7 +775,63 @@ fn clear_history_through_the_window_menu() {
         press(VK_DOWN);
     }
     press(VK_RETURN);
+    // 04-preferences' SAFE-404: the choice opens the confirm step, Cancel chosen; only a deliberate move to 清空使用历史
+    // and a fresh Enter clear.
+    let s = l.wait_step("the confirm step");
+    assert_eq!(s.confirm, Some(("clear-usage-history".to_string(), "cancel".to_string())));
+    press(VK_DOWN);
+    l.wait("Proceed selected", |s| s.confirm.as_ref().is_some_and(|c| c.1 == "proceed"));
+    press(VK_RETURN);
     l.wait_shown("REQ-58 recent empty", |s| s.menu.is_none() && s.section("Recent").is_empty());
+}
+
+/// 04-preferences' SAFE-404: with the window menu's confirm step showing, Enter on the default (取消) and Escape each
+/// leave the recents and the learned data untouched.
+#[test]
+fn clear_history_through_the_window_menu_cancelled_keeps_usage() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("clear-cancel");
+    let exe = setup.root.0.join("Apps").join("Tool").join("tool.exe");
+    probe_copy(&exe);
+    make_lnk(&setup.start_menu.join("Tool.lnk"), &exe, "", None);
+    let l = setup.start();
+    l.summon();
+    l.search("tool");
+    press(VK_RETURN);
+    assert!(wait_until(Duration::from_secs(5), || record(&setup).is_some()));
+    close_targets();
+    let m = ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(u16::from(b'M'));
+    // The launch hid the window; Enter on 取消 leaves it shown, the next round starts from there.
+    l.summon();
+    for (k, what) in [(VK_RETURN, "Enter on 取消"), (VK_ESCAPE, "Escape")] {
+        l.clear();
+        l.wait("recent", |s| s.section("Recent") == vec!["Tool"]);
+        chord(VK_CONTROL, m);
+        l.wait("window menu", |s| s.menu.is_some());
+        for _ in 0..3 {
+            press(VK_DOWN);
+        }
+        press(VK_RETURN);
+        let s = l.wait_step("the confirm step");
+        assert_eq!(s.confirm, Some(("clear-usage-history".to_string(), "cancel".to_string())), "{what}");
+        press(k);
+        l.wait("the step closed", |s| s.confirm.is_none());
+        if k == VK_ESCAPE {
+            // Escape on the empty input hides the window (REQ-04), as it does without a step.
+            l.wait_hidden("Escape hides");
+            l.summon();
+        }
+        l.clear();
+        let s = l.wait_shown("recents kept", |s| s.confirm.is_none() && !s.section("Recent").is_empty());
+        assert_eq!(s.section("Recent"), vec!["Tool"], "{what}: the recent stays");
+    }
+    l.quit();
+    let text = std::fs::read_to_string(setup.data.join(ft_launcher_core::persist::USER_DATA_FILE)).expect("userdata.json");
+    let u = ft_launcher_core::persist::decode_user_data(&text).expect("userdata.json decodes");
+    assert_eq!(u.recents.len(), 1, "the recent stays: {:?}", u.recents);
+    assert!(!u.history.totals.is_empty(), "the learned totals stay");
+    assert!(u.history.by_query.contains_key("tool"), "what `tool` learned stays: {:?}", u.history.by_query.keys().collect::<Vec<_>>());
 }
 
 /// REQ-71: a click on a row opens it, as Enter does.
