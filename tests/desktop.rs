@@ -10579,5 +10579,262 @@ mod preferences {
                 l.quit();
             }
         }
+
+        /// 04's PR 7: the 指令 page (REQ-424 to REQ-427). The tests drive the page through its own script seam (a
+        /// `commands-script.txt` in the test's data folder, run by `WM_TEST_SETTINGS` 7, as the plan asks for adding
+        /// without a real pick or drag) and read its `commands_` lines; the search is read from the launcher itself.
+        mod pr7 {
+            use super::*;
+
+            /// `TestCommand::Page(PageId::Commands)`: its row in `pages_shown()`.
+            const PAGE_COMMANDS: usize = 6 | (4 << 16);
+            /// `TestCommand` 7: runs the data folder's `commands-script.txt`.
+            const SCRIPT: usize = 7;
+
+            /// One complete state file: every key once (the last line of it), and the page's listed rows (`line 1`,
+            /// `line 2`) and alias rows, in order.
+            struct Page {
+                one: BTreeMap<String, String>,
+                rows: Vec<(String, String)>,
+                aliases: Vec<String>,
+            }
+
+            impl Page {
+                fn get(&self, key: &str) -> &str {
+                    self.one.get(key).map(String::as_str).unwrap_or_else(|| panic!("no {key} line in the state: {:?}", self.one))
+                }
+
+                /// The listed row whose line 1 starts with `name`.
+                fn row(&self, name: &str) -> &(String, String) {
+                    self.rows.iter().find(|r| r.0.split('　').next() == Some(name)).unwrap_or_else(|| panic!("no row {name}: {:?}", self.rows))
+                }
+
+                fn names(&self) -> Vec<&str> {
+                    self.rows.iter().filter_map(|r| r.0.split('　').next()).collect()
+                }
+            }
+
+            fn read(setup: &Setup) -> Option<Page> {
+                let text = std::fs::read_to_string(setup.state_file()).ok()?;
+                if !text.lines().any(|l| l.starts_with("catalog\t")) {
+                    return None;
+                }
+                let mut p = Page { one: BTreeMap::new(), rows: Vec::new(), aliases: Vec::new() };
+                for line in text.lines() {
+                    let Some((k, v)) = line.split_once('\t') else { continue };
+                    let rest = v.split_once('\t').map_or("", |(_, r)| r);
+                    match k {
+                        "commands_row" => {
+                            let (a, b) = rest.split_once('\t').unwrap_or((rest, ""));
+                            p.rows.push((a.to_string(), b.to_string()));
+                        }
+                        "commands_alias" => p.aliases.push(rest.to_string()),
+                        _ => {
+                            p.one.insert(k.to_string(), v.to_string());
+                        }
+                    }
+                }
+                Some(p)
+            }
+
+            /// Asks for the state until the 指令 page's lines pass `pred`; panics with the last seen.
+            fn page(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&Page) -> bool) -> Page {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                    last = read(setup).filter(|p| p.one.contains_key("commands_count"));
+                    last.as_ref().is_some_and(&pred)
+                });
+                let seen = last.map(|p| format!("{:?}\nrows {:?}\naliases {:?}", p.one, p.rows, p.aliases));
+                assert!(ok, "{what}: not reached; last state {seen:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report());
+                read(setup).unwrap()
+            }
+
+            /// Runs the page's script steps, each `(step, argument)`; every step must name something on the page.
+            fn run(l: &Launcher, setup: &Setup, steps: &[(&str, &str)]) {
+                let text = steps.iter().fold(String::new(), |mut t, (s, a)| {
+                    t.push_str(s);
+                    t.push('\t');
+                    t.push_str(a);
+                    t.push('\n');
+                    t
+                });
+                std::fs::write(setup.data.join("commands-script.txt"), text).unwrap();
+                assert_eq!(l.command(WM_TEST_SETTINGS, SCRIPT), 1, "the script ran: {steps:?}");
+            }
+
+            /// Shows 指令 in the open settings window.
+            fn to_commands(l: &Launcher, setup: &Setup) -> Page {
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_COMMANDS), 1);
+                page(l, setup, "the 指令 page", |p| p.one.get("settings_page").is_some_and(|v| v == "指令"))
+            }
+
+            /// Clears and hides the input window.
+            fn hide(l: &Launcher) {
+                l.clear();
+                press(VK_ESCAPE);
+                l.wait_hidden("the input window hidden");
+            }
+
+            /// The names the launcher finds for `q`, from an empty input.
+            fn found(l: &Launcher, q: &str) -> kit::State {
+                l.clear();
+                l.search(q)
+            }
+
+            /// K-419: two apps pinned on 指令, the second with an alias, then the second disabled there: neither its name
+            /// nor its alias finds it and it is not in the pinned area; enabled again, it is back after the first pin
+            /// and its alias finds it.
+            #[test]
+            fn k419_a_disabled_app_is_hidden_and_comes_back_in_its_place() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-k419");
+                for (name, exe) in [("Alpha Tool", "alpha.exe"), ("Bravo Tool", "bravo.exe")] {
+                    let exe = setup.root.0.join("Apps").join(exe);
+                    probe_copy(&exe);
+                    make_lnk(&setup.start_menu.join(format!("{name}.lnk")), &exe, "", None);
+                }
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k419_a_disabled_app_is_hidden_and_comes_back_in_its_place", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("query", "Alpha Tool")]);
+                page(&l, &setup, "the catalog listed", |p| p.names().contains(&"Alpha Tool"));
+                run(
+                    &l,
+                    &setup,
+                    &[
+                        ("query", "Bravo Tool"),
+                        ("select", "Bravo Tool"),
+                        ("click", "固定"),
+                        ("query", "Alpha Tool"),
+                        ("select", "Alpha Tool"),
+                        ("click", "固定"),
+                        ("alias_text", "zqalpha"),
+                        ("click", "新增别名"),
+                        ("click", "停用"),
+                    ],
+                );
+                let p = page(&l, &setup, "Alpha Tool disabled", |p| p.get("commands_disable") == "启用");
+                let (line1, line2) = p.row("Alpha Tool");
+                assert!(line1.contains("已固定") && line1.contains("已停用"), "{line1}");
+                assert!(line2.contains("别名：zqalpha"), "{line2}");
+                assert_eq!(p.get("commands_pin"), "取消固定");
+                assert!(p.aliases.iter().any(|a| a.starts_with("zqalpha　→　Alpha Tool")), "{:?}", p.aliases);
+                let prefs = std::fs::read_to_string(setup.data.join("preferences.json")).unwrap_or_default();
+                assert!(prefs.contains("alpha"), "the disabled set is saved: {prefs}");
+
+                let s = l.summon();
+                assert_eq!(s.section("Pinned"), ["Bravo Tool"], "K-419: not in the pinned area");
+                assert!(!found(&l, "alpha").names().contains(&"Alpha Tool"), "K-419: its name finds nothing");
+                assert!(!found(&l, "zqalpha").names().contains(&"Alpha Tool"), "K-419: its alias finds nothing");
+                hide(&l);
+
+                run(&l, &setup, &[("query", "Alpha Tool"), ("select", "Alpha Tool"), ("click", "启用")]);
+                page(&l, &setup, "Alpha Tool enabled", |p| p.get("commands_disable") == "停用");
+                let s = l.summon();
+                assert_eq!(s.section("Pinned"), ["Bravo Tool", "Alpha Tool"], "K-419: back in its place");
+                assert_eq!(found(&l, "zqalpha").names().first(), Some(&"Alpha Tool"), "K-419: the alias finds it again");
+                hide(&l);
+                l.quit();
+            }
+
+            /// K-420: 关机 disabled on 指令 is no longer found and 03's `actions.json` holds it; 设置 refuses 停用 and is
+            /// still found.
+            #[test]
+            fn k420_a_disabled_action_is_not_found_and_settings_refuses() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-k420");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k420_a_disabled_action_is_not_found_and_settings_refuses", &setup, &l);
+                l.summon();
+                let before = found(&l, "shutdown");
+                assert!(before.actions.iter().any(|a| a.kind == "shut-down"), "premise: shutdown finds 关机: {:?}", before.actions);
+                hide(&l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("query", "关机"), ("select", "关机"), ("click", "停用")]);
+                let p = page(&l, &setup, "关机 disabled", |p| p.get("commands_disable") == "启用");
+                assert!(p.row("关机").0.contains("已停用"), "{:?}", p.row("关机"));
+                let actions = std::fs::read_to_string(setup.data.join("actions.json")).unwrap_or_default();
+                assert!(actions.contains("shut-down"), "03's own switch holds it: {actions}");
+
+                run(&l, &setup, &[("query", "设置"), ("select", "设置"), ("click", "停用")]);
+                let p = page(&l, &setup, "设置 refused", |p| p.get("commands_status") == "「设置」不能停用。");
+                assert!(!p.row("设置").0.contains("已停用"), "{:?}", p.row("设置"));
+
+                l.summon();
+                let after = found(&l, "shutdown");
+                assert!(!after.actions.iter().any(|a| a.kind == "shut-down"), "K-420: 关机 is not found: {:?}", after.actions);
+                let settings = found(&l, "shezhi");
+                assert!(settings.actions.iter().any(|a| a.kind == "settings"), "K-420: 设置 stays: {:?}", settings.actions);
+                hide(&l);
+                l.quit();
+            }
+
+            /// K-421: a file added twice is one user item and the second add says so; a drop of a new file with one
+            /// already there adds the new one and counts the other.
+            #[test]
+            fn k421_the_same_file_added_twice_is_one_user_item() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-k421");
+                let notes = setup.root.dir("资料").join("notes.txt");
+                let plan = setup.root.dir("资料").join("plan.txt");
+                std::fs::write(&notes, b"K-421").unwrap();
+                std::fs::write(&plan, b"K-421").unwrap();
+                let (notes_s, plan_s) = (notes.display().to_string(), plan.display().to_string());
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k421_the_same_file_added_twice_is_one_user_item", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("drop", &notes_s)]);
+                page(&l, &setup, "the first add", |p| p.get("commands_status") == "已添加 1 个条目。");
+                run(&l, &setup, &[("drop", &notes_s)]);
+                page(&l, &setup, "the second add", |p| p.get("commands_status") == "「notes.txt」已经在自添条目里。");
+                run(&l, &setup, &[("drop", &notes_s), ("drop", &plan_s)]);
+                page(&l, &setup, "a drop of two", |p| p.get("commands_status") == "已添加 1 个条目，1 个已经存在。");
+                run(&l, &setup, &[("filter", "2")]);
+                let p = page(&l, &setup, "自添条目", |p| p.get("commands_filter") == "自添条目");
+                assert_eq!(p.names(), ["notes.txt", "plan.txt"], "K-421: one item each");
+
+                l.summon();
+                let s = found(&l, "notes");
+                assert_eq!(s.names().iter().filter(|n| **n == "notes.txt").count(), 1, "K-421: found once: {:?}", s.names());
+                hide(&l);
+                l.quit();
+            }
+
+            /// SAFE-404: 移除 opens the confirm row with the focus on 取消, so Enter keeps the item; only the row's own
+            /// 移除 removes it.
+            #[test]
+            fn removing_a_user_item_asks_first_and_enter_keeps_it() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-confirm");
+                let old = setup.root.dir("资料").join("old.txt");
+                std::fs::write(&old, b"SAFE-404").unwrap();
+                setup.write_user_data(&user_with(&[(&old, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("removing_a_user_item_asks_first_and_enter_keeps_it", &setup, &l);
+                let hwnd = open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", "old.txt"), ("click", "移除")]);
+                let p = page(&l, &setup, "the confirm row", |p| p.get("commands_confirm").starts_with("1\t"));
+                assert_eq!(p.get("commands_confirm"), "1\t移除自添条目「old.txt」？它的别名、固定与使用历史会一并删除。");
+                assert_eq!(p.get("commands_focus"), "confirm_cancel", "SAFE-404: 取消 is the default");
+                assert!(wait_until(WAIT, || foreground() == hwnd), "the settings window in front\n{}", desk_report());
+                press(VK_RETURN);
+                let p = page(&l, &setup, "the row closed by Enter", |p| p.get("commands_confirm").starts_with("0\t"));
+                assert_eq!(p.names(), ["old.txt"], "Enter on 取消 keeps the item");
+
+                run(&l, &setup, &[("select", "old.txt"), ("click", "移除"), ("confirm", "")]);
+                let p = page(&l, &setup, "the item removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert!(p.names().is_empty(), "{:?}", p.rows);
+                l.quit();
+            }
+        }
     }
 }

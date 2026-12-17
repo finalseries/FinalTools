@@ -840,7 +840,7 @@ pub fn test_lines(esc: impl Fn(&str) -> String) -> String {
 /// text), `filter` (a category list row), `select` (the listed row whose name is the argument), `alias_select` (the
 /// alias), `alias_text` (the alias field's text), `click` (the button with this text, through the page's own click),
 /// `enter` (Enter on the button with this text, or `alias_field`), `drop` (a path, as a drop: each `drop` line joins one
-/// drop). `false` when the page is not shown or a step names nothing.
+/// drop), `confirm` (the open confirm row's 移除 or 全部移除, whose text the list's own 移除 shares). `false` when the page is not shown or a step names nothing.
 #[cfg(feature = "desktop-tests")]
 pub fn test_script(script: &str) -> bool {
     let mut dropped: Vec<String> = Vec::new();
@@ -888,6 +888,14 @@ pub fn test_script(script: &str) -> bool {
                 }
             }
             "drop" => dropped.push(arg.to_string()),
+            "confirm" => {
+                if STATE.with(|st| st.borrow().confirm.is_none()) {
+                    return false;
+                }
+                // SAFETY: a plain query of our own control's id.
+                let id = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(p.confirm_ok) } as u16;
+                click(&p, id);
+            }
             _ => return false,
         }
     }

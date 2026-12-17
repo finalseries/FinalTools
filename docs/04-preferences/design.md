@@ -527,3 +527,38 @@ the program the person types in, and a page already shown re-reads names at its 
 - The guard that keeps a press from a recording field while a nested loop of ours runs cannot be reached on the
   desktop, since entering any such loop ends the recording first (a focus loss, a deactivation, the window's move,
   size or menu loop); a unit test covers its decision and a hand check its wiring.
+
+## 8. The command overview, disabling, aliases and user items on the 指令 page (PR 7)
+
+PR 7 adds the fifth page, 指令 (REQ-424 to REQ-427), and the disabled set's effect on 01's session. No crate, `windows`
+feature, hook, thread or timer is added.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The disabled filter | `ft-launcher-core/src/session.rs` | `Event::DisabledEntries` carries `preferences.json`'s 停用的条目 at start and at each change of the file, and refreshes only if the set changed. A disabled entry is in no result, no pinned and no recent area; a menu or row shown before the change opens nothing. Nothing of it is deleted, so enabling it shows it where it was (K-419). `Session::disabled(key)` answers for an entry and a named action alike (an action through 03's `actions.json`), for PR 8's command hotkeys. |
+| D4 | `ft-launcher-core/src/user.rs` | `check_alias`, `add_alias`, `set_aliases` and the new `rename_alias` compare aliases folded as REQ-41 folds a query: case, full-width letters and digits, white space at both ends. One entry never has two aliases equal after folding; different entries may share one. `Command::RenameAlias` replaces an alias in its place. |
+| The model | `ft-prefs-core/src/commands.rs` | Pure. The rows (system entries, user items, the named actions this build runs, the content actions), the category filter and the search with 01's matcher over the names and aliases, what each row allows (设置 is never disabled, a content action is never pinned or aliased, only a user item is removed), the alias list with its owners, and every text of the page. |
+| The page | `ft-launcher-win/src/settings/commands.rs` | 查找 and the category list; the overview, an owner-drawn list of two lines a row; 固定 / 停用 / 移除 for the selected row, 添加文件… / 添加文件夹… / 移除全部失效项 for the list; the alias list with its field, 新增别名, 修改, 删除; one status line under each block. Files dropped on the window are added (`DragAcceptFiles` on the settings window while the page shows). |
+| The hub | `app.rs` (`commands_apply`) | One edit of the page: pins, user items and aliases go to 01's session as its own commands; an entry's 停用 changes `preferences.json` and an action's changes `actions.json`, each under the store's generation as the other pages do; a removed user item leaves the disabled set too. The overview is read again after each edit and when the catalog, 01's user data or a settings file changes. |
+
+### 8.1 Choices and their reasons
+
+- **A filter, not a deletion.** REQ-425 says a disabled command is kept; the session leaves it out where it would show
+  and keeps the pin, its place, the aliases and the usage history, so enabling it again is exact.
+- **03's switch for actions.** A named or content action has one 停用 setting, `actions.json`'s `disabled`; the page
+  writes that one, so 03's own settings and the page cannot disagree.
+- **Confirm rows, not dialogs** (SAFE-404). 移除 and 移除全部失效项 open a row under the buttons with 取消 focused. No
+  nested message loop is entered, so the tray, 退出 and the hotkeys need nothing new, and a held Enter lands on 取消.
+- **Drops.** "If the value of the iFile parameter is 0xFFFFFFFF, DragQueryFile returns a count of the files dropped"
+  and "If the lpszFile buffer address is NULL, the return value is the required size, in characters, of the buffer,
+  not including the terminating null character" (Microsoft Learn, DragQueryFileW). Every path of one drop is one
+  add, so its status counts them together.
+
+### 8.2 Limits
+
+- 添加文件… and 添加文件夹… use 01's picker, one path per pick; several at once come by dropping. A multi-select picker
+  needs an addition to sealed `dialogs.rs`.
+- The Microsoft pages do not say whether a drop on a child control reaches the window that accepted files; a real
+  drag is the owner's hand check, and the desktop tests add through the page's script seam.
+- The 绑定快捷键 button of REQ-425 comes with PR 8; this page shows the bound hotkeys.
+- A usage change made in the input window while the page shows is seen at the page's next refresh.
