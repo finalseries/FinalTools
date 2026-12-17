@@ -12728,6 +12728,27 @@ mod preferences {
                 l.quit();
             }
 
+            /// The 指令 page's first paint draws rows that have no second line (every named action) and the launcher
+            /// lives on: from the page's showing it answers a query every 100 ms for 2 s. Before the fix the row
+            /// drawing handed DrawTextW an empty buffer inside WM_DRAWITEM, and the launcher ended about 140 ms after
+            /// the page showed (exit code 0xC000041D, an exception in a window callback).
+            #[test]
+            fn the_page_draws_rows_without_a_second_line_and_the_launcher_lives_on() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-paint");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("the_page_draws_rows_without_a_second_line_and_the_launcher_lives_on", &setup, &l);
+                open_settings(&l, &setup);
+                let p = to_commands(&l, &setup);
+                assert!(p.rows.iter().any(|(_, line2)| line2.is_empty()), "premise: a listed row has no second line: {:?}", p.rows);
+                for i in 0..20 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered query {i} after the page showed");
+                }
+                l.quit();
+            }
+
             /// K-421: a file added twice is one user item and the second add says so; a drop of a new file with one
             /// already there adds the new one and counts the other.
             #[test]

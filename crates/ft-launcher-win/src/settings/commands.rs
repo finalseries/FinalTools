@@ -1162,17 +1162,22 @@ pub fn draw_row(d: &DRAWITEMSTRUCT, palette: &Palette, font: HFONT, dpi: u32) {
         .flatten();
     let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
     let (fore, second) = if selected { (palette.selected_text, palette.selected_text) } else { (palette.text, palette.secondary) };
-    // The fill and the focus frame as every list row of the window.
+    // The fill and the focus frame as every list row of the window (its empty text makes no text call).
     controls::draw_row(d, "", palette, font, 0);
     let r = d.rcItem;
     let pad = s(PAD_DIP, dpi);
     let half = (r.bottom - r.top) / 2;
     let Some((l1, l2)) = row else { return };
-    // SAFETY: drawing into the device context the list handed us, with our own font.
+    // SAFETY: drawing into the device context the list handed us, with our own font; each buffer holds at least one
+    // unit and outlives its call.
     unsafe {
         let old = SelectObject(d.hDC, font.into());
         SetBkMode(d.hDC, TRANSPARENT);
         for (text, colour, top, bottom) in [(l1, fore, r.top + 2, r.top + half), (l2, second, r.top + half, r.bottom - 2)] {
+            // A row of one line (a named action has no second line) draws nothing for the other.
+            if text.is_empty() {
+                continue;
+            }
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             let mut tr = RECT { left: r.left + pad, top, right: r.right - pad, bottom };
             SetTextColor(d.hDC, colour.colorref());
