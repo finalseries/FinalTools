@@ -577,7 +577,7 @@ pub fn run(opts: Options) -> i32 {
     let Start { settings, clip: clip_settings, actions: action_settings, prefs, report } = store.cutoff();
     pr9::start_log(&opts.data_dir, prefs.verbose_log);
     // 04's PR 9: a reset clipboard group removes nothing already recorded until the person confirms it.
-    pr9::hold_from(&report);
+    pr9::hold_from(&opts.data_dir, &report);
     #[cfg(feature = "desktop-tests")]
     if let Some(cut) = opts.work_area {
         let _ = WORK_AREA.set(cut);
@@ -2477,12 +2477,8 @@ fn attach_engine() {
             return;
         }
     };
-    let Some(now) = with(|a| pr9::engine_view(a.clip)) else { return };
-    if now != start.settings {
-        if let Err(r) = engine.set_settings(now) {
-            log(&format!("clipboard settings not applied: {r:?}"));
-        }
-    }
+    // 04's PR 9: the stored settings reach it through the hold, as at any arrival; the pages refresh after.
+    pr9::attached(&engine, start.settings);
     engine.notify(handles().hwnd.0 as isize, WM_HISTORY_CHANGED);
     let remembered = engine.remembered();
     let ops = Ops::start(engine.clone(), (handles().hwnd.0 as isize, WM_HISTORY_OPS));
@@ -2603,10 +2599,9 @@ fn announce_retried(retried: Option<table::Retried>) {
 fn history_settings_saved(c: ClipSettings) {
     with(|a| a.clip = c);
     let engine = with(|a| a.history.engine.clone()).flatten();
-    if let Some(engine) = engine {
-        if let Err(r) = engine.set_settings(pr9::engine_view(c)) {
-            log(&format!("clipboard settings not applied: {r:?}"));
-        }
+    if engine.is_some() {
+        // 04's PR 9: through the hold (H2); limits that would remove items are held.
+        pr9::arrive(c);
     }
     let Some(settings) = with(|a| history_settings(a.session.settings(), &c)) else { return };
     history_dispatch(clip::Event::SettingsChanged(settings));
@@ -2901,14 +2896,8 @@ fn apply_clip_settings(mut s: ClipSettings) {
         s.hotkey = stored;
     }
     with(|a| a.clip = s);
-    // A usable clipboard.json from outside is what the person wants: the reset's hold ends (04's PR 9).
-    pr9::end_hold();
-    let engine = with(|a| a.history.engine.clone()).flatten();
-    if let Some(engine) = engine {
-        if let Err(r) = engine.set_settings(s) {
-            log(&format!("clipboard settings not applied: {r:?}"));
-        }
-    }
+    // 04's PR 9 (H2): an outside edit that would remove items is held and told; it removes only once confirmed.
+    pr9::arrive(s);
     let Some(settings) = with(|a| history_settings(a.session.settings(), &s)) else { return };
     history_dispatch(clip::Event::SettingsChanged(settings));
     adopt(HotkeySlot::History, s.hotkey);

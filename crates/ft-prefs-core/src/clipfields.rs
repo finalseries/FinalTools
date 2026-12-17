@@ -218,12 +218,7 @@ impl ClipEdit {
 /// What the engine runs while a reset group is held: the stored settings with 最大条数, 保留天数 and 图片总量上限 at
 /// their range maxima, so the reset removes nothing already recorded. Every other value is the stored one.
 pub fn held(s: &ClipSettings) -> ClipSettings {
-    ClipSettings {
-        max_items: *ClipSettings::MAX_ITEMS.end(),
-        retention_days: *ClipSettings::RETENTION_DAYS.end(),
-        image_total: *ClipSettings::IMAGE_TOTAL.end(),
-        ..*s
-    }
+    crate::cliphold::Limits::MAX.on(*s)
 }
 
 /// The 默认取用动作 rows, in order.

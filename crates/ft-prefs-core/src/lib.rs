@@ -34,6 +34,7 @@
 
 pub mod actionfields;
 pub mod clipfields;
+pub mod cliphold;
 pub mod diagnostics;
 pub mod fields;
 pub mod groups;

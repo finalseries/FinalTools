@@ -278,6 +278,30 @@ impl Engine {
         })
     }
 
+    /// 04-preferences' REQ-429 and SAFE-404: [`Engine::set_settings`] only when it removes nothing or exactly `agreed`
+    /// items, in one call on the engine's thread, so no copy and no clock tick comes between the count and the
+    /// removal. Items expired by now under the settings in force go first, as for [`Engine::would_remove`]. On another
+    /// count nothing changes and that count comes back (`Ok(Err(n))`).
+    pub fn set_settings_if(&self, settings: ClipSettings, agreed: usize) -> Result<Result<(), usize>, Refusal> {
+        self.call(move |core| {
+            let was_on = core.history.settings().record;
+            let applied = core.with_store(|h, s, now| {
+                let _ = h.at(now, s);
+                h.set_settings_if(settings, agreed, now, s)
+            })?;
+            if applied.is_ok() {
+                if let Ok(mut shared) = core.io.shared.settings.lock() {
+                    *shared = settings;
+                }
+                if settings.record && !was_on {
+                    core.io.resync();
+                }
+            }
+            Ok(applied)
+        })
+        .unwrap_or(Err(Refusal::Gone))
+    }
+
     /// REQ-298's readouts, for 04-preferences' data page, without the rows; `None` when the engine has stopped.
     /// Items expired by now are removed first, as by [`Engine::snapshot`].
     pub fn readouts(&self) -> Option<Readouts> {
