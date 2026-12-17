@@ -574,7 +574,9 @@ pub fn run(opts: Options) -> i32 {
     let monitors = enumerate_monitors();
     let tap = Arc::new(Tap::default());
     tap.want(action_settings.bring_in.limit());
-    let session = Session::with_actions(settings.clone(), user, monitors.infos.clone(), action_settings);
+    let mut session = Session::with_actions(settings.clone(), user, monitors.infos.clone(), action_settings);
+    // 04's 停用的条目 (REQ-425): the session leaves them out from its first showing.
+    let _ = session.handle(0, Event::DisabledEntries(disabled_set(&prefs)));
     // Both registered here, before the window is named (S-01); what came of it is announced once the app exists.
     let table = HotkeyTable::start(settings.hotkey, clip_settings.hotkey, &mut crate::hotkeys::System { hwnd: h.hwnd });
     let history = HistoryMode::new(history_session(&settings, &clip_settings, &monitors, None), None);
@@ -922,13 +924,23 @@ fn drain_mailboxes_held() {
 /// 04's settings, from `preferences.json`, applied without a restart: the tray icon follows 托盘图标, and the 常规 page
 /// shows the values as they stand (REQ-406).
 fn apply_prefs(p: Prefs) {
+    let disabled = disabled_set(&p);
     with(|a| a.prefs = p);
+    // 04's REQ-425: the disabled entries as the file now holds them.
+    if with(|a| *a.session.disabled_entries() != disabled).unwrap_or(false) {
+        dispatch(Event::DisabledEntries(disabled));
+    }
     tray_sync();
     if let Some(now) = general_current() {
         settings::general_changed(&now);
     }
     refresh_palette();
     write_test_state();
+}
+
+/// 04's 停用的条目 as the session takes them.
+fn disabled_set(p: &Prefs) -> std::collections::BTreeSet<EntryKey> {
+    p.disabled_entries.iter().cloned().collect()
 }
 
 /// What the 外观 page shows: the two settings, the shade the theme mode gives on the system as it is, and high
