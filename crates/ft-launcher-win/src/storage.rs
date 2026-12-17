@@ -26,12 +26,14 @@ use ft_launcher_core::persist::SETTINGS_FILE;
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
 use ft_prefs_core::groups::{self, Group, Holder, Refused, Value};
+use ft_prefs_core::journal::{self, Committed, Plan, Recovered};
 use ft_prefs_core::prefs::Prefs;
 use ft_win_common::files::write_replace;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::backup_disk::FolderDisk;
 use crate::live::Links;
 use crate::util::{guarded, log, take_co_string};
 
@@ -252,8 +254,15 @@ pub struct Store {
 }
 
 impl Store {
+    /// Opens the data folder. An import or a restore that passed its commit point is finished first, before any file
+    /// is loaded (SAFE-405); a startup entry it waits for is set by [`Store::finish_import`].
     pub fn open(dir: &Path) -> io::Result<Store> {
         std::fs::create_dir_all(dir)?;
+        match journal::recover_files(&mut FolderDisk::new(dir)) {
+            Ok(Recovered::Nothing) => {}
+            Ok(r) => log(&format!("import journal at start: {r:?}")),
+            Err(e) => log(&format!("import journal at start: {e}; tried again at the next start")),
+        }
         let shared = Arc::new(Shared {
             dir: dir.to_path_buf(),
             syncing: AtomicBool::new(false),
@@ -383,6 +392,26 @@ impl Store {
         Flusher(self.shared.clone())
     }
 
+    /// Sets the startup entry an import or a restore finished at [`Store::open`] waits for, then lets the journal go.
+    /// `None` when nothing waited; otherwise whether `set` succeeded.
+    pub fn finish_import(&self, set: &mut dyn FnMut(bool) -> bool) -> Option<bool> {
+        let _f = lock(&self.files);
+        journal::finish(&mut FolderDisk::new(&self.dir), set).unwrap_or_else(|e| {
+            log(&format!("import journal: {e}; tried again at the next start"));
+            None
+        })
+    }
+
+    /// Replaces groups, and `userdata.json` when given, all or nothing (REQ-434, REQ-435, SAFE-405), through the
+    /// journal, under the files lock so no batch or check runs meanwhile. Each value passes the save boundary first.
+    /// A file that could not be used or read since start is kept under another name before the journal starts, as a
+    /// save keeps it. Once committed, each group is taken as a value from outside: the store knows it, the generation a
+    /// settings page saves against moves on, the group's queued save is dropped, and the value goes to its link, the
+    /// path a hand edit of the file takes. A queued save of `userdata.json` is dropped: `user` replaces it.
+    pub fn replace(&self, values: Vec<Value>, user: Option<&UserData>, autostart: Option<bool>, set_autostart: &mut dyn FnMut(bool) -> bool) -> Result<Committed, ReplaceError> {
+        replace(&self.dir, &self.files, &self.shared, values, user, autostart, set_autostart)
+    }
+
     fn write(&self, name: &'static str, snapshot: Snapshot) {
         if let Ok(mut p) = self.shared.pending.lock() {
             p.files.insert(name, snapshot);
@@ -495,6 +524,85 @@ fn accept(f: &mut Files, shared: &Shared, g: Group, v: Value) {
     if let Some(links) = &f.links {
         links.deliver(v);
     }
+}
+
+/// [`Store::replace`].
+fn replace(dir: &Path, files_lock: &Mutex<Files>, shared: &Shared, values: Vec<Value>, user: Option<&UserData>, autostart: Option<bool>, set_autostart: &mut dyn FnMut(bool) -> bool) -> Result<Committed, ReplaceError> {
+    let mut f = lock(files_lock);
+    let mut checked = Vec::new();
+    for v in values {
+        let text = v.encode();
+        let value = groups::decode(v.group(), &text).map_err(ReplaceError::Refused)?;
+        checked.push((value, text));
+    }
+    let mut files: Vec<(String, String)> = checked.iter().map(|(v, t)| (v.group().file().to_string(), t.clone())).collect();
+    if let Some(u) = user {
+        files.push((USER_DATA_FILE.to_string(), encode_user_data(u)));
+    }
+    let protected = shared.pending.lock().map(|p| p.protect.contains(USER_DATA_FILE)).unwrap_or(false);
+    let mut keep: Vec<(Holder, PathBuf, bool)> = checked
+        .iter()
+        .filter_map(|(v, _)| match f.group(v.group()).known {
+            Known::Unusable => Some((Holder::Group(v.group()), dir.join(v.group().file()), false)),
+            Known::Unread => Some((Holder::Group(v.group()), dir.join(v.group().file()), true)),
+            Known::Value(_) | Known::Missing => None,
+        })
+        .collect();
+    if user.is_some() && protected {
+        keep.push((Holder::UserData, dir.join(USER_DATA_FILE), true));
+    }
+    let mut kept = Vec::new();
+    for (holder, path, unread) in keep {
+        if !path.exists() {
+            continue;
+        }
+        let aside = set_aside(&path);
+        if aside == path {
+            return Err(ReplaceError::NotWritten(io::Error::other(format!("{} could not be set aside", path.display()))));
+        }
+        log(&format!("{} kept as {} before the import", path.display(), aside.display()));
+        if let Holder::Group(g) = holder {
+            f.group(g).known = Known::Missing;
+        }
+        let name = aside.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        kept.push(Kept { holder, name, unread, saved: true });
+    }
+    let committed = journal::run(&mut FolderDisk::new(dir), &Plan { files, autostart }, set_autostart).map_err(|e| {
+        log(&format!("import not written: {e}; nothing changed"));
+        ReplaceError::NotWritten(e)
+    })?;
+    if !committed.renamed {
+        log("import committed but not every file renamed; the next start finishes it");
+    }
+    let mut announce = None;
+    if let Ok(mut p) = shared.pending.lock() {
+        if user.is_some() {
+            p.files.remove(USER_DATA_FILE);
+            p.protect.remove(USER_DATA_FILE);
+        }
+        if !kept.is_empty() {
+            announce = p.announce;
+        }
+        for k in kept {
+            p.keep(k);
+        }
+        shared.written.notify_all();
+    }
+    for (v, _) in checked {
+        accept(&mut f, shared, v.group(), v);
+    }
+    drop(f);
+    post(announce);
+    Ok(committed)
+}
+
+/// Why [`Store::replace`] changed nothing.
+#[derive(Debug)]
+pub enum ReplaceError {
+    /// A value the save boundary refuses.
+    Refused(Refused),
+    /// The journal did not reach its commit point.
+    NotWritten(io::Error),
 }
 
 /// Why a generation-checked save was not queued.
@@ -2379,6 +2487,91 @@ mod tests {
             assert_eq!(kept.len(), 1);
             assert_eq!((kept[0].holder, kept[0].unread, kept[0].saved), (Holder::UserData, true, true));
             assert_eq!(std::fs::read_to_string(h.dir.join(&kept[0].name)).unwrap(), "precious");
+        }
+
+        fn replace_all(h: &Hand, values: Vec<Value>, user: Option<&UserData>, autostart: Option<bool>) -> (Result<Committed, ReplaceError>, Vec<bool>) {
+            let mut set = Vec::new();
+            let r = replace(&h.dir, &h.files, &h.shared, values, user, autostart, &mut |on| {
+                set.push(on);
+                true
+            });
+            (r, set)
+        }
+
+        fn new_values() -> Vec<Value> {
+            let hk = ft_common::summon::Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x4B };
+            vec![
+                Value::Launcher(Settings { hotkey: hk, pinned_limit: 9, ..Settings::default() }),
+                Value::Clipboard(ClipSettings { max_items: 30, ..ClipSettings::default() }),
+                Value::Actions(ActionSettings { engines: Vec::new(), ..ActionSettings::default() }),
+                Value::Preferences(Prefs { theme: ft_prefs_core::prefs::ThemeMode::Dark, ..Prefs::default() }),
+            ]
+        }
+
+        /// REQ-434, SAFE-405: every group and the user data replaced through the journal; each group then reaches its
+        /// link as a value from outside, its queued save is dropped and the generation moves on; nothing of the
+        /// journal's is left.
+        #[test]
+        fn replace_writes_everything_and_applies_through_the_links() {
+            let h = Hand::started("replace", &Value::Launcher(Settings::default()));
+            for g in [Group::Clipboard, Group::Actions, Group::Preferences] {
+                h.load(g);
+            }
+            h.save(&Value::Launcher(Settings { pinned_limit: 3, ..Settings::default() })).unwrap();
+            h.save_user_data(&UserData::default());
+            let before = accepted_of(&h.files, Group::Launcher);
+            let mut user = UserData::default();
+            user.add_user_item(r"C:\Tools\A.exe", false);
+            let (r, set) = replace_all(&h, new_values(), Some(&user), Some(true));
+            assert_eq!(r.unwrap(), Committed { renamed: true, autostart: Some(true) });
+            assert_eq!(set, vec![true]);
+            for v in new_values() {
+                assert_eq!(h.on_disk(v.group()), v, "{:?} on disk", v.group());
+                assert_eq!(h.link(v.group()), Some(v.clone()), "{:?} delivered", v.group());
+                assert_eq!(h.check(v.group()), Ok(()));
+                assert_eq!(h.link(v.group()), None, "{:?}: the store knows it, so a check finds nothing new", v.group());
+            }
+            assert_eq!(accepted_of(&h.files, Group::Launcher), before + 1, "a page's save against the old generation is stale");
+            assert!(h.shared.pending.lock().unwrap().files.is_empty(), "the older queued saves are dropped");
+            assert_eq!(decode_user_data(&std::fs::read_to_string(h.dir.join(USER_DATA_FILE)).unwrap()).unwrap(), user);
+            let mut names: Vec<String> = std::fs::read_dir(&h.dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            assert_eq!(names, vec!["actions.json", "clipboard.json", "preferences.json", "settings.json", "userdata.json"]);
+        }
+
+        /// A value the save boundary refuses changes nothing, and no journal starts.
+        #[test]
+        fn replace_refused_by_the_save_boundary_changes_nothing() {
+            let h = Hand::started("replace-refused", &Value::Launcher(Settings::default()));
+            let mut values = new_values();
+            values[0] = Value::Launcher(Settings { pinned_limit: 0, ..Settings::default() });
+            let (r, set) = replace_all(&h, values, None, Some(true));
+            assert!(matches!(r, Err(ReplaceError::Refused(Refused::Invalid(groups::Field::PinnedLimit)))), "{r:?}");
+            assert!(set.is_empty());
+            assert_eq!(h.on_disk(Group::Launcher), Value::Launcher(Settings::default()));
+            assert!(!h.path(Group::Clipboard).exists());
+            assert_eq!(h.link(Group::Launcher), None);
+        }
+
+        /// A file that could not be used is kept under another name before it is replaced, as a save keeps it, and
+        /// named for the kept notice; so is a protected `userdata.json`.
+        #[test]
+        fn replace_keeps_an_unusable_file_first() {
+            let h = Hand::new("replace-kept");
+            std::fs::write(h.path(Group::Clipboard), "{ broken").unwrap();
+            std::fs::write(h.dir.join(USER_DATA_FILE), "precious").unwrap();
+            h.shared.pending.lock().unwrap().protect.insert(USER_DATA_FILE);
+            // The load sets the broken file aside itself; make it unusable in place, as a hand edit after start does.
+            h.load(Group::Clipboard);
+            std::fs::write(h.path(Group::Clipboard), "{ broken again").unwrap();
+            assert!(h.check(Group::Clipboard).is_err());
+            let (r, _) = replace_all(&h, new_values(), Some(&UserData::default()), None);
+            assert_eq!(r.unwrap(), Committed { renamed: true, autostart: None });
+            let kept = h.take_kept();
+            assert_eq!(kept.iter().map(|k| k.holder).collect::<Vec<_>>(), vec![Holder::Group(Group::Clipboard), Holder::UserData]);
+            assert_eq!(std::fs::read_to_string(h.dir.join(&kept[0].name)).unwrap(), "{ broken again");
+            assert_eq!(std::fs::read_to_string(h.dir.join(&kept[1].name)).unwrap(), "precious");
+            assert!(!h.shared.pending.lock().unwrap().protect.contains(USER_DATA_FILE));
         }
 
         fn wait_for(within: Duration, mut f: impl FnMut() -> bool) -> bool {
