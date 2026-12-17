@@ -12,6 +12,8 @@
 //! `RefCell` borrowed only for pure work.
 
 pub mod appearance;
+pub mod command_hotkeys;
+pub mod commands;
 mod controls;
 mod form;
 pub mod general;
@@ -20,6 +22,7 @@ mod launcher;
 pub mod layout;
 pub mod more;
 pub mod page;
+pub mod quiet;
 
 use std::cell::{Cell, RefCell};
 
@@ -46,9 +49,11 @@ use crate::util::{guarded, log};
 
 pub use fields::{Change, Done};
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
+pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow};
 pub use page::{Current, PageId};
+pub use quiet::{QuietDone, QuietEdit, QuietHooks, QuietNow};
 use launcher::Reason;
 use page::Page;
 
@@ -61,7 +66,9 @@ const TITLE: &str = "FinalTools 设置";
 /// call that moved the focus.
 const WM_SETTINGS_COMMIT: u32 = WM_APP + 21;
 /// PR 9's pages take the app's values again (the engine was attached after the page opened, G2-10).
-const WM_SETTINGS_MORE_REFRESH: u32 = WM_APP + 22;
+const WM_SETTINGS_MORE_REFRESH: u32 = WM_APP + 26;
+/// PR 8: the 指令 page's 绑定快捷键 was clicked; posted, so the page switch runs after the click's own message.
+const WM_SETTINGS_BIND: u32 = WM_APP + 25;
 const ID_PAGES: u16 = 100;
 const FONT_DIP: i32 = 15;
 const PAGE_ROW_DIP: i32 = 28;
@@ -212,14 +219,127 @@ pub fn pages_shown() -> Vec<PageId> {
             PageId::General => GENERAL.with(|g| g.get().is_some()),
             PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
             PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
+            PageId::Quiet => QUIET.with(|q| q.get().is_some()),
+            PageId::Commands => commands::installed(),
             PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::installed(),
         })
         .collect()
 }
 
+/// Installs the 免打扰 page's hooks; from then on the window lists 免打扰, fifth (Q6 a). Called once, before the message
+/// loop.
+pub fn install_quiet(hooks: QuietHooks) {
+    QUIET.with(|q| q.set(Some(hooks)));
+}
+
+/// The 免打扰 page's hooks, once installed.
+pub fn quiet_hooks() -> Option<QuietHooks> {
+    QUIET.with(|q| q.get())
+}
+
+fn quiet_now() -> Option<QuietNow> {
+    QUIET.with(|q| q.get()).and_then(|h| (h.current)())
+}
+
+thread_local! {
+    static QUIET: Cell<Option<QuietHooks>> = const { Cell::new(None) };
+    /// Each add the 免打扰 page sent to the hub since start (8.3): session-wide, kept outside the page, so a test can
+    /// read it across a page change and with the window closed.
+    static QUIET_COMMITS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The adds the 免打扰 page sent to the hub since start (`quiet_commits` in the test state).
+pub fn quiet_commits() -> u64 {
+    QUIET_COMMITS.with(|c| c.get())
+}
+
+/// Installs the 指令 page's hooks; from then on the window lists 指令. Called once, before the message loop.
+pub fn install_commands(hooks: CommandsHooks) {
+    commands::install(hooks);
+}
+
+/// The app's command data changed (04's REQ-424): the 指令 page shows it, if it is shown.
+pub fn commands_changed() {
+    commands::changed();
+}
+
+/// The page laid out again, after a control of it was shown or hidden.
+fn relayout() {
+    layout_page();
+}
+
+/// Scrolls `ctls` into view.
+fn reveal(ctls: &[HWND]) {
+    ensure_visible(ctls);
+}
+
+/// The settings window, if it is open: the owner of a dialog a page opens.
+fn window() -> Option<HWND> {
+    slot().map(|w| w.hwnd)
+}
+
 /// Installs the 快捷键 page's hooks; from then on the window lists 快捷键. Called once, before the message loop.
 pub fn install_hotkeys(hooks: HotkeysHooks) {
     HOTKEYS.with(|h| h.set(Some(hooks)));
+}
+
+/// Installs the 快捷键 page's command block hooks (PR 8). Called once, before the message loop.
+pub fn install_command_hotkeys(hooks: command_hotkeys::CommandHooks) {
+    command_hotkeys::install(hooks);
+}
+
+/// Whether the 快捷键 page shows now: the app publishes the command rows to it after each event (REQ-419's marks).
+pub fn shows_hotkeys() -> bool {
+    slot_page_hotkeys().is_some()
+}
+
+/// The app's publish of the command rows after any change of one (an edit, a hand edit, a retry, a target that went
+/// or came back): the page shows them, the selected row kept; a field being recorded keeps its prompt.
+pub fn command_hotkeys_changed(lines: Vec<command_hotkeys::CommandLine>) {
+    let same = command_hotkeys::shown_rows_are(&lines);
+    command_hotkeys::set_shown(lines);
+    if same {
+        return;
+    }
+    if let Some(p) = slot_page_hotkeys() {
+        p.cmd.refresh_list();
+        hotkeys_show();
+    }
+}
+
+thread_local! {
+    /// PR 8: the target a 绑定快捷键 click hands to 快捷键, until its posted message runs.
+    static BIND: RefCell<Option<command_hotkeys::Pick>> = const { RefCell::new(None) };
+}
+
+/// REQ-425's 绑定快捷键 on the 指令 page: 快捷键 opens with `pick` chosen as the target and its 新增 starts, once the
+/// click's message is done (the page it came from goes with the switch).
+fn bind_command_hotkey(pick: command_hotkeys::Pick) {
+    let Some(w) = slot() else { return };
+    BIND.with(|b| *b.borrow_mut() = Some(pick));
+    // SAFETY: posting to our own window.
+    if let Err(e) = unsafe { PostMessageW(Some(w.hwnd), WM_SETTINGS_BIND, WPARAM(0), LPARAM(0)) } {
+        log(&format!("settings: 绑定快捷键 could not be handed over ({e})"));
+        BIND.with(|b| b.borrow_mut().take());
+    }
+}
+
+/// The hand-over: the page switch, the target chosen in the picker, then 新增… as if clicked.
+fn bind_on_hotkeys(pick: command_hotkeys::Pick) {
+    if slot().is_none_or(|w| w.page.id() != PageId::Hotkeys) {
+        switch_to(PageId::Hotkeys);
+    }
+    let Some(p) = slot_page_hotkeys() else { return };
+    log(&format!("settings: 绑定快捷键 for {}", pick.name));
+    p.cmd.choose(pick);
+    command_said(command_hotkeys::CommandSaid::Add);
+}
+
+/// The command rows taken from the app now and shown, if the app answers (it does not while its state is in use).
+fn command_hotkeys_pull() {
+    if let Some(lines) = command_hotkeys::hooks().and_then(|h| (h.current)()) {
+        command_hotkeys_changed(lines);
+    }
 }
 
 fn hotkeys_now() -> Option<HotkeysNow> {
@@ -229,6 +349,17 @@ fn hotkeys_now() -> Option<HotkeysNow> {
 /// The app's publish after any change of a hotkey row (a recording, 恢复默认, a hand edit, a retry): the page shows
 /// `now`; a field being recorded keeps its prompt.
 pub fn hotkeys_changed(now: &HotkeysNow) {
+    // G2-1: the command rows as they stand, with every change of the fixed rows (a recovery, a retry, a reconcile, a
+    // change that freed or took a value); the recorder's view of what is held is the shown rows.
+    command_hotkeys_pull();
+    // PR 6 (B12): a row that has just become Lost shows its own line, never an older refusal said for that slot.
+    let before = SHOWN_HOTKEYS.with(|s| s.get());
+    for slot in ft_prefs_core::table::Slot::ALL {
+        let lost = |n: &HotkeysNow| n.row(slot).status == ft_prefs_core::table::Status::Unavailable(ft_prefs_core::table::Why::Lost);
+        if lost(now) && !before.as_ref().is_some_and(lost) {
+            hotkeys_say(slot, None);
+        }
+    }
     SHOWN_HOTKEYS.with(|s| s.set(Some(*now)));
     hotkeys_show();
 }
@@ -285,6 +416,12 @@ pub fn hotkeys_edited(now: &HotkeysNow) {
         rec.slot = None;
     }
     RECORDING.with(|r| r.set(rec));
+    // G2-2: a 新增 waiting for its combination ends with the hand edit; a later chord adds nothing without a new 新增.
+    if command_hotkeys::pending().is_some() {
+        command_hotkeys::set_pending(None);
+        hotkeys_say(ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW), None);
+        command_say(general::text::FILE_CHANGED);
+    }
     hotkeys_changed(now);
 }
 
@@ -344,11 +481,13 @@ fn recorder_step(input: ft_prefs_core::recorder::Input) -> Option<bool> {
         }
         Step::Leave => {
             log("settings: recording ended (tab)");
+            command_add_ended(slot);
             hotkeys_show();
             Some(false)
         }
         Step::Cancelled => {
             log("settings: recording ended (esc)");
+            command_add_ended(slot);
             // Esc clears the line (K-408's third step).
             hotkeys_say(slot, None);
             hotkeys_show();
@@ -379,6 +518,11 @@ fn hotkeys_armed(slot: ft_prefs_core::table::Slot) {
 
 /// A click, Space or Enter on `slot`'s field: it records, or starts the attempt over.
 fn hotkeys_arm(slot: ft_prefs_core::table::Slot) {
+    if slot == ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW) && command_hotkeys::pending().is_none() {
+        // The field with no row selected and no 新增 waiting: nothing to record for.
+        command_say(command_hotkeys::text::SELECT_ROW);
+        return;
+    }
     let mut recorder = ft_prefs_core::recorder::Recorder::OFF;
     let _ = recorder.step(ft_prefs_core::recorder::Input::Arm);
     RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder }));
@@ -388,8 +532,7 @@ fn hotkeys_arm(slot: ft_prefs_core::table::Slot) {
 /// The field and the line under it, both in view.
 fn hotkeys_in_view(slot: ft_prefs_core::table::Slot) {
     if let Some(p) = slot_page_hotkeys() {
-        let reason = if slot == ft_prefs_core::table::Slot::Summon { p.summon_reason } else { p.history_reason };
-        ensure_visible(&[p.field(slot), reason]);
+        ensure_visible(&[p.field(slot), p.reason(slot)]);
     }
 }
 
@@ -463,9 +606,12 @@ fn seen_key(input: ft_prefs_core::recorder::Input) {
 fn hotkeys_field_part(field: HWND) -> (String, bool) {
     let Some(p) = slot_page_hotkeys() else { return (String::new(), false) };
     let Some(slot) = p.field_slot(field) else { return (String::new(), false) };
-    let Some(now) = SHOWN_HOTKEYS.with(|s| s.get()).or_else(hotkeys_now) else { return (String::new(), false) };
     let rec = RECORDING.with(|r| r.get());
     let recording = rec.slot == Some(slot) && rec.recorder.recording();
+    if let ft_prefs_core::table::Slot::Command(_) = slot {
+        return (command_hotkeys::Block::field_part(recording), recording);
+    }
+    let Some(now) = SHOWN_HOTKEYS.with(|s| s.get()).or_else(hotkeys_now) else { return (String::new(), false) };
     let row = now.row(slot);
     (hotkeys::field_part(row, recording, &crate::hotkeys::text(row.stored)), recording)
 }
@@ -507,7 +653,123 @@ fn hotkeys_command(said: hotkeys::HotkeysSaid) {
                 cancel_recording("focus lost");
             }
         }
+        HotkeysSaid::Command(said) => command_said(said),
     }
+}
+
+/// The command block's status line says `text`.
+fn command_say(text: &str) {
+    if let Some(p) = slot_page_hotkeys() {
+        p.cmd.say(text);
+        ensure_visible(&[p.cmd.status]);
+    }
+}
+
+/// A recording of `slot` ended with no result: a 新增 waiting for its hotkey ends with it, and nothing is added.
+fn command_add_ended(slot: ft_prefs_core::table::Slot) {
+    if slot == ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW) && command_hotkeys::pending().is_some() {
+        command_hotkeys::set_pending(None);
+        hotkeys_say(slot, None);
+        command_say("");
+    }
+}
+
+/// A notification of the command block (REQ-417).
+fn command_said(said: command_hotkeys::CommandSaid) {
+    use command_hotkeys::{CommandEdit, CommandSaid};
+    let Some(p) = slot_page_hotkeys() else { return };
+    let Some(hooks) = command_hotkeys::hooks() else { return };
+    match said {
+        CommandSaid::Find => p.cmd.refresh_picks(),
+        CommandSaid::Selected => {
+            if RECORDING.with(|r| r.get()).slot.is_some_and(|s| matches!(s, ft_prefs_core::table::Slot::Command(_))) {
+                cancel_recording("selection changed");
+            }
+            p.cmd.selection_changed();
+            command_say("");
+            hotkeys_show();
+        }
+        CommandSaid::Add => {
+            let Some(pick) = p.cmd.picked() else { return command_say(command_hotkeys::text::SELECT_PICK) };
+            if command_hotkeys::shown_count() >= ft_prefs_core::prefs::COMMAND_HOTKEY_CAP {
+                return command_say(&command_hotkeys::text::full());
+            }
+            cancel_recording("新增");
+            let name = pick.name.clone();
+            command_hotkeys::set_pending(Some(pick));
+            command_say(&command_hotkeys::text::press_for(&name));
+            let slot = command_hotkeys::field_slot();
+            hotkeys_arm(slot);
+            // SAFETY: focusing our own control: the keys go to the field that records.
+            unsafe {
+                let _ = SetFocus(Some(p.cmd.field));
+            }
+            hotkeys_in_view(slot);
+        }
+        CommandSaid::Retarget | CommandSaid::Remove => {
+            let Some(b) = command_hotkeys::selected() else { return command_say(command_hotkeys::text::SELECT_ROW) };
+            let edit = if said == CommandSaid::Remove {
+                CommandEdit::Remove(b)
+            } else {
+                let Some(pick) = p.cmd.picked() else { return command_say(command_hotkeys::text::SELECT_PICK) };
+                CommandEdit::Retarget(b, pick.key)
+            };
+            cancel_recording("指令快捷键 edit");
+            match (hooks.apply)(edit) {
+                command_hotkeys::CommandDone::Done { said, .. } => {
+                    log(&format!("settings: {said}"));
+                    command_say(&said);
+                }
+                command_hotkeys::CommandDone::Refused(reason) | command_hotkeys::CommandDone::Dropped(reason) => {
+                    log(&format!("settings: 指令快捷键 change not made: {reason}"));
+                    command_say(&reason);
+                }
+            }
+            if let Some(p) = slot_page_hotkeys() {
+                p.cmd.refresh_list();
+            }
+            hotkeys_show();
+        }
+    }
+}
+
+/// 新增's recorded hotkey (REQ-417): the app registers it, saves the list with the new row, and the row is selected.
+/// A refusal keeps the field recording, as PR 5's refused recording does, with the reason on its line.
+fn command_add(hk: ft_common::summon::Hotkey) {
+    let slot = ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW);
+    let (Some(hooks), Some(pick)) = (command_hotkeys::hooks(), command_hotkeys::pending()) else { return };
+    match (hooks.apply)(command_hotkeys::CommandEdit::Add(pick.key, hk)) {
+        command_hotkeys::CommandDone::Done { said, added } => {
+            command_hotkeys::set_pending(None);
+            hotkeys_say(slot, None);
+            if let (Some(p), Some(b)) = (slot_page_hotkeys(), added) {
+                p.cmd.select(b);
+            }
+            log(&format!("settings: {said}"));
+            command_say(&said);
+        }
+        // G2-2: a dropped add ends the 新增, with no rearm.
+        command_hotkeys::CommandDone::Dropped(reason) => {
+            command_hotkeys::set_pending(None);
+            hotkeys_say(slot, None);
+            log(&format!("settings: 指令快捷键 not added: {reason}"));
+            command_say(&reason);
+        }
+        command_hotkeys::CommandDone::Refused(reason) => {
+            RECORDING.with(|r| {
+                let mut rec = r.get();
+                if rec.slot.is_none() || rec.slot == Some(slot) {
+                    rec.slot = Some(slot);
+                    rec.recorder.rearm();
+                    r.set(rec);
+                }
+            });
+            log(&format!("settings: 指令快捷键 change not made: {reason}"));
+            hotkeys_say(slot, Some(reason));
+            hotkeys_in_view(slot);
+        }
+    }
+    hotkeys_show();
 }
 
 /// Hands a recorded combination or 恢复默认 to the app and shows the answer. A refused recording keeps the field
@@ -515,6 +777,10 @@ fn hotkeys_command(said: hotkeys::HotkeysSaid) {
 /// `general::text::FILE_CHANGED` on the slot's line and arms nothing (W3). The match names every case, with no
 /// wildcard.
 fn hotkeys_apply(edit: HotkeysEdit) {
+    // PR 8: the 新增 row's recording adds a row.
+    if let HotkeysEdit::Record(ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW), hk) = edit {
+        return command_add(hk);
+    }
     let Some(hooks) = HOTKEYS.with(|h| h.get()) else { return };
     let slot = match edit {
         HotkeysEdit::Record(slot, _) | HotkeysEdit::Default(slot) => slot,
@@ -566,8 +832,12 @@ fn cancel_recording(why: &str) {
     if rec.recorder.step(ft_prefs_core::recorder::Input::Cancel) == ft_prefs_core::recorder::Step::Cancelled {
         log(&format!("settings: recording ended ({why})"));
     }
+    let ended = rec.slot;
     rec.slot = None;
     RECORDING.with(|r| r.set(rec));
+    if let Some(slot) = ended {
+        command_add_ended(slot);
+    }
     hotkeys_show();
 }
 
@@ -579,6 +849,7 @@ fn end_hotkeys_page() -> bool {
     IN_HAND.with(|i| i.set(false));
     SHOWN_HOTKEYS.with(|s| s.set(None));
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    command_hotkeys::forget();
     ended
 }
 
@@ -749,6 +1020,207 @@ fn appearance_pick() {
         return;
     }
     let _ = appearance_apply(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c.into())), opened.stored());
+}
+
+/// The 免打扰 page's values after a save or an outside edit (REQ-406): the page keeps the last values it was told, as
+/// the 常规 page does, and shows them with the selected name kept if it is still listed. The box's text is left alone.
+pub fn quiet_changed(now: &QuietNow) {
+    let before = SHOWN_QUIET.with(|q| q.borrow_mut().replace(now.clone()));
+    if let Some(Window { page: Page::Quiet(p), .. }) = slot() {
+        let keep = before.as_ref().and_then(|b| p.selected(b));
+        p.refresh(now, keep.as_ref());
+    }
+}
+
+fn shown_quiet() -> Option<QuietNow> {
+    SHOWN_QUIET.with(|q| q.borrow().clone()).or_else(quiet_now)
+}
+
+/// One edit of the 免打扰 page through the app's hub, against the values the page showed; the page shows the answer.
+/// Returns the answer, or `None` when the hooks or the values are not to be had.
+fn quiet_apply(edit: QuietEdit) -> Option<QuietDone> {
+    let hooks = QUIET.with(|q| q.get())?;
+    let shown = shown_quiet()?;
+    let done = (hooks.apply)(edit, &shown);
+    let now = match &done {
+        QuietDone::Applied(n) | QuietDone::Already(n) | QuietDone::Stale(n) | QuietDone::Refused { now: n, .. } => n.clone(),
+    };
+    quiet_changed(&now);
+    Some(done)
+}
+
+/// The page's result line, if the page is shown.
+fn quiet_say(text: &str) {
+    if let Some(Window { page: Page::Quiet(p), .. }) = slot() {
+        if !text.is_empty() {
+            log(&format!("settings: 免打扰: {text}"));
+        }
+        p.say(text);
+    }
+}
+
+/// What a refused or overtaken edit says; `None` for an applied or already-listed one, whose line the caller writes.
+fn quiet_refusal(done: &QuietDone) -> Option<String> {
+    match done {
+        QuietDone::Applied(_) | QuietDone::Already(_) => None,
+        QuietDone::Stale(_) => Some(quiet::text::FILE_CHANGED.to_string()),
+        QuietDone::Refused { reason, .. } => Some(reason.clone()),
+    }
+}
+
+/// 加入 with the box's text (Enter in the box, or 加入 by a click, Space or Enter): `typed`'s check first, whose
+/// refusal writes nothing and keeps the text; then one add. The box empties on `Applied` and `Already`.
+fn quiet_add_typed() {
+    let Some(Window { page: Page::Quiet(p), .. }) = slot() else { return };
+    match quiet::typed(&p.typed()) {
+        Err(why) => quiet_say(why),
+        Ok(name) => {
+            if quiet_add(name) {
+                p.set_typed("");
+            }
+        }
+    }
+}
+
+/// One add sent to the hub, from the box or the menu, and its result line. `true` if the name is listed after it.
+fn quiet_add(name: ft_prefs_core::prefs::ProgramName) -> bool {
+    QUIET_COMMITS.with(|c| c.set(c.get() + 1));
+    let short = name.short();
+    let Some(done) = quiet_apply(QuietEdit::Add(name)) else { return false };
+    match quiet_refusal(&done) {
+        Some(why) => {
+            quiet_say(&why);
+            false
+        }
+        None => {
+            quiet_say(&if matches!(done, QuietDone::Already(_)) { quiet::text::already(&short) } else { quiet::text::added(&short) });
+            true
+        }
+    }
+}
+
+/// 移除 on the selected row.
+fn quiet_remove() {
+    let Some(Window { page: Page::Quiet(p), .. }) = slot() else { return };
+    let Some(shown) = shown_quiet() else { return };
+    let Some(name) = p.selected(&shown) else { return };
+    let short = name.short();
+    let Some(done) = quiet_apply(QuietEdit::Remove(name)) else { return };
+    match quiet_refusal(&done) {
+        Some(why) => quiet_say(&why),
+        None => {
+            quiet_say(&quiet::text::removed(&short));
+            // 移除 is disabled with no row selected: the focus goes to the list rather than nowhere.
+            if !p.remove_enabled() {
+                // SAFETY: focusing our own control.
+                unsafe {
+                    let _ = SetFocus(Some(p.list));
+                }
+            }
+        }
+    }
+}
+
+/// The 全屏免打扰 switch: the other state asked for; the switch moves only with the answer.
+fn quiet_fullscreen(on: bool) {
+    let Some(done) = quiet_apply(QuietEdit::Fullscreen(on)) else { return };
+    quiet_say(&quiet_refusal(&done).unwrap_or_default());
+}
+
+/// The pick menu's entries now: the programs with a window, each once, listed ones and FinalTools left out.
+fn quiet_menu() -> Vec<ft_prefs_core::prefs::ProgramName> {
+    let (Some(hooks), Some(shown)) = (QUIET.with(|q| q.get()), shown_quiet()) else { return Vec::new() };
+    quiet::menu((hooks.candidates)(), &shown.list)
+}
+
+/// 从当前有窗口的程序中选择…: the menu under the button; choosing an entry adds it. An empty menu shows its one line
+/// and adds nothing.
+fn quiet_pick() {
+    let Some(w) = slot() else { return };
+    let Page::Quiet(p) = w.page else { return };
+    let entries = quiet_menu();
+    let mut r = RECT::default();
+    // SAFETY: a plain query of our own control.
+    let _ = unsafe { GetWindowRect(p.pick, &mut r) };
+    let at = POINT { x: r.left, y: r.bottom };
+    if entries.is_empty() {
+        empty_pick_menu(w.hwnd, at);
+        return;
+    }
+    let chosen = crate::dialogs::track_menu(w.hwnd, &quiet::labels(&entries), at);
+    if slot().is_none() {
+        return;
+    }
+    if let Some(name) = chosen.and_then(|i| entries.get(i).cloned()) {
+        let _ = quiet_add(name);
+    }
+}
+
+/// The pick menu with nothing to offer (8.1): its one row 没有可加入的程序。, disabled, so it cannot be chosen. A plain
+/// system menu: the owner-drawn menus of `dialogs` have no disabled item. While it is open the thread is in popup-menu
+/// mode, which the tray's and 退出's nested-loop check reads (`app.rs` `gui_thread_in_loop`).
+fn empty_pick_menu(owner: HWND, at: POINT) {
+    let text: Vec<u16> = quiet::text::PICK_NONE.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a menu created, shown and destroyed here; the owner is our window; the text outlives the append.
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        if AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, PCWSTR(text.as_ptr())).is_ok() {
+            let _ = SetForegroundWindow(owner);
+            let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
+            let _ = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None);
+            let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        let _ = DestroyMenu(menu);
+    }
+}
+
+/// An owner-drawn menu item of ours (the pick menu, shown by `dialogs::track_menu` with the settings window as owner):
+/// measured by the menus' own helper. `wParam` is 0 for a menu; the helper answers false for anything else.
+fn menu_measured(lp: LPARAM) -> bool {
+    // SAFETY: the structure the system handed us for this message.
+    let m = unsafe { &mut *(lp.0 as *mut MEASUREITEMSTRUCT) };
+    let done = crate::dialogs::measure_menu_item(m);
+    #[cfg(feature = "desktop-tests")]
+    if done {
+        MENU_SEEN.with(|s| s.borrow_mut().0 += 1);
+    }
+    done
+}
+
+/// The same for drawing.
+fn menu_drawn(lp: LPARAM) -> bool {
+    // SAFETY: the structure the system handed us for this message.
+    let d = unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) };
+    let done = crate::dialogs::draw_menu_item(d);
+    #[cfg(feature = "desktop-tests")]
+    if done && d.itemData != 0 {
+        // The item data begins with MSAAMENUINFO (the MSAA convention `dialogs` follows): its label, as drawn.
+        // SAFETY: our own item data, alive while the menu is tracked; the label has `cchWText` units there.
+        let label = unsafe {
+            let info = &*(d.itemData as *const windows::Win32::UI::Accessibility::MSAAMENUINFO);
+            (info.dwMSAASignature == windows::Win32::UI::Accessibility::MSAA_MENU_SIG as u32 && !info.pszWText.is_null())
+                .then(|| String::from_utf16_lossy(std::slice::from_raw_parts(info.pszWText.0, info.cchWText as usize)))
+        };
+        if let Some(label) = label {
+            MENU_SEEN.with(|s| {
+                let mut s = s.borrow_mut();
+                if !s.1.contains(&label) {
+                    s.1.push(label);
+                }
+            });
+        }
+    }
+    done
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// Test builds only: menu items the settings window measured since start, and the labels it drew, each once.
+    static MENU_SEEN: std::cell::RefCell<(u64, Vec<String>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+thread_local! {
+    static SHOWN_QUIET: std::cell::RefCell<Option<QuietNow>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The app's publish after any accepted change of what 常规 shows (a click, a hand edit of `preferences.json`, a
@@ -1077,8 +1549,10 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
     let general = general_now();
     let appearance = appearance_now();
     let hotkeys = hotkeys_now();
-    let w = create(page.unwrap_or(pages_shown()[0]), look, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref()).ok_or(refused)?;
+    let quiet = quiet_now();
+    let w = create(page.unwrap_or(pages_shown()[0]), look, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref(), quiet.as_ref()).ok_or(refused)?;
     SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
+    SHOWN_QUIET.with(|s| *s.borrow_mut() = quiet);
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
@@ -1110,6 +1584,7 @@ fn create(
     general: Option<&GeneralNow>,
     appearance: Option<&AppearanceNow>,
     hotkeys: Option<&HotkeysNow>,
+    quiet: Option<&QuietNow>,
 ) -> Option<Window> {
     let r = layout::place(look.work, look.dpi, |c| frame(c, look.dpi));
     // SAFETY: creating our own windows; a failure destroys what was made.
@@ -1148,7 +1623,7 @@ fn create(
                 None,
             )
             .ok()?;
-            let page = Page::create(id, host, now, general, appearance, hotkeys)?;
+            let page = Page::create(id, host, now, general, appearance, hotkeys, quiet)?;
             Some((pages, host, page))
         })();
         let Some((pages, host, page)) = made else {
@@ -1362,6 +1837,46 @@ pub fn pre_translate(msg: &MSG) -> bool {
             return true;
         }
     }
+    if let Page::Hotkeys(p) = w.page {
+        let key = |vk: u16| msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(vk);
+        // Enter on a focused button of the command block is its click, as on the 免打扰 page.
+        if key(VK_RETURN.0) {
+            if let Some(id) = p.cmd.button_id(msg.hwnd) {
+                on_command(id, BN_CLICKED, msg.hwnd);
+                return true;
+            }
+        }
+        // Esc in 查找指令 clears it and never closes the window.
+        if key(VK_ESCAPE.0) && msg.hwnd == p.cmd.find {
+            p.cmd.set_find("");
+            p.cmd.refresh_picks();
+            return true;
+        }
+    }
+    if let Page::Quiet(p) = w.page {
+        // Enter in the 程序文件名 box is 加入; Esc clears it and never closes (Q11 a). Enter on a focused button of the
+        // page is its click (finding 10): the generic arm below would take it and do nothing.
+        let key = |vk: u16| msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(vk);
+        if key(VK_RETURN.0) && msg.hwnd == p.name {
+            quiet_add_typed();
+            return true;
+        }
+        if key(VK_ESCAPE.0) && msg.hwnd == p.name {
+            p.set_typed("");
+            return true;
+        }
+        if key(VK_RETURN.0) {
+            if let Some(id) = p.button_id(msg.hwnd) {
+                on_command(id, BN_CLICKED, msg.hwnd);
+                return true;
+            }
+        }
+    }
+    if let Page::Commands(_) = w.page {
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) && commands::enter(msg.hwnd) {
+            return true;
+        }
+    }
     if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) {
         if let Some(f) = w.page.number_field(msg.hwnd) {
             pending(|p| p.left());
@@ -1565,13 +2080,15 @@ fn switch_to(id: PageId) {
     let general = general_now();
     let appearance = appearance_now();
     let hotkeys = hotkeys_now();
+    let quiet = quiet_now();
     cancel_recording("page switch");
+    // Q11 (a): the 程序文件名 box's text is discarded with the page; nothing is added.
     w.page.destroy();
-    let page = match Page::create(id, w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref()) {
+    let page = match Page::create(id, w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref(), quiet.as_ref()) {
         Some(p) => p,
         None => {
             log("settings: a page could not be created");
-            match Page::create(w.page.id(), w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref()) {
+            match Page::create(w.page.id(), w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref(), quiet.as_ref()) {
                 Some(p) => p,
                 None => return,
             }
@@ -1588,6 +2105,7 @@ fn switch_to(id: PageId) {
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
     SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
+    SHOWN_QUIET.with(|s| *s.borrow_mut() = quiet);
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     layout_page();
     if page.id() == PageId::Hotkeys {
@@ -1622,11 +2140,29 @@ fn on_command(id: u16, code: u32, ctl: HWND) {
         return;
     }
     let Some(w) = slot() else { return };
+    if let Some(said) = w.page.commands_command(id, code) {
+        return commands::command(said);
+    }
     if let Some(said) = w.page.hotkeys_command(id, code) {
         return hotkeys_command(said);
     }
     if let Some(edit) = w.page.general_command(id, code) {
         general_click(edit);
+        return;
+    }
+    if let Some(said) = w.page.quiet_command(id, code) {
+        match said {
+            quiet::QuietSaid::Nothing => {}
+            quiet::QuietSaid::Fullscreen(on) => quiet_fullscreen(on),
+            quiet::QuietSaid::Add => quiet_add_typed(),
+            quiet::QuietSaid::Remove => quiet_remove(),
+            quiet::QuietSaid::Pick => quiet_pick(),
+            quiet::QuietSaid::Selected => {
+                if let (Page::Quiet(p), Some(now)) = (w.page, shown_quiet()) {
+                    p.selection_changed(&now);
+                }
+            }
+        }
         return;
     }
     if let Page::Form(_) = w.page {
@@ -1788,6 +2324,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             None
         }
         WM_CTLCOLORLISTBOX => w.map(|w| colour(&w, HDC(wp.0 as *mut _), HWND(lp.0 as *mut _))),
+        WM_MEASUREITEM if wp.0 == 0 && menu_measured(lp) => Some(LRESULT(1)),
+        WM_DRAWITEM if wp.0 == 0 && menu_drawn(lp) => Some(LRESULT(1)),
         WM_MEASUREITEM => Some(measure(hwnd, lp, PAGE_ROW_DIP)),
         WM_DRAWITEM => {
             let w = w?;
@@ -1878,6 +2416,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        WM_SETTINGS_BIND => {
+            if let Some(pick) = BIND.with(|b| b.borrow_mut().take()) {
+                bind_on_hotkeys(pick);
+            }
+            Some(LRESULT(0))
+        }
         WM_SETTINGS_COMMIT => {
             if !CLOSING.with(|c| c.get()) {
                 appearance_commit_left();
@@ -1907,6 +2451,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             LAST_CUSTOM.with(|c| c.set(None));
             SHOWN.with(|s| *s.borrow_mut() = None);
+            // The 指令 page lets go of its rows, names and pending work before any later refresh could reach it.
+            commands::dispose();
             // Sketch 3.2: the window's destruction ends a recording, on every path, a close in progress too.
             if end_hotkeys_page() {
                 log("settings: recording ended (window destroyed)");
@@ -1973,6 +2519,8 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
             w.map(|w| colour(&w, HDC(wp.0 as *mut _), HWND(lp.0 as *mut _)))
         }
+        WM_MEASUREITEM if wp.0 == 0 && menu_measured(lp) => Some(LRESULT(1)),
+        WM_DRAWITEM if wp.0 == 0 && menu_drawn(lp) => Some(LRESULT(1)),
         WM_MEASUREITEM => Some(measure(hwnd, lp, CHOICE_ROW_DIP)),
         WM_DRAWITEM => {
             let w = w?;
@@ -1988,6 +2536,37 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                 }
                 Page::Form(_) if more::is_button(d.hwndItem) => {
                     controls::draw_button(d, &crate::dialogs::text_of(d.hwndItem), &w.palette, w.font, w.dpi);
+                }
+                // G2-4: a command row's marks are drawn whole after its main part.
+                Page::Hotkeys(p) if d.hwndItem == p.cmd.list => {
+                    command_hotkeys::draw_row(d, &w.palette, w.font, layout::scale(ROW_PAD_DIP, w.dpi));
+                }
+                Page::Hotkeys(p) if p.cmd.button_text(d.hwndItem).is_some() => {
+                    controls::draw_button(d, p.cmd.button_text(d.hwndItem).unwrap_or_default(), &w.palette, w.font, w.dpi);
+                }
+                Page::Quiet(p) if p.button_text(d.hwndItem).is_some() => {
+                    // A disabled 移除 draws its text in `secondary`.
+                    let mut palette = w.palette;
+                    if d.itemState.0 & windows::Win32::UI::Controls::ODS_DISABLED.0 != 0 {
+                        palette.text = palette.secondary;
+                    }
+                    controls::draw_button(d, p.button_text(d.hwndItem).unwrap_or_default(), &palette, w.font, w.dpi);
+                }
+                Page::Quiet(p) if d.hwndItem == p.list => {
+                    let row = if d.itemID == u32::MAX { String::new() } else { controls::row_text(d.hwndItem, d.itemID as usize) };
+                    quiet::draw_row(d, &row, &w.palette, w.font, w.dpi);
+                }
+                Page::Commands(p) if d.hwndItem == p.list => {
+                    commands::draw_row(d, &w.palette, w.font, w.dpi);
+                }
+                Page::Commands(p) if p.is_button(d.hwndItem) => {
+                    let text = crate::dialogs::text_of(d.hwndItem);
+                    // PR 8: a disabled 绑定快捷键 draws its text in `secondary`, as 免打扰's 移除.
+                    let mut palette = w.palette;
+                    if d.itemState.0 & windows::Win32::UI::Controls::ODS_DISABLED.0 != 0 {
+                        palette.text = palette.secondary;
+                    }
+                    controls::draw_button(d, &text, &palette, w.font, w.dpi);
                 }
                 Page::Appearance(p) if d.hwndItem == p.pick => {
                     controls::draw_button(d, appearance::text::PICK, &w.palette, w.font, w.dpi);
@@ -2011,6 +2590,15 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
         WM_PAINT => {
             let w = w?;
             paint_frames(&w, hwnd, &w.page.framed());
+            Some(LRESULT(0))
+        }
+        // REQ-426: files dropped on the 指令 page, the only page that takes them.
+        WM_DROPFILES => {
+            commands::dropped(windows::Win32::UI::Shell::HDROP(wp.0 as *mut _));
+            Some(LRESULT(0))
+        }
+        commands::WM_COMMANDS_CHECKED => {
+            commands::rechecked();
             Some(LRESULT(0))
         }
         WM_SIZE => {
@@ -2053,7 +2641,8 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
 /// its controls has the focus (`none` when none of them has it).
 #[cfg(feature = "desktop-tests")]
 pub fn test_lines() -> String {
-    let Some(s) = snapshot() else { return String::new() };
+    // The 指令 page's hold is written with or without a window, so a test sees it let go after a close.
+    let Some(s) = snapshot() else { return commands::kept_line() };
     let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
     let mut out = String::new();
     out.push_str(&format!("settings_hwnd\t{}\n", s.hwnd.0 as usize));
@@ -2106,6 +2695,21 @@ pub fn test_lines() -> String {
     if let Some(h) = &s.hotkeys {
         out.push_str(&hotkeys_lines(h));
     }
+    if let Some(q) = &s.quiet {
+        out.push_str(&format!("settings_quiet_line\t{}\n", esc(&q.line)));
+        out.push_str(&format!("settings_quiet_selected\t{}\n", esc(&q.selected)));
+        out.push_str(&format!("settings_quiet_remove\t{}\n", u8::from(q.remove_enabled)));
+        out.push_str(&format!("settings_quiet_edit\t{}\n", esc(&q.edit)));
+        // The entries 从当前有窗口的程序中选择… would offer now, in order, so a test chooses one by its index.
+        let menu: Vec<String> = quiet_menu().iter().map(|n| esc(n.as_str())).collect();
+        out.push_str(&format!("settings_quiet_menu\t{}\n", menu.join("\t")));
+    }
+    let (measured, drawn) = MENU_SEEN.with(|s| s.borrow().clone());
+    out.push_str(&format!("settings_menu_measured\t{measured}\n"));
+    let drawn: Vec<String> = drawn.iter().map(|l| esc(l)).collect();
+    out.push_str(&format!("settings_menu_drawn\t{}\n", drawn.join("\t")));
+    out.push_str(&commands::test_lines(esc));
+    out.push_str(&commands::kept_line());
     // Every open page (S8): the recorder's lines are not the 快捷键 page's, so a page switch reads `none` there.
     out.push_str(&recorder_lines());
     out.push_str(&palette_line());
@@ -2130,6 +2734,20 @@ pub fn test_lines() -> String {
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.summon_default), "summon_default"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_field), "history"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_default), "history_default"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.list), "cmd_list"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.add), "cmd_add"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.retarget), "cmd_retarget"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.remove), "cmd_remove"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.field), "cmd_field"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.find), "cmd_find"),
+        (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.cmd.picks), "cmd_picks"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.fullscreen), "fullscreen"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.list), "list"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.remove), "remove"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.name), "name"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.add), "add"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.pick), "pick"),
+        (commands::query_field(), "commands_query"),
     ];
     // No focus is `none` before the comparison: a page control that does not exist is a null handle too.
     let name = if focus.is_invalid() {
@@ -2219,6 +2837,62 @@ pub fn test_record(wp: usize) -> bool {
     RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder: ft_prefs_core::recorder::Recorder::OFF }));
     hotkeys_apply(HotkeysEdit::Record(slot, hk));
     true
+}
+
+/// Test builds only (WM_TEST_QUIET, 8.3): the 免打扰 page's own handlers, as a click or a key would reach them. The
+/// low word: 1 the switch clicked; 2 加入 clicked; 3 移除 clicked; 4 the menu's entry n (the high word) chosen; 5 the
+/// focus to the 程序文件名 box; 6 the row n (the high word) selected, as a click on it; 7 the page shown, the focus on
+/// its first control. 1 if done, 0 when the page is not shown (7 aside) or the entry or row does not exist.
+#[cfg(feature = "desktop-tests")]
+pub fn test_quiet(wp: usize) -> isize {
+    let n = (wp >> 16) & 0xFFFF;
+    if wp & 0xFFFF == 7 {
+        return match pages_shown().iter().position(|p| *p == PageId::Quiet) {
+            Some(i) => test_command(TestCommand::Page(pages_shown()[i])),
+            None => 0,
+        };
+    }
+    let Some(Window { page: Page::Quiet(p), host: w_host, .. }) = slot() else { return 0 };
+    let click = |id: u16, ctl: HWND| {
+        on_command(id, BN_CLICKED, ctl);
+        1
+    };
+    match wp & 0xFFFF {
+        1 => click(quiet::ID_FULLSCREEN_PUB, p.fullscreen),
+        2 => click(quiet::ID_ADD_PUB, p.add),
+        3 => click(quiet::ID_REMOVE_PUB, p.remove),
+        4 => match quiet_menu().get(n).cloned() {
+            Some(name) => {
+                let _ = quiet_add(name);
+                1
+            }
+            None => 0,
+        },
+        5 => {
+            // SAFETY: focusing our own control.
+            unsafe {
+                let _ = SetFocus(Some(p.name));
+            }
+            remember_focus(p.name);
+            1
+        }
+        // 从当前有窗口的程序中选择… clicked: posted, so the menu's own loop runs from the window's queue and this
+        // command returns at once.
+        8 => {
+            // SAFETY: posting to our own window.
+            let posted = unsafe { PostMessageW(Some(w_host), WM_COMMAND, WPARAM(((BN_CLICKED as usize) << 16) | usize::from(quiet::ID_PICK_PUB)), LPARAM(p.pick.0 as isize)) };
+            isize::from(posted.is_ok())
+        }
+        6 => match shown_quiet() {
+            Some(now) if n < now.list.iter().count() => {
+                controls::select_row(p.list, Some(n));
+                p.selection_changed(&now);
+                1
+            }
+            _ => 0,
+        },
+        _ => 0,
+    }
 }
 
 /// Test builds only: carries out `c` on the live window. 1 if done (or posted), 0 otherwise.
@@ -2311,6 +2985,8 @@ pub struct Snapshot {
     /// The 快捷键 page's controls and what they show, when it is the page shown. Test builds only (S7).
     #[cfg(feature = "desktop-tests")]
     pub hotkeys: Option<HotkeysShown>,
+    /// The 免打扰 page's controls and what they show, when it is the page shown.
+    pub quiet: Option<QuietShown>,
     /// Text typed and changes waiting, by field.
     pub waiting: Vec<LauncherField>,
     pub dpi: u32,
@@ -2337,6 +3013,41 @@ pub struct AppearanceShown {
     pub high_contrast_line: String,
 }
 
+/// The 免打扰 page as shown: its controls in tab order, the switch, the selected name, whether 移除 is enabled, the box's
+/// text and the result line.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct QuietShown {
+    pub fullscreen: HWND,
+    pub list: HWND,
+    pub remove: HWND,
+    pub name: HWND,
+    pub add: HWND,
+    pub pick: HWND,
+    pub on: bool,
+    /// The selected name in full, empty when none is.
+    pub selected: String,
+    pub remove_enabled: bool,
+    pub edit: String,
+    pub line: String,
+}
+
+fn quiet_shown(p: &quiet::Page) -> QuietShown {
+    QuietShown {
+        fullscreen: p.fullscreen,
+        list: p.list,
+        remove: p.remove,
+        name: p.name,
+        add: p.add,
+        pick: p.pick,
+        on: controls::checked(p.fullscreen),
+        selected: shown_quiet().and_then(|n| p.selected(&n)).map(|n| n.as_str().to_string()).unwrap_or_default(),
+        remove_enabled: p.remove_enabled(),
+        edit: p.typed(),
+        line: p.line_text(),
+    }
+}
+
 /// The 快捷键 page as shown: its controls in tab order, the fields' texts and the two lines. Test builds only (S7).
 #[cfg(feature = "desktop-tests")]
 #[doc(hidden)]
@@ -2352,6 +3063,16 @@ pub struct HotkeysShown {
     /// The fields' window texts, which a screen reader reads (R4).
     pub windows: [String; 2],
     pub reasons: [String; 2],
+    /// PR 8: the command block's rows, selected row, field window text, line and status line.
+    pub cmd_rows: Vec<String>,
+    pub cmd_selected: Option<u32>,
+    pub cmd_window: String,
+    pub cmd_reason: String,
+    pub cmd_status: String,
+    pub cmd_picks: Vec<String>,
+    /// The match selected in the picker, by its name.
+    pub cmd_picked: String,
+    pub cmd: command_hotkeys::Block,
 }
 
 #[cfg(feature = "desktop-tests")]
@@ -2367,6 +3088,14 @@ fn hotkeys_shown(p: &hotkeys::Page) -> HotkeysShown {
         history_text: part(Slot::History),
         windows: [crate::dialogs::text_of(p.summon), crate::dialogs::text_of(p.history)],
         reasons: [p.reason_text(Slot::Summon), p.reason_text(Slot::History)],
+        cmd_rows: (0..controls::rows(p.cmd.list)).map(|i| controls::row_text(p.cmd.list, i)).collect(),
+        cmd_selected: command_hotkeys::selected().map(|b| b.get()),
+        cmd_window: crate::dialogs::text_of(p.cmd.field),
+        cmd_reason: p.cmd.reason_text(),
+        cmd_status: p.cmd.status_text(),
+        cmd_picks: (0..controls::rows(p.cmd.picks)).map(|i| controls::row_text(p.cmd.picks, i)).collect(),
+        cmd_picked: p.cmd.picked().map(|k| k.name).unwrap_or_default(),
+        cmd: p.cmd,
     }
 }
 
@@ -2384,6 +3113,15 @@ fn hotkeys_lines(h: &HotkeysShown) -> String {
     out.push_str(&format!("settings_history_reason\t{}\n", esc(&h.reasons[1])));
     out.push_str(&format!("settings_summon_window\t{}\n", esc(&h.windows[0])));
     out.push_str(&format!("settings_history_window\t{}\n", esc(&h.windows[1])));
+    // PR 8: `settings_cmd_rows` (the list's rows, joined by ` | `), `settings_cmd_selected` (a binding or `none`),
+    // `settings_cmd_window`, `settings_cmd_reason`, `settings_cmd_status` and `settings_cmd_picks`.
+    out.push_str(&format!("settings_cmd_rows\t{}\n", esc(&h.cmd_rows.join(" | "))));
+    out.push_str(&format!("settings_cmd_selected\t{}\n", h.cmd_selected.map_or_else(|| "none".to_string(), |b| b.to_string())));
+    out.push_str(&format!("settings_cmd_window\t{}\n", esc(&h.cmd_window)));
+    out.push_str(&format!("settings_cmd_reason\t{}\n", esc(&h.cmd_reason)));
+    out.push_str(&format!("settings_cmd_status\t{}\n", esc(&h.cmd_status)));
+    out.push_str(&format!("settings_cmd_picks\t{}\n", esc(&h.cmd_picks.join(" | "))));
+    out.push_str(&format!("settings_cmd_picked\t{}\n", esc(&h.cmd_picked)));
     out
 }
 
@@ -2398,6 +3136,8 @@ fn recorder_lines() -> String {
         None => "none",
         Some(ft_prefs_core::table::Slot::Summon) => "summon",
         Some(ft_prefs_core::table::Slot::History) => "history",
+        Some(ft_prefs_core::table::Slot::Command(b)) if b == ft_prefs_core::table::Binding::NEW => "command new",
+        Some(ft_prefs_core::table::Slot::Command(_)) => "command",
     };
     let s = SEEN.with(|s| s.get());
     let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
@@ -2456,7 +3196,7 @@ pub fn snapshot() -> Option<Snapshot> {
         let (general, autostart_check, tray_check, general_line, appearance) = match w.page {
             Page::General(g) => (Some((controls::checked(g.autostart), controls::checked(g.tray))), g.autostart, g.tray, g.line(), None),
             Page::Appearance(a) => (None, none, none, String::new(), Some(appearance_shown(&a))),
-            Page::Hotkeys(_) | Page::Form(_) => (None, none, none, String::new(), None),
+            Page::Hotkeys(_) | Page::Quiet(_) | Page::Commands(_) | Page::Form(_) => (None, none, none, String::new(), None),
             Page::Launcher(_) => return None,
         };
         return Some(Snapshot {
@@ -2484,6 +3224,7 @@ pub fn snapshot() -> Option<Snapshot> {
             appearance,
             #[cfg(feature = "desktop-tests")]
             hotkeys: if let Page::Hotkeys(h) = w.page { Some(hotkeys_shown(&h)) } else { None },
+            quiet: if let Page::Quiet(q) = w.page { Some(quiet_shown(&q)) } else { None },
             waiting: pending(|q| q.fields()),
             dpi: w.dpi,
             font_px: font_px_held(&w),
@@ -2518,6 +3259,7 @@ pub fn snapshot() -> Option<Snapshot> {
         appearance: None,
         #[cfg(feature = "desktop-tests")]
         hotkeys: None,
+        quiet: None,
         waiting: pending(|q| q.fields()),
         dpi: w.dpi,
         font_px: font_px_held(&w),
@@ -2582,5 +3324,40 @@ mod tests {
         assert!(SHOWN_HOTKEYS.with(|s| s.get()).is_none());
         assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()));
         assert!(!end_hotkeys_page(), "a second end has nothing to end");
+    }
+
+    /// B12 (sketch v4 12.1): a row that has just become Lost shows its own line, never a refusal said earlier for that
+    /// slot; the other slot's refusal stays.
+    #[test]
+    fn a_row_that_becomes_lost_drops_an_earlier_refusal_line() {
+        use ft_prefs_core::table::{HotkeyId, Row, Slot, Status, Why};
+        let k = ft_common::summon::Hotkey::DEFAULT;
+        let held = Row { stored: k, status: Status::Registered(HotkeyId::from_message(1).expect("an id")) };
+        let lost = Row { stored: k, status: Status::Unavailable(Why::Lost) };
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held })));
+        HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((HWND::default(), Slot::Summon, "older refusal".to_string())));
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()), "the summon's older refusal is dropped");
+        // A row that was already Lost keeps a line said since.
+        HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((HWND::default(), Slot::Summon, "said since".to_string())));
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(_, _, t)| t == "said since")));
+        // The history's refusal is not the summon's.
+        HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((HWND::default(), Slot::History, "history's".to_string())));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held })));
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(_, slot, _)| *slot == Slot::History)));
+        SHOWN_HOTKEYS.with(|s| s.set(None));
+        HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    }
+
+    /// Q11 (a): the commit counter is session-wide; nothing but an add sent to the hub raises it, and with no page
+    /// and no hooks nothing is sent.
+    #[test]
+    fn the_quiet_commit_count_is_raised_only_by_an_add_sent_to_the_hub() {
+        let before = quiet_commits();
+        quiet_add_typed();
+        quiet_remove();
+        assert_eq!(quiet_commits(), before, "no page shown: nothing sent");
     }
 }

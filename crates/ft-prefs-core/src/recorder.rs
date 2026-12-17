@@ -388,7 +388,7 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::{Adopted, HotkeyId, HotkeyTable, Outcome, RegisterError, Refusal, Registrar, SaveRefused, Slot};
+    use crate::table::{Adopted, HotkeyId, HotkeyTable, Outcome, RegisterError, Refusal, Registrar, SaveRefused, Slot, Status};
     use std::collections::{BTreeMap, VecDeque};
 
     const K: u16 = 0x4B;
@@ -1665,7 +1665,7 @@ mod tests {
         /// Results from key messages, results from WM_HOTKEY, saves, changes, other outcomes, dropped Records, rows
         /// changed by hand edits, of those with a key message in hand, key-ups not delivered, saves whose main key's
         /// key-up never arrived, Esc let go last.
-        seen: [u64; 11],
+        seen: [u64; 13],
     }
 
     impl World {
@@ -1680,7 +1680,7 @@ mod tests {
             let (summon, history) = (g.pick(&COMBOS), g.pick(&COMBOS));
             let slot = if g.next() % 2 == 0 { Slot::Summon } else { Slot::History };
             let p = Page::with(sys, summon, history, slot);
-            World { g, p, held: vec![], keys: VecDeque::new(), posted: vec![], gesture: 0, pressed: vec![], delivered: vec![], random: true, seen: [0; 11] }
+            World { g, p, held: vec![], keys: VecDeque::new(), posted: vec![], gesture: 0, pressed: vec![], delivered: vec![], random: true, seen: [0; 13] }
         }
         fn mods(&self) -> Mods {
             Keys { down: self.held.clone(), owned: vec![] }.mods()
@@ -1728,10 +1728,32 @@ mod tests {
         }
         fn edit(&mut self, in_hand: bool) {
             let (slot, to) = (self.slot(), self.g.pick(&COMBOS));
-            if matches!(self.p.edit(slot, to, in_hand).0, Adopted::Held { .. }) {
+            let yielded = self.p.t.row(slot).status == Status::Yielded;
+            let before = self.p.sys.ours.clone();
+            let (adopted, _) = self.p.edit(slot, to, in_hand);
+            if yielded {
+                // PR 6 (F10): a hand edit of a row handed to the foreground releases nothing: the row held no id,
+                // and the other row's id stays.
+                self.seen[12] += 1;
+                if let Adopted::Held { released, .. } = adopted {
+                    assert_eq!(released, None, "a yielded row released an id on a hand edit");
+                }
+                for (id, h) in &before {
+                    assert_eq!(self.p.sys.ours.get(id), Some(h), "a hand edit of a yielded row released id {id} ({h:?})");
+                }
+            }
+            if matches!(adopted, Adopted::Held { .. }) {
                 self.seen[6] += 1;
                 self.seen[7] += u64::from(in_hand);
             }
+        }
+        /// PR 6 (F10): the guard's reconcile between messages, with each row wanted or not at random (the foreground
+        /// blocking it or not) and the foreground new or not: rows are handed over and back while recording.
+        fn reconcile(&mut self) {
+            let wants = [self.g.next() % 2 == 0, self.g.next() % 2 == 0];
+            let fresh = self.g.next() % 2 == 0;
+            let done = self.p.t.reconcile(|s| if s == Slot::Summon { wants[0] } else { wants[1] }, fresh, &mut self.p.sys);
+            self.seen[11] += done.yielded.len() as u64;
         }
         /// One message retrieved and handled; `false` when the queue is empty.
         fn process(&mut self) -> bool {
@@ -1823,7 +1845,8 @@ mod tests {
             }
         }
         fn tick(&mut self) {
-            match self.g.next() % 16 {
+            match self.g.next() % 18 {
+                16 | 17 => self.reconcile(),
                 0..=4 => {
                     let vk = self.g.pick(&PHYSICAL);
                     self.press(vk);
@@ -1886,8 +1909,8 @@ mod tests {
     }
 
     /// `n` random sequences of 120 events each from `seed`, every sequence ending with never line 3's check.
-    fn the_bar(seed: u64, n: u32) -> [u64; 11] {
-        let mut seen = [0u64; 11];
+    fn the_bar(seed: u64, n: u32) -> [u64; 13] {
+        let mut seen = [0u64; 13];
         let mut g = Rng(seed);
         for _ in 0..n {
             let mut w = World::new(g.next() | 1);
@@ -1899,7 +1922,7 @@ mod tests {
                 *a += b;
             }
         }
-        println!("the bar, seed {seed:#x}, {n} sequences: key results, hotkey results, saves, changes, other outcomes, dropped, rows edited, of those in hand, key-ups lost, saves past a lost key-up, Esc let go last = {seen:?}");
+        println!("the bar, seed {seed:#x}, {n} sequences: key results, hotkey results, saves, changes, other outcomes, dropped, rows edited, of those in hand, key-ups lost, saves past a lost key-up, Esc let go last, rows handed over, hand edits of handed-over rows = {seen:?}");
         seen
     }
 
@@ -1907,6 +1930,7 @@ mod tests {
     fn never_1_no_old_hotkey_released_on_a_change_that_failed() {
         let seen = the_bar(0x5AFE_0402_0000_0001, 4_000);
         assert!(seen[4] > 0 && seen[5] > 0, "refusals and dropped Records were reached: {seen:?}");
+        assert!(seen[11] > 0 && seen[12] > 0, "PR 6: rows handed over, and hand edits of them: {seen:?}");
     }
 
     #[test]
@@ -1916,6 +1940,7 @@ mod tests {
         // given to the save (seen[2]), whichever message gave them.
         assert!(seen[0] > 0 && seen[1] > 0 && seen[2] > 0, "results from key messages and from WM_HOTKEY, and saves: {seen:?}");
         assert!(seen[8] > 0, "key-ups that never arrive: {seen:?}");
+        assert!(seen[11] > 0, "PR 6: rows handed over: {seen:?}");
     }
 
     #[test]
@@ -1923,6 +1948,7 @@ mod tests {
         let seen = the_bar(0x5AFE_0003_0000_0003, 4_000);
         assert!(seen[6] > 0 && seen[7] > 0, "hand edits, with a key in hand too: {seen:?}");
         assert!(seen[8] > 0 && seen[10] > 0 && seen[10] < 4_000, "lost key-ups, and Esc let go first and last: {seen:?}");
+        assert!(seen[11] > 0 && seen[12] > 0, "PR 6: rows handed over, and hand edits of them: {seen:?}");
     }
 
     #[test]

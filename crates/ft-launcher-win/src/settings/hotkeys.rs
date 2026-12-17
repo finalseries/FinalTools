@@ -1,5 +1,6 @@
 //! The 快捷键 page (REQ-414, REQ-415, REQ-416): the summon and history hotkeys, each a recording field, 恢复默认 and a
-//! reason line. The page records; the app's table registers, saves and releases.
+//! reason line; under them PR 8's command hotkeys ([`super::command_hotkeys`]). The page records; the app's table
+//! registers, saves and releases.
 
 use ft_common::summon::Hotkey;
 use ft_prefs_core::hotkey::FormError;
@@ -11,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, SetWindowPos, BN_CLICKED, BN_DOUBLECLICKED, BN_KILLFOCUS, SWP_NOACTIVATE, SWP_NOZORDER,
 };
 
+use super::command_hotkeys;
 use super::controls;
 use super::general::text::{FILE_CHANGED, NOT_SAVED};
 use super::launcher::Role;
@@ -50,16 +52,22 @@ pub struct HotkeysNow {
 }
 
 impl HotkeysNow {
+    /// A slot's row; a command row's as the app published it last, and the 新增 row (which has none) as nothing held.
     pub fn row(&self, slot: Slot) -> Row {
         match slot {
             Slot::Summon => self.summon,
             Slot::History => self.history,
+            Slot::Command(b) => command_hotkeys::row_of(b).unwrap_or(Row {
+                stored: Hotkey { ctrl: false, alt: false, shift: false, win: false, virtual_key: 0 },
+                status: Status::Unavailable(ft_prefs_core::table::Why::Taken),
+            }),
         }
     }
 
-    /// A row holds `hk` now (T1): the recorder's `ours`, read at each key-down.
+    /// A row holds `hk` now (T1): the recorder's `ours`, read at each key-down. Command rows count (PR 8): their
+    /// combination comes as WM_HOTKEY.
     pub fn holds(&self, hk: Hotkey) -> bool {
-        self.summon.holds(hk) || self.history.holds(hk)
+        self.summon.holds(hk) || self.history.holds(hk) || command_hotkeys::holds(hk)
     }
 }
 
@@ -103,6 +111,8 @@ pub enum HotkeysSaid {
     Default(Slot),
     /// BN_KILLFOCUS on a field: recording ends.
     LostFocus(Slot),
+    /// PR 8: the command block's list, buttons or 查找指令.
+    Command(command_hotkeys::CommandSaid),
 }
 
 /// The page's texts (section 15).
@@ -123,11 +133,12 @@ pub mod text {
         format!("「{key}」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。")
     }
 
-    /// The label of a slot, as the other texts name it.
-    pub fn label(slot: ft_prefs_core::table::Slot) -> &'static str {
+    /// The label of a slot, as the other texts name it: a command row is 指令快捷键「target」 (PR 8).
+    pub fn label(slot: ft_prefs_core::table::Slot) -> String {
         match slot {
-            ft_prefs_core::table::Slot::Summon => SUMMON,
-            ft_prefs_core::table::Slot::History => HISTORY,
+            ft_prefs_core::table::Slot::Summon => SUMMON.to_string(),
+            ft_prefs_core::table::Slot::History => HISTORY.to_string(),
+            ft_prefs_core::table::Slot::Command(b) => super::command_hotkeys::label_of(b),
         }
     }
     /// `X 已被呼出快捷键占用。` and the history's.
@@ -145,6 +156,7 @@ pub mod text {
             Why::Taken => format!("{hotkey} 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。"),
             Why::Form(_) => format!("{hotkey} 不是可用的组合，现在不可用。请录制新的快捷键。"),
             Why::SameAs(other) => format!("与{}相同，现在不可用。请录制另一个快捷键。", label(other)),
+            Why::Lost => format!("{hotkey} 暂时无法重新启用。打开快捷键页时会重试，也可以录制其他快捷键。"),
         }
     }
 }
@@ -153,7 +165,8 @@ pub mod text {
 #[cfg(not(feature = "desktop-tests"))]
 pub fn default_of(slot: Slot) -> Hotkey {
     match slot {
-        Slot::Summon => Hotkey::DEFAULT,
+        // A command row has no 恢复默认; the app never asks for its default.
+        Slot::Summon | Slot::Command(_) => Hotkey::DEFAULT,
         Slot::History => ft_clip_core::settings::ClipSettings::HOTKEY,
     }
 }
@@ -163,8 +176,8 @@ pub fn default_of(slot: Slot) -> Hotkey {
 #[cfg(feature = "desktop-tests")]
 pub fn default_of(slot: Slot) -> Hotkey {
     let key = match slot {
-        Slot::Summon => 0x7F,  // F16
-        Slot::History => 0x80, // F17
+        Slot::Summon | Slot::Command(_) => 0x7F, // F16
+        Slot::History => 0x80,                   // F17
     };
     Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: key }
 }
@@ -200,6 +213,7 @@ pub fn refusal_text(r: Refusal, hotkey_name: &str) -> String {
         Refusal::Taken(_) => text::taken(hotkey_name),
         Refusal::FileChanged | Refusal::NotSaved(SaveRefused::Stale { .. }) => FILE_CHANGED.to_string(),
         Refusal::NotSaved(SaveRefused::Refused) => NOT_SAVED.to_string(),
+        Refusal::Full => command_hotkeys::text::full(),
     }
 }
 
@@ -228,6 +242,8 @@ pub fn line_for(row: Row, said: Option<&str>, name: &str) -> String {
         (Some(said), _) => said.to_string(),
         (None, Status::Unavailable(why)) => text::unavailable(name, why),
         (None, Status::Registered(_)) => String::new(),
+        // PR 6: handed to the foreground program for now; the page shows it as held.
+        (None, Status::Yielded) => String::new(),
     }
 }
 
@@ -250,6 +266,8 @@ pub struct Page {
     pub history: HWND,
     pub history_default: HWND,
     pub history_reason: HWND,
+    /// PR 8: the command hotkeys, under the two slots.
+    pub cmd: command_hotkeys::Block,
 }
 
 impl Page {
@@ -272,6 +290,7 @@ impl Page {
                 history: add(controls::push_button(host, "", ID_HISTORY))?,
                 history_default: add(controls::push_button(host, text::DEFAULT, ID_HISTORY_DEFAULT))?,
                 history_reason: add(controls::label(host, "", ID_HISTORY_REASON))?,
+                cmd: command_hotkeys::Block::create(host, add)?,
             })
         };
         let Some(page) = build(&mut add) else {
@@ -281,12 +300,13 @@ impl Page {
         // No composition window over the field: keys reach the recorder as virtual keys (3.2).
         crate::hotkeys::without_input_method(page.summon);
         crate::hotkeys::without_input_method(page.history);
+        page.cmd.enter();
         page.refresh(now, None, None);
         Some(page)
     }
 
-    pub fn all(&self) -> [HWND; 9] {
-        [
+    pub fn all(&self) -> Vec<HWND> {
+        let mut all = vec![
             self.hint,
             self.summon_label,
             self.summon,
@@ -296,12 +316,17 @@ impl Page {
             self.history,
             self.history_default,
             self.history_reason,
-        ]
+        ];
+        all.extend(self.cmd.all());
+        all
     }
 
-    /// The controls whose frame the page host paints: the two fields, as the 输入窗 page's fields.
-    pub fn framed(&self) -> [HWND; 2] {
-        [self.summon, self.history]
+    /// The controls whose frame the page host paints: the two fields, as the 输入窗 page's fields, and the command
+    /// block's field and lists.
+    pub fn framed(&self) -> Vec<HWND> {
+        let mut framed = vec![self.summon, self.history];
+        framed.extend(self.cmd.framed());
+        framed
     }
 
     pub fn set_font(&self, font: HFONT, dpi: u32) {
@@ -330,10 +355,19 @@ impl Page {
             place(default, br);
             place(reason, r);
         }
-        height
+        // PR 8: the command block below the two slots.
+        self.cmd.layout(dpi, width, height, scroll)
     }
 
     pub fn command(&self, id: u16, code: u32) -> HotkeysSaid {
+        if let Some(said) = self.cmd.command(id, code) {
+            return HotkeysSaid::Command(said);
+        }
+        match command_hotkeys::Block::field_command(id, code) {
+            Some(true) => return HotkeysSaid::Arm(command_hotkeys::field_slot()),
+            Some(false) => return HotkeysSaid::LostFocus(command_hotkeys::field_slot()),
+            None => {}
+        }
         let field = match id {
             ID_SUMMON => Some(Slot::Summon),
             ID_HISTORY => Some(Slot::History),
@@ -353,6 +387,9 @@ impl Page {
     }
 
     pub fn role(&self, h: HWND) -> Role {
+        if let Some(role) = self.cmd.role(h) {
+            return role;
+        }
         if h == self.summon_reason || h == self.history_reason {
             Role::Warning
         } else if h == self.hint {
@@ -366,8 +403,11 @@ impl Page {
         self.summon
     }
 
-    /// The slot whose field `h` is.
+    /// The slot whose field `h` is; the command field's is the selected row's, or the 新增 row's.
     pub fn field_slot(&self, h: HWND) -> Option<Slot> {
+        if h == self.cmd.field {
+            return Some(command_hotkeys::field_slot());
+        }
         Slot::ALL.into_iter().find(|s| self.field(*s) == h)
     }
 
@@ -380,6 +420,7 @@ impl Page {
         match slot {
             Slot::Summon => self.summon,
             Slot::History => self.history,
+            Slot::Command(_) => self.cmd.field,
         }
     }
 
@@ -387,13 +428,15 @@ impl Page {
         match slot {
             Slot::Summon => self.summon_default,
             Slot::History => self.history_default,
+            Slot::Command(_) => HWND::default(),
         }
     }
 
-    fn reason(&self, slot: Slot) -> HWND {
+    pub fn reason(&self, slot: Slot) -> HWND {
         match slot {
             Slot::Summon => self.summon_reason,
             Slot::History => self.history_reason,
+            Slot::Command(_) => self.cmd.reason,
         }
     }
 
@@ -405,13 +448,17 @@ impl Page {
             let name = crate::hotkeys::text(row.stored);
             let said = said.filter(|(s, _)| *s == slot).map(|(_, t)| t);
             let field = self.field(slot);
-            controls::set_own_text(field, &field_text(text::label(slot), row, recording == Some(slot), said, &name));
+            controls::set_own_text(field, &field_text(&text::label(slot), row, recording == Some(slot), said, &name));
             controls::set_label(self.reason(slot), &line_for(row, said, &name));
             // SAFETY: repainting our own control: the field draws its part from the row and the recording.
             unsafe {
                 let _ = InvalidateRect(Some(field), None, false);
             }
         }
+        // PR 8: the command field, for the selected row or the 新增 row.
+        let slot = command_hotkeys::field_slot();
+        let said = said.filter(|(s, _)| *s == slot).map(|(_, t)| t);
+        self.cmd.refresh_field(recording == Some(slot), said);
     }
 
     pub fn reason_text(&self, slot: Slot) -> String {
@@ -426,7 +473,7 @@ impl Page {
 /// The lines `text` takes in a column `column` DIP wide, counted as a word break wraps: a CJK or full-width character
 /// is a unit of its own; an ASCII run between spaces is a word, moved whole to the next line when it does not fit and
 /// broken by character when it is wider than the column. Advances are the estimates above.
-fn wrapped_lines(text: &str, column: i32) -> i32 {
+pub(super) fn wrapped_lines(text: &str, column: i32) -> i32 {
     let column = column.max(WIDE_DIP);
     let (mut lines, mut x) = (1, 0);
     let mut word = String::new();
@@ -468,7 +515,7 @@ fn wrapped_lines(text: &str, column: i32) -> i32 {
 
 /// The height, in DIP, that `text` needs in a column `column` DIP wide: its lines, and one line more as the margin for
 /// where the system's line breaking differs from the count.
-fn text_height_dip(text: &str, column: i32) -> i32 {
+pub(super) fn text_height_dip(text: &str, column: i32) -> i32 {
     (wrapped_lines(text, column) + 1) * LINE_STEP_DIP
 }
 
@@ -493,6 +540,7 @@ fn reason_texts() -> &'static [String] {
             NOT_SAVED.to_string(),
             text::unavailable(&name, Why::Taken),
             text::unavailable(&name, Why::Form(FormError::NotAKey)),
+            text::unavailable(&name, Why::Lost),
         ];
         for slot in Slot::ALL {
             v.push(text::same_as(&name, slot));
@@ -574,6 +622,13 @@ mod tests {
     /// column is 240 (the narrowest two-column page), 256 (the default size), 296 (the smallest window) and 279 DIP
     /// (the smallest window with its scroll bar), the height of `MODIFIERS_ONLY`, the tallest reason text there, and
     /// of the hint across the page; then the widths of the field's two longest texts that must not be cut.
+    ///
+    /// PR 6 (finding 16): measured again with the Lost line in `reason_texts`, through GDI's word-break measure in a
+    /// memory context (`TextRenderer.MeasureText`, `WordBreak | NoPadding | NoPrefix`, the same font and widths).
+    /// `Ctrl+Alt+Shift+Win+PrintScreen 暂时无法重新启用。…` takes 80 / 60 / 60 / 60 px at 96 DPI and 120 / 90 / 90 / 90
+    /// at 144 DPI (240, 256, 296, 279 DIP columns): at no width taller than `MODIFIERS_ONLY`, so the minima below are
+    /// unchanged. That measure gave `MODIFIERS_ONLY` 80 px at 279 DIP and 96 DPI where PR 5's `DrawTextW` gave 60; the
+    /// table keeps PR 5's reading.
     struct Measured {
         dpi: u32,
         pages: [(i32, i32, i32, i32); 4],
@@ -709,6 +764,17 @@ mod tests {
         assert_eq!(field_part(held(), false, name), name);
         assert_eq!(field_part(unavailable(Why::Taken), false, name), name, "the line is not drawn in the field");
         assert_eq!(field_part(held(), true, name), text::RECORDING);
+    }
+
+    /// PR 6 (B12): the Lost line names the combination and says what will happen; a Yielded row has no line.
+    #[test]
+    fn the_lost_line_names_the_combination() {
+        let text = "Ctrl+Alt+K 暂时无法重新启用。打开快捷键页时会重试，也可以录制其他快捷键。";
+        assert_eq!(text::unavailable("Ctrl+Alt+K", Why::Lost), text);
+        assert_eq!(line_for(unavailable(Why::Lost), None, "Ctrl+Alt+K"), text);
+        assert_eq!(field_text(text::SUMMON, unavailable(Why::Lost), false, None, "Ctrl+Alt+K"), format!("呼出快捷键：Ctrl+Alt+K。{text}"));
+        assert_eq!(line_for(Row { stored: K, status: Status::Yielded }, None, "Ctrl+Alt+K"), "", "handed to the program in front: shown as held");
+        assert!(reason_texts().iter().any(|t| t.starts_with("Ctrl+Alt+Shift+Win+PrintScreen 暂时无法重新启用")), "the height counts the Lost line");
     }
 
     /// The line under a row: a said reason first, else the unavailable line, else nothing.

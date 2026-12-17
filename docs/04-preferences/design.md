@@ -528,10 +528,286 @@ the program the person types in, and a page already shown re-reads names at its 
   desktop, since entering any such loop ends the recording first (a focus loss, a deactivation, the window's move,
   size or menu loop); a unit test covers its decision and a hand check its wiring.
 
-## 8. The 剪贴板历史, 动作, 数据 and 关于 pages; diagnostics and the log (PR 9)
+## 8. 免打扰, the do-not-summon list and handing keys back (PR 6)
+
+PR 6 builds the design of `pr6-sketch-v4.md` as the owner approved it (its boundary, 13.1 and 13.2, and Q1 to Q11 at
+(a)). No crate or `windows` feature is added, and there is no keyboard hook.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The rule and the guard | `ft-prefs-core/src/dnd.rs` | Pure. `fullscreen(&Geometry, Rule)` (REQ-421, D14): not minimized or cloaked, the client area and the visible frame both cover the monitor, and not a maximized window with a caption or a sizing border. `Guard` decides each press and each evaluation from a settled read: the raw foreground, its facts, the raw foreground again, up to three tries. It keeps the window of the last settled reconcile, the pending request and the note of a dropped evaluation (`finish`). |
+| Rows | `ft-prefs-core/src/table.rs` | `Status::Yielded`: released for the program in front, held again under a fresh id. `Why::Lost`: the return was refused, most often because another program took the combination meanwhile, but any refusal of the registration is Lost. `reconcile(wants, fresh_front, reg)` yields, returns and retries Lost rows, at most one try per row for each new foreground. |
+| The system side | `ft-launcher-win/src/guard.rs` | Two out-of-context `SetWinEventHook` hooks: the foreground change, and location changes of the window in front, installed only while it matters. The callback posts one `WM_GUARD`; the evaluation runs in that message. The window's facts are its client area (`GetClientRect`, mapped to the screen), DWM's extended frame and cloak, the style bits, the monitor (`MonitorFromWindow`), and the program's file name, read with limited rights. |
+| Presses | `app.rs` (`on_hotkey`) | After the colour-dialog veto and the table's check, a press is asked of the guard while anything is watched: a blocked one, or one whose read does not settle, shows nothing and leaves one evaluation on its way. With nothing watched it is delivered at once with no read. |
+| The 免打扰 page | `settings/quiet.rs`, `settings/mod.rs`, `settings/page.rs` | The fifth page: the switch 全屏免打扰 with its note; 不呼出名单 with its note, the list (full names, horizontal scroll) and 移除; 程序文件名 with 加入; 从当前有窗口的程序中选择…; and a result line. Each add or removal goes to the hub as one guarded edit and saves `preferences.json` at once. |
+| The named action | `ft-actions-core/src/registry.rs`, `ft-launcher-core/src/session.rs`, `app.rs` | 加入不呼出名单, 03's row before 退出: it hands the focus back to the window the input window came from, then lists that window's program. Each failure gets its own notice, and a failed run is not learned. |
+
+### 8.1 The bar
+
+What never happens (sketch 1.1; each item is held by a model property or a test):
+- **N1 (SAFE-408).** A blocked press shows nothing, moves no focus and runs nothing; it writes one log line and leaves
+  one evaluation on its way. A press whose read does not settle is dropped the same way.
+- **N2.** Once nothing is pending, every row is registered when the foreground does not block its slot, yielded when
+  it does, or unavailable when the system refused it. Every request has an evaluation on its way, and the queue ends.
+- **N3.** No FinalTools window causes a release; this is decided by process.
+- **N4 (REQ-423, SAFE-401).** The exempt paths are never blocked: a second start, the tray icon and its menu,
+  operations in the shown input window, and 设置.
+- **N5 to N7.** An event changes nothing by itself; a failure is never recorded as a success; PR 5's three "never"
+  lines still hold.
+- **N8.** After 退出 nothing registers and no hook is installed.
+- **N9.** No hook is installed while nothing is watched.
+
+`ft-prefs-core/tests/guard_props.rs` runs the model's simulator over the real types: three sweeps and their
+schedules, which assert these rules after every step.
+
+### 8.2 Choices and their reasons
+
+- **A settled read, not a hook.** Event hooks never stop a key. The press check is what keeps SAFE-408 when an event is
+  late or missing, and the hooks only move the rows so that the key reaches the program.
+- **Location events of the window in front only, and only while they matter.** Run 4 measured the cost of a moving
+  window in front at 8 to 17 ms/s of CPU, about 1 % of one core while a window is dragged. Idle and typing cost
+  nothing measurable within the 15.6 ms resolution of the process times (Q8 a).
+- **No appbar.** In run 3b, `ABN_FULLSCREENAPP` came in 10 of the 20 steps, and in each of them a window event had come
+  first (the latest first event at 3.0 ms, the earliest `ABN_FULLSCREENAPP` at 4.4 ms).
+- **A Lost row has a cause-neutral notice.** The system's refusal does not say who holds the combination.
+- **Leaving the box adds nothing (Q11 a).** Only Enter in the box, or 加入 by click, Space or Enter, adds. Esc clears the
+  box, and a page change, a close or 退出 discards it.
+
+### 8.3 Limits, with the measured numbers
+
+These were measured by the probe runs of 2026-12-17 (`pr6-probe-results.md` in the plans).
+- **L1, around a switch.** With FinalTools idle, the release or registration came 2.08 ms (median; 4.10 max) after the
+  switch, and in 240 switches no press was missed or leaked at any offset from 0 to 25 ms. With the UI thread busy, the
+  gap is the busy time plus about 0.3 ms (50.3 ms at busy 50, 200.3 ms at busy 200). A press in that gap over a
+  blocking program is swallowed (52 of 52 at each busy time); over an allowed program it goes to that program as a
+  plain key (52 of 52, 69 of 69). Every read settled at the first try.
+- **L2, a rival.** The return was refused with 1409 in 30 of 30 trials, and the rival got the press while it held the
+  combination. The row came back at the first fresh foreground that wants it in 30 of 30, 1.87 ms median (2.33 max)
+  after that switch began. A row is Lost for any refusal of the return, not only a rival's: the system's answer does
+  not say why, so the notice names no cause.
+- **L3, a change with no event.** Every geometry or style step raised a location event within 0.13 to 5.5 ms (median per
+  step). Cloaking or uncloaking in place raises only `OBJECT_CLOAKED` / `OBJECT_UNCLOAKED`, which the hook does not
+  take. Such a change is seen at the next event, switch or press. Leaving full screen in place with no event leaves
+  the rows yielded until then (`k413_leaving_full_screen_in_place_with_no_trigger_is_a_named_limit` logs which case it
+  saw). A released key cannot itself bring that evaluation: while a row is yielded its combination is not registered,
+  so a press goes to the program in front and nothing asks the guard. An elevated window whose events do not arrive is
+  the same case (P3).
+- **L3, a Store app's identity found late (Q5).** A frame whose hosted process is not yet its child when the frame is
+  read is judged with no program until the first successful identity read for a decision: the list does not match it
+  until then. A press's own read can be that first read; a row is released only by a settled evaluation that sees the
+  name.
+- **Unreadable names.** A window whose program cannot be read never matches 不呼出名单, for as long as it runs. The
+  full-screen rule does not need the program, so such a window in full screen still blocks when its geometry is read.
+- **L5, a failed post.** An evaluation can be skipped, and the next event or press asks again. One failed re-ask after a
+  stale drop, while a newer request is still queued, clears the pending bit; that queued request still runs
+  (`a_failed_reask_after_a_stale_drop_leaves_the_queued_request_to_run`).
+- **L6, a stuck release.** A release the system refuses keeps the row registered, guarded by N1 (the press check drops
+  a press that should have gone to the program), and it is tried again at the next evaluation. An id set aside after a
+  failed release in a change or an adoption stays registered until a later reconcile releases it.
+- **L7, a hook that cannot be installed.** With no foreground hook nothing is released; presses are still read and
+  checked, so SAFE-408 holds. A missing location hook narrows detection to foreground changes and presses (as L3). The
+  install is tried again at the next evaluation; with no foreground hook that is a blocked press, a settings change or
+  a table change.
+- **A refused unhook.** When `UnhookWinEvent` fails, the hook is kept as unresolved and possibly live: its callback can
+  still be called. Before close such a call can at most add an evaluation (it never changes a row by itself); after
+  close it does nothing. The removal is tried again at each evaluation and at close. Its first refusal writes one
+  `launcher.log` line.
+- L4 is not used: the three accepted gaps are L1 to L3, and L5 to L7 are failures of system calls.
+- **The owner's checks.** These stay with the owner: an elevated program (P3) and real programs and games (P4); two
+  screens; 150 %; the tray menu really opened over a full-screen program; the pick menu looked at; K-412's and
+  K-416's command-hotkey halves (after PR 8).
+
+## 9. The command overview, disabling, aliases and user items on the 指令 page (PR 7)
+
+PR 7 adds the sixth page, 指令 (after PR 6's 免打扰) (REQ-424 to REQ-427), and the disabled set's effect on 01's session. No crate, `windows`
+feature, hook or timer is added. One short-lived thread checks the paths before 移除全部失效项 removes anything.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The disabled filter | `ft-launcher-core/src/session.rs` | `Event::DisabledEntries` carries `preferences.json`'s 停用的条目 at start and at each change of the file, and refreshes only if the set changed. A disabled entry is in no result, no pinned and no recent area; a menu or row shown before the change opens nothing. Nothing of it is deleted, so enabling it shows it where it was (K-419). `Session::disabled(key)` answers for an entry and a named action alike (an action through 03's `actions.json`), for PR 8's command hotkeys. |
+| D4 | `ft-launcher-core/src/user.rs` | `check_alias`, `add_alias`, `set_aliases` and the new `rename_alias` compare aliases folded as REQ-41 folds a query: case, full-width letters and digits, white space at both ends. An alias added, renamed or set from now on is refused or dropped when it equals another alias of the same entry after folding; different entries may share one. Aliases already in a file are loaded as they are (8.2). `Command::RenameAlias` replaces an alias in its place. |
+| The model | `ft-prefs-core/src/commands.rs` | Pure. The rows (system entries, user items, the named actions this build runs, the content actions), the category filter and the search with 01's matcher over the names and aliases, what each row allows (设置 is never disabled, a content action is never pinned or aliased, only a user item is removed), a row's full details, the alias list with its owners, and every text of the page. |
+| The page | `ft-launcher-win/src/settings/commands.rs` | 查找 and the category list; the overview, an owner-drawn list of two lines a row; under it the selected row whole (名称, 类别 with its marks, 位置, 别名, 快捷键), wrapped; 固定 / 停用 / 移除 for the selected row, 添加文件… / 添加文件夹… / 移除全部失效项 for the list; the alias list with its field, 新增别名, 修改, 删除; one status line under each block. Files dropped on the page are added (`DragAcceptFiles` on the page host while the page shows). |
+| The picker | `ft-launcher-win/src/dialogs.rs` (`pick_files`, `collect_picked`) | 添加文件… takes several files at once: 01's file dialog with `FOS_ALLOWMULTISELECT`, read through `GetResults`. The original 01 picker (`pick_path`) and its launcher caller are unchanged; the 指令 page calls `pick_files` for 添加文件… and `pick_path` for 添加文件夹…, so folders stay one per pick. |
+| The hub | `app.rs` (`commands_apply`) | One edit of the page: pins, user items and aliases go to 01's session as its own commands; an entry's 停用 changes `preferences.json` and an action's changes `actions.json`, each under the store's generation as the other pages do; a removed user item leaves the disabled set too; the paths checked before 全部移除 go to 01's session as its own check does; `commands_live` gives the page the user items with the revision `dispatch` advances. The overview is read again after each edit and when the catalog, 01's user data or a settings file changes. |
+
+### 9.1 Choices and their reasons
+
+- **A filter, not a deletion.** REQ-425 says a disabled command is kept; the session leaves it out where it would show
+  and keeps the pin, its place, the aliases and the usage history, so enabling it again is exact.
+- **03's switch for actions.** A named or content action has one 停用 setting, `actions.json`'s `disabled`; the page
+  writes that one, so 03's own settings and the page cannot disagree.
+- **Confirm rows, not dialogs** (SAFE-404). 移除 and 移除全部失效项 open a row under the buttons with 取消 focused. No
+  nested message loop is entered, so the tray, 退出 and the hotkeys need nothing new, and a held Enter lands on 取消.
+- **Confirm rows act as they were shown; 全部移除 checks first.** 已失效 is 01's last check, which may be older than
+  the row: a file can come back while the row is open. So 全部移除 asks again whether each named path exists, on a
+  thread of its own (a path on a share may take long to answer, so a check on the UI thread at the click could not be
+  bounded). The page's handlers step one pure state machine (`ft-prefs-core/src/bulk.rs`, `Flow`) through a small
+  interface to the page (`World`), so the order below is the tested order:
+  - **One revision, advanced where things change.** `app.rs` keeps one counter for the user items and what belongs to
+    them, advanced in `dispatch`, in the same step as the change, before anything else runs: when 01's session
+    answers an event with `SaveUserData` (every add, removal, re-add, pin, unpin, alias add, rename or removal, the
+    usage history, from the page or the input window alike) or the event is a check that changes an item's 已失效
+    mark (`advances`, `marks_change`). Nothing in 01's session changes: a test drives 01's own `Session` through
+    random schedules of every command, the input window's menu, launches and their outcomes, checks and catalog
+    replacements, and shows that no step changes the user data or a mark without advancing the revision.
+  - **A row acts as it was shown.** Each confirm row carries what it names and the revision it was shown at. A click
+    on its 移除 or 全部移除 goes to the flow before any answer is taken; if the revision or what the row names differs
+    from the live state, the click removes nothing and the row is shown again with the live state, the focus on 取消 (这个条目有变化，请重新
+    确认。 or 已失效的条目有变化，请重新确认。). No refresh or answer puts another row in place of an open one, so a click on
+    移除 can never accept a 全部移除 row, nor the reverse.
+  - **The decision reads the revision live; removal follows in the same step** (B1). When an answer is taken, the
+    revision is read then and compared with the one the check started at. Only if they are equal and every confirmed
+    path was found surely absent (`Path::try_exists` returned `Ok(false)`) are the confirmed keys removed, right then,
+    with no refresh, answer or message in between; an open 移除 row for one of them closes in that same step. An error for any item removes nothing, and the status line counts
+    the items that could not be checked. A moved revision removes nothing, and the 全部移除 row asks again with the live
+    count; if another confirm row is open then, it stays and the status line says 确认期间自添条目有变化，未移除任何条目。.
+  - **One check, and it always ends** (B2, B3). 移除全部失效项 while a check is pending opens no row and says so. The
+    check ends when its answer is taken, when its thread cannot start, when the thread ends without an answer, and
+    when the page goes (`dispose`). The thread sends its answer to a channel and posts a wake to the page host (three
+    tries, 50 ms apart); every refresh and click of the page also takes a waiting answer. An empty wake changes
+    nothing.
+  The model's tests run random schedules over the person's steps, the thread's answers (absent, present, error) and
+  its death, every kind of change, files coming and going, 01's checks, refreshes and disposal, and assert at every
+  removal that a confirmation allows it. Two fault seams exist only in test builds (the thread held with its answer,
+  one wake skipped), each with a signal in the test state, for the desktop tests.
+- **The page lets go when it goes.** One function (`dispose`) drops the rows, the indexed names, the aliases, the
+  confirm row, a pending check and the matcher's scratch. It runs when the page is switched away and when the window
+  is destroyed (`WM_DESTROY`, before its children go), so a later refresh finds no page and sends nothing to a
+  control that is gone. The page is registered only after its first fill, so a layout during its making never places
+  the page before it.
+- **Wrapped text, measured.** A row's two lines can cut a long name or path, so the selected row is also shown whole
+  under the overview. A static control "left-aligns the text in the rectangle... Words that are longer than the width
+  of the control are truncated" (SS_LEFT), so a long path would lose its end. The page breaks such text itself: each
+  line ends after the last space, path separator or CJK character that fits (`GetTextExtentExPointW` in the label's
+  font), else after the last character that fits, never between the two halves of a surrogate pair and always at least one whole character, so every line makes progress; a line that cannot be measured (the call fails) is kept whole, as the label would show it. The breaking is pure (`ft-prefs-core/src/wrap.rs`) and tested. Lines are joined by CR-LF ("A carriage return-line feed
+  sequence also breaks the line", DT_WORDBREAK). Each wrapped label (the details, the status lines, the confirm
+  question) gets the height DrawTextW measures for that text ("DrawText returns the height of the formatted text but
+  does not draw the text", DT_CALCRECT), so a long name cannot push the warning out of its row.
+- **Several files at once, no buffer.** The multiple-selection buffer form (`dir\0file1\0file2\0\0`) belongs to
+  `GetOpenFileName`; 01's dialog is `IFileOpenDialog`, whose results are an `IShellItemArray`, read item by item, so
+  there is no buffer to split or to size. FOS_ALLOWMULTISELECT: "Enables the user to select multiple items in the
+  open dialog." "Note that when this flag is set, the IFileOpenDialog interface must be used to retrieve those
+  items." GetResults: "This method can be used whether the selection consists of a single item or multiple items."
+  "Show must return a success code for a result to be available to IFileOpenDialog::GetResults." Show's one listed
+  error is HRESULT_FROM_WIN32(ERROR_CANCELLED): "The user closed the window by cancelling the operation." GetCount:
+  "When this method returns, contains the number of items in the IShellItemArray." GetItemAt: "This function returns
+  E_FAIL if the requested index is out of bounds of the IShellItemArray." The collection (`collect_picked`) is tested
+  without a dialog: the count, an item without a readable path (left out and counted), an empty selection, a cancel,
+  the same path twice (taken once, by 01's path identity).
+- **Drops.** Of `iFile`: "If the value of this parameter is 0xFFFFFFFF, DragQueryFile returns a count of the files
+  dropped." Of the return value: "If the index value is between zero and the total number of dropped files, and the
+  lpszFile buffer address is NULL, the return value is the required size, in characters, of the buffer, not
+  including the terminating null character." (Microsoft Learn, DragQueryFileW.) DragAcceptFiles says only that a
+  window that calls it with TRUE "has identified itself as able to process the WM_DROPFILES message from File
+  Manager". Every path of one drop is one add, so its status counts them together.
+
+### 9.2 Limits
+
+- **Old files with two spellings of one alias.** Before D4, 01 accepted `Foo` and `ＦＯＯ` as two aliases of one entry.
+  A `userdata.json` written then is loaded as it is (01's loading and validation are sealed and unchanged): both
+  show in the alias list and in the row, both find the entry, and neither is merged. The user can delete either on
+  the page. A new alias equal to them after folding is refused, and a rename keeps the rule.
+- The Microsoft pages do not say whether a drop on a child control reaches the window that accepted files; a real
+  drag and a real multiple pick are the owner's hand checks, and the desktop tests add through the page's script seam.
+- **A page that keeps saying 正在确认….** If a path's check never comes back (a network share that never answers),
+  or its answer came but every wake failed and the page is left idle, the status line keeps saying
+  正在确认这些条目是否仍然失效… and nothing is removed. In the second case any click or change on the page shows the
+  result. In the first, 移除全部失效项 says 上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。;
+  switching to another page and back, or closing and reopening settings, drops the check, and the person can try
+  again. No time limit is added (the coordinator's ruling).
+- The 绑定快捷键 button of REQ-425 comes with PR 8; this page shows the bound hotkeys.
+- A usage change made in the input window while the page shows is seen at the page's next refresh.
+
+## 10. Command hotkeys, the target picker and the confirm-only step (PR 8)
+
+PR 8 adds 指令快捷键 (REQ-417 to REQ-419) with D8 and the owner's D11 ruling, and the 指令 page's 绑定快捷键 (REQ-425).
+No crate or `windows` feature is added, and there is no hook, thread or timer.
+
+| Part | Where | What |
+| --- | --- | --- |
+| Rows | `ft-prefs-core/src/table.rs` | `Slot::Command(Binding)`: each command hotkey is a row of PR 5's table, registered, refused, retried, yielded and returned by the same code as the summon and history (`Class::Command` for PR 6). Order: summon, history, then the list's order. A row equal to a row ahead of it is `Unavailable(SameAs(that row))`, kept, and tried again when that row moves. New calls: `adopt_commands` (start, and every hand edit: the file wins), `add` (register, then save), `retarget`, `remove` (save, release, retry the rows that waited). |
+| D11 | `table.rs`, `ft-prefs-core/src/bindings.rs` | The summon and history win. At start they are registered first. A hand edit (and PR 10's restore) of either to a value a command row holds takes it from that row: the row is released, marked `SameAs(Summon)` or `SameAs(History)`, keeps its setting and is shown 不可用. `bindings::clashes` is the pure check PR 10 calls. A change made on the page to another row's value is refused and names it (REQ-416 ①). |
+| The event | `ft-launcher-core/src/session.rs` | `Event::CommandHotkey { key, hotkey, at }`, the effect of Enter on the target (REQ-418): a missing or disabled target gives `Notice::CommandTarget` (REQ-419); an entry launches; a named action runs; a hidden window is never hidden again, so 01's `hidden_at` and input retention are untouched. A confirm action opens the confirm-only state (D8), the window hidden or shown. |
+| The press | `app.rs` (`on_hotkey`, `command_press`, `press_at`, `run_tool`) | After the colour-dialog veto, the table's check and PR 6's guard, a command row's press is dropped while a confirm step shows or the picker is live (rule C3). Otherwise it reads the window in front as a summon reads it and the pointer's monitor, then dispatches the event with that press (`Press`) held for exactly that dispatch (rule C1). |
+| The page | `settings/command_hotkeys.rs`, `settings/hotkeys.rs`, `settings/mod.rs` | Under the two slots: the list (`{快捷键}　{目标}` and its marks), 新增…, 更改目标, 删除, one recording field (PR 5's field and recorder) with its line, 查找指令 with its matches (01's own search, entries and named actions, never a content action), and a status line. |
+| 绑定快捷键 | `settings/commands.rs` (PR 7's page), `ft-prefs-core/src/commands.rs` (`Op::Bind`) | A button beside 停用, enabled for every row but a content action. It opens 快捷键 with the row chosen in the picker and starts its 新增. |
+
+### 10.1 Choices and their reasons
+
+- **Rows of the one table, not a second registrar.** SAFE-402's order (register, save, release) and REQ-416's refusals
+  then hold for command rows with no copy, and PR 6's guard yields and returns them as any row.
+- **What a command acts on is its own press (C1).** `command_press` reads the window in front before anything changes,
+  with the same `foreground()` a summon uses. It sets `Press { front, origin }` by `press_at`. `origin` is the one a
+  summon from hidden would take from that window: another program's window, or the open settings window, which D9
+  counts as another window. `None` stands for "no outside window", a value of its own: a window of FinalTools (the
+  input window, the history, the picker's overlay, a dialog) or no window. So 窗口信息 by a command hotkey from 设置
+  shows the settings window's facts, as Enter after a summon from 设置 does. A unit test runs both paths over the same
+  windows. `Press` is set only around the dispatch of the press's own event and taken by the tool it runs, so no
+  remembered origin is ever used: not a summon's, not the history surface's, not an earlier command's. Only an
+  ordinary Enter uses the surface's origin (`tool_target`). Where the focus returns after a failure (D9,
+  `hidden_origin`) is kept apart from this.
+- **A press while we wait for an answer starts nothing (C3).** In the input window nobody can press Enter on a second
+  command while a confirm step shows, so by REQ-418 a press cannot either. A command hotkey pressed while any confirm
+  step shows (a command's or an ordinary one) or while the picker's overlay is up is dropped in `command_press`,
+  before its press is made, with one log line. The step stays as it is with 取消 selected, and the live pick stays.
+  A held or repeated chord therefore never restarts or answers a step. The session agrees: a `CommandHotkey` that
+  reached it during a step would be the step's, which does nothing with it. The summon and history hotkeys during a
+  step keep D8's behaviour.
+- **The named tools from a hidden launcher (C2).** 窗口信息 and 取色 check that the window in front at the press is
+  still in front, where an ordinary Enter checks the launcher; their files are unchanged (the window to check was
+  already a parameter). 设置 opens, or brings its window forward, through the tray's entry, which has no foreground
+  precondition, whenever the press was not made in the launcher.
+- **The picker is always on the page.** 新增… adds for the match selected in it and then records the hotkey; 更改目标
+  sets the selected row's target to it. No dialog and no second recorder. 绑定快捷键 on 指令 puts its row first among the
+  matches when the search does not list it (a disabled entry).
+- **D8 without an exception.** A command hotkey's confirm step is confirm-only and on the pointer's monitor, whether the
+  window was hidden or showed a query. The box shows empty and no attachment chip shows while the step shows, and
+  the session keeps its text, its attachment and `hidden_at`. Over a shown window the order is: the box is emptied
+  and the attachment leaves the scene, then the window moves. From hidden, every way the step ends hides the window
+  and puts both back. From a shown window, a cancel (取消, Esc, a click elsewhere, typing) shows the query, the
+  attachment and the placement it had, with the hide time untouched. If the monitors changed during the step, the
+  saved placement is checked again by the rule for a visible window after such a change (`placed_again`). It is kept
+  exactly when the monitors did not change. The results are built again for the attachment brought back, since a
+  refresh during the step (a scan, the user items checked) built them without it; the selection is kept when its row
+  is still there. Then a summon or a deactivation acts on that window as usual, and typing
+  is dropped. A confirmed step hides the window as from hidden, the hide time as it was before the step. An ordinary
+  Enter's step is unchanged.
+- **A held chord (K-410).** `MOD_NOREPEAT` gives one `WM_HOTKEY`; once the confirm-only window is in front, the held key
+  repeats into it. A held Enter never confirms (03). A repeated `WM_SYSKEYDOWN` of F4 (previous-state bit set) is
+  swallowed while any confirm step shows, an ordinary Enter's too (`repeated_close`), so PR 3's SC_CLOSE-as-Esc does
+  not close the step at the first repeat; a fresh Alt+F4 still does.
+  Whether the held key's repeats reach the input window as such messages is not established by the pages: the two arms
+  are proved by unit tests, and K-410's desktop test reports the count it saw as an open claim.
+- **The rows as they stand.** The command rows are published to the page with every change of the fixed rows (a
+  change, a recovery, a retry, a non-empty reconcile, a hand edit), so the recorder's view of what is held is current.
+- **Marks and lines that fit.** A row's marks are its target's (目标已失效 or 已停用) and its hotkey's (不可用), both when
+  both apply; they are drawn whole after the main part, which is cut with an ellipsis first. The reason and the status
+  line are as high as the text each says now (PR 5's estimate), so the page is laid out again when one changes. An
+  empty list draws its one row as 还没有指令快捷键。; a list with no item draws only its focus frame.
+- **A row's target is kept by key.** A target that goes (uninstalled, removed, disabled) leaves the row registered and
+  marked; when it comes back the same row works with no new binding (REQ-419).
+
+### 10.2 Limits
+
+- A row unavailable at start has no notice of its own (REQ-416 ③ asks only for the summon's and history's); its line on
+  the page says it.
+- A target missing at start because the catalog is still scanning counts as missing until the scan ends.
+- A gone target is named from its key: a user item's file name as the key holds it (upper case, `FT-X.EXE`).
+- A disabled entry can be bound (REQ-425 with REQ-419): its row is marked 已停用 and a press gives the failure notice
+  until it is enabled.
+- A summon over a confirm-only step that opened from hidden brings no copy in. The app asks the session whether a copy
+  may be brought in before the summon is handled (`may_bring_in`, 01 and 03's code), and the step still shows then.
+  The summon shows the retained query by its rule; the next summon from hidden brings a copy in as usual. Changing
+  this would change sealed code outside D8's lines (`d8_a_summon_over_a_hidden_origin_step_brings_no_copy_in`).
+- Over a shown window, the confirm-only step's move to the pointer's monitor can show one stale frame of the result
+  rows before the step is painted. The box is emptied and the chip removed before the move, and the code that moves
+  and paints the window is unchanged. This is cosmetic.
+
+## 11. The 剪贴板历史, 动作, 数据 and 关于 pages; diagnostics and the log (PR 9)
 
 PR 9 builds the plan's PR-10 and PR-11. No crate, `windows` feature, hook, thread or timer is added. The four pages are
-appended after 快捷键 (the owner's ruling of 2026-12-17: new pages go at the end while the PRs are in flight), so no
+appended after 指令 (the owner's ruling of 2026-12-17: new pages go at the end while the PRs are in flight), so no
 earlier page's row moves.
 
 | Part | Where | What |
@@ -539,22 +815,22 @@ earlier page's row moves.
 | The pages | `settings/form.rs`, `settings/more.rs` | One column of labels, switches, lists, fields, buttons and a read-only text box, made and placed by `Form`. A page holds no value of its own: it shows what the app's `MoreHooks` give and sends each edit back against the values it showed. Typed text is committed on Enter, when the focus leaves (a posted commit), at a page switch and at a close; Esc puts the value in effect back. A refusal, a stale answer or a cancelled confirm at a switch or close keeps the window open with the reason showing. |
 | 02's fields | `ft-prefs-core/src/clipfields.rs` | 最大条数, 保留天数 and the four size limits, with 02's own ranges. A size takes an integer with an optional unit `B`, `KB`, `MB` or `GB` (1024-based; no unit is MB, full-width digits accepted) and shows exactly (`1 MB`, `512 KB`, `1000 B`). |
 | The dry run and the one step | `ft-clip-core/src/history.rs`, `ft-clip-win/src/engine.rs` | `History::would_remove` counts `removals` itself, so the count and what `set_settings` removes cannot differ; a property test over 300 generated histories checks it. `History::set_settings_if(settings, agreed, now, store)` applies only when that count, at the same `now`, is zero or `agreed`, and otherwise returns the count and changes nothing. `Engine::set_settings_if` runs it in one call on the engine thread, so no copy and no clock tick comes between count and removal. Both are additions; nothing existing changed. |
-| The hold | `ft-prefs-core/src/cliphold.rs`, `app/pr9.rs` | The two records and the decisions of section 8.3 over a `Host` trait, so tests can force any order of events; the app is the real host. |
+| The hold | `ft-prefs-core/src/cliphold.rs`, `app/pr9.rs` | The two records and the decisions of section 11.3 over a `Host` trait, so tests can force any order of events; the app is the real host. |
 | 03's fields | `ft-prefs-core/src/actionfields.rs` | 带入时限, one switch per built-in action but 设置, the engine list and the terminal. Every rule is 03's: `Engine::new` and `TerminalSetting::new` decide, and the page shows their reasons. |
 | The hub | `app/pr9.rs` | Each edit reads the store's generation, then drains the mailboxes, compares with the values the page showed, and saves under that generation. A clipboard edit that is stale is declined. 详细日志 and 03's edits are rebuilt once on the newer values, as `general_apply` does. |
 | Diagnostics | `ft-prefs-core/src/diagnostics.rs` | Built from numbers only: version, Windows version (the product version of `kernel32.dll`), each monitor's size and DPI, and counts. The type holds no string from user data. |
 | Notices | `ft-launcher-win/build.rs` | Generated into `OUT_DIR` from `Cargo.lock` and Cargo's unpacked registry sources (D13), so no licence text of another project is committed and `--offline` builds work. |
 
-### 8.1 Choices and their reasons
+### 11.1 Choices and their reasons
 
 - **Confirm before history goes (REQ-429, SAFE-404).** Every edit of 剪贴板历史 that changes a limit first asks the
   engine how many items it would remove. More than none opens a confirm that defaults to 取消 and names the count.
   After the confirm, the stored settings are read again, and a changed file declines the edit (H4). The new limits are
   then stored, and only after that applied through the engine's one step with the confirmed count (T4 in section
-  8.3). A count that moved is asked again; 取消 then, or a refusal, stores the earlier limits again. When the count
+  11.3). A count that moved is asked again; 取消 then, or a refusal, stores the earlier limits again. When the count
   cannot be had (no engine, still starting), only a change that lowers nothing is made. Any other is refused, with
   剪贴板历史还在启动，请稍后再试。 or 剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。 (H3).
-- **Every other path holds (H2).** See section 8.3. 记录剪贴板历史 stays on after a reset, as REQ-408 and K-429 say.
+- **Every other path holds (H2).** See section 11.3. 记录剪贴板历史 stays on after a reset, as REQ-408 and K-429 say.
 - **The default button of every confirm is 取消 (D1).** The prompt answers `DM_GETDEFID` with 取消: "If a default
   push button exists, the high-order word of the return value contains the value DC_HASDEFID and the low-order word
   contains the control identifier" (Microsoft Learn, DM_GETDEFID). 取消 also carries `BS_DEFPUSHBUTTON`.
@@ -588,7 +864,7 @@ earlier page's row moves.
   `desk-handed.txt`. Clipboard history for the desktop tests is seeded into the store before the engine starts
   (`test-clip-seed.txt`), so no test writes the clipboard.
 
-### 8.2 Limits
+### 11.2 Limits
 
 - In normal operation the log is bounded by 01's rotation: two files of about 1 MB each, and the 数据 page shows how
   many there are and their size together. Two cases are known and not fixed here, because the fix is in sealed
@@ -606,7 +882,7 @@ earlier page's row moves.
 - A confirm that is cancelled while the window is closing, or while a page is switching, keeps the window open on the
   page with the value in effect.
 
-### 8.3 The clipboard hold: two records
+### 11.3 The clipboard hold: two records
 
 What must hold is SAFE-404 for the three limits whose lowering removes recorded items (最大条数, 保留天数,
 图片总量上限): "在任何路径下都不会未经确认就执行". The second fix round (pr9-fix2.md) rules it with two records that are

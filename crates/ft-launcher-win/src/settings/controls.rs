@@ -181,6 +181,14 @@ pub fn row_text(list: HWND, i: usize) -> String {
     }
 }
 
+/// The rows a list holds (the test state's lines).
+#[cfg(feature = "desktop-tests")]
+pub fn rows(list: HWND) -> usize {
+    // SAFETY: a query to our own list.
+    let n = unsafe { SendMessageW(list, windows::Win32::UI::WindowsAndMessaging::LB_GETCOUNT, None, None) }.0;
+    usize::try_from(n).unwrap_or(0)
+}
+
 pub fn set_row_height(list: HWND, px: i32) {
     // SAFETY: a message to our own list.
     unsafe {

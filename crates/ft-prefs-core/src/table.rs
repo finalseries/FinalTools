@@ -4,15 +4,59 @@
 use ft_common::summon::Hotkey;
 
 use crate::hotkey::{form, FormError};
+use crate::prefs::{CommandHotkey, CommandHotkeys, CommandTarget, COMMAND_HOTKEY_CAP};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     Summon,
     History,
+    /// A command hotkey's row (REQ-417), by the number the table gave it.
+    Command(Binding),
 }
 
 impl Slot {
+    /// The two fixed slots. Command rows come and go; [`HotkeyTable::slots`] lists every row.
     pub const ALL: [Slot; 2] = [Slot::Summon, Slot::History];
+
+    /// Which rules can block it (PR 6): summon and history summon a window, so full-screen do-not-disturb and the
+    /// do-not-summon list both do; a command row only the full-screen rule (REQ-422).
+    pub fn class(self) -> Class {
+        match self {
+            Slot::Summon | Slot::History => Class::Summons,
+            Slot::Command(_) => Class::Command,
+        }
+    }
+}
+
+/// Which rule can block a slot (REQ-420, REQ-422).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Summons a window of ours: the full-screen rule and the list both block it.
+    Summons,
+    /// Runs a command (PR 8): only the full-screen rule blocks it (REQ-422: 指令快捷键不受名单影响).
+    Command,
+}
+
+/// A command row's number: given by the table when the row is made, never 0, never reused while the table lives, so
+/// a page or a press that names a row removed since names nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Binding(u32);
+
+impl Binding {
+    /// Never a row's: the page's name for the row a 新增 is recording.
+    pub const NEW: Binding = Binding(0);
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// One command hotkey as the table holds it: its row and what it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandRow {
+    pub binding: Binding,
+    pub row: Row,
+    pub target: CommandTarget,
 }
 
 /// The id passed to RegisterHotKey: 0x0000 through 0xBFFF for an application, from a counter, never 0.
@@ -36,14 +80,21 @@ pub enum Why {
     Form(FormError),
     /// RegisterHotKey failed: another program or the system holds it.
     Taken,
-    /// Equal to what another slot has stored (REQ-416 ①).
+    /// Equal to what another slot has stored (REQ-416 ①): for a stored value, the first row ahead of it (summon,
+    /// history, then the command rows in order); for a change, any other row.
     SameAs(Slot),
+    /// PR 6: refused when it was to be registered again after it was given to the foreground program. Any refusal
+    /// counts (B12, F11): another program taking it meanwhile (the owner's accepted gap 2) is the usual cause, not
+    /// the only one, so no text names a cause.
+    Lost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Registered(HotkeyId),
     Unavailable(Why),
+    /// PR 6: given to the foreground program (REQ-420, REQ-422); nothing is registered, nothing is wrong.
+    Yielded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,9 +152,11 @@ pub enum Refusal {
     Form(FormError),
     SameAs(Slot),
     Taken(RegisterError),
-    /// The stored value is no longer the one the page showed.
+    /// The stored value is no longer the one the page showed, or the command row is gone.
     FileChanged,
     NotSaved(SaveRefused),
+    /// Already [`COMMAND_HOTKEY_CAP`] command hotkeys.
+    Full,
 }
 
 /// What a row that waited on this change did.
@@ -135,6 +188,44 @@ pub enum Adopted {
     Closed,
 }
 
+/// A new command row's result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Added {
+    Added { binding: Binding, id: HotkeyId },
+    Refused(Refusal),
+    Closed,
+}
+
+/// A command row's target changed or the row removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edited {
+    Done,
+    Refused(Refusal),
+    Closed,
+}
+
+/// What one reconcile did (PR 6), for the log and the notices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    /// Released because the foreground blocks them now.
+    pub yielded: Vec<Slot>,
+    /// The release failed: the row stays registered, and the next reconcile tries again.
+    pub yield_failed: Vec<(Slot, RegisterError)>,
+    /// Registered again under a fresh id.
+    pub returned: Vec<Slot>,
+    /// Refused when registered again: now `Unavailable(Lost)`, one notice each.
+    pub lost: Vec<(Slot, RegisterError)>,
+    /// A `Lost` row held again at a change of foreground.
+    pub recovered: Vec<Slot>,
+}
+
+impl Reconciled {
+    /// Nothing was yielded, returned, lost or recovered, and no release failed.
+    pub fn is_empty(&self) -> bool {
+        self.yielded.is_empty() && self.yield_failed.is_empty() && self.returned.is_empty() && self.lost.is_empty() && self.recovered.is_empty()
+    }
+}
+
 /// An id whose release failed for the first time, and the error the system gave (S10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failed {
@@ -146,6 +237,14 @@ pub struct Failed {
 pub struct HotkeyTable {
     summon: Row,
     history: Row,
+    /// The command rows, in the order `preferences.json` lists them.
+    commands: Vec<CommandRow>,
+    /// The last binding given.
+    bindings: u32,
+    /// Every row a change, a hand edit or a removal tried again since the app last asked (`take_retried`).
+    retried: Vec<Retried>,
+    /// What `row_mut` hands out for a command row that is not there; every caller checks first, so nothing reads it.
+    spare: Row,
     /// The last id handed out.
     last: u16,
     /// Ids whose release failed: still held by us, owned by no row, never handed out again, released again at the
@@ -166,6 +265,10 @@ impl HotkeyTable {
         let mut t = HotkeyTable {
             summon: blank,
             history: Row { stored: history, ..blank },
+            commands: Vec::new(),
+            bindings: 0,
+            retried: Vec::new(),
+            spare: blank,
             last: 0,
             aside: Vec::new(),
             failed: Vec::new(),
@@ -176,10 +279,12 @@ impl HotkeyTable {
         t
     }
 
+    /// A slot's row. A command row that is not there reads as a blank row the system refused; [`Self::has`] tells.
     pub fn row(&self, slot: Slot) -> Row {
         match slot {
             Slot::Summon => self.summon,
             Slot::History => self.history,
+            Slot::Command(b) => self.command(b).map_or(self.spare, |c| c.row),
         }
     }
 
@@ -187,12 +292,49 @@ impl HotkeyTable {
         match slot {
             Slot::Summon => &mut self.summon,
             Slot::History => &mut self.history,
+            Slot::Command(b) => match self.commands.iter_mut().find(|c| c.binding == b) {
+                Some(c) => &mut c.row,
+                None => &mut self.spare,
+            },
         }
+    }
+
+    /// Whether the slot has a row: always for the fixed two, for a command row while it is in the list.
+    pub fn has(&self, slot: Slot) -> bool {
+        match slot {
+            Slot::Summon | Slot::History => true,
+            Slot::Command(b) => self.command(b).is_some(),
+        }
+    }
+
+    /// Every row in order: summon, history, then the command rows as listed. A row is ahead of every row after it.
+    pub fn slots(&self) -> Vec<Slot> {
+        Slot::ALL.into_iter().chain(self.commands.iter().map(|c| Slot::Command(c.binding))).collect()
+    }
+
+    /// The command rows in order.
+    pub fn commands(&self) -> &[CommandRow] {
+        &self.commands
+    }
+
+    pub fn command(&self, b: Binding) -> Option<&CommandRow> {
+        self.commands.iter().find(|c| c.binding == b)
+    }
+
+    /// The command hotkeys as `preferences.json` holds them: the rows' stored hotkeys and targets, in order.
+    pub fn command_list(&self) -> CommandHotkeys {
+        let list = self.commands.iter().map(|c| CommandHotkey { hotkey: c.row.stored, target: c.target.clone() }).collect();
+        CommandHotkeys::new(list).unwrap_or_default()
+    }
+
+    /// The rows tried again since the last call, for the log and the page.
+    pub fn take_retried(&mut self) -> Vec<Retried> {
+        std::mem::take(&mut self.retried)
     }
 
     /// The slot a WM_HOTKEY id belongs to; `None` for an id already released (a WM_HOTKEY posted before).
     pub fn slot_of(&self, id: HotkeyId) -> Option<Slot> {
-        Slot::ALL.into_iter().find(|s| self.row(*s).status == Status::Registered(id))
+        self.slots().into_iter().find(|s| self.row(*s).status == Status::Registered(id))
     }
 
     /// WM_HOTKEY checked before it is used: the id must be a row's now, and lParam's combination the one that row
@@ -233,15 +375,27 @@ impl HotkeyTable {
         self.aside.retain(|id| reg.unregister(*id).is_err());
     }
 
-    /// The other slot that has stored `hk`, held or not.
+    /// The other slot that has stored `hk`, held or not; the first in [`Self::slots`] order.
     pub fn holder(&self, hk: Hotkey, except: Slot) -> Option<Slot> {
-        Slot::ALL.into_iter().find(|s| *s != except && self.row(*s).stored == hk)
+        self.slots().into_iter().find(|s| *s != except && self.row(*s).stored == hk)
+    }
+
+    /// The first row ahead of `slot` that has stored `hk`: what a stored value waits on.
+    fn ahead(&self, slot: Slot, hk: Hotkey) -> Option<Slot> {
+        self.slots().into_iter().take_while(|s| *s != slot).find(|s| self.row(*s).stored == hk)
     }
 
     /// The slot a hand edit to `hk` would equal, as today's `set_launcher` and `set_history` refuse it: never for
-    /// the slot's own value.
+    /// the slot's own value. A fixed slot is refused only by the other fixed slot: a command row gives way to the
+    /// summon and history (D11).
     pub fn refuses(&self, slot: Slot, hk: Hotkey) -> Option<Slot> {
-        if hk == self.row(slot).stored { None } else { self.holder(hk, slot) }
+        if hk == self.row(slot).stored {
+            return None;
+        }
+        match slot {
+            Slot::Summon | Slot::History => Slot::ALL.into_iter().find(|s| *s != slot && self.row(*s).stored == hk),
+            Slot::Command(_) => self.holder(hk, slot),
+        }
     }
 
     /// The next id after the last, wrapping from 0xBFFF to 1, skipping ids a row holds or kept aside; `None` after
@@ -272,16 +426,54 @@ impl HotkeyTable {
         }
     }
 
-    /// A row that waited because it equalled `slot`'s old value, tried again now that `slot` stores another.
-    fn retry_waiting(&mut self, slot: Slot, reg: &mut impl Registrar) -> Option<Retried> {
-        let other = Slot::ALL.into_iter().find(|s| self.row(*s).status == Status::Unavailable(Why::SameAs(slot)))?;
-        let stored = self.row(other).stored;
-        if stored == self.row(slot).stored {
-            return None;
+    /// What a row that is not held wants now: its form's refusal, the first row ahead with the same value, or the
+    /// system's answer to a registration.
+    fn settle(&mut self, slot: Slot, reg: &mut impl Registrar) -> Status {
+        let stored = self.row(slot).stored;
+        if let Err(e) = form(stored) {
+            return Status::Unavailable(Why::Form(e));
         }
-        let held = self.try_hold(stored, reg);
-        self.row_mut(other).status = held;
-        Some(Retried { slot: other, status: held })
+        if let Some(first) = self.ahead(slot, stored) {
+            return Status::Unavailable(Why::SameAs(first));
+        }
+        self.try_hold(stored, reg)
+    }
+
+    /// The rows that waited because they equalled `slot`'s old value (or `slot` is gone), tried again in order now
+    /// that `slot` stores another; each is recorded for `take_retried`. Returns the fixed slot among them, the one
+    /// [`Outcome::Changed`] and [`Adopted::Held`] name.
+    fn retry_waiting(&mut self, slot: Slot, reg: &mut impl Registrar) -> Option<Retried> {
+        let mut fixed = None;
+        for other in self.slots() {
+            if other == slot || self.row(other).status != Status::Unavailable(Why::SameAs(slot)) {
+                continue;
+            }
+            if self.has(slot) && self.row(other).stored == self.row(slot).stored {
+                continue;
+            }
+            let held = self.settle(other, reg);
+            self.row_mut(other).status = held;
+            let r = Retried { slot: other, status: held };
+            self.retried.push(r);
+            if fixed.is_none() && matches!(other, Slot::Summon | Slot::History) {
+                fixed = Some(r);
+            }
+        }
+        fixed
+    }
+
+    /// D11: a fixed slot takes `hk` from every command row that stores it; each such row lets its id go and waits on
+    /// `slot`, keeping its setting.
+    fn take_from_commands(&mut self, slot: Slot, hk: Hotkey, reg: &mut impl Registrar) {
+        let taken: Vec<(Binding, Status)> = self.commands.iter().filter(|c| c.row.stored == hk).map(|c| (c.binding, c.row.status)).collect();
+        for (b, status) in taken {
+            if let Status::Registered(id) = status {
+                self.release(id, reg);
+            }
+            let now = Status::Unavailable(Why::SameAs(slot));
+            self.row_mut(Slot::Command(b)).status = now;
+            self.retried.push(Retried { slot: Slot::Command(b), status: now });
+        }
     }
 
     /// The page's change (REQ-415, REQ-416 ① ②, SAFE-402). `base` is the value the page showed. The new
@@ -299,6 +491,9 @@ impl HotkeyTable {
             return Outcome::Closed;
         }
         self.release_aside(reg);
+        if !self.has(slot) {
+            return Outcome::Refused(Refusal::FileChanged);
+        }
         let row = self.row(slot);
         if new == row.stored && matches!(row.status, Status::Registered(_)) {
             return Outcome::Unchanged;
@@ -329,7 +524,7 @@ impl HotkeyTable {
                 self.release(old, reg);
                 Some(old)
             }
-            Status::Unavailable(_) => None,
+            Status::Unavailable(_) | Status::Yielded => None,
         };
         *self.row_mut(slot) = Row { stored: new, status: Status::Registered(id) };
         let retried = self.retry_waiting(slot, reg);
@@ -345,6 +540,9 @@ impl HotkeyTable {
             return Adopted::Closed;
         }
         self.release_aside(reg);
+        if !self.has(slot) {
+            return Adopted::Same;
+        }
         let row = self.row(slot);
         if hk == row.stored {
             return Adopted::Same;
@@ -352,13 +550,16 @@ impl HotkeyTable {
         if let Some(other) = self.refuses(slot, hk) {
             return Adopted::RefusedSameAs(other);
         }
+        if matches!(slot, Slot::Summon | Slot::History) {
+            self.take_from_commands(slot, hk, reg);
+        }
         let now = self.try_hold(hk, reg);
         let released = match row.status {
             Status::Registered(old) => {
                 self.release(old, reg);
                 Some(old)
             }
-            Status::Unavailable(_) => None,
+            Status::Unavailable(_) | Status::Yielded => None,
         };
         *self.row_mut(slot) = Row { stored: hk, status: now };
         let retried = self.retry_waiting(slot, reg);
@@ -369,12 +570,217 @@ impl HotkeyTable {
     /// row is not waiting on the system.
     pub fn retry(&mut self, slot: Slot, reg: &mut impl Registrar) -> Option<Status> {
         let row = self.row(slot);
-        if self.closed || row.status != Status::Unavailable(Why::Taken) {
+        if self.closed || !self.has(slot) || !matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost)) {
             return None;
         }
-        let held = self.try_hold(row.stored, reg);
+        let held = match self.register(row.stored, reg) {
+            Ok(id) => Status::Registered(id),
+            Err(_) => row.status,
+        };
         self.row_mut(slot).status = held;
         Some(held)
+    }
+
+    fn new_binding(&mut self) -> Binding {
+        self.bindings += 1;
+        Binding(self.bindings)
+    }
+
+    /// The command hotkeys the file now holds (start, and every hand edit of `preferences.json`; the file wins,
+    /// REQ-416 ③). Rows are matched to the list by hotkey and target, then by hotkey alone, and keep their binding
+    /// and id; a row the list no longer has lets its id go; then every row not held settles in order (its form, the
+    /// first row ahead with its value, or a registration), after the rows that must give way have let go. Returns
+    /// whether any row changed.
+    pub fn adopt_commands(&mut self, list: &CommandHotkeys, reg: &mut impl Registrar) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.release_aside(reg);
+        let old = std::mem::take(&mut self.commands);
+        let entries: Vec<&CommandHotkey> = list.iter().collect();
+        let mut used = vec![false; old.len()];
+        let mut matched: Vec<Option<usize>> = vec![None; entries.len()];
+        for same_target in [true, false] {
+            for (i, e) in entries.iter().enumerate() {
+                if matched[i].is_some() {
+                    continue;
+                }
+                let found = (0..old.len()).find(|&j| !used[j] && old[j].row.stored == e.hotkey && (!same_target || old[j].target == e.target));
+                if let Some(j) = found {
+                    used[j] = true;
+                    matched[i] = Some(j);
+                }
+            }
+        }
+        let mut changed = old.len() != entries.len();
+        for (j, c) in old.iter().enumerate() {
+            if !used[j] {
+                changed = true;
+                if let Status::Registered(id) = c.row.status {
+                    self.release(id, reg);
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            match matched[i] {
+                Some(j) => {
+                    changed |= j != i || old[j].target != e.target;
+                    rows.push(CommandRow { target: e.target.clone(), ..old[j].clone() });
+                }
+                None => {
+                    let binding = self.new_binding();
+                    rows.push(CommandRow { binding, row: Row { stored: e.hotkey, status: Status::Unavailable(Why::Taken) }, target: e.target.clone() });
+                }
+            }
+        }
+        self.commands = rows;
+        // Rows that must give way first, so the row ahead can take the value.
+        for b in self.commands.iter().map(|c| c.binding).collect::<Vec<_>>() {
+            let slot = Slot::Command(b);
+            let row = self.row(slot);
+            if self.ahead(slot, row.stored).is_none() {
+                continue;
+            }
+            match row.status {
+                Status::Registered(id) => self.release(id, reg),
+                Status::Yielded => {}
+                Status::Unavailable(_) => continue,
+            }
+            self.row_mut(slot).status = Status::Unavailable(Why::Taken);
+            changed = true;
+        }
+        for b in self.commands.iter().map(|c| c.binding).collect::<Vec<_>>() {
+            let slot = Slot::Command(b);
+            let before = self.row(slot).status;
+            // Held, or given to the program in front (PR 6): the guard's reconcile owns its return.
+            if matches!(before, Status::Registered(_) | Status::Yielded) {
+                continue;
+            }
+            let now = self.settle(slot, reg);
+            self.row_mut(slot).status = now;
+            changed |= now != before;
+        }
+        changed
+    }
+
+    /// 新增 (REQ-417): `hk` for `target`, registered under a fresh id before the list with the new row is saved;
+    /// a refused save releases it. Refused as [`Self::change`] refuses (form, any row's value, the system), and when
+    /// the list is full.
+    pub fn add(
+        &mut self,
+        target: CommandTarget,
+        hk: Hotkey,
+        reg: &mut impl Registrar,
+        save: impl FnOnce(CommandHotkeys) -> Result<(), SaveRefused>,
+    ) -> Added {
+        if self.closed {
+            return Added::Closed;
+        }
+        self.release_aside(reg);
+        if self.commands.len() >= COMMAND_HOTKEY_CAP {
+            return Added::Refused(Refusal::Full);
+        }
+        if let Err(e) = form(hk) {
+            return Added::Refused(Refusal::Form(e));
+        }
+        if let Some(other) = self.slots().into_iter().find(|s| self.row(*s).stored == hk) {
+            return Added::Refused(Refusal::SameAs(other));
+        }
+        let id = match self.register(hk, reg) {
+            Ok(id) => id,
+            Err(e) => return Added::Refused(Refusal::Taken(e)),
+        };
+        let mut list: Vec<CommandHotkey> = self.command_list().iter().cloned().collect();
+        list.push(CommandHotkey { hotkey: hk, target: target.clone() });
+        let saved = CommandHotkeys::new(list).map_err(|_| SaveRefused::Refused).and_then(save);
+        if let Err(e) = saved {
+            self.release(id, reg);
+            return Added::Refused(Refusal::NotSaved(e));
+        }
+        let binding = self.new_binding();
+        self.commands.push(CommandRow { binding, row: Row { stored: hk, status: Status::Registered(id) }, target });
+        Added::Added { binding, id }
+    }
+
+    /// 更改目标: the row's target, saved first; its registration is untouched.
+    pub fn retarget(&mut self, b: Binding, target: CommandTarget, save: impl FnOnce(CommandHotkeys) -> Result<(), SaveRefused>) -> Edited {
+        if self.closed {
+            return Edited::Closed;
+        }
+        let Some(i) = self.commands.iter().position(|c| c.binding == b) else { return Edited::Refused(Refusal::FileChanged) };
+        let mut list: Vec<CommandHotkey> = self.command_list().iter().cloned().collect();
+        list[i].target = target.clone();
+        if let Err(e) = CommandHotkeys::new(list).map_err(|_| SaveRefused::Refused).and_then(save) {
+            return Edited::Refused(Refusal::NotSaved(e));
+        }
+        self.commands[i].target = target;
+        Edited::Done
+    }
+
+    /// 删除: the list without the row is saved first, then the row's id is released and the rows that waited on its
+    /// value are tried again.
+    pub fn remove(&mut self, b: Binding, reg: &mut impl Registrar, save: impl FnOnce(CommandHotkeys) -> Result<(), SaveRefused>) -> Edited {
+        if self.closed {
+            return Edited::Closed;
+        }
+        self.release_aside(reg);
+        let Some(i) = self.commands.iter().position(|c| c.binding == b) else { return Edited::Refused(Refusal::FileChanged) };
+        let mut list: Vec<CommandHotkey> = self.command_list().iter().cloned().collect();
+        list.remove(i);
+        if let Err(e) = CommandHotkeys::new(list).map_err(|_| SaveRefused::Refused).and_then(save) {
+            return Edited::Refused(Refusal::NotSaved(e));
+        }
+        let gone = self.commands.remove(i);
+        if let Status::Registered(id) = gone.row.status {
+            self.release(id, reg);
+        }
+        self.retry_waiting(Slot::Command(b), reg);
+        Edited::Done
+    }
+
+    /// PR 6: each row as the foreground wants it now. `wants(slot)` false: a registered row is released
+    /// (`Yielded`); if the release fails it stays registered and the next reconcile tries again. `wants(slot)` true:
+    /// a yielded row is registered again under a fresh id, or becomes `Unavailable(Lost)`; a `Lost` row is tried
+    /// again only when `fresh_front`. Form, SameAs and Taken rows are left to PR 5's paths.
+    /// Ids set aside after a failed release (PR 5's change and adopt) are released again first: their combination is
+    /// no row's value any more, so no foreground wants it held (limit L6 while the release keeps failing).
+    pub fn reconcile(&mut self, wants: impl Fn(Slot) -> bool, fresh_front: bool, reg: &mut impl Registrar) -> Reconciled {
+        let mut done = Reconciled::default();
+        if self.closed {
+            return done;
+        }
+        self.release_aside(reg);
+        for slot in self.slots() {
+            let row = self.row(slot);
+            match (wants(slot), row.status) {
+                (false, Status::Registered(id)) => match reg.unregister(id) {
+                    Ok(()) => {
+                        self.row_mut(slot).status = Status::Yielded;
+                        done.yielded.push(slot);
+                    }
+                    Err(e) => done.yield_failed.push((slot, e)),
+                },
+                (true, Status::Yielded) => match self.register(row.stored, reg) {
+                    Ok(id) => {
+                        self.row_mut(slot).status = Status::Registered(id);
+                        done.returned.push(slot);
+                    }
+                    Err(e) => {
+                        self.row_mut(slot).status = Status::Unavailable(Why::Lost);
+                        done.lost.push((slot, e));
+                    }
+                },
+                (true, Status::Unavailable(Why::Lost)) if fresh_front => {
+                    if let Ok(id) = self.register(row.stored, reg) {
+                        self.row_mut(slot).status = Status::Registered(id);
+                        done.recovered.push(slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+        done
     }
 
     /// Quit: every id released (REQ-407), the ids kept aside again, and the table closed: nothing registers after
@@ -382,7 +788,7 @@ impl HotkeyTable {
     pub fn release_all(&mut self, reg: &mut impl Registrar) {
         self.closed = true;
         self.release_aside(reg);
-        for s in Slot::ALL {
+        for s in self.slots() {
             if let Status::Registered(id) = self.row(s).status {
                 self.release(id, reg);
                 self.row_mut(s).status = Status::Unavailable(Why::Taken);
@@ -732,5 +1138,573 @@ mod tests {
             let held: Vec<_> = Slot::ALL.iter().filter_map(|s| match t.row(*s).status { Status::Registered(id) => Some(id.0), _ => None }).collect();
             assert_eq!(held.len() + t.aside().len(), sys.ours.len(), "step {step}: the table and the system agree");
         }
+    }
+}
+
+/// PR 8's tests: command rows in the one table (REQ-417 to REQ-419, D11).
+#[cfg(test)]
+mod pr8_tests {
+    use super::*;
+    use ft_launcher_core::catalog::EntryKey;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Fake {
+        ours: BTreeMap<u16, Hotkey>,
+        others: Vec<Hotkey>,
+        log: Vec<String>,
+        stuck: u32,
+    }
+
+    impl Registrar for Fake {
+        fn register(&mut self, id: HotkeyId, hk: Hotkey) -> Result<(), RegisterError> {
+            assert!(!self.ours.contains_key(&id.0), "id {} registered twice", id.0);
+            if self.others.contains(&hk) || self.ours.values().any(|h| *h == hk) {
+                self.log.push(format!("register {} refused", id.0));
+                return Err(RegisterError { code: 1409 });
+            }
+            self.ours.insert(id.0, hk);
+            self.log.push(format!("register {}", id.0));
+            Ok(())
+        }
+        fn unregister(&mut self, id: HotkeyId) -> Result<(), RegisterError> {
+            if self.stuck > 0 {
+                self.stuck -= 1;
+                return Err(RegisterError { code: 5 });
+            }
+            assert!(self.ours.remove(&id.0).is_some(), "id {} released but not held", id.0);
+            self.log.push(format!("unregister {}", id.0));
+            Ok(())
+        }
+    }
+
+    fn k(vk: u16) -> Hotkey {
+        Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: vk }
+    }
+    const SUMMON: u16 = 0x78;
+    const HISTORY: u16 = 0x7A;
+
+    fn target(t: &str) -> CommandTarget {
+        CommandTarget::new(EntryKey::new(t)).unwrap()
+    }
+
+    fn list(rows: &[(u16, &str)]) -> CommandHotkeys {
+        CommandHotkeys::new(rows.iter().map(|(vk, t)| CommandHotkey { hotkey: k(*vk), target: target(t) }).collect()).unwrap()
+    }
+
+    fn started(rows: &[(u16, &str)]) -> (HotkeyTable, Fake) {
+        let mut f = Fake { others: vec![k(0x7E)], ..Fake::default() };
+        let mut t = HotkeyTable::start(k(SUMMON), k(HISTORY), &mut f);
+        t.adopt_commands(&list(rows), &mut f);
+        (t, f)
+    }
+
+    fn status(t: &HotkeyTable, i: usize) -> Status {
+        t.commands()[i].row.status
+    }
+
+    fn slot(t: &HotkeyTable, i: usize) -> Slot {
+        Slot::Command(t.commands()[i].binding)
+    }
+
+    /// The table and the system agree: every held row's id is the system's, with the row's value.
+    fn agree(t: &HotkeyTable, f: &Fake) {
+        let mut held = 0;
+        for s in t.slots() {
+            if let Status::Registered(id) = t.row(s).status {
+                assert_eq!(f.ours.get(&(id.get() as u16)), Some(&t.row(s).stored), "{s:?}");
+                held += 1;
+            }
+        }
+        assert_eq!(held + t.aside().len(), f.ours.len());
+    }
+
+    #[test]
+    fn start_registers_the_summons_first_then_the_commands_in_order() {
+        let (t, f) = started(&[(0x4C, "action|lock"), (SUMMON, "item|a"), (0x58, "item|x"), (0x4C, "item|y"), (0x7E, "item|z"), (0x07, "item|w")]);
+        assert_eq!(t.row(Slot::Summon).status, Status::Registered(HotkeyId(1)));
+        assert_eq!(t.row(Slot::History).status, Status::Registered(HotkeyId(2)));
+        assert!(matches!(status(&t, 0), Status::Registered(_)));
+        assert_eq!(status(&t, 1), Status::Unavailable(Why::SameAs(Slot::Summon)), "D11: the summon wins");
+        assert!(matches!(status(&t, 2), Status::Registered(_)));
+        assert_eq!(status(&t, 3), Status::Unavailable(Why::SameAs(slot(&t, 0))), "one hotkey runs one command");
+        assert_eq!(status(&t, 4), Status::Unavailable(Why::Taken));
+        assert_eq!(status(&t, 5), Status::Unavailable(Why::Form(FormError::NotAKey)));
+        agree(&t, &f);
+        // Bindings are never 0 and never repeat.
+        let mut b: Vec<u32> = t.commands().iter().map(|c| c.binding.get()).collect();
+        assert!(!b.contains(&0));
+        b.dedup();
+        assert_eq!(b.len(), 6);
+        assert_eq!(t.command_list(), list(&[(0x4C, "action|lock"), (SUMMON, "item|a"), (0x58, "item|x"), (0x4C, "item|y"), (0x7E, "item|z"), (0x07, "item|w")]), "the file as written");
+    }
+
+    #[test]
+    fn a_press_of_a_command_row_is_routed_to_it() {
+        let (t, _) = started(&[(0x4C, "action|lock")]);
+        let Status::Registered(id) = status(&t, 0) else { panic!() };
+        assert_eq!(t.pressed(id.get(), k(0x4C)), Ok(slot(&t, 0)));
+        assert_eq!(t.pressed(id.get(), k(0x4D)), Err(Dropped::Mismatch { id, slot: slot(&t, 0) }));
+    }
+
+    #[test]
+    fn req416_a_page_change_to_another_rows_value_is_refused_and_names_it() {
+        let (mut t, mut f) = started(&[(0x4C, "action|lock"), (0x58, "item|x")]);
+        let lock = slot(&t, 0);
+        assert_eq!(t.change(Slot::Summon, k(0x4C), k(SUMMON), &mut f, |_| panic!("no save")), Outcome::Refused(Refusal::SameAs(lock)));
+        assert_eq!(t.change(slot(&t, 1), k(SUMMON), k(0x58), &mut f, |_| panic!("no save")), Outcome::Refused(Refusal::SameAs(Slot::Summon)));
+        assert_eq!(t.change(slot(&t, 1), k(0x4C), k(0x58), &mut f, |_| panic!("no save")), Outcome::Refused(Refusal::SameAs(lock)));
+        agree(&t, &f);
+        // A change of a command row registers the new before it releases the old.
+        f.log.clear();
+        let x = slot(&t, 1);
+        let Status::Registered(old) = t.row(x).status else { panic!() };
+        let out = t.change(x, k(0x59), k(0x58), &mut f, |_| Ok(()));
+        let Outcome::Changed { released: Some(r), id, .. } = out else { panic!("{out:?}") };
+        assert_eq!(r, old);
+        assert_eq!(f.log, [format!("register {}", id.get()), format!("unregister {}", old.get())]);
+        assert_eq!(t.row(x).stored, k(0x59));
+        assert_eq!(t.command_list().iter().nth(1).map(|c| c.hotkey), Some(k(0x59)));
+    }
+
+    #[test]
+    fn d11_a_hand_edit_of_the_summon_takes_a_command_rows_value() {
+        let (mut t, mut f) = started(&[(0x4C, "action|lock"), (0x58, "item|x")]);
+        let lock = slot(&t, 0);
+        let out = t.adopt(Slot::Summon, k(0x4C), &mut f);
+        assert!(matches!(out, Adopted::Held { now: Status::Registered(_), .. }), "{out:?}");
+        assert_eq!(t.row(lock).status, Status::Unavailable(Why::SameAs(Slot::Summon)), "kept, unregistered, marked");
+        assert_eq!(t.row(lock).stored, k(0x4C), "its setting is kept");
+        assert_eq!(t.take_retried(), [Retried { slot: lock, status: Status::Unavailable(Why::SameAs(Slot::Summon)) }]);
+        agree(&t, &f);
+        // The summon moves on: the command row is held again.
+        let out = t.adopt(Slot::Summon, k(0x5A), &mut f);
+        assert!(matches!(out, Adopted::Held { retried: None, .. }), "the fixed rows' report is unchanged: {out:?}");
+        assert!(matches!(t.row(lock).status, Status::Registered(_)));
+        assert_eq!(t.take_retried().len(), 1);
+        agree(&t, &f);
+        // The history takes it the same way; the two fixed slots still refuse each other.
+        assert!(matches!(t.adopt(Slot::History, k(0x58), &mut f), Adopted::Held { .. }));
+        assert_eq!(t.row(slot(&t, 1)).status, Status::Unavailable(Why::SameAs(Slot::History)));
+        assert_eq!(t.adopt(Slot::Summon, k(0x58), &mut f), Adopted::RefusedSameAs(Slot::History));
+        agree(&t, &f);
+    }
+
+    #[test]
+    fn add_registers_before_it_saves_and_a_refused_save_releases() {
+        let (mut t, mut f) = started(&[(0x4C, "action|lock")]);
+        f.log.clear();
+        let out = t.add(target("item|x"), k(0x58), &mut f, |l| {
+            assert_eq!(l, list(&[(0x4C, "action|lock"), (0x58, "item|x")]), "the list with the new row");
+            Err(SaveRefused::Stale { now: 7 })
+        });
+        assert_eq!(out, Added::Refused(Refusal::NotSaved(SaveRefused::Stale { now: 7 })));
+        assert_eq!(f.log, ["register 4", "unregister 4"]);
+        assert_eq!(t.commands().len(), 1);
+        let out = t.add(target("item|x"), k(0x58), &mut f, |_| Ok(()));
+        let Added::Added { binding, id } = out else { panic!("{out:?}") };
+        assert_eq!(t.row(Slot::Command(binding)), Row { stored: k(0x58), status: Status::Registered(id) });
+        assert_eq!(t.command(binding).map(|c| c.target.clone()), Some(target("item|x")));
+        // Refusals: form, another row's value, the system, the cap.
+        assert_eq!(t.add(target("item|y"), k(0x07), &mut f, |_| panic!()), Added::Refused(Refusal::Form(FormError::NotAKey)));
+        assert_eq!(t.add(target("item|y"), k(HISTORY), &mut f, |_| panic!()), Added::Refused(Refusal::SameAs(Slot::History)));
+        assert_eq!(t.add(target("item|y"), k(0x58), &mut f, |_| panic!()), Added::Refused(Refusal::SameAs(Slot::Command(binding))));
+        assert_eq!(t.add(target("item|y"), k(0x7E), &mut f, |_| panic!()), Added::Refused(Refusal::Taken(RegisterError { code: 1409 })));
+        agree(&t, &f);
+        let full = vec![CommandHotkey { hotkey: k(0x07), target: target("item|f") }; COMMAND_HOTKEY_CAP];
+        t.adopt_commands(&CommandHotkeys::new(full).unwrap(), &mut f);
+        assert_eq!(t.add(target("item|y"), k(0x41), &mut f, |_| panic!()), Added::Refused(Refusal::Full));
+        agree(&t, &f);
+    }
+
+    #[test]
+    fn remove_saves_then_releases_and_retries_the_row_that_waited() {
+        let (mut t, mut f) = started(&[(0x4C, "action|lock"), (0x4C, "item|y")]);
+        let (lock, y) = (slot(&t, 0), slot(&t, 1));
+        assert_eq!(t.row(y).status, Status::Unavailable(Why::SameAs(lock)));
+        let Slot::Command(b) = lock else { unreachable!() };
+        assert_eq!(t.remove(b, &mut f, |_| Err(SaveRefused::Refused)), Edited::Refused(Refusal::NotSaved(SaveRefused::Refused)));
+        assert!(matches!(t.row(lock).status, Status::Registered(_)), "a refused save changes nothing");
+        assert_eq!(t.remove(b, &mut f, |l| {
+            assert_eq!(l, list(&[(0x4C, "item|y")]));
+            Ok(())
+        }), Edited::Done);
+        assert!(!t.has(lock));
+        assert!(matches!(t.row(y).status, Status::Registered(_)), "the waiting row holds it now");
+        assert_eq!(t.take_retried().len(), 1);
+        agree(&t, &f);
+        assert_eq!(t.remove(b, &mut f, |_| panic!()), Edited::Refused(Refusal::FileChanged), "a row already gone");
+        assert_eq!(t.change(lock, k(0x41), k(0x4C), &mut f, |_| panic!()), Outcome::Refused(Refusal::FileChanged));
+        assert_eq!(t.retry(lock, &mut f), None);
+    }
+
+    #[test]
+    fn retarget_saves_and_keeps_the_registration() {
+        let (mut t, mut f) = started(&[(0x4C, "action|lock")]);
+        let before = t.commands()[0].row;
+        let b = t.commands()[0].binding;
+        assert_eq!(t.retarget(b, target("action|sleep"), |_| Err(SaveRefused::Refused)), Edited::Refused(Refusal::NotSaved(SaveRefused::Refused)));
+        assert_eq!(t.commands()[0].target, target("action|lock"));
+        assert_eq!(t.retarget(b, target("action|sleep"), |l| {
+            assert_eq!(l, list(&[(0x4C, "action|sleep")]));
+            Ok(())
+        }), Edited::Done);
+        assert_eq!(t.commands()[0].row, before);
+        agree(&t, &f);
+        let _ = &mut f;
+    }
+
+    #[test]
+    fn a_hand_edit_of_the_list_keeps_matched_rows_and_settles_the_rest() {
+        let (mut t, mut f) = started(&[(0x4C, "action|lock"), (0x58, "item|x"), (0x4C, "item|y")]);
+        let lock = t.commands()[0].clone();
+        let x = t.commands()[1].clone();
+        // The same list: nothing changes, nothing is registered or released.
+        f.log.clear();
+        assert!(!t.adopt_commands(&list(&[(0x4C, "action|lock"), (0x58, "item|x"), (0x4C, "item|y")]), &mut f));
+        assert!(f.log.is_empty(), "{:?}", f.log);
+        // x's target changed by hand, lock removed: y takes lock's value; x keeps its id.
+        assert!(t.adopt_commands(&list(&[(0x58, "item|x2"), (0x4C, "item|y")]), &mut f));
+        assert_eq!(t.commands()[0].binding, x.binding);
+        assert_eq!(t.commands()[0].row, x.row, "matched by hotkey: same id");
+        assert_eq!(t.commands()[0].target, target("item|x2"));
+        assert!(matches!(t.commands()[1].row.status, Status::Registered(_)));
+        assert!(!t.has(Slot::Command(lock.binding)));
+        agree(&t, &f);
+        // Order swapped with equal values: the first in order holds it.
+        assert!(t.adopt_commands(&list(&[(0x4C, "item|z"), (0x58, "item|x2"), (0x4C, "item|y")]), &mut f));
+        let z = slot(&t, 0);
+        assert!(matches!(status(&t, 0), Status::Registered(_)), "{:?}", t.commands());
+        assert_eq!(status(&t, 2), Status::Unavailable(Why::SameAs(z)));
+        agree(&t, &f);
+        // An empty list releases every command row.
+        assert!(t.adopt_commands(&CommandHotkeys::default(), &mut f));
+        assert_eq!(f.ours.len(), 2);
+        agree(&t, &f);
+    }
+
+    #[test]
+    fn a_taken_command_row_is_retried_and_released_at_quit() {
+        let (mut t, mut f) = started(&[(0x7E, "item|z")]);
+        let z = slot(&t, 0);
+        assert_eq!(t.row(z).status, Status::Unavailable(Why::Taken));
+        assert_eq!(t.retry(z, &mut f), Some(Status::Unavailable(Why::Taken)));
+        f.others.clear();
+        assert!(matches!(t.retry(z, &mut f), Some(Status::Registered(_))));
+        t.release_all(&mut f);
+        assert!(f.ours.is_empty());
+        assert!(!t.adopt_commands(&list(&[(0x41, "item|q")]), &mut f), "nothing after 退出");
+        assert_eq!(t.add(target("item|q"), k(0x41), &mut f, |_| panic!()), Added::Closed);
+        assert!(f.ours.is_empty());
+    }
+
+    /// PR 6's reconcile moves command rows with no special case: the list blocks only summon and history, full
+    /// screen blocks every row, and a hand edit of the list leaves a yielded row to the guard.
+    #[test]
+    fn command_rows_yield_and_return_through_reconcile() {
+        let (mut t, mut f) = started(&[(0x4C, "action|lock")]);
+        let lock = slot(&t, 0);
+        assert_eq!(lock.class(), Class::Command);
+        let r = t.reconcile(|s| s.class() == Class::Command, true, &mut f);
+        assert_eq!(r.yielded, [Slot::Summon, Slot::History], "the do-not-summon list never blocks a command row");
+        assert!(matches!(t.row(lock).status, Status::Registered(_)));
+        let r = t.reconcile(|_| false, true, &mut f);
+        assert_eq!(r.yielded, [lock], "full screen blocks it");
+        assert!(t.adopt_commands(&list(&[(0x4C, "action|lock"), (0x58, "item|x")]), &mut f));
+        assert_eq!(t.row(lock).status, Status::Yielded, "not registered behind the guard's back");
+        let r = t.reconcile(|_| true, true, &mut f);
+        assert_eq!(r.returned, [Slot::Summon, Slot::History, lock]);
+        agree(&t, &f);
+    }
+
+    /// PR 5's walk with command rows: random changes, hand edits, adds, removes and list edits; the table and the
+    /// system always agree, no id is registered twice (the fake asserts it), and no two rows hold one value.
+    #[test]
+    fn a_long_walk_with_command_rows_keeps_the_invariants() {
+        let (mut t, mut f) = started(&[(0x41, "item|a"), (0x42, "item|b")]);
+        let keys = [k(SUMMON), k(HISTORY), k(0x41), k(0x42), k(0x43), k(0x7E), k(0x07)];
+        let mut seed = 0x9E37_79B9u32;
+        for step in 0..6000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let hk = keys[(seed % keys.len() as u32) as usize];
+            let slots = t.slots();
+            let s = slots[(seed / 8) as usize % slots.len()];
+            match seed / 64 % 7 {
+                0 => {
+                    let _ = t.change(s, hk, t.row(s).stored, &mut f, |_| if seed % 5 == 0 { Err(SaveRefused::Refused) } else { Ok(()) });
+                }
+                1 if matches!(s, Slot::Summon | Slot::History) => {
+                    let _ = t.adopt(s, hk, &mut f);
+                }
+                2 => {
+                    let _ = t.add(target("item|n"), hk, &mut f, |_| Ok(()));
+                }
+                3 => {
+                    if let Slot::Command(b) = s {
+                        let _ = t.remove(b, &mut f, |_| Ok(()));
+                    }
+                }
+                4 => {
+                    let n = (seed / 512 % 4) as usize;
+                    let rows: Vec<(u16, &str)> = (0..n).map(|i| (keys[(seed as usize / 4096 + i) % keys.len()].virtual_key, "item|w")).collect();
+                    t.adopt_commands(&list(&rows), &mut f);
+                }
+                5 => {
+                    let _ = t.retry(s, &mut f);
+                }
+                _ => f.others = if f.others.is_empty() { vec![k(0x7E)] } else { vec![] },
+            }
+            agree(&t, &f);
+            let held: Vec<Hotkey> = t.slots().into_iter().filter(|s| matches!(t.row(*s).status, Status::Registered(_))).map(|s| t.row(s).stored).collect();
+            for (i, a) in held.iter().enumerate() {
+                assert!(!held[i + 1..].contains(a), "step {step}: two rows hold {a:?}");
+            }
+            assert_ne!(t.row(Slot::Summon).stored, t.row(Slot::History).stored, "step {step}");
+        }
+    }
+}
+
+/// PR 6's tests of the table (ported from the design's model, sketch v4 12.1; the model had a third slot for PR 8,
+/// the real table has two).
+#[cfg(test)]
+mod pr6_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Fake {
+        ours: BTreeMap<u16, Hotkey>,
+        others: Vec<Hotkey>,
+        stuck: u32,
+        /// Every RegisterHotKey attempt, failed ones included.
+        tries: Vec<Hotkey>,
+        /// Every UnregisterHotKey call, failed ones included.
+        releases: u32,
+    }
+
+    impl Registrar for Fake {
+        fn register(&mut self, id: HotkeyId, hk: Hotkey) -> Result<(), RegisterError> {
+            self.tries.push(hk);
+            if self.others.contains(&hk) || self.ours.values().any(|h| *h == hk) {
+                return Err(RegisterError { code: 1409 });
+            }
+            self.ours.insert(id.0, hk);
+            Ok(())
+        }
+        fn unregister(&mut self, id: HotkeyId) -> Result<(), RegisterError> {
+            self.releases += 1;
+            if self.stuck > 0 {
+                self.stuck -= 1;
+                return Err(RegisterError { code: 5 });
+            }
+            self.ours.remove(&id.0).map(|_| ()).ok_or(RegisterError { code: 1419 })
+        }
+    }
+
+    fn k(vk: u16) -> Hotkey {
+        Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: vk }
+    }
+
+    fn started() -> (HotkeyTable, Fake) {
+        let mut f = Fake::default();
+        let t = HotkeyTable::start(k(0x7C), k(0x7D), &mut f);
+        (t, f)
+    }
+
+    /// Sketch 12.1: PR 5's long walk with PR 6's operations added: reconciles under a random block with a fresh or a
+    /// repeated foreground, a rival that takes and lets go of a combination, a stuck release. PR 5's walk
+    /// (`a_long_walk_keeps_the_invariants`) stays as it is. After every step: no id is registered twice (the fake
+    /// refuses a second registration of a held combination), the two slots store different values, the table and the
+    /// system agree on what is held, a yielded row is not held, and a refused change leaves its row as it was.
+    #[test]
+    fn a_long_walk_with_reconcile_keeps_the_invariants() {
+        let (mut t, mut sys) = started();
+        let keys = [k(0x78), k(0x7A), k(0x7C), k(0x7D), k(0x7E), k(0x07)];
+        let index = |s: Slot| Slot::ALL.iter().position(|x| *x == s).unwrap_or(0) as u32;
+        let mut seed = 0x9E37_79B9u32;
+        // Yielded, returned, lost, recovered: each must come up in the walk.
+        let mut seen = [0u32; 4];
+        for step in 0..8000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let slot = Slot::ALL[(seed % 2) as usize];
+            let hk = keys[(seed / 2 % keys.len() as u32) as usize];
+            let before = t.row(slot);
+            match seed / 16 % 7 {
+                0 => {
+                    let _ = t.adopt(slot, hk, &mut sys);
+                }
+                1 => {
+                    let fail = seed / 128 % 3 == 0;
+                    let out = t.change(slot, hk, before.stored, &mut sys, |_| if fail { Err(SaveRefused::Refused) } else { Ok(()) });
+                    if let Outcome::Refused(_) = out {
+                        assert_eq!(t.row(slot), before, "step {step}: a refused change leaves its row");
+                    }
+                }
+                2 => {
+                    let _ = t.retry(slot, &mut sys);
+                }
+                3..=5 => {
+                    let block = seed / 128 % 4;
+                    let fresh = seed / 512 % 2 == 0;
+                    let r = t.reconcile(|s| block & (1 << index(s)) == 0, fresh, &mut sys);
+                    for s in &r.yielded {
+                        assert_eq!(t.row(*s).status, Status::Yielded, "step {step}");
+                    }
+                    for (s, _) in &r.lost {
+                        assert_eq!(t.row(*s).status, Status::Unavailable(Why::Lost), "step {step}");
+                    }
+                    for s in r.returned.iter().chain(&r.recovered) {
+                        assert!(matches!(t.row(*s).status, Status::Registered(_)), "step {step}");
+                    }
+                    seen[0] += r.yielded.len() as u32;
+                    seen[1] += r.returned.len() as u32;
+                    seen[2] += r.lost.len() as u32;
+                    seen[3] += r.recovered.len() as u32;
+                }
+                _ if seed / 64 % 5 == 0 => sys.stuck = 1,
+                _ => sys.others = if sys.others.is_empty() { vec![hk] } else { vec![] },
+            }
+            assert_ne!(t.row(Slot::Summon).stored, t.row(Slot::History).stored, "step {step}");
+            let held: Vec<u16> = Slot::ALL.iter().filter_map(|s| match t.row(*s).status { Status::Registered(id) => Some(id.0), _ => None }).collect();
+            assert_eq!(held.len() + t.aside().len(), sys.ours.len(), "step {step}: the table and the system agree");
+            for id in &held {
+                assert!(sys.ours.contains_key(id), "step {step}: a held row's id is registered");
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 0), "yielded, returned, lost and recovered all came up: {seen:?}");
+    }
+
+    #[test]
+    fn a_blocked_row_is_yielded_and_returns_under_a_fresh_id() {
+        let (mut t, mut f) = started();
+        let r = t.reconcile(|_| false, true, &mut f);
+        assert_eq!(r.yielded, [Slot::Summon, Slot::History]);
+        assert_eq!(t.row(Slot::Summon).status, Status::Yielded);
+        assert_eq!(t.pressed(1, k(0x7C)), Err(Dropped::Released(HotkeyId(1))), "an old WM_HOTKEY of a yielded row is dropped");
+        assert!(f.ours.is_empty(), "both rows released: nothing held");
+        let r = t.reconcile(|_| true, true, &mut f);
+        assert_eq!(r.returned, [Slot::Summon, Slot::History]);
+        assert_eq!(t.row(Slot::Summon).status, Status::Registered(HotkeyId(3)), "a fresh id, never the old one");
+    }
+
+    #[test]
+    fn a_release_that_fails_keeps_the_row_registered_and_is_tried_again() {
+        let (mut t, mut f) = started();
+        f.stuck = 1;
+        let r = t.reconcile(|_| false, true, &mut f);
+        assert_eq!(r.yield_failed, [(Slot::Summon, RegisterError { code: 5 })]);
+        assert_eq!(t.row(Slot::Summon).status, Status::Registered(HotkeyId(1)), "never recorded as released");
+        let r = t.reconcile(|_| false, false, &mut f);
+        assert_eq!(r.yielded, [Slot::Summon]);
+        assert!(f.ours.is_empty());
+    }
+
+    #[test]
+    fn a_combination_taken_while_yielded_is_lost_then_held_again_at_a_new_foreground() {
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        f.others.push(k(0x7C));
+        let r = t.reconcile(|_| true, true, &mut f);
+        assert_eq!(r.lost, [(Slot::Summon, RegisterError { code: 1409 })]);
+        assert_eq!(t.row(Slot::Summon).status, Status::Unavailable(Why::Lost));
+        f.others.clear();
+        assert!(t.reconcile(|_| true, false, &mut f).is_empty(), "the same foreground: not tried again");
+        assert_eq!(t.reconcile(|_| true, true, &mut f).recovered, [Slot::Summon]);
+        assert!(matches!(t.row(Slot::Summon).status, Status::Registered(_)));
+    }
+
+    #[test]
+    fn a_lost_row_is_tried_once_per_reconcile() {
+        // D3 of review round 2: no retry inside one reconcile (section 7: no loop).
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        f.others.push(k(0x7C));
+        t.reconcile(|_| true, true, &mut f);
+        assert_eq!(t.row(Slot::Summon).status, Status::Unavailable(Why::Lost));
+        f.tries.clear();
+        assert!(t.reconcile(|_| true, true, &mut f).recovered.is_empty(), "still held by the other program");
+        assert_eq!(f.tries.iter().filter(|h| **h == k(0x7C)).count(), 1, "one attempt at a fresh foreground: {:?}", f.tries);
+        f.tries.clear();
+        t.reconcile(|_| true, false, &mut f);
+        assert!(f.tries.is_empty(), "none at the same foreground");
+    }
+
+    #[test]
+    fn same_as_yielded() {
+        // Review round 2, finding 7: recording a yielded row's own combination while another row stores the same
+        // combination is refused as PR 5's SameAs; the row stays yielded and nothing is released.
+        let mut f = Fake::default();
+        let h = k(0x7C);
+        let mut t = HotkeyTable::start(h, h, &mut f);
+        let history = t.row(Slot::History);
+        t.reconcile(|s| s != Slot::Summon, true, &mut f);
+        assert_eq!(t.row(Slot::Summon).status, Status::Yielded);
+        let held = f.ours.clone();
+        let tries = f.tries.len();
+        let releases = f.releases;
+        assert_eq!(t.change(Slot::Summon, h, h, &mut f, |_| Ok(())), Outcome::Refused(Refusal::SameAs(Slot::History)));
+        // Mutant "same" of review round 3: not even a transient attempt is made.
+        assert_eq!((f.tries.len(), f.releases), (tries, releases), "a registrar call before the refusal");
+        assert_eq!(t.row(Slot::Summon).status, Status::Yielded, "the refused change leaves the row intact");
+        assert_eq!(t.row(Slot::History), history);
+        assert_eq!(f.ours, held, "nothing released, nothing registered");
+    }
+
+    #[test]
+    fn a_refused_change_leaves_a_yielded_row_yielded() {
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        f.others.push(k(0x80));
+        let before = t.row(Slot::Summon);
+        assert_eq!(t.change(Slot::Summon, k(0x80), k(0x7C), &mut f, |_| Ok(())), Outcome::Refused(Refusal::Taken(RegisterError { code: 1409 })));
+        assert_eq!(t.row(Slot::Summon), before);
+        assert_eq!(t.change(Slot::Summon, k(0x7D), k(0x7C), &mut f, |_| Ok(())), Outcome::Refused(Refusal::SameAs(Slot::History)), "a yielded row still owns its combination");
+    }
+
+    #[test]
+    fn a_change_or_a_hand_edit_of_a_yielded_row_releases_nothing() {
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        let out = t.change(Slot::Summon, k(0x81), k(0x7C), &mut f, |_| Ok(()));
+        assert!(matches!(out, Outcome::Changed { released: None, .. }), "{out:?}");
+        let out = t.adopt(Slot::History, k(0x82), &mut f);
+        assert!(matches!(out, Adopted::Held { released: None, .. }), "{out:?}");
+    }
+
+    #[test]
+    fn pr5_retry_tries_a_lost_row() {
+        // With nothing watched there is no evaluation at a new foreground: PR 5's retries are the way back.
+        let (mut t, mut f) = started();
+        t.reconcile(|_| false, true, &mut f);
+        f.others.push(k(0x7C));
+        t.reconcile(|_| true, true, &mut f);
+        assert_eq!(t.row(Slot::Summon).status, Status::Unavailable(Why::Lost));
+        f.others.clear();
+        assert!(matches!(t.retry(Slot::Summon, &mut f), Some(Status::Registered(_))));
+    }
+
+    #[test]
+    fn an_id_set_aside_is_released_at_the_next_reconcile() {
+        let (mut t, mut f) = started();
+        f.stuck = 1;
+        let _ = t.adopt(Slot::Summon, k(0x81), &mut f);
+        assert_eq!(t.aside(), [HotkeyId(1)]);
+        t.reconcile(|_| true, false, &mut f);
+        assert!(t.aside().is_empty());
+        assert!(!f.ours.values().any(|h| *h == k(0x7C)), "the old combination is free again");
+    }
+
+    #[test]
+    fn nothing_is_yielded_or_returned_after_close() {
+        let (mut t, mut f) = started();
+        t.reconcile(|s| s != Slot::Summon, true, &mut f);
+        t.release_all(&mut f);
+        assert!(f.ours.is_empty());
+        assert!(t.reconcile(|_| true, true, &mut f).is_empty());
+        assert!(f.ours.is_empty());
     }
 }
