@@ -530,8 +530,9 @@ the program the person types in, and a page already shown re-reads names at its 
 
 ## 8. The command overview, disabling, aliases and user items on the 指令 page (PR 7)
 
-PR 7 adds the fifth page, 指令 (REQ-424 to REQ-427), and the disabled set's effect on 01's session. No crate, `windows`
-feature, hook or timer is added. One short-lived thread checks the paths before 移除全部失效项 removes anything.
+PR 7 adds the 指令 page (REQ-424 to REQ-427; eighth in the final order, section 13), and the disabled set's effect on
+01's session. No crate, `windows` feature, hook or timer is added. One short-lived thread checks the paths before
+移除全部失效项 removes anything.
 
 | Part | Where | What |
 | --- | --- | --- |
@@ -641,7 +642,7 @@ PR 6 builds the design of `pr6-sketch-v4.md` as the owner approved it (its bound
 | Rows | `ft-prefs-core/src/table.rs` | `Status::Yielded`: released for the program in front, held again under a fresh id. `Why::Lost`: the return was refused, most often because another program took the combination meanwhile, but any refusal of the registration is Lost. `reconcile(wants, fresh_front, reg)` yields, returns and retries Lost rows, at most one try per row for each new foreground. |
 | The system side | `ft-launcher-win/src/guard.rs` | Two out-of-context `SetWinEventHook` hooks: the foreground change, and location changes of the window in front, installed only while it matters. The callback posts one `WM_GUARD`; the evaluation runs in that message. The window's facts are its client area (`GetClientRect`, mapped to the screen), DWM's extended frame and cloak, the style bits, the monitor (`MonitorFromWindow`), and the program's file name, read with limited rights. |
 | Presses | `app.rs` (`on_hotkey`) | After the colour-dialog veto and the table's check, a press is asked of the guard while anything is watched: a blocked one, or one whose read does not settle, shows nothing and leaves one evaluation on its way. With nothing watched it is delivered at once with no read. |
-| The 免打扰 page | `settings/quiet.rs`, `settings/mod.rs`, `settings/page.rs` | The sixth page, after 指令 (PR 7): the switch 全屏免打扰 with its note; 不呼出名单 with its note, the list (full names, horizontal scroll) and 移除; 程序文件名 with 加入; 从当前有窗口的程序中选择…; and a result line. Each add or removal goes to the hub as one guarded edit and saves `preferences.json` at once. |
+| The 免打扰 page | `settings/quiet.rs`, `settings/mod.rs`, `settings/page.rs` | The fifth page, after 快捷键 (section 13): the switch 全屏免打扰 with its note; 不呼出名单 with its note, the list (full names, horizontal scroll) and 移除; 程序文件名 with 加入; 从当前有窗口的程序中选择…; and a result line. Each add or removal goes to the hub as one guarded edit and saves `preferences.json` at once. |
 | The named action | `ft-actions-core/src/registry.rs`, `ft-launcher-core/src/session.rs`, `app.rs` | 加入不呼出名单, 03's row before 退出: it hands the focus back to the window the input window came from, then lists that window's program. Each failure gets its own notice, and a failed run is not learned. |
 
 ### 9.1 The bar
@@ -810,9 +811,9 @@ No crate or `windows` feature is added, and there is no hook, thread or timer.
 
 ## 11. The 剪贴板历史, 动作, 数据 and 关于 pages; diagnostics and the log (PR 9)
 
-PR 9 builds the plan's PR-10 and PR-11. No crate, `windows` feature, hook, thread or timer is added. The four pages are
-appended after 指令 (the owner's ruling of 2026-12-17: new pages go at the end while the PRs are in flight), so no
-earlier page's row moves.
+PR 9 builds the plan's PR-10 and PR-11. No crate, `windows` feature, hook, thread or timer is added. The four pages
+were appended at the end while the PRs were in flight (the owner's ruling of 2026-12-17); section 13 gives their final
+places.
 
 | Part | Where | What |
 | --- | --- | --- |
@@ -1187,3 +1188,9 @@ overwritten.
   10's count and PR 9's own count inside its step the engine can go away; PR 9's step then stores a raise without a
   count, which removes nothing (PR 9's accepted behaviour). The 2-second bound is the flush wait's only: taking the
   files lock and removing the manifest are not timed (fix round 4, G3).
+
+## 13. The page order
+
+The owner's final order (2026-12-17), in `PageId::ALL`: 常规, 输入窗, 外观, 快捷键, 免打扰, 剪贴板历史, 动作, 指令, 数据,
+关于. The window opens on the first page it lists and lists a page only when the app installed its hooks
+(`pages_shown`), keeping this order; the test command for a page (`WM_TEST_SETTINGS` 6) takes its row in that list.

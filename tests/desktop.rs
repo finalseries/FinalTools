@@ -5969,8 +5969,8 @@ mod preferences {
 
             /// `TestCommand::Page(PageId::Hotkeys)`.
             const PAGE_HOTKEYS: usize = 6 | (3 << 16);
-            /// `TestCommand::Page(PageId::Quiet)` (PR 6: the sixth page, after 指令).
-            const PAGE_QUIET: usize = 6 | (5 << 16);
+            /// `TestCommand::Page(PageId::Quiet)` (the fifth page, after 快捷键).
+            const PAGE_QUIET: usize = 6 | (4 << 16);
             /// `TestCommand::Page(PageId::Appearance)`.
             const PAGE_APPEARANCE: usize = 6 | (2 << 16);
             /// `TestCommand::Page(PageId::General)`.
@@ -8764,7 +8764,7 @@ mod preferences {
                     /// picker and its 新增 recording; the chord recorded is a command hotkey that works.
                     #[test]
                     fn bind_on_the_commands_page_records_a_working_command_hotkey() {
-                        const PAGE_COMMANDS: usize = 6 | (4 << 16);
+                        const PAGE_COMMANDS: usize = 6 | (7 << 16);
                         const SCRIPT: usize = 7;
                         let _one = serial();
                         let _desk = Desk::new();
@@ -12532,7 +12532,7 @@ mod preferences {
             use super::*;
 
             /// `TestCommand::Page(PageId::Commands)`: its row in `pages_shown()`.
-            const PAGE_COMMANDS: usize = 6 | (4 << 16);
+            const PAGE_COMMANDS: usize = 6 | (7 << 16);
             /// `TestCommand` 7: runs the data folder's `commands-script.txt`.
             const SCRIPT: usize = 7;
 

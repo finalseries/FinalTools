@@ -23,14 +23,14 @@ pub enum PageId {
     Appearance,
     /// 04's 快捷键 page (REQ-414 to REQ-416).
     Hotkeys,
-    /// 04's 指令 page (REQ-424 to REQ-427).
-    Commands,
-    /// 04's 免打扰 page (REQ-420 to REQ-422), sixth, after 指令 (decisions.md, page order: each PR appends its pages).
+    /// 04's 免打扰 page (REQ-420 to REQ-422), fifth, after 快捷键 (decisions.md, K-431 and the page order).
     Quiet,
     /// 02's settings (REQ-428, REQ-429), on [`super::more`].
     Clipboard,
     /// 03's settings (REQ-430), on [`super::more`].
     Actions,
+    /// 04's 指令 page (REQ-424 to REQ-427), eighth, after 动作 and before 数据.
+    Commands,
     /// 数据 (REQ-431, REQ-432, REQ-437), on [`super::more`].
     Data,
     /// 关于 (REQ-436), on [`super::more`].
@@ -45,11 +45,11 @@ impl PageId {
         PageId::Launcher,
         PageId::Appearance,
         PageId::Hotkeys,
-        PageId::Commands,
+        // The owner's final order (decisions.md, K-431 and the page order): 数据 second to last, 关于 last.
         PageId::Quiet,
-        // PR 9's pages come after the earlier ones (decisions.md, K-431 and the page order), so no page's row moves.
         PageId::Clipboard,
         PageId::Actions,
+        PageId::Commands,
         PageId::Data,
         PageId::About,
     ];
