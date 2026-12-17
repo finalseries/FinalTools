@@ -367,8 +367,9 @@ fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi
         let mut owner_rect = RECT::default();
         let _ = GetWindowRect(owner, &mut owner_rect);
         let w = px(400);
-        // The clear dialog keeps 02's layout exactly: a one-line label 28 high and a height of 156. A confirm's label
-        // is measured, so a longer text wraps inside the dialog.
+        // The clear dialog keeps 02's layout exactly: a one-line label 28 high, the check box at 48 and a height of
+        // 156, each scaled on its own as on main. A confirm's label is measured, so a longer text wraps inside the
+        // dialog.
         let (label_h, h) = match check {
             Some(_) => (px(28), px(156)),
             None => {
@@ -400,7 +401,7 @@ fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi
         // A label shows `&&` as `&` and would take a single one for an access key.
         let label_w = child(w!("STATIC"), &HSTRING::from(label.replace('&', "&&")), WINDOW_STYLE(0), px(12), px(12), w - px(24), label_h, 0);
         let check_w = match check {
-            Some(text) => Some(child(w!("BUTTON"), &HSTRING::from(text), WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), px(12), px(12) + label_h + px(8), w - px(24), px(28), ID_PINNED_TOO)?),
+            Some(text) => Some(child(w!("BUTTON"), &HSTRING::from(text), WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), px(12), px(48), w - px(24), px(28), ID_PINNED_TOO)?),
             None => None,
         };
         let ok_w = child(w!("BUTTON"), &HSTRING::from(ok), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), w - px(196), h - px(52), px(88), px(32), ID_OK);

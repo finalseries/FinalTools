@@ -185,15 +185,22 @@ pub mod readout {
         }
     }
 
-    /// 日志: both files together.
-    pub fn log(bytes: u64) -> String {
-        format!("日志：{}（最多保留两个文件，各约 1 MB）", readout_size(bytes))
+    /// 日志: the files there are and their size together (REQ-431); in normal operation at most two of about 1 MB
+    /// each (REQ-437).
+    pub fn log(files: usize, bytes: u64) -> String {
+        format!("日志：{files} 个文件，共 {}（正常情况下最多保留两个，各约 1 MB）", readout_size(bytes))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_readout_names_the_files_there_are() {
+        assert_eq!(readout::log(0, 0), "日志：0 个文件，共 0 B（正常情况下最多保留两个，各约 1 MB）");
+        assert_eq!(readout::log(2, 1536), "日志：2 个文件，共 1.5 KB（正常情况下最多保留两个，各约 1 MB）");
+    }
     use ft_actions_core::search::Engine;
     use ft_launcher_core::catalog::EntryKey;
     use ft_launcher_core::user::UserItem;

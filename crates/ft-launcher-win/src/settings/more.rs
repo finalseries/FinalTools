@@ -77,7 +77,7 @@ pub mod ids {
 /// The texts of PR 9's pages.
 pub mod text {
     pub const RECORD: &str = "记录剪贴板历史";
-    pub const HELD: &str = "剪贴板历史的设置已重置为默认值。为免移除已有历史，最大条数、保留天数与图片总量上限暂不按默认值整理。";
+    pub const HELD: &str = "保存的设置会移除已有的剪贴板历史，尚未生效：为免未经确认就移除，最大条数、保留天数与图片总量上限暂按原来的值运行，确认整理后才按保存的设置移除。";
     pub const TIDY: &str = "按当前设置整理历史…";
     pub const TAKE: &str = "默认取用动作";
     pub const BRING_IN: &str = "带入时限";
@@ -109,7 +109,7 @@ pub mod text {
     pub const NOT_SAVED: &str = "设置未保存。";
 }
 
-/// What the 剪贴板历史 page shows: the stored settings, and whether the engine still holds a reset group.
+/// What the 剪贴板历史 page shows: the stored settings, and whether their removals are held (04's PR 9 hold).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipNow {
     pub stored: ClipSettings,
@@ -207,6 +207,12 @@ struct Live {
     typed: BTreeSet<u16>,
     /// Fields whose control cut an insertion.
     cut: BTreeSet<u16>,
+    /// 自定义命令 chosen on the page while the stored command does not pass 03's check: the choice shows with its
+    /// field, and nothing is saved until a command passes (G1-3).
+    custom_pending: bool,
+    /// The engine the name and template fields were filled from, by name and template: the draft belongs to that
+    /// row wherever it moves, and goes with it (G1-4).
+    draft: Option<(String, String)>,
 }
 
 thread_local! {
@@ -278,7 +284,7 @@ pub fn create(id: PageId, host: HWND) -> bool {
         form.destroy();
         return false;
     }
-    LIVE.with(|l| *l.borrow_mut() = Some(Live { id, form, shown, typed: BTreeSet::new(), cut: BTreeSet::new() }));
+    LIVE.with(|l| *l.borrow_mut() = Some(Live { id, form, shown, typed: BTreeSet::new(), cut: BTreeSet::new(), custom_pending: false, draft: None }));
     show_all();
     true
 }
@@ -402,14 +408,23 @@ fn show_all() {
                 controls::set_checked(hwnd(ids::SWITCH + i as u16), a.enabled(*b));
             }
             let list = hwnd(ids::ENGINES);
-            let selected = controls::selected_row(list);
             controls::set_rows(list, &a.engines.iter().map(actionfields::engine_row).collect::<Vec<_>>());
-            controls::select_row(list, selected.filter(|i| *i < a.engines.len()));
-            controls::select_row(hwnd(ids::TERMINAL), TERMINALS.iter().position(|(t, _)| *t == a.terminal.choice()));
+            // G1-4: the selection follows the row the draft came from; with that row gone, both are cleared.
+            let draft = with_live(|l| l.draft.clone()).flatten();
+            let row = draft.as_ref().and_then(|d| engine_position(&a, d));
+            controls::select_row(list, row);
+            if draft.is_some() && row.is_none() {
+                let _ = with_live(|l| l.draft = None);
+                controls::set_own_text(hwnd(ids::ENGINE_NAME), "");
+                controls::set_own_text(hwnd(ids::ENGINE_TEMPLATE), "");
+            }
+            let pending = with_live(|l| l.custom_pending).unwrap_or(false);
+            let choice = if pending { Terminal::Custom } else { a.terminal.choice() };
+            controls::select_row(hwnd(ids::TERMINAL), TERMINALS.iter().position(|(t, _)| *t == choice));
             if !typed.contains(&ids::COMMAND) {
                 controls::set_own_text(hwnd(ids::COMMAND), a.terminal.custom_command());
             }
-            let custom = a.terminal.choice() == Terminal::Custom;
+            let custom = choice == Terminal::Custom;
             let _ = with_live(|l| {
                 l.form.show(ids::COMMAND_LABEL, custom);
                 l.form.show(ids::COMMAND, custom);
@@ -427,6 +442,27 @@ fn show_all() {
         Shown::About => {}
     }
     super::relayout();
+}
+
+/// Where the engine a draft came from is in `a`'s list now.
+fn engine_position(a: &ActionSettings, draft: &(String, String)) -> Option<usize> {
+    a.engines.iter().position(|e| e.name() == draft.0 && e.template.as_str() == draft.1)
+}
+
+/// Whether the draft came from row `row` of `a` as it is now: a draft of a row that moved away, was replaced or went
+/// is not saved over another one.
+fn draft_is_selected(a: &ActionSettings, row: Option<usize>) -> bool {
+    let draft = with_live(|l| l.draft.clone()).flatten();
+    row.is_some() && draft.and_then(|d| engine_position(a, &d)) == row
+}
+
+/// Row `r` of `a`'s engines selected, its fields filled, the draft its.
+fn load_draft(a: &ActionSettings, r: usize) {
+    let Some(e) = a.engines.get(r) else { return };
+    controls::select_row(hwnd(ids::ENGINES), Some(r));
+    controls::set_own_text(hwnd(ids::ENGINE_NAME), e.name());
+    controls::set_own_text(hwnd(ids::ENGINE_TEMPLATE), e.template.as_str());
+    let _ = with_live(|l| l.draft = Some((e.name().to_string(), e.template.as_str().to_string())));
 }
 
 fn say(id: u16, line: &str) {
@@ -454,6 +490,12 @@ pub fn destroy() {
     if let Some(live) = LIVE.with(|l| l.borrow_mut().take()) {
         live.form.destroy();
     }
+}
+
+/// The settings window is gone (`WM_NCDESTROY`): its children went with it, so the page's state is dropped without
+/// touching a control, and nothing after this finds a handle of it (G2-3).
+pub fn forget() {
+    let _ = LIVE.with(|l| l.borrow_mut().take());
 }
 
 pub fn form_of<R>(f: impl FnOnce(&Form) -> R) -> Option<R> {
@@ -565,11 +607,16 @@ fn commit(id: u16) {
     }
     if id == ids::COMMAND {
         let Some(base) = with_live(|l| if let Shown::Actions(a) = &l.shown { Some(a.clone()) } else { None }).flatten() else { return };
-        if text == base.terminal.custom_command() {
+        let pending = with_live(|l| l.custom_pending).unwrap_or(false);
+        if !pending && text == base.terminal.custom_command() {
             say(ids::COMMAND_REASON, "");
             return;
         }
-        let done = (h.actions_apply)(&ActionsEdit::Command(text), &base);
+        let edit = if pending { ActionsEdit::Custom(text) } else { ActionsEdit::Command(text) };
+        let done = (h.actions_apply)(&edit, &base);
+        if pending && matches!(done, Done::Applied(_) | Done::Same(_)) {
+            let _ = with_live(|l| l.custom_pending = false);
+        }
         if let Done::Refused { reason, .. } = &done {
             REFUSED.with(|r| r.set(true));
             say(ids::COMMAND_REASON, reason);
@@ -667,18 +714,43 @@ pub fn command(id: u16, code: u32) -> bool {
             let template = || crate::dialogs::text_of(hwnd(ids::ENGINE_TEMPLATE));
             let edit = match id {
                 ids::BRING_IN if selected => controls::selected_row(hwnd(id)).and_then(|r| BRING_IN.get(r)).filter(|(b, _)| *b != base.bring_in).map(|(b, _)| ActionsEdit::BringIn(*b)),
-                ids::TERMINAL if selected => {
-                    controls::selected_row(hwnd(id)).and_then(|r| TERMINALS.get(r)).filter(|(t, _)| *t != base.terminal.choice()).map(|(t, _)| ActionsEdit::Terminal(*t))
-                }
+                ids::TERMINAL if selected => match controls::selected_row(hwnd(id)).and_then(|r| TERMINALS.get(r)).map(|(t, _)| *t) {
+                    // G1-3: 自定义命令 with a stored command that does not pass: a pending choice with its field,
+                    // saved once a command passes.
+                    Some(Terminal::Custom) if base.terminal.choice() != Terminal::Custom => {
+                        match actionfields::apply(&base, &ActionsEdit::Terminal(Terminal::Custom)) {
+                            Ok(_) => Some(ActionsEdit::Terminal(Terminal::Custom)),
+                            Err(r) => {
+                                let _ = with_live(|l| l.custom_pending = true);
+                                show_all();
+                                say(ids::COMMAND_REASON, &r.text());
+                                super::scroll_into_view(&[hwnd(ids::COMMAND), hwnd(ids::COMMAND_REASON)]);
+                                None
+                            }
+                        }
+                    }
+                    Some(t) => {
+                        if with_live(|l| std::mem::take(&mut l.custom_pending)).unwrap_or(false) {
+                            say(ids::COMMAND_REASON, "");
+                            show_all();
+                        }
+                        Some(t).filter(|t| *t != base.terminal.choice()).map(ActionsEdit::Terminal)
+                    }
+                    None => None,
+                },
                 ids::ENGINES if selected => {
-                    if let Some(e) = row.and_then(|r| base.engines.get(r)) {
-                        controls::set_own_text(hwnd(ids::ENGINE_NAME), e.name());
-                        controls::set_own_text(hwnd(ids::ENGINE_TEMPLATE), e.template.as_str());
+                    if let Some(r) = row.filter(|r| *r < base.engines.len()) {
+                        load_draft(&base, r);
                         say(ids::ENGINE_REASON, "");
                     }
                     None
                 }
                 ids::ADD if clicked => Some(ActionsEdit::AddEngine { name: name(), template: template() }),
+                // G1-4: 保存修改 replaces the row the draft came from, and only while the selection is that row.
+                ids::SAVE if clicked && !draft_is_selected(&base, row) => {
+                    say(ids::ENGINE_REASON, text::NO_ROW);
+                    None
+                }
                 ids::SAVE | ids::REMOVE | ids::UP | ids::DOWN | ids::TOGGLE if clicked => match row {
                     None => {
                         say(ids::ENGINE_REASON, text::NO_ROW);
@@ -708,9 +780,9 @@ pub fn command(id: u16, code: u32) -> bool {
                 let engine_edit = matches!(edit, ActionsEdit::AddEngine { .. } | ActionsEdit::SetEngine { .. } | ActionsEdit::RemoveEngine(_) | ActionsEdit::MoveEngine { .. } | ActionsEdit::ToggleEngine(_) | ActionsEdit::DefaultEngines);
                 let terminal_edit = matches!(edit, ActionsEdit::Terminal(_));
                 let done = (h.actions_apply)(&edit, &base);
-                // The moved row stays selected.
+                // The row an edit made or replaced becomes the draft's; a moved row keeps it (show_all follows it).
                 let follow = match (&edit, &done) {
-                    (ActionsEdit::MoveEngine { index, up }, Done::Applied(_)) => Some(if *up { index.saturating_sub(1) } else { index + 1 }),
+                    (ActionsEdit::SetEngine { index, .. }, Done::Applied(_)) => Some(*index),
                     (ActionsEdit::AddEngine { .. }, Done::Applied(a)) => Some(a.engines.len().saturating_sub(1)),
                     _ => None,
                 };
@@ -720,9 +792,10 @@ pub fn command(id: u16, code: u32) -> bool {
                         say(ids::ACTIONS_LINE, reason);
                     }
                 }
+                let after = done.now().clone();
                 actions_done(done, line);
                 if let Some(r) = follow {
-                    controls::select_row(hwnd(ids::ENGINES), Some(r));
+                    load_draft(&after, r);
                 }
             }
         }

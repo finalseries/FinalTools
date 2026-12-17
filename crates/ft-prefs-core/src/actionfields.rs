@@ -50,6 +50,9 @@ pub enum ActionsEdit {
     Terminal(Terminal),
     /// The custom command, with the terminal as chosen.
     Command(String),
+    /// 自定义命令 chosen with this command, the two checked together by 03's own rule (G1-3): the page's pending
+    /// Custom choice, saved only when the command passes.
+    Custom(String),
 }
 
 /// Why an edit was refused.
@@ -139,6 +142,7 @@ pub fn apply(s: &ActionSettings, edit: &ActionsEdit) -> Result<ActionSettings, R
         ActionsEdit::Command(text) => {
             out.terminal = TerminalSetting::new(s.terminal.choice(), text).map_err(Refusal::Command)?;
         }
+        ActionsEdit::Custom(text) => out.terminal = TerminalSetting::new(Terminal::Custom, text).map_err(Refusal::Command)?,
     }
     Ok(out)
 }
@@ -210,5 +214,18 @@ mod tests {
         let shell = apply(&s, &ActionsEdit::Command("cmd /k cd {path}".into())).unwrap_err();
         assert!(matches!(shell, Refusal::Command(CommandError::PathGivenToShell { .. })), "{shell:?}");
         assert!(shell.text().contains("请直接选「"), "{}", shell.text());
+    }
+
+    /// G1-3: from the defaults (系统默认, no command), 自定义命令 is reached with its command in one edit; a refused
+    /// command leaves the settings as they were.
+    #[test]
+    fn custom_is_reached_from_the_defaults_with_its_command() {
+        let s = ActionSettings::default();
+        assert_ne!(s.terminal.choice(), Terminal::Custom);
+        assert!(apply(&s, &ActionsEdit::Terminal(Terminal::Custom)).is_err(), "the empty command alone is refused");
+        assert_eq!(apply(&s, &ActionsEdit::Custom("bad".into())).unwrap_err(), Refusal::Command(CommandError::NoPlaceholder));
+        let done = apply(&s, &ActionsEdit::Custom(r#""C:\T\t.exe" -d {path}"#.into())).unwrap();
+        assert_eq!(done.terminal.choice(), Terminal::Custom);
+        assert_eq!(done.terminal.custom_command(), r#""C:\T\t.exe" -d {path}"#);
     }
 }

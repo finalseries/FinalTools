@@ -60,6 +60,8 @@ const TITLE: &str = "FinalTools 设置";
 /// Posted when a number field loses the focus: the hub runs at the next turn of a message loop, never inside the
 /// call that moved the focus.
 const WM_SETTINGS_COMMIT: u32 = WM_APP + 21;
+/// PR 9's pages take the app's values again (the engine was attached after the page opened, G2-10).
+const WM_SETTINGS_MORE_REFRESH: u32 = WM_APP + 22;
 const ID_PAGES: u16 = 100;
 const FONT_DIP: i32 = 15;
 const PAGE_ROW_DIP: i32 = 28;
@@ -1310,6 +1312,14 @@ fn post_commit_now() {
     }
 }
 
+/// PR 9's pages refresh once the message in hand is done: the app's state is then whole.
+pub fn post_more_refresh() {
+    if let Some(w) = slot() {
+        // SAFETY: posting to our own window.
+        let _ = unsafe { PostMessageW(Some(w.hwnd), WM_SETTINGS_MORE_REFRESH, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 fn post_commit(hwnd: HWND) {
     // SAFETY: posting to our own window.
     if let Err(e) = unsafe { PostMessageW(Some(hwnd), WM_SETTINGS_COMMIT, WPARAM(0), LPARAM(0)) } {
@@ -1862,6 +1872,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        WM_SETTINGS_MORE_REFRESH => {
+            if !CLOSING.with(|c| c.get()) {
+                more::refresh();
+            }
+            Some(LRESULT(0))
+        }
         WM_SETTINGS_COMMIT => {
             if !CLOSING.with(|c| c.get()) {
                 appearance_commit_left();
@@ -1906,6 +1922,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 w
             });
             if let Some(w) = gone {
+                // PR 9's form: its controls went with the window (G2-3).
+                more::forget();
                 // SAFETY: the window and its children are gone; nothing selects these any more.
                 unsafe {
                     let _ = DeleteObject(w.font.into());

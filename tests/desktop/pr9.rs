@@ -1,8 +1,10 @@
 //! 04-preferences PR 9: the 剪贴板历史, 动作, 数据 and 关于 pages, through the real settings window. Each test runs
-//! its own data folder. Controls are acted on through `WM_TEST_FORM`, posted, since a confirm may open; the confirms
-//! themselves get real keys. Clipboard history is seeded into the store before the engine starts
-//! (`test-clip-seed.txt`), so no test here writes the clipboard; 打开数据目录 and 复制诊断信息 only write
-//! `desk-handed.txt` in a test build. Pages are found by title in `settings_pages`, never by row.
+//! its own data folder and holds the driven desktop (`Desk`). Controls are acted on through `WM_TEST_FORM`, posted,
+//! since a confirm may open; the confirms themselves get real keys, sent only once the prompt is in front with its
+//! focus. Each typed value is seen in the form before the next action is posted. Clipboard history is seeded into the
+//! store before the engine starts (`test-clip-seed.txt`), so no test here writes the clipboard; 打开数据目录 and
+//! 复制诊断信息 only write `desk-handed.txt` in a test build. Files are read decoded, inside bounded waits. Pages are
+//! found by title in `settings_pages`, never by row.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +16,7 @@ use ft_launcher_win::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use ft_prefs_core::clipfields::ClipField;
+use ft_prefs_core::cliphold::Limits;
 use ft_prefs_core::groups::{decode, Group, Value};
 
 use super::kit::*;
@@ -22,18 +25,41 @@ const QUERY: usize = 5;
 const CLOSE: usize = 3;
 const CLASS: &str = ft_launcher_win::settings::CLASS;
 const SECRET: &str = "secret-示例";
+const HOLD_FILE: &str = ft_prefs_core::cliphold::FILE;
 /// `WM_TEST_FORM`'s actions.
 const CLICK: usize = 0;
 const TYPE_AND_COMMIT: usize = 1;
 const TYPE: usize = 3;
+/// 保留天数's field.
+const RETENTION: u16 = ids::CLIP_FIELD + 3;
 
-/// The settings lines of one complete state file: `settings_<key>\t<value>` as `key` → `value`.
+/// The settings lines of one complete state file: `settings_<key>\t<value>` as `key` → `value`, values decoded.
 fn lines_of(setup: &Setup) -> Option<BTreeMap<String, String>> {
     let text = std::fs::read_to_string(setup.state_file()).ok()?;
     if !text.lines().any(|l| l.starts_with("catalog\t")) {
         return None;
     }
-    Some(text.lines().filter_map(|l| l.strip_prefix("settings_")).filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+    Some(text.lines().filter_map(|l| l.strip_prefix("settings_")).filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_string(), unescape(v))).collect())
+}
+
+/// The state file's and `desk-handed.txt`'s escapes undone: `\\`, `\t`, `\n`, `\r`.
+fn unescape(v: &str) -> String {
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some(o) => out.push(o),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Asks the launcher to write the settings window's controls until they pass `pred`; panics with the last seen.
@@ -82,17 +108,68 @@ fn show_page(l: &Launcher, setup: &Setup, title: &str) -> BTreeMap<String, Strin
     query(l, setup, title, |m| line(m, "page") == title)
 }
 
-/// Posts one action on control `id` of the page shown; `text` is what is typed, for the typing actions.
-fn act(l: &Launcher, setup: &Setup, id: u16, action: usize, text: &str) {
-    std::fs::write(setup.data.join("form-input.txt"), text).unwrap();
+fn post(l: &Launcher, id: u16, action: usize) {
     assert_eq!(pid_of(l.hwnd), l.pid(), "this test's launcher");
     let wp = usize::from(id) | (action << 16);
     // SAFETY: posting a message with no pointers to this test's own launcher window.
     unsafe { PostMessageW(Some(l.hwnd), WM_TEST_FORM, WPARAM(wp), LPARAM(0)) }.expect("the post");
 }
 
-fn wait_dialog(l: &Launcher, title: &str) {
+/// Posts a click on control `id`; the input file is left as it is.
+fn click(l: &Launcher, id: u16) {
+    post(l, id, CLICK);
+}
+
+/// Posts `text` typed into field `id` (committed or not), then waits until its effect is seen: the form shows the
+/// text, a confirm opened, or the page changed otherwise (a refusal's reason, the value put back). The input file is
+/// read before any of these, so the next action may write it again.
+fn typed(l: &Launcher, setup: &Setup, id: u16, action: usize, text: &str) {
+    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1);
+    let before = lines_of(setup).map(|m| m.into_iter().filter(|(k, _)| k.starts_with("form_")).collect::<BTreeMap<_, _>>());
+    std::fs::write(setup.data.join("form-input.txt"), text).unwrap();
+    post(l, id, action);
+    let mut last = None;
+    let ok = wait_until(WAIT, || {
+        if l.state().dialog.is_some() {
+            return true;
+        }
+        assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1);
+        last = lines_of(setup).map(|m| m.into_iter().filter(|(k, _)| k.starts_with("form_")).collect::<BTreeMap<_, _>>());
+        last.as_ref().is_some_and(|m| form(m, id) == text || before.as_ref() != Some(m))
+    });
+    assert!(ok, "{text:?} typed into {id}: no effect seen; last {last:?}");
+}
+
+/// The prompt of this launcher in front, once there is one.
+fn front_prompt(l: &Launcher) -> HWND {
+    let mut h = HWND::default();
+    assert!(
+        wait_until(WAIT, || {
+            h = foreground();
+            pid_of(h) == l.pid() && class_of(h) == ft_launcher_win::dialogs::PROMPT_CLASS
+        }),
+        "a prompt of this launcher in front\n{}",
+        desk_report()
+    );
+    h
+}
+
+/// The confirm titled `title` is open, in front, with the focus on one of its controls: keys may go to it.
+fn wait_dialog(l: &Launcher, title: &str) -> HWND {
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GetWindowThreadProcessId, IsChild, GUITHREADINFO};
     l.wait(&format!("the confirm 「{title}」 open"), |s| s.dialog.as_deref() == Some(title));
+    let prompt = front_prompt(l);
+    assert_eq!(text_of(prompt), title, "the prompt in front is 「{title}」");
+    let focused = wait_until(WAIT, || {
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        // SAFETY: plain queries on a window of this test's launcher; `gui` outlives the call.
+        unsafe {
+            let thread = GetWindowThreadProcessId(prompt, None);
+            GetGUIThreadInfo(thread, &mut gui).is_ok() && IsChild(prompt, gui.hwndFocus).as_bool()
+        }
+    });
+    assert!(focused, "the focus on a control of 「{title}」\n{}", desk_report());
+    prompt
 }
 
 fn wait_closed(l: &Launcher, what: &str) {
@@ -109,15 +186,54 @@ fn wait_log(l: &Launcher, what: &str, pred: impl Fn(&str) -> bool) -> String {
     text
 }
 
-fn clip_file(setup: &Setup) -> Value {
-    decode(Group::Clipboard, &std::fs::read_to_string(setup.data.join(Group::Clipboard.file())).unwrap()).unwrap()
+/// `clipboard.json` decoded once it passes `pred`, inside a bounded wait.
+fn clip_file(setup: &Setup, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    let mut last = None;
+    let ok = wait_until(WAIT, || {
+        let text = std::fs::read_to_string(setup.data.join(Group::Clipboard.file())).unwrap_or_default();
+        last = decode(Group::Clipboard, &text).ok().filter(|v| matches!(v, Value::Clipboard(_)));
+        last.as_ref().is_some_and(&pred)
+    });
+    assert!(ok, "{what}: clipboard.json was {last:?}");
+    last.unwrap()
 }
 
-fn max_items(setup: &Setup) -> u64 {
-    match clip_file(setup) {
-        Value::Clipboard(c) => ClipField::MaxItems.value(&c),
-        other => panic!("not the clipboard group: {other:?}"),
+fn field(v: &Value, f: ClipField) -> u64 {
+    match v {
+        Value::Clipboard(c) => f.value(c),
+        _ => 0,
     }
+}
+
+fn days(v: &Value) -> u64 {
+    field(v, ClipField::RetentionDays)
+}
+
+fn max_items(v: &Value) -> u64 {
+    field(v, ClipField::MaxItems)
+}
+
+fn record(v: &Value) -> bool {
+    matches!(v, Value::Clipboard(c) if c.record)
+}
+
+/// `v` with 保留天数 `d`.
+fn with_days(v: &Value, d: u32) -> Value {
+    match v {
+        Value::Clipboard(c) => Value::Clipboard(Limits { retention_days: d, ..Limits::of(c) }.on(*c)),
+        other => other.clone(),
+    }
+}
+
+/// `clipboard.json` written from outside, whole (a rename over the file), with this value.
+fn write_clip(setup: &Setup, v: &Value) {
+    let tmp = setup.data.join("clipboard.json.outside");
+    std::fs::write(&tmp, v.encode()).unwrap();
+    std::fs::rename(&tmp, setup.data.join(Group::Clipboard.file())).unwrap();
+}
+
+fn hold_file(setup: &Setup, present: bool, what: &str) {
+    assert!(wait_until(WAIT, || setup.data.join(HOLD_FILE).exists() == present), "{what}: {HOLD_FILE} {}", if present { "missing" } else { "still there" });
 }
 
 fn close_settings(l: &Launcher) {
@@ -125,24 +241,34 @@ fn close_settings(l: &Launcher) {
     assert!(wait_until(WAIT, || windows_of_process(CLASS, l.pid()).into_iter().all(|h| !is_shown(h))), "the settings window closed");
 }
 
+fn items(l: &Launcher, setup: &Setup, n: u32, what: &str) {
+    show_page(l, setup, "数据");
+    query(l, setup, what, |m| form(m, ids::CLIPBOARD).starts_with(&format!("剪贴板历史：共 {n} 条")));
+    show_page(l, setup, "剪贴板历史");
+}
+
+fn held_shown(l: &Launcher, setup: &Setup, held: bool, what: &str) {
+    query(l, setup, what, |m| (form(m, ids::HELD) != "hidden") == held && (form(m, ids::TIDY) != "hidden") == held);
+}
+
 /// K-423 (REQ-429, SAFE-404): with ten items, 最大条数 3 first asks; Enter takes the default 取消 and nothing
 /// changes; confirmed, the setting is saved and seven items go.
 #[test]
 fn k423_a_smaller_limit_asks_before_history_goes() {
     let _one = serial();
+    let _desk = Desk::new();
     let setup = Setup::new("pr9-k423");
     std::fs::write(setup.data.join("test-clip-seed.txt"), "10").unwrap();
     let l = setup.start_test_build();
-    let before = max_items(&setup);
+    let before = max_items(&clip_file(&setup, "the start", |_| true));
     let field = ids::CLIP_FIELD;
     open_page(&l, &setup, "剪贴板历史");
     // A normal start holds nothing: no line, and the field shows the stored value.
     query(&l, &setup, "no hold", |m| form(m, ids::HELD) == "hidden" && form(m, field) == before.to_string());
-    show_page(&l, &setup, "数据");
-    query(&l, &setup, "ten items", |m| form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 10 条"));
-    show_page(&l, &setup, "剪贴板历史");
+    assert!(!setup.data.join(HOLD_FILE).exists(), "a normal start keeps no hold");
+    items(&l, &setup, 10, "ten items");
 
-    act(&l, &setup, field, TYPE_AND_COMMIT, "3");
+    typed(&l, &setup, field, TYPE_AND_COMMIT, "3");
     wait_dialog(&l, "移除剪贴板历史");
     wait_log(&l, "the dry run counted seven", |t| t.contains("would remove 7 items"));
     press(VK_RETURN);
@@ -150,17 +276,17 @@ fn k423_a_smaller_limit_asks_before_history_goes() {
     wait_log(&l, "Enter cancelled", |t| t.contains("confirm 「移除剪贴板历史」 cancelled"));
     let m = query(&l, &setup, "the value in effect back", |m| form(m, field) == before.to_string());
     assert_eq!(form(&m, field + 1), "", "no reason shows after a cancel");
-    assert_eq!(max_items(&setup), before, "nothing was saved");
+    items(&l, &setup, 10, "cancelled: ten items");
+    clip_file(&setup, "nothing was saved", |c| max_items(c) == before);
 
-    act(&l, &setup, field, TYPE_AND_COMMIT, "3");
+    typed(&l, &setup, field, TYPE_AND_COMMIT, "3");
     wait_dialog(&l, "移除剪贴板历史");
     press(VK_TAB);
     press(VK_RETURN);
     wait_closed(&l, "Tab, Enter");
-    assert!(wait_until(WAIT, || max_items(&setup) == 3), "最大条数 3 saved");
+    clip_file(&setup, "最大条数 3 saved", |c| max_items(c) == 3);
     query(&l, &setup, "the field shows 3", |m| form(m, field) == "3");
-    show_page(&l, &setup, "数据");
-    query(&l, &setup, "three items left", |m| form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 3 条"));
+    items(&l, &setup, 3, "three items left");
     close_settings(&l);
 }
 
@@ -168,23 +294,82 @@ fn k423_a_smaller_limit_asks_before_history_goes() {
 #[test]
 fn k424_a_template_without_q_is_refused() {
     let _one = serial();
+    let _desk = Desk::new();
     let setup = Setup::new("pr9-k424");
     let l = setup.start_test_build();
     open_page(&l, &setup, "动作");
     let m = query(&l, &setup, "the engine list", |m| !form(m, ids::ENGINES).is_empty());
     let rows = form(&m, ids::ENGINES).to_string();
-    act(&l, &setup, ids::ENGINE_NAME, TYPE, "Example");
-    act(&l, &setup, ids::ENGINE_TEMPLATE, TYPE, "https://example.com/");
-    act(&l, &setup, ids::ADD, CLICK, "");
+    typed(&l, &setup, ids::ENGINE_NAME, TYPE, "Example");
+    typed(&l, &setup, ids::ENGINE_TEMPLATE, TYPE, "https://example.com/");
+    click(&l, ids::ADD);
     let m = query(&l, &setup, "the reason", |m| form(m, ids::ENGINE_REASON) == "地址模板里要有一个 {q}，代表搜索的文字。");
     assert_eq!(form(&m, ids::ENGINES), rows, "the list is unchanged");
-    let file = std::fs::read_to_string(setup.data.join(Group::Actions.file())).unwrap_or_default();
-    assert!(!file.contains("example.com"), "nothing saved: {file}");
     // The same row with {q} is taken.
-    act(&l, &setup, ids::ENGINE_TEMPLATE, TYPE, "https://example.com/?q={q}");
-    act(&l, &setup, ids::ADD, CLICK, "");
+    typed(&l, &setup, ids::ENGINE_TEMPLATE, TYPE, "https://example.com/?q={q}");
+    click(&l, ids::ADD);
     query(&l, &setup, "one more row", |m| form(m, ids::ENGINES) != rows && form(m, ids::ENGINE_REASON).is_empty());
-    assert!(wait_until(WAIT, || std::fs::read_to_string(setup.data.join(Group::Actions.file())).unwrap_or_default().contains("example.com/?q={q}")));
+    let mut file = String::new();
+    assert!(wait_until(WAIT, || {
+        file = std::fs::read_to_string(setup.data.join(Group::Actions.file())).unwrap_or_default();
+        file.contains("example.com/?q={q}")
+    }));
+    // Read after the later save: the refused template was never written.
+    assert!(!file.contains("\"https://example.com/\""), "the refused template is not saved: {file}");
+    close_settings(&l);
+}
+
+/// G1-3: 自定义命令 from the defaults: chosen, its field shows with 03's reason and nothing is saved; a command that
+/// passes saves the choice and the command together.
+#[test]
+fn custom_terminal_is_reached_from_the_defaults() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-custom");
+    let l = setup.start_test_build();
+    open_page(&l, &setup, "动作");
+    let m = query(&l, &setup, "the defaults", |m| form(m, ids::COMMAND) == "hidden");
+    let custom = ft_prefs_core::actionfields::TERMINALS.iter().position(|(_, n)| *n == "自定义命令").expect("the 自定义命令 row");
+    assert_ne!(form(&m, ids::TERMINAL).split('\t').next(), Some(custom.to_string().as_str()));
+    post(&l, ids::TERMINAL, 2 | (custom << 8));
+    let m = query(&l, &setup, "a pending 自定义命令 with its field", |m| form(m, ids::COMMAND) != "hidden" && !form(m, ids::COMMAND_REASON).is_empty());
+    assert!(form(&m, ids::TERMINAL).starts_with(&format!("{custom}\t")), "the choice shows: {}", form(&m, ids::TERMINAL));
+    let saved = |s: &str| std::fs::read_to_string(setup.data.join(Group::Actions.file())).unwrap_or_default().contains(s);
+    typed(&l, &setup, ids::COMMAND, TYPE_AND_COMMIT, "bad");
+    query(&l, &setup, "refused, still pending", |m| form(m, ids::COMMAND) != "hidden" && !form(m, ids::COMMAND_REASON).is_empty());
+    assert!(!saved("Custom"), "nothing saved");
+    typed(&l, &setup, ids::COMMAND, TYPE_AND_COMMIT, r#""C:\T\t.exe" -d {path}"#);
+    query(&l, &setup, "taken", |m| form(m, ids::COMMAND_REASON).is_empty() && form(m, ids::TERMINAL).starts_with(&format!("{custom}\t")));
+    assert!(wait_until(WAIT, || saved("Custom") && saved("t.exe")), "the choice and the command saved together");
+    close_settings(&l);
+}
+
+/// G1-4: the selected engine removed, the selection and its draft are both cleared, so 保存修改 cannot write the
+/// removed row's draft over the row that took its place.
+#[test]
+fn removing_the_selected_engine_clears_its_draft() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-draft");
+    let l = setup.start_test_build();
+    open_page(&l, &setup, "动作");
+    let m = query(&l, &setup, "the engine list", |m| form(m, ids::ENGINES).starts_with("-1\t"));
+    let count: usize = form(&m, ids::ENGINES).split('\t').nth(1).and_then(|n| n.parse().ok()).expect("a row count");
+    post(&l, ids::ENGINES, 2);
+    let m = query(&l, &setup, "row 0 and its draft", |m| form(m, ids::ENGINES).starts_with("0\t") && !form(m, ids::ENGINE_NAME).is_empty());
+    let removed = form(&m, ids::ENGINE_NAME).to_string();
+    click(&l, ids::REMOVE);
+    query(&l, &setup, "the row gone, selection and draft cleared", |m| {
+        form(m, ids::ENGINES) == format!("-1\t{}", count - 1) && form(m, ids::ENGINE_NAME).is_empty() && form(m, ids::ENGINE_TEMPLATE).is_empty()
+    });
+    click(&l, ids::SAVE);
+    let m = query(&l, &setup, "nothing to save", |m| form(m, ids::ENGINE_REASON) == "请先在列表里选一个搜索引擎。");
+    assert_eq!(form(&m, ids::ENGINES), format!("-1\t{}", count - 1));
+    let mut file = String::new();
+    assert!(wait_until(WAIT, || {
+        file = std::fs::read_to_string(setup.data.join(Group::Actions.file())).unwrap_or_default();
+        !file.is_empty() && !file.contains(&removed)
+    }), "the removal saved and {removed} written nowhere: {file}");
     close_settings(&l);
 }
 
@@ -203,28 +388,30 @@ fn seeded_user(setup: &Setup) -> UserData {
 }
 
 /// K-428 (REQ-431, REQ-432, SAFE-404): the 数据 page's readouts; 清空使用历史 asks first (Enter cancels), then
-/// empties 最近区 and 学习记录 only: user items, aliases, pins and the clipboard history stay.
+/// empties 最近区 and 学习记录 only: user items, aliases, pins and the clipboard history stay. Running 设置 itself
+/// adds a recent and what `shezhi` learned, so the page opens on two of each.
 #[test]
 fn k428_clearing_usage_history_keeps_everything_else() {
     let _one = serial();
+    let _desk = Desk::new();
     let setup = Setup::new("pr9-k428");
     setup.write_user_data(&seeded_user(&setup));
     std::fs::write(setup.data.join("test-clip-seed.txt"), "2").unwrap();
     let l = setup.start_test_build();
     open_page(&l, &setup, "数据");
-    let m = query(&l, &setup, "the readouts", |m| form(m, ids::USAGE).starts_with("使用历史：最近区 1 项，学习记录 1 条") && form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 2 条"));
+    let m = query(&l, &setup, "the readouts", |m| form(m, ids::USAGE).starts_with("使用历史：最近区 2 项，学习记录 2 条") && form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 2 条"));
     let settings = form(&m, ids::SETTINGS_DATA).to_string();
     assert!(settings.starts_with("设置与指令数据：自添条目 1 项，别名 1 个，固定 1 项"), "{settings}");
     assert_eq!(form(&m, ids::DIR), setup.data.display().to_string());
 
-    act(&l, &setup, ids::CLEAR_USAGE, CLICK, "");
+    click(&l, ids::CLEAR_USAGE);
     wait_dialog(&l, "清空使用历史");
     press(VK_RETURN);
     wait_closed(&l, "Enter");
-    let m = query(&l, &setup, "still there", |m| form(m, ids::USAGE).starts_with("使用历史：最近区 1 项"));
+    let m = query(&l, &setup, "still there", |m| form(m, ids::USAGE).starts_with("使用历史：最近区 2 项，学习记录 2 条"));
     assert_eq!(form(&m, ids::DATA_LINE), "");
 
-    act(&l, &setup, ids::CLEAR_USAGE, CLICK, "");
+    click(&l, ids::CLEAR_USAGE);
     wait_dialog(&l, "清空使用历史");
     press(VK_TAB);
     press(VK_RETURN);
@@ -234,31 +421,44 @@ fn k428_clearing_usage_history_keeps_everything_else() {
     assert!(form(&m, ids::SETTINGS_DATA).starts_with("设置与指令数据：自添条目 1 项，别名 1 个，固定 1 项"), "{m:?}");
     assert!(form(&m, ids::CLIPBOARD).starts_with("剪贴板历史：共 2 条"), "the clipboard history stays: {m:?}");
     close_settings(&l);
-    let s = l.state();
-    assert!(s.actions.iter().any(|a| a.section == "Pinned"), "the pin stays: {:?}", s.actions);
+    // The pin shows in the empty launcher.
+    l.summon();
+    l.clear();
+    let s = l.wait_shown("the pin stays", |s| s.actions.iter().any(|a| a.section == "Pinned"));
+    assert!(!s.actions.iter().any(|a| a.section == "Recent"), "no recent: {:?}", s.actions);
+    press(VK_ESCAPE);
 }
 
-/// K-426's diagnostics half (REQ-436, SAFE-406): 复制诊断信息 hands over numbers only; nothing from user data.
+/// K-426's diagnostics half (REQ-436, SAFE-406): 复制诊断信息 hands over numbers only: nothing from user data or the
+/// clipboard history, which holds the secret, and no path.
 #[test]
 fn k426_diagnostics_hold_no_user_data() {
     let _one = serial();
+    let _desk = Desk::new();
     let setup = Setup::new("pr9-k426");
     setup.write_user_data(&seeded_user(&setup));
+    std::fs::write(setup.data.join("test-clip-seed.txt"), format!("1,0,{SECRET}")).unwrap();
     let l = setup.start_test_build();
-    open_page(&l, &setup, "关于");
-    act(&l, &setup, ids::COPY_DIAGNOSTICS, CLICK, "");
+    open_page(&l, &setup, "数据");
+    query(&l, &setup, "the secret in the clipboard history", |m| form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 1 条"));
+    show_page(&l, &setup, "关于");
+    click(&l, ids::COPY_DIAGNOSTICS);
     query(&l, &setup, "copied", |m| form(m, ids::ABOUT_LINE) == "已复制诊断信息。");
-    let handed = std::fs::read_to_string(setup.data.join("desk-handed.txt")).unwrap();
-    let copy = handed.lines().find_map(|l| l.strip_prefix("copy\t")).expect("a copy handed over").replace("\\n", "\n");
+    let mut copy = String::new();
+    assert!(wait_until(WAIT, || {
+        let handed = std::fs::read_to_string(setup.data.join("desk-handed.txt")).unwrap_or_default();
+        copy = handed.lines().find_map(|l| l.strip_prefix("copy\t")).map(unescape).unwrap_or_default();
+        !copy.is_empty()
+    }));
     assert!(copy.starts_with("FinalTools 诊断信息\n"), "{copy}");
     assert!(copy.contains("操作系统：Windows "), "{copy}");
     assert!(copy.contains("别名：1\n") && copy.contains("固定：1\n"), "{copy}");
     assert!(!copy.contains(SECRET), "{copy}");
     assert!(!copy.contains(&setup.data.display().to_string()), "{copy}");
+    assert!(!copy.contains(":\\"), "no Windows path: {copy}");
     // 打开日志文件夹 hands the data folder over and opens nothing.
-    act(&l, &setup, ids::OPEN_LOG, CLICK, "");
+    click(&l, ids::OPEN_LOG);
     assert!(wait_until(WAIT, || std::fs::read_to_string(setup.data.join("desk-handed.txt")).unwrap_or_default().contains("open\t")));
-    // The notices box is the page's first control.
     let m = query(&l, &setup, "the version", |m| form(m, ids::VERSION).starts_with("版本 "));
     assert_eq!(form(&m, ids::VERSION + 1), "许可证：MIT OR Apache-2.0");
     close_settings(&l);
@@ -268,6 +468,7 @@ fn k426_diagnostics_hold_no_user_data() {
 #[test]
 fn verbose_log_off_writes_no_trace_line() {
     let _one = serial();
+    let _desk = Desk::new();
     let setup = Setup::new("pr9-verbose");
     // The trace follows the switch, as in a normal build.
     std::fs::write(setup.data.join("test-verbose-rule.txt"), "").unwrap();
@@ -275,13 +476,23 @@ fn verbose_log_off_writes_no_trace_line() {
     l.summon();
     press(VK_ESCAPE);
     assert!(wait_until(WAIT, || !l.shown()), "hidden");
-    assert!(!l.log_text().contains("hotkey: "), "no trace line with 详细日志 off:\n{}", l.log_text());
     open_page(&l, &setup, "数据");
     query(&l, &setup, "off", |m| form(m, ids::VERBOSE) == "off");
-    act(&l, &setup, ids::VERBOSE, CLICK, "");
+    click(&l, ids::VERBOSE);
     query(&l, &setup, "on", |m| form(m, ids::VERBOSE) == "on");
-    let prefs = std::fs::read_to_string(setup.data.join(Group::Preferences.file())).unwrap();
-    assert!(prefs.contains("\"verbose_log\": true") || prefs.contains("\"verbose_log\":true"), "{prefs}");
+    // The switch's own line is written after the summons above: what precedes it holds no trace line.
+    let text = wait_log(&l, "the switch's line", |t| t.contains("log: 详细日志 on"));
+    let before = &text[..text.find("log: 详细日志 on").unwrap()];
+    assert!(!before.contains("hotkey: "), "no trace line with 详细日志 off:\n{before}");
+    let mut prefs = None;
+    assert!(wait_until(WAIT, || {
+        let text = std::fs::read_to_string(setup.data.join(Group::Preferences.file())).unwrap_or_default();
+        prefs = match decode(Group::Preferences, &text) {
+            Ok(Value::Preferences(p)) => Some(p),
+            _ => None,
+        };
+        prefs.as_ref().is_some_and(|p| p.verbose_log)
+    }), "详细日志 saved: {prefs:?}");
     close_settings(&l);
     l.summon();
     wait_log(&l, "a trace line once on", |t| t.contains("hotkey: "));
@@ -292,62 +503,42 @@ fn verbose_log_off_writes_no_trace_line() {
 #[test]
 fn the_other_confirms_default_to_cancel() {
     let _one = serial();
+    let _desk = Desk::new();
     let setup = Setup::new("pr9-confirms");
     let l = setup.start_test_build();
     open_page(&l, &setup, "动作");
-    act(&l, &setup, ids::ENGINE_NAME, TYPE, "Example");
-    act(&l, &setup, ids::ENGINE_TEMPLATE, TYPE, "https://example.com/?q={q}");
-    act(&l, &setup, ids::ADD, CLICK, "");
+    typed(&l, &setup, ids::ENGINE_NAME, TYPE, "Example");
+    typed(&l, &setup, ids::ENGINE_TEMPLATE, TYPE, "https://example.com/?q={q}");
+    click(&l, ids::ADD);
     let m = query(&l, &setup, "four rows", |m| form(m, ids::ENGINES).ends_with("\t4"));
     let rows = form(&m, ids::ENGINES).to_string();
-    act(&l, &setup, ids::DEFAULTS, CLICK, "");
+    click(&l, ids::DEFAULTS);
     wait_dialog(&l, "恢复默认搜索引擎");
     press(VK_RETURN);
     wait_closed(&l, "Enter on 恢复默认搜索引擎");
     query(&l, &setup, "still four", |m| form(m, ids::ENGINES) == rows);
 
     show_page(&l, &setup, "数据");
-    let log_before = std::fs::metadata(setup.data.join("launcher.log")).map(|m| m.len()).unwrap_or(0);
-    act(&l, &setup, ids::CLEAR_LOG, CLICK, "");
+    click(&l, ids::CLEAR_LOG);
     wait_dialog(&l, "清空日志");
     press(VK_RETURN);
     wait_closed(&l, "Enter on 清空日志");
-    wait_log(&l, "cancelled", |t| t.contains("confirm 「清空日志」 cancelled"));
-    assert!(std::fs::metadata(setup.data.join("launcher.log")).map(|m| m.len()).unwrap_or(0) >= log_before, "the log was kept");
-    act(&l, &setup, ids::CLEAR_LOG, CLICK, "");
+    // The cancel's own line lands after the start's: both there, so nothing was cleared.
+    let text = wait_log(&l, "cancelled", |t| t.contains("confirm 「清空日志」 cancelled"));
+    assert!(text.contains("confirm 「恢复默认搜索引擎」 cancelled"), "the log was kept:\n{text}");
+    click(&l, ids::CLEAR_LOG);
     wait_dialog(&l, "清空日志");
     press(VK_TAB);
     press(VK_RETURN);
     wait_closed(&l, "Tab, Enter on 清空日志");
     query(&l, &setup, "cleared", |m| form(m, ids::DATA_LINE) == "已清空日志。");
-    assert!(!l.log_text().contains("confirm 「清空日志」 cancelled"), "the earlier lines went");
+    let text = wait_log(&l, "the clear's own line", |t| t.contains("settings: the log was cleared"));
+    assert!(!text.contains("confirm 「清空日志」 cancelled"), "the earlier lines went:\n{text}");
     close_settings(&l);
 }
 
-/// The prompt of this launcher in front, once there is one.
-fn front_prompt(l: &Launcher) -> HWND {
-    let mut h = HWND::default();
-    assert!(
-        wait_until(WAIT, || {
-            h = foreground();
-            pid_of(h) == l.pid() && class_of(h) == ft_launcher_win::dialogs::PROMPT_CLASS
-        }),
-        "a prompt of this launcher in front\n{}",
-        desk_report()
-    );
-    h
-}
-
-fn window_text(h: HWND) -> String {
-    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
-    let mut buf = [0u16; 256];
-    // SAFETY: the buffer outlives the call, which writes at most its length.
-    let n = unsafe { GetWindowTextW(h, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
-/// The children of `dialog` of window class `class`, in z order, each with its text and its rectangle in the
-/// dialog's client coordinates.
+/// The children of `dialog` of window class `class`, in z order, each with its text (`WM_GETTEXT`) and its rectangle
+/// in the dialog's client coordinates.
 fn children(dialog: HWND, class: &str) -> Vec<(String, ft_launcher_win::windows::Win32::Foundation::RECT)> {
     use ft_launcher_win::windows::core::HSTRING;
     use ft_launcher_win::windows::Win32::Foundation::{POINT, RECT};
@@ -371,20 +562,22 @@ fn children(dialog: HWND, class: &str) -> Vec<(String, ft_launcher_win::windows:
             let _ = ScreenToClient(dialog, &mut b);
             r = RECT { left: a.x, top: a.y, right: b.x, bottom: b.y };
         }
-        out.push((window_text(next), r));
+        out.push((text_of(next), r));
         after = next;
     }
 }
 
 /// 02's clear dialog after PR 9 gave it a shared body: the same title, texts, check box, size (400 by 156 DIP) and
 /// places as on main; only D1's default changed (Enter on the check box cancels). Its dark style is
-/// `appearance_captures_are_saved`'s capture, unchanged.
+/// `appearance_captures_are_saved`'s capture, unchanged. The test cannot set a fractional scale; the check box's 48
+/// DIP is scaled on its own, as on main, at any scale.
 #[test]
 fn the_clear_dialog_keeps_its_layout() {
     use ft_launcher_win::windows::Win32::Foundation::RECT;
     use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
     use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let _one = serial();
+    let _desk = Desk::new();
     let setup = Setup::new("pr9-clear-layout");
     std::fs::write(setup.data.join("test-clip-seed.txt"), "2").unwrap();
     let l = setup.start_test_build();
@@ -398,19 +591,17 @@ fn the_clear_dialog_keeps_its_layout() {
     // SAFETY: as above.
     unsafe { GetWindowRect(prompt, &mut r) }.expect("the dialog's rectangle");
     assert_eq!((r.right - r.left, r.bottom - r.top), (px(400), px(156)), "the size on main");
-    assert_eq!(window_text(prompt), "清空剪贴板历史");
+    assert_eq!(text_of(prompt), "清空剪贴板历史");
     let labels = children(prompt, "Static");
     assert_eq!(labels.len(), 1, "{labels:?}");
     assert_eq!(labels[0].0, "清空全部历史项？置顶的条目默认保留。");
-    let w = px(400) - 2;
     let near = |a: RECT, b: (i32, i32, i32, i32)| (a.left - b.0).abs() <= 1 && (a.top - b.1).abs() <= 1 && (a.right - a.left - b.2).abs() <= 1 && (a.bottom - a.top - b.3).abs() <= 1;
     assert!(near(labels[0].1, (px(12), px(12), px(400) - px(24), px(28))), "the label's place: {:?}", labels[0].1);
     let buttons = children(prompt, "Button");
     let names: Vec<&str> = buttons.iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(names, ["同时移除置顶项", "清空", "取消"], "the controls in tab order");
     assert!(near(buttons[0].1, (px(12), px(48), px(400) - px(24), px(28))), "the check box's place: {:?}", buttons[0].1);
-    let h = px(156) - 2;
-    assert!(near(buttons[1].1, (px(400) - px(196), px(156) - px(52), px(88), px(32))), "清空's place: {:?} ({w}, {h})", buttons[1].1);
+    assert!(near(buttons[1].1, (px(400) - px(196), px(156) - px(52), px(88), px(32))), "清空's place: {:?}", buttons[1].1);
     assert!(near(buttons[2].1, (px(400) - px(100), px(156) - px(52), px(88), px(32))), "取消's place: {:?}", buttons[2].1);
     // D1: Enter on the focused check box cancels, and the history stays.
     press(VK_RETURN);
@@ -421,9 +612,8 @@ fn the_clear_dialog_keeps_its_layout() {
     // The 数据 page opens the same dialog; Space ticks 同时移除置顶项, Tab reaches 清空.
     open_page(&l, &setup, "数据");
     query(&l, &setup, "two items", |m| form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 2 条"));
-    act(&l, &setup, ids::CLEAR_CLIPBOARD, CLICK, "");
-    wait_dialog(&l, "清空剪贴板历史");
-    let prompt = front_prompt(&l);
+    click(&l, ids::CLEAR_CLIPBOARD);
+    let prompt = wait_dialog(&l, "清空剪贴板历史");
     let names: Vec<String> = children(prompt, "Button").into_iter().map(|(t, _)| t).collect();
     assert_eq!(names, ["同时移除置顶项", "清空", "取消"]);
     press(ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE);
@@ -439,8 +629,7 @@ fn the_clear_dialog_keeps_its_layout() {
 /// days to keep, inside the hold's 3650). The reset brings 02's default history hotkey, Alt+Shift+V, so the test
 /// holds it first, as K-429 does, and the launcher registers nothing on the desktop for it.
 fn start_reset(setup: &Setup) -> (Launcher, HeldChord) {
-    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_ALT, MOD_SHIFT};
-    let held = hold_chord(HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0), 0x56);
+    let held = hold_default_chord();
     setup.write_settings();
     std::fs::write(setup.data.join("clipboard.json"), "这不是设置 {").unwrap();
     std::fs::write(setup.data.join("test-clip-seed.txt"), "5,400").unwrap();
@@ -449,51 +638,71 @@ fn start_reset(setup: &Setup) -> (Launcher, HeldChord) {
     (l, held)
 }
 
-fn items(l: &Launcher, setup: &Setup, n: u32, what: &str) {
-    show_page(l, setup, "数据");
-    query(l, setup, what, |m| form(m, ids::CLIPBOARD).starts_with(&format!("剪贴板历史：共 {n} 条")));
-    show_page(l, setup, "剪贴板历史");
+/// 02's default history hotkey, Alt+Shift+V, held by the test: a reset or a missing clipboard.json brings it.
+fn hold_default_chord() -> HeldChord {
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_ALT, MOD_SHIFT};
+    hold_chord(HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0), 0x56)
+}
+
+/// The same data folder again, as the test left it.
+fn restart(l: Launcher, setup: &Setup) -> Launcher {
+    l.quit();
+    let l = setup.start_as_written();
+    assert_eq!(l.state().build.as_deref(), Some("desktop-tests"), "not a desktop-tests build: no input is sent");
+    l
+}
+
+/// Starts a launcher on 保留天数 1000 with five items 400 days old: nothing is held and nothing goes.
+fn start_kept(setup: &Setup) -> Launcher {
+    setup.write_settings();
+    let c = clip_file(setup, "the written settings", |_| true);
+    write_clip(setup, &with_days(&c, 1000));
+    std::fs::write(setup.data.join("test-clip-seed.txt"), "5,400").unwrap();
+    let l = setup.start_as_written();
+    assert_eq!(l.state().build.as_deref(), Some("desktop-tests"), "not a desktop-tests build: no input is sent");
+    l
 }
 
 /// The hold after a reset: nothing goes at the start; 按当前设置整理历史 cancelled changes nothing and keeps the hold;
-/// a 记录 edit is saved and keeps the hold; the trim confirmed removes what the defaults remove and ends the hold.
+/// a 记录 edit is saved and keeps the hold; the trim confirmed removes what the defaults remove, ends the hold and
+/// removes the hold file.
 #[test]
 fn a_reset_holds_history_until_the_trim_is_confirmed() {
     let _one = serial();
+    let _desk = Desk::new();
     let setup = Setup::new("pr9-hold");
     let (l, _held) = start_reset(&setup);
     l.wait_notice("the reset notice", "设置无法读取");
+    hold_file(&setup, true, "the reset is held");
     open_page(&l, &setup, "数据");
     items(&l, &setup, 5, "five items kept at the start");
     let m = query(&l, &setup, "the hold line", |m| form(m, ids::HELD) != "hidden" && !form(m, ids::HELD).is_empty());
     assert_eq!(form(&m, ids::CLIP_FIELD), "2000", "the page shows the defaults");
 
-    act(&l, &setup, ids::TIDY, CLICK, "");
+    click(&l, ids::TIDY);
     wait_dialog(&l, "移除剪贴板历史");
     wait_log(&l, "the dry run counted five", |t| t.contains("would remove 5 items"));
     press(VK_RETURN);
     wait_closed(&l, "Enter");
     items(&l, &setup, 5, "cancelled: five items");
-    query(&l, &setup, "cancelled: the hold stays", |m| form(m, ids::HELD) != "hidden");
+    held_shown(&l, &setup, true, "cancelled: the hold stays");
 
-    act(&l, &setup, ids::RECORD, CLICK, "");
+    click(&l, ids::RECORD);
     query(&l, &setup, "记录 off", |m| form(m, ids::RECORD) == "off" && form(m, ids::HELD) != "hidden");
-    match clip_file(&setup) {
-        Value::Clipboard(c) => assert!(!c.record, "记录 saved"),
-        other => panic!("{other:?}"),
-    }
+    clip_file(&setup, "记录 saved", |c| !record(c));
     items(&l, &setup, 5, "a 记录 edit keeps the hold: five items");
-    act(&l, &setup, ids::RECORD, CLICK, "");
+    click(&l, ids::RECORD);
     query(&l, &setup, "记录 on", |m| form(m, ids::RECORD) == "on");
 
-    act(&l, &setup, ids::TIDY, CLICK, "");
+    click(&l, ids::TIDY);
     wait_dialog(&l, "移除剪贴板历史");
     press(VK_TAB);
     press(VK_RETURN);
     wait_closed(&l, "Tab, Enter");
-    query(&l, &setup, "the hold ended", |m| form(m, ids::HELD) == "hidden");
+    held_shown(&l, &setup, false, "the hold ended");
+    hold_file(&setup, false, "the hold file goes when the trim is confirmed");
     items(&l, &setup, 0, "the trim removed the five");
-    assert_eq!(max_items(&setup), 2000, "the limits are the defaults");
+    clip_file(&setup, "the limits are the defaults", |c| max_items(c) == 2000 && days(c) == 90);
     close_settings(&l);
 }
 
@@ -502,25 +711,187 @@ fn a_reset_holds_history_until_the_trim_is_confirmed() {
 #[test]
 fn setting_a_held_limit_ends_the_hold() {
     let _one = serial();
+    let _desk = Desk::new();
     let setup = Setup::new("pr9-hold-edit");
     let (l, _held) = start_reset(&setup);
     l.wait_notice("the reset notice", "设置无法读取");
     open_page(&l, &setup, "数据");
     items(&l, &setup, 5, "five items kept at the start");
-    let retention = ids::CLIP_FIELD + 3;
-    act(&l, &setup, retention, TYPE_AND_COMMIT, "3650");
-    query(&l, &setup, "saved, the hold ended", |m| form(m, retention) == "3650" && form(m, ids::HELD) == "hidden");
-    match clip_file(&setup) {
-        Value::Clipboard(c) => assert_eq!(ClipField::RetentionDays.value(&c), 3650),
-        other => panic!("{other:?}"),
-    }
+    typed(&l, &setup, RETENTION, TYPE_AND_COMMIT, "3650");
+    query(&l, &setup, "saved, the hold ended", |m| form(m, RETENTION) == "3650" && form(m, ids::HELD) == "hidden");
+    clip_file(&setup, "3650 saved", |c| days(c) == 3650);
+    hold_file(&setup, false, "nothing left to hold");
     items(&l, &setup, 5, "nothing removed");
-    act(&l, &setup, retention, TYPE_AND_COMMIT, "90");
+    typed(&l, &setup, RETENTION, TYPE_AND_COMMIT, "90");
     wait_dialog(&l, "移除剪贴板历史");
     wait_log(&l, "the dry run counted five", |t| t.contains("would remove 5 items"));
     press(VK_RETURN);
     wait_closed(&l, "Enter");
-    query(&l, &setup, "the value in effect back", |m| form(m, retention) == "3650" && form(m, ids::HELD) == "hidden");
+    query(&l, &setup, "the value in effect back", |m| form(m, RETENTION) == "3650" && form(m, ids::HELD) == "hidden");
     items(&l, &setup, 5, "cancelled: five items");
+    close_settings(&l);
+}
+
+/// H2 across restarts: a cancelled trim, then a quit and a start, still holds and removes nothing; a 记录 save while
+/// held, then a quit and a start, still holds too.
+#[test]
+fn a_hold_survives_a_cancel_a_record_save_and_restarts() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-hold-restart");
+    let (l, held) = start_reset(&setup);
+    open_page(&l, &setup, "剪贴板历史");
+    held_shown(&l, &setup, true, "held at the start");
+    click(&l, ids::TIDY);
+    wait_dialog(&l, "移除剪贴板历史");
+    press(VK_RETURN);
+    wait_closed(&l, "Enter");
+    close_settings(&l);
+
+    let l = restart(l, &setup);
+    hold_file(&setup, true, "still held after the restart");
+    open_page(&l, &setup, "数据");
+    items(&l, &setup, 5, "the restart removed nothing");
+    held_shown(&l, &setup, true, "the hold shows after the restart");
+    click(&l, ids::RECORD);
+    clip_file(&setup, "记录 saved while held", |c| !record(c));
+    close_settings(&l);
+
+    let l = restart(l, &setup);
+    hold_file(&setup, true, "still held after a 记录 save and a restart");
+    open_page(&l, &setup, "数据");
+    items(&l, &setup, 5, "nothing removed after the 记录 save and the restart");
+    held_shown(&l, &setup, true, "the hold shows");
+    close_settings(&l);
+    drop(held);
+}
+
+/// H2 for outside edits: 保留天数 3650 from outside removes nothing and applies; 90 from outside would remove the
+/// five, so it is held and told, nothing goes, and the file keeps 90. Back to 1000 from outside, nothing would go:
+/// the hold ends and its file goes. 90 again, then the trim confirmed: the five go and the hold file goes.
+#[test]
+fn an_outside_edit_to_3650_then_to_90_is_held_and_asked() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-outside");
+    let l = start_kept(&setup);
+    let base = clip_file(&setup, "the start", |c| days(c) == 1000);
+    open_page(&l, &setup, "数据");
+    items(&l, &setup, 5, "five items at the start");
+
+    write_clip(&setup, &with_days(&base, 3650));
+    query(&l, &setup, "3650 in effect", |m| form(m, RETENTION) == "3650" && form(m, ids::HELD) == "hidden");
+    assert!(!setup.data.join(HOLD_FILE).exists(), "a raise holds nothing");
+
+    write_clip(&setup, &with_days(&base, 90));
+    held_shown(&l, &setup, true, "90 from outside is held");
+    query(&l, &setup, "the page shows the stored 90", |m| form(m, RETENTION) == "90");
+    l.wait_notice("the person is told", "暂未生效");
+    hold_file(&setup, true, "the hold is kept");
+    items(&l, &setup, 5, "nothing removed");
+    clip_file(&setup, "the file keeps its value", |c| days(c) == 90);
+
+    write_clip(&setup, &with_days(&base, 1000));
+    held_shown(&l, &setup, false, "back to 1000: nothing would go");
+    hold_file(&setup, false, "the hold file goes when the limits go back");
+    items(&l, &setup, 5, "still five");
+
+    write_clip(&setup, &with_days(&base, 90));
+    held_shown(&l, &setup, true, "90 again is held");
+    click(&l, ids::TIDY);
+    wait_dialog(&l, "移除剪贴板历史");
+    wait_log(&l, "the question names five", |t| t.matches("would remove 5 items").count() >= 1);
+    press(VK_TAB);
+    press(VK_RETURN);
+    wait_closed(&l, "Tab, Enter");
+    held_shown(&l, &setup, false, "the trim ended the hold");
+    hold_file(&setup, false, "the hold file goes when the trim is confirmed");
+    items(&l, &setup, 0, "the five went once confirmed");
+    close_settings(&l);
+}
+
+/// H4: an outside edit that arrives while the question is open wins; the confirmed edit made on the older values is
+/// declined and nothing goes.
+#[test]
+fn an_edit_arriving_while_the_question_is_open_is_declined() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-during");
+    let l = start_kept(&setup);
+    let base = clip_file(&setup, "the start", |c| days(c) == 1000);
+    open_page(&l, &setup, "数据");
+    items(&l, &setup, 5, "five items at the start");
+    typed(&l, &setup, RETENTION, TYPE_AND_COMMIT, "90");
+    wait_dialog(&l, "移除剪贴板历史");
+    write_clip(&setup, &with_days(&base, 3650));
+    // The watcher took the file in while the question is open: the page, behind it, shows the outside value.
+    query(&l, &setup, "the outside edit taken in under the question", |m| form(m, RETENTION) == "3650");
+    assert_eq!(l.state().dialog.as_deref(), Some("移除剪贴板历史"), "the question is still open");
+    press(VK_TAB);
+    press(VK_RETURN);
+    wait_closed(&l, "Tab, Enter");
+    query(&l, &setup, "declined: the outside value shows", |m| form(m, RETENTION) == "3650" && form(m, RETENTION + 1) == "设置已被文件更改，请重试。");
+    clip_file(&setup, "the outside value stands", |c| days(c) == 3650);
+    items(&l, &setup, 5, "nothing removed");
+    close_settings(&l);
+}
+
+/// The hold ends when its count falls to zero: the history cleared from 数据, the hold file goes.
+#[test]
+fn the_hold_ends_when_nothing_is_left_to_remove() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-hold-zero");
+    let (l, _held) = start_reset(&setup);
+    hold_file(&setup, true, "held at the start");
+    open_page(&l, &setup, "数据");
+    query(&l, &setup, "five items", |m| form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 5 条"));
+    click(&l, ids::CLEAR_CLIPBOARD);
+    wait_dialog(&l, "清空剪贴板历史");
+    press(VK_TAB);
+    press(VK_RETURN);
+    wait_closed(&l, "Tab, Enter");
+    query(&l, &setup, "cleared", |m| form(m, ids::CLIPBOARD).starts_with("剪贴板历史：共 0 条"));
+    hold_file(&setup, false, "the hold file goes when the pending count falls to zero");
+    show_page(&l, &setup, "剪贴板历史");
+    held_shown(&l, &setup, false, "no hold shows");
+    close_settings(&l);
+}
+
+/// H3: with no engine, lowering a limit is refused and nothing is saved; raising one is saved.
+#[test]
+fn with_no_engine_a_lowering_is_refused() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let mut setup = Setup::new("pr9-no-engine");
+    setup.engine_fail = true;
+    let l = setup.start_test_build();
+    let before = max_items(&clip_file(&setup, "the start", |_| true));
+    open_page(&l, &setup, "剪贴板历史");
+    typed(&l, &setup, ids::CLIP_FIELD, TYPE_AND_COMMIT, "3");
+    query(&l, &setup, "refused", |m| form(m, ids::CLIP_FIELD + 1) == "剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。" && form(m, ids::CLIP_FIELD) == before.to_string());
+    clip_file(&setup, "nothing saved", |c| max_items(c) == before);
+    typed(&l, &setup, ids::CLIP_FIELD, TYPE_AND_COMMIT, "3000");
+    query(&l, &setup, "a raise is taken", |m| form(m, ids::CLIP_FIELD) == "3000" && form(m, ids::CLIP_FIELD + 1).is_empty());
+    clip_file(&setup, "3000 saved", |c| max_items(c) == 3000);
+    close_settings(&l);
+}
+
+/// A hold file that cannot be used never lowers anything: the start holds at the range maxima and the five items
+/// 400 days old stay under the stored 90 days.
+#[test]
+fn a_damaged_hold_file_never_lowers_the_limits() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-hold-damaged");
+    setup.write_settings();
+    std::fs::write(setup.data.join(HOLD_FILE), "{damaged").unwrap();
+    std::fs::write(setup.data.join("test-clip-seed.txt"), "5,400").unwrap();
+    let l = setup.start_as_written();
+    assert_eq!(l.state().build.as_deref(), Some("desktop-tests"), "not a desktop-tests build: no input is sent");
+    open_page(&l, &setup, "数据");
+    items(&l, &setup, 5, "five items kept");
+    held_shown(&l, &setup, true, "held");
+    clip_file(&setup, "the stored 90 days", |c| days(c) == 90);
     close_settings(&l);
 }
