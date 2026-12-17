@@ -325,8 +325,12 @@ pub fn draw_row(d: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, palette: &crat
         };
         let (mw, kw) = (width(&mut main_w), width(&mut marks_w));
         let (main_right, marks_left) = fit_row(mw, kw, r.right - r.left);
-        let mut mr = RECT { right: r.left + main_right, ..r };
-        DrawTextW(d.hDC, &mut main_w, &mut mr, flags | DT_END_ELLIPSIS);
+        // An empty text is never handed to DrawTextW: an empty slice is a dangling pointer with a count of 0 (the
+        // focus frame of an empty list, an item past the rows).
+        if !main_w.is_empty() {
+            let mut mr = RECT { right: r.left + main_right, ..r };
+            DrawTextW(d.hDC, &mut main_w, &mut mr, flags | DT_END_ELLIPSIS);
+        }
         if !marks_w.is_empty() {
             let mut kr = RECT { left: r.left + marks_left, ..r };
             DrawTextW(d.hDC, &mut marks_w, &mut kr, flags);
