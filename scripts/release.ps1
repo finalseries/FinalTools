@@ -67,9 +67,12 @@ function Find-Iscc {
 }
 
 function Assert-VersionResource([string]$file, [string]$version) {
+  # Inno Setup pads its version strings with spaces; the launcher's are exact.
   $info = (Get-Item $file).VersionInfo
-  if ($info.ProductVersion -ne $version -or $info.FileVersion -ne $version) {
-    throw "$file carries version '$($info.FileVersion)' / '$($info.ProductVersion)', expected '$version'"
+  $fileVersion = "$($info.FileVersion)".Trim()
+  $productVersion = "$($info.ProductVersion)".Trim()
+  if ($productVersion -ne $version -or $fileVersion -ne $version) {
+    throw "$file carries version '$fileVersion' / '$productVersion', expected '$version'"
   }
 }
 
