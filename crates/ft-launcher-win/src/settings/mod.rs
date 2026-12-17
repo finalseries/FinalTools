@@ -252,7 +252,7 @@ fn window() -> Option<HWND> {
     slot().map(|w| w.hwnd)
 }
 
-/// Installs the 免打扰 page's hooks; from then on the window lists 免打扰, last, after 指令 (decisions.md, page
+/// Installs the 免打扰 page's hooks; from then on the window lists 免打扰, fifth, after 快捷键 (decisions.md, page
 /// order). Called once, before the message loop.
 pub fn install_quiet(hooks: QuietHooks) {
     QUIET.with(|q| q.set(Some(hooks)));
