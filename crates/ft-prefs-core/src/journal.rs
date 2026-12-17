@@ -381,7 +381,8 @@ pub enum Startup {
 pub enum Recovered {
     /// No manifest.
     Nothing,
-    /// A committed run is finished: these files hold its texts.
+    /// A committed run is finished: these files hold its texts, and `kept` names every original it moved to its keep
+    /// name, in this start or in an interrupted one before it.
     Finished { files: Vec<String>, kept: Vec<(String, String)>, startup: Startup },
     /// A manifest this build does not take, left in place (J4): why. The files are left as they are.
     Refused(String),
@@ -399,7 +400,17 @@ pub fn recover(disk: &mut dyn Disk, note: &mut dyn FnMut(String)) -> io::Result<
                 return Ok(Recovered::Refused(why));
             }
             Ok(m) => {
-                let kept = roll(disk, &m.files)?;
+                let rolled = roll(disk, &m.files)?;
+                // The keeps told: those this pass made, and those an earlier, interrupted pass of the same manifest
+                // made before it stopped (a run starts only when no keep name exists, so one there now is the
+                // journal's). One per file, in the manifest's order; a probe that fails leaves the manifest (J2).
+                let mut kept = Vec::new();
+                for f in &m.files {
+                    let Some(k) = &f.keep else { continue };
+                    if rolled.iter().any(|(name, _)| *name == f.name) || disk.exists(k)? {
+                        kept.push((f.name.clone(), k.clone()));
+                    }
+                }
                 let startup = m.autostart.map_or(Startup::Untouched, |i| Startup::NotApplied(i.on));
                 if startup == Startup::Untouched {
                     if let Err(e) = disk.remove(MANIFEST) {
@@ -713,17 +724,19 @@ pub(crate) mod tests {
         v
     }
 
-    /// The startup entry, and the warnings that it was not applied, or may not have been.
+    /// The startup entry, and the warnings that it was not applied, or may not have been; and the keep names the
+    /// last start's recovery reported, as a mask over [`KEEPS`].
     #[derive(Clone, Copy, Debug)]
     struct Entry0 {
         state: bool,
         warnings: usize,
+        kept_told: u8,
     }
 
     impl Entry0 {
         /// The entry before the run: the opposite of what the run sets.
         fn new(case: Case) -> Entry0 {
-            Entry0 { state: !case.autostart.is_some_and(|i| i.on), warnings: 0 }
+            Entry0 { state: !case.autostart.is_some_and(|i| i.on), warnings: 0, kept_told: 0 }
         }
 
         /// The write, then its confirmation (the read back), each a step in `power`, the disk's power: a stop or a
@@ -763,9 +776,17 @@ pub(crate) mod tests {
     /// telling.
     fn start_as(disk: &mut MemDisk, entry: &mut Entry0, mutant: Mutant) -> io::Result<usize> {
         let left = FILES.iter().any(|n| disk.files.contains_key(&tmp(n)));
+        entry.kept_told = 0;
         let r = recover(disk, &mut |_| {})?;
         let power = disk.clone();
         let before = entry.warnings;
+        if let Recovered::Finished { kept, .. } = &r {
+            for (name, keep) in kept {
+                let i = KEEPS.iter().position(|k| k == keep).unwrap_or_else(|| panic!("J4: {keep} is not a keep name of the run"));
+                assert!(keep.starts_with(name.as_str()) && entry.kept_told & (1 << i) == 0, "one per file: {kept:?}");
+                entry.kept_told |= 1 << i;
+            }
+        }
         match r {
             Recovered::Finished { startup: Startup::NotApplied(on), .. } => {
                 let wrong = match mutant {
@@ -789,11 +810,15 @@ pub(crate) mod tests {
     }
 
     /// A start on a working disk. It places exactly one warning when a manifest of a run with a startup entry is there
-    /// (whatever that run did: a start never knows), and none otherwise; and it leaves no manifest.
+    /// (whatever that run did: a start never knows), and none otherwise; it reports every keep of the run when a
+    /// manifest is there, whichever start moved the file (review 4), and none otherwise; and it leaves no manifest.
     fn restart(disk: &mut MemDisk, entry: &mut Entry0, case: Case, what: &str) {
-        let expected = usize::from(case.autostart.is_some() && disk.files.contains_key(MANIFEST));
+        let manifest = disk.files.contains_key(MANIFEST);
+        let expected = usize::from(case.autostart.is_some() && manifest);
         let warned = start(disk, entry).expect("a start on a working disk");
         assert_eq!(warned, expected, "J5c ({case:?}, {what}): warnings at this start");
+        let all_keeps = (1u8 << case.keeps) - 1;
+        assert_eq!(entry.kept_told, if manifest { all_keeps } else { 0 }, "({case:?}, {what}): the keeps this start reports");
         assert!(!disk.files.contains_key(MANIFEST), "({case:?}, {what}): a working start leaves no manifest");
     }
 
@@ -865,8 +890,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// J1, J5c: the start itself stopped after each of its steps, then started again: the committed outcome, and the
-    /// entry follows J5.
+    /// J1, J5c: the start itself stopped after each of its steps through its completion (bounded by a working start
+    /// of the same folder, review 4), then started again: the committed outcome, the keeps reported, and the entry
+    /// follows J5.
     #[test]
     fn j1_recovery_stopped_after_each_step() {
         for case in cases() {
@@ -874,7 +900,9 @@ pub(crate) mod tests {
                 let mut disk = MemDisk::new(case.before(), Fault::Cut { after, tear: true });
                 let mut entry = Entry0::new(case);
                 let _ = run_case(&mut disk, case, &mut entry);
-                for again in 1..12 {
+                let mut probe = MemDisk::working(disk.files.clone());
+                let _ = start(&mut probe, &mut entry.clone());
+                for again in 1..=probe.taken.get() + 1 {
                     let mut entry = entry;
                     let mut second = MemDisk::new(disk.files.clone(), Fault::Cut { after: again, tear: false });
                     let _ = start(&mut second, &mut entry);

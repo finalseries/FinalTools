@@ -195,6 +195,9 @@ struct Files {
     /// The files the journal finished at start moved to their keep names, as `(holder, keep name)`: the start notice
     /// says so, once.
     kept_at_start: Vec<(Holder, String)>,
+    /// The journal is [`Journal::Pending`] because its manifest is not of this build's form: left byte for byte, so
+    /// nothing says a later start finishes it (review 4, G3).
+    manifest_refused: bool,
 }
 
 impl Files {
@@ -207,6 +210,7 @@ impl Files {
             journal: Journal::Unchecked,
             startup_untold: None,
             kept_at_start: Vec::new(),
+            manifest_refused: false,
         }
     }
 
@@ -596,6 +600,7 @@ fn ensure(dir: &Path, f: &mut Files, shared: &Shared) -> Journal {
             // is loaded or saved over the files it may name.
             log(&format!("import journal: a manifest that is not of this build's form is in the data folder ({why}); left as it is, nothing is loaded or saved in this run"));
             freeze(shared);
+            f.manifest_refused = true;
             Journal::Pending
         }
         Ok(Recovered::Finished { files, kept, startup }) => {
@@ -649,7 +654,8 @@ fn keep_name(dir: &Path, name: &str) -> String {
 fn replace(dir: &Path, files_lock: &Mutex<Files>, shared: &Shared, r: Replacement<'_>, set_autostart: &mut dyn FnMut(Intent) -> bool) -> Result<Committed, ReplaceError> {
     let mut f = lock(files_lock);
     if ensure(dir, &mut f, shared) == Journal::Pending {
-        return Err(ReplaceError::Pending);
+        // A refused manifest stays as it is: the operation names it rather than promising a later start.
+        return Err(if f.manifest_refused { ReplaceError::InTheWay(journal::MANIFEST.to_string()) } else { ReplaceError::Pending });
     }
     // A new run starts only when no journal is there. One that is there now has its files in place (it would have
     // frozen the store otherwise) and was not closed: what became of its startup entry is told first.
@@ -847,20 +853,21 @@ fn cutoff(files: &Mutex<Files>) -> Start {
         let _ = (l.settings.take(), l.clip.take(), l.actions.take(), l.prefs.take());
     }
     let mut report = Vec::new();
+    let pending = if f.manifest_refused { Report::ImportRefused } else { Report::ImportPending };
     for (g, gf) in Group::ALL.iter().zip(&f.groups) {
         let r = match &gf.startup {
             Startup::Loaded | Startup::Missing => None,
             Startup::Kept(name) => Some(Report::Defaults(name.clone())),
             Startup::InPlace => Some(Report::Defaults(g.file().to_string())),
             Startup::Recovered(name) => Some(Report::Recovered(name.clone())),
-            Startup::Pending => Some(Report::ImportPending),
+            Startup::Pending => Some(pending.clone()),
         };
         report.extend(r.map(|r| (Holder::Group(*g), r)));
     }
     match &f.user {
         Startup::Kept(name) => report.push((Holder::UserData, Report::Defaults(name.clone()))),
         Startup::InPlace => report.push((Holder::UserData, Report::Defaults(USER_DATA_FILE.to_string()))),
-        Startup::Pending => report.push((Holder::UserData, Report::ImportPending)),
+        Startup::Pending => report.push((Holder::UserData, pending.clone())),
         _ => {}
     }
     if let Some(on) = f.startup_untold {
@@ -3054,8 +3061,39 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// Review 4, G2: a start that stopped, or failed once, after it moved a file to its keep name and before or
+        /// after it installed the temporary file: the next start finishes the journal and still names the kept file in
+        /// its notice, once, and the disk holds the new file and the old one under its keep name.
+        #[test]
+        fn a_keep_made_by_an_interrupted_start_is_still_named() {
+            for replaced in [false, true] {
+                let dir = start_folder(if replaced { "keep-then-replaced" } else { "keep-then-stop" });
+                let keep = journal::keep_name_for("clipboard.json", 7, 0);
+                let new = Value::Clipboard(ClipSettings { max_items: 30, ..ClipSettings::default() }).encode();
+                // The original is already under its keep name; the temporary file is still there or already installed.
+                std::fs::remove_file(dir.join("clipboard.json")).ok();
+                std::fs::write(dir.join(&keep), "{ unusable").unwrap();
+                std::fs::write(dir.join(if replaced { "clipboard.json".to_string() } else { journal::tmp("clipboard.json") }), &new).unwrap();
+                std::fs::write(dir.join(journal::MANIFEST), format!(r#"{{"v":1,"files":[{{"name":"clipboard.json","keep":"{keep}"}}],"autostart":null}}"#)).unwrap();
+                let store = Store::open(&dir).unwrap();
+                load_all(&store);
+                assert_eq!(store.load_clip_settings().max_items, 30, "replaced {replaced}");
+                let start = store.cutoff();
+                assert_eq!(start.report, vec![(Holder::Group(Group::Clipboard), Report::KeptByImport(keep.clone()))], "replaced {replaced}");
+                let text = ft_prefs_core::notice::report_notice(&start.report).unwrap();
+                assert!(text.contains(&keep) && text.contains("剪贴板历史"), "{text}");
+                assert!(store.cutoff().report.is_empty(), "taken once");
+                assert_eq!(std::fs::read_to_string(dir.join(&keep)).unwrap(), "{ unusable");
+                assert_eq!(std::fs::read_to_string(dir.join("clipboard.json")).unwrap(), new);
+                assert!(!dir.join(journal::tmp("clipboard.json")).exists() && !dir.join(journal::MANIFEST).exists());
+                drop(store);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
         /// J2, J4: a manifest not of this build's form (review 3's record, a file without its `keep`) is left byte for
-        /// byte, with the temporary file it would install; nothing is loaded or saved in this run.
+        /// byte, with the temporary file it would install; nothing is loaded or saved in this run. The notice names
+        /// `import.pending` and promises no later start (review 4, G3), and an import is refused by that name.
         #[test]
         fn a_refused_manifest_freezes_and_changes_nothing() {
             let dir = start_folder("refused");
@@ -3065,8 +3103,15 @@ mod tests {
             let store = Store::open(&dir).unwrap();
             assert_eq!(store.load_settings(), Settings::default(), "not loaded over what it may name");
             load_all(&store);
-            assert!(store.cutoff().report.iter().any(|(_, r)| *r == Report::ImportPending));
+            let start = store.cutoff();
+            assert!(start.report.iter().any(|(_, r)| *r == Report::ImportRefused), "{:?}", start.report);
+            assert!(start.report.iter().all(|(_, r)| *r != Report::ImportPending), "not described as temporary");
+            let text = ft_prefs_core::notice::report_notice(&start.report).unwrap();
+            assert!(text.contains(journal::MANIFEST) && text.contains("默认设置") && text.contains("不保存任何更改"), "{text}");
+            assert!(!text.contains("下次启动时会再完成"), "{text}");
             store.save_settings(&Settings { pinned_limit: 4, ..Settings::default() });
+            let r = store.replace(Replacement { values: new_values(), user: None, autostart: None, expect: Vec::new() }, &mut |_| panic!("not committed"));
+            assert!(matches!(&r, Err(ReplaceError::InTheWay(name)) if name == journal::MANIFEST), "{r:?}");
             assert!(store.flush(Duration::from_secs(5)));
             assert_eq!(listing(&dir), on_disk, "no byte changed");
             drop(store);

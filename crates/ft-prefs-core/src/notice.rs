@@ -19,6 +19,9 @@ pub enum Report {
     Recovered(String),
     /// Not loaded: an import or a restore defaults passed its commit point and could not be finished yet (J2).
     ImportPending,
+    /// Not loaded: the data folder holds an `import.pending` this build does not take (J4). It is left byte for byte,
+    /// so a later start of the same build finds it the same: unlike [`Report::ImportPending`], nothing is promised.
+    ImportRefused,
     /// The import or restore finished at this start set the startup entry to this state, which a start never applies
     /// (J5c): the person sets it.
     StartupNotApplied(bool),
@@ -29,6 +32,9 @@ pub enum Report {
 /// The start notice's sentence for [`Report::ImportPending`], once whatever the holders.
 pub const IMPORT_PENDING: &str =
     "FinalTools：上次的导入或恢复默认设置还没有完成，设置文件暂时无法替换。本次运行使用默认设置，不保存任何更改；下次启动时会再完成。";
+
+/// The start notice's sentence for [`Report::ImportRefused`], once whatever the holders.
+pub const IMPORT_REFUSED: &str = "FinalTools：数据文件夹中的 import.pending 不是本版本能处理的导入记录，已原样保留，设置文件没有被替换。本次运行使用默认设置，不保存任何更改；只要 import.pending 还在，以后启动也会这样。";
 
 /// The start notice's sentence for [`Report::StartupNotApplied`].
 pub fn startup_not_applied(on: bool) -> String {
@@ -63,19 +69,22 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Defaults(name) => Some((h, name.as_str())),
-            Report::Recovered(_) | Report::ImportPending | Report::StartupNotApplied(_) | Report::KeptByImport(_) => None,
+            Report::Recovered(_) | Report::ImportPending | Report::ImportRefused | Report::StartupNotApplied(_) | Report::KeptByImport(_) => None,
         })
         .collect();
     let recovered: Vec<(&Holder, &str)> = found
         .iter()
         .filter_map(|(h, r)| match r {
             Report::Recovered(name) => Some((h, name.as_str())),
-            Report::Defaults(_) | Report::ImportPending | Report::StartupNotApplied(_) | Report::KeptByImport(_) => None,
+            Report::Defaults(_) | Report::ImportPending | Report::ImportRefused | Report::StartupNotApplied(_) | Report::KeptByImport(_) => None,
         })
         .collect();
     let mut parts = Vec::new();
     if found.iter().any(|(_, r)| *r == Report::ImportPending) {
         parts.push(IMPORT_PENDING.to_string());
+    }
+    if found.iter().any(|(_, r)| *r == Report::ImportRefused) {
+        parts.push(IMPORT_REFUSED.to_string());
     }
     if !defaults.is_empty() {
         let groups: Vec<&Holder> = defaults.iter().map(|(h, _)| *h).filter(|h| **h != Holder::UserData).collect();
@@ -332,5 +341,16 @@ mod tests {
         kept.push(kept_notice(U, "userdata.json.unreadable-1", true, true));
         let both = kept.release("", None).unwrap();
         assert!(both.contains("settings.json.unreadable-1") && both.contains("userdata.json.unreadable-1"), "{both}");
+    }
+
+    /// Review 4, G3: a refused manifest is told once whatever the holders, by its file name, with the defaults and no
+    /// saving, and without the pending notice's promise that the next start finishes it.
+    #[test]
+    fn a_refused_manifest_is_told_by_name() {
+        let all: Vec<(Holder, Report)> = [L, C, A, P, U].into_iter().map(|h| (h, Report::ImportRefused)).collect();
+        assert_eq!(report_notice(&all).unwrap(), IMPORT_REFUSED);
+        assert!(IMPORT_REFUSED.contains(crate::journal::MANIFEST) && IMPORT_REFUSED.contains("默认设置") && IMPORT_REFUSED.contains("不保存任何更改"));
+        assert!(!IMPORT_REFUSED.contains("下次启动时会再完成") && IMPORT_PENDING.contains("下次启动时会再完成"));
+        assert!(one_line(IMPORT_REFUSED));
     }
 }

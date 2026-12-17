@@ -617,7 +617,10 @@ overwritten.
   `keep` (a name or `null`, never left out), the startup entry with only `on`, and a staging record complete as the
   writer makes it (the temporary files of a nonempty set of the five files, in their order, then the manifest's). A
   positional array, a member left out or added, or any other form is refused the same way; a refused manifest also
-  freezes the store as J2 says, since it may stand for a committed run. A temporary file is removed only when a staging record names it; one that exists
+  freezes the store as J2 says, since it may stand for a committed run. Because it stays byte for byte, its start
+  notice names `import.pending` and promises nothing about a later start (unlike the pending notice of a run that
+  could not be finished yet), still with the defaults and no saving; an import or restore meanwhile is refused by
+  the same name. A temporary file is removed only when a staging record names it; one that exists
   already makes the run refuse before it creates anything. A staging record that is a strict beginning of one this
   build writes (a stop while it was being created) is removed alone; any other text that is not a whole record is
   refused and left.
@@ -634,7 +637,8 @@ overwritten.
   - The manifest is removed only after the notice that tells what became of the entry is placed, so a stop between
     deciding and telling is told at the next start. A file a start's recovery kept under another name is named in
     the same start notice, taken once, so no later notice (the first drain of the mailboxes) places over the
-    warning. A new import or restore starts only when no journal is there:
+    warning; so is one an earlier, interrupted start of the same journal kept, found by its keep name (a run starts
+    only when no keep name exists), once per file. A new import or restore starts only when no journal is there:
     one whose files are in place is told about first (that attempt changes nothing), and while one is unfinished
     the new operation is refused with the pending notice.
   - An export when the entry cannot be read, or in a build with no startup entry, is refused with its reason.
