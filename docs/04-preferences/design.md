@@ -573,6 +573,9 @@ earlier page's row moves.
   were the only such pair before and are the only such pair in the new list, with the same switch (rows that differ
   only in their switch, turned the other way round elsewhere, would otherwise look like the same row); otherwise the
   draft and its fields are cleared and the page says 搜索引擎列表已在别处更改，无法确定刚才选中的是哪一项，请重新选择。
+  Known limit: a change elsewhere that removes the draft's row and adds one with the same name, template and switch
+  cannot be told from no change to that row, so a later 保存修改 goes onto the new row, which holds exactly what the
+  draft's row held.
 - **Seams.** 打开数据目录, 打开日志文件夹 and 复制诊断信息 open the folder through the shell and copy through 02's
   engine (03's copy path) in a normal build. A desktop-tests build only appends what it was handed to
   `desk-handed.txt`. Clipboard history for the desktop tests is seeded into the store before the engine starts
