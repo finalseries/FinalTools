@@ -5904,8 +5904,8 @@ mod preferences {
 
             /// `TestCommand::Page(PageId::Hotkeys)`.
             const PAGE_HOTKEYS: usize = 6 | (3 << 16);
-            /// `TestCommand::Page(PageId::Quiet)` (PR 6: the fifth page, after 快捷键).
-            const PAGE_QUIET: usize = 6 | (4 << 16);
+            /// `TestCommand::Page(PageId::Quiet)` (PR 6: the sixth page, after 指令).
+            const PAGE_QUIET: usize = 6 | (5 << 16);
             /// `TestCommand::Page(PageId::Appearance)`.
             const PAGE_APPEARANCE: usize = 6 | (2 << 16);
             /// `TestCommand::Page(PageId::General)`.
@@ -8699,7 +8699,7 @@ mod preferences {
                     /// picker and its 新增 recording; the chord recorded is a command hotkey that works.
                     #[test]
                     fn bind_on_the_commands_page_records_a_working_command_hotkey() {
-                        const PAGE_COMMANDS: usize = 6 | (5 << 16);
+                        const PAGE_COMMANDS: usize = 6 | (4 << 16);
                         const SCRIPT: usize = 7;
                         let _one = serial();
                         let _desk = Desk::new();
@@ -9961,8 +9961,8 @@ mod preferences {
             };
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
-            // lands on 指令's 查找, the last page's first control, only once they are handled, so the close comes after
-            // them.
+            // lands on 免打扰's 全屏免打扰, the last page's first control, only once they are handled, so the close comes
+            // after them.
             for _ in 0..6 {
                 press(VK_TAB);
             }
@@ -9971,7 +9971,7 @@ mod preferences {
                 press(VK_DOWN);
             }
             press(VK_TAB);
-            focus_on(&l, &setup, "commands_query");
+            focus_on(&l, &setup, "fullscreen");
             // Printed only: the open window, which the scenario does not bound.
             let (open_report, _) = mem_report(&l, &setup, "2-open");
             keep_report(&run, "2-open", &open_report, &mut unsaved);
@@ -12467,7 +12467,7 @@ mod preferences {
             use super::*;
 
             /// `TestCommand::Page(PageId::Commands)`: its row in `pages_shown()`.
-            const PAGE_COMMANDS: usize = 6 | (5 << 16);
+            const PAGE_COMMANDS: usize = 6 | (4 << 16);
             /// `TestCommand` 7: runs the data folder's `commands-script.txt`.
             const SCRIPT: usize = 7;
 
