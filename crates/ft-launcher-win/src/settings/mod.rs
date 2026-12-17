@@ -12,7 +12,7 @@
 //! `RefCell` borrowed only for pure work.
 
 pub mod appearance;
-pub mod commands;
+pub mod command_hotkeys;
 mod controls;
 pub mod general;
 pub mod hotkeys;
@@ -247,8 +247,8 @@ pub fn install_hotkeys(hooks: HotkeysHooks) {
 }
 
 /// Installs the 快捷键 page's command block hooks (PR 8). Called once, before the message loop.
-pub fn install_commands(hooks: commands::CommandHooks) {
-    commands::install(hooks);
+pub fn install_command_hotkeys(hooks: command_hotkeys::CommandHooks) {
+    command_hotkeys::install(hooks);
 }
 
 /// Whether the 快捷键 page shows now: the app publishes the command rows to it after each event (REQ-419's marks).
@@ -258,9 +258,9 @@ pub fn shows_hotkeys() -> bool {
 
 /// The app's publish of the command rows after any change of one (an edit, a hand edit, a retry, a target that went
 /// or came back): the page shows them, the selected row kept; a field being recorded keeps its prompt.
-pub fn commands_changed(lines: Vec<commands::CommandLine>) {
-    let same = commands::shown_rows_are(&lines);
-    commands::set_shown(lines);
+pub fn command_hotkeys_changed(lines: Vec<command_hotkeys::CommandLine>) {
+    let same = command_hotkeys::shown_rows_are(&lines);
+    command_hotkeys::set_shown(lines);
     if same {
         return;
     }
@@ -437,9 +437,9 @@ fn hotkeys_armed(slot: ft_prefs_core::table::Slot) {
 
 /// A click, Space or Enter on `slot`'s field: it records, or starts the attempt over.
 fn hotkeys_arm(slot: ft_prefs_core::table::Slot) {
-    if slot == ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW) && commands::pending().is_none() {
+    if slot == ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW) && command_hotkeys::pending().is_none() {
         // The field with no row selected and no 新增 waiting: nothing to record for.
-        command_say(commands::text::SELECT_ROW);
+        command_say(command_hotkeys::text::SELECT_ROW);
         return;
     }
     let mut recorder = ft_prefs_core::recorder::Recorder::OFF;
@@ -528,7 +528,7 @@ fn hotkeys_field_part(field: HWND) -> (String, bool) {
     let rec = RECORDING.with(|r| r.get());
     let recording = rec.slot == Some(slot) && rec.recorder.recording();
     if let ft_prefs_core::table::Slot::Command(_) = slot {
-        return (commands::Block::field_part(recording), recording);
+        return (command_hotkeys::Block::field_part(recording), recording);
     }
     let Some(now) = SHOWN_HOTKEYS.with(|s| s.get()).or_else(hotkeys_now) else { return (String::new(), false) };
     let row = now.row(slot);
@@ -586,18 +586,18 @@ fn command_say(text: &str) {
 
 /// A recording of `slot` ended with no result: a 新增 waiting for its hotkey ends with it, and nothing is added.
 fn command_add_ended(slot: ft_prefs_core::table::Slot) {
-    if slot == ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW) && commands::pending().is_some() {
-        commands::set_pending(None);
+    if slot == ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW) && command_hotkeys::pending().is_some() {
+        command_hotkeys::set_pending(None);
         hotkeys_say(slot, None);
         command_say("");
     }
 }
 
 /// A notification of the command block (REQ-417).
-fn command_said(said: commands::CommandSaid) {
-    use commands::{CommandEdit, CommandSaid};
+fn command_said(said: command_hotkeys::CommandSaid) {
+    use command_hotkeys::{CommandEdit, CommandSaid};
     let Some(p) = slot_page_hotkeys() else { return };
-    let Some(hooks) = commands::hooks() else { return };
+    let Some(hooks) = command_hotkeys::hooks() else { return };
     match said {
         CommandSaid::Find => p.cmd.refresh_picks(),
         CommandSaid::Selected => {
@@ -609,15 +609,15 @@ fn command_said(said: commands::CommandSaid) {
             hotkeys_show();
         }
         CommandSaid::Add => {
-            let Some(pick) = p.cmd.picked() else { return command_say(commands::text::SELECT_PICK) };
-            if commands::shown_count() >= ft_prefs_core::prefs::COMMAND_HOTKEY_CAP {
-                return command_say(&commands::text::full());
+            let Some(pick) = p.cmd.picked() else { return command_say(command_hotkeys::text::SELECT_PICK) };
+            if command_hotkeys::shown_count() >= ft_prefs_core::prefs::COMMAND_HOTKEY_CAP {
+                return command_say(&command_hotkeys::text::full());
             }
             cancel_recording("新增");
             let name = pick.name.clone();
-            commands::set_pending(Some(pick));
-            command_say(&commands::text::press_for(&name));
-            let slot = commands::field_slot();
+            command_hotkeys::set_pending(Some(pick));
+            command_say(&command_hotkeys::text::press_for(&name));
+            let slot = command_hotkeys::field_slot();
             hotkeys_arm(slot);
             // SAFETY: focusing our own control: the keys go to the field that records.
             unsafe {
@@ -626,20 +626,20 @@ fn command_said(said: commands::CommandSaid) {
             hotkeys_in_view(slot);
         }
         CommandSaid::Retarget | CommandSaid::Remove => {
-            let Some(b) = commands::selected() else { return command_say(commands::text::SELECT_ROW) };
+            let Some(b) = command_hotkeys::selected() else { return command_say(command_hotkeys::text::SELECT_ROW) };
             let edit = if said == CommandSaid::Remove {
                 CommandEdit::Remove(b)
             } else {
-                let Some(pick) = p.cmd.picked() else { return command_say(commands::text::SELECT_PICK) };
+                let Some(pick) = p.cmd.picked() else { return command_say(command_hotkeys::text::SELECT_PICK) };
                 CommandEdit::Retarget(b, pick.key)
             };
             cancel_recording("指令快捷键 edit");
             match (hooks.apply)(edit) {
-                commands::CommandDone::Done { said, .. } => {
+                command_hotkeys::CommandDone::Done { said, .. } => {
                     log(&format!("settings: {said}"));
                     command_say(&said);
                 }
-                commands::CommandDone::Refused(reason) => {
+                command_hotkeys::CommandDone::Refused(reason) => {
                     log(&format!("settings: 指令快捷键 change not made: {reason}"));
                     command_say(&reason);
                 }
@@ -656,10 +656,10 @@ fn command_said(said: commands::CommandSaid) {
 /// A refusal keeps the field recording, as PR 5's refused recording does, with the reason on its line.
 fn command_add(hk: ft_common::summon::Hotkey) {
     let slot = ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW);
-    let (Some(hooks), Some(pick)) = (commands::hooks(), commands::pending()) else { return };
-    match (hooks.apply)(commands::CommandEdit::Add(pick.key, hk)) {
-        commands::CommandDone::Done { said, added } => {
-            commands::set_pending(None);
+    let (Some(hooks), Some(pick)) = (command_hotkeys::hooks(), command_hotkeys::pending()) else { return };
+    match (hooks.apply)(command_hotkeys::CommandEdit::Add(pick.key, hk)) {
+        command_hotkeys::CommandDone::Done { said, added } => {
+            command_hotkeys::set_pending(None);
             hotkeys_say(slot, None);
             if let (Some(p), Some(b)) = (slot_page_hotkeys(), added) {
                 p.cmd.select(b);
@@ -667,7 +667,7 @@ fn command_add(hk: ft_common::summon::Hotkey) {
             log(&format!("settings: {said}"));
             command_say(&said);
         }
-        commands::CommandDone::Refused(reason) => {
+        command_hotkeys::CommandDone::Refused(reason) => {
             RECORDING.with(|r| {
                 let mut rec = r.get();
                 if rec.slot.is_none() || rec.slot == Some(slot) {
@@ -761,7 +761,7 @@ fn end_hotkeys_page() -> bool {
     IN_HAND.with(|i| i.set(false));
     SHOWN_HOTKEYS.with(|s| s.set(None));
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
-    commands::forget();
+    command_hotkeys::forget();
     ended
 }
 
@@ -2881,7 +2881,7 @@ pub struct HotkeysShown {
     pub cmd_picks: Vec<String>,
     /// The match selected in the picker, by its name.
     pub cmd_picked: String,
-    pub cmd: commands::Block,
+    pub cmd: command_hotkeys::Block,
 }
 
 #[cfg(feature = "desktop-tests")]
@@ -2898,7 +2898,7 @@ fn hotkeys_shown(p: &hotkeys::Page) -> HotkeysShown {
         windows: [crate::dialogs::text_of(p.summon), crate::dialogs::text_of(p.history)],
         reasons: [p.reason_text(Slot::Summon), p.reason_text(Slot::History)],
         cmd_rows: (0..controls::rows(p.cmd.list)).map(|i| controls::row_text(p.cmd.list, i)).collect(),
-        cmd_selected: commands::selected().map(|b| b.get()),
+        cmd_selected: command_hotkeys::selected().map(|b| b.get()),
         cmd_window: crate::dialogs::text_of(p.cmd.field),
         cmd_reason: p.cmd.reason_text(),
         cmd_status: p.cmd.status_text(),

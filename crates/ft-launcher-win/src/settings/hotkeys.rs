@@ -1,5 +1,5 @@
 //! The 快捷键 page (REQ-414, REQ-415, REQ-416): the summon and history hotkeys, each a recording field, 恢复默认 and a
-//! reason line; under them PR 8's command hotkeys ([`super::commands`]). The page records; the app's table
+//! reason line; under them PR 8's command hotkeys ([`super::command_hotkeys`]). The page records; the app's table
 //! registers, saves and releases.
 
 use ft_common::summon::Hotkey;
@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, SetWindowPos, BN_CLICKED, BN_DOUBLECLICKED, BN_KILLFOCUS, SWP_NOACTIVATE, SWP_NOZORDER,
 };
 
-use super::commands;
+use super::command_hotkeys;
 use super::controls;
 use super::general::text::{FILE_CHANGED, NOT_SAVED};
 use super::launcher::Role;
@@ -57,7 +57,7 @@ impl HotkeysNow {
         match slot {
             Slot::Summon => self.summon,
             Slot::History => self.history,
-            Slot::Command(b) => commands::row_of(b).unwrap_or(Row {
+            Slot::Command(b) => command_hotkeys::row_of(b).unwrap_or(Row {
                 stored: Hotkey { ctrl: false, alt: false, shift: false, win: false, virtual_key: 0 },
                 status: Status::Unavailable(ft_prefs_core::table::Why::Taken),
             }),
@@ -67,7 +67,7 @@ impl HotkeysNow {
     /// A row holds `hk` now (T1): the recorder's `ours`, read at each key-down. Command rows count (PR 8): their
     /// combination comes as WM_HOTKEY.
     pub fn holds(&self, hk: Hotkey) -> bool {
-        self.summon.holds(hk) || self.history.holds(hk) || commands::holds(hk)
+        self.summon.holds(hk) || self.history.holds(hk) || command_hotkeys::holds(hk)
     }
 }
 
@@ -112,7 +112,7 @@ pub enum HotkeysSaid {
     /// BN_KILLFOCUS on a field: recording ends.
     LostFocus(Slot),
     /// PR 8: the command block's list, buttons or 查找指令.
-    Command(commands::CommandSaid),
+    Command(command_hotkeys::CommandSaid),
 }
 
 /// The page's texts (section 15).
@@ -138,7 +138,7 @@ pub mod text {
         match slot {
             ft_prefs_core::table::Slot::Summon => SUMMON.to_string(),
             ft_prefs_core::table::Slot::History => HISTORY.to_string(),
-            ft_prefs_core::table::Slot::Command(b) => super::commands::label_of(b),
+            ft_prefs_core::table::Slot::Command(b) => super::command_hotkeys::label_of(b),
         }
     }
     /// `X 已被呼出快捷键占用。` and the history's.
@@ -213,7 +213,7 @@ pub fn refusal_text(r: Refusal, hotkey_name: &str) -> String {
         Refusal::Taken(_) => text::taken(hotkey_name),
         Refusal::FileChanged | Refusal::NotSaved(SaveRefused::Stale { .. }) => FILE_CHANGED.to_string(),
         Refusal::NotSaved(SaveRefused::Refused) => NOT_SAVED.to_string(),
-        Refusal::Full => commands::text::full(),
+        Refusal::Full => command_hotkeys::text::full(),
     }
 }
 
@@ -267,7 +267,7 @@ pub struct Page {
     pub history_default: HWND,
     pub history_reason: HWND,
     /// PR 8: the command hotkeys, under the two slots.
-    pub cmd: commands::Block,
+    pub cmd: command_hotkeys::Block,
 }
 
 impl Page {
@@ -290,7 +290,7 @@ impl Page {
                 history: add(controls::push_button(host, "", ID_HISTORY))?,
                 history_default: add(controls::push_button(host, text::DEFAULT, ID_HISTORY_DEFAULT))?,
                 history_reason: add(controls::label(host, "", ID_HISTORY_REASON))?,
-                cmd: commands::Block::create(host, add)?,
+                cmd: command_hotkeys::Block::create(host, add)?,
             })
         };
         let Some(page) = build(&mut add) else {
@@ -363,9 +363,9 @@ impl Page {
         if let Some(said) = self.cmd.command(id, code) {
             return HotkeysSaid::Command(said);
         }
-        match commands::Block::field_command(id, code) {
-            Some(true) => return HotkeysSaid::Arm(commands::field_slot()),
-            Some(false) => return HotkeysSaid::LostFocus(commands::field_slot()),
+        match command_hotkeys::Block::field_command(id, code) {
+            Some(true) => return HotkeysSaid::Arm(command_hotkeys::field_slot()),
+            Some(false) => return HotkeysSaid::LostFocus(command_hotkeys::field_slot()),
             None => {}
         }
         let field = match id {
@@ -406,7 +406,7 @@ impl Page {
     /// The slot whose field `h` is; the command field's is the selected row's, or the 新增 row's.
     pub fn field_slot(&self, h: HWND) -> Option<Slot> {
         if h == self.cmd.field {
-            return Some(commands::field_slot());
+            return Some(command_hotkeys::field_slot());
         }
         Slot::ALL.into_iter().find(|s| self.field(*s) == h)
     }
@@ -456,7 +456,7 @@ impl Page {
             }
         }
         // PR 8: the command field, for the selected row or the 新增 row.
-        let slot = commands::field_slot();
+        let slot = command_hotkeys::field_slot();
         let said = said.filter(|(s, _)| *s == slot).map(|(_, t)| t);
         self.cmd.refresh_field(recording == Some(slot), said);
     }

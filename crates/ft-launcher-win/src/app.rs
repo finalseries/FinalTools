@@ -727,7 +727,7 @@ pub fn run(opts: Options) -> i32 {
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
     // PR 6: the 免打扰 page (REQ-420 to REQ-422); its menu's candidates come from the windows open now.
     settings::install_quiet(settings::QuietHooks { current: quiet_current, apply: quiet_apply, candidates: crate::guard::candidates });
-    settings::install_commands(settings::commands::CommandHooks { current: commands_current, find: commands_find, apply: commands_apply });
+    settings::install_command_hotkeys(settings::command_hotkeys::CommandHooks { current: cmd_hotkeys_current, find: cmd_hotkeys_find, apply: cmd_hotkeys_apply });
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     // PR 6: after the start notices, as PR 5 registered; then the first evaluation places the hooks.
@@ -966,7 +966,7 @@ fn apply_prefs(p: Prefs) {
         }
     }
     // A disabled set or a list changed: the rows' marks as they stand.
-    commands_publish();
+    cmd_hotkeys_publish();
     tray_sync();
     if let Some(now) = general_current() {
         settings::general_changed(&now);
@@ -1683,7 +1683,7 @@ fn dispatch(event: Event) {
     show_step();
     // A target that went or came back (a scan, a removed user item, a disabled entry): the marks on 快捷键 (REQ-419).
     if settings::shows_hotkeys() {
-        commands_publish();
+        cmd_hotkeys_publish();
     }
     write_test_state();
 }
@@ -2627,7 +2627,7 @@ fn adopt(slot: HotkeySlot, hk: Hotkey) {
     announce_retried(retried);
     // D11: a summon or history now equal to a command row took it from that row.
     announce_all_retried();
-    commands_publish();
+    cmd_hotkeys_publish();
     if let Some(now) = hotkeys_current() {
         settings::hotkeys_edited(&now);
     }
@@ -2647,12 +2647,12 @@ fn announce_all_retried() {
 /// preference writes it as it is, and the page shows it.
 fn command_list_saved() {
     with(|a| a.prefs.command_hotkeys = a.table.command_list());
-    commands_publish();
+    cmd_hotkeys_publish();
 }
 
 /// The command rows the 快捷键 page shows: each row's hotkey and state, its target's name and kind, and whether the
 /// target is gone or disabled now (REQ-419). A target the session no longer knows is named from its key.
-fn commands_current() -> Option<Vec<settings::commands::CommandLine>> {
+fn cmd_hotkeys_current() -> Option<Vec<settings::command_hotkeys::CommandLine>> {
     with(|a| {
         a.table
             .commands()
@@ -2663,16 +2663,16 @@ fn commands_current() -> Option<Vec<settings::commands::CommandLine>> {
                     Some((name, kind)) => (name, Some(kind)),
                     None => (ft_launcher_core::session::key_name(key), None),
                 };
-                settings::commands::CommandLine { binding: c.binding, row: c.row, target, kind, state: a.session.target_state(key) }
+                settings::command_hotkeys::CommandLine { binding: c.binding, row: c.row, target, kind, state: a.session.target_state(key) }
             })
             .collect()
     })
 }
 
 /// The page shows the command rows as they stand now.
-fn commands_publish() {
-    if let Some(lines) = commands_current() {
-        settings::commands_changed(lines);
+fn cmd_hotkeys_publish() {
+    if let Some(lines) = cmd_hotkeys_current() {
+        settings::command_hotkeys_changed(lines);
     }
 }
 
@@ -2932,8 +2932,8 @@ fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::Hotkeys
 /// store's generation, as [`hotkeys_apply`]: the mailboxes drain first, so a hand edit lands before; a Stale answer
 /// drains again and the edit is made once more under the fresh generation, if the row it names is still there. A
 /// 新增 recorded while a row changed by hand is dropped (V2).
-fn commands_apply(edit: settings::commands::CommandEdit) -> settings::commands::CommandDone {
-    use settings::commands::{text, CommandDone, CommandEdit};
+fn cmd_hotkeys_apply(edit: settings::command_hotkeys::CommandEdit) -> settings::command_hotkeys::CommandDone {
+    use settings::command_hotkeys::{text, CommandDone, CommandEdit};
     let not_saved = || CommandDone::Refused(settings::general::text::NOT_SAVED.to_string());
     let Some(mut seen) = with(|a| a.store.accepted(Group::Preferences)) else { return not_saved() };
     let start = HOTKEY_EDITS.with(|c| c.get());
@@ -2987,7 +2987,7 @@ fn commands_apply(edit: settings::commands::CommandEdit) -> settings::commands::
                 continue;
             }
             Err(r) => {
-                commands_publish();
+                cmd_hotkeys_publish();
                 let name = match &edit {
                     CommandEdit::Add(_, hk) => hotkey_text(*hk),
                     CommandEdit::Retarget(b, _) | CommandEdit::Remove(b) => {
@@ -3047,17 +3047,17 @@ fn target_name(key: &EntryKey) -> String {
 
 /// The removed row's hotkey, as the page showed it last.
 fn removed_name(b: table::Binding) -> String {
-    settings::commands::shown_command(b).map(|c| hotkey_text(c.row.stored)).unwrap_or_default()
+    settings::command_hotkeys::shown_command(b).map(|c| hotkey_text(c.row.stored)).unwrap_or_default()
 }
 
 /// The picker's matches for `text` (REQ-417: 01's own search, entries and named actions; no content action).
-fn commands_find(text: &str) -> Vec<settings::commands::Pick> {
+fn cmd_hotkeys_find(text: &str) -> Vec<settings::command_hotkeys::Pick> {
     with(|a| {
         let keys = a.session.targets(text);
         keys.into_iter()
             .filter_map(|key| {
                 let (name, kind) = a.session.target_label(&key)?;
-                Some(settings::commands::Pick { key, name, kind })
+                Some(settings::command_hotkeys::Pick { key, name, kind })
             })
             .collect()
     })
