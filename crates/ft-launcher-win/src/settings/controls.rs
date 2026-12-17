@@ -239,8 +239,11 @@ pub fn draw_switch(d: &DRAWITEMSTRUCT, text: &str, on: bool, palette: &Palette, 
         SetBkMode(d.hDC, TRANSPARENT);
         SetTextColor(d.hDC, palette.text.colorref());
         let mut measured = tr;
-        DrawTextW(d.hDC, &mut wide, &mut measured, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CALCRECT);
-        DrawTextW(d.hDC, &mut wide, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        // No text, no text call: an empty buffer is never handed to DrawTextW (see `draw_row`).
+        if !wide.is_empty() {
+            DrawTextW(d.hDC, &mut wide, &mut measured, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CALCRECT);
+            DrawTextW(d.hDC, &mut wide, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
         if d.itemState.0 & ODS_FOCUS.0 != 0 {
             let h = measured.bottom - measured.top;
             let ft = r.top + (r.bottom - r.top - h) / 2 - 1;
@@ -268,7 +271,11 @@ pub fn draw_row(d: &DRAWITEMSTRUCT, text: &str, palette: &Palette, font: HFONT, 
         let old = SelectObject(d.hDC, font.into());
         SetBkMode(d.hDC, TRANSPARENT);
         SetTextColor(d.hDC, fore.colorref());
-        DrawTextW(d.hDC, &mut wide, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        // No text, no text call: an empty buffer is never handed to DrawTextW. Inside WM_DRAWITEM such a call ended the
+        // process with 0xC000041D, an exception in a window callback.
+        if !wide.is_empty() {
+            DrawTextW(d.hDC, &mut wide, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
         SelectObject(d.hDC, old);
     }
 }
@@ -295,7 +302,10 @@ pub fn draw_hotkey_field(d: &DRAWITEMSTRUCT, text: &str, recording: bool, palett
         let old = SelectObject(d.hDC, font.into());
         SetBkMode(d.hDC, TRANSPARENT);
         SetTextColor(d.hDC, palette.text.colorref());
-        DrawTextW(d.hDC, &mut wide, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        // No text, no text call (see `draw_row`).
+        if !wide.is_empty() {
+            DrawTextW(d.hDC, &mut wide, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
         if d.itemState.0 & ODS_FOCUS.0 != 0 {
             let inset = scale(3, dpi);
             let f = RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset };
@@ -321,7 +331,10 @@ pub fn draw_button(d: &DRAWITEMSTRUCT, text: &str, palette: &Palette, font: HFON
         let old = SelectObject(d.hDC, font.into());
         SetBkMode(d.hDC, TRANSPARENT);
         SetTextColor(d.hDC, fore.colorref());
-        DrawTextW(d.hDC, &mut wide, &mut tr, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        // No text, no text call (see `draw_row`).
+        if !wide.is_empty() {
+            DrawTextW(d.hDC, &mut wide, &mut tr, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
         if d.itemState.0 & ODS_FOCUS.0 != 0 {
             let inset = scale(3, dpi);
             let f = RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset };

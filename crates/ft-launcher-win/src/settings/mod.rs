@@ -12,6 +12,7 @@
 //! `RefCell` borrowed only for pure work.
 
 pub mod appearance;
+pub mod commands;
 mod controls;
 pub mod general;
 pub mod hotkeys;
@@ -44,6 +45,7 @@ use crate::util::{guarded, log};
 
 pub use fields::{Change, Done};
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
+pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow};
 pub use page::{Current, PageId};
@@ -206,8 +208,34 @@ pub fn pages_shown() -> Vec<PageId> {
             PageId::General => GENERAL.with(|g| g.get().is_some()),
             PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
             PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
+            PageId::Commands => commands::installed(),
         })
         .collect()
+}
+
+/// Installs the 指令 page's hooks; from then on the window lists 指令. Called once, before the message loop.
+pub fn install_commands(hooks: CommandsHooks) {
+    commands::install(hooks);
+}
+
+/// The app's command data changed (04's REQ-424): the 指令 page shows it, if it is shown.
+pub fn commands_changed() {
+    commands::changed();
+}
+
+/// The page laid out again, after a control of it was shown or hidden.
+fn relayout() {
+    layout_page();
+}
+
+/// Scrolls `ctls` into view.
+fn reveal(ctls: &[HWND]) {
+    ensure_visible(ctls);
+}
+
+/// The settings window, if it is open: the owner of a dialog a page opens.
+fn window() -> Option<HWND> {
+    slot().map(|w| w.hwnd)
 }
 
 /// Installs the 快捷键 page's hooks; from then on the window lists 快捷键. Called once, before the message loop.
@@ -1321,6 +1349,11 @@ pub fn pre_translate(msg: &MSG) -> bool {
             return true;
         }
     }
+    if let Page::Commands(_) = w.page {
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) && commands::enter(msg.hwnd) {
+            return true;
+        }
+    }
     if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) {
         if let Some(f) = w.page.number_field(msg.hwnd) {
             pending(|p| p.left());
@@ -1579,6 +1612,9 @@ fn on_command(id: u16, code: u32, ctl: HWND) {
         return;
     }
     let Some(w) = slot() else { return };
+    if let Some(said) = w.page.commands_command(id, code) {
+        return commands::command(said);
+    }
     if let Some(said) = w.page.hotkeys_command(id, code) {
         return hotkeys_command(said);
     }
@@ -1853,6 +1889,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             LAST_CUSTOM.with(|c| c.set(None));
             SHOWN.with(|s| *s.borrow_mut() = None);
+            // The 指令 page lets go of its rows, names and pending work before any later refresh could reach it.
+            commands::dispose();
             // Sketch 3.2: the window's destruction ends a recording, on every path, a close in progress too.
             if end_hotkeys_page() {
                 log("settings: recording ended (window destroyed)");
@@ -1930,6 +1968,13 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                 Page::Hotkeys(p) if d.hwndItem == p.summon_default || d.hwndItem == p.history_default => {
                     controls::draw_button(d, hotkeys::text::DEFAULT, &w.palette, w.font, w.dpi);
                 }
+                Page::Commands(p) if d.hwndItem == p.list => {
+                    commands::draw_row(d, &w.palette, w.font, w.dpi);
+                }
+                Page::Commands(p) if p.is_button(d.hwndItem) => {
+                    let text = crate::dialogs::text_of(d.hwndItem);
+                    controls::draw_button(d, &text, &w.palette, w.font, w.dpi);
+                }
                 Page::Appearance(p) if d.hwndItem == p.pick => {
                     controls::draw_button(d, appearance::text::PICK, &w.palette, w.font, w.dpi);
                 }
@@ -1952,6 +1997,15 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
         WM_PAINT => {
             let w = w?;
             paint_frames(&w, hwnd, &w.page.framed());
+            Some(LRESULT(0))
+        }
+        // REQ-426: files dropped on the 指令 page, the only page that takes them.
+        WM_DROPFILES => {
+            commands::dropped(windows::Win32::UI::Shell::HDROP(wp.0 as *mut _));
+            Some(LRESULT(0))
+        }
+        commands::WM_COMMANDS_CHECKED => {
+            commands::rechecked();
             Some(LRESULT(0))
         }
         WM_SIZE => {
@@ -1994,7 +2048,8 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
 /// its controls has the focus (`none` when none of them has it).
 #[cfg(feature = "desktop-tests")]
 pub fn test_lines() -> String {
-    let Some(s) = snapshot() else { return String::new() };
+    // The 指令 page's hold is written with or without a window, so a test sees it let go after a close.
+    let Some(s) = snapshot() else { return commands::kept_line() };
     let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
     let mut out = String::new();
     out.push_str(&format!("settings_hwnd\t{}\n", s.hwnd.0 as usize));
@@ -2046,6 +2101,8 @@ pub fn test_lines() -> String {
     if let Some(h) = &s.hotkeys {
         out.push_str(&hotkeys_lines(h));
     }
+    out.push_str(&commands::test_lines(esc));
+    out.push_str(&commands::kept_line());
     // Every open page (S8): the recorder's lines are not the 快捷键 page's, so a page switch reads `none` there.
     out.push_str(&recorder_lines());
     out.push_str(&palette_line());
@@ -2070,6 +2127,7 @@ pub fn test_lines() -> String {
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.summon_default), "summon_default"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_field), "history"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_default), "history_default"),
+        (commands::query_field(), "commands_query"),
     ];
     // No focus is `none` before the comparison: a page control that does not exist is a null handle too.
     let name = if focus.is_invalid() { "none" } else { named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n) };
@@ -2391,7 +2449,7 @@ pub fn snapshot() -> Option<Snapshot> {
         let (general, autostart_check, tray_check, general_line, appearance) = match w.page {
             Page::General(g) => (Some((controls::checked(g.autostart), controls::checked(g.tray))), g.autostart, g.tray, g.line(), None),
             Page::Appearance(a) => (None, none, none, String::new(), Some(appearance_shown(&a))),
-            Page::Hotkeys(_) => (None, none, none, String::new(), None),
+            Page::Hotkeys(_) | Page::Commands(_) => (None, none, none, String::new(), None),
             Page::Launcher(_) => return None,
         };
         return Some(Snapshot {

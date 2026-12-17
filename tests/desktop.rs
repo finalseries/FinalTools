@@ -8081,8 +8081,8 @@ mod preferences {
             };
             open_settings(&l, &setup);
             // From 呼出位置, Tab six times to the page list, then Down through every page. The Tab after the Downs
-            // lands on 快捷键's 呼出快捷键, the last page's first control, only once they are handled, so the close comes
-            // after them.
+            // lands on 指令's 查找, the last page's first control, only once they are handled, so the close comes after
+            // them.
             for _ in 0..6 {
                 press(VK_TAB);
             }
@@ -8091,7 +8091,7 @@ mod preferences {
                 press(VK_DOWN);
             }
             press(VK_TAB);
-            focus_on(&l, &setup, "summon");
+            focus_on(&l, &setup, "commands_query");
             // Printed only: the open window, which the scenario does not bound.
             let (open_report, _) = mem_report(&l, &setup, "2-open");
             keep_report(&run, "2-open", &open_report, &mut unsaved);
@@ -10576,6 +10576,666 @@ mod preferences {
                     (editor_rect.left, editor_rect.top, editor_rect.right, editor_rect.bottom),
                     "the desk's editor where it was"
                 );
+                l.quit();
+            }
+        }
+
+        /// 04's PR 7: the 指令 page (REQ-424 to REQ-427). The tests drive the page through its own script seam (a
+        /// `commands-script.txt` in the test's data folder, run by `WM_TEST_SETTINGS` 7, as the plan asks for adding
+        /// without a real pick or drag) and read its `commands_` lines; the search is read from the launcher itself.
+        mod pr7 {
+            use super::*;
+
+            /// `TestCommand::Page(PageId::Commands)`: its row in `pages_shown()`.
+            const PAGE_COMMANDS: usize = 6 | (4 << 16);
+            /// `TestCommand` 7: runs the data folder's `commands-script.txt`.
+            const SCRIPT: usize = 7;
+
+            /// One complete state file: every key once (the last line of it), the page's listed rows (`line 1`,
+            /// `line 2`) and alias rows in order, and each wrapped label's height with the height its text needs.
+            struct Page {
+                one: BTreeMap<String, String>,
+                rows: Vec<(String, String)>,
+                aliases: Vec<String>,
+                fits: BTreeMap<String, (i32, i32)>,
+                /// Each wrapped label's own text as the control holds it, escaped as the state writes it.
+                shown: BTreeMap<String, String>,
+            }
+
+            impl Page {
+                fn get(&self, key: &str) -> &str {
+                    self.one.get(key).map(String::as_str).unwrap_or_else(|| panic!("no {key} line in the state: {:?}", self.one))
+                }
+
+                /// The listed row whose line 1 starts with `name`.
+                fn row(&self, name: &str) -> &(String, String) {
+                    self.rows.iter().find(|r| r.0.split('　').next() == Some(name)).unwrap_or_else(|| panic!("no row {name}: {:?}", self.rows))
+                }
+
+                fn names(&self) -> Vec<&str> {
+                    self.rows.iter().filter_map(|r| r.0.split('　').next()).collect()
+                }
+            }
+
+            fn read(setup: &Setup) -> Option<Page> {
+                let text = std::fs::read_to_string(setup.state_file()).ok()?;
+                if !text.lines().any(|l| l.starts_with("catalog\t")) {
+                    return None;
+                }
+                let mut p = Page { one: BTreeMap::new(), rows: Vec::new(), aliases: Vec::new(), fits: BTreeMap::new(), shown: BTreeMap::new() };
+                for line in text.lines() {
+                    let Some((k, v)) = line.split_once('\t') else { continue };
+                    let rest = v.split_once('\t').map_or("", |(_, r)| r);
+                    match k {
+                        "commands_row" => {
+                            let (a, b) = rest.split_once('\t').unwrap_or((rest, ""));
+                            p.rows.push((a.to_string(), b.to_string()));
+                        }
+                        "commands_alias" => p.aliases.push(rest.to_string()),
+                        "commands_fits" => {
+                            let label = v.split('\t').next().unwrap_or("").to_string();
+                            let (h, need) = rest.split_once('\t').unwrap_or(("0", "0"));
+                            p.fits.insert(label, (h.parse().unwrap_or(0), need.parse().unwrap_or(-1)));
+                        }
+                        "commands_shown" => {
+                            let label = v.split('\t').next().unwrap_or("").to_string();
+                            p.shown.insert(label, rest.to_string());
+                        }
+                        _ => {
+                            p.one.insert(k.to_string(), v.to_string());
+                        }
+                    }
+                }
+                Some(p)
+            }
+
+            /// Asks for the state until the 指令 page's lines pass `pred`; panics with the last seen.
+            fn page(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&Page) -> bool) -> Page {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                    last = read(setup).filter(|p| p.one.contains_key("commands_count"));
+                    last.as_ref().is_some_and(&pred)
+                });
+                match last {
+                    Some(p) if ok => p,
+                    last => {
+                        let seen = last.map(|p| format!("{:?}\nrows {:?}\naliases {:?}", p.one, p.rows, p.aliases));
+                        panic!("{what}: not reached; last state {seen:?}\n{}\n{}", desk_line(l.hwnd, l.pid()), desk_report())
+                    }
+                }
+            }
+
+            /// Waits until `g`'s file decodes to a value that passes `pred`: the store's writer may replace the file a
+            /// moment after the page showed the change. Returns that value.
+            fn file_until(setup: &Setup, g: Group, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    last = std::fs::read_to_string(setup.data.join(g.file())).ok().and_then(|t| decode(g, &t).ok());
+                    last.as_ref().is_some_and(&pred)
+                });
+                assert!(ok, "{what}: the file never held it; last decoded {last:?}");
+                last.unwrap()
+            }
+
+            /// Whether `label` is as high as its wrapped text needs, and that is more than nothing.
+            fn whole(p: &Page, label: &str) -> bool {
+                p.fits.get(label).is_some_and(|(h, need)| *need > 0 && h >= need)
+            }
+
+            /// A state value back to its text: `\n`, `\r`, `\t` and `\\` as the state escapes them.
+            fn unescape(s: &str) -> String {
+                let mut out = String::new();
+                let mut it = s.chars();
+                while let Some(c) = it.next() {
+                    if c != '\\' {
+                        out.push(c);
+                        continue;
+                    }
+                    match it.next() {
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some(other) => out.push(other),
+                        None => out.push('\\'),
+                    }
+                }
+                out
+            }
+
+            /// The label `label` holds `logical` (escaped, as the state writes it) broken into lines by the page: the
+            /// same characters once whitespace is set aside, nothing replaced by U+FFFD, and the page's own CR-LF
+            /// breaks in it, more lines than the logical text has.
+            fn assert_shown(p: &Page, label: &str, logical: &str) {
+                let shown = unescape(p.shown.get(label).unwrap_or_else(|| panic!("no commands_shown {label}: {:?}", p.shown)));
+                let logical = unescape(logical);
+                let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                assert!(!shown.contains('\u{FFFD}'), "{label}: a character was lost: {shown:?}");
+                assert_eq!(bare(&shown), bare(&logical), "{label}: the control holds the whole text");
+                assert!(shown.contains("\r\n"), "{label}: the page broke it into lines: {shown:?}");
+                assert!(shown.split("\r\n").count() > logical.split('\n').count(), "{label}: wrapped, not only its own lines: {shown:?}");
+            }
+
+            /// Runs the page's script steps, each `(step, argument)`; every step must name something on the page.
+            fn run(l: &Launcher, setup: &Setup, steps: &[(&str, &str)]) {
+                let text = steps.iter().fold(String::new(), |mut t, (s, a)| {
+                    t.push_str(s);
+                    t.push('\t');
+                    t.push_str(a);
+                    t.push('\n');
+                    t
+                });
+                std::fs::write(setup.data.join("commands-script.txt"), text).unwrap();
+                assert_eq!(l.command(WM_TEST_SETTINGS, SCRIPT), 1, "the script ran: {steps:?}");
+            }
+
+            /// Shows 指令 in the open settings window.
+            fn to_commands(l: &Launcher, setup: &Setup) -> Page {
+                assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_COMMANDS), 1);
+                page(l, setup, "the 指令 page", |p| p.one.get("settings_page").is_some_and(|v| v == "指令"))
+            }
+
+            /// Clears and hides the input window.
+            fn hide(l: &Launcher) {
+                l.clear();
+                press(VK_ESCAPE);
+                l.wait_hidden("the input window hidden");
+            }
+
+            /// The names the launcher finds for `q`, from an empty input.
+            fn found(l: &Launcher, q: &str) -> kit::State {
+                l.clear();
+                l.search(q)
+            }
+
+            /// K-419: two apps pinned on 指令, the second with an alias, then the second disabled there: neither its name
+            /// nor its alias finds it and it is not in the pinned area; enabled again, it is back after the first pin
+            /// and its alias finds it.
+            #[test]
+            fn k419_a_disabled_app_is_hidden_and_comes_back_in_its_place() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-k419");
+                for (name, exe) in [("Alpha Tool", "alpha.exe"), ("Bravo Tool", "bravo.exe")] {
+                    let exe = setup.root.0.join("Apps").join(exe);
+                    probe_copy(&exe);
+                    make_lnk(&setup.start_menu.join(format!("{name}.lnk")), &exe, "", None);
+                }
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k419_a_disabled_app_is_hidden_and_comes_back_in_its_place", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("query", "Alpha Tool")]);
+                page(&l, &setup, "the catalog listed", |p| p.names().contains(&"Alpha Tool"));
+                run(
+                    &l,
+                    &setup,
+                    &[
+                        ("query", "Bravo Tool"),
+                        ("select", "Bravo Tool"),
+                        ("click", "固定"),
+                        ("query", "Alpha Tool"),
+                        ("select", "Alpha Tool"),
+                        ("click", "固定"),
+                        ("alias_text", "zqalpha"),
+                        ("click", "新增别名"),
+                        ("click", "停用"),
+                    ],
+                );
+                let p = page(&l, &setup, "Alpha Tool disabled", |p| p.get("commands_disable") == "启用");
+                let (line1, line2) = p.row("Alpha Tool");
+                assert!(line1.contains("已固定") && line1.contains("已停用"), "{line1}");
+                assert!(line2.contains("别名：zqalpha"), "{line2}");
+                assert_eq!(p.get("commands_pin"), "取消固定");
+                assert!(p.aliases.iter().any(|a| a.starts_with("zqalpha　→　Alpha Tool")), "{:?}", p.aliases);
+                // REQ-424: the selected row whole, under the overview, as high as its wrapped text needs.
+                let details = p.get("commands_details");
+                assert!(details.starts_with("名称：Alpha Tool\\n类别：系统条目　·　已固定、已停用"), "{details}");
+                assert!(details.contains("别名：zqalpha"), "{details}");
+                assert!(whole(&p, "details"), "the details are not cut: {:?}", p.fits);
+                file_until(&setup, Group::Preferences, "the disabled set saved", |v| {
+                    matches!(v, Value::Preferences(p) if p.disabled_entries.iter().any(|k| k.as_str().to_lowercase().contains("alpha")))
+                });
+
+                let s = l.summon();
+                assert_eq!(s.section("Pinned"), ["Bravo Tool"], "K-419: not in the pinned area");
+                assert!(!found(&l, "alpha").names().contains(&"Alpha Tool"), "K-419: its name finds nothing");
+                assert!(!found(&l, "zqalpha").names().contains(&"Alpha Tool"), "K-419: its alias finds nothing");
+                hide(&l);
+
+                run(&l, &setup, &[("query", "Alpha Tool"), ("select", "Alpha Tool"), ("click", "启用")]);
+                page(&l, &setup, "Alpha Tool enabled", |p| p.get("commands_disable") == "停用");
+                let s = l.summon();
+                assert_eq!(s.section("Pinned"), ["Bravo Tool", "Alpha Tool"], "K-419: back in its place");
+                assert_eq!(found(&l, "zqalpha").names().first(), Some(&"Alpha Tool"), "K-419: the alias finds it again");
+                hide(&l);
+                l.quit();
+            }
+
+            /// K-420: 关机 disabled on 指令 is no longer found and 03's `actions.json` holds it; 设置 refuses 停用 and is
+            /// still found.
+            #[test]
+            fn k420_a_disabled_action_is_not_found_and_settings_refuses() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-k420");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k420_a_disabled_action_is_not_found_and_settings_refuses", &setup, &l);
+                l.summon();
+                let before = found(&l, "shutdown");
+                assert!(before.actions.iter().any(|a| a.kind == "shut-down"), "premise: shutdown finds 关机: {:?}", before.actions);
+                hide(&l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("query", "关机"), ("select", "关机"), ("click", "停用")]);
+                let p = page(&l, &setup, "关机 disabled", |p| p.get("commands_disable") == "启用");
+                assert!(p.row("关机").0.contains("已停用"), "{:?}", p.row("关机"));
+                // 03's own switch holds it (`Builtin` is 03's type, not a dependency of these tests: read by its name).
+                file_until(&setup, Group::Actions, "03's switch saved", |v| {
+                    matches!(v, Value::Actions(a) if a.disabled.iter().any(|b| format!("{b:?}").contains("ShutDown")))
+                });
+
+                run(&l, &setup, &[("query", "设置"), ("select", "设置"), ("click", "停用")]);
+                let p = page(&l, &setup, "设置 refused", |p| p.get("commands_status") == "「设置」不能停用。");
+                assert!(!p.row("设置").0.contains("已停用"), "{:?}", p.row("设置"));
+
+                l.summon();
+                let after = found(&l, "shutdown");
+                assert!(!after.actions.iter().any(|a| a.kind == "shut-down"), "K-420: 关机 is not found: {:?}", after.actions);
+                let settings = found(&l, "shezhi");
+                assert!(settings.actions.iter().any(|a| a.kind == "settings"), "K-420: 设置 stays: {:?}", settings.actions);
+                hide(&l);
+                l.quit();
+            }
+
+            /// The 指令 page's first paint draws rows that have no second line (every named action) and the launcher
+            /// lives on: from the page's showing it answers a query every 100 ms for 2 s. Before the fix the row
+            /// drawing handed DrawTextW an empty buffer inside WM_DRAWITEM, and the launcher ended about 140 ms after
+            /// the page showed (exit code 0xC000041D, an exception in a window callback).
+            #[test]
+            fn the_page_draws_rows_without_a_second_line_and_the_launcher_lives_on() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-paint");
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("the_page_draws_rows_without_a_second_line_and_the_launcher_lives_on", &setup, &l);
+                open_settings(&l, &setup);
+                let p = to_commands(&l, &setup);
+                assert!(p.rows.iter().any(|(_, line2)| line2.is_empty()), "premise: a listed row has no second line: {:?}", p.rows);
+                for i in 0..20 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered query {i} after the page showed");
+                }
+                l.quit();
+            }
+
+            /// K-421: a file added twice is one user item and the second add says so; a drop of a new file with one
+            /// already there adds the new one and counts the other.
+            #[test]
+            fn k421_the_same_file_added_twice_is_one_user_item() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-k421");
+                let notes = setup.root.dir("资料").join("notes.txt");
+                let plan = setup.root.dir("资料").join("plan.txt");
+                std::fs::write(&notes, b"K-421").unwrap();
+                std::fs::write(&plan, b"K-421").unwrap();
+                let (notes_s, plan_s) = (notes.display().to_string(), plan.display().to_string());
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("k421_the_same_file_added_twice_is_one_user_item", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("drop", &notes_s)]);
+                page(&l, &setup, "the first add", |p| p.get("commands_status") == "已添加 1 个条目。");
+                run(&l, &setup, &[("drop", &notes_s)]);
+                page(&l, &setup, "the second add", |p| p.get("commands_status") == "「notes.txt」已经在自添条目里。");
+                run(&l, &setup, &[("drop", &notes_s), ("drop", &plan_s)]);
+                page(&l, &setup, "a drop of two", |p| p.get("commands_status") == "已添加 1 个条目，1 个已经存在。");
+                run(&l, &setup, &[("filter", "2")]);
+                let p = page(&l, &setup, "自添条目", |p| p.get("commands_filter") == "自添条目");
+                assert_eq!(p.names(), ["notes.txt", "plan.txt"], "K-421: one item each");
+
+                l.summon();
+                let s = found(&l, "notes");
+                assert_eq!(s.names().iter().filter(|n| **n == "notes.txt").count(), 1, "K-421: found once: {:?}", s.names());
+                hide(&l);
+                l.quit();
+            }
+
+            /// SAFE-404: 移除 opens the confirm row with the focus on 取消, so Enter keeps the item; only the row's own
+            /// 移除 removes it.
+            #[test]
+            fn removing_a_user_item_asks_first_and_enter_keeps_it() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-confirm");
+                let old = setup.root.dir("资料").join("old.txt");
+                std::fs::write(&old, b"SAFE-404").unwrap();
+                setup.write_user_data(&user_with(&[(&old, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("removing_a_user_item_asks_first_and_enter_keeps_it", &setup, &l);
+                let hwnd = open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", "old.txt"), ("click", "移除")]);
+                let p = page(&l, &setup, "the confirm row", |p| p.get("commands_confirm").starts_with("1\t"));
+                assert_eq!(p.get("commands_confirm"), "1\t移除自添条目「old.txt」？它的别名、固定与使用历史会一并删除。");
+                assert_eq!(p.get("commands_focus"), "confirm_cancel", "SAFE-404: 取消 is the default");
+                assert!(wait_until(WAIT, || foreground() == hwnd), "the settings window in front\n{}", desk_report());
+                press(VK_RETURN);
+                let p = page(&l, &setup, "the row closed by Enter", |p| p.get("commands_confirm").starts_with("0\t"));
+                assert_eq!(p.names(), ["old.txt"], "Enter on 取消 keeps the item");
+
+                run(&l, &setup, &[("select", "old.txt"), ("click", "移除"), ("confirm", "")]);
+                let p = page(&l, &setup, "the item removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert!(p.names().is_empty(), "{:?}", p.rows);
+                l.quit();
+            }
+
+            /// Asks for the state until one complete state, with or without a settings window, passes `pred`.
+            fn any_state(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&Page) -> bool) -> Page {
+                let mut last = None;
+                let ok = wait_until(WAIT, || {
+                    assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+                    last = read(setup);
+                    last.as_ref().is_some_and(&pred)
+                });
+                match last {
+                    Some(p) if ok => p,
+                    last => panic!("{what}: not reached; last state {:?}\n{}", last.map(|p| p.one), desk_report()),
+                }
+            }
+
+            /// Review finding 1, the owner's regression test: 移除全部失效项 opened for two missing files, one of which
+            /// comes back while the row is open. 全部移除 then checks them again and removes nothing: the row asks
+            /// again for the one still missing, and only that one goes; the one that came back keeps its entry.
+            #[test]
+            fn bulk_removal_checks_again_and_keeps_an_item_that_came_back() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-bulk");
+                let back = setup.root.dir("资料").join("back.txt");
+                let gone = setup.root.dir("资料").join("gone.txt");
+                setup.write_user_data(&user_with(&[(&back, false), (&gone, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("bulk_removal_checks_again_and_keeps_an_item_that_came_back", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                std::fs::write(&back, b"back").unwrap();
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "asked again for one", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
+                assert_eq!(p.get("commands_status"), "已失效的条目有变化，请重新确认。");
+                assert_eq!(p.names(), ["back.txt", "gone.txt"], "nothing removed on the first 全部移除");
+                assert!(!p.row("back.txt").0.contains("已失效"), "01's session took the check: {:?}", p.row("back.txt"));
+                assert_eq!(p.get("commands_kept").split('\t').nth(5), Some("0"), "no check waits: {}", p.get("commands_kept"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the missing one removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert_eq!(p.names(), ["back.txt"], "the item that came back stays");
+                l.quit();
+            }
+
+            /// Review finding 2: the window closed on 指令, with a confirm row open, keeps nothing of the page; a
+            /// catalog change after the close finds no page to refresh; the window opened again holds no 指令 state
+            /// until 指令 is shown, and then shows it fresh.
+            #[test]
+            fn closing_on_commands_lets_go_of_the_page() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-close");
+                let keep = setup.root.dir("资料").join("keep.txt");
+                std::fs::write(&keep, b"keep").unwrap();
+                setup.write_user_data(&user_with(&[(&keep, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("closing_on_commands_lets_go_of_the_page", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", "keep.txt"), ("click", "移除")]);
+                let p = page(&l, &setup, "the confirm row open", |p| p.get("commands_confirm").starts_with("1\t"));
+                assert!(p.get("commands_kept").starts_with("1\t"), "{}", p.get("commands_kept"));
+                assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
+                assert!(wait_until(WAIT, || live(&l).is_empty()), "closed");
+                let nothing = "0\t0\t0\t0\t0\t0";
+                any_state(&l, &setup, "let go at the close", |p| p.one.get("commands_kept").is_some_and(|v| v == nothing));
+                let before = l.state().entries;
+                let exe = setup.root.0.join("Apps").join("late.exe");
+                probe_copy(&exe);
+                make_lnk(&setup.start_menu.join("Late Tool.lnk"), &exe, "", None);
+                l.wait("the catalog changed after the close", |s| s.entries > before);
+                let p = any_state(&l, &setup, "still nothing after the catalog change", |p| p.one.contains_key("commands_kept"));
+                assert_eq!(p.get("commands_kept"), nothing, "a refresh after the close built nothing");
+                open_settings(&l, &setup);
+                let p = any_state(&l, &setup, "opened on 输入窗", |p| p.one.get("settings_page").is_some_and(|v| v == "输入窗"));
+                assert_eq!(p.get("commands_kept"), nothing, "another page holds no 指令 state");
+                let p = to_commands(&l, &setup);
+                assert_eq!(p.get("commands_confirm"), "0\t", "no confirm row carried over");
+                assert_eq!(p.get("commands_query"), "");
+                l.quit();
+            }
+
+            /// Review finding 4: a user item with a long name; its confirm question is measured and wrapped, so the
+            /// warning after the name is not cut; the details under the overview show its whole path. The name has a
+            /// long segment with no break in it and a supplementary character (U+20000): the labels themselves hold
+            /// the whole text, broken into lines, with no character halved.
+            #[test]
+            fn a_long_name_keeps_the_whole_warning_and_details() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-long");
+                let name = format!("{}{}\u{20000}{}.txt", "很长的自添条目名称".repeat(4), "LongUnbrokenSegment".repeat(6), "名称");
+                let item = setup.root.dir("资料").join(&name);
+                std::fs::write(&item, b"long").unwrap();
+                setup.write_user_data(&user_with(&[(&item, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_long_name_keeps_the_whole_warning_and_details", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", &name)]);
+                let p = page(&l, &setup, "the details", |p| p.get("commands_details").starts_with(&format!("名称：{name}")));
+                assert!(p.get("commands_details").contains(&format!("位置：{}", item.display()).replace('\\', "\\\\")), "{}", p.get("commands_details"));
+                assert!(whole(&p, "details"), "the details are not cut: {:?}", p.fits);
+                assert_shown(&p, "details", p.get("commands_details"));
+                run(&l, &setup, &[("click", "移除")]);
+                let p = page(&l, &setup, "the confirm row", |p| p.get("commands_confirm").starts_with("1\t"));
+                assert!(p.get("commands_confirm").ends_with("它的别名、固定与使用历史会一并删除。"), "{}", p.get("commands_confirm"));
+                assert!(whole(&p, "confirm"), "the warning is not cut: {:?}", p.fits);
+                assert!(p.fits["confirm"].1 > p.fits["status"].0, "premise: the question takes more than one line: {:?}", p.fits);
+                assert_shown(&p, "confirm", &p.get("commands_confirm")["1\t".len()..]);
+                l.quit();
+            }
+
+            /// The `commands_kept` field that says a check is pending.
+            fn checking(p: &Page) -> &str {
+                p.get("commands_kept").split('\t').nth(5).unwrap_or("")
+            }
+
+            /// The test-only fault signals: whether the check's thread is held with its answer, whether a wake was skipped.
+            fn faults(p: &Page) -> (bool, bool) {
+                let mut f = p.get("commands_faults").split('\t').map(|v| v == "1");
+                (f.next().unwrap_or(false), f.next().unwrap_or(false))
+            }
+
+            /// Re-check B1 to B3, the review's schedule: a.txt and b.txt missing, 全部移除 accepted, its check held
+            /// after it has found both absent. While it is held, a second 移除全部失效项 is refused; a.txt comes back,
+            /// is removed on its own and added again, pinned and given an alias. Released, the old answer is stale:
+            /// nothing is removed, the replacement keeps its pin and alias, and the row asks again for b.txt alone.
+            #[test]
+            fn a_held_answer_after_a_change_removes_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-hold");
+                let a = setup.root.dir("资料").join("a.txt");
+                let b = setup.root.dir("资料").join("b.txt");
+                let a_s = a.display().to_string();
+                setup.write_user_data(&user_with(&[(&a, false), (&b, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_held_answer_after_a_change_removes_nothing", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("hold_check", ""), ("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                // The thread has its answer (both absent) and is held with it, before anything changes.
+                let p = page(&l, &setup, "the answer held", |p| faults(p).0);
+                assert_eq!(p.get("commands_status"), "正在确认这些条目是否仍然失效…");
+                assert_eq!(checking(&p), "1", "B2: one check pending: {}", p.get("commands_kept"));
+                run(&l, &setup, &[("click", "移除全部失效项")]);
+                let p = page(&l, &setup, "a second 移除全部失效项 refused", |p| p.get("commands_status") == "上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。");
+                assert!(p.get("commands_confirm").starts_with("0\t"), "B2: no second row while one check is pending");
+
+                std::fs::write(&a, b"back").unwrap();
+                run(&l, &setup, &[("select", "a.txt"), ("click", "移除"), ("confirm", "")]);
+                page(&l, &setup, "a.txt removed on its own", |p| p.names() == ["b.txt"]);
+                run(&l, &setup, &[("drop", &a_s)]);
+                page(&l, &setup, "a.txt added again", |p| p.get("commands_status") == "已添加 1 个条目。" && p.names().contains(&"a.txt"));
+                run(&l, &setup, &[("select", "a.txt"), ("click", "固定"), ("alias_text", "zqa"), ("click", "新增别名")]);
+                let p = page(&l, &setup, "the replacement pinned with an alias", |p| {
+                    p.rows.iter().any(|r| r.0.starts_with("a.txt") && r.0.contains("已固定")) && p.aliases.iter().any(|a| a.starts_with("zqa　→　a.txt"))
+                });
+                assert_eq!(checking(&p), "1", "still pending: {}", p.get("commands_kept"));
+                assert!(faults(&p).0, "still held with its answer");
+
+                run(&l, &setup, &[("release_check", "")]);
+                let p = page(&l, &setup, "the stale answer dropped", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
+                assert_eq!(p.get("commands_status"), "已失效的条目有变化，请重新确认。");
+                assert_eq!(p.names(), ["a.txt", "b.txt"], "B1: nothing removed by the stale answer");
+                let (line1, line2) = p.row("a.txt");
+                assert!(line1.contains("已固定") && !line1.contains("已失效"), "the replacement and its pin survive: {line1}");
+                assert!(line2.contains("别名：zqa"), "and its alias: {line2}");
+                assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "b.txt removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert_eq!(p.names(), ["a.txt"], "only the item still missing goes");
+                l.quit();
+            }
+
+            /// Re-check B3, a failed post: the check's wake is lost once. The answer waits in its channel; the page's
+            /// next step takes it, removes the two surely missing items and ends the pending check.
+            #[test]
+            fn a_lost_wake_is_made_up_at_the_next_step() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-wake");
+                let c = setup.root.dir("资料").join("c.txt");
+                let d = setup.root.dir("资料").join("d.txt");
+                setup.write_user_data(&user_with(&[(&c, false), (&d, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_lost_wake_is_made_up_at_the_next_step", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("lose_wake", ""), ("hold_taking", ""), ("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                // The thread sent its answer and skipped the wake; the page takes no answer until the test lets it, so
+                // what is seen here is the state with the answer waiting and no wake.
+                let p = page(&l, &setup, "the wake skipped", |p| faults(p).1);
+                assert_eq!(p.get("commands_status"), "正在确认这些条目是否仍然失效…", "nothing took the answer without a wake");
+                assert_eq!(checking(&p), "1", "{}", p.get("commands_kept"));
+                assert_eq!(p.names(), ["c.txt", "d.txt"]);
+                // Let go, then the next step of the page takes the answer.
+                run(&l, &setup, &[("release_taking", ""), ("query", "")]);
+                let p = page(&l, &setup, "the next step took the answer", |p| p.get("commands_status") == "已移除 2 个自添条目。");
+                assert!(p.names().is_empty(), "{:?}", p.rows);
+                assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
+                l.quit();
+            }
+
+            /// Review 4, SAFE-404: 移除 opened for a.txt, then a drop adds c.txt, which moves the revision. The click on
+            /// the row's 移除 removes nothing: the row is shown again with the focus on 取消, its default. Accepted
+            /// again, a.txt goes.
+            #[test]
+            fn a_stale_remove_click_asks_again_with_the_focus_on_cancel() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-stale");
+                let a = setup.root.dir("资料").join("a.txt");
+                let b = setup.root.dir("资料").join("b.txt");
+                let c = setup.root.dir("资料").join("c.txt");
+                for f in [&a, &b, &c] {
+                    std::fs::write(f, b"stale").unwrap();
+                }
+                let c_s = c.display().to_string();
+                setup.write_user_data(&user_with(&[(&a, false), (&b, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_stale_remove_click_asks_again_with_the_focus_on_cancel", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2"), ("select", "a.txt"), ("click", "移除")]);
+                page(&l, &setup, "the confirm row for a.txt", |p| p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"));
+                run(&l, &setup, &[("drop", &c_s)]);
+                let p = page(&l, &setup, "c.txt added, the row still open", |p| p.names().contains(&"c.txt"));
+                assert!(p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"), "{}", p.get("commands_confirm"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the row shown again", |p| p.get("commands_status") == "这个条目有变化，请重新确认。");
+                assert!(p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"), "{}", p.get("commands_confirm"));
+                assert_eq!(p.get("commands_focus"), "confirm_cancel", "SAFE-404: 取消 keeps the focus");
+                assert_eq!(p.names(), ["a.txt", "b.txt", "c.txt"], "nothing removed by the stale click");
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "a.txt removed", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert_eq!(p.names(), ["b.txt", "c.txt"]);
+                assert_eq!(p.get("commands_focus"), "list", "with no row open, the list has the focus");
+                l.quit();
+            }
+
+            /// Review 4: 全部移除 for missing a.txt, its check held with its answer; the person opens 移除 for a.txt.
+            /// Released, the answer removes a.txt, and the 移除 row closes with it: no row asks for an item that is gone.
+            #[test]
+            fn a_remove_row_closes_when_the_check_removes_its_item() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-dead");
+                let a = setup.root.dir("资料").join("a.txt");
+                setup.write_user_data(&user_with(&[(&a, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("a_remove_row_closes_when_the_check_removes_its_item", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "a.txt failed", |p| p.rows.len() == 1 && p.rows[0].0.contains("已失效"));
+                run(&l, &setup, &[("hold_check", ""), ("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for one", |p| p.get("commands_confirm").starts_with("1\t移除全部 1 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                page(&l, &setup, "the answer held", |p| faults(p).0);
+                run(&l, &setup, &[("select", "a.txt"), ("click", "移除")]);
+                page(&l, &setup, "the 移除 row for a.txt", |p| p.get("commands_confirm").starts_with("1\t移除自添条目「a.txt」"));
+                run(&l, &setup, &[("release_check", "")]);
+                let p = page(&l, &setup, "a.txt removed by the check", |p| p.get("commands_status") == "已移除 1 个自添条目。");
+                assert!(p.names().is_empty(), "{:?}", p.rows);
+                assert_eq!(p.get("commands_confirm"), "0\t", "the 移除 row closed with its item");
+                assert_eq!(p.get("commands_kept").split('\t').nth(3), Some("0"), "{}", p.get("commands_kept"));
+                l.quit();
+            }
+
+            /// Re-check B1, an answer that cannot say: one item's path is a name the system refuses (`try_exists` gives
+            /// an error, ERROR_INVALID_NAME), the other surely missing. Nothing is removed, not even the missing one,
+            /// and the notice counts the item that could not be checked.
+            #[test]
+            fn an_item_that_cannot_be_checked_removes_nothing() {
+                let _one = serial();
+                let _desk = Desk::new();
+                let setup = setup("pr7-unknown");
+                let gone = setup.root.dir("资料").join("gone.txt");
+                let refused = setup.root.dir("资料").join("bad<name>.txt");
+                setup.write_user_data(&user_with(&[(&gone, false), (&refused, false)]));
+                let l = setup.start_test_build();
+                let _evidence = Evidence::new("an_item_that_cannot_be_checked_removes_nothing", &setup, &l);
+                open_settings(&l, &setup);
+                to_commands(&l, &setup);
+                run(&l, &setup, &[("filter", "2")]);
+                page(&l, &setup, "both items failed", |p| p.rows.len() == 2 && p.rows.iter().all(|r| r.0.contains("已失效")));
+                run(&l, &setup, &[("click", "移除全部失效项")]);
+                page(&l, &setup, "the confirm row for two", |p| p.get("commands_confirm").starts_with("1\t移除全部 2 个"));
+                run(&l, &setup, &[("confirm", "")]);
+                let p = page(&l, &setup, "the notice", |p| p.get("commands_status") == "有 1 个条目无法确认是否仍然失效，未移除任何条目。");
+                assert_eq!(p.rows.len(), 2, "B1: nothing removed: {:?}", p.rows);
+                assert!(p.get("commands_confirm").starts_with("0\t"), "no row asks: {}", p.get("commands_confirm"));
+                assert_eq!(checking(&p), "0", "B3: the pending check ended: {}", p.get("commands_kept"));
                 l.quit();
             }
         }

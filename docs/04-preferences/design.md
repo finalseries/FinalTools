@@ -527,3 +527,105 @@ the program the person types in, and a page already shown re-reads names at its 
 - The guard that keeps a press from a recording field while a nested loop of ours runs cannot be reached on the
   desktop, since entering any such loop ends the recording first (a focus loss, a deactivation, the window's move,
   size or menu loop); a unit test covers its decision and a hand check its wiring.
+
+## 8. The command overview, disabling, aliases and user items on the 指令 page (PR 7)
+
+PR 7 adds the fifth page, 指令 (REQ-424 to REQ-427), and the disabled set's effect on 01's session. No crate, `windows`
+feature, hook or timer is added. One short-lived thread checks the paths before 移除全部失效项 removes anything.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The disabled filter | `ft-launcher-core/src/session.rs` | `Event::DisabledEntries` carries `preferences.json`'s 停用的条目 at start and at each change of the file, and refreshes only if the set changed. A disabled entry is in no result, no pinned and no recent area; a menu or row shown before the change opens nothing. Nothing of it is deleted, so enabling it shows it where it was (K-419). `Session::disabled(key)` answers for an entry and a named action alike (an action through 03's `actions.json`), for PR 8's command hotkeys. |
+| D4 | `ft-launcher-core/src/user.rs` | `check_alias`, `add_alias`, `set_aliases` and the new `rename_alias` compare aliases folded as REQ-41 folds a query: case, full-width letters and digits, white space at both ends. An alias added, renamed or set from now on is refused or dropped when it equals another alias of the same entry after folding; different entries may share one. Aliases already in a file are loaded as they are (8.2). `Command::RenameAlias` replaces an alias in its place. |
+| The model | `ft-prefs-core/src/commands.rs` | Pure. The rows (system entries, user items, the named actions this build runs, the content actions), the category filter and the search with 01's matcher over the names and aliases, what each row allows (设置 is never disabled, a content action is never pinned or aliased, only a user item is removed), a row's full details, the alias list with its owners, and every text of the page. |
+| The page | `ft-launcher-win/src/settings/commands.rs` | 查找 and the category list; the overview, an owner-drawn list of two lines a row; under it the selected row whole (名称, 类别 with its marks, 位置, 别名, 快捷键), wrapped; 固定 / 停用 / 移除 for the selected row, 添加文件… / 添加文件夹… / 移除全部失效项 for the list; the alias list with its field, 新增别名, 修改, 删除; one status line under each block. Files dropped on the page are added (`DragAcceptFiles` on the page host while the page shows). |
+| The picker | `ft-launcher-win/src/dialogs.rs` (`pick_files`, `collect_picked`) | 添加文件… takes several files at once: 01's file dialog with `FOS_ALLOWMULTISELECT`, read through `GetResults`. The original 01 picker (`pick_path`) and its launcher caller are unchanged; the 指令 page calls `pick_files` for 添加文件… and `pick_path` for 添加文件夹…, so folders stay one per pick. |
+| The hub | `app.rs` (`commands_apply`) | One edit of the page: pins, user items and aliases go to 01's session as its own commands; an entry's 停用 changes `preferences.json` and an action's changes `actions.json`, each under the store's generation as the other pages do; a removed user item leaves the disabled set too; the paths checked before 全部移除 go to 01's session as its own check does; `commands_live` gives the page the user items with the revision `dispatch` advances. The overview is read again after each edit and when the catalog, 01's user data or a settings file changes. |
+
+### 8.1 Choices and their reasons
+
+- **A filter, not a deletion.** REQ-425 says a disabled command is kept; the session leaves it out where it would show
+  and keeps the pin, its place, the aliases and the usage history, so enabling it again is exact.
+- **03's switch for actions.** A named or content action has one 停用 setting, `actions.json`'s `disabled`; the page
+  writes that one, so 03's own settings and the page cannot disagree.
+- **Confirm rows, not dialogs** (SAFE-404). 移除 and 移除全部失效项 open a row under the buttons with 取消 focused. No
+  nested message loop is entered, so the tray, 退出 and the hotkeys need nothing new, and a held Enter lands on 取消.
+- **Confirm rows act as they were shown; 全部移除 checks first.** 已失效 is 01's last check, which may be older than
+  the row: a file can come back while the row is open. So 全部移除 asks again whether each named path exists, on a
+  thread of its own (a path on a share may take long to answer, so a check on the UI thread at the click could not be
+  bounded). The page's handlers step one pure state machine (`ft-prefs-core/src/bulk.rs`, `Flow`) through a small
+  interface to the page (`World`), so the order below is the tested order:
+  - **One revision, advanced where things change.** `app.rs` keeps one counter for the user items and what belongs to
+    them, advanced in `dispatch`, in the same step as the change, before anything else runs: when 01's session
+    answers an event with `SaveUserData` (every add, removal, re-add, pin, unpin, alias add, rename or removal, the
+    usage history, from the page or the input window alike) or the event is a check that changes an item's 已失效
+    mark (`advances`, `marks_change`). Nothing in 01's session changes: a test drives 01's own `Session` through
+    random schedules of every command, the input window's menu, launches and their outcomes, checks and catalog
+    replacements, and shows that no step changes the user data or a mark without advancing the revision.
+  - **A row acts as it was shown.** Each confirm row carries what it names and the revision it was shown at. A click
+    on its 移除 or 全部移除 goes to the flow before any answer is taken; if the revision or what the row names differs
+    from the live state, the click removes nothing and the row is shown again with the live state, the focus on 取消 (这个条目有变化，请重新
+    确认。 or 已失效的条目有变化，请重新确认。). No refresh or answer puts another row in place of an open one, so a click on
+    移除 can never accept a 全部移除 row, nor the reverse.
+  - **The decision reads the revision live; removal follows in the same step** (B1). When an answer is taken, the
+    revision is read then and compared with the one the check started at. Only if they are equal and every confirmed
+    path was found surely absent (`Path::try_exists` returned `Ok(false)`) are the confirmed keys removed, right then,
+    with no refresh, answer or message in between; an open 移除 row for one of them closes in that same step. An error for any item removes nothing, and the status line counts
+    the items that could not be checked. A moved revision removes nothing, and the 全部移除 row asks again with the live
+    count; if another confirm row is open then, it stays and the status line says 确认期间自添条目有变化，未移除任何条目。.
+  - **One check, and it always ends** (B2, B3). 移除全部失效项 while a check is pending opens no row and says so. The
+    check ends when its answer is taken, when its thread cannot start, when the thread ends without an answer, and
+    when the page goes (`dispose`). The thread sends its answer to a channel and posts a wake to the page host (three
+    tries, 50 ms apart); every refresh and click of the page also takes a waiting answer. An empty wake changes
+    nothing.
+  The model's tests run random schedules over the person's steps, the thread's answers (absent, present, error) and
+  its death, every kind of change, files coming and going, 01's checks, refreshes and disposal, and assert at every
+  removal that a confirmation allows it. Two fault seams exist only in test builds (the thread held with its answer,
+  one wake skipped), each with a signal in the test state, for the desktop tests.
+- **The page lets go when it goes.** One function (`dispose`) drops the rows, the indexed names, the aliases, the
+  confirm row, a pending check and the matcher's scratch. It runs when the page is switched away and when the window
+  is destroyed (`WM_DESTROY`, before its children go), so a later refresh finds no page and sends nothing to a
+  control that is gone. The page is registered only after its first fill, so a layout during its making never places
+  the page before it.
+- **Wrapped text, measured.** A row's two lines can cut a long name or path, so the selected row is also shown whole
+  under the overview. A static control "left-aligns the text in the rectangle... Words that are longer than the width
+  of the control are truncated" (SS_LEFT), so a long path would lose its end. The page breaks such text itself: each
+  line ends after the last space, path separator or CJK character that fits (`GetTextExtentExPointW` in the label's
+  font), else after the last character that fits, never between the two halves of a surrogate pair and always at least one whole character, so every line makes progress; a line that cannot be measured (the call fails) is kept whole, as the label would show it. The breaking is pure (`ft-prefs-core/src/wrap.rs`) and tested. Lines are joined by CR-LF ("A carriage return-line feed
+  sequence also breaks the line", DT_WORDBREAK). Each wrapped label (the details, the status lines, the confirm
+  question) gets the height DrawTextW measures for that text ("DrawText returns the height of the formatted text but
+  does not draw the text", DT_CALCRECT), so a long name cannot push the warning out of its row.
+- **Several files at once, no buffer.** The multiple-selection buffer form (`dir\0file1\0file2\0\0`) belongs to
+  `GetOpenFileName`; 01's dialog is `IFileOpenDialog`, whose results are an `IShellItemArray`, read item by item, so
+  there is no buffer to split or to size. FOS_ALLOWMULTISELECT: "Enables the user to select multiple items in the
+  open dialog." "Note that when this flag is set, the IFileOpenDialog interface must be used to retrieve those
+  items." GetResults: "This method can be used whether the selection consists of a single item or multiple items."
+  "Show must return a success code for a result to be available to IFileOpenDialog::GetResults." Show's one listed
+  error is HRESULT_FROM_WIN32(ERROR_CANCELLED): "The user closed the window by cancelling the operation." GetCount:
+  "When this method returns, contains the number of items in the IShellItemArray." GetItemAt: "This function returns
+  E_FAIL if the requested index is out of bounds of the IShellItemArray." The collection (`collect_picked`) is tested
+  without a dialog: the count, an item without a readable path (left out and counted), an empty selection, a cancel,
+  the same path twice (taken once, by 01's path identity).
+- **Drops.** Of `iFile`: "If the value of this parameter is 0xFFFFFFFF, DragQueryFile returns a count of the files
+  dropped." Of the return value: "If the index value is between zero and the total number of dropped files, and the
+  lpszFile buffer address is NULL, the return value is the required size, in characters, of the buffer, not
+  including the terminating null character." (Microsoft Learn, DragQueryFileW.) DragAcceptFiles says only that a
+  window that calls it with TRUE "has identified itself as able to process the WM_DROPFILES message from File
+  Manager". Every path of one drop is one add, so its status counts them together.
+
+### 8.2 Limits
+
+- **Old files with two spellings of one alias.** Before D4, 01 accepted `Foo` and `ＦＯＯ` as two aliases of one entry.
+  A `userdata.json` written then is loaded as it is (01's loading and validation are sealed and unchanged): both
+  show in the alias list and in the row, both find the entry, and neither is merged. The user can delete either on
+  the page. A new alias equal to them after folding is refused, and a rename keeps the rule.
+- The Microsoft pages do not say whether a drop on a child control reaches the window that accepted files; a real
+  drag and a real multiple pick are the owner's hand checks, and the desktop tests add through the page's script seam.
+- **A page that keeps saying 正在确认….** If a path's check never comes back (a network share that never answers),
+  or its answer came but every wake failed and the page is left idle, the status line keeps saying
+  正在确认这些条目是否仍然失效… and nothing is removed. In the second case any click or change on the page shows the
+  result. In the first, 移除全部失效项 says 上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。;
+  switching to another page and back, or closing and reopening settings, drops the check, and the person can try
+  again. No time limit is added (the coordinator's ruling).
+- The 绑定快捷键 button of REQ-425 comes with PR 8; this page shows the bound hotkeys.
+- A usage change made in the input window while the page shows is seen at the page's next refresh.

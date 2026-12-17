@@ -2,7 +2,7 @@
 //! The Windows crate turns effects into calls and what the system reports into events.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -318,6 +318,8 @@ pub enum Command {
     SetAliases(EntryKey, Vec<String>),
     AddAlias { key: EntryKey, alias: String },
     RemoveAlias { key: EntryKey, alias: String },
+    /// 04-preferences' REQ-427: the entry's alias `old` becomes `new`, in its place, under [`crate::user::check_alias`].
+    RenameAlias { key: EntryKey, old: String, new: String },
     ClearHistory,
     Pin(EntryKey),
     Unpin(EntryKey),
@@ -383,6 +385,9 @@ pub enum Event {
     SettingsChanged(Settings),
     /// 03's settings (spec 2.8): applied at once, never saved by the launcher.
     ActionSettingsChanged(ActionSettings),
+    /// 04-preferences' 停用的条目 (REQ-425): these entries are left out of the results, the pinned and the recent
+    /// areas, and nothing of theirs is deleted. Actions are switched off through [`Event::ActionSettingsChanged`].
+    DisabledEntries(BTreeSet<EntryKey>),
     MonitorsChanged(Vec<MonitorInfo>),
     Command(Command),
 }
@@ -480,6 +485,8 @@ pub struct Session {
     next_ticket: u64,
     menu: Option<OpenMenu>,
     actions: ActionSettings,
+    /// 04-preferences' disabled entries (REQ-425): shown nowhere, kept everywhere.
+    disabled: BTreeSet<EntryKey>,
     /// The named actions this build runs, with their lookup names.
     named: Vec<Arc<NamedItem>>,
     asking: Option<Asking>,
@@ -557,6 +564,7 @@ impl Session {
             next_ticket: 1,
             menu: None,
             actions,
+            disabled: BTreeSet::new(),
             named: named_items().to_vec(),
             asking: None,
             swallow_release: false,
@@ -590,6 +598,26 @@ impl Session {
     pub fn catalog(&self) -> &Arc<CatalogSnapshot> {
         &self.catalog
     }
+    /// Whether `key` is disabled (04-preferences' REQ-425): an entry in the disabled set, or a named action switched
+    /// off in 03's settings. Neither shows anywhere, and neither may be run by a command hotkey.
+    pub fn disabled(&self, key: &EntryKey) -> bool {
+        match key.named() {
+            Some(n) => !self.actions.enabled(n),
+            None => self.disabled.contains(key),
+        }
+    }
+
+    /// The disabled entries as the session holds them.
+    pub fn disabled_entries(&self) -> &BTreeSet<EntryKey> {
+        &self.disabled
+    }
+
+    /// Every entry a query can find, disabled ones included, each with its aliases: the catalog's, then the user
+    /// items (04-preferences' REQ-424).
+    pub fn entries(&self) -> &SearchSet {
+        &self.set
+    }
+
     pub fn action_settings(&self) -> &ActionSettings {
         &self.actions
     }
@@ -928,6 +956,12 @@ impl Session {
                 }
                 self.refresh(&mut out);
             }
+            Event::DisabledEntries(keys) => {
+                if keys != self.disabled {
+                    self.disabled = keys;
+                    self.refresh(&mut out);
+                }
+            }
             Event::SettingsChanged(settings) => {
                 if settings.hotkey != self.settings.hotkey {
                     out.push(Effect::RegisterHotkey(settings.hotkey));
@@ -1086,6 +1120,9 @@ impl Session {
     fn open(&mut self, now: u64, n: usize, out: &mut Vec<Effect>) {
         match self.view.pick(n) {
             Some(Pick::Entry(row)) => {
+                if self.disabled.contains(&row.entry.key) {
+                    return;
+                }
                 let (entry, query) = (row.entry.clone(), self.row_query(row.section));
                 self.launch(now, entry, query, OpenHow::Open, out);
             }
@@ -1316,6 +1353,11 @@ impl Session {
                 return;
             }
         };
+        // A menu shown before its entry was disabled launches nothing (04-preferences' REQ-425).
+        if self.disabled.contains(&key) && matches!(item, MenuItem::OpenLocation | MenuItem::RunAsAdmin) {
+            self.menu = None;
+            return;
+        }
         match item {
             MenuItem::OpenLocation => self.launch(now, entry, None, OpenHow::OpenLocation, out),
             MenuItem::RunAsAdmin => self.launch(now, entry, menu.query, OpenHow::RunAsAdmin, out),
@@ -1360,6 +1402,7 @@ impl Session {
                 set_changed = self.user.add_alias(&key, &alias);
             }
             Command::RemoveAlias { key, alias } => set_changed = self.user.remove_alias(&key, &alias),
+            Command::RenameAlias { key, old, new } => set_changed = self.user.rename_alias(&key, &old, &new).is_ok(),
             Command::ClearHistory => self.user.clear_history(),
             Command::Pin(key) => {
                 if self.resolve(&key).is_none() {
@@ -1419,7 +1462,9 @@ impl Session {
         let cx = Context { attached, typed: &self.text, window: self.front.window.as_ref() };
         match Query::parse(&self.text) {
             Some(q) => {
-                let hits = search(&q, &self.set, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
+                let mut hits = search(&q, &self.set, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
+                // 04-preferences' REQ-425: a disabled entry is in no result.
+                hits.retain(|h| !self.disabled.contains(&h.entry.key));
                 // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
                 let on: Vec<Arc<NamedItem>> = self.named.iter().filter(|i| self.actions.enabled(i.action)).cloned().collect();
                 let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
@@ -1480,7 +1525,7 @@ impl Session {
                 }
             }
             None => {
-                let (pinned, recent) = empty_areas(&self.set, &self.user, &self.settings, &self.actions);
+                let (pinned, recent) = empty_areas_without(&self.set, &self.user, &self.settings, &self.actions, &self.disabled);
                 for (section, list) in [(Section::Pinned, pinned), (Section::Recent, recent)] {
                     if list.is_empty() {
                         continue;
@@ -1535,11 +1580,24 @@ pub enum Zoned {
 /// out pinned keys (REQ-61 to REQ-66). Keys with nothing to show right now are skipped, not dropped: an entry that
 /// is not there, or a named action switched off (03's spec 2.8, K-25) or not run by this build.
 pub fn empty_areas(set: &SearchSet, user: &UserData, settings: &Settings, actions: &ActionSettings) -> (Vec<Zoned>, Vec<Zoned>) {
+    empty_areas_without(set, user, settings, actions, &BTreeSet::new())
+}
+
+/// [`empty_areas`] with the disabled entries skipped like a key with nothing to show (04-preferences' REQ-425): their
+/// pins and recents stay recorded, so enabling one shows it again in its place.
+pub fn empty_areas_without(
+    set: &SearchSet,
+    user: &UserData,
+    settings: &Settings,
+    actions: &ActionSettings,
+    disabled: &BTreeSet<EntryKey>,
+) -> (Vec<Zoned>, Vec<Zoned>) {
     // While "search local apps" is off, entries from the REQ-20 sources are not shown in either area; their
     // pins and recents stay recorded, so turning the setting on shows them again in the same order (the
     // code owner's answer of 2026-12-04). The display limits apply to what is shown.
     let resolve = |k: &EntryKey| match k.named() {
         Some(n) => (route(n).is_some() && actions.enabled(n)).then_some(Zoned::Named(n)),
+        None if disabled.contains(k) => None,
         None => set.get(k).map(|i| i.entry.clone()).filter(|e| settings.search_local_apps || !e.is_system()).map(Zoned::Entry),
     };
     let pinned: Vec<Zoned> = user.pinned.iter().filter_map(resolve).take(settings.pinned_limit as usize).collect();
@@ -1591,6 +1649,11 @@ pub mod confirm {
     }
 }
 
+/// Whether this build runs a named action: one it does not run shows nowhere (04-preferences' overview included).
+pub fn runs(n: Named) -> bool {
+    route(n).is_some()
+}
+
 fn route(n: Named) -> Option<Route> {
     match n {
         Named::Lock | Named::Sleep | Named::SignOut | Named::Restart | Named::ShutDown | Named::Screenshot => Some(Route::System),
@@ -1634,6 +1697,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::MonitorsChanged(_)
         | Event::Command(_)
         | Event::ActionSettingsChanged(_)
+        | Event::DisabledEntries(_)
         | Event::LastCopy(_) => ToConfirm::Keeps,
         Event::Hotkey { .. } | Event::SecondInstance { .. } | Event::TextChanged(_) | Event::Deactivated | Event::DragEnded { .. } => {
             ToConfirm::Cancels { swallowed: false }
