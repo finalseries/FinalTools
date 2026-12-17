@@ -1649,6 +1649,11 @@ pub mod confirm {
     }
 }
 
+/// Whether this build runs a named action: one it does not run shows nowhere (04-preferences' overview included).
+pub fn runs(n: Named) -> bool {
+    route(n).is_some()
+}
+
 fn route(n: Named) -> Option<Route> {
     match n {
         Named::Lock | Named::Sleep | Named::SignOut | Named::Restart | Named::ShutDown | Named::Screenshot => Some(Route::System),

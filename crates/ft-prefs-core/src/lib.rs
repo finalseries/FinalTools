@@ -29,6 +29,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod commands;
 pub mod fields;
 pub mod groups;
 pub mod hotkey;
