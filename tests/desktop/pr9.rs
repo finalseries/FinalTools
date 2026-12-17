@@ -19,7 +19,7 @@ use ft_prefs_core::clipfields::ClipField;
 use ft_prefs_core::cliphold::{self, Limits};
 use ft_prefs_core::groups::{decode, Group, Value};
 
-use super::kit::*;
+use crate::kit::*;
 
 const QUERY: usize = 5;
 const CLOSE: usize = 3;
