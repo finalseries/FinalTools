@@ -7,6 +7,8 @@ use ft_actions_core::search::{default_engines, Engine, EngineError, TemplateErro
 use ft_actions_core::settings::{ActionSettings, BringIn, TerminalSetting};
 use ft_actions_core::terminal::{CommandError, Terminal};
 
+pub mod draft;
+
 /// The 带入时限 rows, in order.
 pub const BRING_IN: [(BringIn, &str); 5] = [
     (BringIn::Off, "关闭"),

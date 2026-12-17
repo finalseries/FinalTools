@@ -4,12 +4,12 @@
 //! confirmed first in a dialog that defaults to 取消 (SAFE-404).
 //!
 //! It also holds two pieces of state: whether 详细日志 is on, which [`super::trace`] reads, and the record of the
-//! limits the clipboard engine runs with ([`cliphold`]), kept in `clipboard-hold.json`. The engine starts on the
-//! recorded limits; stored limits that would remove recorded items and reach the app by any path but the person's
+//! limits the clipboard engine runs with ([`cliphold`]), kept in `clipboard-hold.json`. The engine starts on the higher
+//! of the stored and the recorded limits; stored limits that would remove recorded items and reach the app by any path but the person's
 //! confirmed step (a reset, an outside edit, an edit made while it was not running) are held until the removal is
 //! confirmed (按当前设置整理历史, or an edit of a limit) or the stored limits remove nothing.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 #[cfg(any(test, feature = "desktop-tests"))]
 use std::io::Write as _;
@@ -47,6 +47,11 @@ thread_local! {
     static RECORD: Cell<Record> = const { Cell::new(Record::UNKNOWN) };
     /// Inside a change of the 剪贴板历史 page or PR 10's apply: arrivals are reconciled once, at its end.
     static IN_CHANGE: Cell<bool> = const { Cell::new(false) };
+    /// What [`hold_from`] read at start, for [`engine_view`]: the data folder, the record (`None`: not known) and
+    /// whether the clipboard settings were reset.
+    static READ: RefCell<Option<(PathBuf, Option<Record>, bool)>> = const { RefCell::new(None) };
+    /// The start [`engine_view`] worked out: for which stored settings, and what the engine starts on.
+    static START: Cell<Option<(ClipSettings, ClipSettings)>> = const { Cell::new(None) };
 }
 
 /// The log's file names, in the data folder ([`ft_win_common::util::open_log`]'s).
@@ -121,22 +126,19 @@ fn read_record(data_dir: &Path) -> Option<Record> {
     cliphold::decode(std::fs::read_to_string(record_file(data_dir)).ok().as_deref())
 }
 
-/// At start, before the engine: the record of the limits it ran with. Not known (no file, unreadable, damaged): the
-/// range maxima (T2), written at the attachment's reconcile.
+/// At start, before the engine: reads the record of the limits it ran with (not known: no file, unreadable, damaged,
+/// another format, out of range). [`engine_view`] works out the start from it.
 pub(super) fn hold_from(data_dir: &Path, report: &[(Holder, Report)]) {
     let read = read_record(data_dir);
-    let r = read.unwrap_or(Record::UNKNOWN);
-    RECORD.with(|c| c.set(r));
+    RECORD.with(|c| c.set(read.unwrap_or(Record::UNKNOWN)));
+    START.with(|c| c.set(None));
     let reset = report.iter().any(|(h, r)| *h == Holder::Group(Group::Clipboard) && matches!(r, Report::Defaults(_)));
-    let l = r.applied;
-    log(&format!(
-        "clipboard history: starts on {} items, {} days, {} bytes of images ({}){}",
-        l.max_items,
-        l.retention_days,
-        l.image_total,
-        if read.is_some() { "as recorded" } else { "no record: the range maxima" },
-        if reset { "; the settings were reset" } else { "" }
-    ));
+    READ.with(|c| *c.borrow_mut() = Some((data_dir.to_path_buf(), read, reset)));
+}
+
+/// Whether a clipboard history is there at this start: its folder, or (test builds) a seed about to be written.
+fn history_there(data_dir: &Path) -> bool {
+    ft_clip_win::store::clipboard_dir(data_dir).exists() || (cfg!(feature = "desktop-tests") && data_dir.join("test-clip-seed.txt").exists())
 }
 
 /// The limits the engine runs with: the engine's, or the record's while it is not attached.
@@ -149,9 +151,38 @@ pub(super) fn held() -> bool {
     super::with(|a| a.clip).is_some_and(|c| cliphold::held(&c, applied()))
 }
 
-/// The settings the engine starts on for stored settings `c`: `c` with the recorded limits (T1).
+/// The settings the engine starts on for stored settings `c` (R1, R2): each limit at the higher of `c`'s and the
+/// record's; an unknown record is the range maxima when a history is there, and `c` on a first run. Worked out once
+/// per start: the record is written first whenever it differs from the one read (a failed write is tried again at
+/// each reconcile, which reads the file again).
 pub(super) fn engine_view(c: ClipSettings) -> ClipSettings {
-    cliphold::start(c, RECORD.with(|r| r.get()))
+    if let Some((_, s)) = START.with(|x| x.get()).filter(|(asked, _)| *asked == c) {
+        return s;
+    }
+    let Some((dir, read, reset)) = READ.with(|x| x.borrow().clone()) else {
+        return cliphold::start(c, None, true).0;
+    };
+    let history = history_there(&dir);
+    let (s, r) = cliphold::start(c, read, history);
+    RECORD.with(|x| x.set(r));
+    START.with(|x| x.set(Some((c, s))));
+    let l = r.applied;
+    log(&format!(
+        "clipboard history: starts on {} items, {} days, {} bytes of images ({}){}",
+        l.max_items,
+        l.retention_days,
+        l.image_total,
+        match (read, history) {
+            (Some(_), _) => "the higher of the stored and the recorded limits",
+            (None, true) => "no record: the range maxima",
+            (None, false) => "no history yet: the stored limits",
+        },
+        if reset { "; the settings were reset" } else { "" }
+    ));
+    if read != Some(r) {
+        let _ = write_record(&dir, r);
+    }
+    s
 }
 
 fn write_record(data_dir: &Path, r: Record) -> bool {
@@ -864,28 +895,47 @@ mod tests {
     }
 
     #[test]
-    fn with_no_record_the_engine_starts_on_the_maxima() {
+    fn with_no_record_the_engine_starts_on_the_maxima_over_a_history_and_on_the_stored_limits_on_a_first_run() {
         // On 66e0966 a missing file read as no hold and the engine started on the stored limits.
         let d = temp("none-record");
         let c = ClipSettings { max_items: 3, retention_days: 1, record: false, ..ClipSettings::default() };
+        // R2: no history store yet: the stored limits, and the record written with them.
+        hold_from(&d, &[]);
+        assert_eq!(engine_view(c), c);
+        assert_eq!(read_record(&d), Some(Record { applied: Limits::of(&c), told: None }));
+        // A history and no record: the range maxima, written first.
+        std::fs::create_dir_all(ft_clip_win::store::clipboard_dir(&d)).unwrap();
         for report in [vec![], vec![(Holder::Group(Group::Clipboard), Report::Defaults("clipboard.json.bad".into()))]] {
+            std::fs::remove_file(record_file(&d)).unwrap();
             hold_from(&d, &report);
             assert_eq!(engine_view(c), Limits::MAX.on(c));
+            assert_eq!(read_record(&d).map(|r| r.applied), Some(Limits::MAX));
         }
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn the_engine_starts_on_the_recorded_limits_and_a_damaged_record_on_the_maxima() {
+    fn the_engine_starts_on_the_higher_of_the_stored_and_recorded_limits_and_a_damaged_record_on_the_maxima() {
         let d = temp("record");
+        std::fs::create_dir_all(ft_clip_win::store::clipboard_dir(&d)).unwrap();
         let r = Record { applied: Limits { max_items: 2000, retention_days: 3650, image_total: 1 << 30 }, told: None };
         assert!(write_record(&d, r));
         assert_eq!(read_record(&d), Some(r));
         hold_from(&d, &[]);
         let low = ClipSettings { retention_days: 90, ..ClipSettings::default() };
         assert_eq!(engine_view(low).retention_days, 3650, "an offline lowering starts on what the engine ran on");
+        assert_eq!(engine_view(low).retention_days, 3650, "worked out once: the same start again");
+        assert_eq!(read_record(&d), Some(r), "the record already says so: not written again");
         let high = ClipSettings { retention_days: 3650, max_items: 2000, ..ClipSettings::default() };
+        hold_from(&d, &[]);
         assert_eq!(engine_view(high), high, "an unchanged start runs the stored settings (T5)");
+        // R1: a stored raise above an older, lower record starts on the stored value and is written first.
+        let old = Record { applied: Limits { max_items: 3, ..r.applied }, told: None };
+        assert!(write_record(&d, old));
+        let ten = ClipSettings { max_items: 10, ..high };
+        hold_from(&d, &[]);
+        assert_eq!(engine_view(ten).max_items, 10, "the higher of the two");
+        assert_eq!(read_record(&d).map(|r| r.applied.max_items), Some(10), "written before the engine starts");
         for damaged in ["{damaged", r#"{"v":1,"held":{"max_items":5,"retention_days":5,"image_total":5}}"#] {
             std::fs::write(record_file(&d), damaged).unwrap();
             hold_from(&d, &[]);

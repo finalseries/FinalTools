@@ -467,6 +467,25 @@ fn stored_engines(setup: &Setup) -> Option<Vec<String>> {
     Some(a.engines.iter().map(|e| e.name().to_string()).collect())
 }
 
+/// The stored engines' names and switches, in order.
+fn stored_engine_rows(setup: &Setup) -> Option<Vec<(String, bool)>> {
+    let text = std::fs::read_to_string(setup.data.join(Group::Actions.file())).ok()?;
+    let Value::Actions(a) = decode(Group::Actions, &text).ok()? else { return None };
+    Some(a.engines.iter().map(|e| (e.name().to_string(), e.enabled)).collect())
+}
+
+fn engine_rows_saved(setup: &Setup, what: &str, pred: impl Fn(&[(String, bool)]) -> bool) -> Vec<(String, bool)> {
+    let mut last = None;
+    assert!(
+        wait_until(WAIT, || {
+            last = stored_engine_rows(setup);
+            last.as_deref().is_some_and(&pred)
+        }),
+        "{what}: actions.json engines {last:?}"
+    );
+    last.unwrap_or_default()
+}
+
 fn engines_saved(setup: &Setup, what: &str, pred: impl Fn(&[String]) -> bool) -> Vec<String> {
     let mut last = None;
     assert!(
@@ -485,9 +504,10 @@ fn select_engine(l: &Launcher, setup: &Setup, r: usize) -> BTreeMap<String, Stri
     query(l, setup, &format!("row {r} and its draft"), |m| form(m, ids::ENGINES).starts_with(&format!("{r}\t")) && !form(m, ids::ENGINE_NAME).is_empty())
 }
 
-/// G1-4 with two identical engines (B): the selection is kept by its row, so (1) the second of two identical rows,
-/// selected and edited, is the one 保存修改 replaces; (2) the first, edited without saving and removed, leaves no draft
-/// behind, and 保存修改 then replaces nothing, so the identical row that remains keeps its name.
+/// G1-4 and R3 with two engines of one name and template (B): what was typed on a row is saved onto that row or onto
+/// none, so (1) the second of the two (switched off), selected and edited, is the one 保存修改 replaces; (2) with both
+/// equal again (switched on), the first, edited without saving and removed, leaves no draft behind, and 保存修改 then
+/// replaces nothing, so the equal row that remains keeps its name.
 #[test]
 fn identical_engines_keep_the_selected_row() {
     let _one = serial();
@@ -503,7 +523,8 @@ fn identical_engines_keep_the_selected_row() {
     click(&l, ids::ADD);
     query(&l, &setup, "the twin added and selected", |m| form(m, ids::ENGINES) == format!("{n}\t{}", n + 1));
     click(&l, ids::TOGGLE);
-    engines_saved(&setup, "the twin saved", |e| e.len() == n + 1 && e[0] == name && e[n] == name);
+    let first_on = stored_engine_rows(&setup).and_then(|e| e.first().map(|(_, on)| *on)).expect("the first row");
+    engine_rows_saved(&setup, "the twin saved, switched off", |e| e.len() == n + 1 && e[0] == (name.clone(), first_on) && e[n] == (name.clone(), false));
 
     // (1) The second twin selected, renamed, saved: that row changes, the first keeps its name.
     select_engine(&l, &setup, n);
@@ -514,10 +535,15 @@ fn identical_engines_keep_the_selected_row() {
     let m = query(&l, &setup, "the renamed row still selected", |m| form(m, ids::ENGINES).starts_with(&format!("{n}\t")));
     assert_eq!(form(&m, ids::ENGINE_REASON), "", "no reason shows");
 
-    // Twins again.
+    // Twins again: the same name, then switched as the first row is.
     typed(&l, &setup, ids::ENGINE_NAME, TYPE, &name);
     click(&l, ids::SAVE);
-    engines_saved(&setup, "twins again", |e| e.len() == n + 1 && e[n] == name);
+    engines_saved(&setup, "the name back", |e| e.len() == n + 1 && e[n] == name);
+    if first_on {
+        click(&l, ids::TOGGLE);
+    }
+    engine_rows_saved(&setup, "twins again", |e| e.len() == n + 1 && e[n] == e[0]);
+    query(&l, &setup, "the twin still selected", |m| form(m, ids::ENGINES).starts_with(&format!("{n}\t")));
 
     // (2) The first twin selected, edited without saving, removed: no draft is left for the twin that remains.
     select_engine(&l, &setup, 0);
@@ -531,6 +557,28 @@ fn identical_engines_keep_the_selected_row() {
     let e = engines_saved(&setup, "the removal saved", |e| e.len() == n);
     assert_eq!(e[n - 1], name, "the remaining twin keeps its name: {e:?}");
     assert!(!e.iter().any(|x| x == "改过"), "the removed row's draft was written nowhere: {e:?}");
+    close_settings(&l);
+}
+
+/// R3 on the page, the reviewer's second case: row 0 typed on, 下移, 保存修改. The move shows the list again at once;
+/// the draft follows its row once, so the save lands on the moved row and the row now above keeps its name.
+#[test]
+fn a_draft_moved_down_then_saved_lands_on_its_own_row() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("pr9-move-save");
+    let l = setup.start_test_build();
+    open_page(&l, &setup, "动作");
+    let m = select_engine(&l, &setup, 0);
+    let a = form(&m, ids::ENGINE_NAME).to_string();
+    typed(&l, &setup, ids::ENGINE_NAME, TYPE, "移后");
+    click(&l, ids::DOWN);
+    let moved = engines_saved(&setup, "moved down", |e| e.len() > 1 && e[1] == a);
+    let b = moved[0].clone();
+    query(&l, &setup, "the moved row selected", |m| form(m, ids::ENGINES).starts_with("1\t"));
+    click(&l, ids::SAVE);
+    let e = engines_saved(&setup, "saved onto the moved row", |e| e.len() == moved.len() && e[1] == "移后");
+    assert_eq!(e[0], b, "the row above keeps its name: {e:?}");
     close_settings(&l);
 }
 
