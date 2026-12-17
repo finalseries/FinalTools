@@ -2731,9 +2731,10 @@ mod tests {
             dir
         }
 
-        fn listing(dir: &Path) -> Vec<(String, Vec<u8>)> {
-            let mut v: Vec<(String, Vec<u8>)> =
-                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())).collect();
+        /// The folder's files and their bytes; `None` for one held open with no sharing.
+        fn listing(dir: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+            let mut v: Vec<(String, Option<Vec<u8>>)> =
+                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).ok())).collect();
             v.sort();
             v
         }
