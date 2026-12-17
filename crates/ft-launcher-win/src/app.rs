@@ -578,6 +578,13 @@ pub fn run(opts: Options) -> i32 {
             return 4;
         }
     };
+    // PR B (decision 20): a downloaded update that waited through a session's end is installed before anything
+    // else, once no other copy runs on this data folder; the installer starts the new version and this process ends.
+    if update::pending_at_start(&opts.update, &opts.data_dir, opts.data_dir_given) {
+        log("a waiting update is being installed; this start ends");
+        flush_log(Duration::from_secs(2));
+        return 0;
+    }
     // The window first, then the settings and the hotkey (PERF-04). The window gets the name a second start
     // finds it by only after the hotkey is registered: whoever finds it can summon it.
     let Some(h) = guarded("window creation", create_windows).flatten() else {
@@ -1583,6 +1590,10 @@ fn finish_close() {
     // PR 6: the guard first, so no event or posted evaluation changes a row after the release (N8); its hooks go
     // before the windows. WM_DESTROY closes it again, which does nothing more.
     crate::guard::close();
+    // PR B: the person's 退出 installs a downloaded update as FinalTools exits (decision 20); then a download under
+    // way is stopped and its partial file removed before the windows go.
+    update::at_exit();
+    update::stop();
     if let Some((_, unresolved)) = crate::guard::hooks() {
         log(&format!("guard: closed; {unresolved} hooks unresolved"));
     }
@@ -6767,11 +6778,18 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             write_test_state();
             Some(LRESULT(0))
         }
-        // The Windows session may end: FinalTools never holds it up.
-        WM_QUERYENDSESSION => Some(LRESULT(1)),
-        // It ends: the process may be stopped once this returns, so what waits is written now.
+        // The Windows session may end: FinalTools never holds it up ("Applications should respect the user's
+        // intentions and return TRUE", Microsoft Learn, WM_QUERYENDSESSION, 2026-12-18). PR B: from here on no
+        // installer is started; a downloaded update waits for the next start.
+        WM_QUERYENDSESSION => {
+            update::session_ending();
+            Some(LRESULT(1))
+        }
+        // It ends: "the session can end any time after all applications have returned from processing this message"
+        // (Microsoft Learn, WM_ENDSESSION, 2026-12-18), so what waits is written now and nothing new is started.
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                update::session_ending();
                 // One wait in all: the data, then the log, within the one limit; nothing before them waits.
                 let until = Instant::now() + FLUSH_WITHIN;
                 guarded("mailboxes", || drain_for_save(until));
@@ -6788,6 +6806,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_DESTROY => {
             crate::guard::close();
+            update::stop();
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
             Some(LRESULT(0))

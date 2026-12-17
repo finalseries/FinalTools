@@ -82,6 +82,14 @@ pub struct Release {
     pub signed: Vec<u8>,
 }
 
+impl Release {
+    /// The manifest this release decodes from again, for `update.json` (a downloaded installer waiting to be
+    /// installed); `decode(&encode(&r.to_manifest()))` gives `r` back.
+    pub fn to_manifest(&self) -> Manifest {
+        Manifest { v: FORMAT, version: self.version.to_string(), file: self.file.clone(), size: self.size, sha256: hex::encode(&self.sha256), sig: base64::encode(&self.signature) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// Not the JSON object of a manifest.
@@ -158,6 +166,8 @@ mod tests {
         assert_eq!(hex::encode(&r.sha256), m.sha256);
         assert_eq!(r.signature, [7u8; 64]);
         assert_eq!(r.signed, signing_line(&m.version, &m.file, m.size, &m.sha256));
+        assert_eq!(r.to_manifest(), m, "the manifest comes back whole");
+        assert_eq!(decode(&encode(&r.to_manifest())), Ok(r.clone()));
         // Unknown fields and any spacing are taken; the shape is what counts.
         let spaced = format!("{{ \"v\": 1, \"version\": \"0.1.1\", \"file\": \"{}\", \"size\": {}, \"sha256\": \"{}\", \"sig\": \"{}\", \"note\": \"x\" }}", m.file, m.size, m.sha256, m.sig);
         assert_eq!(decode(&spaced).unwrap(), r);

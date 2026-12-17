@@ -3,6 +3,7 @@
 //! nothing here logs or keeps state.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use ft_update_core::installer;
 use ft_update_core::manifest::{self, Release, MAX_MANIFEST};
@@ -53,8 +54,9 @@ fn serde_version(text: &str) -> Option<Version> {
 }
 
 /// The installer of `release` under `folder`, fetched from `url` unless a file of that name, size and hash is there
-/// already, and checked against the manifest's hash. On any failure nothing of the download stays.
-pub fn download(url: &str, user_agent: &str, release: &Release, folder: &Path) -> Done<Result<PathBuf, DownloadFailure>> {
+/// already, and checked against the manifest's hash. On any failure nothing of the download stays; `cancel` set
+/// (the program is closing) stops the transfer at the next chunk, with the same result.
+pub fn download(url: &str, user_agent: &str, release: &Release, folder: &Path, cancel: &AtomicBool) -> Done<Result<PathBuf, DownloadFailure>> {
     let file = folder.join(&release.file);
     if hash_matches(&file, release) {
         return Done { outcome: Ok(file), detail: "the installer was already downloaded and verified".into() };
@@ -64,7 +66,7 @@ pub fn download(url: &str, user_agent: &str, release: &Release, folder: &Path) -
     }
     let part = folder.join(format!("{}{}", release.file, installer::PART));
     let _ = std::fs::remove_file(&part);
-    if let Err(e) = http::get_to_file(url, user_agent, release.size, &part) {
+    if let Err(e) = http::get_to_file(url, user_agent, release.size, &part, cancel) {
         return Done { outcome: Err(DownloadFailure::Fetch), detail: format!("the installer could not be fetched: {e:?}") };
     }
     if !hash_matches(&part, release) {
@@ -79,6 +81,24 @@ pub fn download(url: &str, user_agent: &str, release: &Release, folder: &Path) -
             Done { outcome: Err(DownloadFailure::Fetch), detail: format!("the installer could not be renamed: {e}") }
         }
     }
+}
+
+/// Removes every `.part` file under `folder` (a download cut by an exit or a crash); how many went. A folder that is
+/// not there has none.
+pub fn remove_partials(folder: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(folder) else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(installer::PART))
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
+}
+
+/// The installer of `release` already under `folder`, whole and matching, as a start checks the waiting file (the
+/// policy's `pending`) before installing it; `None` when it is gone or not the manifest's.
+pub fn verified_file(folder: &Path, release: &Release) -> Option<PathBuf> {
+    let file = folder.join(&release.file);
+    hash_matches(&file, release).then_some(file)
 }
 
 /// Whether `path` holds exactly `release.size` bytes with `release.sha256`.

@@ -3,8 +3,9 @@
 //! newer. Use WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY instead"), `WinHttpOpenRequest` with `WINHTTP_FLAG_SECURE` for
 //! `https:`, timeouts of [`TIMEOUT_MS`] each (`WinHttpSetTimeouts`; the defaults are "30,000 (30 seconds)"), redirects
 //! left at WinHTTP's default policy (`WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`, at most 10), the status
-//! from `WinHttpQueryHeaders(WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER)`, the body in
-//! `WinHttpQueryDataAvailable` and `WinHttpReadData` rounds up to a limit the caller sets.
+//! from `WinHttpQueryHeaders(WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER)`, and only for a `200` the body,
+//! in `WinHttpQueryDataAvailable` and `WinHttpReadData` rounds up to a limit the caller sets; any other answer is
+//! decided by its status alone and its body is never read.
 //!
 //! What is sent: the request line, `Host`, the `User-Agent` the caller gives (`FinalTools/<version>`) and the headers
 //! WinHTTP adds for a plain `GET` (none that names the person or the machine). No cookies, no query string, no
@@ -14,6 +15,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
@@ -49,10 +51,13 @@ pub enum FetchError {
     NotOk(u32),
     /// A download's size is not the one announced.
     Size { got: u64, want: u64 },
+    /// The caller stopped the transfer (the program is closing); nothing kept.
+    Cancelled,
 }
 
 pub struct Response {
     pub status: u32,
+    /// The body of a `200`; empty for every other status, whose body is not read.
     pub body: Vec<u8>,
 }
 
@@ -162,10 +167,14 @@ fn read_body(request: &Handle, mut take: impl FnMut(&[u8]) -> Result<(), FetchEr
     }
 }
 
-/// `GET url`: the status and at most `limit` bytes of body (more is [`FetchError::TooLarge`], nothing kept).
+/// `GET url`: the status, and for a `200` at most `limit` bytes of body (more is [`FetchError::TooLarge`], nothing
+/// kept). Another status is returned as it is, its body unread: what it says is decided by the number.
 pub fn get(url: &str, user_agent: &str, limit: usize) -> Result<Response, FetchError> {
     let (_session, _connect, request, status) = send(url, user_agent)?;
     let mut body = Vec::new();
+    if status != 200 {
+        return Ok(Response { status, body });
+    }
     read_body(&request, |chunk| {
         if body.len() + chunk.len() > limit {
             return Err(FetchError::TooLarge);
@@ -176,9 +185,13 @@ pub fn get(url: &str, user_agent: &str, limit: usize) -> Result<Response, FetchE
     Ok(Response { status, body })
 }
 
-/// `GET url` into `path`, which must come to exactly `size` bytes; anything else leaves no file behind.
-pub fn get_to_file(url: &str, user_agent: &str, size: u64, path: &Path) -> Result<(), FetchError> {
+/// `GET url` into `path`, which must come to exactly `size` bytes; anything else leaves no file behind. `cancel` is
+/// looked at before every chunk: set, the transfer stops with [`FetchError::Cancelled`] and the file is removed.
+pub fn get_to_file(url: &str, user_agent: &str, size: u64, path: &Path, cancel: &AtomicBool) -> Result<(), FetchError> {
     let result = (|| {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(FetchError::Cancelled);
+        }
         let (_session, _connect, request, status) = send(url, user_agent)?;
         if status != 200 {
             return Err(FetchError::NotOk(status));
@@ -186,6 +199,9 @@ pub fn get_to_file(url: &str, user_agent: &str, size: u64, path: &Path) -> Resul
         let mut file = File::create(path).map_err(|e| FetchError::Write(e.to_string()))?;
         let mut total = 0u64;
         read_body(&request, |chunk| {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(FetchError::Cancelled);
+            }
             total += chunk.len() as u64;
             if total > size {
                 return Err(FetchError::TooLarge);

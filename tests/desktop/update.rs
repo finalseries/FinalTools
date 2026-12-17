@@ -19,7 +19,7 @@ use ft_launcher_win::app::{UPDATE_TEST_FILE, WM_TEST_FORM, WM_TEST_SETTINGS};
 use ft_launcher_win::settings::general::{ID_AUTO_CHECK, ID_AUTO_INSTALL};
 use ft_launcher_win::settings::more::ids;
 use ft_launcher_win::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::kit::*;
@@ -140,7 +140,20 @@ fn point_at(setup: &Setup, server: &Server, pair: &KeyPair, extra: &[&str]) {
 }
 
 fn write_record(setup: &Setup, switches: Switches) {
-    std::fs::write(setup.data.join(record::FILE), record::encode(&Record { switches, ..Record::default() })).unwrap();
+    write_full_record(setup, Record { switches, ..Record::default() });
+}
+
+fn write_full_record(setup: &Setup, record: Record) {
+    std::fs::write(setup.data.join(record::FILE), record::encode(&record)).unwrap();
+}
+
+/// The installer `bytes` in the updates folder under its release name, as a download leaves it.
+fn place_installer(setup: &Setup, bytes: &[u8]) -> std::path::PathBuf {
+    let folder = setup.data.join(installer::FOLDER);
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(format!("FinalTools-{NEW}-Setup.exe"));
+    std::fs::write(&file, bytes).unwrap();
+    file
 }
 
 fn read_record(setup: &Setup) -> Option<Record> {
@@ -149,11 +162,12 @@ fn read_record(setup: &Setup) -> Option<Record> {
 
 // ------------------------------------------------------------------------------------------------ the launcher
 
-/// The `update` line of the state file: 自动检查更新, 自动安装, the phase, the three buttons and the status line.
+/// The `update` line of the state file: 自动检查更新, 退出时自动安装更新, the phase, the three buttons and the status
+/// line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UpdateLine {
     auto_check: bool,
-    auto_install: bool,
+    install_on_exit: bool,
     phase: String,
     check: bool,
     install: bool,
@@ -169,7 +183,7 @@ fn update_line(setup: &Setup) -> Option<UpdateLine> {
     let f: Vec<&str> = text.lines().find(|l| l.starts_with("update\t"))?.split('\t').collect();
     (f.len() >= 8).then(|| UpdateLine {
         auto_check: f[1] == "on",
-        auto_install: f[2] == "on",
+        install_on_exit: f[2] == "on",
         phase: f[3].to_string(),
         check: f[4] == "1",
         install: f[5] == "1",
@@ -305,9 +319,10 @@ fn manifest_requests(s: &Server) -> Vec<String> {
 // ------------------------------------------------------------------------------------------------ the tests
 
 /// The two pages show the update (decision 10): the switches on 常规 with their file, and on 关于 the note that
-/// replaced 本程序不联网, the program's version (the binary's, not the library's), the status and the buttons. One
-/// 检查更新 is one request, naming the program and nothing else; 打开下载页面 hands the release's page to the browser
-/// seam. Not an installed copy: told, offered the page, no 立即安装.
+/// replaced 本程序不联网, the program's version (the binary's, not the library's), the status and the buttons. The
+/// check at start (decision 20) is one request, naming the program and nothing else; the switches make none;
+/// 检查更新 is one more; 打开下载页面 hands the release's page to the browser seam. Not an installed copy: told, offered
+/// the page, no 重新启动以更新, nothing downloaded.
 #[test]
 fn u01_the_pages_show_the_update_and_a_manual_check_asks_once() {
     let _one = serial();
@@ -315,44 +330,51 @@ fn u01_the_pages_show_the_update_and_a_manual_check_asks_once() {
     let pair = KeyPair::generate().unwrap();
     let bytes = installer_bytes();
     let server = Server::start(vec![(MANIFEST_PATH, Answer::ok(signed(&pair, &bytes))), (INSTALLER_PATH, Answer::ok(bytes))]);
+    let version = manifest::decode(&signed(&pair, &installer_bytes())).unwrap().version;
     let setup = Setup::new("update-u01");
     point_at(&setup, &server, &pair, &[]);
     let l = setup.start_test_build();
 
-    // 常规: the defaults (decisions 5 and 6), each switch a click, each click in the file.
-    open_page(&l, &setup, "常规");
-    let u = wait_update(&l, &setup, "the defaults", |u| u.phase == "idle");
-    assert!(u.auto_check && !u.auto_install, "{u:?}");
-    assert_eq!(u.line, text::NEVER);
-    click(&l, ID_AUTO_INSTALL);
-    wait_update(&l, &setup, "自动安装 on", |u| u.auto_check && u.auto_install);
-    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.switches == Switches { auto_check: true, auto_install: true })), "update.json follows the click");
-    click(&l, ID_AUTO_CHECK);
-    wait_update(&l, &setup, "自动检查 off", |u| !u.auto_check && u.auto_install);
-    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.switches == Switches { auto_check: false, auto_install: true })), "update.json follows the second click");
-    click(&l, ID_AUTO_INSTALL);
-    click(&l, ID_AUTO_CHECK);
-    wait_update(&l, &setup, "both back", |u| u.auto_check && !u.auto_install);
-    assert!(server.requests().is_empty(), "no request from the switches: {:?}", server.paths());
+    // The check at start: one request, the release found, this copy told it is not installed.
+    let expected = format!("{}{}", text::found(&version), text::NOT_INSTALLED);
+    let u = wait_update(&l, &setup, "the check at start", |u| u.phase == "found");
+    assert_eq!(u.line, expected);
+    assert_eq!(manifest_requests(&server).len(), 1, "one request at start: {:?}", server.paths());
 
-    // 关于: the note, the version, the status; then one check.
+    // 常规: the defaults (decisions 5 and 20), each switch a click, each click in the file, no request from any.
+    open_page(&l, &setup, "常规");
+    let u = wait_update(&l, &setup, "the defaults", |u| u.phase == "found");
+    assert!(u.auto_check && u.install_on_exit, "{u:?}");
+    click(&l, ID_AUTO_INSTALL);
+    wait_update(&l, &setup, "退出时自动安装更新 off", |u| u.auto_check && !u.install_on_exit);
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.switches == Switches { auto_check: true, install_on_exit: false })), "update.json follows the click");
+    click(&l, ID_AUTO_CHECK);
+    wait_update(&l, &setup, "自动检查 off", |u| !u.auto_check && !u.install_on_exit);
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.switches == Switches { auto_check: false, install_on_exit: false })), "update.json follows the second click");
+    click(&l, ID_AUTO_INSTALL);
+    click(&l, ID_AUTO_CHECK);
+    wait_update(&l, &setup, "both back", |u| u.auto_check && u.install_on_exit);
+    assert_eq!(server.paths(), vec![MANIFEST_PATH.to_string()], "no request from the switches");
+
+    // 关于: the note, the version, the status; then one more check.
     show_page(&l, &setup, "关于");
-    let m = query(&l, &setup, "关于 shown", |m| form(m, ids::UPDATE_LINE) == text::NEVER);
+    let m = query(&l, &setup, "关于 shown", |m| form(m, ids::UPDATE_LINE) == expected);
     assert_eq!(form(&m, ids::ABOUT_NOTE), text::ABOUT_NOTE);
     assert_eq!(form(&m, ids::VERSION), format!("版本 {}", env!("CARGO_PKG_VERSION")));
     let u = update_line(&setup).unwrap();
-    assert!(u.check && !u.install && !u.page, "{u:?}");
+    assert!(u.check && !u.install && u.page, "{u:?}");
     click(&l, ids::CHECK_UPDATE);
-    let expected = format!("{}{}", text::found(&manifest::decode(&signed(&pair, &installer_bytes())).unwrap().version), text::NOT_INSTALLED);
-    query(&l, &setup, "the new version found", |m| form(m, ids::UPDATE_LINE) == expected);
+    assert!(wait_until(WAIT, || manifest_requests(&server).len() == 2), "the second request: {:?}", server.paths());
+    query(&l, &setup, "the new version found again", |m| form(m, ids::UPDATE_LINE) == expected);
     let u = update_line(&setup).unwrap();
     assert!(u.check && !u.install && u.page, "{u:?}");
     let heads = manifest_requests(&server);
-    assert_eq!(heads.len(), 1, "one request: {:?}", server.paths());
-    let headers: Vec<(String, String)> = heads[0].lines().skip(1).filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string())).collect();
-    assert!(headers.contains(&("user-agent".to_string(), format!("FinalTools/{}", env!("CARGO_PKG_VERSION")))), "{}", heads[0]);
-    for (k, _) in &headers {
-        assert!(matches!(k.as_str(), "user-agent" | "host" | "connection" | "accept" | "accept-encoding" | "cache-control" | "pragma"), "an unexpected header {k} in {}", heads[0]);
+    for head in &heads {
+        let headers: Vec<(String, String)> = head.lines().skip(1).filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string())).collect();
+        assert!(headers.contains(&("user-agent".to_string(), format!("FinalTools/{}", env!("CARGO_PKG_VERSION")))), "{head}");
+        for (k, _) in &headers {
+            assert!(matches!(k.as_str(), "user-agent" | "host" | "connection" | "accept" | "accept-encoding" | "cache-control" | "pragma"), "an unexpected header {k} in {head}");
+        }
     }
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.last_check.is_some() && matches!(r.last_result, Some(record::LastResult::Found { ref version }) if version == NEW))), "the result is recorded");
     // The page: the release's own.
@@ -360,14 +382,16 @@ fn u01_the_pages_show_the_update_and_a_manual_check_asks_once() {
     let page = format!("{}/tag/v{NEW}", server.releases());
     l.wait("the download page handed to the browser seam", |s| s.opened.contains(&page));
     query(&l, &setup, "the page said opened", |m| form(m, ids::UPDATE_LINE) == text::OPENED);
-    assert!(l.state().notice.as_deref().is_none_or(|n| !n.contains("有新版本")), "a manual check shows no notice");
     close_settings(&l);
-    assert_eq!(manifest_requests(&server).len(), 1, "still one request: {:?}", server.paths());
+    assert_eq!(manifest_requests(&server).len(), 2, "two requests in all: {:?}", server.paths());
     assert!(!setup.data.join(installer::FOLDER).exists(), "nothing downloaded: not an installed copy");
+    l.quit();
+    assert!(!handed(&setup).contains("install"), "nothing started at exit: not an installed copy\n{}", handed(&setup));
 }
 
-/// A check on its own (decision 5): after the start wait, once, and the person is told once in a notice that points
-/// at 关于. With 自动检查更新 off there is no request at all (decision 1: off means offline).
+/// A check on its own (decisions 5 and 20): at start, once, and a copy that is not installed is told once in a
+/// notice that points at 关于, and not again after a restart. With 自动检查更新 off there is no request at all
+/// (decision 1: off means offline).
 #[test]
 fn u02_a_check_on_its_own_tells_once_and_off_means_no_request() {
     let _one = serial();
@@ -383,18 +407,18 @@ fn u02_a_check_on_its_own_tells_once_and_off_means_no_request() {
     let l = setup.start_test_build();
     l.wait_notice("told once", &text::notice(&version));
     assert!(wait_until(WAIT, || manifest_requests(&server).len() == 1), "{:?}", server.paths());
-    // Four more seconds (eight ticks): no second request, no download (自动安装 is off).
-    std::thread::sleep(Duration::from_secs(4));
+    // Three more seconds (six ticks): no second request, no download (not an installed copy).
+    std::thread::sleep(Duration::from_secs(3));
     assert_eq!(server.paths(), vec![MANIFEST_PATH.to_string()], "one request in all");
     let u = wait_update(&l, &setup, "found, waiting for the person", |u| u.phase == "found");
     assert_eq!(u.line, format!("{}{}", text::found(&version), text::NOT_INSTALLED));
-    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.last_check.is_some())), "update.json written");
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.last_check.is_some() && r.notified.as_deref() == Some(NEW))), "update.json written, the notice remembered");
     l.quit();
 
     // Off: nothing leaves the program.
     let setup = Setup::new("update-u02-off");
     point_at(&setup, &server, &pair, &["fast"]);
-    write_record(&setup, Switches { auto_check: false, auto_install: false });
+    write_record(&setup, Switches { auto_check: false, install_on_exit: true });
     let l = setup.start_test_build();
     std::thread::sleep(Duration::from_secs(5));
     assert_eq!(manifest_requests(&server).len(), 1, "no request from the launcher with the switch off: {:?}", server.paths());
@@ -404,12 +428,13 @@ fn u02_a_check_on_its_own_tells_once_and_off_means_no_request() {
     l.quit();
 }
 
-/// An installed copy with 发现新版本时自动安装 on (decision 6, opt-in): the installer is downloaded and verified, then
-/// started only once FinalTools is not in use (the input window hidden) and the person idle; a test build records
-/// the start, with the silent command line of decision 15, instead of starting it. An installer that does not close
-/// the program within its time counts as failed.
+/// An installed copy (decision 20): the installer is downloaded and verified in the background, the person told
+/// once, and nothing is started while FinalTools runs (rule 5); 重新启动以更新 starts it at once, a test build
+/// recording the start with the silent command line of decision 15 instead. An installer that does not close the
+/// program within its time counts as failed, and the file waits; 退出 then starts it with `/NOSTART=1`
+/// (退出时自动安装更新 on by default).
 #[test]
-fn u03_an_installed_copy_with_automatic_install_waits_until_not_in_use() {
+fn u03_an_installed_copy_downloads_in_the_background_and_installs_on_the_button_or_at_exit() {
     let _one = serial();
     let _desk = Desk::new();
     let pair = KeyPair::generate().unwrap();
@@ -418,39 +443,47 @@ fn u03_an_installed_copy_with_automatic_install_waits_until_not_in_use() {
     let version = manifest::decode(&signed(&pair, &bytes)).unwrap().version;
     let setup = Setup::new("update-u03");
     point_at(&setup, &server, &pair, &["fast", "installed"]);
-    write_record(&setup, Switches { auto_check: true, auto_install: true });
     let l = setup.start_test_build();
-    // In use: the input window shown, from before the first check.
-    l.summon();
     let u = wait_update_for(&l, &setup, Duration::from_secs(10), "downloaded and verified", |u| u.phase == "ready");
-    assert_eq!(u.line, text::ready(&version));
+    assert_eq!(u.line, text::ready(&version, true));
+    assert!(u.check && u.install && u.page, "{u:?}");
+    l.wait_notice("told once that it is downloaded", &text::notice_ready(&version));
     let file = setup.data.join(installer::FOLDER).join(format!("FinalTools-{NEW}-Setup.exe"));
     assert_eq!(std::fs::read(&file).ok().as_deref(), Some(bytes.as_slice()), "the installer on disk is what the server sent");
     assert_eq!(server.paths(), vec![MANIFEST_PATH.to_string(), INSTALLER_PATH.to_string()]);
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.pending.as_ref().is_some_and(|m| m.version == NEW) && r.pending_starts == 0)), "the waiting installer is in update.json");
     std::thread::sleep(Duration::from_secs(2));
-    assert!(!handed(&setup).contains("install\t"), "not started while the input window is shown:\n{}", handed(&setup));
-    assert!(l.shown(), "the input window is still shown");
-    // Not in use: Escape hides the input window; the next tick starts the installer.
-    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Escape\n{}", desk_report());
-    press(VK_ESCAPE);
-    l.wait_hidden("hidden");
+    assert!(!handed(&setup).contains("install"), "nothing started while FinalTools runs:\n{}", handed(&setup));
+
+    // The button: started at once, with the silent command line.
+    open_page(&l, &setup, "关于");
+    query(&l, &setup, "关于 shows the waiting update", |m| form(m, ids::UPDATE_LINE) == text::ready(&version, true));
+    click(&l, ids::INSTALL_UPDATE);
     assert!(wait_until(WAIT, || handed(&setup).contains("install\t")), "the installer start recorded:\n{}", handed(&setup));
     let log_file = setup.data.join(installer::FOLDER).join(installer::LOG);
     let want = format!("install\t{}\t{}\n", file.display(), installer::args(&log_file).join("\t")).replace('\\', "\\\\");
     assert!(handed(&setup).contains(&want), "the silent command line:\n{}\nwanted {want}", handed(&setup));
-    let u = wait_update(&l, &setup, "installing", |u| u.phase == "installing");
-    assert_eq!(u.line, text::installing(&version));
+    query(&l, &setup, "installing", |m| form(m, ids::UPDATE_LINE) == text::installing(&version));
     assert_eq!(handed(&setup).matches("install\t").count(), 1, "started once");
-    // The test build does not close: after the install wait the policy says so.
-    let u = wait_update_for(&l, &setup, Duration::from_secs(12), "the install given up", |u| u.phase == "idle");
+    // The test build does not close: after the install wait the policy says so, and the file still waits.
+    let u = wait_update_for(&l, &setup, Duration::from_secs(12), "the install given up", |u| u.phase == "ready");
     assert_eq!(u.line, text::INSTALL_FAILED);
-    assert_eq!(handed(&setup).matches("install\t").count(), 1, "not started again");
+    assert!(u.check && u.install, "{u:?}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(handed(&setup).matches("install\t").count(), 1, "not started again on its own");
+    assert!(file.is_file(), "the file waits");
+    close_settings(&l);
+
+    // 退出: the installer started as FinalTools exits, told not to start it again.
     l.quit();
+    let want = format!("install-at-exit\t{}\t{}\n", file.display(), installer::args_at_exit(&log_file).join("\t")).replace('\\', "\\\\");
+    assert!(handed(&setup).contains(&want), "the start at exit:\n{}\nwanted {want}", handed(&setup));
+    assert!(want.contains(installer::NO_START));
 }
 
 /// What is refused and how it is said: a manifest signed with another key is not downloaded and the page is offered;
 /// a download whose hash is not the manifest's is deleted and said; no release at all is 已是最新版本. Each a manual
-/// check, so no notice.
+/// check (自动检查更新 off, so rule 1 keeps the download for the button), so no notice.
 #[test]
 fn u04_a_bad_signature_a_wrong_hash_and_no_release_each_say_so() {
     let _one = serial();
@@ -464,8 +497,10 @@ fn u04_a_bad_signature_a_wrong_hash_and_no_release_each_say_so() {
     let version = manifest::decode(&signed(&pair, &bytes)).unwrap().version;
     let setup = Setup::new("update-u04");
     point_at(&setup, &server, &pair, &["installed"]);
+    write_record(&setup, Switches { auto_check: false, install_on_exit: true });
     let l = setup.start_test_build();
     open_page(&l, &setup, "关于");
+    assert!(server.requests().is_empty(), "no request at start with the switch off: {:?}", server.paths());
 
     // 1. Another key's signature.
     click(&l, ids::CHECK_UPDATE);
@@ -474,19 +509,21 @@ fn u04_a_bad_signature_a_wrong_hash_and_no_release_each_say_so() {
     assert!(u.check && !u.install && u.page, "{u:?}");
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.failed_version.as_deref() == Some(NEW) && r.last_result == Some(record::LastResult::Unverifiable))), "recorded as unverifiable");
 
-    // 2. A good manifest, an installer whose bytes are not the manifest's: 立即安装 downloads, checks, deletes, says.
+    // 2. A good manifest, an installer whose bytes are not the manifest's: the button downloads, checks, deletes,
+    // says.
     server.set(vec![(MANIFEST_PATH, Answer::ok(signed(&pair, &bytes))), (INSTALLER_PATH, Answer::ok(wrong))]);
     click(&l, ids::CHECK_UPDATE);
     let found = format!("{}{}", text::found(&version), text::CLICK_TO_INSTALL);
     query(&l, &setup, "found again", |m| form(m, ids::UPDATE_LINE) == found);
     let u = update_line(&setup).unwrap();
     assert!(u.check && u.install && u.page, "{u:?}");
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.failed_version.is_none())), "the check forgave the version");
     click(&l, ids::INSTALL_UPDATE);
     query(&l, &setup, "the hash failure", |m| form(m, ids::UPDATE_LINE) == text::HASH_FAILED);
     let folder = setup.data.join(installer::FOLDER);
     assert!(wait_until(WAIT, || std::fs::read_dir(&folder).map(|d| d.count() == 0).unwrap_or(true)), "nothing kept in the updates folder");
-    assert!(!handed(&setup).contains("install\t"), "nothing started");
-    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.failed_version.as_deref() == Some(NEW))), "the version is held back");
+    assert!(!handed(&setup).contains("install"), "nothing started");
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.failed_version.as_deref() == Some(NEW) && r.pending.is_none())), "the version is held back, nothing waits");
 
     // 3. No release: up to date.
     server.set(vec![]);
@@ -498,4 +535,86 @@ fn u04_a_bad_signature_a_wrong_hash_and_no_release_each_say_so() {
     assert_eq!(server.paths(), vec![MANIFEST_PATH, MANIFEST_PATH, INSTALLER_PATH, MANIFEST_PATH]);
     close_settings(&l);
     l.quit();
+    assert!(!handed(&setup).contains("install"), "nothing started at exit either");
+}
+
+/// A test build without `update-test.txt` (the policy's rule 2): a development build to the update, it reaches no
+/// network at all, says so on 关于 with no 检查更新 and no 重新启动以更新, and still offers the real download page.
+#[test]
+fn u05_without_its_server_file_a_test_build_reaches_nothing_and_offers_the_page() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("update-u05");
+    assert!(!setup.data.join(UPDATE_TEST_FILE).exists());
+    let l = setup.start_test_build();
+    let u = wait_update(&l, &setup, "a development build", |u| u.phase == "idle");
+    assert_eq!(u.line, text::DEV_BUILD);
+    assert!(!u.check && !u.install && u.page, "{u:?}");
+    open_page(&l, &setup, "关于");
+    query(&l, &setup, "关于 says so", |m| form(m, ids::UPDATE_LINE) == text::DEV_BUILD);
+    click(&l, ids::OPEN_RELEASE);
+    let page = manifest::release_page(manifest::RELEASES, None);
+    l.wait("the real latest-release page handed to the browser seam", |s| s.opened.contains(&page));
+    // A moment later: the state has not moved, nothing is downloaded, no notice.
+    std::thread::sleep(Duration::from_secs(3));
+    let u = update_line(&setup).unwrap();
+    assert_eq!(u.phase, "idle");
+    assert!(!setup.data.join(installer::FOLDER).exists());
+    assert!(l.state().notice.as_deref().is_none_or(|n| !n.contains("有新版本")), "no notice");
+    close_settings(&l);
+    l.quit();
+}
+
+/// A downloaded installer that waited through a session's end (decision 20): the next start installs it before
+/// anything else and ends, at most twice (rule 4); the third start runs as usual with the file waiting again. With
+/// 退出时自动安装更新 off, 退出 starts nothing.
+#[test]
+fn u06_a_waiting_installer_is_installed_at_the_next_start_at_most_twice_and_not_at_an_exit_switched_off() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let pair = KeyPair::generate().unwrap();
+    let bytes = installer_bytes();
+    let server = Server::start(vec![(MANIFEST_PATH, Answer::ok(signed(&pair, &bytes))), (INSTALLER_PATH, Answer::ok(bytes.clone()))]);
+    let release = manifest::decode(&signed(&pair, &bytes)).unwrap();
+    let setup = Setup::new("update-u06");
+    point_at(&setup, &server, &pair, &["installed"]);
+    setup.write_settings();
+    let file = place_installer(&setup, &bytes);
+    write_full_record(&setup, Record { pending: Some(release.to_manifest()), ..Record::default() });
+    let log_file = setup.data.join(installer::FOLDER).join(installer::LOG);
+    let want = format!("install-at-start\t{}\t{}\n", file.display(), installer::args(&log_file).join("\t")).replace('\\', "\\\\");
+
+    // Two starts: each installs and ends, no window, no request.
+    for n in 1..=2u32 {
+        let mut child = ChildGuard::spawn(&mut setup.command());
+        assert_eq!(child.wait_for(Duration::from_secs(20)), Some(0), "start {n} ends on its own");
+        assert_eq!(handed(&setup).matches(&want).count(), n as usize, "start {n}:\n{}\nwanted {want}", handed(&setup));
+        let r = read_record(&setup).expect("update.json");
+        assert_eq!(r.pending_starts, n);
+        assert!(r.pending.as_ref().is_some_and(|m| m.version == NEW), "the file still waits");
+        assert!(server.requests().is_empty(), "no request from an install at start: {:?}", server.paths());
+    }
+
+    // The third start runs: the file is checked and waits again; the check at start finds the same release.
+    let l = setup.start_test_build();
+    let u = wait_update(&l, &setup, "the file waits again", |u| u.phase == "ready");
+    assert_eq!(u.line, text::ready(&release.version, true));
+    assert!(wait_until(WAIT, || manifest_requests(&server).len() == 1), "the check at start: {:?}", server.paths());
+    let u = wait_update(&l, &setup, "still ready after the check", |u| u.phase == "ready");
+    assert_eq!(u.line, text::ready(&release.version, true));
+    assert_eq!(handed(&setup).matches("install-at-start").count(), 2, "not installed at this start");
+    assert!(file.is_file());
+
+    // 退出时自动安装更新 off: 退出 starts nothing; the file and the record stay for the button or the next start.
+    open_page(&l, &setup, "常规");
+    click(&l, ID_AUTO_INSTALL);
+    let u = wait_update(&l, &setup, "退出时自动安装更新 off", |u| !u.install_on_exit);
+    assert_eq!(u.line, text::ready(&release.version, false));
+    close_settings(&l);
+    l.quit();
+    assert!(!handed(&setup).contains("install-at-exit"), "nothing started at exit:\n{}", handed(&setup));
+    assert!(!handed(&setup).contains("install\t"), "nothing started at all:\n{}", handed(&setup));
+    assert!(file.is_file(), "the file waits");
+    let r = read_record(&setup).expect("update.json");
+    assert!(r.pending.as_ref().is_some_and(|m| m.version == NEW) && r.pending_starts == 2, "{r:?}");
 }

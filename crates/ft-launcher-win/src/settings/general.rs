@@ -3,7 +3,7 @@
 //! back through them and is answered with the values as they stand after it.
 //!
 //! The update's two switches (the owner's decisions 5, 6 and 10 of 2026-12-18) come after them through
-//! [`UpdateHooks`] of their own: 自动检查更新, 发现新版本时自动安装, a note on what a check does, and a line that says
+//! [`UpdateHooks`] of their own: 自动检查更新, 退出时自动安装更新, a note on what a check does, and a line that says
 //! why a click did nothing. They exist only when the app installed those hooks; the window's own tests see the page
 //! as it was.
 
@@ -71,7 +71,7 @@ pub struct GeneralHooks {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateEdit {
     AutoCheck(bool),
-    AutoInstall(bool),
+    InstallOnExit(bool),
 }
 
 /// What the update switches need from the app: the switches as `update.json` holds them, and one edit applied; `Err`
@@ -198,7 +198,7 @@ impl Page {
         if let Some(switches) = update_now() {
             let made = (
                 controls::check_box(host, update_text::AUTO_CHECK, ID_AUTO_CHECK),
-                controls::check_box(host, update_text::AUTO_INSTALL, ID_AUTO_INSTALL),
+                controls::check_box(host, update_text::INSTALL_ON_EXIT, ID_AUTO_INSTALL),
                 controls::label(host, update_text::SWITCHES_NOTE, ID_UPDATE_NOTE),
                 controls::label(host, "", ID_UPDATE_LINE),
             );
@@ -206,7 +206,7 @@ impl Page {
                 (Some(auto_check), Some(auto_install), Some(note), Some(line)) => {
                     let u = UpdateControls { auto_check, auto_install, note, line };
                     controls::set_checked(auto_check, switches.auto_check);
-                    controls::set_checked(auto_install, switches.auto_install);
+                    controls::set_checked(auto_install, switches.install_on_exit);
                     page.update = Some(u);
                 }
                 (a, b, c, d) => {
@@ -267,7 +267,7 @@ impl Page {
             (ID_TRAY, BN_CLICKED | BN_DOUBLECLICKED) => Some(GeneralEdit::Tray(!controls::checked(self.tray))),
             (ID_AUTO_CHECK | ID_AUTO_INSTALL, BN_CLICKED | BN_DOUBLECLICKED) => {
                 if let Some(u) = &self.update {
-                    let edit = if id == ID_AUTO_CHECK { UpdateEdit::AutoCheck(!controls::checked(u.auto_check)) } else { UpdateEdit::AutoInstall(!controls::checked(u.auto_install)) };
+                    let edit = if id == ID_AUTO_CHECK { UpdateEdit::AutoCheck(!controls::checked(u.auto_check)) } else { UpdateEdit::InstallOnExit(!controls::checked(u.auto_install)) };
                     self.update_click(edit);
                 }
                 None
@@ -283,14 +283,14 @@ impl Page {
         match (hooks.apply)(edit) {
             Ok(switches) => {
                 controls::set_checked(u.auto_check, switches.auto_check);
-                controls::set_checked(u.auto_install, switches.auto_install);
+                controls::set_checked(u.auto_install, switches.install_on_exit);
                 controls::set_label(u.line, "");
             }
             Err(line) => {
                 crate::util::log(&format!("settings: an update switch click was refused: {line}"));
                 if let Some(switches) = (hooks.current)() {
                     controls::set_checked(u.auto_check, switches.auto_check);
-                    controls::set_checked(u.auto_install, switches.auto_install);
+                    controls::set_checked(u.auto_install, switches.install_on_exit);
                 }
                 controls::set_label(u.line, &line);
             }
@@ -319,7 +319,7 @@ impl Page {
         controls::set_checked(self.tray, now.tray);
         if let (Some(u), Some(switches)) = (&self.update, update_now()) {
             controls::set_checked(u.auto_check, switches.auto_check);
-            controls::set_checked(u.auto_install, switches.auto_install);
+            controls::set_checked(u.auto_install, switches.install_on_exit);
         }
     }
 

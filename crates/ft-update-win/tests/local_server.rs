@@ -4,6 +4,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -33,6 +34,9 @@ impl Answer {
     }
     fn status(status: u32) -> Answer {
         Answer { status, body: b"x".to_vec(), redirect: None, cut: false }
+    }
+    fn status_with(status: u32, body: impl Into<Vec<u8>>) -> Answer {
+        Answer { status, body: body.into(), redirect: None, cut: false }
     }
     fn redirect(to: &str) -> Answer {
         Answer { status: 302, body: Vec::new(), redirect: Some(to.to_string()), cut: false }
@@ -166,19 +170,25 @@ fn each_other_answer_comes_to_its_outcome() {
     let (foreign, _) = signed(&other, "0.1.2", b"abc");
     let big = vec![b'{'; manifest::MAX_MANIFEST + 1];
     let s = Server::start(vec![
-        ("/good", Answer::ok(good)),
+        ("/good", Answer::ok(good.clone())),
         ("/foreign", Answer::ok(foreign)),
-        ("/big", Answer::ok(big)),
+        ("/big", Answer::ok(big.clone())),
         ("/html", Answer::ok("<html>not json</html>")),
         ("/half", Answer::ok(r#"{"v":1,"version":"0.1.3","file":"x"}"#)),
         ("/limited", Answer::status(429)),
         ("/broken", Answer::status(500)),
+        ("/broken-big", Answer::status_with(500, big.clone())),
+        ("/found-json", Answer::status_with(503, good.clone())),
         ("/cut", Answer::cut()),
     ]);
     let v = |s: &str| Version::parse(s).unwrap();
     assert_eq!(check::check(&s.url("/missing"), UA, Some(&key)).outcome, CheckOutcome::None);
     assert_eq!(check::check(&s.url("/limited"), UA, Some(&key)).outcome, CheckOutcome::Http(429));
     assert_eq!(check::check(&s.url("/broken"), UA, Some(&key)).outcome, CheckOutcome::Http(500));
+    // Decided by the status before the body: an error page of any size is its status, and a manifest under another
+    // status is not a manifest.
+    assert_eq!(check::check(&s.url("/broken-big"), UA, Some(&key)).outcome, CheckOutcome::Http(500), "the body is not read");
+    assert_eq!(check::check(&s.url("/found-json"), UA, Some(&key)).outcome, CheckOutcome::Http(503));
     assert_eq!(check::check(&s.url("/good"), UA, None).outcome, CheckOutcome::NoKey, "a build with no key verifies nothing");
     assert_eq!(check::check(&s.url("/foreign"), UA, Some(&key)).outcome, CheckOutcome::Unverifiable { version: Some(v("0.1.2")) }, "another key's signature");
     assert_eq!(check::check(&s.url("/big"), UA, Some(&key)).outcome, CheckOutcome::Unverifiable { version: None });
@@ -210,27 +220,54 @@ fn a_download_is_kept_only_when_whole_and_matching() {
     let part = folder.join("FinalTools-0.1.1-Setup.exe.part");
     let nothing_left = || !file.exists() && !part.exists();
 
-    let d = check::download(&s.url("/dl/wrong"), UA, &release, &folder);
+    let d = check::download(&s.url("/dl/wrong"), UA, &release, &folder, &AtomicBool::new(false));
     assert_eq!(d.outcome, Err(DownloadFailure::Hash), "{}", d.detail);
     assert!(nothing_left(), "a wrong file is deleted");
     for path in ["/dl/short", "/dl/long", "/dl/gone"] {
-        let d = check::download(&s.url(path), UA, &release, &folder);
+        let d = check::download(&s.url(path), UA, &release, &folder, &AtomicBool::new(false));
         assert_eq!(d.outcome, Err(DownloadFailure::Fetch), "{path}: {}", d.detail);
         assert!(nothing_left(), "{path}: nothing left");
     }
-    let d = check::download(&s.url("/dl/good"), UA, &release, &folder);
+    let d = check::download(&s.url("/dl/good"), UA, &release, &folder, &AtomicBool::new(false));
     assert_eq!(d.outcome, Ok(file.clone()), "{}", d.detail);
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
     assert!(!part.exists());
     // Downloaded and verified already: no request at all.
     let before = s.requests().len();
-    let d = check::download(&s.url("/dl/gone"), UA, &release, &folder);
+    let d = check::download(&s.url("/dl/gone"), UA, &release, &folder, &AtomicBool::new(false));
     assert_eq!(d.outcome, Ok(file.clone()));
     assert_eq!(s.requests().len(), before, "the file on disk was taken as it is");
     // A damaged file on disk is fetched again.
     std::fs::write(&file, b"damaged").unwrap();
-    let d = check::download(&s.url("/dl/good"), UA, &release, &folder);
+    let d = check::download(&s.url("/dl/good"), UA, &release, &folder, &AtomicBool::new(false));
     assert_eq!(d.outcome, Ok(file.clone()));
     assert_eq!(std::fs::read(&file).unwrap().len(), bytes.len());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_cancelled_download_leaves_nothing_and_stale_partials_are_removed() {
+    let pair = KeyPair::generate().unwrap();
+    let bytes = installer_bytes();
+    let (_, release) = signed(&pair, "0.1.1", &bytes);
+    let s = Server::start(vec![("/dl/good", Answer::ok(bytes.clone()))]);
+    let folder = temp("cancel");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("damaged"), b"damaged").unwrap();
+    // Cancelled before it starts (the program closing as the step is reached): no request, nothing kept.
+    let cancelled = AtomicBool::new(true);
+    let before = s.requests().len();
+    let d = check::download(&s.url("/dl/good"), UA, &release, &folder, &cancelled);
+    assert_eq!(d.outcome, Err(DownloadFailure::Fetch), "{}", d.detail);
+    assert!(d.detail.contains("Cancelled"), "{}", d.detail);
+    assert_eq!(s.requests().len(), before, "no request once cancelled");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "only the file that was there");
+    // Partials left by an exit or a crash go at start; other files stay.
+    std::fs::write(folder.join("FinalTools-0.1.1-Setup.exe.part"), b"half").unwrap();
+    std::fs::write(folder.join("FinalTools-0.1.0-Setup.exe.part"), b"older").unwrap();
+    assert_eq!(check::remove_partials(&folder), 2);
+    let left: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(left, vec!["damaged".to_string()]);
+    assert_eq!(check::remove_partials(&folder.join("not-there")), 0);
     let _ = std::fs::remove_dir_all(&folder);
 }
