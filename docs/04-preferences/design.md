@@ -527,3 +527,73 @@ the program the person types in, and a page already shown re-reads names at its 
 - The guard that keeps a press from a recording field while a nested loop of ours runs cannot be reached on the
   desktop, since entering any such loop ends the recording first (a focus loss, a deactivation, the window's move,
   size or menu loop); a unit test covers its decision and a hand check its wiring.
+
+## 8. 免打扰, the do-not-summon list and handing keys back (PR 6)
+
+PR 6 builds the design of `pr6-sketch-v4.md` as the owner approved it (its boundary, 13.1 and 13.2, and Q1 to Q11 at
+(a)). No crate or `windows` feature is added, and there is no keyboard hook.
+
+| Part | Where | What |
+| --- | --- | --- |
+| The rule and the guard | `ft-prefs-core/src/dnd.rs` | Pure. `fullscreen(&Geometry, Rule)` (REQ-421, D14): not minimized or cloaked, the client area and the visible frame both cover the monitor, and not a maximized window with a caption or a sizing border. `Guard` decides each press and each evaluation from a settled read: the raw foreground, its facts, the raw foreground again, up to three tries. It keeps the window of the last settled reconcile, the pending request and the note of a dropped evaluation (`finish`). |
+| Rows | `ft-prefs-core/src/table.rs` | `Status::Yielded`: released for the program in front, held again under a fresh id. `Why::Lost`: the return was refused, so another program took the combination meanwhile. `reconcile(wants, fresh_front, reg)` yields, returns and retries Lost rows, at most one try per row for each new foreground. |
+| The system side | `ft-launcher-win/src/guard.rs` | Two out-of-context `SetWinEventHook` hooks: the foreground change, and location changes of the window in front, installed only while it matters. The callback posts one `WM_GUARD`; the evaluation runs in that message. The window's facts are its client area (`GetClientRect`, mapped to the screen), DWM's extended frame and cloak, the style bits, the monitor (`MonitorFromWindow`), and the program's file name, read with limited rights. |
+| Presses | `app.rs` (`on_hotkey`) | After the colour-dialog veto and the table's check, a press is asked of the guard while anything is watched: a blocked one, or one whose read does not settle, shows nothing and leaves one evaluation on its way. With nothing watched it is delivered at once with no read. |
+| The 免打扰 page | `settings/quiet.rs`, `settings/mod.rs`, `settings/page.rs` | The fifth page: the switch 全屏免打扰 with its note; 不呼出名单 with its note, the list (full names, horizontal scroll) and 移除; 程序文件名 with 加入; 从当前有窗口的程序中选择…; and a result line. Each add or removal goes to the hub as one guarded edit and saves `preferences.json` at once. |
+| The named action | `ft-actions-core/src/registry.rs`, `ft-launcher-core/src/session.rs`, `app.rs` | 加入不呼出名单, 03's row before 退出: it hands the focus back to the window the input window came from, then lists that window's program. Each failure gets its own notice, and a failed run is not learned. |
+
+### 8.1 The bar
+
+What never happens (sketch 1.1; each item is held by a model property or a test):
+- **N1 (SAFE-408).** A blocked press shows nothing, moves no focus and runs nothing; it writes one log line and leaves
+  one evaluation on its way. A press whose read does not settle is dropped the same way.
+- **N2.** Once nothing is pending, every row is registered when the foreground does not block its slot, yielded when
+  it does, or unavailable when the system refused it. Every request has an evaluation on its way, and the queue ends.
+- **N3.** No FinalTools window causes a release; this is decided by process.
+- **N4 (REQ-423, SAFE-401).** The exempt paths are never blocked: a second start, the tray icon and its menu,
+  operations in the shown input window, and 设置.
+- **N5 to N7.** An event changes nothing by itself; a failure is never recorded as a success; PR 5's three "never"
+  lines still hold.
+- **N8.** After 退出 nothing registers and no hook is installed.
+- **N9.** No hook is installed while nothing is watched.
+
+`ft-prefs-core/tests/guard_props.rs` runs the model's simulator over the real types: three sweeps and their
+schedules, which assert these rules after every step.
+
+### 8.2 Choices and their reasons
+
+- **A settled read, not a hook.** Event hooks never stop a key. The press check is what keeps SAFE-408 when an event is
+  late or missing, and the hooks only move the rows so that the key reaches the program.
+- **Location events of the window in front only, and only while they matter.** Run 4 measured the cost of a moving
+  window in front at 8 to 17 ms/s of CPU, about 1 % of one core while a window is dragged. Idle and typing cost
+  nothing measurable within the 15.6 ms resolution of the process times (Q8 a).
+- **No appbar.** In run 3b, `ABN_FULLSCREENAPP` came in 10 of the 20 steps, and in each of them a window event had come
+  first (the latest first event at 3.0 ms, the earliest `ABN_FULLSCREENAPP` at 4.4 ms).
+- **A Lost row has a cause-neutral notice.** The system's refusal does not say who holds the combination.
+- **Leaving the box adds nothing (Q11 a).** Only Enter in the box, or 加入 by click, Space or Enter, adds. Esc clears the
+  box, and a page change, a close or 退出 discards it.
+
+### 8.3 Limits, with the measured numbers
+
+These were measured by the probe runs of 2026-12-17 (`pr6-probe-results.md` in the plans).
+- **L1, around a switch.** With FinalTools idle, the release or registration came 2.08 ms (median; 4.10 max) after the
+  switch, and in 240 switches no press was missed or leaked at any offset from 0 to 25 ms. With the UI thread busy, the
+  gap is the busy time plus about 0.3 ms (50.3 ms at busy 50, 200.3 ms at busy 200). A press in that gap over a
+  blocking program is swallowed (52 of 52 at each busy time); over an allowed program it goes to that program as a
+  plain key (52 of 52, 69 of 69). Every read settled at the first try.
+- **L2, a rival.** The return was refused with 1409 in 30 of 30 trials, and the rival got the press while it held the
+  combination. The row came back at the first fresh foreground that wants it in 30 of 30, 1.87 ms median (2.33 max)
+  after that switch began.
+- **L3, a change with no event.** Every geometry or style step raised a location event within 0.13 to 5.5 ms (median per
+  step). Cloaking or uncloaking in place raises only `OBJECT_CLOAKED` / `OBJECT_UNCLOAKED`, which the hook does not
+  take. Such a change is seen at the next event, switch or press. Leaving full screen in place with no event leaves
+  the rows yielded until then (`k413_leaving_full_screen_in_place_with_no_trigger_is_a_named_limit` logs which case it
+  saw).
+- **L5, a failed post.** An evaluation can be skipped, and the next event or press asks again. One failed re-ask after a
+  stale drop, while a newer request is still queued, clears the pending bit; that queued request still runs
+  (`a_failed_reask_after_a_stale_drop_leaves_the_queued_request_to_run`).
+- **L6 and L7.** A release the system refuses keeps the row registered, guarded by N1, and it is tried again at the next
+  evaluation. A hook that cannot be installed narrows detection to presses, and the install is tried again.
+- **The owner's checks.** These stay with the owner: an elevated program (P3) and real programs and games (P4); two
+  screens; 150 %; the tray menu really opened over a full-screen program; K-412's and K-416's command-hotkey halves
+  (after PR 8).

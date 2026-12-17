@@ -147,6 +147,11 @@ pub const WM_TEST_PICK: u32 = WM_APP + 0x39;
 /// Shift, Win; wParam 0x8000_0000 | slot << 16 is 恢复默认. Returns 1 if the page is shown, else 0.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_RECORD: u32 = WM_APP + 0x3A;
+/// Test builds only (04's PR 6): the hub's fault seam (finding 14 of review round 2): wParam 0x100 makes the next save
+/// of the hub refused, 0x101 makes it answer Stale twice, and returns 1. Any other wParam is one of the 免打扰 page's
+/// commands (sketch 8.3, `settings::test_quiet`), and the state is written after it.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_QUIET: u32 = WM_APP + 0x3B;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
 const HOTKEY_LINK: &str = "点击此提示，打开设置";
 const NOTICE_CLASS: &str = "FinalTools.Notice";
@@ -714,8 +719,13 @@ pub fn run(opts: Options) -> i32 {
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
     settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
+    // PR 6: the 免打扰 page (REQ-420 to REQ-422); its menu's candidates come from the windows open now.
+    settings::install_quiet(settings::QuietHooks { current: quiet_current, apply: quiet_apply, candidates: crate::guard::candidates });
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
+    // PR 6: after the start notices, as PR 5 registered; then the first evaluation places the hooks.
+    crate::guard::set_target(h.hwnd);
+    guard_evaluate("start");
     start_engine(&opts.data_dir, clip_settings, h.hwnd);
     links.clip.attach(h.hwnd, WM_CLIP_SETTINGS);
     links.actions.attach(h.hwnd, WM_ACTION_SETTINGS);
@@ -934,6 +944,11 @@ fn apply_prefs(p: Prefs) {
     if let Some(now) = general_current() {
         settings::general_changed(&now);
     }
+    // PR 6: an outside edit of the two settings reaches an open 免打扰 page (REQ-406) and the guard.
+    if let Some(now) = quiet_current() {
+        settings::quiet_changed(&now);
+    }
+    guard_evaluate("preferences changed");
     refresh_palette();
     write_test_state();
 }
@@ -1225,6 +1240,12 @@ fn close_all() {
 /// window destroyed; the loop then ends.
 fn finish_close() {
     let h = handles();
+    // PR 6: the guard first, so no event or posted evaluation changes a row after the release (N8); its hooks go
+    // before the windows. WM_DESTROY closes it again, which does nothing more.
+    crate::guard::close();
+    if let Some((_, unresolved)) = crate::guard::hooks() {
+        log(&format!("guard: closed; {unresolved} hooks unresolved"));
+    }
     let (failed, held) = with(|a| {
         a.table.release_all(&mut crate::hotkeys::System { hwnd: h.hwnd });
         (a.table.take_failed(), a.table.aside().len())
@@ -2236,6 +2257,14 @@ fn run_tool(ticket: u64, tool: Tool) {
                 tool_not_started(ticket, started);
             }
         }
+        // 04-preferences' REQ-421: the origin window's program goes on the list; one notice says what happened.
+        Tool::NoSummon => {
+            // 03's REQ-306 for a tool with no window (B6): the input window hides at once and the focus goes back to
+            // the origin, on every path, before anything is read or said; then the one notice.
+            dispatch(Event::ToolOpened { hand_back: true });
+            let outcome = no_summon_add(origin);
+            action_finished(ticket, outcome);
+        }
         // 04-preferences' REQ-401 way 1: the window opens, or the open one comes forward; the start's answer
         // completes the ticket, as window info's does.
         Tool::Settings => {
@@ -2550,6 +2579,9 @@ fn adopt(slot: HotkeySlot, hk: Hotkey) {
         return;
     };
     log_failed(&failed);
+    // PR 6: the table changed (a row adopted, or one that waited retried): rows are judged against the foreground
+    // again before anything else reads them (A1).
+    guard_evaluate("adopt");
     let table::Adopted::Held { now, retried, .. } = adopted else { return };
     HOTKEY_EDITS.with(|c| c.set(c.get().wrapping_add(1)));
     announce(slot, table::Row { stored: hk, status: now });
@@ -2743,6 +2775,9 @@ fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::Hotkeys
     }
     let failed = with(|a| a.table.take_failed()).unwrap_or_default();
     log_failed(&failed);
+    // PR 6: `change` may have registered a row over a blocking foreground; it is judged again before the page reads
+    // the rows (A1). Every path out of the hub passes here.
+    guard_evaluate("hotkeys apply");
     let Some(end) = end else { return not_saved() };
     let outcome = match end {
         HubEnd::Dropped => {
@@ -2812,13 +2847,283 @@ fn without_save(effects: Vec<Effect>) -> impl Iterator<Item = Effect> {
     effects.into_iter().filter(|e| !matches!(e, Effect::SaveSettings))
 }
 
+/// PR 6: one evaluation after a change of the table or of the two settings (not posted).
+fn guard_evaluate(why: &str) {
+    guard_run(why);
+}
+
+/// PR 6: one evaluation, its log line, and one notice for each row lost while it was handed over: a posted WM_GUARD,
+/// or the evaluation that follows a change.
+fn guard_run(why: &str) {
+    let h = handles();
+    let Some(done) = with(|a| crate::guard::evaluate(&a.prefs, &mut a.table, &mut crate::hotkeys::System { hwnd: h.hwnd })).flatten() else {
+        // The app state or the guard is in use (this runs inside a nested loop of a `with`): nothing was evaluated.
+        // Only noted, without a borrow; the next borrow of the guard asks again once (sketch v4 section 3.5). No post
+        // here: it would run in the same loop (R4).
+        crate::guard::not_evaluated();
+        log(&format!("guard: {why}: not evaluated (state in use)"));
+        return;
+    };
+    // Test builds only (finding 15): every evaluation that ran counts, changed or not, so a desktop test sees a
+    // trigger even when no row changed (no log line is written then).
+    #[cfg(feature = "desktop-tests")]
+    GUARD_RUNS.with(|c| c.set(c.get() + 1));
+    if let ft_prefs_core::dnd::Evaluated::Done { reconciled, .. } = &done {
+        for (slot, e) in &reconciled.lost {
+            log(&format!("hotkeys: {} lost on return ({why}): error {}", slot_name(*slot), e.code));
+            // Cause-neutral (B12): the refusal says nothing about who holds the combination. Not through
+            // `announce`, whose HotkeyRegistered notices say another program took it.
+            if let Some(row) = with(|a| a.table.row(*slot)) {
+                hold_or_show_linked(&lost_text(row.stored));
+            }
+        }
+        let quiet = reconciled.yielded.is_empty()
+            && reconciled.returned.is_empty()
+            && reconciled.recovered.is_empty()
+            && reconciled.lost.is_empty()
+            && reconciled.yield_failed.is_empty();
+        if quiet {
+            // Cost: an evaluation that changed nothing writes nothing (no log line while typing or dragging).
+            return;
+        }
+        if let Some(now) = hotkeys_current() {
+            settings::hotkeys_changed(&now);
+        }
+    }
+    log(&format!("guard: {why}: {done:?}"));
+    write_test_state();
+}
+
+/// PR 6: a row that could not be registered again when the foreground let it go (`Why::Lost`).
+fn lost_text(hk: Hotkey) -> String {
+    format!("FinalTools：快捷键 {} 暂时无法重新启用。打开快捷键页时会重试，也可以在那里录制其他快捷键。{HOTKEY_LINK}。", hotkey_text(hk))
+}
+
+/// PR 6: 加入不呼出名单's two success notices; its failures go through [`tool_failed_text`] (03's REQ-307).
+pub mod no_summon_text {
+    /// `已把 X 加入不呼出名单。`
+    pub fn added(name: &str) -> String {
+        format!("已把 {name} 加入不呼出名单。")
+    }
+    /// `X 已在不呼出名单中。`
+    pub fn already(name: &str) -> String {
+        format!("{name} 已在不呼出名单中。")
+    }
+    /// Another copy of FinalTools in front (the origin is never a window of this process).
+    pub const OURS: &str = "不能把 FinalTools 加入不呼出名单。";
+}
+
+/// PR 6 (REQ-422 way ①): the origin window's program on the list. A closed origin is `NoWindow`; a live one whose
+/// program cannot be read is `Refused`; a frame host whose app is not found, or whose app's file cannot be read, is
+/// `Unsupported` (D12, finding 8 of review round 3): three notices (B6). The save is the page's own hub,
+/// [`quiet_apply`] (B7).
+fn no_summon_add(origin: Option<HWND>) -> ActionOutcome {
+    use ft_prefs_core::prefs::{NameError, ProgramName};
+    let Some(w) = origin.filter(|w| crate::guard::alive(*w)) else { return ActionOutcome::Failed(Failure::NoWindow) };
+    // A window of FinalTools is never the origin (02's REQ-287, 03). D9 lets an open settings window be the origin the
+    // input window hands back to; the action's target is checked by process, whatever the file is called (finding 13).
+    if crate::dialogs::ours(w) {
+        return ActionOutcome::Failed(Failure::NoWindow);
+    }
+    let file_name = match lookup_outcome(ft_prefs_core::dnd::listed(&crate::guard::hosted(w)), || !crate::guard::alive(w)) {
+        Ok(n) => n,
+        Err(f) => return ActionOutcome::Failed(f),
+    };
+    let name = match ProgramName::new(&file_name) {
+        Ok(n) => n,
+        Err(NameError::Ours) => {
+            show_notice(no_summon_text::OURS);
+            return ActionOutcome::Cancelled;
+        }
+        Err(_) => return ActionOutcome::Failed(Failure::Refused),
+    };
+    let Some(base) = quiet_current() else { return ActionOutcome::Failed(Failure::Unsaved) };
+    match quiet_apply(settings::QuietEdit::Add(name.clone()), &base) {
+        settings::QuietDone::Applied(_) => {
+            show_notice(&no_summon_text::added(&name.short()));
+            ActionOutcome::Done
+        }
+        settings::QuietDone::Already(_) => {
+            show_notice(&no_summon_text::already(&name.short()));
+            ActionOutcome::Done
+        }
+        settings::QuietDone::Stale(_) | settings::QuietDone::Refused { .. } => ActionOutcome::Failed(Failure::Unsaved),
+    }
+}
+
+/// 加入不呼出名单's lookup as an outcome: a name, or the failure whose notice it gets. `gone`: asked only for an
+/// unreadable plain program (closed between the two reads, or live and unreadable).
+fn lookup_outcome(listed: ft_prefs_core::dnd::Listed, gone: impl FnOnce() -> bool) -> Result<String, Failure> {
+    use ft_prefs_core::dnd::Listed;
+    match listed {
+        Listed::Name(n) => Ok(n),
+        Listed::Unsupported => Err(Failure::Unsupported),
+        Listed::Unreadable => Err(if gone() { Failure::NoWindow } else { Failure::Refused }),
+    }
+}
+
+/// What the 免打扰 page shows (its `QuietHooks::current`).
+fn quiet_current() -> Option<settings::QuietNow> {
+    with(|a| settings::QuietNow { fullscreen_dnd: a.prefs.fullscreen_dnd, list: a.prefs.no_summon.clone() })
+}
+
+/// The 免打扰 page's hub (its `QuietHooks::apply`), and 加入不呼出名单's save (B7): the generation is read before the
+/// drain, the edit is merged against the drained preferences, and a Stale answer drains and merges again once. Each
+/// of the three edits is a set operation (the switch to a value, a name in, a name out), so a merge over an outside
+/// edit never undoes it, and `base` (the values the page showed) decides nothing; the page shows the answer. After
+/// a save: the open page is told, and one evaluation runs in the same message.
+fn quiet_apply(edit: settings::QuietEdit, base: &settings::QuietNow) -> settings::QuietDone {
+    use settings::QuietDone;
+    let refused = |now: Option<settings::QuietNow>| QuietDone::Refused {
+        reason: settings::quiet::text::NOT_SAVED.to_string(),
+        now: now.unwrap_or_else(|| base.clone()),
+    };
+    let end = quiet_run(&mut AppQuiet, &edit);
+    let now = quiet_current();
+    match end {
+        QuietEnd::Applied => {
+            let Some(now) = now else { return refused(None) };
+            settings::quiet_changed(&now);
+            guard_evaluate("quiet changed");
+            write_test_state();
+            QuietDone::Applied(now)
+        }
+        QuietEnd::Already => QuietDone::Already(now.unwrap_or_else(|| base.clone())),
+        QuietEnd::Stale => QuietDone::Stale(now.unwrap_or_else(|| base.clone())),
+        QuietEnd::Refused | QuietEnd::Busy => refused(now),
+    }
+}
+
+/// What the 免打扰 hub's order needs from the app (finding 1 of review round 2), so the order runs over a real store
+/// in a unit test, as `HubSide` does for the 快捷键 page: the store's generation, the mailbox drain, and one merge and
+/// guarded save. `None` from a step: the app state was in use.
+trait QuietSide {
+    fn accepted(&mut self) -> Option<u64>;
+    fn drain(&mut self);
+    fn merge_save(&mut self, edit: &settings::QuietEdit, seen: u64) -> Option<QuietSaved>;
+}
+
+/// One merge and guarded save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QuietSaved {
+    /// Saved, and the merged value is in force.
+    Saved,
+    /// The name is already on the list: nothing written.
+    Already,
+    /// The store accepted a newer file since the generation given; `now` is the generation as it stands.
+    Stale(u64),
+    /// The save boundary refused the value.
+    Refused(String),
+}
+
+/// How the hub's order ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuietEnd {
+    Applied,
+    Already,
+    Stale,
+    Refused,
+    /// The app state was in use.
+    Busy,
+}
+
+/// The hub's order (B7): the generation is read first, then the mailboxes are drained (an outside edit the store
+/// accepted lands in the preferences in force), then the edit is merged into them and saved unless the store
+/// accepted a newer file since; on a first Stale, drained and merged once more under the fresh generation; a second
+/// Stale is the answer.
+fn quiet_run(side: &mut impl QuietSide, edit: &settings::QuietEdit) -> QuietEnd {
+    let Some(mut seen) = side.accepted() else { return QuietEnd::Busy };
+    side.drain();
+    for attempt in 0..2 {
+        match side.merge_save(edit, seen) {
+            None => return QuietEnd::Busy,
+            Some(QuietSaved::Saved) => return QuietEnd::Applied,
+            Some(QuietSaved::Already) => return QuietEnd::Already,
+            Some(QuietSaved::Stale(fresh)) if attempt == 0 => {
+                seen = fresh;
+                side.drain();
+            }
+            Some(QuietSaved::Stale(_)) => {
+                side.drain();
+                return QuietEnd::Stale;
+            }
+            Some(QuietSaved::Refused(_)) => return QuietEnd::Refused,
+        }
+    }
+    QuietEnd::Stale
+}
+
+/// The merge and the guarded save, shared by the program's side and the unit test's: each of the three edits is a set
+/// operation (the switch to a value, a name in, a name out), so a merge over an outside edit never undoes it.
+fn quiet_save(store: &crate::storage::Store, prefs: &mut Prefs, edit: &settings::QuietEdit, seen: u64) -> QuietSaved {
+    use ft_prefs_core::prefs::Listed;
+    use settings::QuietEdit;
+    let mut p = prefs.clone();
+    match edit {
+        QuietEdit::Fullscreen(on) => p.fullscreen_dnd = *on,
+        QuietEdit::Add(name) => {
+            let (list, listed) = p.no_summon.with(name.clone());
+            if listed == Listed::Already {
+                return QuietSaved::Already;
+            }
+            p.no_summon = list;
+        }
+        QuietEdit::Remove(name) => p.no_summon = p.no_summon.without(name.as_str()),
+    }
+    match store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen) {
+        Ok(()) => {
+            *prefs = p;
+            QuietSaved::Saved
+        }
+        Err(crate::storage::SaveRefusal::Stale { now }) => QuietSaved::Stale(now),
+        Err(crate::storage::SaveRefusal::Refused(e)) => QuietSaved::Refused(format!("{e:?}")),
+    }
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// Test builds only (finding 14): 1, the hub's next save is refused; 2 then 3, its next two saves answer Stale.
+    static QUIET_FAULT: Cell<u8> = const { Cell::new(0) };
+}
+
+/// The hub's side in the program: the store, `drain_mailboxes`, and the preferences in force.
+struct AppQuiet;
+
+impl QuietSide for AppQuiet {
+    fn accepted(&mut self) -> Option<u64> {
+        with(|a| a.store.accepted(Group::Preferences))
+    }
+
+    fn drain(&mut self) {
+        drain_mailboxes();
+    }
+
+    fn merge_save(&mut self, edit: &settings::QuietEdit, seen: u64) -> Option<QuietSaved> {
+        #[cfg(feature = "desktop-tests")]
+        {
+            let fault = QUIET_FAULT.with(|f| f.get());
+            if fault != 0 {
+                QUIET_FAULT.with(|f| f.set(if fault == 2 { 3 } else { 0 }));
+                return Some(if fault == 1 { QuietSaved::Refused("test fault".to_string()) } else { QuietSaved::Stale(seen) });
+            }
+        }
+        let saved = with(|a| quiet_save(&a.store, &mut a.prefs, edit, seen));
+        match &saved {
+            Some(QuietSaved::Stale(_)) => log("settings: preferences.json changed under a 免打扰 edit"),
+            Some(QuietSaved::Refused(e)) => log(&format!("settings: preferences not saved ({e})")),
+            _ => {}
+        }
+        saved
+    }
+}
+
 /// Each row the system refused, tried again outside the page (Q3 a): each opening of the settings window and a second
 /// start. `why` goes in the log line. Changes nothing about the summon itself (SAFE-401).
 fn retry_unavailable(why: &str) {
     let h = handles();
     let mut changed = false;
     for slot in HotkeySlot::ALL {
-        let Some((tried, stored)) = with(|a| (a.table.retry(slot, &mut crate::hotkeys::System { hwnd: h.hwnd }), a.table.row(slot).stored)) else { return };
+        let Some((tried, stored)) = with(|a| (a.table.retry(slot, &mut crate::hotkeys::System { hwnd: h.hwnd }), a.table.row(slot).stored)) else { break };
         let Some(status) = tried else { continue };
         let result = match status {
             RowStatus::Registered(id) => {
@@ -2826,9 +3131,13 @@ fn retry_unavailable(why: &str) {
                 format!("registered {}", id.get())
             }
             RowStatus::Unavailable(_) => "taken".to_string(),
+            // PR 6: a retry never runs on a yielded row (retry tries Taken and Lost only).
+            RowStatus::Yielded => "yielded".to_string(),
         };
         log(&format!("hotkeys: retry {} {} ({why}): {result}", slot_name(slot), hotkey_text(stored)));
     }
+    // PR 6: a row registered by the retry is judged against the foreground before the page reads it (A1).
+    guard_evaluate("retry");
     if changed {
         if let Some(now) = hotkeys_current() {
             settings::hotkeys_changed(&now);
@@ -3602,6 +3911,11 @@ fn tool_failed_text(n: Named, failure: Failure) -> Option<String> {
         (Named::ColorPicker, Failure::ClipboardEmptied) => "复制颜色值没有完成，剪贴板已被清空。".to_string(),
         (Named::ColorPicker, Failure::ClipboardLate) => "复制颜色值没有及时完成，剪贴板可能稍后改变。".to_string(),
         (Named::ColorPicker, Failure::TooLate) => "没有复制颜色值：已超时或已重新呼出。".to_string(),
+        (Named::NoSummonAdd, Failure::NoWindow) => "无法加入不呼出名单：呼出输入窗之前没有其他程序的窗口在前台，或那个窗口已关闭。".to_string(),
+        // `Missing` reads as `Refused`, as for every named action (`every_named_failure_has_a_notice`).
+        (Named::NoSummonAdd, Failure::Refused | Failure::Missing) => "无法加入不呼出名单：读不到这个窗口属于哪个程序。".to_string(),
+        (Named::NoSummonAdd, Failure::Unsupported) => "无法加入不呼出名单：认不出这个应用的程序。".to_string(),
+        (Named::NoSummonAdd, Failure::Unsaved) => "无法加入不呼出名单：设置没能保存。请稍后再试，或在设置的「免打扰」页加入。".to_string(),
         (Named::WindowInfo | Named::ColorPicker | Named::Settings, Failure::NoFocus) => {
             format!("无法打开「{name}」：它的窗口没能取得键盘焦点。请再试一次。")
         }
@@ -3667,6 +3981,7 @@ fn named_glyph(n: Named) -> char {
         Named::ClipboardHistory => '\u{E77F}',
         Named::Screenshot => '\u{E722}',
         Named::ColorPicker => '\u{E790}',
+        Named::NoSummonAdd => '\u{E8F8}',
         Named::Quit => '\u{E8BB}',
         Named::Settings => '\u{E713}',
     }
@@ -3919,6 +4234,7 @@ fn confirm_prompt(n: Named) -> &'static str {
         | Named::ClipboardHistory
         | Named::Screenshot
         | Named::ColorPicker
+        | Named::NoSummonAdd
         | Named::Quit
         | Named::Settings => "确定吗？",
     }
@@ -4257,16 +4573,21 @@ fn on_hotkey(wp: WPARAM, lp: LPARAM) {
     if summon_refused_by_dialog(if named == Some(HotkeySlot::History) { "the history hotkey" } else { "the summon hotkey" }) {
         return;
     }
-    let Some(checked) = with(|a| a.table.pressed(id, pressed)) else { return };
+    // PR 6: PR 5's check, then the foreground read now (SAFE-408): a blocked press shows nothing and runs nothing.
+    let Some(checked) = with(|a| crate::guard::press(&a.prefs, &a.table, id, pressed)) else { return };
     let slot = match checked {
-        Ok(slot) => slot,
-        Err(why) => {
+        ft_prefs_core::dnd::Press::Deliver(slot) => slot,
+        ft_prefs_core::dnd::Press::Table(why) => {
             let why = match why {
                 table::Dropped::NotOurs(_) => "not ours",
                 table::Dropped::Released(_) => "released",
                 table::Dropped::Mismatch { .. } => "mismatch",
             };
             log(&format!("hotkeys: WM_HOTKEY {id} {} dropped ({why})", hotkey_text(pressed)));
+            return;
+        }
+        ft_prefs_core::dnd::Press::Blocked | ft_prefs_core::dnd::Press::Unsettled => {
+            log(&format!("hotkeys: WM_HOTKEY {id} {} dropped ({checked:?})", hotkey_text(pressed)));
             return;
         }
     };
@@ -4635,6 +4956,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             on_hotkey(wp, lp);
             Some(LRESULT(0))
         }
+        crate::guard::WM_GUARD => {
+            guard_run("event");
+            Some(LRESULT(0))
+        }
         WM_TRAY => {
             on_tray(tray::decode(wp, lp), true);
             Some(LRESULT(0))
@@ -4997,6 +5322,22 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(isize::from(done)))
         }
         #[cfg(feature = "desktop-tests")]
+        WM_TEST_QUIET => {
+            let armed = match wp.0 {
+                0x100 => 1,
+                0x101 => 2,
+                _ => 0,
+            };
+            if armed != 0 {
+                QUIET_FAULT.with(|f| f.set(armed));
+                return Some(LRESULT(1));
+            }
+            // The page's own handlers (8.3); the state is written once the command returns, as WM_TEST_SETTINGS does.
+            let done = settings::test_quiet(wp.0);
+            write_test_state();
+            Some(LRESULT(done))
+        }
+        #[cfg(feature = "desktop-tests")]
         WM_TEST_PICK => {
             Some(LRESULT(isize::from(crate::dialogs::arm_pick(wp.0))))
         }
@@ -5058,6 +5399,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_DESTROY => {
+            crate::guard::close();
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
             Some(LRESULT(0))
@@ -5116,6 +5458,9 @@ fn place_entry(text: &str, linked: bool) {
         let _ = InvalidateRect(Some(h.notice), None, true);
         SetTimer(Some(h.notice), NOTICE_TIMER, NOTICE_MS, None);
     }
+    // Test builds only: every placement counts, before its state write, so two placements of one text differ.
+    #[cfg(feature = "desktop-tests")]
+    NOTICES.with(|c| c.set(c.get() + 1));
     write_test_state();
 }
 
@@ -5265,9 +5610,12 @@ fn on_notice(hwnd: HWND, msg: u32) -> Option<LRESULT> {
 
 /// Test builds only, written whether or not a notice is up, from the app's own state inside `write_test_state`'s one
 /// borrow (S4): `hotkey` with the slot as the second field, then the name and `registered <id>`, `form`, `taken` or
-/// `same`; `hotkey_counts` with the registrations and releases since start and the ids kept aside; `notice_entry` 0
-/// or 1 from `a.notice_entry`; `notice_clicks`, the clicks on the notice since start. All fields tab-separated. The
-/// tests read these raw from the state file: the kit's `query` keeps only `settings_` keys.
+/// `same`; `hotkey_counts` with the registrations and releases since start and the ids kept aside; PR 6's
+/// `quiet_dnd` 0 or 1, `quiet_list` with how many names the list holds, `quiet_commits` with the page's adds since
+/// start, and `guard_hooks` with the hooks installed and
+/// the hooks whose removal was refused; `notice_entry` 0 or 1 from `a.notice_entry`; `notice_clicks`, the clicks on
+/// the notice since start. All fields tab-separated. The tests read these raw from the state file: the kit's `query`
+/// keeps only `settings_` keys.
 #[cfg(feature = "desktop-tests")]
 fn hotkey_lines(a: &App) -> String {
     let mut out = String::new();
@@ -5278,6 +5626,8 @@ fn hotkey_lines(a: &App) -> String {
             RowStatus::Unavailable(Why::Form(_)) => "form".to_string(),
             RowStatus::Unavailable(Why::Taken) => "taken".to_string(),
             RowStatus::Unavailable(Why::SameAs(_)) => "same".to_string(),
+            RowStatus::Unavailable(Why::Lost) => "lost".to_string(),
+            RowStatus::Yielded => "yielded".to_string(),
         };
         out.push_str(&format!("hotkey	{}	{}	{status}
 ", slot_name(slot), hotkey_text(row.stored)));
@@ -5285,10 +5635,34 @@ fn hotkey_lines(a: &App) -> String {
     let (registered, released) = crate::hotkeys::counts();
     out.push_str(&format!("hotkey_counts	{registered}	{released}	{}
 ", a.table.aside().len()));
+    // PR 6, always written (B1): the two settings as the guard reads them, and the guard's hooks: installed now
+    // (foreground, window) and those whose removal was refused (N9; kept and tried again).
+    out.push_str(&format!("quiet_dnd	{}
+", u8::from(a.prefs.fullscreen_dnd)));
+    out.push_str(&format!("quiet_list	{}
+", a.prefs.no_summon.iter().count()));
+    // Each add the 免打扰 page sent to the hub since start, session-wide (8.3).
+    out.push_str(&format!("quiet_commits	{}
+", settings::quiet_commits()));
+    // Always present: the guard's borrows never span a call into the app, so `hooks` answers here; were it ever in
+    // use, the line says so rather than going missing.
+    match crate::guard::hooks() {
+        Some((installed, unresolved)) => out.push_str(&format!("guard_hooks	{installed}	{unresolved}
+")),
+        None => out.push_str("guard_hooks	busy	busy
+"),
+    }
     out.push_str(&format!("notice_entry	{}
 ", u8::from(a.notice_entry)));
     out.push_str(&format!("notice_clicks	{}
 ", NOTICE_CLICKS.with(|c| c.get())));
+    // PR 6 (B14): each showing of the launcher or the history (`a.showings`), and each notice placed (`place_entry`).
+    out.push_str(&format!("shows	{}
+", a.showings));
+    out.push_str(&format!("notices	{}
+", NOTICES.with(|c| c.get())));
+    out.push_str(&format!("guard_runs	{}
+", GUARD_RUNS.with(|c| c.get())));
     out
 }
 
@@ -5298,6 +5672,11 @@ thread_local! {
     /// decision to open, on every return path of `notice_clicked`, so a test knows the click was handled in full
     /// before it asserts that nothing opened.
     static NOTICE_CLICKS: Cell<u32> = const { Cell::new(0) };
+    /// Test builds only (PR 6, B14): notices placed since start, counted in `place_entry`, the writer every notice
+    /// path goes through (linked notices and released holds included).
+    static NOTICES: Cell<u64> = const { Cell::new(0) };
+    /// Test builds only (PR 6, finding 15): evaluations that ran since start (`guard_run`), changed or not.
+    static GUARD_RUNS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Test builds only: what the window shows, one fact per line, for the desktop tests to read.
@@ -5484,6 +5863,164 @@ fn write_test_state() {}
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// Finding 1 of review round 2: the 免打扰 hub's own order (`quiet_run` and `quiet_save`) over a real store on a
+    /// folder. The list is empty in memory; the store accepts `[a.exe]` from the file (generation advanced, not yet
+    /// drained); the action's save reads the generation, drains, merges `b.exe` and saves; a store opened again on
+    /// the same folder reads both. The same schedule with the name already in the file answers Already and writes
+    /// nothing.
+    #[test]
+    fn a_named_add_after_an_accepted_hand_edit_keeps_both_names_across_a_restart() {
+        use ft_prefs_core::prefs::{self as p, ProgramName};
+        struct StoreSide {
+            store: crate::storage::Store,
+            link: crate::live::PrefsLink,
+            prefs: Prefs,
+        }
+        impl QuietSide for StoreSide {
+            fn accepted(&mut self) -> Option<u64> {
+                Some(self.store.accepted(Group::Preferences))
+            }
+            fn drain(&mut self) {
+                if let Some(p) = self.link.take() {
+                    self.prefs = p;
+                }
+            }
+            fn merge_save(&mut self, edit: &settings::QuietEdit, seen: u64) -> Option<QuietSaved> {
+                Some(quiet_save(&self.store, &mut self.prefs, edit, seen))
+            }
+        }
+        let open = |dir: &std::path::Path| {
+            let store = crate::storage::Store::open(dir).expect("a store");
+            let links = crate::live::Links::new();
+            store.connect(links.clone());
+            let prefs = store.load_prefs();
+            StoreSide { store, link: links.prefs.clone(), prefs }
+        };
+        let name = |n: &str| ProgramName::new(n).expect("a name");
+        let listed = |prefs: &Prefs| prefs.no_summon.iter().map(|n| n.as_str().to_string()).collect::<Vec<_>>();
+        for (hand, added, end, after) in [
+            ("a.exe", "b.exe", QuietEnd::Applied, vec!["a.exe", "b.exe"]),
+            ("a.exe", "A.EXE", QuietEnd::Already, vec!["a.exe"]),
+        ] {
+            let dir = std::env::temp_dir().join(format!("ft-pr6-quiet-{}-{added}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a folder");
+            let mut side = open(&dir);
+            assert!(listed(&side.prefs).is_empty());
+            let mut edited = side.prefs.clone();
+            edited.no_summon = edited.no_summon.with(name(hand)).0;
+            let text = p::encode(&edited);
+            std::fs::write(dir.join(p::FILE), &text).expect("the hand edit");
+            side.store.checker().check(Group::Preferences).expect("accepted from the file");
+            assert!(listed(&side.prefs).is_empty(), "accepted, not yet drained");
+            assert_eq!(quiet_run(&mut side, &settings::QuietEdit::Add(name(added))), end);
+            assert!(side.store.flush(Duration::from_secs(5)));
+            assert_eq!(listed(&side.prefs), after);
+            if end == QuietEnd::Already {
+                assert_eq!(std::fs::read_to_string(dir.join(p::FILE)).expect("the file"), text, "nothing written");
+            }
+            drop(side);
+            assert_eq!(listed(&open(&dir).prefs), after, "across a restart");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Finding 18 of review round 2: the hub's two answers that `typed` cannot give. A save the boundary refuses is
+    /// Not saved; a Stale answer is drained and merged once more, and a second Stale is the answer (the page says
+    /// 设置已被文件更改，请重试。).
+    #[test]
+    fn the_hub_says_not_saved_and_stale() {
+        struct Scripted {
+            answers: Vec<QuietSaved>,
+            drains: u32,
+            seen: Vec<u64>,
+        }
+        impl QuietSide for Scripted {
+            fn accepted(&mut self) -> Option<u64> {
+                Some(4)
+            }
+            fn drain(&mut self) {
+                self.drains += 1;
+            }
+            fn merge_save(&mut self, _: &settings::QuietEdit, seen: u64) -> Option<QuietSaved> {
+                self.seen.push(seen);
+                Some(self.answers.remove(0))
+            }
+        }
+        let edit = settings::QuietEdit::Fullscreen(false);
+        let mut refused = Scripted { answers: vec![QuietSaved::Refused("boundary".into())], drains: 0, seen: vec![] };
+        assert_eq!(quiet_run(&mut refused, &edit), QuietEnd::Refused);
+        assert_eq!((refused.drains, refused.seen.as_slice()), (1, &[4][..]), "the generation read before the drain");
+        let mut stale = Scripted { answers: vec![QuietSaved::Stale(5), QuietSaved::Stale(6)], drains: 0, seen: vec![] };
+        assert_eq!(quiet_run(&mut stale, &edit), QuietEnd::Stale);
+        assert_eq!((stale.drains, stale.seen.as_slice()), (3, &[4, 5][..]), "merged once more under the fresh generation");
+        let mut once = Scripted { answers: vec![QuietSaved::Stale(5), QuietSaved::Saved], drains: 0, seen: vec![] };
+        assert_eq!(quiet_run(&mut once, &edit), QuietEnd::Applied);
+    }
+
+    /// Finding 9 of review round 2 and finding 1 of round 3: a WM_GUARD dispatched by a nested loop while the app state
+    /// and the guard are both borrowed is dropped without a second borrow of either (no panic). Only the handler's own
+    /// notification is used (no second one by hand): the log has its line, and once the borrows end the next borrow
+    /// of the guard leaves exactly one WM_GUARD in the queue, although a request was pending (it is not cancelled).
+    /// TARGET is never set here, so the post goes to this thread's queue: PostMessage with hWnd NULL "behaves like a
+    /// call to PostThreadMessage with the dwThreadId parameter set to the identifier of the current thread"
+    /// (postmessage.txt:40-41); the queue is made first as postthreadmessagew.txt:53-57 says, and only thread messages
+    /// are read back (hWnd -1, peekmessagew.txt:39).
+    #[test]
+    fn a_nested_guard_message_with_both_borrows_held_does_not_panic() {
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE, PM_REMOVE, WM_USER};
+        let dir = std::env::temp_dir().join(format!("ft-pr6-nested-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        open_log(&dir);
+        let mut msg = MSG::default();
+        let thread_only = Some(HWND(-1isize as *mut core::ffi::c_void));
+        // SAFETY: plain queue calls on this thread.
+        unsafe {
+            let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+            while PeekMessageW(&mut msg, thread_only, crate::guard::WM_GUARD, crate::guard::WM_GUARD, PM_REMOVE).as_bool() {}
+        }
+        crate::guard::GUARD.with(|g| assert!(g.borrow_mut().request()));
+        APP.with(|app| {
+            let _app = app.borrow_mut();
+            crate::guard::GUARD.with(|g| {
+                let _guard = g.borrow_mut();
+                guard_run("event");
+            });
+        });
+        assert!(crate::guard::GUARD.with(|g| g.borrow().pending()), "the drop cancelled nothing");
+        crate::guard::request();
+        let mut posted = 0;
+        // SAFETY: as above.
+        unsafe {
+            while PeekMessageW(&mut msg, thread_only, crate::guard::WM_GUARD, crate::guard::WM_GUARD, PM_REMOVE).as_bool() {
+                posted += 1;
+            }
+        }
+        assert_eq!(posted, 1, "the handler's own notification makes the next borrow ask again, once");
+        flush_log(std::time::Duration::from_secs(5));
+        let text = std::fs::read_to_string(dir.join("launcher.log")).unwrap_or_default();
+        assert!(text.contains("guard: event: not evaluated (state in use)"), "the handler's line: {text}");
+    }
+
+    /// Finding 8 of review round 3, the action's side: an unreadable hosted app's file is `Unsupported` like an app
+    /// not found; an unreadable plain program is `Refused` while the window lives and `NoWindow` once it is gone.
+    #[test]
+    fn a_hosted_app_whose_file_cannot_be_read_gets_the_unsupported_notice() {
+        use ft_prefs_core::dnd::{listed, Hosted, Program};
+        assert_eq!(lookup_outcome(listed(&Hosted::App(Program::Unreadable)), || panic!("not asked")), Err(Failure::Unsupported));
+        assert_eq!(lookup_outcome(listed(&Hosted::NotFound), || panic!("not asked")), Err(Failure::Unsupported));
+        assert_eq!(lookup_outcome(listed(&Hosted::Plain(Program::Unreadable)), || false), Err(Failure::Refused));
+        assert_eq!(lookup_outcome(listed(&Hosted::Plain(Program::Unreadable)), || true), Err(Failure::NoWindow));
+        assert_eq!(lookup_outcome(listed(&Hosted::App(Program::Name("Calc.exe".into()))), || panic!("not asked")), Ok("Calc.exe".into()));
+    }
+
+    /// Finding 11 of review round 3: no origin at the action's boundary (`None`, as `origin_of` gives when the window in
+    /// front was ours or there was none) is `NoWindow` before anything is read or saved.
+    #[test]
+    fn the_named_action_with_no_origin_is_no_window() {
+        assert!(matches!(no_summon_add(None), ActionOutcome::Failed(Failure::NoWindow)));
+    }
 
     /// R15 (S9): the echo of a page change goes through the production filter. A fake store has the guarded save
     /// pending; a hand edit is accepted after it and before the echo, which removes the pending save and puts the

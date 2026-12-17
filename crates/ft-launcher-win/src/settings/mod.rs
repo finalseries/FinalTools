@@ -18,6 +18,7 @@ pub mod hotkeys;
 mod launcher;
 pub mod layout;
 pub mod page;
+pub mod quiet;
 
 use std::cell::{Cell, RefCell};
 
@@ -47,6 +48,7 @@ pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, Appearance
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow};
 pub use page::{Current, PageId};
+pub use quiet::{QuietDone, QuietEdit, QuietHooks, QuietNow};
 use launcher::Reason;
 use page::Page;
 
@@ -206,8 +208,36 @@ pub fn pages_shown() -> Vec<PageId> {
             PageId::General => GENERAL.with(|g| g.get().is_some()),
             PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
             PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
+            PageId::Quiet => QUIET.with(|q| q.get().is_some()),
         })
         .collect()
+}
+
+/// Installs the 免打扰 page's hooks; from then on the window lists 免打扰, fifth (Q6 a). Called once, before the message
+/// loop.
+pub fn install_quiet(hooks: QuietHooks) {
+    QUIET.with(|q| q.set(Some(hooks)));
+}
+
+/// The 免打扰 page's hooks, once installed.
+pub fn quiet_hooks() -> Option<QuietHooks> {
+    QUIET.with(|q| q.get())
+}
+
+fn quiet_now() -> Option<QuietNow> {
+    QUIET.with(|q| q.get()).and_then(|h| (h.current)())
+}
+
+thread_local! {
+    static QUIET: Cell<Option<QuietHooks>> = const { Cell::new(None) };
+    /// Each add the 免打扰 page sent to the hub since start (8.3): session-wide, kept outside the page, so a test can
+    /// read it across a page change and with the window closed.
+    static QUIET_COMMITS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The adds the 免打扰 page sent to the hub since start (`quiet_commits` in the test state).
+pub fn quiet_commits() -> u64 {
+    QUIET_COMMITS.with(|c| c.get())
 }
 
 /// Installs the 快捷键 page's hooks; from then on the window lists 快捷键. Called once, before the message loop.
@@ -222,6 +252,14 @@ fn hotkeys_now() -> Option<HotkeysNow> {
 /// The app's publish after any change of a hotkey row (a recording, 恢复默认, a hand edit, a retry): the page shows
 /// `now`; a field being recorded keeps its prompt.
 pub fn hotkeys_changed(now: &HotkeysNow) {
+    // PR 6 (B12): a row that has just become Lost shows its own line, never an older refusal said for that slot.
+    let before = SHOWN_HOTKEYS.with(|s| s.get());
+    for slot in ft_prefs_core::table::Slot::ALL {
+        let lost = |n: &HotkeysNow| n.row(slot).status == ft_prefs_core::table::Status::Unavailable(ft_prefs_core::table::Why::Lost);
+        if lost(now) && !before.as_ref().is_some_and(lost) {
+            hotkeys_say(slot, None);
+        }
+    }
     SHOWN_HOTKEYS.with(|s| s.set(Some(*now)));
     hotkeys_show();
 }
@@ -744,6 +782,140 @@ fn appearance_pick() {
     let _ = appearance_apply(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c.into())), opened.stored());
 }
 
+/// The 免打扰 page's values after a save or an outside edit (REQ-406): the page keeps the last values it was told, as
+/// the 常规 page does, and shows them with the selected name kept if it is still listed. The box's text is left alone.
+pub fn quiet_changed(now: &QuietNow) {
+    let before = SHOWN_QUIET.with(|q| q.borrow_mut().replace(now.clone()));
+    if let Some(Window { page: Page::Quiet(p), .. }) = slot() {
+        let keep = before.as_ref().and_then(|b| p.selected(b));
+        p.refresh(now, keep.as_ref());
+    }
+}
+
+fn shown_quiet() -> Option<QuietNow> {
+    SHOWN_QUIET.with(|q| q.borrow().clone()).or_else(quiet_now)
+}
+
+/// One edit of the 免打扰 page through the app's hub, against the values the page showed; the page shows the answer.
+/// Returns the answer, or `None` when the hooks or the values are not to be had.
+fn quiet_apply(edit: QuietEdit) -> Option<QuietDone> {
+    let hooks = QUIET.with(|q| q.get())?;
+    let shown = shown_quiet()?;
+    let done = (hooks.apply)(edit, &shown);
+    let now = match &done {
+        QuietDone::Applied(n) | QuietDone::Already(n) | QuietDone::Stale(n) | QuietDone::Refused { now: n, .. } => n.clone(),
+    };
+    quiet_changed(&now);
+    Some(done)
+}
+
+/// The page's result line, if the page is shown.
+fn quiet_say(text: &str) {
+    if let Some(Window { page: Page::Quiet(p), .. }) = slot() {
+        if !text.is_empty() {
+            log(&format!("settings: 免打扰: {text}"));
+        }
+        p.say(text);
+    }
+}
+
+/// What a refused or overtaken edit says; `None` for an applied or already-listed one, whose line the caller writes.
+fn quiet_refusal(done: &QuietDone) -> Option<String> {
+    match done {
+        QuietDone::Applied(_) | QuietDone::Already(_) => None,
+        QuietDone::Stale(_) => Some(quiet::text::FILE_CHANGED.to_string()),
+        QuietDone::Refused { reason, .. } => Some(reason.clone()),
+    }
+}
+
+/// 加入 with the box's text (Enter in the box, or 加入 by a click, Space or Enter): `typed`'s check first, whose
+/// refusal writes nothing and keeps the text; then one add. The box empties on `Applied` and `Already`.
+fn quiet_add_typed() {
+    let Some(Window { page: Page::Quiet(p), .. }) = slot() else { return };
+    match quiet::typed(&p.typed()) {
+        Err(why) => quiet_say(why),
+        Ok(name) => {
+            if quiet_add(name) {
+                p.set_typed("");
+            }
+        }
+    }
+}
+
+/// One add sent to the hub, from the box or the menu, and its result line. `true` if the name is listed after it.
+fn quiet_add(name: ft_prefs_core::prefs::ProgramName) -> bool {
+    QUIET_COMMITS.with(|c| c.set(c.get() + 1));
+    let short = name.short();
+    let Some(done) = quiet_apply(QuietEdit::Add(name)) else { return false };
+    match quiet_refusal(&done) {
+        Some(why) => {
+            quiet_say(&why);
+            false
+        }
+        None => {
+            quiet_say(&if matches!(done, QuietDone::Already(_)) { quiet::text::already(&short) } else { quiet::text::added(&short) });
+            true
+        }
+    }
+}
+
+/// 移除 on the selected row.
+fn quiet_remove() {
+    let Some(Window { page: Page::Quiet(p), .. }) = slot() else { return };
+    let Some(shown) = shown_quiet() else { return };
+    let Some(name) = p.selected(&shown) else { return };
+    let short = name.short();
+    let Some(done) = quiet_apply(QuietEdit::Remove(name)) else { return };
+    match quiet_refusal(&done) {
+        Some(why) => quiet_say(&why),
+        None => {
+            quiet_say(&quiet::text::removed(&short));
+            // 移除 is disabled with no row selected: the focus goes to the list rather than nowhere.
+            if !p.remove_enabled() {
+                // SAFETY: focusing our own control.
+                unsafe {
+                    let _ = SetFocus(Some(p.list));
+                }
+            }
+        }
+    }
+}
+
+/// The 全屏免打扰 switch: the other state asked for; the switch moves only with the answer.
+fn quiet_fullscreen(on: bool) {
+    let Some(done) = quiet_apply(QuietEdit::Fullscreen(on)) else { return };
+    quiet_say(&quiet_refusal(&done).unwrap_or_default());
+}
+
+/// The pick menu's entries now: the programs with a window, each once, listed ones and FinalTools left out.
+fn quiet_menu() -> Vec<ft_prefs_core::prefs::ProgramName> {
+    let (Some(hooks), Some(shown)) = (QUIET.with(|q| q.get()), shown_quiet()) else { return Vec::new() };
+    quiet::menu((hooks.candidates)(), &shown.list)
+}
+
+/// 从当前有窗口的程序中选择…: the menu under the button; choosing an entry adds it. An empty menu shows its one line
+/// and adds nothing.
+fn quiet_pick() {
+    let Some(w) = slot() else { return };
+    let Page::Quiet(p) = w.page else { return };
+    let entries = quiet_menu();
+    let labels = if entries.is_empty() { vec![quiet::text::PICK_NONE.to_string()] } else { quiet::labels(&entries) };
+    let mut r = RECT::default();
+    // SAFETY: a plain query of our own control.
+    let _ = unsafe { GetWindowRect(p.pick, &mut r) };
+    let chosen = crate::dialogs::track_menu(w.hwnd, &labels, POINT { x: r.left, y: r.bottom });
+    if slot().is_none() {
+        return;
+    }
+    if let Some(name) = chosen.and_then(|i| entries.get(i).cloned()) {
+        let _ = quiet_add(name);
+    }
+}
+
+thread_local! {
+    static SHOWN_QUIET: std::cell::RefCell<Option<QuietNow>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The app's publish after any accepted change of what 常规 shows (a click, a hand edit of `preferences.json`, a
 /// change the system made): the page shows `now`.
 pub fn general_changed(now: &GeneralNow) {
@@ -1070,8 +1242,10 @@ fn start_inner(page: Option<PageId>, look: Look, hooks: Hooks) -> Result<Window,
     let general = general_now();
     let appearance = appearance_now();
     let hotkeys = hotkeys_now();
-    let w = create(page.unwrap_or(pages_shown()[0]), look, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref()).ok_or(refused)?;
+    let quiet = quiet_now();
+    let w = create(page.unwrap_or(pages_shown()[0]), look, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref(), quiet.as_ref()).ok_or(refused)?;
     SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
+    SHOWN_QUIET.with(|s| *s.borrow_mut() = quiet);
     SHOWN.with(|s| *s.borrow_mut() = Some(now));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
@@ -1102,6 +1276,7 @@ fn create(
     general: Option<&GeneralNow>,
     appearance: Option<&AppearanceNow>,
     hotkeys: Option<&HotkeysNow>,
+    quiet: Option<&QuietNow>,
 ) -> Option<Window> {
     let r = layout::place(look.work, look.dpi, |c| frame(c, look.dpi));
     // SAFETY: creating our own windows; a failure destroys what was made.
@@ -1140,7 +1315,7 @@ fn create(
                 None,
             )
             .ok()?;
-            let page = Page::create(id, host, now, general, appearance, hotkeys)?;
+            let page = Page::create(id, host, now, general, appearance, hotkeys, quiet)?;
             Some((pages, host, page))
         })();
         let Some((pages, host, page)) = made else {
@@ -1319,6 +1494,25 @@ pub fn pre_translate(msg: &MSG) -> bool {
         if msg.message == WM_KEYDOWN && msg.hwnd == p.pick && msg.wParam.0 == usize::from(VK_RETURN.0) {
             appearance_pick();
             return true;
+        }
+    }
+    if let Page::Quiet(p) = w.page {
+        // Enter in the 程序文件名 box is 加入; Esc clears it and never closes (Q11 a). Enter on a focused button of the
+        // page is its click (finding 10): the generic arm below would take it and do nothing.
+        let key = |vk: u16| msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(vk);
+        if key(VK_RETURN.0) && msg.hwnd == p.name {
+            quiet_add_typed();
+            return true;
+        }
+        if key(VK_ESCAPE.0) && msg.hwnd == p.name {
+            p.set_typed("");
+            return true;
+        }
+        if key(VK_RETURN.0) {
+            if let Some(id) = p.button_id(msg.hwnd) {
+                on_command(id, BN_CLICKED, msg.hwnd);
+                return true;
+            }
         }
     }
     if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_RETURN.0) {
@@ -1522,13 +1716,15 @@ fn switch_to(id: PageId) {
     let general = general_now();
     let appearance = appearance_now();
     let hotkeys = hotkeys_now();
+    let quiet = quiet_now();
     cancel_recording("page switch");
+    // Q11 (a): the 程序文件名 box's text is discarded with the page; nothing is added.
     w.page.destroy();
-    let page = match Page::create(id, w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref()) {
+    let page = match Page::create(id, w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref(), quiet.as_ref()) {
         Some(p) => p,
         None => {
             log("settings: a page could not be created");
-            match Page::create(w.page.id(), w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref()) {
+            match Page::create(w.page.id(), w.host, &now, general.as_ref(), appearance.as_ref(), hotkeys.as_ref(), quiet.as_ref()) {
                 Some(p) => p,
                 None => return,
             }
@@ -1545,6 +1741,7 @@ fn switch_to(id: PageId) {
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
     SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
+    SHOWN_QUIET.with(|s| *s.borrow_mut() = quiet);
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     layout_page();
     if page.id() == PageId::Hotkeys {
@@ -1584,6 +1781,21 @@ fn on_command(id: u16, code: u32, ctl: HWND) {
     }
     if let Some(edit) = w.page.general_command(id, code) {
         general_click(edit);
+        return;
+    }
+    if let Some(said) = w.page.quiet_command(id, code) {
+        match said {
+            quiet::QuietSaid::Nothing => {}
+            quiet::QuietSaid::Fullscreen(on) => quiet_fullscreen(on),
+            quiet::QuietSaid::Add => quiet_add_typed(),
+            quiet::QuietSaid::Remove => quiet_remove(),
+            quiet::QuietSaid::Pick => quiet_pick(),
+            quiet::QuietSaid::Selected => {
+                if let (Page::Quiet(p), Some(now)) = (w.page, shown_quiet()) {
+                    p.selection_changed(&now);
+                }
+            }
+        }
         return;
     }
     if let Some(now) = SHOWN_APPEARANCE.with(|s| s.get()) {
@@ -1930,6 +2142,18 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                 Page::Hotkeys(p) if d.hwndItem == p.summon_default || d.hwndItem == p.history_default => {
                     controls::draw_button(d, hotkeys::text::DEFAULT, &w.palette, w.font, w.dpi);
                 }
+                Page::Quiet(p) if p.button_text(d.hwndItem).is_some() => {
+                    // A disabled 移除 draws its text in `secondary`.
+                    let mut palette = w.palette;
+                    if d.itemState.0 & windows::Win32::UI::Controls::ODS_DISABLED.0 != 0 {
+                        palette.text = palette.secondary;
+                    }
+                    controls::draw_button(d, p.button_text(d.hwndItem).unwrap_or_default(), &palette, w.font, w.dpi);
+                }
+                Page::Quiet(p) if d.hwndItem == p.list => {
+                    let row = if d.itemID == u32::MAX { String::new() } else { controls::row_text(d.hwndItem, d.itemID as usize) };
+                    quiet::draw_row(d, &row, &w.palette, w.font, w.dpi);
+                }
                 Page::Appearance(p) if d.hwndItem == p.pick => {
                     controls::draw_button(d, appearance::text::PICK, &w.palette, w.font, w.dpi);
                 }
@@ -2046,6 +2270,15 @@ pub fn test_lines() -> String {
     if let Some(h) = &s.hotkeys {
         out.push_str(&hotkeys_lines(h));
     }
+    if let Some(q) = &s.quiet {
+        out.push_str(&format!("settings_quiet_line\t{}\n", esc(&q.line)));
+        out.push_str(&format!("settings_quiet_selected\t{}\n", esc(&q.selected)));
+        out.push_str(&format!("settings_quiet_remove\t{}\n", u8::from(q.remove_enabled)));
+        out.push_str(&format!("settings_quiet_edit\t{}\n", esc(&q.edit)));
+        // The entries 从当前有窗口的程序中选择… would offer now, in order, so a test chooses one by its index.
+        let menu: Vec<String> = quiet_menu().iter().map(|n| esc(n.as_str())).collect();
+        out.push_str(&format!("settings_quiet_menu\t{}\n", menu.join("\t")));
+    }
     // Every open page (S8): the recorder's lines are not the 快捷键 page's, so a page switch reads `none` there.
     out.push_str(&recorder_lines());
     out.push_str(&palette_line());
@@ -2070,6 +2303,12 @@ pub fn test_lines() -> String {
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.summon_default), "summon_default"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_field), "history"),
         (s.hotkeys.as_ref().map_or(HWND::default(), |h| h.history_default), "history_default"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.fullscreen), "fullscreen"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.list), "list"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.remove), "remove"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.name), "name"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.add), "add"),
+        (s.quiet.as_ref().map_or(HWND::default(), |q| q.pick), "pick"),
     ];
     // No focus is `none` before the comparison: a page control that does not exist is a null handle too.
     let name = if focus.is_invalid() { "none" } else { named.iter().find(|(h, _)| *h == focus).map_or("none", |(_, n)| n) };
@@ -2154,6 +2393,55 @@ pub fn test_record(wp: usize) -> bool {
     RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder: ft_prefs_core::recorder::Recorder::OFF }));
     hotkeys_apply(HotkeysEdit::Record(slot, hk));
     true
+}
+
+/// Test builds only (WM_TEST_QUIET, 8.3): the 免打扰 page's own handlers, as a click or a key would reach them. The
+/// low word: 1 the switch clicked; 2 加入 clicked; 3 移除 clicked; 4 the menu's entry n (the high word) chosen; 5 the
+/// focus to the 程序文件名 box; 6 the row n (the high word) selected, as a click on it; 7 the page shown, the focus on
+/// its first control. 1 if done, 0 when the page is not shown (7 aside) or the entry or row does not exist.
+#[cfg(feature = "desktop-tests")]
+pub fn test_quiet(wp: usize) -> isize {
+    let n = (wp >> 16) & 0xFFFF;
+    if wp & 0xFFFF == 7 {
+        return match pages_shown().iter().position(|p| *p == PageId::Quiet) {
+            Some(i) => test_command(TestCommand::Page(pages_shown()[i])),
+            None => 0,
+        };
+    }
+    let Some(Window { page: Page::Quiet(p), .. }) = slot() else { return 0 };
+    let click = |id: u16, ctl: HWND| {
+        on_command(id, BN_CLICKED, ctl);
+        1
+    };
+    match wp & 0xFFFF {
+        1 => click(quiet::ID_FULLSCREEN_PUB, p.fullscreen),
+        2 => click(quiet::ID_ADD_PUB, p.add),
+        3 => click(quiet::ID_REMOVE_PUB, p.remove),
+        4 => match quiet_menu().get(n).cloned() {
+            Some(name) => {
+                let _ = quiet_add(name);
+                1
+            }
+            None => 0,
+        },
+        5 => {
+            // SAFETY: focusing our own control.
+            unsafe {
+                let _ = SetFocus(Some(p.name));
+            }
+            remember_focus(p.name);
+            1
+        }
+        6 => match shown_quiet() {
+            Some(now) if n < now.list.iter().count() => {
+                controls::select_row(p.list, Some(n));
+                p.selection_changed(&now);
+                1
+            }
+            _ => 0,
+        },
+        _ => 0,
+    }
 }
 
 /// Test builds only: carries out `c` on the live window. 1 if done (or posted), 0 otherwise.
@@ -2246,6 +2534,8 @@ pub struct Snapshot {
     /// The 快捷键 page's controls and what they show, when it is the page shown. Test builds only (S7).
     #[cfg(feature = "desktop-tests")]
     pub hotkeys: Option<HotkeysShown>,
+    /// The 免打扰 page's controls and what they show, when it is the page shown.
+    pub quiet: Option<QuietShown>,
     /// Text typed and changes waiting, by field.
     pub waiting: Vec<LauncherField>,
     pub dpi: u32,
@@ -2270,6 +2560,41 @@ pub struct AppearanceShown {
     pub reason: String,
     pub note: String,
     pub high_contrast_line: String,
+}
+
+/// The 免打扰 page as shown: its controls in tab order, the switch, the selected name, whether 移除 is enabled, the box's
+/// text and the result line.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct QuietShown {
+    pub fullscreen: HWND,
+    pub list: HWND,
+    pub remove: HWND,
+    pub name: HWND,
+    pub add: HWND,
+    pub pick: HWND,
+    pub on: bool,
+    /// The selected name in full, empty when none is.
+    pub selected: String,
+    pub remove_enabled: bool,
+    pub edit: String,
+    pub line: String,
+}
+
+fn quiet_shown(p: &quiet::Page) -> QuietShown {
+    QuietShown {
+        fullscreen: p.fullscreen,
+        list: p.list,
+        remove: p.remove,
+        name: p.name,
+        add: p.add,
+        pick: p.pick,
+        on: controls::checked(p.fullscreen),
+        selected: shown_quiet().and_then(|n| p.selected(&n)).map(|n| n.as_str().to_string()).unwrap_or_default(),
+        remove_enabled: p.remove_enabled(),
+        edit: p.typed(),
+        line: p.line_text(),
+    }
 }
 
 /// The 快捷键 page as shown: its controls in tab order, the fields' texts and the two lines. Test builds only (S7).
@@ -2391,7 +2716,7 @@ pub fn snapshot() -> Option<Snapshot> {
         let (general, autostart_check, tray_check, general_line, appearance) = match w.page {
             Page::General(g) => (Some((controls::checked(g.autostart), controls::checked(g.tray))), g.autostart, g.tray, g.line(), None),
             Page::Appearance(a) => (None, none, none, String::new(), Some(appearance_shown(&a))),
-            Page::Hotkeys(_) => (None, none, none, String::new(), None),
+            Page::Hotkeys(_) | Page::Quiet(_) => (None, none, none, String::new(), None),
             Page::Launcher(_) => return None,
         };
         return Some(Snapshot {
@@ -2419,6 +2744,7 @@ pub fn snapshot() -> Option<Snapshot> {
             appearance,
             #[cfg(feature = "desktop-tests")]
             hotkeys: if let Page::Hotkeys(h) = w.page { Some(hotkeys_shown(&h)) } else { None },
+            quiet: if let Page::Quiet(q) = w.page { Some(quiet_shown(&q)) } else { None },
             waiting: pending(|q| q.fields()),
             dpi: w.dpi,
             font_px: font_px_held(&w),
@@ -2453,6 +2779,7 @@ pub fn snapshot() -> Option<Snapshot> {
         appearance: None,
         #[cfg(feature = "desktop-tests")]
         hotkeys: None,
+        quiet: None,
         waiting: pending(|q| q.fields()),
         dpi: w.dpi,
         font_px: font_px_held(&w),
@@ -2517,5 +2844,40 @@ mod tests {
         assert!(SHOWN_HOTKEYS.with(|s| s.get()).is_none());
         assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()));
         assert!(!end_hotkeys_page(), "a second end has nothing to end");
+    }
+
+    /// B12 (sketch v4 12.1): a row that has just become Lost shows its own line, never a refusal said earlier for that
+    /// slot; the other slot's refusal stays.
+    #[test]
+    fn a_row_that_becomes_lost_drops_an_earlier_refusal_line() {
+        use ft_prefs_core::table::{HotkeyId, Row, Slot, Status, Why};
+        let k = ft_common::summon::Hotkey::DEFAULT;
+        let held = Row { stored: k, status: Status::Registered(HotkeyId::from_message(1).expect("an id")) };
+        let lost = Row { stored: k, status: Status::Unavailable(Why::Lost) };
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held })));
+        HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((HWND::default(), Slot::Summon, "older refusal".to_string())));
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()), "the summon's older refusal is dropped");
+        // A row that was already Lost keeps a line said since.
+        HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((HWND::default(), Slot::Summon, "said since".to_string())));
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(_, _, t)| t == "said since")));
+        // The history's refusal is not the summon's.
+        HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((HWND::default(), Slot::History, "history's".to_string())));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held })));
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(_, slot, _)| *slot == Slot::History)));
+        SHOWN_HOTKEYS.with(|s| s.set(None));
+        HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    }
+
+    /// Q11 (a): the commit counter is session-wide; nothing but an add sent to the hub raises it, and with no page
+    /// and no hooks nothing is sent.
+    #[test]
+    fn the_quiet_commit_count_is_raised_only_by_an_add_sent_to_the_hub() {
+        let before = quiet_commits();
+        quiet_add_typed();
+        quiet_remove();
+        assert_eq!(quiet_commits(), before, "no page shown: nothing sent");
     }
 }

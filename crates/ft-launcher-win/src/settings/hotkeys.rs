@@ -145,6 +145,7 @@ pub mod text {
             Why::Taken => format!("{hotkey} 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。"),
             Why::Form(_) => format!("{hotkey} 不是可用的组合，现在不可用。请录制新的快捷键。"),
             Why::SameAs(other) => format!("与{}相同，现在不可用。请录制另一个快捷键。", label(other)),
+            Why::Lost => format!("{hotkey} 暂时无法重新启用。打开快捷键页时会重试，也可以录制其他快捷键。"),
         }
     }
 }
@@ -228,6 +229,8 @@ pub fn line_for(row: Row, said: Option<&str>, name: &str) -> String {
         (Some(said), _) => said.to_string(),
         (None, Status::Unavailable(why)) => text::unavailable(name, why),
         (None, Status::Registered(_)) => String::new(),
+        // PR 6: handed to the foreground program for now; the page shows it as held.
+        (None, Status::Yielded) => String::new(),
     }
 }
 
@@ -426,7 +429,7 @@ impl Page {
 /// The lines `text` takes in a column `column` DIP wide, counted as a word break wraps: a CJK or full-width character
 /// is a unit of its own; an ASCII run between spaces is a word, moved whole to the next line when it does not fit and
 /// broken by character when it is wider than the column. Advances are the estimates above.
-fn wrapped_lines(text: &str, column: i32) -> i32 {
+pub(super) fn wrapped_lines(text: &str, column: i32) -> i32 {
     let column = column.max(WIDE_DIP);
     let (mut lines, mut x) = (1, 0);
     let mut word = String::new();
@@ -468,7 +471,7 @@ fn wrapped_lines(text: &str, column: i32) -> i32 {
 
 /// The height, in DIP, that `text` needs in a column `column` DIP wide: its lines, and one line more as the margin for
 /// where the system's line breaking differs from the count.
-fn text_height_dip(text: &str, column: i32) -> i32 {
+pub(super) fn text_height_dip(text: &str, column: i32) -> i32 {
     (wrapped_lines(text, column) + 1) * LINE_STEP_DIP
 }
 
@@ -493,6 +496,7 @@ fn reason_texts() -> &'static [String] {
             NOT_SAVED.to_string(),
             text::unavailable(&name, Why::Taken),
             text::unavailable(&name, Why::Form(FormError::NotAKey)),
+            text::unavailable(&name, Why::Lost),
         ];
         for slot in Slot::ALL {
             v.push(text::same_as(&name, slot));
@@ -574,6 +578,13 @@ mod tests {
     /// column is 240 (the narrowest two-column page), 256 (the default size), 296 (the smallest window) and 279 DIP
     /// (the smallest window with its scroll bar), the height of `MODIFIERS_ONLY`, the tallest reason text there, and
     /// of the hint across the page; then the widths of the field's two longest texts that must not be cut.
+    ///
+    /// PR 6 (finding 16): measured again with the Lost line in `reason_texts`, through GDI's word-break measure in a
+    /// memory context (`TextRenderer.MeasureText`, `WordBreak | NoPadding | NoPrefix`, the same font and widths).
+    /// `Ctrl+Alt+Shift+Win+PrintScreen 暂时无法重新启用。…` takes 80 / 60 / 60 / 60 px at 96 DPI and 120 / 90 / 90 / 90
+    /// at 144 DPI (240, 256, 296, 279 DIP columns): at no width taller than `MODIFIERS_ONLY`, so the minima below are
+    /// unchanged. That measure gave `MODIFIERS_ONLY` 80 px at 279 DIP and 96 DPI where PR 5's `DrawTextW` gave 60; the
+    /// table keeps PR 5's reading.
     struct Measured {
         dpi: u32,
         pages: [(i32, i32, i32, i32); 4],
@@ -709,6 +720,17 @@ mod tests {
         assert_eq!(field_part(held(), false, name), name);
         assert_eq!(field_part(unavailable(Why::Taken), false, name), name, "the line is not drawn in the field");
         assert_eq!(field_part(held(), true, name), text::RECORDING);
+    }
+
+    /// PR 6 (B12): the Lost line names the combination and says what will happen; a Yielded row has no line.
+    #[test]
+    fn the_lost_line_names_the_combination() {
+        let text = "Ctrl+Alt+K 暂时无法重新启用。打开快捷键页时会重试，也可以录制其他快捷键。";
+        assert_eq!(text::unavailable("Ctrl+Alt+K", Why::Lost), text);
+        assert_eq!(line_for(unavailable(Why::Lost), None, "Ctrl+Alt+K"), text);
+        assert_eq!(field_text(text::SUMMON, unavailable(Why::Lost), false, None, "Ctrl+Alt+K"), format!("呼出快捷键：Ctrl+Alt+K。{text}"));
+        assert_eq!(line_for(Row { stored: K, status: Status::Yielded }, None, "Ctrl+Alt+K"), "", "handed to the program in front: shown as held");
+        assert!(reason_texts().iter().any(|t| t.starts_with("Ctrl+Alt+Shift+Win+PrintScreen 暂时无法重新启用")), "the height counts the Lost line");
     }
 
     /// The line under a row: a said reason first, else the unavailable line, else nothing.
