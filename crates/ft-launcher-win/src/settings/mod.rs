@@ -63,6 +63,8 @@ const TITLE: &str = "FinalTools 设置";
 /// Posted when a number field loses the focus: the hub runs at the next turn of a message loop, never inside the
 /// call that moved the focus.
 const WM_SETTINGS_COMMIT: u32 = WM_APP + 21;
+/// PR 8: the 指令 page's 绑定快捷键 was clicked; posted, so the page switch runs after the click's own message.
+const WM_SETTINGS_BIND: u32 = WM_APP + 25;
 const ID_PAGES: u16 = 100;
 const FONT_DIP: i32 = 15;
 const PAGE_ROW_DIP: i32 = 28;
@@ -298,6 +300,41 @@ pub fn command_hotkeys_changed(lines: Vec<command_hotkeys::CommandLine>) {
     }
 }
 
+thread_local! {
+    /// PR 8: the target a 绑定快捷键 click hands to 快捷键, until its posted message runs.
+    static BIND: RefCell<Option<command_hotkeys::Pick>> = const { RefCell::new(None) };
+}
+
+/// REQ-425's 绑定快捷键 on the 指令 page: 快捷键 opens with `pick` chosen as the target and its 新增 starts, once the
+/// click's message is done (the page it came from goes with the switch).
+fn bind_command_hotkey(pick: command_hotkeys::Pick) {
+    let Some(w) = slot() else { return };
+    BIND.with(|b| *b.borrow_mut() = Some(pick));
+    // SAFETY: posting to our own window.
+    if let Err(e) = unsafe { PostMessageW(Some(w.hwnd), WM_SETTINGS_BIND, WPARAM(0), LPARAM(0)) } {
+        log(&format!("settings: 绑定快捷键 could not be handed over ({e})"));
+        BIND.with(|b| b.borrow_mut().take());
+    }
+}
+
+/// The hand-over: the page switch, the target chosen in the picker, then 新增… as if clicked.
+fn bind_on_hotkeys(pick: command_hotkeys::Pick) {
+    if slot().is_none_or(|w| w.page.id() != PageId::Hotkeys) {
+        switch_to(PageId::Hotkeys);
+    }
+    let Some(p) = slot_page_hotkeys() else { return };
+    log(&format!("settings: 绑定快捷键 for {}", pick.name));
+    p.cmd.choose(pick);
+    command_said(command_hotkeys::CommandSaid::Add);
+}
+
+/// The command rows taken from the app now and shown, if the app answers (it does not while its state is in use).
+fn command_hotkeys_pull() {
+    if let Some(lines) = command_hotkeys::hooks().and_then(|h| (h.current)()) {
+        command_hotkeys_changed(lines);
+    }
+}
+
 fn hotkeys_now() -> Option<HotkeysNow> {
     HOTKEYS.with(|h| h.get()).and_then(|h| (h.current)())
 }
@@ -305,6 +342,9 @@ fn hotkeys_now() -> Option<HotkeysNow> {
 /// The app's publish after any change of a hotkey row (a recording, 恢复默认, a hand edit, a retry): the page shows
 /// `now`; a field being recorded keeps its prompt.
 pub fn hotkeys_changed(now: &HotkeysNow) {
+    // G2-1: the command rows as they stand, with every change of the fixed rows (a recovery, a retry, a reconcile, a
+    // change that freed or took a value); the recorder's view of what is held is the shown rows.
+    command_hotkeys_pull();
     // PR 6 (B12): a row that has just become Lost shows its own line, never an older refusal said for that slot.
     let before = SHOWN_HOTKEYS.with(|s| s.get());
     for slot in ft_prefs_core::table::Slot::ALL {
@@ -369,6 +409,12 @@ pub fn hotkeys_edited(now: &HotkeysNow) {
         rec.slot = None;
     }
     RECORDING.with(|r| r.set(rec));
+    // G2-2: a 新增 waiting for its combination ends with the hand edit; a later chord adds nothing without a new 新增.
+    if command_hotkeys::pending().is_some() {
+        command_hotkeys::set_pending(None);
+        hotkeys_say(ft_prefs_core::table::Slot::Command(ft_prefs_core::table::Binding::NEW), None);
+        command_say(general::text::FILE_CHANGED);
+    }
     hotkeys_changed(now);
 }
 
@@ -667,7 +713,7 @@ fn command_said(said: command_hotkeys::CommandSaid) {
                     log(&format!("settings: {said}"));
                     command_say(&said);
                 }
-                command_hotkeys::CommandDone::Refused(reason) => {
+                command_hotkeys::CommandDone::Refused(reason) | command_hotkeys::CommandDone::Dropped(reason) => {
                     log(&format!("settings: 指令快捷键 change not made: {reason}"));
                     command_say(&reason);
                 }
@@ -694,6 +740,13 @@ fn command_add(hk: ft_common::summon::Hotkey) {
             }
             log(&format!("settings: {said}"));
             command_say(&said);
+        }
+        // G2-2: a dropped add ends the 新增, with no rearm.
+        command_hotkeys::CommandDone::Dropped(reason) => {
+            command_hotkeys::set_pending(None);
+            hotkeys_say(slot, None);
+            log(&format!("settings: 指令快捷键 not added: {reason}"));
+            command_say(&reason);
         }
         command_hotkeys::CommandDone::Refused(reason) => {
             RECORDING.with(|r| {
@@ -2310,6 +2363,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        WM_SETTINGS_BIND => {
+            if let Some(pick) = BIND.with(|b| b.borrow_mut().take()) {
+                bind_on_hotkeys(pick);
+            }
+            Some(LRESULT(0))
+        }
         WM_SETTINGS_COMMIT => {
             if !CLOSING.with(|c| c.get()) {
                 appearance_commit_left();
@@ -2419,6 +2478,10 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                 Page::Hotkeys(p) if d.hwndItem == p.summon_default || d.hwndItem == p.history_default => {
                     controls::draw_button(d, hotkeys::text::DEFAULT, &w.palette, w.font, w.dpi);
                 }
+                // G2-4: a command row's marks are drawn whole after its main part.
+                Page::Hotkeys(p) if d.hwndItem == p.cmd.list => {
+                    command_hotkeys::draw_row(d, &w.palette, w.font, layout::scale(ROW_PAD_DIP, w.dpi));
+                }
                 Page::Hotkeys(p) if p.cmd.button_text(d.hwndItem).is_some() => {
                     controls::draw_button(d, p.cmd.button_text(d.hwndItem).unwrap_or_default(), &w.palette, w.font, w.dpi);
                 }
@@ -2439,7 +2502,12 @@ fn on_host_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                 }
                 Page::Commands(p) if p.is_button(d.hwndItem) => {
                     let text = crate::dialogs::text_of(d.hwndItem);
-                    controls::draw_button(d, &text, &w.palette, w.font, w.dpi);
+                    // PR 8: a disabled 绑定快捷键 draws its text in `secondary`, as 免打扰's 移除.
+                    let mut palette = w.palette;
+                    if d.itemState.0 & windows::Win32::UI::Controls::ODS_DISABLED.0 != 0 {
+                        palette.text = palette.secondary;
+                    }
+                    controls::draw_button(d, &text, &palette, w.font, w.dpi);
                 }
                 Page::Appearance(p) if d.hwndItem == p.pick => {
                     controls::draw_button(d, appearance::text::PICK, &w.palette, w.font, w.dpi);

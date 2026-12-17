@@ -8232,7 +8232,10 @@ mod preferences {
                     const F18: u16 = 0x81;
                     const F20: u16 = 0x83;
                     const LOCK: &str = "action|lock";
+                    const SLEEP: &str = "action|sleep";
                     const SHUT_DOWN: &str = "action|shut-down";
+                    const NO_SUMMON: &str = "action|no-summon-add";
+                    const F19: u16 = 0x82;
 
                     /// A hotkey as `preferences.json` writes it.
                     fn hk(ctrl: bool, alt: bool, shift: bool, vk: u16) -> String {
@@ -8316,30 +8319,36 @@ mod preferences {
                         l.quit();
                     }
 
-                    /// K-410 and D8: the command hotkey for 关机 (Alt+Shift+F4) held down for two seconds, its F4 repeating
-                    /// into the input window once that window is in front: the confirm step shows in the confirm-only
-                    /// state, 取消 selected, the box empty; nothing is shut down. The repeats are Alt+F4 key-downs with
-                    /// their previous-state bit set, which PR 3's SC_CLOSE-as-Esc would take; only those are swallowed: a
-                    /// fresh Alt+F4 then closes the step and hides the window. The query retained before is still there
-                    /// at the next summon.
+                    /// K-410 and D8: the command hotkey for 关机, Ctrl+Alt+F4 as K-410 says, held down for two seconds over
+                    /// an isolated fixture, its F4 repeating into the input window once that window shows the step and is in
+                    /// front: the confirm step shows in the confirm-only state, 取消 selected, the box (the control itself)
+                    /// empty while the session keeps the retained query; nothing is shut down. The repeats are Alt+F4
+                    /// key-downs with their previous-state bit set: the launcher's own counter shows the repeat arm
+                    /// swallowed them. A fresh Alt+F4 then closes the step and hides the window, and the counter does not
+                    /// move for it. The query retained before is there at the next summon.
                     #[test]
                     fn k410_a_held_command_hotkey_shows_the_confirm_step_and_a_fresh_alt_f4_closes_it() {
                         let _one = serial();
-                        let _desk = Desk::new();
+                        let desk = Desk::new();
                         let mut setup = setup("pr8-k410");
-                        setup.settings.input_retention = InputRetention::After { seconds: 30 };
-                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(false, true, true, F4), SHUT_DOWN)));
+                        setup.settings.input_retention = InputRetention::After { seconds: 60 };
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, false, F4), SHUT_DOWN)));
                         let l = setup.start_test_build();
                         let _evidence = Evidence::new("k410_a_held_command_hotkey_shows_the_confirm_step_and_a_fresh_alt_f4_closes_it", &setup, &l);
                         state(&l, &setup, "the row registered", |m| command_is(m, "registered", "ready"));
                         l.summon();
                         type_text("kept");
                         l.wait("the query typed", |s| s.text == "kept");
-                        press(VK_ESCAPE);
-                        l.wait_hidden("hidden with the query retained");
-                        front_editor_if_needed();
-                        let mut keys = KeysHeld::press(&[VK_MENU, VK_SHIFT, VIRTUAL_KEY(F4)]);
-                        l.wait_shown("K-410: the confirm step", |s| s.confirm.is_some());
+                        // Hidden by the summon hotkey's toggle: Esc would clear the query first (REQ-04).
+                        hotkey();
+                        l.wait_hidden("hidden by the summon hotkey, the query retained");
+                        assert_eq!(l.state().text, "kept", "the query retained");
+                        let fixture = Fixture::other(&setup);
+                        front(&desk, &fixture);
+                        let before = count(&state(&l, &setup, "the counter before", |m| m.contains_key("repeats_swallowed")), "repeats_swallowed");
+                        let mut keys = KeysHeld::press(&[VK_CONTROL, VK_MENU, VIRTUAL_KEY(F4)]);
+                        l.wait_step("K-410: the confirm step painted");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before the repeats; {}", desk_report());
                         let start = Instant::now();
                         let mut repeats = 0;
                         while start.elapsed() < Duration::from_secs(2) {
@@ -8349,15 +8358,19 @@ mod preferences {
                             }
                             std::thread::sleep(Duration::from_millis(50));
                         }
-                        keys.release(&[VIRTUAL_KEY(F4), VK_SHIFT, VK_MENU]);
+                        keys.release(&[VIRTUAL_KEY(F4), VK_MENU, VK_CONTROL]);
                         println!("K-410: {repeats} repeated key-downs of F4 sent while the input window was in front");
                         assert!(repeats > 0, "K-410: the input window took the foreground, so the held key repeated into it");
                         let s = l.wait_shown("the step still shown after the hold", |s| s.confirm.is_some());
                         assert_eq!(s.confirm, Some(("shut-down".to_string(), "cancel".to_string())), "K-410: 取消 selected");
-                        assert_eq!(s.text, "", "D8: the box is empty in the confirm-only state");
                         assert!(s.ran.is_empty(), "K-410: nothing shut down: {:?}", s.ran);
-                        let m = state(&l, &setup, "the confirm-only state", |m| m.contains_key("confirm_only"));
+                        assert_eq!(text_of(l.edit()), "", "D8: the box is empty in the confirm-only state");
+                        assert_eq!(s.text, "kept", "D8: the session keeps the retained query");
+                        let m = state(&l, &setup, "the confirm-only state and the counter", |m| m.contains_key("confirm_only") && m.contains_key("repeats_swallowed"));
                         assert_eq!(need(&m, "confirm_only"), "1");
+                        let swallowed = count(&m, "repeats_swallowed");
+                        println!("K-410: {} repeated Alt+F4 key-downs swallowed", swallowed - before);
+                        assert!(swallowed > before, "K-410: the repeat arm ran: the repeats were swallowed, not taken as a close");
                         // A fresh Alt+F4: PR 3's SC_CLOSE as Esc closes the step, and the confirm-only window hides.
                         assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Alt+F4");
                         send_keys(&[key_input(VK_MENU, false), key_input(VIRTUAL_KEY(F4), false), key_input(VIRTUAL_KEY(F4), true), key_input(VK_MENU, true)]);
@@ -8365,16 +8378,18 @@ mod preferences {
                         assert!(l.state().ran.is_empty(), "nothing shut down after Alt+F4");
                         let m = state(&l, &setup, "the confirm-only state ended", |m| is(m, "confirm_only", "0"));
                         assert_eq!(need(&m, "visible"), "0");
+                        assert_eq!(count(&m, "repeats_swallowed"), swallowed, "the fresh Alt+F4 was not swallowed");
                         let s = l.summon();
                         assert_eq!(s.text, "kept", "D8: the retained query and its clock were left alone");
-                        press(VK_ESCAPE);
+                        assert!(wait_until(WAIT, || text_of(l.edit()) == "kept"), "the box shows it again");
+                        hotkey();
                         l.wait_hidden("hidden");
                         l.quit();
                     }
 
                     /// K-411 and REQ-419: the command hotkey for user item X; X removed through its menu; the hotkey
-                    /// pressed: a failure notice names the hotkey, nothing opens, the launcher lives on; on 快捷键 the row
-                    /// is marked 目标已失效 and stays.
+                    /// pressed: a failure notice names the hotkey and X, nothing opens, the launcher lives on; on 快捷键 the
+                    /// row is marked 目标已失效 and stays.
                     #[test]
                     fn k411_a_removed_target_gives_a_notice_and_the_row_is_marked() {
                         let _one = serial();
@@ -8390,13 +8405,16 @@ mod preferences {
                         assert_eq!(s.names().first(), Some(&"ft-x.exe"), "X found: {:?}", s.names());
                         l.choose("移除条目");
                         l.wait_shown("X removed", |s| !s.names().contains(&"ft-x.exe"));
-                        press(VK_ESCAPE);
+                        // The query stays after the removal; the summon hotkey's toggle hides the window.
+                        hotkey();
                         l.wait_hidden("hidden");
                         state(&l, &setup, "the row still registered, its target gone", |m| command_is(m, "registered", "gone"));
                         front_editor_if_needed();
                         hotkey_with(VIRTUAL_KEY(F20));
                         let s = l.wait("K-411: the failure notice", |s| s.notice.as_deref().is_some_and(|n| n.contains(&name_of(F20)) && n.contains("已不存在")));
-                        println!("K-411: notice {:?}", s.notice);
+                        let notice = s.notice.unwrap_or_default();
+                        println!("K-411: notice {notice:?}");
+                        assert!(notice.contains("「FT-X.EXE」"), "K-411: the notice names X: {notice}");
                         assert!(crate::record(&setup).is_none(), "K-411: nothing opened");
                         assert!(!l.shown(), "the input window stays hidden");
                         assert!(l.alive(), "K-411: the launcher lives on");
@@ -8407,8 +8425,16 @@ mod preferences {
                         l.quit();
                     }
 
-                    /// REQ-419 with REQ-425: a disabled target gives the failure notice; enabled again by a hand edit of
-                    /// `preferences.json`, the same row (the same binding) opens it, with no new binding.
+                    /// The probe's window opened by a launch: awaited, closed, and seen to go.
+                    fn close_the_target() {
+                        let targets = || windows_of("FtProbe", "ft-probe target").into_iter().filter(|h| driven(*h)).collect::<Vec<_>>();
+                        assert!(wait_until(WAIT, || !targets().is_empty()), "the target's window; {}", desk_report());
+                        crate::close_targets();
+                        assert!(wait_until(WAIT, || targets().is_empty()), "the target's window closed; {}", desk_report());
+                    }
+
+                    /// REQ-419 with REQ-425: a disabled target gives the failure notice naming it; enabled again by a hand
+                    /// edit of `preferences.json`, the same row (the same binding) opens it, with no new binding.
                     #[test]
                     fn a_target_that_comes_back_works_again_without_a_new_binding() {
                         let _one = serial();
@@ -8423,7 +8449,8 @@ mod preferences {
                         let binding = command(&m)[0].clone();
                         front_editor_if_needed();
                         hotkey_with(VIRTUAL_KEY(F20));
-                        l.wait("the failure notice", |s| s.notice.as_deref().is_some_and(|n| n.contains(&name_of(F20)) && n.contains("已停用")));
+                        let s = l.wait("the failure notice", |s| s.notice.as_deref().is_some_and(|n| n.contains(&name_of(F20)) && n.contains("已停用")));
+                        assert!(s.notice.unwrap_or_default().contains("「ft-x.exe」"), "the notice names the target");
                         assert!(crate::record(&setup).is_none(), "a disabled target opens nothing");
                         prefs_file(&setup, &format!("{{{command_json}}}"));
                         let m = state(&l, &setup, "the target enabled again", |m| command_is(m, "registered", "ready"));
@@ -8431,12 +8458,13 @@ mod preferences {
                         front_editor_if_needed();
                         hotkey_with(VIRTUAL_KEY(F20));
                         assert!(opened(&setup), "the same hotkey opens the target that came back");
-                        crate::close_targets();
+                        close_the_target();
                         l.quit();
                     }
 
                     /// K-412's third press: over a full-screen program, the command hotkey is handed to it as the summon
-                    /// and history are (PR 6's guard before the command press): nothing shows and nothing is locked.
+                    /// and history are (PR 6's guard before the command press): nothing shows and nothing is locked. The
+                    /// program's key and its focus are read from one bounded sample of its log that holds the key.
                     #[test]
                     fn k412_a_command_hotkey_over_full_screen_is_handed_to_the_program() {
                         let _one = serial();
@@ -8448,14 +8476,25 @@ mod preferences {
                         let full = Fixture::full(&setup);
                         front(&desk, &full);
                         state(&l, &setup, "every row yielded", |m| rows(m, "yielded") && command_is(m, "yielded", "ready"));
-                        goes_to(&l, &setup, &full, F18);
+                        assert_eq!(foreground(), full.hwnd, "the program in front before the press; {}", desk_report());
+                        let before = state(&l, &setup, "the counts before the press", |m| m.contains_key("shows") && m.contains_key("notices"));
+                        let from = full.mark();
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let sample = full.wait_log(from, "the program logged the key", |t| full.key_in(t, F18));
+                        assert!(full.key_in(&sample, F18), "the sample holds the key:\n{sample}");
+                        assert!(!full.lost_focus_in(&sample), "the program kept its focus and activation over the press:\n{sample}");
+                        let after = state(&l, &setup, "the state after the program logged the key", |m| m.contains_key("shows"));
+                        assert_eq!(need(&after, "visible"), "0", "nothing shown");
+                        assert_eq!(count(&after, "shows"), count(&before, "shows"), "no showing");
+                        assert_eq!(count(&after, "notices"), count(&before, "notices"), "no notice");
+                        assert_eq!(foreground(), full.hwnd, "the program still in front; {}", desk_report());
                         assert!(l.state().ran.is_empty(), "K-412: nothing was locked");
                         l.quit();
                     }
 
                     /// K-416's command half (REQ-422): ft-listed.exe on the do-not-summon list and in front, the summon and
                     /// history yielded to it and the command row still registered; the command hotkey for user item X
-                    /// opens X; then a click on the tray icon shows the input window.
+                    /// opens X, whose window is awaited and closed; then a click on the tray icon shows the input window.
                     #[test]
                     fn k416_the_do_not_summon_list_never_blocks_a_command_hotkey() {
                         let _one = serial();
@@ -8470,15 +8509,16 @@ mod preferences {
                         state(&l, &setup, "the summon and history yielded, the command row registered", |m| rows(m, "yielded") && command_is(m, "registered", "ready"));
                         hotkey_with(VIRTUAL_KEY(F20));
                         assert!(opened(&setup), "K-416: X opened over the listed program");
-                        crate::close_targets();
+                        close_the_target();
                         tray_click(&l);
                         l.wait_shown("K-416: the tray click shows the input window", |_| true);
-                        hide_by_tray(&l);
+                        hide_by_tray(&l, &setup);
                         l.quit();
                     }
 
                     /// D11 at start: a command row equal to the summon hotkey waits; the summon is registered first and
-                    /// summons; the row is kept, not registered, and marked 不可用 on 快捷键 with the line naming the summon.
+                    /// summons (the input window in front before Esc); the row is kept, not registered, marked 不可用 on 快捷键,
+                    /// and its line, with the row selected, names the summon.
                     #[test]
                     fn d11_a_command_row_equal_to_the_summon_waits_and_the_summon_wins() {
                         let _one = serial();
@@ -8489,13 +8529,36 @@ mod preferences {
                         let _evidence = Evidence::new("d11_a_command_row_equal_to_the_summon_waits_and_the_summon_wins", &setup, &l);
                         let m = state(&l, &setup, "the summon registered, the row waiting", |m| registered(m) && command_is(m, "same", "ready"));
                         assert_eq!(command(&m)[1], name_of(F9));
-                        summons(&l, F9, "launcher");
+                        front_editor_if_needed();
+                        summon_shows(&l, &setup, F9);
                         assert!(l.state().ran.is_empty(), "D11: the summon summoned; nothing was locked");
                         open_settings(&l, &setup);
                         to_hotkeys(&l, &setup);
                         let m = state(&l, &setup, "the row marked", |m| m.get("settings_cmd_rows").is_some_and(|r| r.contains("（不可用）")));
                         assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}锁屏（不可用）", name_of(F9)));
+                        focus_to(&l, &setup, "cmd_list", false);
+                        press(VK_HOME);
+                        let m = state(&l, &setup, "the row selected and its reason", |m| m.get("settings_cmd_selected").is_some_and(|s| s != "-"));
+                        assert_eq!(need(&m, "settings_cmd_reason"), "与呼出快捷键相同，现在不可用。请录制另一个快捷键。", "D11: the line names the summon");
                         l.quit();
+                    }
+
+                    /// 锁屏 picked through 查找指令 and 新增… pressed on the page: the field records for it.
+                    fn start_add_for_lock(l: &Launcher, setup: &Setup) {
+                        focus_to(l, setup, "cmd_find", false);
+                        type_text("锁屏");
+                        state(l, setup, "锁屏 first among the matches", |m| m.get("settings_cmd_picks").is_some_and(|p| p.starts_with("锁屏\u{3000}命名动作")));
+                        focus_to(l, setup, "cmd_picks", false);
+                        press(VK_HOME);
+                        state(l, setup, "锁屏 picked", |m| is(m, "settings_cmd_picked", "锁屏"));
+                        focus_to(l, setup, "cmd_add", true);
+                        press(VK_RETURN);
+                        state(l, setup, "the new row recording", |m| is(m, "settings_recording", "command new") && is(m, "settings_cmd_status", "请按下「锁屏」的快捷键…"));
+                    }
+
+                    /// `preferences.json` holds `text`, read within the wait (the page's answer proves only a queued save).
+                    fn saved_with(setup: &Setup, text: &str) -> bool {
+                        wait_until(WAIT, || prefs_bytes(setup).is_some_and(|b| String::from_utf8_lossy(&b).contains(text)))
                     }
 
                     /// REQ-417 on the page: 锁屏 found through 查找指令, 新增… then records Ctrl+Alt+Shift+F18; the row is
@@ -8512,26 +8575,184 @@ mod preferences {
                         let m = state(&l, &setup, "the empty list and every named action", |m| m.contains_key("settings_cmd_rows"));
                         assert_eq!(need(&m, "settings_cmd_rows"), "还没有指令快捷键。");
                         assert!(need(&m, "settings_cmd_picks").contains("锁屏\u{3000}命名动作"), "empty 查找指令 lists the named actions: {m:?}");
-                        focus_to(&l, &setup, "cmd_find", false);
-                        type_text("锁屏");
-                        state(&l, &setup, "锁屏 first among the matches", |m| m.get("settings_cmd_picks").is_some_and(|p| p.starts_with("锁屏\u{3000}命名动作")));
-                        focus_to(&l, &setup, "cmd_picks", false);
-                        press(VK_HOME);
-                        state(&l, &setup, "锁屏 picked", |m| is(m, "settings_cmd_picked", "锁屏"));
-                        focus_to(&l, &setup, "cmd_add", true);
-                        press(VK_RETURN);
-                        state(&l, &setup, "the new row recording", |m| is(m, "settings_recording", "command new") && is(m, "settings_cmd_status", "请按下「锁屏」的快捷键…"));
+                        start_add_for_lock(&l, &setup);
                         hotkey_with(VIRTUAL_KEY(F18));
                         let done = format!("已为「锁屏」新增 {}。", name_of(F18));
                         let m = state(&l, &setup, "the row added", |m| is(m, "settings_cmd_status", &done) && command_is(m, "registered", "ready"));
                         assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}锁屏", name_of(F18)));
-                        assert!(String::from_utf8_lossy(&prefs_bytes(&setup)).contains(LOCK), "saved in preferences.json");
+                        assert!(saved_with(&setup, LOCK), "saved in preferences.json");
                         hotkey_with(VIRTUAL_KEY(F18));
                         l.wait("locked at once", |s| s.ran == ["lock"]);
                         l.quit();
                         let l = setup.start_test_build();
                         let m = state(&l, &setup, "the row after a restart", |m| command_is(m, "registered", "ready"));
                         assert_eq!(command(&m)[2], LOCK);
+                        front_editor_if_needed();
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        l.wait("locked after the restart", |s| s.ran == ["lock"]);
+                        l.quit();
+                    }
+
+                    /// G2-2: a 新增 waiting for its combination ends when the list is edited by hand; the status says the
+                    /// file changed, nothing records, and a later chord adds nothing without a new 新增.
+                    #[test]
+                    fn a_pending_add_ends_when_the_list_is_edited_by_hand() {
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-pending");
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("a_pending_add_ends_when_the_list_is_edited_by_hand", &setup, &l);
+                        open_settings(&l, &setup);
+                        to_hotkeys(&l, &setup);
+                        start_add_for_lock(&l, &setup);
+                        prefs_file(&setup, &format!("{{{}}}", one_command(&hk(true, true, true, F19), SLEEP)));
+                        let m = state(&l, &setup, "the 新增 ended by the hand edit", |m| {
+                            is(m, "settings_cmd_status", "设置已被文件更改，请重试。") && is(m, "settings_recording", "none") && command_is(m, "registered", "ready")
+                        });
+                        assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}睡眠", name_of(F19)));
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        // The chord is a plain key now: the next state shows the one row, and the file never gains 锁屏.
+                        let m = state(&l, &setup, "after the chord", |m| m.contains_key("settings_cmd_rows"));
+                        assert_eq!(need(&m, "settings_cmd_rows"), format!("{}\u{3000}睡眠", name_of(F19)), "no row added");
+                        assert!(m.get("command").is_some_and(|c| c.contains(SLEEP)), "{m:?}");
+                        assert!(!saved_with(&setup, LOCK), "nothing added to preferences.json");
+                        l.quit();
+                    }
+
+                    /// REQ-425's 绑定快捷键 on the 指令 page: 锁屏 selected there, the button opens 快捷键 with 锁屏 chosen in the
+                    /// picker and its 新增 recording; the chord recorded is a command hotkey that works.
+                    #[test]
+                    fn bind_on_the_commands_page_records_a_working_command_hotkey() {
+                        const PAGE_COMMANDS: usize = 6 | (5 << 16);
+                        const SCRIPT: usize = 7;
+                        let _one = serial();
+                        let _desk = Desk::new();
+                        let setup = setup("pr8-bind");
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("bind_on_the_commands_page_records_a_working_command_hotkey", &setup, &l);
+                        open_settings(&l, &setup);
+                        assert_eq!(l.command(WM_TEST_SETTINGS, PAGE_COMMANDS), 1);
+                        state(&l, &setup, "the 指令 page", |m| is(m, "settings_page", "指令"));
+                        std::fs::write(setup.data.join("commands-script.txt"), "select\t锁屏\nclick\t绑定快捷键\n").unwrap();
+                        assert_eq!(l.command(WM_TEST_SETTINGS, SCRIPT), 1, "the script ran");
+                        state(&l, &setup, "快捷键 with 锁屏 chosen and its 新增 recording", |m| {
+                            is(m, "settings_page", "快捷键")
+                                && is(m, "settings_cmd_picked", "锁屏")
+                                && is(m, "settings_recording", "command new")
+                                && is(m, "settings_cmd_status", "请按下「锁屏」的快捷键…")
+                        });
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let done = format!("已为「锁屏」新增 {}。", name_of(F18));
+                        state(&l, &setup, "the row added", |m| is(m, "settings_cmd_status", &done) && command_is(m, "registered", "ready"));
+                        assert!(saved_with(&setup, LOCK), "saved in preferences.json");
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        l.wait("locked", |s| s.ran == ["lock"]);
+                        l.quit();
+                    }
+
+                    /// C1: summoned from A, then the 加入不呼出名单 hotkey pressed with the input window in front: the press
+                    /// had no outside window, so A is never added. Then a second command during a confirm-only step, the
+                    /// step's window in front: it carries its own press, again no outside window, and A is not added;
+                    /// nothing is shut down.
+                    #[test]
+                    fn c1_a_command_hotkey_acts_on_the_window_in_front_at_its_own_press() {
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-c1");
+                        let rows = format!(
+                            r#""command_hotkeys":[{{"hotkey":{},"target":"{NO_SUMMON}"}},{{"hotkey":{},"target":"{SHUT_DOWN}"}}]"#,
+                            hk(true, true, true, F18),
+                            hk(true, true, true, F20)
+                        );
+                        prefs_file(&setup, &format!("{{{rows}}}"));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("c1_a_command_hotkey_acts_on_the_window_in_front_at_its_own_press", &setup, &l);
+                        state(&l, &setup, "the rows registered", |m| m.get("command").is_some());
+                        let a = Fixture::other(&setup);
+                        front(&desk, &a);
+                        hotkey();
+                        let s = l.wait_shown("summoned from A", |_| true);
+                        assert_eq!(s.origin, Some(a.hwnd.0 as isize), "the input window came from A");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front; {}", desk_report());
+                        let notices = count(&state(&l, &setup, "the notices before", |m| m.contains_key("notices")), "notices");
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let m = state(&l, &setup, "C1: the no-window notice", |m| count(m, "notices") > notices && m.contains_key("quiet_list"));
+                        assert!(l.state().notice.unwrap_or_default().contains(NO_WINDOW), "C1: no outside window at the press");
+                        assert_eq!(need(&m, "quiet_list"), "0", "C1: A was not added");
+                        // The second command during a confirm-only step.
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        l.wait_step("the confirm-only step");
+                        assert!(wait_until(WAIT, || foreground() == l.hwnd), "the step's window in front; {}", desk_report());
+                        let notices = count(&state(&l, &setup, "the notices before", |m| m.contains_key("notices")), "notices");
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let m = state(&l, &setup, "the second command's notice", |m| count(m, "notices") > notices && is(m, "confirm_only", "0"));
+                        assert!(l.state().notice.unwrap_or_default().contains(NO_WINDOW), "C1: the second command's own press had no outside window");
+                        assert_eq!(need(&m, "quiet_list"), "0", "C1: A was not added");
+                        assert!(l.state().ran.is_empty(), "nothing shut down");
+                        assert!(!saved_with(&setup, OTHER), "the list in preferences.json never names A");
+                        l.quit();
+                    }
+
+                    /// C2: with the launcher hidden and a fixture in front, 窗口信息's hotkey shows that window's facts,
+                    /// 取色's starts the pick, and 设置's opens the settings window and, pressed again over the fixture,
+                    /// brings it forward. The input window never shows.
+                    #[test]
+                    fn c2_the_named_tools_work_from_a_hidden_launcher() {
+                        const CLOSE_SETTINGS: usize = 3;
+                        let _one = serial();
+                        let desk = Desk::new();
+                        let setup = setup("pr8-c2");
+                        let rows = format!(
+                            r#""command_hotkeys":[{{"hotkey":{},"target":"action|window-info"}},{{"hotkey":{},"target":"action|color-picker"}},{{"hotkey":{},"target":"action|settings"}}]"#,
+                            hk(true, true, true, F18),
+                            hk(true, true, true, F19),
+                            hk(true, true, true, F20)
+                        );
+                        prefs_file(&setup, &format!("{{{rows}}}"));
+                        let l = setup.start_test_build();
+                        let _evidence = Evidence::new("c2_the_named_tools_work_from_a_hidden_launcher", &setup, &l);
+                        state(&l, &setup, "the rows registered", |m| m.get("command").is_some());
+                        let a = Fixture::other(&setup);
+                        let shows = count(&state(&l, &setup, "the showings before", |m| m.contains_key("shows")), "shows");
+                        // 窗口信息: A's facts.
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F18));
+                        let s = l.wait("C2: window info up", |s| s.info_up);
+                        assert!(s.info.iter().any(|(_, v)| v.contains(OTHER)), "C2: window info shows A: {:?}", s.info);
+                        let info = windows_of_process(ft_launcher_win::info::CLASS, l.pid()).into_iter().find(|h| is_shown(*h)).expect("the window info window");
+                        assert!(wait_until(WAIT, || foreground() == info), "window info has the foreground");
+                        press(VK_ESCAPE);
+                        assert!(wait_until(WAIT, || windows_of_process(ft_launcher_win::info::CLASS, l.pid()).is_empty()), "window info closed");
+                        // 取色: the pick starts over A.
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F19));
+                        l.wait("C2: the pick up", |s| s.picker.as_deref() == Some("up"));
+                        assert_eq!(windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).len(), 1, "one overlay");
+                        std::thread::sleep(double_click_time() + Duration::from_millis(150));
+                        press(VK_ESCAPE);
+                        assert!(wait_until(WAIT, || windows_of_process(ft_launcher_win::picker::CLASS, l.pid()).is_empty()), "the pick ended");
+                        l.wait("the pick gone", |s| s.picker.is_none());
+                        // 设置: opens, then comes forward.
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        let mut settings = HWND::default();
+                        assert!(
+                            wait_until(WAIT, || {
+                                settings = live(&l).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
+                                !settings.is_invalid() && foreground() == settings
+                            }),
+                            "C2: the settings window opened in front; {}",
+                            desk_report()
+                        );
+                        front(&desk, &a);
+                        hotkey_with(VIRTUAL_KEY(F20));
+                        assert!(wait_until(WAIT, || foreground() == settings), "C2: the open settings window came forward; {}", desk_report());
+                        assert_eq!(live(&l).len(), 1, "one settings window");
+                        let m = state(&l, &setup, "the showings after", |m| m.contains_key("shows"));
+                        assert_eq!(count(&m, "shows"), shows, "C2: the input window never showed");
+                        assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE_SETTINGS), 1);
+                        assert!(wait_until(WAIT, || live(&l).into_iter().all(|h| !is_shown(h))), "the settings window closed");
                         l.quit();
                     }
                 }

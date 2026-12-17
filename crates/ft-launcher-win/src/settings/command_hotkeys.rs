@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use ft_common::summon::Hotkey;
 use ft_launcher_core::catalog::EntryKey;
 use ft_launcher_core::session::{TargetKind, TargetState};
-use ft_prefs_core::table::{Binding, Row, Slot, Status, Why};
+use ft_prefs_core::table::{Binding, Row, Slot, Status};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -87,6 +87,8 @@ pub enum CommandDone {
     Done { said: String, added: Option<Binding> },
     /// Nothing changed; the reason.
     Refused(String),
+    /// A 新增 dropped because a row changed by hand while it was recorded (V2): nothing changed, and the 新增 ends.
+    Dropped(String),
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +99,9 @@ pub struct CommandHooks {
     pub find: fn(&str) -> Vec<Pick>,
     /// Applies one edit: saved in `preferences.json` under the store's generation, registered before it is saved.
     pub apply: fn(CommandEdit) -> CommandDone,
+    /// Test builds only, the launcher's `--no-ime`: 查找指令 has no input method, as the input window has none, so
+    /// letters a test types arrive as typed. Always `false` in a release build.
+    pub detach_input_method: bool,
 }
 
 /// What a notification in the block means.
@@ -256,15 +261,80 @@ pub fn forget() {
     set_pending(None);
 }
 
-/// A row of the list: `{快捷键}　{目标}` and its mark.
+/// A row of the list: `{快捷键}　{目标}` and every mark that applies.
 pub fn row_text(c: &CommandLine) -> String {
-    let mark = match (c.state, c.row.status) {
-        (TargetState::Gone, _) => text::GONE_MARK,
-        (TargetState::Disabled, _) => text::DISABLED_MARK,
-        (TargetState::Ready, Status::Unavailable(_)) => text::UNAVAILABLE_MARK,
-        (TargetState::Ready, Status::Registered(_) | Status::Yielded) => "",
+    let (main, marks) = row_parts(c);
+    format!("{main}{marks}")
+}
+
+/// A row's two parts: `{快捷键}　{目标}`, and its marks: the target's (gone or disabled), then the hotkey's (不可用).
+/// A clash is marked whatever the target's state.
+pub fn row_parts(c: &CommandLine) -> (String, String) {
+    let target = match c.state {
+        TargetState::Gone => text::GONE_MARK,
+        TargetState::Disabled => text::DISABLED_MARK,
+        TargetState::Ready => "",
     };
-    format!("{}\u{3000}{}{mark}", crate::hotkeys::text(c.row.stored), c.target)
+    let hotkey = if matches!(c.row.status, Status::Unavailable(_)) { text::UNAVAILABLE_MARK } else { "" };
+    (format!("{}\u{3000}{}", crate::hotkeys::text(c.row.stored), c.target), format!("{target}{hotkey}"))
+}
+
+/// Where a row's parts go in `avail` pixels, given their widths: the marks always whole, right after the main part,
+/// which is cut (with an ellipsis) only when both do not fit. Returns the main part's width and the marks' left.
+pub fn fit_row(main: i32, marks: i32, avail: i32) -> (i32, i32) {
+    let room = (avail - marks).max(0);
+    let main = main.min(room);
+    (main, main)
+}
+
+/// Draws a row of the list: the selection and focus as every list of the window draws them, the marks whole
+/// ([`fit_row`]).
+pub fn draw_row(d: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, palette: &crate::theme::Palette, font: windows::Win32::Graphics::Gdi::HFONT, pad: i32) {
+    use windows::Win32::Graphics::Gdi::{DrawTextW, SelectObject, SetBkMode, SetTextColor, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT};
+    let line = if d.itemID == u32::MAX { None } else { SHOWN.with(|s| s.borrow().get(d.itemID as usize).cloned()) };
+    let (main, marks) = line.as_ref().map(row_parts).unwrap_or_default();
+    // The selection, the focus frame and the main part as any row; the marks drawn over the part's end.
+    controls::draw_row(d, "", palette, font, pad);
+    let selected = d.itemState.0 & windows::Win32::UI::Controls::ODS_SELECTED.0 != 0;
+    let fore = if selected { palette.selected_text } else { palette.text };
+    let r = RECT { left: d.rcItem.left + pad, top: d.rcItem.top, right: d.rcItem.right - pad, bottom: d.rcItem.bottom };
+    let mut main_w: Vec<u16> = main.encode_utf16().collect();
+    let mut marks_w: Vec<u16> = marks.encode_utf16().collect();
+    // SAFETY: measuring and drawing into the device context the list handed us, with our own font.
+    unsafe {
+        let old = SelectObject(d.hDC, font.into());
+        SetBkMode(d.hDC, TRANSPARENT);
+        SetTextColor(d.hDC, fore.colorref());
+        let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        let width = |t: &mut Vec<u16>| {
+            if t.is_empty() {
+                return 0;
+            }
+            let mut m = r;
+            DrawTextW(d.hDC, t, &mut m, flags | DT_CALCRECT);
+            m.right - m.left
+        };
+        let (mw, kw) = (width(&mut main_w), width(&mut marks_w));
+        let (main_right, marks_left) = fit_row(mw, kw, r.right - r.left);
+        let mut mr = RECT { right: r.left + main_right, ..r };
+        DrawTextW(d.hDC, &mut main_w, &mut mr, flags | DT_END_ELLIPSIS);
+        if !marks_w.is_empty() {
+            let mut kr = RECT { left: r.left + marks_left, ..r };
+            DrawTextW(d.hDC, &mut marks_w, &mut kr, flags);
+        }
+        SelectObject(d.hDC, old);
+    }
+}
+
+/// Where `pick` is among the matches once chosen: its own place when the search lists it, else first.
+pub fn chosen_at(picks: &mut Vec<Pick>, pick: Pick) -> usize {
+    match picks.iter().position(|q| q.key == pick.key) {
+        Some(i) => i,
+        None => {
+            picks.insert(0, pick);
+            0
+        }
+    }
 }
 
 /// A match of the picker: `{name}　{kind}`.
@@ -281,29 +351,6 @@ pub fn state_line(c: &CommandLine) -> String {
         (_, TargetState::Disabled) => text::disabled(&c.target),
         (Status::Registered(_) | Status::Yielded, TargetState::Ready) => String::new(),
     }
-}
-
-/// Every text the reason line and the status line can hold, with the longest hotkey name and a long target name, for
-/// their height.
-fn line_texts() -> Vec<String> {
-    let name = "Ctrl+Alt+Shift+Win+PrintScreen";
-    let target = "一个名字很长的自添条目或者命名动作的名称";
-    vec![
-        text::gone(target),
-        text::disabled(target),
-        text::added(target, name),
-        text::retargeted(name, target),
-        text::press_for(target),
-        text::full(),
-        text::SELECT_ROW.to_string(),
-        text::SELECT_PICK.to_string(),
-        super::hotkeys::text::same_as(name, Slot::Summon),
-        format!("{name} 已被{}占用。", text::label(target)),
-        super::hotkeys::text::unavailable(name, Why::Taken),
-        super::hotkeys::text::unavailable(name, Why::Lost),
-        format!("与{}相同，现在不可用。请录制另一个快捷键。", text::label(target)),
-        super::hotkeys::text::MODIFIERS_ONLY.to_string(),
-    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,6 +391,12 @@ impl Block {
             picks: add(controls::child(host, w!("LISTBOX"), "", list_style, ID_PICKS))?,
         };
         crate::hotkeys::without_input_method(b.field);
+        if hooks().is_some_and(|h| h.detach_input_method) {
+            // SAFETY: detaching the input method from our own edit control.
+            unsafe {
+                windows::Win32::UI::Input::Ime::ImmAssociateContext(b.find, windows::Win32::UI::Input::Ime::HIMC::default());
+            }
+        }
         Some(b)
     }
 
@@ -374,7 +427,7 @@ impl Block {
     /// list, its buttons, the field and its line in one block, the picker and the status line in the other, side by
     /// side when two columns fit. Returns the content's height with the block.
     pub fn layout(&self, dpi: u32, width: i32, top: i32, scroll: i32) -> i32 {
-        let (items, height) = places(dpi, width);
+        let (items, height) = places(dpi, width, &self.reason_text(), &self.status_text());
         let below = top + s(BLOCK_GAP_DIP, dpi);
         let at = |r: RECT| RECT { left: r.left, top: r.top + below - scroll, right: r.right, bottom: r.bottom + below - scroll };
         let inset = |r: RECT| RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
@@ -500,6 +553,17 @@ impl Block {
         PICKS.with(|p| *p.borrow_mut() = picks);
     }
 
+    /// The picker with `pick` chosen (REQ-425's 绑定快捷键): 查找指令 holds its name and the match is selected; a target
+    /// the search does not list (a disabled entry) is put first.
+    pub fn choose(&self, pick: Pick) {
+        self.set_find(&pick.name);
+        self.refresh_picks();
+        let at = PICKS.with(|p| chosen_at(&mut p.borrow_mut(), pick));
+        let texts: Vec<String> = PICKS.with(|p| p.borrow().iter().map(pick_text).collect());
+        fill(self.picks, &texts);
+        controls::select_row(self.picks, Some(at));
+    }
+
     /// The match selected in the picker.
     pub fn picked(&self) -> Option<Pick> {
         controls::selected_row(self.picks).and_then(|i| PICKS.with(|p| p.borrow().get(i).cloned()))
@@ -534,7 +598,7 @@ impl Block {
         };
         controls::set_own_text(self.field, &window_text);
         controls::set_label(self.field_label, if pending().is_some() { text::FIELD_NEW } else { text::FIELD });
-        controls::set_label(self.reason, &line);
+        self.set_line(self.reason, &line);
         // SAFETY: repainting our own control: the field draws its part from the row and the recording.
         unsafe {
             let _ = InvalidateRect(Some(self.field), None, false);
@@ -553,7 +617,17 @@ impl Block {
     }
 
     pub fn say(&self, t: &str) {
-        controls::set_label(self.status, t);
+        self.set_line(self.status, t);
+    }
+
+    /// The reason or the status line says `t`; the page is laid out again when the text changed, so the line is as
+    /// high as this text needs ([`places`]).
+    fn set_line(&self, line: HWND, t: &str) {
+        if controls::label_text(line) == t {
+            return;
+        }
+        controls::set_label(line, t);
+        super::relayout();
     }
 
     pub fn status_text(&self) -> String {
@@ -583,16 +657,16 @@ fn fill(list: HWND, rows: &[String]) {
 
 /// Where the block's items go in a page `width` wide, from the block's own top, and its height. The left block: the
 /// title, its note, the list, the buttons, the field's label, the field, its line; the right block: 查找指令, the box,
-/// the matches, the status line. The note and the two lines are as high as their longest text needs at the column's
-/// width (PR 5's estimate).
-pub fn places(dpi: u32, width: i32) -> ([RECT; 11], i32) {
+/// the matches, the status line. The note is as high as its text needs at the column's width, and the reason and the
+/// status line as high as the text each says now (PR 5's estimate), at least one line.
+pub fn places(dpi: u32, width: i32, reason: &str, status: &str) -> ([RECT; 11], i32) {
     let one: &[i32] = &[0];
     let column_px = flow(width, dpi, &[(one, one)]).items.first().map_or(0, |r| r.right - r.left);
     let column = (i64::from(column_px) * 96 / i64::from(dpi.max(1))) as i32;
     let tall = |t: &str| super::hotkeys::text_height_dip(t, column);
-    let line = s(line_texts().iter().map(|t| tall(t)).max().unwrap_or(LABEL_DIP), dpi);
-    let left = [s(LABEL_DIP, dpi), s(tall(text::NOTE), dpi), s(LIST_DIP, dpi), s(FIELD_DIP, dpi), s(LABEL_DIP, dpi), s(FIELD_DIP, dpi), line];
-    let right = [s(LABEL_DIP, dpi), s(FIELD_DIP, dpi), s(LIST_DIP, dpi), line];
+    let line = |t: &str| s(tall(t).max(LABEL_DIP), dpi);
+    let left = [s(LABEL_DIP, dpi), s(tall(text::NOTE), dpi), s(LIST_DIP, dpi), s(FIELD_DIP, dpi), s(LABEL_DIP, dpi), s(FIELD_DIP, dpi), line(reason)];
+    let right = [s(LABEL_DIP, dpi), s(FIELD_DIP, dpi), s(LIST_DIP, dpi), line(status)];
     let f = flow(width, dpi, &[(&left, &right)]);
     let inset = s(super::layout::INSET_DIP, dpi);
     let mut items = [RECT::default(); 11];
@@ -613,7 +687,7 @@ fn place(h: HWND, r: RECT) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_prefs_core::table::HotkeyId;
+    use ft_prefs_core::table::{HotkeyId, Why};
 
     const K: Hotkey = Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x4C };
 
@@ -646,6 +720,7 @@ mod tests {
         assert_eq!(row_text(&line(held(), TargetState::Gone)), "Ctrl+Alt+L\u{3000}锁屏（目标已失效）");
         assert_eq!(row_text(&line(held(), TargetState::Disabled)), "Ctrl+Alt+L\u{3000}锁屏（已停用）");
         assert_eq!(row_text(&line(Status::Unavailable(Why::SameAs(Slot::Summon)), TargetState::Ready)), "Ctrl+Alt+L\u{3000}锁屏（不可用）");
+        assert_eq!(row_text(&line(Status::Unavailable(Why::SameAs(Slot::Summon)), TargetState::Gone)), "Ctrl+Alt+L\u{3000}锁屏（目标已失效）（不可用）");
         assert_eq!(row_text(&line(Status::Yielded, TargetState::Ready)), "Ctrl+Alt+L\u{3000}锁屏", "handed to the program in front: held");
         let p = Pick { key: EntryKey::new("action|lock"), name: "锁屏".to_string(), kind: TargetKind::Named };
         assert_eq!(pick_text(&p), "锁屏\u{3000}命名动作");
@@ -704,17 +779,79 @@ mod tests {
         t.commands()[0].binding
     }
 
-    /// The block's lines hold their longest text at every width the page has (PR 5's estimate), and the two blocks
-    /// keep their order.
+    /// The reason and the status line are as high as the text each says (PR 5's estimate), at every width the page
+    /// has and at both DPIs, with a short text and with a long target name; the items keep their order.
     #[test]
-    fn the_block_holds_its_lines_at_every_width() {
+    fn the_block_sizes_its_lines_from_their_texts_at_every_width() {
+        let long = "一个名字很长的自添条目".repeat(12);
+        let texts = [
+            String::new(),
+            text::full(),
+            text::gone(&long),
+            text::disabled(&long),
+            text::added(&long, "Ctrl+Alt+Shift+Win+PrintScreen"),
+            format!("与{}相同，现在不可用。请录制另一个快捷键。", text::label(&long)),
+        ];
         for dpi in [96, 144] {
             for width in [287, 304, 512, 544, 816] {
-                let (items, height) = places(dpi, width);
-                assert!(items.iter().all(|r| r.bottom <= height), "every item inside the block's height");
-                assert!(items[2].bottom <= items[3].top && items[5].bottom <= items[6].top, "the list, its buttons, the field and its line in order");
-                assert!(items[9].bottom <= items[10].top, "the matches above the status line");
+                let one: &[i32] = &[0];
+                let first = flow(width, dpi, &[(one, one)]).items[0];
+                let column = (i64::from(first.right - first.left) * 96 / i64::from(dpi)) as i32;
+                let need = |t: &str| s(super::super::hotkeys::text_height_dip(t, column).max(LABEL_DIP), dpi);
+                for reason in &texts {
+                    for status in [&texts[0], reason] {
+                        let (items, height) = places(dpi, width, reason, status);
+                        assert!(items.iter().all(|r| r.bottom <= height), "every item inside the block's height");
+                        assert!(items[2].bottom <= items[3].top && items[5].bottom <= items[6].top, "the list, its buttons, the field and its line in order");
+                        assert!(items[9].bottom <= items[10].top, "the matches above the status line");
+                        assert!(items[6].bottom - items[6].top >= need(reason), "{dpi} {width}: the reason holds {reason}");
+                        assert!(items[10].bottom - items[10].top >= need(status), "{dpi} {width}: the status holds {status}");
+                    }
+                }
+                let (short, _) = places(dpi, width, "", "");
+                let (tall, _) = places(dpi, width, &texts[2], "");
+                assert!(tall[6].bottom - tall[6].top > short[6].bottom - short[6].top, "{dpi} {width}: a long name makes the line taller");
             }
         }
     }
+
+    /// A row's marks: the target's and the hotkey's both, each whole; the main part is cut first.
+    #[test]
+    fn every_mark_that_applies_is_drawn_whole() {
+        let clash = Status::Unavailable(Why::SameAs(Slot::Summon));
+        assert_eq!(row_parts(&line(clash, TargetState::Gone)).1, "（目标已失效）（不可用）", "a clash is not hidden by a gone target");
+        assert_eq!(row_parts(&line(clash, TargetState::Disabled)).1, "（已停用）（不可用）");
+        assert_eq!(row_parts(&line(held(), TargetState::Ready)).1, "");
+        assert_eq!(row_parts(&line(held(), TargetState::Gone)).0, "Ctrl+Alt+L\u{3000}锁屏");
+        // Room for both: the marks right after the main part.
+        assert_eq!(fit_row(100, 40, 300), (100, 100));
+        // A long name: the main part is cut, the marks keep their width at the end.
+        assert_eq!(fit_row(900, 40, 300), (260, 260));
+        // Not even the marks fit: they start at the left, the main part gets nothing.
+        assert_eq!(fit_row(900, 400, 300), (0, 0));
+    }
+
+    /// REQ-425's 绑定快捷键 hands 快捷键 the row's key, name and kind; a content action hands nothing. The target is
+    /// chosen where the search lists it, else put first (a disabled entry, which the search leaves out).
+    #[test]
+    fn bind_hands_over_the_rows_target_and_the_picker_chooses_it() {
+        use ft_actions_core::registry::Named;
+        use ft_prefs_core::commands::{rows, Inputs};
+        let name = |hk: Hotkey| format!("vk{}", hk.virtual_key);
+        let set = ft_launcher_core::search::SearchSet::default();
+        let (user, actions, prefs) = (ft_launcher_core::user::UserData::default(), Default::default(), Default::default());
+        let rows = rows(&Inputs { entries: &set, user: &user, actions: &actions, prefs: &prefs, runs: |_| true, hotkey_name: &name });
+        let row = |n: &str| rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}"));
+        let shut = super::super::commands::bind_pick(row("关机")).expect("a named action can be bound");
+        assert_eq!(shut, Pick { key: EntryKey::for_named(Named::ShutDown), name: "关机".to_string(), kind: TargetKind::Named });
+        assert_eq!(super::super::commands::bind_pick(row("打开网址")), None, "a content action cannot");
+        let lock = Pick { key: EntryKey::for_named(Named::Lock), name: "锁屏".to_string(), kind: TargetKind::Named };
+        let mut picks = vec![lock.clone(), shut.clone()];
+        assert_eq!(chosen_at(&mut picks, shut.clone()), 1, "listed: its own place");
+        assert_eq!(picks.len(), 2);
+        let mut picks = vec![lock.clone()];
+        assert_eq!(chosen_at(&mut picks, shut.clone()), 0, "not listed: first");
+        assert_eq!(picks, vec![shut, lock]);
+    }
+
 }

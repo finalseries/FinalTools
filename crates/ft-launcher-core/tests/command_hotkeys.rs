@@ -221,14 +221,79 @@ fn d8_every_end_of_the_confirm_only_step() {
     assert!(fx.iter().any(|e| matches!(e, Effect::Run { action: Action::Named(Named::Lock), .. })));
 }
 
+/// D8 over a shown window with a query: the step is confirm-only on the pointer's monitor; a cancel brings back the
+/// query, the placement and the hide time exactly; a second command closes it the same way first; a confirmed step
+/// hides as from hidden, the hide time as it was before the step.
 #[test]
-fn a_confirm_step_opens_in_a_shown_window_as_enter_opens_it() {
-    let mut h = H::plain(&[]);
-    h.ev(Event::Hotkey { focused: false, at: AT });
-    let fx = h.press(&EntryKey::for_named(Named::Restart));
-    assert_eq!((hides(&fx), shows(&fx)), (0, 0), "{fx:?}");
-    assert_eq!(h.s.confirm().map(|c| c.action), Some(Named::Restart));
-    assert!(!h.s.confirm_only());
+fn d8_a_confirm_step_over_a_shown_window_is_confirm_only_and_a_cancel_puts_everything_back() {
+    let settings = Settings { input_retention: InputRetention::After { seconds: 5 }, ..Settings::default() };
+    let mut h = H::new(settings, ActionSettings::default(), &["Alpha"]);
+    h.at(10_000, Event::Hotkey { focused: false, at: AT });
+    h.ev(Event::TextChanged("alp".into()));
+    let before = *h.s.placement().unwrap();
+    assert_eq!(before.monitor, 0);
+    let restart = EntryKey::for_named(Named::Restart);
+    let on_b = PlaceInput { pointer_monitor: 1, foreground_monitor: 0 };
+    let open = |h: &mut H| {
+        let fx = h.ev(Event::CommandHotkey { key: restart.clone(), hotkey: HK, at: on_b });
+        assert_eq!((hides(&fx), shows(&fx)), (0, 0), "{fx:?}");
+        let moved = fx.iter().find_map(|e| match e {
+            Effect::Move(p) => Some(p.monitor),
+            _ => None,
+        });
+        assert_eq!(moved, Some(1), "on the pointer's monitor: {fx:?}");
+        assert!(fx.contains(&Effect::SetText(String::new())), "the box shows empty: {fx:?}");
+        assert_eq!(h.s.confirm().map(|c| (c.action, c.choice)), Some((Named::Restart, Choice::Cancel)));
+        assert!(h.s.confirm_only());
+        assert_eq!(h.s.text(), "alp", "the query stays the session's");
+        assert_eq!(h.s.placement().map(|p| p.monitor), Some(1));
+    };
+    let back = |h: &mut H, fx: &[Effect], why: &str| {
+        assert!(fx.contains(&Effect::Move(before)), "{why}: the place it had: {fx:?}");
+        assert!(fx.contains(&Effect::SetText("alp".into())), "{why}: the query: {fx:?}");
+        assert_eq!(hides(fx) + shows(fx), 0, "{why}: {fx:?}");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Run { .. })), "{why}: nothing runs");
+        assert!(h.s.visible() && h.s.confirm().is_none() && !h.s.confirm_only(), "{why}");
+        assert_eq!((h.s.text(), h.s.placement().copied()), ("alp", Some(before)), "{why}");
+    };
+    // Esc: everything back; Esc does not clear the query.
+    open(&mut h);
+    let fx = h.ev(Event::KeyMade { key: Key::Escape, composing: false, held: false, made: 1 });
+    back(&mut h, &fx, "Esc");
+    // Typing during the step: the typed text is dropped and the query comes back.
+    open(&mut h);
+    let fx = h.ev(Event::TextChanged("x".into()));
+    back(&mut h, &fx, "typing");
+    // Enter on 取消, and a click elsewhere.
+    open(&mut h);
+    h.ev(Event::StepShown { step: h.s.confirm_unshown().unwrap(), at: 100 });
+    let fx = h.ev(Event::KeyMade { key: Key::Enter, composing: false, held: false, made: 300 });
+    back(&mut h, &fx, "取消");
+    open(&mut h);
+    h.ev(Event::StepShown { step: h.s.confirm_unshown().unwrap(), at: 100 });
+    let fx = h.ev(Event::Pressed { spot: ft_launcher_core::session::Spot::Elsewhere, double: false, double_click_ms: 500, made: 900 });
+    back(&mut h, &fx, "a click elsewhere");
+    // A second command during the step: the window is put back first, then the command acts on it as shown (an
+    // entry launched hides it, as Enter would).
+    open(&mut h);
+    let fx = h.press(&h.key_of("Alpha"));
+    assert!(fx.contains(&Effect::Move(before)) && fx.contains(&Effect::SetText("alp".into())), "{fx:?}");
+    assert!(fx.iter().any(|e| matches!(e, Effect::Launch { .. })), "{fx:?}");
+    assert_eq!(hides(&fx), 1);
+    assert!(!h.s.visible() && !h.s.confirm_only());
+    // 确定 from a shown window: run and hidden, and the hide time is the one from before the step (as from hidden): the
+    // launch hid it at about 10 s, so a summon at 20.5 s, 0.5 s after the step, finds the query gone (5 s retention).
+    h.at(20_000, Event::Hotkey { focused: false, at: AT });
+    h.ev(Event::TextChanged("alp".into()));
+    open(&mut h);
+    h.ev(Event::StepShown { step: h.s.confirm_unshown().unwrap(), at: 100 });
+    h.ev(Event::KeyMade { key: Key::Down, composing: false, held: false, made: 200 });
+    let fx = h.ev(Event::KeyMade { key: Key::Enter, composing: false, held: false, made: 300 });
+    assert!(fx.iter().any(|e| matches!(e, Effect::Run { action: Action::Named(Named::Restart), .. })), "{fx:?}");
+    assert_eq!(hides(&fx), 1);
+    assert!(!h.s.visible() && !h.s.confirm_only());
+    let fx = h.at(20_500, Event::Hotkey { focused: false, at: AT });
+    assert!(fx.iter().any(|e| matches!(e, Effect::Show { text, .. } if text.is_empty())), "no new hide time: {fx:?}");
     // No room: 03's notice, nothing asked.
     let small = vec![MonitorInfo {
         primary: true,

@@ -270,9 +270,9 @@ struct App {
     brought_age: Option<u32>,
     /// The window the focus went back to before the launcher's last hide, as the surface had it then.
     hidden_origin: Option<HWND>,
-    /// The window in front when a command hotkey was pressed with the launcher hidden (04's REQ-418): the origin of a
-    /// tool that command runs; taken by that tool, cleared at the next summon.
-    press_origin: Option<HWND>,
+    /// What the command hotkey being dispatched acts on (04's REQ-418, rule C1): set by [`command_press`] around the
+    /// dispatch of its own event only, and taken by the tool that event runs. No later effect can see it.
+    press: Option<Press>,
     /// For each action that runs, the window in front at its summon: a failure gives it the focus back (REQ-306).
     running: HashMap<u64, Summoner>,
     /// How many times the surface has been shown, in either mode.
@@ -662,7 +662,7 @@ pub fn run(opts: Options) -> i32 {
         #[cfg(feature = "desktop-tests")]
         brought_age: None,
         hidden_origin: None,
-        press_origin: None,
+        press: None,
         running: HashMap::new(),
         showings: 0,
         #[cfg(feature = "desktop-tests")]
@@ -727,7 +727,12 @@ pub fn run(opts: Options) -> i32 {
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
     // PR 6: the 免打扰 page (REQ-420 to REQ-422); its menu's candidates come from the windows open now.
     settings::install_quiet(settings::QuietHooks { current: quiet_current, apply: quiet_apply, candidates: crate::guard::candidates });
-    settings::install_command_hotkeys(settings::command_hotkeys::CommandHooks { current: cmd_hotkeys_current, find: cmd_hotkeys_find, apply: cmd_hotkeys_apply });
+    settings::install_command_hotkeys(settings::command_hotkeys::CommandHooks {
+        current: cmd_hotkeys_current,
+        find: cmd_hotkeys_find,
+        apply: cmd_hotkeys_apply,
+        detach_input_method: detach,
+    });
     settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply });
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
@@ -2483,7 +2488,10 @@ fn seen_reporter(hwnd: isize) -> Box<dyn Fn(ft_actions_win::Seen) + Send + Sync>
 fn run_tool(ticket: u64, tool: Tool) {
     let h = handles();
     // A command hotkey run with the launcher hidden: the window in front at its press (04's REQ-418).
-    let (origin, showing) = with(|a| (a.surface.origin().or(a.press_origin.take()), a.showings)).unwrap_or((None, 0));
+    // C1: a command hotkey's tool acts on what was in front at its press; only an ordinary Enter uses the surface's
+    // origin.
+    let (press, surface_origin, showing) = with(|a| (a.press.take(), a.surface.origin(), a.showings)).unwrap_or((None, None, 0));
+    let ToolTarget { origin, front } = tool_target(press, surface_origin, h.hwnd);
     match tool {
         // REQ-335: the history hotkey's switch. A refusal by the summon gate is silent (02's CW-14).
         Tool::ClipboardHistory => {
@@ -2497,7 +2505,7 @@ fn run_tool(ticket: u64, tool: Tool) {
             let started = match (info::read(origin), look) {
                 (Err(f), _) => Started::Failed(f),
                 (Ok(_), None) => Started::Failed(Failure::Refused),
-                (Ok(facts), Some(look)) => info::start(&facts, origin, h.hwnd, look, || tool_opened(showing, false)),
+                (Ok(facts), Some(look)) => info::start(&facts, origin, front, look, || tool_opened(showing, false)),
             };
             log(&format!("window info: {started:?}"));
             match started {
@@ -2509,7 +2517,7 @@ fn run_tool(ticket: u64, tool: Tool) {
         Tool::ColorPicker => {
             // SAFETY: plain queries: the time of the run's own input, and the system's double-click time.
             let guard_until = unsafe { (GetMessageTime() as u32).wrapping_add(GetDoubleClickTime()) };
-            let started = picker::start(ticket, origin, h.hwnd, guard_until, picker_done, || tool_opened(showing, true));
+            let started = picker::start(ticket, origin, front, guard_until, picker_done, || tool_opened(showing, true));
             log(&format!("picker: {started:?}"));
             if started != Started::Up {
                 tool_not_started(ticket, started);
@@ -2524,14 +2532,16 @@ fn run_tool(ticket: u64, tool: Tool) {
             action_finished(ticket, outcome);
         }
         // 04-preferences' REQ-401 way 1: the window opens, or the open one comes forward; the start's answer
-        // completes the ticket, as window info's does.
+        // completes the ticket, as window info's does. A command hotkey pressed with another window in front opens it
+        // through the entry with no foreground precondition, the tray's (C2).
         Tool::Settings => {
             retry_unavailable("settings opened");
             let palette = with(|a| a.palette);
+            let entry = if front == h.hwnd { settings::Entry::Action { launcher: h.hwnd } } else { settings::Entry::Tray { launcher: h.hwnd } };
             let started = match palette.and_then(|p| settings::Look::at(h.hwnd, p)) {
                 None => Started::Failed(Failure::Refused),
                 Some(look) => settings::open(
-                    settings::Entry::Action { launcher: h.hwnd },
+                    entry,
                     None,
                     look,
                     settings::Hooks { run: settings_run, current: settings_current },
@@ -3164,11 +3174,16 @@ fn cmd_hotkeys_apply(edit: settings::command_hotkeys::CommandEdit) -> settings::
     let Some(mut seen) = with(|a| a.store.accepted(Group::Preferences)) else { return not_saved() };
     let start = HOTKEY_EDITS.with(|c| c.get());
     let h = handles();
+    // G2-3: a removed row's combination, read before it goes.
+    let removed = match &edit {
+        CommandEdit::Remove(b) => with(|a| a.table.command(*b).map(|c| hotkey_text(c.row.stored))).flatten(),
+        _ => None,
+    };
     for attempt in 0..2 {
         drain_mailboxes();
         if matches!(edit, CommandEdit::Add(..)) && HOTKEY_EDITS.with(|c| c.get()) != start {
             log("settings: a 指令快捷键 recording was dropped; a row changed by hand during it");
-            return CommandDone::Refused(settings::general::text::FILE_CHANGED.to_string());
+            return CommandDone::Dropped(settings::general::text::FILE_CHANGED.to_string());
         }
         let mut refused = None;
         let done = with(|a| {
@@ -3246,7 +3261,7 @@ fn cmd_hotkeys_apply(edit: settings::command_hotkeys::CommandEdit) -> settings::
                     }
                     CommandEdit::Remove(b) => {
                         log(&format!("hotkeys: command {} removed", b.get()));
-                        text::removed(&removed_name(*b))
+                        text::removed(removed.as_deref().unwrap_or_default())
                     }
                 };
                 write_test_state();
@@ -3269,11 +3284,6 @@ fn edited(e: table::Edited) -> Result<Option<table::Binding>, Option<table::Refu
 /// A target's name as the page and the status line say it.
 fn target_name(key: &EntryKey) -> String {
     with(|a| a.session.target_label(key).map(|(n, _)| n)).flatten().unwrap_or_else(|| ft_launcher_core::session::key_name(key))
-}
-
-/// The removed row's hotkey, as the page showed it last.
-fn removed_name(b: table::Binding) -> String {
-    settings::command_hotkeys::shown_command(b).map(|c| hotkey_text(c.row.stored)).unwrap_or_default()
 }
 
 /// The picker's matches for `text` (REQ-417: 01's own search, entries and named actions; no content action).
@@ -4893,8 +4903,10 @@ fn pre_translate(msg: &MSG) -> bool {
     }
     // K-410: a command hotkey held down (Ctrl+Alt+F4) repeats into the window its confirm step opened; a repeated
     // Alt+F4 is no fresh close (PR 3 takes SC_CLOSE as Esc), as a held Enter is no fresh confirm (03's REQ-311). A
-    // fresh Alt+F4 still closes the step.
-    if msg.message == WM_SYSKEYDOWN && msg.wParam.0 == usize::from(VK_F4.0) && held(msg.lParam) && with(|a| a.session.confirm().is_some()).unwrap_or(false) {
+    // fresh Alt+F4 still closes the step. This holds for any confirm step, an ordinary Enter's too.
+    if repeated_close(msg.message, msg.wParam.0, msg.lParam, || with(|a| a.session.confirm().is_some()).unwrap_or(false)) {
+        #[cfg(feature = "desktop-tests")]
+        REPEATS_SWALLOWED.with(|c| c.set(c.get() + 1));
         return true;
     }
     let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
@@ -4972,6 +4984,18 @@ fn paste_key(message: u32, wparam: usize, shift: bool, ctrl: bool, alt: bool, co
 /// attached, no input method composes, no Ctrl or Alt is down, and the key is a fresh press (the operator's item 5).
 fn backspace_removes(len: i32, attached: bool, composing: bool, ctrl_or_alt: bool, held: bool) -> bool {
     len == 0 && attached && !composing && !ctrl_or_alt && !held
+}
+
+/// K-410: whether a message is a repeated Alt+F4 while a confirm step shows, which is swallowed. A fresh Alt+F4 (bit
+/// 30 clear) goes on to PR 3's close; `confirm_shows` is asked only for a repeated F4.
+fn repeated_close(message: u32, wparam: usize, lp: LPARAM, confirm_shows: impl FnOnce() -> bool) -> bool {
+    message == WM_SYSKEYDOWN && wparam == usize::from(VK_F4.0) && held(lp) && confirm_shows()
+}
+
+#[cfg(feature = "desktop-tests")]
+thread_local! {
+    /// Test builds only: the repeated Alt+F4 messages [`repeated_close`] swallowed since start (K-410).
+    static REPEATS_SWALLOWED: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Whether a key-down message repeats a key already down: bit 30 of its `lParam`, the key's previous state.
@@ -5109,14 +5133,41 @@ fn command_press(b: table::Binding, pressed: Hotkey) {
         return;
     }
     if !visible {
-        // A hidden launcher's last origin is not this press's (REQ-418).
-        with(|a| {
-            a.hidden_origin = origin;
-            a.press_origin = origin;
-        });
+        // D9's focus return after a failed run: a hidden launcher's last origin is not this press's.
+        with(|a| a.hidden_origin = origin);
     }
     log(&format!("hotkeys: command {} {} pressed, window visible {visible}, foreground {}", b.get(), hotkey_text(pressed), describe(fg)));
+    // C1: what this press acts on lives exactly as long as the dispatch of its own event; a confirm step's later
+    // effects, a summon and the next command never see it.
+    with(|a| a.press = Some(Press { front: fg, origin }));
     dispatch(Event::CommandHotkey { key, hotkey: pressed, at });
+    with(|a| a.press = None);
+}
+
+/// What a command hotkey acts on (04's REQ-418, rule C1), taken in its press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Press {
+    /// The window in front at the press, whatever it was: a tool that needs the foreground starts only while it still
+    /// is.
+    front: HWND,
+    /// That window when it is outside FinalTools; `None` is "no outside window", a value of its own.
+    origin: Option<HWND>,
+}
+
+/// What a tool acts on, and the window that must still be in front for it to start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolTarget {
+    origin: Option<HWND>,
+    front: HWND,
+}
+
+/// C1 and C2: a command hotkey's tool takes its press's window, whether the launcher is hidden or shown; an ordinary
+/// Enter in the launcher takes the surface's origin, and the launcher is in front.
+fn tool_target(press: Option<Press>, surface_origin: Option<HWND>, launcher: HWND) -> ToolTarget {
+    match press {
+        Some(p) => ToolTarget { origin: p.origin, front: p.front },
+        None => ToolTarget { origin: surface_origin, front: launcher },
+    }
 }
 
 /// Where a checked WM_HOTKEY goes (N1 a).
@@ -5164,7 +5215,6 @@ fn summon_by(slot: HotkeySlot) {
         return;
     }
     refresh_monitors();
-    with(|a| a.press_origin = None);
     let mode = if slot == HotkeySlot::History { Mode::History } else { Mode::Launcher };
     let shown = with(|a| a.surface.shown()).flatten();
     let visible = shown.is_some();
@@ -6141,32 +6191,19 @@ fn on_notice(hwnd: HWND, msg: u32) -> Option<LRESULT> {
 #[cfg(feature = "desktop-tests")]
 fn hotkey_lines(a: &App) -> String {
     let mut out = String::new();
-    let status_of = |row: table::Row| match row.status {
-        RowStatus::Registered(id) => format!("registered {}", id.get()),
-        RowStatus::Unavailable(Why::Form(_)) => "form".to_string(),
-        RowStatus::Unavailable(Why::Taken) => "taken".to_string(),
-        RowStatus::Unavailable(Why::SameAs(_)) => "same".to_string(),
-        RowStatus::Unavailable(Why::Lost) => "lost".to_string(),
-        RowStatus::Yielded => "yielded".to_string(),
-    };
     for slot in HotkeySlot::ALL {
         let row = a.table.row(slot);
-        out.push_str(&format!("hotkey	{}	{}	{}
-", slot_name(slot), hotkey_text(row.stored), status_of(row)));
-    }
-    // PR 8: each command row, `command`, its binding, hotkey, target key, status and the target's state now.
-    for c in a.table.commands() {
-        let key = c.target.key();
-        let state = match a.session.target_state(key) {
-            TargetState::Ready => "ready",
-            TargetState::Gone => "gone",
-            TargetState::Disabled => "disabled",
+        let status = match row.status {
+            RowStatus::Registered(id) => format!("registered {}", id.get()),
+            RowStatus::Unavailable(Why::Form(_)) => "form".to_string(),
+            RowStatus::Unavailable(Why::Taken) => "taken".to_string(),
+            RowStatus::Unavailable(Why::SameAs(_)) => "same".to_string(),
+            RowStatus::Unavailable(Why::Lost) => "lost".to_string(),
+            RowStatus::Yielded => "yielded".to_string(),
         };
-        out.push_str(&format!("command	{}	{}	{}	{}	{state}
-", c.binding.get(), hotkey_text(c.row.stored), key.as_str(), status_of(c.row)));
+        out.push_str(&format!("hotkey	{}	{}	{status}
+", slot_name(slot), hotkey_text(row.stored)));
     }
-    out.push_str(&format!("confirm_only	{}
-", u8::from(a.session.confirm_only())));
     let (registered, released) = crate::hotkeys::counts();
     out.push_str(&format!("hotkey_counts	{registered}	{released}	{}
 ", a.table.aside().len()));
@@ -6198,6 +6235,38 @@ fn hotkey_lines(a: &App) -> String {
 ", NOTICES.with(|c| c.get())));
     out.push_str(&format!("guard_runs	{}
 ", GUARD_RUNS.with(|c| c.get())));
+    out.push_str(&command_lines(a));
+    out
+}
+
+/// Test builds only: PR 8's lines, after the lines above: each command row (`command`, its binding, hotkey, target
+/// key, status and the target's state now), whether a confirm-only step shows, and the repeated Alt+F4 messages
+/// swallowed (K-410).
+#[cfg(feature = "desktop-tests")]
+fn command_lines(a: &App) -> String {
+    let mut out = String::new();
+    for c in a.table.commands() {
+        let key = c.target.key();
+        let state = match a.session.target_state(key) {
+            TargetState::Ready => "ready",
+            TargetState::Gone => "gone",
+            TargetState::Disabled => "disabled",
+        };
+        let status = match c.row.status {
+            RowStatus::Registered(id) => format!("registered {}", id.get()),
+            RowStatus::Unavailable(Why::Form(_)) => "form".to_string(),
+            RowStatus::Unavailable(Why::Taken) => "taken".to_string(),
+            RowStatus::Unavailable(Why::SameAs(_)) => "same".to_string(),
+            RowStatus::Unavailable(Why::Lost) => "lost".to_string(),
+            RowStatus::Yielded => "yielded".to_string(),
+        };
+        out.push_str(&format!("command	{}	{}	{}	{status}	{state}
+", c.binding.get(), hotkey_text(c.row.stored), key.as_str()));
+    }
+    out.push_str(&format!("confirm_only	{}
+", u8::from(a.session.confirm_only())));
+    out.push_str(&format!("repeats_swallowed	{}
+", REPEATS_SWALLOWED.with(|c| c.get())));
     out
 }
 
@@ -6910,6 +6979,45 @@ mod tests {
         assert!(held(LPARAM(0x401C_0001)), "its repeat");
         assert!(held(LPARAM(0x4000_0000)));
         assert!(!held(LPARAM(0x8000_0000_u32 as i32 as isize)), "the transition bit alone");
+    }
+
+    /// K-410's two arms: a repeated Alt+F4 is swallowed while a confirm step shows; a fresh one goes on to the close,
+    /// and nothing is swallowed with no step or for another key.
+    #[test]
+    fn a_repeated_alt_f4_is_swallowed_during_a_confirm_step_and_a_fresh_one_closes() {
+        const REPEAT: LPARAM = LPARAM(0x6000_0001 | (0x3E << 16));
+        const FRESH: LPARAM = LPARAM(0x2000_0001 | (0x3E << 16));
+        let f4 = usize::from(VK_F4.0);
+        assert!(repeated_close(WM_SYSKEYDOWN, f4, REPEAT, || true), "the repeat during a step");
+        assert!(!repeated_close(WM_SYSKEYDOWN, f4, FRESH, || true), "a fresh Alt+F4 closes the step");
+        assert!(!repeated_close(WM_SYSKEYDOWN, f4, REPEAT, || false), "no step shows");
+        assert!(!repeated_close(WM_KEYDOWN, f4, REPEAT, || true), "F4 without Alt");
+        assert!(!repeated_close(WM_SYSKEYDOWN, usize::from(VK_F10.0), REPEAT, || true), "another key");
+        let mut asked = false;
+        assert!(!repeated_close(WM_SYSKEYDOWN, f4, FRESH, || {
+            asked = true;
+            true
+        }));
+        assert!(!asked, "the step is asked only for a repeat");
+    }
+
+    /// C1 and C2: a command hotkey's tool takes its press's window and its no-window value; only an ordinary Enter
+    /// takes the surface's origin, with the launcher in front.
+    #[test]
+    fn a_command_hotkey_tool_acts_on_its_press_and_enter_on_the_surface_origin() {
+        let (a, launcher, settings) = (HWND(0x10 as _), HWND(0x20 as _), HWND(0x30 as _));
+        // Summoned from A, then the hotkey with the input window in front: no outside window, never A.
+        let t = tool_target(Some(Press { front: launcher, origin: None }), Some(a), launcher);
+        assert_eq!(t, ToolTarget { origin: None, front: launcher });
+        // Hidden, B in front: B, and B must still be in front for the tool to start.
+        let b = HWND(0x40 as _);
+        assert_eq!(tool_target(Some(Press { front: b, origin: Some(b) }), None, launcher), ToolTarget { origin: Some(b), front: b });
+        assert_eq!(tool_target(Some(Press { front: b, origin: Some(b) }), Some(a), launcher), ToolTarget { origin: Some(b), front: b });
+        // Our own settings window in front: no outside window; the settings window is what is in front.
+        assert_eq!(tool_target(Some(Press { front: settings, origin: None }), Some(a), launcher), ToolTarget { origin: None, front: settings });
+        // An ordinary Enter: the surface's origin, the launcher in front.
+        assert_eq!(tool_target(None, Some(a), launcher), ToolTarget { origin: Some(a), front: launcher });
+        assert_eq!(tool_target(None, None, launcher), ToolTarget { origin: None, front: launcher });
     }
 
     fn handles_for_test() -> Handles {

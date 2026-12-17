@@ -535,15 +535,18 @@ pub struct Session {
     /// When the last press outside a confirm step was made: spent by its release, cleared by a hide and by any
     /// change of the front rows.
     last_press: Option<u32>,
-    /// 04-preferences' D8: the window shows only a command hotkey's confirm step, over a hidden session. Holds the
-    /// hide time from before, so the retained query's clock is not restarted by this showing.
+    /// 04-preferences' D8: the window shows only a command hotkey's confirm step, over the session as it was, hidden
+    /// or shown. Holds the hide time from before, so the retained query's clock is not restarted by this showing.
     confirm_only: Option<ConfirmOnly>,
 }
 
-/// The session as it was hidden before a confirm-only showing (D8).
+/// The session as it was before a confirm-only showing (D8).
 #[derive(Clone, Copy)]
 struct ConfirmOnly {
     hidden_at: Option<u64>,
+    /// The window's placement when it showed before the step; `None` when it was hidden. The query is the session's
+    /// text, which the step never changes.
+    was_shown: Option<Placement>,
 }
 
 /// The front window's rows: a new `generation` for every change of them, and per row (bit 0 copy path, bit 1 open in
@@ -825,6 +828,18 @@ impl Session {
                     return out;
                 }
                 ToConfirm::Keeps => {}
+                // D8 over a shown window: the step goes and the window shows the query and the place it had; then the
+                // event acts on that window, except an edit of the box, so the query comes back exactly.
+                ToConfirm::Cancels { swallowed } if self.confirm_only.is_some_and(|c| c.was_shown.is_some()) => {
+                    self.close_step(&mut out);
+                    let edits = matches!(
+                        event,
+                        Event::TextChanged(_) | Event::Pasted(_) | Event::Key { key: Key::Backspace, .. } | Event::KeyMade { key: Key::Backspace, .. }
+                    );
+                    if swallowed || edits {
+                        return out;
+                    }
+                }
                 // D8: a summon or a second start over a confirm-only showing is a summon from hidden; anything else that
                 // cancels the step hides the window again and does nothing more, so typing never reaches the retained
                 // query and a deactivation gives no focus back.
@@ -1117,14 +1132,19 @@ impl Session {
                 // D8: the step shows on the pointer's monitor, whatever the summon position says.
                 let here = || place(SummonPosition::PointerMonitor, at, None, &self.monitors);
                 if n.row().confirm {
-                    let placement = if self.visible { self.placement } else { Some(here()) };
-                    let Some(p) = placement.filter(confirm::fits) else {
+                    // D8 has no exception: confirm-only and on the pointer's monitor, the window hidden or shown.
+                    let Some(p) = Some(here()).filter(confirm::fits) else {
                         out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
                         return;
                     };
-                    if !self.visible {
-                        self.confirm_only = Some(ConfirmOnly { hidden_at: self.hidden_at });
-                        self.placement = Some(p);
+                    let was_shown = if self.visible { self.placement } else { None };
+                    self.confirm_only = Some(ConfirmOnly { hidden_at: self.hidden_at, was_shown });
+                    self.placement = Some(p);
+                    if self.visible {
+                        // The box shows empty and the window moves; the session's text, the query, stays.
+                        out.push(Effect::Move(p));
+                        out.push(Effect::SetText(String::new()));
+                    } else {
                         self.visible = true;
                         out.push(Effect::Show { placement: p, text: String::new() });
                     }
@@ -1152,6 +1172,18 @@ impl Session {
             self.hidden_at = c.hidden_at;
             self.visible = false;
         }
+    }
+
+    /// The end of a confirm-only showing over a shown window, cancelled: the window shows the query and the place it
+    /// had, and the hide time is as it was (D8).
+    fn back_to_shown(&mut self, p: Placement, out: &mut Vec<Effect>) {
+        if let Some(c) = self.confirm_only.take() {
+            self.hidden_at = c.hidden_at;
+        }
+        self.placement = Some(p);
+        out.push(Effect::Move(p));
+        out.push(Effect::SetText(self.text.clone()));
+        out.push(Effect::Redraw);
     }
 
     /// A visible window after the monitors changed: kept on the monitor that holds most of it, sized for it
@@ -1430,13 +1462,14 @@ impl Session {
         }
     }
 
-    /// Closes the step on the screen. A confirm-only showing hides with it, the focus going back (D8).
+    /// Closes the step on the screen. A confirm-only showing hides with it, the focus going back, or shows the window as
+    /// it was when it opened over a shown one (D8).
     fn close_step(&mut self, out: &mut Vec<Effect>) {
         if self.end_step().is_some() {
-            if self.confirm_only.is_some() {
-                self.hide(0, true, out);
-            } else {
-                out.push(Effect::Redraw);
+            match self.confirm_only.map(|c| c.was_shown) {
+                Some(Some(p)) => self.back_to_shown(p, out),
+                Some(None) => self.hide(0, true, out),
+                None => out.push(Effect::Redraw),
             }
         }
     }

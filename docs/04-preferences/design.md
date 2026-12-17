@@ -704,30 +704,51 @@ feature, hook or timer is added. One short-lived thread checks the paths before 
 
 ## 10. Command hotkeys, the target picker and the confirm-only step (PR 8)
 
-PR 8 adds 指令快捷键 (REQ-417 to REQ-419) with D8 and the owner's D11 ruling. No crate or `windows` feature is added,
-and there is no hook, thread or timer.
+PR 8 adds 指令快捷键 (REQ-417 to REQ-419) with D8 and the owner's D11 ruling, and the 指令 page's 绑定快捷键 (REQ-425).
+No crate or `windows` feature is added, and there is no hook, thread or timer.
 
 | Part | Where | What |
 | --- | --- | --- |
 | Rows | `ft-prefs-core/src/table.rs` | `Slot::Command(Binding)`: each command hotkey is a row of PR 5's table, registered, refused, retried, yielded and returned by the same code as the summon and history (`Class::Command` for PR 6). Order: summon, history, then the list's order. A row equal to a row ahead of it is `Unavailable(SameAs(that row))`, kept, and tried again when that row moves. New calls: `adopt_commands` (start, and every hand edit: the file wins), `add` (register, then save), `retarget`, `remove` (save, release, retry the rows that waited). |
 | D11 | `table.rs`, `ft-prefs-core/src/bindings.rs` | The summon and history win. At start they are registered first. A hand edit (and PR 10's restore) of either to a value a command row holds takes it from that row: the row is released, marked `SameAs(Summon)` or `SameAs(History)`, keeps its setting and is shown 不可用. `bindings::clashes` is the pure check PR 10 calls. A change made on the page to another row's value is refused and names it (REQ-416 ①). |
-| The event | `ft-launcher-core/src/session.rs` | `Event::CommandHotkey { key, hotkey, at }`, the effect of Enter on the target (REQ-418): a missing or disabled target gives `Notice::CommandTarget` (REQ-419); an entry launches; a named action runs; a hidden window is never hidden again, so 01's `hidden_at` and input retention are untouched. A confirm action with the window hidden opens the confirm-only state (D8). |
-| The press | `app.rs` (`on_hotkey`, `command_press`) | After the colour-dialog veto, the table's check and PR 6's guard, a command row's press reads the foreground (the origin, none when it is ours) and the pointer's monitor at the press, then dispatches the event. |
-| The page | `settings/command_hotkeys.rs`, `settings/hotkeys.rs`, `settings/mod.rs` | Under the two slots: the list (`{快捷键}　{目标}` and 目标已失效, 已停用 or 不可用), 新增…, 更改目标, 删除, one recording field (PR 5's field and recorder) with its line, 查找指令 with its matches (01's own search, entries and named actions, never a content action), and a status line. |
+| The event | `ft-launcher-core/src/session.rs` | `Event::CommandHotkey { key, hotkey, at }`, the effect of Enter on the target (REQ-418): a missing or disabled target gives `Notice::CommandTarget` (REQ-419); an entry launches; a named action runs; a hidden window is never hidden again, so 01's `hidden_at` and input retention are untouched. A confirm action opens the confirm-only state (D8), the window hidden or shown. |
+| The press | `app.rs` (`on_hotkey`, `command_press`, `run_tool`) | After the colour-dialog veto, the table's check and PR 6's guard, a command row's press reads the window in front and the pointer's monitor, then dispatches the event with that press (`Press`) held for exactly that dispatch (rule C1). |
+| The page | `settings/command_hotkeys.rs`, `settings/hotkeys.rs`, `settings/mod.rs` | Under the two slots: the list (`{快捷键}　{目标}` and its marks), 新增…, 更改目标, 删除, one recording field (PR 5's field and recorder) with its line, 查找指令 with its matches (01's own search, entries and named actions, never a content action), and a status line. |
+| 绑定快捷键 | `settings/commands.rs` (PR 7's page), `ft-prefs-core/src/commands.rs` (`Op::Bind`) | A button beside 停用, enabled for every row but a content action. It opens 快捷键 with the row chosen in the picker and starts its 新增. |
 
 ### 10.1 Choices and their reasons
 
 - **Rows of the one table, not a second registrar.** SAFE-402's order (register, save, release) and REQ-416's refusals
   then hold for command rows with no copy, and PR 6's guard yields and returns them as any row.
+- **What a command acts on is its own press (C1).** `command_press` reads the window in front before anything changes
+  and sets `Press { front, origin }` (`origin` is that window when it is outside FinalTools; `None` is "no outside
+  window", a value of its own). `Press` is set only around the dispatch of the press's own event and taken by the tool
+  it runs, so no remembered origin is ever used: not a summon's, not the history surface's, not an earlier command's.
+  A second command during a confirm step has its own press. Only an ordinary Enter uses the surface's origin
+  (`tool_target`). Where the focus returns after a failure (D9, `hidden_origin`) is kept apart from this.
+- **The named tools from a hidden launcher (C2).** 窗口信息 and 取色 check that the window in front at the press is
+  still in front, where an ordinary Enter checks the launcher; their files are unchanged (the window to check was
+  already a parameter). 设置 opens, or brings its window forward, through the tray's entry, which has no foreground
+  precondition, whenever the press was not made in the launcher.
 - **The picker is always on the page.** 新增… adds for the match selected in it and then records the hotkey; 更改目标
-  sets the selected row's target to it. No dialog and no second recorder.
-- **The confirm-only state keeps the session's text and `hidden_at`.** The box shows empty while the step shows; every
-  way the step ends hides the window and puts both back, so the retained query and its clock are as before (D8). The
-  summon hotkey during the step shows the input window as a summon would.
+  sets the selected row's target to it. No dialog and no second recorder. 绑定快捷键 on 指令 puts its row first among the
+  matches when the search does not list it (a disabled entry).
+- **D8 without an exception.** A command hotkey's confirm step is confirm-only and on the pointer's monitor, whether the
+  window was hidden or showed a query. The box shows empty while the step shows and the session keeps its text and
+  `hidden_at`. From hidden, every way the step ends hides the window and puts both back. From a shown window, a cancel
+  (取消, Esc, a click elsewhere, typing, a second command) shows the query and the placement it had, with the hide time
+  untouched; then a summon, a deactivation or a second command acts on that window as usual, and typing is dropped. A
+  confirmed step hides the window as from hidden, the hide time as it was before the step. An ordinary Enter's step is
+  unchanged.
 - **A held chord (K-410).** `MOD_NOREPEAT` gives one `WM_HOTKEY`; once the confirm-only window is in front, the held key
   repeats into it. A held Enter never confirms (03). A repeated `WM_SYSKEYDOWN` of F4 (previous-state bit set) is
-  swallowed while a confirm step shows, so PR 3's SC_CLOSE-as-Esc does not close the step at the first repeat; a fresh
-  Alt+F4 still does.
+  swallowed while any confirm step shows, an ordinary Enter's too (`repeated_close`), so PR 3's SC_CLOSE-as-Esc does
+  not close the step at the first repeat; a fresh Alt+F4 still does.
+- **The rows as they stand.** The command rows are published to the page with every change of the fixed rows (a
+  change, a recovery, a retry, a non-empty reconcile, a hand edit), so the recorder's view of what is held is current.
+- **Marks and lines that fit.** A row's marks are its target's (目标已失效 or 已停用) and its hotkey's (不可用), both when
+  both apply; they are drawn whole after the main part, which is cut with an ellipsis first. The reason and the status
+  line are as high as the text each says now (PR 5's estimate), so the page is laid out again when one changes.
 - **A row's target is kept by key.** A target that goes (uninstalled, removed, disabled) leaves the row registered and
   marked; when it comes back the same row works with no new binding (REQ-419).
 
@@ -737,3 +758,5 @@ and there is no hook, thread or timer.
   the page says it.
 - A target missing at start because the catalog is still scanning counts as missing until the scan ends.
 - A gone target is named from its key: a user item's file name as the key holds it (upper case, `FT-X.EXE`).
+- A disabled entry can be bound (REQ-425 with REQ-419): its row is marked 已停用 and a press gives the failure notice
+  until it is enabled.
