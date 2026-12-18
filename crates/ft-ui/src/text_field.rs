@@ -64,6 +64,12 @@ impl TextField {
         }
     }
 
+    /// The Tab key stops at this field.
+    pub fn tab_stop(mut self) -> TextField {
+        self.focus = self.focus.clone().tab_index(0).tab_stop(true);
+        self
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

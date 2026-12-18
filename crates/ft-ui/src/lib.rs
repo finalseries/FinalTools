@@ -4,6 +4,7 @@
 //! GPUI owns the main thread's message loop. [`run`] starts it; windows of other kinds made on the same thread get
 //! their messages from that loop too.
 
+pub mod centre;
 pub mod input_window;
 mod native;
 pub mod picture;

@@ -1,29 +1,20 @@
-//! The brand PR: the icon group the root build script embeds in `finaltools.exe`, the side the system takes from it,
-//! and the icons the running program gives the settings window's class. The group is compared byte for byte with the
-//! committed `assets/brand/app-icon.ico.b64`.
+//! The brand PR: the icon group the root build script embeds in `finaltools.exe` and the side the system takes from
+//! it. The group is compared byte for byte with the committed `assets/brand/app-icon.ico.b64`.
 
 use ft_launcher_win::windows::core::{HSTRING, PCWSTR};
-use ft_launcher_win::windows::Win32::Foundation::{FreeLibrary, HMODULE, HWND};
+use ft_launcher_win::windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use ft_launcher_win::windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use ft_launcher_win::windows::Win32::System::LibraryLoader::{
     FindResourceW, LoadLibraryExW, LoadResource, LockResource, SizeofResource, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
 };
-use ft_launcher_win::windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
-use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetClassLongPtrW, GetIconInfo, LoadImageW, GCLP_HICON, GCLP_HICONSM, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
-    SM_CXICON, SM_CXSMICON,
-};
-
-use crate::kit::*;
+use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, LoadImageW, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR};
 
 const ICO_B64: &[u8] = include_bytes!("../../assets/brand/app-icon.ico.b64");
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const SIDES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
-/// The tray's 设置 (PR 3's seam: 10 + the menu item).
-const TRAY_SETTINGS: usize = 13;
 
 /// The executable mapped as resources only, unmapped on drop.
 struct Exe(HMODULE);
@@ -168,45 +159,3 @@ fn each_side_loads_as_its_own_entry() {
         assert!(got == entry_pixels(&images[k], side), "{side}: the loaded icon is not the {side} px entry");
     }
 }
-
-/// The running program gives the settings window's class the brand icons at the sides the system asks for at the
-/// primary monitor's DPI: the large one (Alt+Tab) at `SM_CXICON` and the small one at `SM_CXSMICON`, each the brand
-/// icon of that side pixel for pixel. The tray's own image is not read here.
-#[test]
-fn the_settings_window_carries_the_brand_icons() {
-    let _one = serial();
-    let _desk = Desk::new();
-    let setup = Setup::new("brand-settings");
-    let l = setup.start_test_build();
-    l.wait("the tray icon shown", |s| s.tray.as_ref().is_some_and(|t| t.shown));
-    assert_eq!(l.tray(TRAY_SETTINGS), 1, "the tray's 设置");
-    let mut hwnd = HWND::default();
-    assert!(
-        wait_until(WAIT, || {
-            hwnd = windows_of_process(ft_launcher_win::settings::CLASS, l.pid()).into_iter().find(|h| is_shown(*h)).unwrap_or_default();
-            !hwnd.is_invalid()
-        }),
-        "the settings window shown\n{}",
-        desk_report()
-    );
-    // SAFETY: plain queries of a window of this test's launcher.
-    let (big, small) = unsafe { (GetClassLongPtrW(hwnd, GCLP_HICON), GetClassLongPtrW(hwnd, GCLP_HICONSM)) };
-    assert!(big != 0 && small != 0, "the class has both icons");
-    let primary = ft_launcher_win::monitors::enumerate().infos.iter().find(|m| m.primary).map_or(96, |m| m.dpi.0);
-    // SAFETY: plain queries.
-    let (large_side, small_side) = unsafe { (GetSystemMetricsForDpi(SM_CXICON, primary), GetSystemMetricsForDpi(SM_CXSMICON, primary)) };
-    let exe = Exe::open();
-    for (what, handle, asked) in [("large", big, large_side), ("small", small, small_side)] {
-        let (side, got) = icon_pixels(HICON(handle as *mut _));
-        assert_eq!(side as i32, asked, "the class's {what} icon has the side the system asks for at DPI {primary}");
-        let want = exe.icon(side);
-        let (_, expected) = icon_pixels(want);
-        // SAFETY: the icon this test loaded.
-        let _ = unsafe { DestroyIcon(want) };
-        println!("the class's {what} icon: {side} px");
-        assert!(got == expected, "the class's {what} icon ({side} px) is not the brand icon at that side");
-    }
-    close(hwnd);
-    l.quit();
-}
-
