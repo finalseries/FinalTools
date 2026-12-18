@@ -54,15 +54,20 @@ impl FieldText {
     }
 
     pub fn item(&self, id: Id, label: &str) -> Item {
-        Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: String::new(), hint: String::new(), wide: false }
+        Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: String::new(), hint: String::new(), wide: false, limit: None }
+    }
+
+    /// A field `units` UTF-16 units long: the window refuses an insertion past that whole and says so ([`Event::Cut`]).
+    pub fn limited(&self, id: Id, label: &str, units: u32) -> Item {
+        Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: String::new(), hint: String::new(), wide: false, limit: Some(units) }
     }
 
     pub fn wide(&self, id: Id, label: &str, placeholder: &str) -> Item {
-        Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: placeholder.to_string(), hint: String::new(), wide: true }
+        Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: placeholder.to_string(), hint: String::new(), wide: true, limit: None }
     }
 
     pub fn hinted(&self, id: Id, label: &str, hint: &str) -> Item {
-        Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: String::new(), hint: hint.to_string(), wide: false }
+        Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: String::new(), hint: hint.to_string(), wide: false, limit: None }
     }
 }
 

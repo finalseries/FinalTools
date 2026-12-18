@@ -1,6 +1,11 @@
-//! A one-line text field: typing, the caret, a selection, the clipboard, and an input method's composition. The
-//! text an input method has not committed yet is part of the field's text, underlined, and [`TextField::composing`]
-//! says so: Enter and the arrow keys are the input method's then, not the window's.
+//! A one-line text field: typing, the caret, a selection, the clipboard, undo and redo, and an input method's
+//! composition. The text an input method has not committed yet is part of the field's text, underlined, and
+//! [`TextField::composing`] says so: Enter and the arrow keys are the input method's then, not the window's.
+//!
+//! Undo (Ctrl+Z) and redo (Ctrl+Y, Ctrl+Shift+Z) work as in an ordinary one-line edit: a run of typing is one step,
+//! so is a run of Backspace or of Delete; a paste, a cut and the deletion of a selection are a step each; a
+//! composition is no step while it lasts and one step once the input method has committed it. The steps go when the
+//! holder puts a text in the field ([`TextField::set_text`]): nothing is undone across a summon.
 
 use std::ops::Range;
 
@@ -17,8 +22,40 @@ pub(crate) fn bind_keys(_cx: &mut App) {}
 /// What the field tells whoever holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextFieldEvent {
-    /// The person changed the text (typing, deleting, pasting, an input method). Not sent for [`TextField::set_text`].
+    /// The person changed the text (typing, deleting, pasting, an input method, undo). Not sent for
+    /// [`TextField::set_text`].
     Changed,
+    /// An insertion was refused whole because it would take the text past the field's length
+    /// ([`TextField::limit`]): the text is as it was.
+    Refused,
+}
+
+/// Steps of the undo history: at most this many are kept.
+const UNDO_STEPS: usize = 200;
+
+/// What the field held at some moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot {
+    text: String,
+    selection: Range<usize>,
+    reversed: bool,
+}
+
+/// One step of the history: the field before it (undo puts it back) and after it (redo puts that back).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Record {
+    before: Snapshot,
+    after: Snapshot,
+}
+
+/// The kinds of step the history joins: a run of typing, of Backspace or of Delete is one step while each goes on
+/// where the last left off. Everything else is a step of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Typing,
+    Backspacing,
+    Deleting,
+    Other,
 }
 
 pub struct TextField {
@@ -30,6 +67,17 @@ pub struct TextField {
     reversed: bool,
     /// The input method's uncommitted text.
     marked: Option<Range<usize>>,
+    /// The field as it was before the input method's composition began; the one step the composition becomes.
+    before_composition: Option<Snapshot>,
+    /// The steps made, oldest first.
+    undo: Vec<Record>,
+    /// The steps undone, most recently undone last.
+    redo: Vec<Record>,
+    /// The last step's kind and the caret it left: a step of the same kind made there, with the caret still
+    /// there and nothing selected, joins it.
+    last_step: Option<(Step, usize)>,
+    /// The most UTF-16 units the text may hold; an insertion past it is refused whole.
+    limit: Option<usize>,
     placeholder: SharedString,
     font_size: Pixels,
     line: Option<ShapedLine>,
@@ -55,6 +103,11 @@ impl TextField {
             selection: 0..0,
             reversed: false,
             marked: None,
+            before_composition: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_step: None,
+            limit: None,
             placeholder: placeholder.into(),
             font_size,
             line: None,
@@ -68,6 +121,24 @@ impl TextField {
     pub fn tab_stop(mut self) -> TextField {
         self.focus = self.focus.clone().tab_index(0).tab_stop(true);
         self
+    }
+
+    /// The field holds at most `units` UTF-16 units, as a Win32 edit control with a text limit does. An insertion
+    /// that would take the text past it (a typed character, a paste, a committed composition) is refused whole and
+    /// told as [`TextFieldEvent::Refused`]; deletions and replacements that do not grow the text always go through.
+    pub fn limit(mut self, units: usize) -> TextField {
+        self.limit = Some(units);
+        self
+    }
+
+    /// Whether Ctrl+Z has a step to undo.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Whether Ctrl+Y has a step to redo.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
 
     pub fn text(&self) -> &str {
@@ -87,7 +158,8 @@ impl TextField {
         self.marked.is_some()
     }
 
-    /// Replaces the text, caret at its end. No [`TextFieldEvent::Changed`] is sent.
+    /// Replaces the text, caret at its end, and forgets the undo history: what the holder puts in the field is a new
+    /// beginning. No [`TextFieldEvent::Changed`] is sent.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.text != text || self.marked.is_some() {
             self.text = text.to_string();
@@ -95,6 +167,115 @@ impl TextField {
         }
         self.selection = self.text.len()..self.text.len();
         self.reversed = false;
+        self.before_composition = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.last_step = None;
+        cx.notify();
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { text: self.text.clone(), selection: self.selection.clone(), reversed: self.reversed }
+    }
+
+    fn restore(&mut self, s: Snapshot) {
+        self.text = s.text;
+        self.selection = s.selection;
+        self.reversed = s.reversed;
+        self.marked = None;
+    }
+
+    /// Puts the field back to before the last step; that step can be redone.
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(step) = self.undo.pop() {
+            self.restore(step.before.clone());
+            self.redo.push(step);
+            self.last_step = None;
+            cx.emit(TextFieldEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    /// Does the last undone step again.
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(step) = self.redo.pop() {
+            self.restore(step.after.clone());
+            self.undo.push(step);
+            self.last_step = None;
+            cx.emit(TextFieldEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    /// Whether a change of `range` as step `step`, made now, goes on where the last step of its kind ended: the
+    /// caret is still where that step left it, nothing is selected, and the change is at the caret (a run of
+    /// typing, of Backspace or of Delete). A selection being replaced, or a caret that moved, ends the run.
+    fn joins_last(&self, step: Step, range: &Range<usize>) -> bool {
+        let Some((last, end)) = self.last_step else { return false };
+        if last != step || self.selection != (end..end) {
+            return false;
+        }
+        match step {
+            Step::Typing | Step::Deleting => range.start == end,
+            Step::Backspacing => range.end == end,
+            Step::Other => false,
+        }
+    }
+
+    /// A change is made: `before` is the field before it. Nothing changed (a cancelled composition, an empty
+    /// paste): no step, and what was undone can still be redone. Else one more step of kind `step`, or the last
+    /// step grown when `joins`; a step undone before it can no longer be redone.
+    fn record_step(&mut self, before: Snapshot, step: Step, joins: bool) {
+        if before.text == self.text {
+            return;
+        }
+        let after = self.snapshot();
+        match self.undo.last_mut() {
+            Some(last) if joins => last.after = after,
+            _ => {
+                self.undo.push(Record { before, after });
+                if self.undo.len() > UNDO_STEPS {
+                    self.undo.remove(0);
+                }
+            }
+        }
+        self.redo.clear();
+        self.last_step = Some((step, self.caret()));
+    }
+
+    /// UTF-16 units of `text`: what the field's length counts.
+    fn units(text: &str) -> usize {
+        text.encode_utf16().count()
+    }
+
+    /// Whether putting `new` in place of `range` keeps the text within the field's length. A change that does not
+    /// grow the text always does.
+    fn fits(&self, range: &Range<usize>, new: &str) -> bool {
+        let Some(limit) = self.limit else { return true };
+        let (old, added) = (Self::units(&self.text[range.clone()]), Self::units(new));
+        if self.marked.is_some() {
+            // The input method commits its composition: what it composed never counted, so the committed text is
+            // measured against the text without it.
+            return added == 0 || Self::units(&self.text) - old + added <= limit;
+        }
+        added <= old || Self::units(&self.text) - old + added <= limit
+    }
+
+    /// Refuses an insertion the field's length has no room for (as `EN_MAXTEXT` told of one): the text stays, or,
+    /// when the input method was committing its composition, goes back to before the composition.
+    fn refuse(&mut self, cx: &mut Context<Self>) {
+        if let Some(marked) = self.marked.take() {
+            match self.before_composition.take() {
+                Some(before) => self.restore(before),
+                None => {
+                    self.text.replace_range(marked.clone(), "");
+                    self.selection = marked.start..marked.start;
+                    self.reversed = false;
+                }
+            }
+            cx.emit(TextFieldEvent::Changed);
+        }
+        cx.emit(TextFieldEvent::Refused);
         cx.notify();
     }
 
@@ -141,28 +322,41 @@ impl TextField {
         word_after(&self.text, at)
     }
 
-    fn replace(&mut self, range: Range<usize>, new: &str, cx: &mut Context<Self>) {
+    /// Puts `new` in place of `range` as one step of kind `step`, caret after it. An insertion the field's length
+    /// has no room for is refused instead.
+    fn replace(&mut self, range: Range<usize>, new: &str, step: Step, cx: &mut Context<Self>) {
+        if !self.fits(&range, new) {
+            self.refuse(cx);
+            return;
+        }
+        // The input method committing its composition is one step of its own, whatever it commits, counted from
+        // before the composition began; an empty commit is its cancel (the Windows platform's way), and no step.
+        let composing = self.marked.is_some();
+        let step = if composing { Step::Other } else { step };
+        let before = if composing { self.before_composition.take() } else { None }.unwrap_or_else(|| self.snapshot());
+        let joins = !composing && self.joins_last(step, &range);
         self.text.replace_range(range.clone(), new);
         let at = range.start + new.len();
         self.selection = at..at;
         self.reversed = false;
         self.marked = None;
+        self.record_step(before, step, joins);
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
     }
 
-    /// Deletes the selection, or `fallback` when nothing is selected.
-    fn delete(&mut self, fallback: Range<usize>, cx: &mut Context<Self>) {
-        let range = if self.selection.is_empty() { fallback } else { self.selection.clone() };
+    /// Deletes the selection (a step of its own), or `fallback` when nothing is selected (a step of kind `step`).
+    fn delete(&mut self, fallback: Range<usize>, step: Step, cx: &mut Context<Self>) {
+        let (range, step) = if self.selection.is_empty() { (fallback, step) } else { (self.selection.clone(), Step::Other) };
         if !range.is_empty() {
-            self.replace(range, "", cx);
+            self.replace(range, "", step, cx);
         }
     }
 
     /// Puts clipboard text in at the caret, as one line.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let one_line: String = text.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect();
-        self.replace(self.selection.clone(), &one_line, cx);
+        self.replace(self.selection.clone(), &one_line, Step::Other, cx);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -204,11 +398,11 @@ impl TextField {
             "end" => go(self, self.text.len(), cx),
             "backspace" => {
                 let from = if ctrl { self.previous_word(caret) } else { self.previous(caret) };
-                self.delete(from..caret, cx);
+                self.delete(from..caret, Step::Backspacing, cx);
             }
             "delete" if !shift => {
                 let to = if ctrl { self.next_word(caret) } else { self.next(caret) };
-                self.delete(caret..to, cx);
+                self.delete(caret..to, Step::Deleting, cx);
             }
             "a" if ctrl && !shift => {
                 self.selection = 0..self.text.len();
@@ -220,6 +414,9 @@ impl TextField {
             "delete" => self.cut(cx),
             "v" if ctrl && !shift => self.paste_clipboard(cx),
             "insert" if shift && !ctrl => self.paste_clipboard(cx),
+            "z" if ctrl && !shift => self.undo(cx),
+            "z" if ctrl && shift => self.redo(cx),
+            "y" if ctrl && !shift => self.redo(cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -234,7 +431,7 @@ impl TextField {
     fn cut(&mut self, cx: &mut Context<Self>) {
         if !self.selection.is_empty() {
             self.copy(cx);
-            self.replace(self.selection.clone(), "", cx);
+            self.replace(self.selection.clone(), "", Step::Other, cx);
         }
     }
 
@@ -320,10 +517,22 @@ impl EntityInputHandler for TextField {
         self.marked.as_ref().map(|r| self.range16(r))
     }
 
+    /// The input method leaves its text as it stands: the composition is over, and one step when it changed
+    /// anything. Text past the field's length is refused whole, as a committed composition with no room is: the
+    /// field goes back to before the composition.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.take().is_some() {
-            cx.notify();
+        if self.marked.is_none() {
+            return;
         }
+        if self.limit.is_some_and(|limit| Self::units(&self.text) > limit) {
+            self.refuse(cx);
+            return;
+        }
+        self.marked = None;
+        if let Some(before) = self.before_composition.take() {
+            self.record_step(before, Step::Other, false);
+        }
+        cx.notify();
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
@@ -332,9 +541,11 @@ impl EntityInputHandler for TextField {
         }
     }
 
+    /// Typed text (one character at a time) or the input method committing its composition.
     fn replace_text_in_range(&mut self, range16: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         let range = range16.map(|r| self.range8(&r)).or(self.marked.clone()).unwrap_or(self.selection.clone());
-        self.replace(range, text, cx);
+        let step = if text.chars().count() == 1 { Step::Typing } else { Step::Other };
+        self.replace(range, text, step, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -346,8 +557,15 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let range = range16.map(|r| self.range8(&r)).or(self.marked.clone()).unwrap_or(self.selection.clone());
+        if self.marked.is_none() {
+            // The composition begins: the step it becomes starts from here.
+            self.before_composition = Some(self.snapshot());
+        }
         self.text.replace_range(range.clone(), new_text);
         self.marked = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        // The composition was cancelled: the text is as before it, and no step; when it is not (a selection the
+        // composition replaced is gone), the change is a step.
+        let cancelled = if self.marked.is_none() { self.before_composition.take() } else { None };
         self.selection = match new_selected16 {
             // The selection the input method names is counted from the start of its own text.
             Some(sel) => {
@@ -358,6 +576,9 @@ impl EntityInputHandler for TextField {
             None => range.start + new_text.len()..range.start + new_text.len(),
         };
         self.reversed = false;
+        if let Some(before) = cancelled {
+            self.record_step(before, Step::Other, false);
+        }
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
     }
@@ -575,5 +796,319 @@ mod tests {
         assert_eq!(utf8_in("a微😀b", 2), 4);
         assert_eq!(utf8_in("a微😀b", 4), 8);
         assert_eq!(utf8_in("a微😀b", 9), 9);
+    }
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{AnyWindowHandle, Render, TestAppContext};
+
+    /// A window with nothing but one field in it, the keyboard in the field.
+    struct Harness {
+        field: Entity<TextField>,
+        _changes: gpui::Subscription,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let colours = FieldColours { text: gpui::black(), placeholder: gpui::black(), selection: gpui::black(), caret: gpui::black() };
+            div().size_full().text_size(px(16.0)).line_height(px(24.0)).child(TextField::element(&self.field, colours, cx))
+        }
+    }
+
+    /// The field in a test window, with `limit` units of length when given; and the events it sends.
+    fn field(cx: &mut TestAppContext, limit: Option<usize>) -> (Entity<TextField>, AnyWindowHandle, Rc<RefCell<Vec<TextFieldEvent>>>) {
+        cx.update(bind_keys);
+        let events: Rc<RefCell<Vec<TextFieldEvent>>> = Rc::default();
+        let for_changes = events.clone();
+        let window = cx.add_window(move |window, cx| {
+            let field = cx.new(|cx| {
+                let f = TextField::new("", px(16.0), cx);
+                match limit {
+                    Some(units) => f.limit(units),
+                    None => f,
+                }
+            });
+            window.focus(&field.focus_handle(cx), cx);
+            let changes = cx.subscribe(&field, move |_: &mut Harness, _, e: &TextFieldEvent, _| for_changes.borrow_mut().push(e.clone()));
+            Harness { field, _changes: changes }
+        });
+        cx.run_until_parked();
+        let field = window.root(cx).expect("the window's view").read_with(cx, |h, _| h.field.clone());
+        (field, window.into(), events)
+    }
+
+    fn text(cx: &TestAppContext, field: &Entity<TextField>) -> String {
+        field.read_with(cx, |f, _| f.text().to_string())
+    }
+
+    fn caret(cx: &TestAppContext, field: &Entity<TextField>) -> usize {
+        field.read_with(cx, |f, _| f.caret())
+    }
+
+    /// The input method composes `text` (its text so far) over what it composed before, or commits it.
+    fn compose(cx: &mut TestAppContext, window: AnyWindowHandle, field: &Entity<TextField>, text: &str, commit: bool) {
+        cx.update_window(window, |_, window, cx| {
+            field.update(cx, |f, cx| {
+                if commit {
+                    f.replace_text_in_range(None, text, window, cx);
+                } else {
+                    f.replace_and_mark_text_in_range(None, text, None, window, cx);
+                }
+            })
+        })
+        .expect("the window is there");
+        cx.run_until_parked();
+    }
+
+    /// A run of typing is one step: Ctrl+Z takes it all back, Ctrl+Y and Ctrl+Shift+Z each put it back again, and a
+    /// new edit after an undo leaves nothing to redo. Typing after a caret move is a step of its own.
+    #[gpui::test]
+    fn a_run_of_typing_is_one_step_and_redo_has_two_keys(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        cx.simulate_input(window, "abc");
+        cx.simulate_keystrokes(window, "home");
+        cx.simulate_input(window, "xy");
+        assert_eq!(text(cx, &field), "xyabc");
+
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "abc", "the second run goes as one");
+        assert_eq!(caret(cx, &field), 0, "the caret is where it was before the run");
+        cx.simulate_keystrokes(window, "ctrl-y");
+        assert_eq!(text(cx, &field), "xyabc");
+        cx.simulate_keystrokes(window, "ctrl-z ctrl-z");
+        assert_eq!(text(cx, &field), "", "both runs undone");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "", "nothing more to undo");
+        cx.simulate_keystrokes(window, "ctrl-shift-z");
+        assert_eq!(text(cx, &field), "abc", "Ctrl+Shift+Z redoes as Ctrl+Y does");
+        assert_eq!(caret(cx, &field), 3, "the caret is where the run ended");
+
+        cx.simulate_input(window, "d");
+        assert_eq!(text(cx, &field), "abcd");
+        cx.simulate_keystrokes(window, "ctrl-y");
+        assert_eq!(text(cx, &field), "abcd", "a new edit clears the redo");
+        assert!(!field.read_with(cx, |f, _| f.can_redo()));
+    }
+
+    /// Review round, item 1: typing over a selection does not join the typing run before it, even when the
+    /// selection starts where that run ended: Ctrl+Z puts the selection back as it was, not the whole run.
+    #[gpui::test]
+    fn typing_over_a_selection_is_a_step_of_its_own(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        cx.simulate_input(window, "abc");
+        cx.simulate_keystrokes(window, "home");
+        cx.simulate_input(window, "x");
+        cx.simulate_keystrokes(window, "shift-right");
+        cx.simulate_input(window, "y");
+        assert_eq!(text(cx, &field), "xybc");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "xabc", "only the replacement of the selection is undone");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 1..2, "and the selection is back");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "abc");
+        cx.simulate_keystrokes(window, "ctrl-y ctrl-y");
+        assert_eq!(text(cx, &field), "xybc");
+        // The caret moved away and back between two typed characters: still one run, the field is as it was.
+        cx.simulate_keystrokes(window, "end");
+        cx.simulate_input(window, "d");
+        cx.simulate_keystrokes(window, "left right");
+        cx.simulate_input(window, "e");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "xybc");
+    }
+
+    /// Review round, item 2: a composition cancelled the Windows platform's way, an empty text committed over the
+    /// marked text, changes nothing: no step is recorded and what was undone can still be redone. So for an empty
+    /// paste.
+    #[gpui::test]
+    fn an_edit_that_changes_nothing_is_no_step_and_keeps_the_redo(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        cx.simulate_input(window, "abc");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "");
+        assert!(field.read_with(cx, |f, _| f.can_redo()));
+        compose(cx, window, &field, "n", false);
+        compose(cx, window, &field, "", true);
+        assert_eq!(text(cx, &field), "");
+        assert!(!field.read_with(cx, |f, _| f.composing()));
+        assert!(!field.read_with(cx, |f, _| f.can_undo()), "the cancelled composition was no step");
+        cx.simulate_keystrokes(window, "ctrl-y");
+        assert_eq!(text(cx, &field), "abc", "the redo survived the cancelled composition");
+        // The other cancel: the input method marks an empty text.
+        cx.simulate_keystrokes(window, "ctrl-z");
+        compose(cx, window, &field, "n", false);
+        compose(cx, window, &field, "", false);
+        assert!(!field.read_with(cx, |f, _| f.can_undo()));
+        cx.simulate_keystrokes(window, "ctrl-y");
+        assert_eq!(text(cx, &field), "abc");
+        // An empty paste.
+        cx.simulate_keystrokes(window, "ctrl-z");
+        field.update(cx, |f, cx| f.paste_text("", cx));
+        cx.simulate_keystrokes(window, "ctrl-y");
+        assert_eq!(text(cx, &field), "abc");
+        // A composition that commits over a selection it replaced is a step, from before the composition.
+        cx.simulate_keystrokes(window, "shift-left");
+        compose(cx, window, &field, "n", false);
+        compose(cx, window, &field, "你", true);
+        assert_eq!(text(cx, &field), "ab你");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "abc");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 2..3);
+    }
+
+    /// Review round, the suggestion: a full field, one character selected, a two-character composition over it
+    /// that the input method then leaves as it stands (`unmark_text`): refused whole, the selected character is
+    /// back, no step is recorded.
+    #[gpui::test]
+    fn a_composition_left_past_the_length_is_refused_whole(cx: &mut TestAppContext) {
+        let (field, window, events) = field(cx, Some(7));
+        cx.simulate_input(window, "#123456");
+        cx.simulate_keystrokes(window, "shift-left");
+        compose(cx, window, &field, "你好", false);
+        assert_eq!(text(cx, &field), "#12345你好");
+        events.borrow_mut().clear();
+        cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| f.unmark_text(window, cx))).expect("the window is there");
+        assert_eq!(text(cx, &field), "#123456", "the selected character is back");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 6..7);
+        assert!(events.borrow().contains(&TextFieldEvent::Refused));
+        assert!(!field.read_with(cx, |f, _| f.composing()));
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "", "the refused composition was no step: the typing run is what is undone");
+        // Within the length, the text the input method leaves is one step, from before the composition.
+        cx.simulate_keystrokes(window, "ctrl-y shift-left");
+        compose(cx, window, &field, "n", false);
+        cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| f.unmark_text(window, cx))).expect("the window is there");
+        assert_eq!(text(cx, &field), "#12345n");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "#123456");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 6..7);
+    }
+
+    /// A paste, a cut, the deletion of a selection and a run of Backspace are a step each.
+    #[gpui::test]
+    fn a_paste_a_cut_and_a_deleted_selection_are_steps_of_their_own(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        cx.simulate_input(window, "one ");
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("two\tthree".into())));
+        cx.simulate_keystrokes(window, "ctrl-v");
+        assert_eq!(text(cx, &field), "one two three");
+        // Select "three" and cut it; then delete "two " as a selection; then two Backspaces.
+        cx.simulate_keystrokes(window, "ctrl-shift-left ctrl-x");
+        assert_eq!(text(cx, &field), "one two ");
+        assert_eq!(cx.update(|cx| cx.read_from_clipboard().and_then(|i| i.text())).as_deref(), Some("three"));
+        cx.simulate_keystrokes(window, "ctrl-shift-left delete");
+        assert_eq!(text(cx, &field), "one ");
+        cx.simulate_keystrokes(window, "backspace backspace");
+        assert_eq!(text(cx, &field), "on");
+
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "one ", "the two Backspaces were one step");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "one two ", "the deleted selection");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "one two three", "the cut");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "one ", "the paste");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "", "the typing");
+        cx.simulate_keystrokes(window, "ctrl-y ctrl-y ctrl-y ctrl-y ctrl-y");
+        assert_eq!(text(cx, &field), "on", "every step redone in order");
+    }
+
+    /// The input method's composition is no step while it lasts (Ctrl+Z is the input method's then) and one step once
+    /// it is committed; a cancelled composition leaves no step.
+    #[gpui::test]
+    fn a_composition_is_one_step_once_committed(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        cx.simulate_input(window, "ab");
+        compose(cx, window, &field, "n", false);
+        compose(cx, window, &field, "ni", false);
+        assert!(field.read_with(cx, |f, _| f.composing()));
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "abni", "the composition is the input method's; Ctrl+Z changes nothing");
+        compose(cx, window, &field, "你", true);
+        assert_eq!(text(cx, &field), "ab你");
+        assert!(!field.read_with(cx, |f, _| f.composing()));
+        cx.simulate_input(window, "c");
+        assert_eq!(text(cx, &field), "ab你c");
+
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "ab你", "the typing after the composition");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "ab", "the whole composition, not its keystrokes");
+        cx.simulate_keystrokes(window, "ctrl-y");
+        assert_eq!(text(cx, &field), "ab你");
+
+        // A composition cancelled: nothing to undo for it.
+        compose(cx, window, &field, "h", false);
+        compose(cx, window, &field, "", false);
+        assert_eq!(text(cx, &field), "ab你");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "ab", "the cancelled composition was no step");
+    }
+
+    /// The text the holder puts in the field is a new beginning: nothing is undone across it.
+    #[gpui::test]
+    fn a_text_put_in_by_the_holder_forgets_the_steps(cx: &mut TestAppContext) {
+        let (field, window, events) = field(cx, None);
+        cx.simulate_input(window, "abc");
+        field.update(cx, |f, cx| f.set_text("", cx));
+        cx.run_until_parked();
+        events.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "ctrl-z ctrl-y");
+        assert_eq!(text(cx, &field), "");
+        assert!(events.borrow().is_empty(), "no step was there to undo: {:?}", events.borrow());
+        assert!(!field.read_with(cx, |f, _| f.can_undo() || f.can_redo()));
+    }
+
+    /// A field with a length: a paste that would take the text past it is refused whole, not cut to fit; so is a
+    /// typed character at the limit and a committed composition. Deletions and replacements within the length go
+    /// through, and a refusal is told.
+    #[gpui::test]
+    fn an_insertion_past_the_field_s_length_is_refused_whole(cx: &mut TestAppContext) {
+        let (field, window, events) = field(cx, Some(7));
+        cx.simulate_input(window, "#12345");
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("67".into())));
+        cx.simulate_keystrokes(window, "ctrl-v");
+        assert_eq!(text(cx, &field), "#12345", "the paste of two units is refused whole, not cut to one");
+        assert_eq!(events.borrow().last(), Some(&TextFieldEvent::Refused));
+        cx.simulate_input(window, "6");
+        assert_eq!(text(cx, &field), "#123456", "a unit that fits goes in");
+        events.borrow_mut().clear();
+        cx.simulate_input(window, "7");
+        assert_eq!(text(cx, &field), "#123456", "a typed character at the limit is refused");
+        assert_eq!(*events.borrow(), [TextFieldEvent::Refused]);
+
+        // A selection replaced by as much or less always fits; by more, only within the length.
+        cx.simulate_keystrokes(window, "ctrl-a");
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("#abcdef".into())));
+        cx.simulate_keystrokes(window, "ctrl-v");
+        assert_eq!(text(cx, &field), "#abcdef");
+        cx.simulate_keystrokes(window, "ctrl-a");
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("#abcdef0".into())));
+        cx.simulate_keystrokes(window, "ctrl-v");
+        assert_eq!(text(cx, &field), "#abcdef", "eight units never fit");
+        cx.simulate_keystrokes(window, "end backspace backspace");
+        assert_eq!(text(cx, &field), "#abcd", "deletions always go through");
+
+        // The length counts UTF-16 units, as the edit control's limit did: 微 is one, 😀 is two.
+        cx.simulate_input(window, "微");
+        assert_eq!(text(cx, &field), "#abcd微");
+        cx.simulate_input(window, "😀");
+        assert_eq!(text(cx, &field), "#abcd微", "two units where one is left");
+
+        // A composition may run past the length while it lasts; committing it past the length is refused and the
+        // field goes back to before the composition.
+        compose(cx, window, &field, "nihao", false);
+        assert_eq!(text(cx, &field), "#abcd微nihao");
+        events.borrow_mut().clear();
+        compose(cx, window, &field, "你好", true);
+        assert_eq!(text(cx, &field), "#abcd微", "the committed text had no room");
+        assert!(events.borrow().contains(&TextFieldEvent::Refused));
+        assert!(!field.read_with(cx, |f, _| f.composing()));
+        compose(cx, window, &field, "n", false);
+        compose(cx, window, &field, "你", true);
+        assert_eq!(text(cx, &field), "#abcd微你", "one unit fits");
     }
 }

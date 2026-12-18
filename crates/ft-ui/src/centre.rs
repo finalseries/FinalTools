@@ -109,8 +109,9 @@ pub enum Item {
     /// One of a few options, all shown.
     Choice { id: Id, label: String, options: Vec<Opt>, selected: Option<usize> },
     /// A one-line text field. The window puts `value` in it when it is made and whenever `epoch` changes; what the
-    /// person types in between stays (the host hears it as [`Event::Typed`]). `hint` stands beside it.
-    Field { id: Id, label: String, value: String, epoch: u32, placeholder: String, hint: String, wide: bool },
+    /// person types in between stays (the host hears it as [`Event::Typed`]). `hint` stands beside it. `limit` is
+    /// the field's length in UTF-16 units: an insertion past it is refused whole and told as [`Event::Cut`].
+    Field { id: Id, label: String, value: String, epoch: u32, placeholder: String, hint: String, wide: bool, limit: Option<u32> },
     /// A hotkey field: a click (or Enter on it) is [`Event::Click`]; the host records the keys itself.
     Hotkey { id: Id, label: String, text: String, recording: bool },
     Buttons(Vec<Button>),
@@ -169,6 +170,9 @@ pub enum Event {
     Dragged { id: Id, from: usize, to: usize },
     /// The committed text of a field, after the person changed it.
     Typed(Id, String),
+    /// A field refused an insertion that would have taken its text past its length (as a Win32 edit control's
+    /// `EN_MAXTEXT` told of one); the text is as it was.
+    Cut(Id),
     /// Enter in a field, outside a composition.
     Enter(Id),
     /// Esc in a field, outside a composition.
@@ -408,7 +412,7 @@ impl Centre {
     /// Every field of the scene exists and holds what the host last put in it.
     fn sync_fields(&mut self, scene: &Scene, window: &mut Window, cx: &mut Context<Self>) {
         for item in &scene.items {
-            let Item::Field { id, value, epoch, placeholder, .. } = item else { continue };
+            let Item::Field { id, value, epoch, placeholder, limit, .. } = item else { continue };
             let id = *id;
             match self.fields.get_mut(&id) {
                 Some(slot) => {
@@ -418,14 +422,19 @@ impl Centre {
                     }
                 }
                 None => {
+                    let limit = *limit;
                     let field = cx.new(|cx| {
                         let mut f = TextField::new(shared(placeholder), px(FONT), cx).tab_stop();
+                        if let Some(units) = limit {
+                            f = f.limit(units as usize);
+                        }
                         f.set_text(value, cx);
                         f
                     });
                     let host = self.host.clone();
-                    let typed = cx.subscribe(&field, move |_: &mut Centre, field, _: &TextFieldEvent, cx| {
-                        host.event(Event::Typed(id, field.read(cx).committed()));
+                    let typed = cx.subscribe(&field, move |_: &mut Centre, field, event: &TextFieldEvent, cx| match event {
+                        TextFieldEvent::Changed => host.event(Event::Typed(id, field.read(cx).committed())),
+                        TextFieldEvent::Refused => host.event(Event::Cut(id)),
                     });
                     let focus = field.focus_handle(cx);
                     let host = self.host.clone();
@@ -988,7 +997,7 @@ mod tests {
             let rail = rail.iter().enumerate().map(|(i, l)| Rail { glyph: '\u{E713}', label: (*l).to_string(), selected: i == self.rail.get() }).collect();
             let tabs = if self.rail.get() == 3 { ["常规", "关于"].iter().enumerate().map(|(i, l)| Tab { label: (*l).to_string(), selected: i == self.tab.get() }).collect() } else { Vec::new() };
             let items = vec![
-                Item::Field { id: FIELD, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true },
+                Item::Field { id: FIELD, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true, limit: Some(3) },
                 Item::Switch { id: SWITCH, label: "开关".to_string(), on: self.on.get() },
                 Item::Buttons(vec![Button::new(CANCEL, "取消"), Button::new(OK, "移除")]),
             ];
@@ -1101,6 +1110,13 @@ mod tests {
         assert!(host.told().contains(&Event::Focus(FIELD)), "the field said it has the keyboard");
         cx.simulate_input("ab");
         assert_eq!(host.told().last(), Some(&Event::Typed(FIELD, "ab".to_string())));
+        // The field is three units long: a paste that would make five is refused whole and told as a cut; a typed
+        // character at the limit too, and the text stays.
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("cde".to_string())));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(host.told(), [Event::Cut(FIELD)]);
+        cx.simulate_input("cd");
+        assert_eq!(host.told(), [Event::Typed(FIELD, "abc".to_string()), Event::Cut(FIELD)]);
     }
 
     /// A host with one sortable list of four rows, the only item of its page; it reorders them as it is told.

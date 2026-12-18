@@ -19,6 +19,8 @@ gpui_platform_windows = { version = "0.3.0", default-features = false, features 
 # Both already in GPUI's own tree: a picture from pixels, and a window's native handle.
 image = { version = "0.25", default-features = false }
 raw-window-handle = "0.6"
+# Grapheme cluster boundaries for the history row's cut (REQ-270); already in GPUI's own tree at this version.
+unicode-segmentation = "1.14"
 
 [dev-dependencies]
 # The headless tests drive the window with 01's session as its host.

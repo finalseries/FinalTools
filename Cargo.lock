@@ -968,6 +968,7 @@ dependencies = [
  "gpui_platform_windows",
  "image",
  "raw-window-handle",
+ "unicode-segmentation",
 ]
 
 [[package]]
