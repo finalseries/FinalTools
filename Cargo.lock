@@ -1020,6 +1020,7 @@ dependencies = [
 name = "ft-update-win"
 version = "0.0.0"
 dependencies = [
+ "ft-plugin-core",
  "ft-update-core",
  "serde_json",
  "windows 0.101.0",

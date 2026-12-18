@@ -45,21 +45,28 @@ pull request fixes the folder). At most 64 KiB.
 | Field | Form | Rule |
 | --- | --- | --- |
 | `api` | number | Must equal `API` |
-| `id` | string | 1 to 64 of `a-z`, `0-9` and single `-`, starting with a letter, not ending with `-`. The folder's name and the key of every record about the plug-in |
+| `id` | string | 1 to 64 of `a-z`, `0-9` and single `-`, starting with a letter, not ending with `-`, not a Windows device name (below). The folder's name and the key of every record about the plug-in |
 | `name` | string | 1 to 64 characters, any script, no control character, no outer white space |
 | `version` | string | `MAJOR.MINOR.PATCH`, as `Cargo.toml` writes it; the store orders versions by it |
 | `author` | string | As `name` |
 | `description` | string, optional | Up to 512 characters, same rules; empty when absent |
 | `keywords` | array of strings | 1 to 8 distinct entries of 1 to 32 characters without white space or control characters; any script. Typed in the input window to summon the plug-in; a person can change them on the installed page later (PR 3) |
-| `entry` | string | A plain file name ending in `.wasm`: ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no separator, at most 128 bytes. Opened from the plug-in's folder and nowhere else |
+| `entry` | string | A plain file name ending in `.wasm`: ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no separator, not a device name, at most 128 bytes. Opened from the plug-in's folder and nowhere else |
 | `permissions.files` | array, optional | A set of `"read"` (the files the person dropped on the panel or chose for it) and `"write"` (an output file to a place the person agreed to). Nothing else about files is grantable |
-| `permissions.net` | array, optional | Up to 16 distinct host names, lower case, labels of letters, digits and inner hyphens, at least two labels, the last not all digits. A request goes out only to `https://<one of these>` exactly: no sub-domain, no wildcard, no port, no user name |
+| `permissions.net` | array, optional | Up to 16 distinct host names, lower case, labels of letters, digits and inner hyphens, at least two labels, the last not all digits. A request goes out only to `https://<one of these>` exactly: no sub-domain, no wildcard, no port, no user name; section 3 says what else an address may hold |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
 
 Unknown fields are ignored, so a manifest written for a later host still loads where its known fields pass. A
-missing required field, a wrong type or anything outside the rules is one `Refusal` naming the field; the store shows
-the person the checked `Plugin` (name, version, author, the two permissions) before anything is installed, and the
-host checks the manifest again before each load.
+required field that is not there is `Refusal::Missing` with the field's name; a field outside its rule is the
+`Refusal` named for it; a file that is not the JSON object of a manifest at all (bad JSON, a wrong type) is
+`Refusal::Json`. The store shows the person the checked `Plugin` (name, version, author, the two permissions) before
+anything is installed, and `Session::open` runs the same check on the `Plugin` it is handed before the module is
+loaded, so a `Plugin` built or changed by hand is held to the rules too.
+
+**Device names.** Windows treats `CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to `LPT9` (and the console's
+`CONIN$` and `CONOUT$`) as devices in any folder, in any letter case, with any extension (`nul.png`), with trailing
+spaces or dots, and with the superscript digits `¹`, `²`, `³` standing for digits (`COM¹`).
+`manifest::is_device_name` knows them all, and no id, entry, icon or output file name (section 3) is one.
 
 ## 3. The protocol
 
@@ -73,7 +80,7 @@ sandbox's whole surface is this list and the engine's enforcement of it.
 | `input { text }` | What is typed after the keyword, whole, after each change | |
 | `event { event }` | A component was used (section 4) | |
 | `file { request, outcome }` | Answer to `read`: `data { size }` with the bytes, or `refused`, `missing`, `too_large { size }`, `failed` | The file |
-| `written { request, outcome }` | Answer to `write`: `written { name }`, or `refused`, `declined`, `too_large`, `failed` | |
+| `written { request, outcome }` | Answer to `write`: `written { file, name }` (the file's number, like a dropped file's, and its name as written), or `refused`, `declined`, `too_large`, `failed` | |
 | `http { request, outcome }` | Answer to `http`: `response { status, headers }` with the body, or `refused`, `unreachable`, `too_large` | The body |
 | `close` | The panel is closing; the plug-in is unloaded after it | |
 
@@ -81,16 +88,45 @@ sandbox's whole surface is this list and the engine's enforcement of it.
 | --- | --- | --- |
 | `ui { tree }` | The whole interface, replacing the one before | |
 | `read { request, file }` | Read a file the person handed over | |
-| `write { request, name, beside? }` | Write the payload as a file of that name where the person agreed (next to `beside` when the person's setting says so) | The file |
-| `http { request, method, url, headers }` | `GET`, `POST` or `PUT` to an `https` address of a listed host | The body (`GET`: none) |
+| `write { request, name, beside? }` | Write the payload as a file of that name (rules below) where the person agreed (next to `beside` when the person's setting says so) | The file |
+| `reveal { file }` | 打开所在文件夹: show a file this plug-in wrote, by the number `written` gave, in the file manager. A dropped file's number, or any other, stops the plug-in. No answer | |
+| `http { request, method, url, headers }` | `GET`, `POST` or `PUT` to an `https` address of a listed host (rules below) | The body (`GET`: none) |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
 | `close` | The plug-in is done; the host closes the panel and unloads it | |
 
 **Requests** carry a number the plug-in chooses (`request`, distinct among its open requests); the answer carries
-the same number. **Files** are named by numbers the host issues when files are dropped (the `dropped` event); the
-plug-in never sees a path, and the host reads the file itself. A dropped file's id is good until the panel closes.
+the same number. **Files** are named by numbers the host issues when files are dropped (the `dropped` event) and
+when a `write` is done (`written { file }`), in one series; the plug-in never sees a path, and the host reads the
+file itself. A dropped file's number is for `read` and `beside`, a written file's for `reveal` alone (a `read` of it
+is `missing`). A file's number is good until the panel closes.
 **Pictures** are numbered by the plug-in; sending the same number again replaces the picture.
+
+**An output file's name** (`is_write_name`): letters and digits of any script, spaces inside, `.`, `_`, `-`, `(`
+and `)`, 1 to 128 characters, not starting with a dot or a space, not ending with a space or a dot, not a device
+name, and not ending in an extension the host never writes whatever the manifest grants: what Windows runs or the
+shell follows or what configures a folder or a program. The list is `protocol::BLOCKED_EXTENSIONS`: `exe`, `com`,
+`bat`, `cmd`, `ps1`, `psm1`, `psd1`, `ps1xml`, `vbs`, `vbe`, `js`, `jse`, `wsf`, `wsh`, `wsc`, `hta`, `cpl`, `msi`,
+`msp`, `mst`, `msc`, `scr`, `pif`, `lnk`, `url`, `dll`, `sys`, `drv`, `ocx`, `inf`, `ini`, `reg`, `application`,
+`appref-ms`, `gadget`, `jar`, `vb`, `settingcontent-ms`, `appx`, `msix`, `diagcab`, `chm`, `hlp`, `library-ms`,
+`website`, `search-ms`, `searchconnector-ms`, `xll`, and the disk images that open as a drive, `iso`, `img`, `vhd`,
+`vhdx`; compared without regard to letter case against what follows the last dot. The host chooses the folder; the plug-in
+never names one.
+
+**An address** is read by `ft_plugin_core::url::parse`, the one parser in the program (the update module sends its own
+requests through it), and must be `https://`, a host by the manifest's rules in lower case, no port written, no
+user name, no fragment (`#` never goes on the wire and parsers differ on where the host ends before it), and a path
+and query of RFC 3986's printable characters only: no `\`, no space, no control character, nothing outside ASCII,
+at most 2,048 characters. The host is compared with the manifest's `net` list byte for byte; `Action::Http` carries
+the parsed address beside the text so the request goes to the host that was checked. **Redirects are not followed
+on their own**: the program sends the request with automatic redirects off, answers the plug-in with the `3xx` it
+got, and the plug-in may ask again for the new address, which is checked like any other. A listed host that
+resolves to a private or loopback address is the manifest reviewer's concern, not the host's.
+
+**Headers** a plug-in sets are token names and printable ASCII values, at most 32 of them, and never the ones that
+name the host, frame the request or carry the person's cookies (`protocol::BLOCKED_HEADERS`): `Host`,
+`Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Cookie`,
+`Cookie2`, and any `Proxy-*`; the comparison is without regard to letter case.
 
 **Permission refusals are answers, not faults**: a `read` without `files: read`, or an `http` to an unlisted host,
 is answered with `refused`, so the plug-in can tell the person why nothing happened. A **fault** is a message the
@@ -121,7 +157,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `column`, `row` | `children` | |
 | `text` | `text`, `style` (`body`, `title`, `hint`) | |
 | `button` | `label`, `enabled` (default on) | `clicked { id }` |
-| `text_field` | `value`, `placeholder` (one line each) | `changed { id, value }` on each edit; `submitted { id, value }` on Enter |
+| `text_field` | `value`, `placeholder` (one line each), `masked` (default off, left out when off: for a secret such as a service key, the host draws a dot per character and the text cannot be copied or cut out of the field; the plug-in still gets the value in its events) | `changed { id, value }` on each edit; `submitted { id, value }` on Enter |
 | `drop_zone` | `label`, `accept` (extensions, lower case, no dot; empty takes any), `multiple` | `dropped { id, files: [{ file, name, size }] }`, only the accepted files; one file when `multiple` is off |
 | `list` | `rows: [{ id, icon?, title, subtitle, right, buttons: [{ id, label }] }]` (up to 1,000 rows, 4 buttons a row) | `row_clicked { list, row }`, `row_button { list, row, button }` |
 | `progress` | `value` 0 to 1, or none for a bar that only moves | |
@@ -143,7 +179,7 @@ ABI is the frame of section 3 passed through the module's memory:
 | The module exports | |
 | --- | --- |
 | `memory` | Its linear memory |
-| `ft_api() -> i32` | The host API it was built against; must equal `API`, checked at load before anything runs |
+| `ft_api() -> i32` | The host API it was built against; must equal `API`, checked at load before anything of the module runs: a module with a start function is refused at load, so nothing runs before this |
 | `ft_alloc(len: i32) -> i32` | A place for the host's next frame of `len` bytes. Good until `ft_handle` is called; the plug-in owns it again then |
 | `ft_handle(ptr: i32, len: i32)` | Handle the frame the host wrote at `ptr` (the place `ft_alloc` gave) |
 
@@ -173,13 +209,16 @@ which the host crate's tests run themselves (section 6), so no `.wasm` is checke
 ## 6. The engine
 
 The plan named two candidates, `wasmi` (an interpreter) and `wasmtime` (a compiler, Cranelift, machine code at
-load). Both were put behind the same `Sandbox` trait in `ft-plugin-host`, each as a cargo feature, and the same
-example (`examples/measure.rs`, driven by `scripts/plugin-memory.ps1`) ran over both in a release build on
-2026-12-19: the engine made, the echo plug-in loaded and opened, a 16 MiB file handed over and hashed by the plug-in
-(FNV-1a, a few instructions a byte), the session dropped, the engine dropped. Private bytes and working set are the
-process's, read from outside at each stop; the baseline is the same example built with no engine. Both passed
-`cargo deny` under `deny.toml` as it stands, from crates.io. The numbers are the median of three runs; the runs
-agreed within a few hundred KB.
+load). For the comparison both were put behind the same `Sandbox` trait in `ft-plugin-host`, each as a cargo
+feature, and the same example (`examples/measure.rs`, driven by `scripts/plugin-memory.ps1`) ran over both in a
+release build on 2026-12-19: the engine made, the echo plug-in loaded and opened, a 16 MiB file handed over and
+hashed by the plug-in (FNV-1a, a few instructions a byte), the session dropped, the engine dropped. Private bytes and
+working set are the process's, read from outside at each stop; the baseline is the same example built with no
+engine. Both passed `cargo deny` under `deny.toml` as it stands, from crates.io. The numbers are the median of three
+runs; the runs agreed within a few hundred KB. The comparison was a one-off: the `wasmtime` module, the feature
+switch and the no-engine build were removed once the choice was made, so of the table below only the `wasmi` column
+can be run again with the script as it stands (section 7, "Measuring"); the other two columns are the record of that
+day's runs.
 
 | | No engine | `wasmi` 2.0.6 | `wasmtime` 51.0.2 (`runtime`, `cranelift`, `std`) |
 | --- | --- | --- | --- |
@@ -196,11 +235,11 @@ agreed within a few hundred KB.
 
 **`wasmi` is the engine.** On the three measures the plan asked for it wins each: a tenth of the size, about 2 MB
 less private memory with a plug-in open and 1 MB less at rest, and a load fifty times faster, which matters for a
-panel that is summoned by a keyword and dropped when it closes. What it gives up is speed inside the plug-in, two
-and a half times slower than machine code on a tight loop; for the plug-ins planned (a panel that lists, converts,
-hashes, talks to a service, and the first official one that compresses images) the work is a fraction of a second
-either way, and the fuel limit is per message and settable if a plug-in turns out to need more. Should a plug-in
-ever need Cranelift's speed, the trait is where it would go back in; the measurement says not now.
+panel that is summoned by a keyword and dropped when it closes. What it gives up is speed inside the plug-in: on the
+one workload measured, a byte-at-a-time hash over 16 and 64 MiB, two and a half times slower than machine code.
+That is the measured fact; how a real plug-in's work compares (an image codec is not a hash loop) is for that
+plug-in's pull request to measure, with the fuel limit per message and settable if it turns out to need more.
+Should a plug-in ever need Cranelift's speed, the trait is where it would go back in.
 
 The file's bytes are in the plug-in's memory once: the program's buffer is moved into the frame, the frame is written
 into the module's memory, and both host copies are dropped before the call returns, which is why the 16 MiB file
@@ -221,10 +260,10 @@ program carries out and takes the program's answers back as messages, so all of 
 
 | `Session` | |
 | --- | --- |
-| `open(engine, plugin, wasm, limits)` | Loads the module under the manifest, checks the exports and `ft_api`, sends `Open`; the actions are the first tree |
+| `open(engine, plugin, wasm, limits)` | Checks the manifest again (`Fault::Manifest`), loads the module under it, checks the exports and `ft_api`, sends `Open`; the actions are the first tree |
 | `input(text)`, `event(event)` | What the person typed after the keyword; a component used |
 | `drop_files(zone, files)` | Files dropped on a drop zone of the last tree: the zone's `accept` and `multiple` are applied here, the files taken are numbered, the paths kept in the session, and the `dropped` event sent with the numbers |
-| `file_read`, `written`, `http` | The program's answers, by request number; an answer to a request that is not open is ignored; a payload over the limit becomes `too_large` |
+| `file_read`, `written`, `http` | The program's answers, by request number; an answer to a request that is not open is ignored; a payload over the limit becomes `too_large`. `written` takes the path of the file as written (the session numbers it and tells the plug-in the number and the name) or the outcome that says why not |
 | `close()` | `Close` to the plug-in; the session is closed whatever it answers, and the program drops it, which drops the instance and its memory |
 | `tree()`, `picture(id)`, `file(id)`, `memory_bytes()` | What the drawing side needs |
 
@@ -233,23 +272,43 @@ program carries out and takes the program's answers back as messages, so all of 
 | `Ui(tree)` | Draws it |
 | `Read { request, file, path }` | Reads the file and answers `file_read` |
 | `Write { request, name, bytes, beside }` | Writes where the person agreed and answers `written` |
-| `Http { request, method, url, headers, body }` | Sends it through the system HTTP the update module uses and answers `http`; the address already passed the manifest's `net` |
+| `Http { request, method, url, target, headers, body }` | Sends it through the system HTTP the update module uses, to `target` (the address as `ft_plugin_core::url::parse` read it, its host already passed against the manifest's `net`), with automatic redirects off, and answers `http` |
 | `Picture(id)` | Decodes the bytes `picture(id)` holds and shows them where the tree says |
+| `Reveal { path }` | Opens the file manager on this file, one the plug-in wrote through `Write` |
 | `Notify { text, level }` | Shows the line |
 | `Close` | Closes the panel and drops the session |
 
 Inside the loop, a `read` without `files: read`, a `write` without `files: write` and an `http` to a host the
 manifest does not list are answered `refused` by the session itself, in the same call, before the actions are
-returned; a `read` of an unknown number is `missing`. A fault (`Fault`: a trap, a frame that cannot be read, a
-message that fails its check, a request number still open used again, more than 64 pictures) stops the session: the
-call returns the fault, every later call returns `Stopped`, and the program drops the session and the panel. No
-plug-in is restarted on its own; the person summons it again.
+returned; a `read` of an unknown number is `missing`. Each such answer is one more `ft_handle` call inside the same
+loop, so the loop is bounded in two ways: at most `replies_per_message` answers of the session's own per program
+call (a plug-in that meets each refusal with another request is stopped at the 65th, not fed for ever), and at most
+`bytes_per_message` bytes out of the plug-in per program call, summed over every `ft_handle` call the loop made.
+While the panel is closing (`close()`), only the plug-in's own `Close` is heard: a tree, a request or a picture sent
+then is dropped, not acted on. A fault (`Fault`: a trap, a frame that cannot be read, a message that fails its
+check, a request number still open used again, a `reveal` of a file the plug-in did not write, too many or too
+large pictures, too many replies, too many bytes) stops the session: the call returns the fault, every later call
+returns `Stopped`, and the program drops the session and the panel. No plug-in is restarted on its own; the person
+summons it again.
 
-**Limits** (`Limits`, settable by the program): memory 512 MB (a growth past it traps), fuel 4,000,000,000 per
-`ft_handle` call (about one unit per instruction: the `!spin` test runs out of 5,000,000 in about a second in the debug interpreter),
-64 frames per call, and a frame of at most the JSON limit and the payload limit of `wire`, which also bounds what
-the program hands the plug-in. The engine's memory limiter is wasmi's `StoreLimits` on the one memory, one table,
-one instance a module may have; fuel is set again before every call, so a message gets the whole allowance.
+**Limits** (`Limits`, settable by the program), each on something a plug-in could otherwise make the host spend
+without end:
+
+| | Default | Bounds |
+| --- | --- | --- |
+| `memory_bytes` | 512 MB | The module's linear memory; a growth past it traps |
+| `table_elements` | 10,000 | The module's function table; a `table.grow` past it traps (a table is not memory, and each element costs the host a pointer) |
+| `fuel_per_message` | 4,000,000,000 | One `ft_handle` call, about one unit per instruction (the `!spin` test runs out of 5,000,000 in about a second in the debug interpreter); set again before every call |
+| `frames_per_message` | 64 | Frames one `ft_handle` call may send |
+| `frame_bytes` | 4 B + 1 MiB + 256 MiB | One frame, either way |
+| `bytes_per_message` | 4 B + 1 MiB + 256 MiB | All frames of one `ft_handle` call together, checked on the length before a byte is copied out of the module; and all frames of one program call together, across the session's own answers |
+| `replies_per_message` | 64 | Answers of the session's own (`refused`, `missing`) in one program call |
+| `picture_bytes` | 32 MiB | Every picture the session keeps for the plug-in, together; 64 pictures at most |
+
+The engine's limiter is wasmi's `StoreLimits` on the one memory, one table and one instance a module may have, with
+`trap_on_grow_failure`; a start function is not allowed (`allow_start_fn(false)`), so the first code of the module
+to run is its `ft_api`. The frame limit also bounds what the program hands the plug-in (a file, a body): over it,
+the plug-in is told `too_large` instead.
 
 **Tests.** `ft-plugin-host`'s `tests/echo.rs` builds the echo plug-in for `wasm32-unknown-unknown` (into
 `target/plugins`, its own target directory, so the test's own cargo lock is not in the way) and runs it on every
@@ -260,14 +319,25 @@ refusals (no `files: read`, no `files: write`, a host not listed) answered by th
 granted under a manifest that allows them, with the write's `beside` path; a picture kept; a trap, a bad tree, a
 flood of frames, a repeated request each stopping the plug-in; a spin stopped by fuel and a growth stopped by the
 memory limit, both followed by `Stopped`; a module that is not WebAssembly and the empty module refused at load;
-a 4 MiB file handed over whole and `too_large` when the frame limit is lower. The echo plug-in's own logic and the
-guest glue have native tests too.
+a 4 MiB file handed over whole and `too_large` when the frame limit is lower. `tests/sandbox.rs` is the security
+review's findings as regression tests: the refusal loop stopped by the reply budget (with `files: read` missing,
+with a missing file, with an unlisted host, and while closing), the per-call byte budget over 64 pictures of 1 MiB
+from an 8 MiB plug-in and the same budget summed across a program call, the pictures' byte budget and count, the
+manifest checked again at `open`, only `Close` heard while closing, `reveal` of a written file and of anything else
+(and a written file's number not readable), and, with modules written byte by byte in the test (the echo plug-in
+cannot be these), a start function refused before it runs, a `table.grow` of forty million elements stopped by the
+table limit, the limit holding across calls, and a table declared past it refused at load. The checks of names,
+headers and addresses (device names, blocked extensions, blocked headers, the address forms of the review) are unit
+tests of `ft-plugin-core`. The echo plug-in's own logic and the guest glue
+have native tests too.
 
 **Measuring.** `cargo build --release -p ft-plugin-host --example measure`, then
-`scripts\plugin-memory.ps1 -Exe target
-elease\examples\measure.exe -Engine wasmi -MiB 16`: the script starts the
-example, which stops between phases, and reads its private bytes and working set at each; the engine's name is the
-feature's, and `--no-default-features` builds the example without an engine for the program size's baseline.
+`scripts/plugin-memory.ps1 -Exe target/release/examples/measure.exe -MiB 16`: the script starts the example, which
+stops between phases, and reads its private bytes and working set at each; this reproduces the `wasmi` column of
+section 6 (the `wasmtime` and no-engine columns were the one-off comparison of section 6 and cannot be run again from
+this tree). The program itself does not show a panel yet (PR 2), so the three points of the plan (no plug-in, the
+echo panel open, the panel closed) are the example's phases 0, 2 and 3 of a release build of the host; the same
+script will run against the program once PR 2 lands.
 
 ## 8. Set aside
 

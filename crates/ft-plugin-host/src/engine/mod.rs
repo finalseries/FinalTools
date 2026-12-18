@@ -7,16 +7,21 @@ use crate::Limits;
 
 mod wasmi_engine;
 
-/// The module's import: what `ft_send` collects and the limits it applies while the plug-in runs.
+/// The module's import: what `ft_send` collects and the limits it applies while the plug-in runs. Every check is
+/// made on the length alone, before a byte is copied out of the module.
 #[derive(Debug, Default)]
 pub(crate) struct Outbox {
     pub frames: Vec<Vec<u8>>,
+    /// Bytes of `frames` together.
+    pub bytes: usize,
     pub frames_per_message: usize,
     pub frame_bytes: usize,
+    pub bytes_per_message: usize,
 }
 
 impl Outbox {
-    /// `ft_send`'s check: one more frame of `len` bytes, or the reason the call must trap.
+    /// `ft_send`'s check: one more frame of `len` bytes, or the reason the call must trap. On `Ok` the frame is
+    /// counted; the caller copies it.
     pub fn accept(&mut self, len: usize) -> Result<(), &'static str> {
         if self.frames.len() >= self.frames_per_message {
             return Err("the plug-in sent more frames in one call than allowed");
@@ -24,16 +29,27 @@ impl Outbox {
         if len > self.frame_bytes {
             return Err("the plug-in sent a frame longer than allowed");
         }
+        if self.bytes.saturating_add(len) > self.bytes_per_message {
+            return Err("the plug-in sent more bytes in one call than allowed");
+        }
+        self.bytes += len;
         Ok(())
+    }
+
+    /// Everything sent so far, and the counters back to nothing.
+    pub fn take(&mut self) -> Vec<Vec<u8>> {
+        self.bytes = 0;
+        std::mem::take(&mut self.frames)
     }
 }
 
 /// Why a module could not be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
-    /// Not a valid WebAssembly module for this engine.
+    /// Not a valid WebAssembly module for this engine, or one with a start function (a plug-in has none: nothing of
+    /// it runs before `ft_api` is checked).
     Invalid(String),
-    /// An import other than `finaltools.ft_send`, or a start function that trapped.
+    /// An import other than `finaltools.ft_send`, or more of a memory or a table at the start than the limits allow.
     Link(String),
     /// An export missing or of the wrong type.
     Export(&'static str),
@@ -116,13 +132,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_outbox_counts_frames_and_bounds_their_length() {
-        let mut o = Outbox { frames: Vec::new(), frames_per_message: 2, frame_bytes: 10 };
+    fn the_outbox_counts_frames_and_bounds_their_length_and_their_sum() {
+        let mut o = Outbox { frames: Vec::new(), bytes: 0, frames_per_message: 3, frame_bytes: 10, bytes_per_message: 15 };
         assert_eq!(o.accept(10), Ok(()));
-        assert!(o.accept(11).is_err());
         o.frames.push(vec![0; 10]);
-        o.frames.push(vec![0; 10]);
-        assert!(o.accept(1).is_err(), "the third frame");
+        assert!(o.accept(11).is_err(), "longer than a frame may be");
+        assert!(o.accept(6).is_err(), "the sum would pass fifteen");
+        assert_eq!(o.accept(5), Ok(()));
+        o.frames.push(vec![0; 5]);
+        assert!(o.accept(1).is_err(), "nothing left for one more byte");
+        assert_eq!(o.accept(0), Ok(()), "an empty frame still fits");
+        o.frames.push(Vec::new());
+        assert!(o.accept(0).is_err(), "the fourth frame");
+        assert_eq!(o.take().len(), 3);
+        assert_eq!(o.bytes, 0);
+        assert_eq!(o.accept(10), Ok(()), "a new call, a new budget");
     }
 
     #[test]

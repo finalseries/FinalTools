@@ -33,14 +33,23 @@ impl Runtime {
         config.consume_fuel(true);
         // Eager: a call's fuel does not depend on which functions earlier calls translated.
         config.compilation_mode(CompilationMode::Eager);
+        // No start function: nothing of the module runs before its `ft_api` is checked.
+        config.allow_start_fn(false);
         Runtime { engine: Engine::new(&config) }
     }
 
     pub fn load(&self, wasm: &[u8], limits: &Limits) -> Result<Instance, LoadError> {
         let module = Module::new(&self.engine, wasm).map_err(|e| LoadError::Invalid(e.to_string()))?;
         let data = Data {
-            outbox: Outbox { frames: Vec::new(), frames_per_message: limits.frames_per_message, frame_bytes: limits.frame_bytes },
-            limits: StoreLimitsBuilder::new().memory_size(limits.memory_bytes).memories(1).tables(1).instances(1).trap_on_grow_failure(true).build(),
+            outbox: Outbox { frames: Vec::new(), bytes: 0, frames_per_message: limits.frames_per_message, frame_bytes: limits.frame_bytes, bytes_per_message: limits.bytes_per_message },
+            limits: StoreLimitsBuilder::new()
+                .memory_size(limits.memory_bytes)
+                .table_elements(limits.table_elements)
+                .memories(1)
+                .tables(1)
+                .instances(1)
+                .trap_on_grow_failure(true)
+                .build(),
         };
         let mut store = Store::new(&self.engine, data);
         store.limiter(|d| &mut d.limits);
@@ -72,7 +81,7 @@ fn trap(e: wasmi::Error) -> Trap {
     }
     match e.as_trap_code() {
         Some(TrapCode::OutOfFuel) => Trap::Fuel,
-        Some(TrapCode::MemoryOutOfBounds) | Some(TrapCode::GrowthOperationLimited) => Trap::Memory,
+        Some(TrapCode::MemoryOutOfBounds) | Some(TrapCode::GrowthOperationLimited) | Some(TrapCode::TableOutOfBounds) => Trap::Memory,
         _ => Trap::Other(e.to_string()),
     }
 }
@@ -85,13 +94,13 @@ impl Sandbox for Instance {
 
     fn handle(&mut self, frame: &[u8]) -> Result<Vec<Vec<u8>>, Trap> {
         self.store.set_fuel(self.fuel).map_err(trap)?;
-        self.store.data_mut().outbox.frames.clear();
+        self.store.data_mut().outbox.take();
         let len = i32::try_from(frame.len()).map_err(|_| Trap::Memory)?;
         let ptr = self.alloc.call(&mut self.store, len).map_err(trap)?;
         let (at, _) = span(ptr, len).ok_or(Trap::Memory)?;
         self.memory.write(&mut self.store, at, frame).map_err(|_| Trap::Memory)?;
         self.handle.call(&mut self.store, (ptr, len)).map_err(trap)?;
-        Ok(std::mem::take(&mut self.store.data_mut().outbox.frames))
+        Ok(self.store.data_mut().outbox.take())
     }
 
     fn memory_bytes(&self) -> usize {

@@ -8,6 +8,7 @@ publish = false
 description = "Windows adapters of the update: one HTTPS request through WinHTTP, SHA-256 and the signature check through CNG, and starting the installer."
 
 [dependencies]
+ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
 ft-update-core = { path = "../ft-update-core", version = "0.0.0" }
 serde_json = "1"
 

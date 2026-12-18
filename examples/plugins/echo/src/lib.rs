@@ -6,8 +6,11 @@
 //!
 //! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests of the sandbox:
 //! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!trap` panics, `!flood` sends a hundred
-//! trees, `!bad` sends a tree the host refuses, `!dup <n>` reads file 1 twice under request `n`, `!http <url>`,
-//! `!write <name>` (five bytes) and `!picture` make those requests. What came back is shown where the typed text is.
+//! trees, `!bad` sends a tree the host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`,
+//! `!http <url>`, `!write <name>` (five bytes), `!picture` and `!reveal <file>` make those requests,
+//! `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and `!greedy` makes the plug-in answer every
+//! message from then on with a read of file 1, `!greedy <url>` with a request for that address (the loop a host must
+//! bound). What came back is shown where the typed text is.
 
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RequestId, ToPlugin, WriteOutcome};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
@@ -22,6 +25,8 @@ pub struct Echo {
     grown: Vec<Vec<u8>>,
     /// Whether a `!picture` was sent, so the tree shows it.
     picture: bool,
+    /// `!greedy`: a read of file 1 (`Some("")`) or a request for this address with every message.
+    greedy: Option<String>,
 }
 
 struct Entry {
@@ -36,6 +41,13 @@ struct Entry {
 
 impl Plugin for Echo {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
+        if let Some(url) = self.greedy.clone().filter(|_| !matches!(message, ToPlugin::Close)) {
+            let request = self.request();
+            match url.as_str() {
+                "" => host.send(&FromPlugin::Read { request, file: FileId(1) }, &[]),
+                url => host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![] }, &[]),
+            }
+        }
         match message {
             ToPlugin::Open { .. } => {}
             ToPlugin::Input { text } => {
@@ -79,7 +91,7 @@ impl Plugin for Echo {
             }
             ToPlugin::Written { request, outcome } => {
                 self.typed = match outcome {
-                    WriteOutcome::Written { name } => format!("written #{}: {name}", request.0),
+                    WriteOutcome::Written { file, name } => format!("written #{}: {name} as file {}", request.0, file.0),
                     other => format!("written #{}: {other:?}", request.0),
                 };
             }
@@ -126,6 +138,10 @@ impl Echo {
                 host.send(&FromPlugin::Read { request, file: FileId(1) }, &[]);
                 host.send(&FromPlugin::Read { request, file: FileId(1) }, &[]);
             }
+            "read" => {
+                let request = self.request();
+                host.send(&FromPlugin::Read { request, file: FileId(arg.parse().unwrap_or(0)) }, &[]);
+            }
             "http" => {
                 let request = self.request();
                 host.send(&FromPlugin::Http { request, method: Method::Get, url: arg.to_string(), headers: vec![] }, &[]);
@@ -138,6 +154,16 @@ impl Echo {
                 host.send(&FromPlugin::Picture { picture: PictureId(1) }, &[1, 2, 3]);
                 self.picture = true;
             }
+            "pictures" => {
+                let (n, kib) = arg.split_once(' ').unwrap_or((arg, "1"));
+                let (n, kib): (u32, usize) = (n.parse().unwrap_or(1), kib.parse().unwrap_or(1));
+                let bytes = vec![0x42u8; kib << 10];
+                for i in 0..n {
+                    host.send(&FromPlugin::Picture { picture: PictureId(i) }, &bytes);
+                }
+            }
+            "reveal" => host.send(&FromPlugin::Reveal { file: FileId(arg.parse().unwrap_or(0)) }, &[]),
+            "greedy" => self.greedy = Some(arg.to_string()),
             _ => self.typed = format!("unknown command {verb:?}"),
         }
         true
@@ -274,6 +300,15 @@ mod tests {
         deliver(&mut echo, ToPlugin::Input { text: "!write out.txt".into() }, &[]);
         let out = sent();
         assert_eq!(out[0], (FromPlugin::Write { request: RequestId(1), name: "out.txt".into(), beside: None }, b"hello".to_vec()));
+        deliver(&mut echo, ToPlugin::Written { request: RequestId(1), outcome: WriteOutcome::Written { file: FileId(3), name: "out.txt".into() } }, &[]);
+        let out = sent();
+        assert_eq!(ui(&out).find("typed").unwrap().kind, Kind::Text { text: "written #1: out.txt as file 3".into(), style: TextStyle::Hint });
+        deliver(&mut echo, ToPlugin::Input { text: "!reveal 3".into() }, &[]);
+        assert_eq!(sent()[0].0, FromPlugin::Reveal { file: FileId(3) });
+        deliver(&mut echo, ToPlugin::Input { text: "!pictures 3 2".into() }, &[]);
+        let out = sent();
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[2], (FromPlugin::Picture { picture: PictureId(2) }, vec![0x42u8; 2048]));
         deliver(&mut echo, ToPlugin::Input { text: "!picture".into() }, &[]);
         let out = sent();
         assert_eq!(out[0], (FromPlugin::Picture { picture: PictureId(1) }, vec![1, 2, 3]));
@@ -285,5 +320,15 @@ mod tests {
         deliver(&mut echo, ToPlugin::Input { text: "!grow 1".into() }, &[]);
         let out = sent();
         assert_eq!(ui(&out).find("typed").unwrap().kind, Kind::Text { text: "grown to 1 MiB".into(), style: TextStyle::Hint });
+        deliver(&mut echo, ToPlugin::Input { text: "!greedy".into() }, &[]);
+        sent();
+        deliver(&mut echo, ToPlugin::File { request: RequestId(9), outcome: FileOutcome::Refused }, &[]);
+        let out = sent();
+        assert!(matches!(out[0].0, FromPlugin::Read { file: FileId(1), .. }), "{out:?}");
+        deliver(&mut echo, ToPlugin::Input { text: "!greedy https://x.example.com/".into() }, &[]);
+        sent();
+        deliver(&mut echo, ToPlugin::Http { request: RequestId(9), outcome: HttpOutcome::Refused }, &[]);
+        let out = sent();
+        assert!(matches!(&out[0].0, FromPlugin::Http { url, .. } if url == "https://x.example.com/"), "{out:?}");
     }
 }

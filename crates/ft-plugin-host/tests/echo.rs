@@ -136,14 +136,24 @@ fn permissions_the_manifest_does_not_grant_are_refused_by_the_session_itself() {
         s.drop_files("drop", vec![dropped("a.png", 3)]).unwrap();
         let actions = s.input("!write out.txt").unwrap();
         assert_eq!(actions[0], Action::Write { request: RequestId(1), name: "out.txt".into(), bytes: b"hello".to_vec(), beside: Some(PathBuf::from("C:/fake/a.png")) });
-        let actions = s.written(RequestId(1), WriteOutcome::Written { name: "out (2).txt".into() }).unwrap();
-        assert_eq!(typed(&actions), "written #1: out (2).txt");
+        let actions = s.written(RequestId(1), Ok(PathBuf::from("C:/fake/out (2).txt"))).unwrap();
+        assert_eq!(typed(&actions), "written #1: out (2).txt as file 2");
+        assert!(s.file(FileId(2)).is_none(), "a written file is not a dropped one");
+        let actions = s.input("!reveal 2").unwrap();
+        assert_eq!(actions[0], Action::Reveal { path: PathBuf::from("C:/fake/out (2).txt") });
         let actions = s.input("!http https://api.example.com/x").unwrap();
-        assert_eq!(actions[0], Action::Http { request: RequestId(2), method: Method::Get, url: "https://api.example.com/x".into(), headers: vec![], body: vec![] });
+        let target = ft_plugin_core::url::parse("https://api.example.com/x").unwrap();
+        assert_eq!(actions[0], Action::Http { request: RequestId(2), method: Method::Get, url: "https://api.example.com/x".into(), target, headers: vec![], body: vec![] });
         let actions = s.http(RequestId(2), HttpOutcome::Response { status: 200, headers: vec![] }, vec![0; 10]).unwrap();
         assert_eq!(typed(&actions), "http #2: 200, 10 bytes");
         let actions = s.input("!http https://other.example.com/x").unwrap();
         assert_eq!(typed(&actions), "http #3: Refused");
+        let actions = s.written(RequestId(1), Ok(PathBuf::from("C:/fake/late.txt"))).unwrap();
+        assert!(actions.is_empty(), "an answered request is not open");
+        let actions = s.input("!write out.txt").unwrap();
+        assert!(matches!(actions[0], Action::Write { request: RequestId(4), .. }));
+        let actions = s.written(RequestId(4), Err(WriteOutcome::Declined)).unwrap();
+        assert_eq!(typed(&actions), "written #4: Declined");
         let actions = s.input("!http http://api.example.com/x");
         assert!(matches!(actions, Err(Fault::Message(ft_plugin_core::protocol::Fault::Url))), "a non-https address is a fault, not a refusal: {actions:?}");
     }
