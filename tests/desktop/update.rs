@@ -3,6 +3,9 @@
 //! The manifests are signed with a key pair made in the test, never the owner's. Nothing here reaches the internet,
 //! starts an installer (a test build records what it would start in `desk-handed.txt`) or opens a browser (the
 //! address is recorded in the state). Each test runs its own data folder and holds the driven desktop (`Desk`).
+//! Unlike the rest of the suite, these tests work the GPUI input window by hand: `open_page` summons it by its
+//! hotkey, types the pinyin of 设置 and presses Enter, then drives the management centre through `WM_TEST_FORM` and
+//! `WM_TEST_SETTINGS` and reads its state lines.
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};

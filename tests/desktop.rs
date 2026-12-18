@@ -1,12 +1,15 @@
-//! Desktop tests that drive the real binary and need no window of ours shown: a second start that cannot hand
-//! over, the hotkey registered before the window can be found, a taken hotkey, the segment heap, a command hotkey
-//! with the input window hidden (`command_hotkeys`), the brand icon (`desktop/brand.rs`) and the update
-//! (`desktop/update.rs`). The tests of the old Win32 input, settings and clipboard history windows, and of the small
-//! tools, the tray and the backup through the old input window, went with those windows: all three are drawn by
-//! `ft-ui` now (GPUI), and no keyboard-and-mouse automation of the new windows has been built. The suite runs with
-//! `cargo test --features desktop-tests --test desktop -- --test-threads=1`. Each test uses a temporary data folder,
-//! injected source folders, the hotkey Ctrl+Alt+Shift+F9 and an editor probe, and puts the foreground window and
-//! the pointer back. Input goes only to windows of processes the test started; see the kit.
+//! Desktop tests that drive the real binary without working a window of ours by hand: a second start that cannot
+//! hand over, the hotkey registered before the window can be found, a taken hotkey, the segment heap, a command
+//! hotkey with the input window hidden (`command_hotkeys`), a hand edit of `preferences.json` while running
+//! (`preferences`), K-427's refused backups through the test command (`backup`), two checks of the notice capture
+//! with no window (`notice`), and the brand icon (`desktop/brand.rs`). The update (`desktop/update.rs`) is the one
+//! exception: it summons the GPUI input window by its hotkey, types the pinyin of 设置 and presses Enter, then drives
+//! the management centre through its test commands. The tests that typed into, clicked and read the old Win32
+//! input, settings and clipboard history windows, the small tools and the tray went with those windows: all three
+//! are drawn by `ft-ui` now (GPUI), and no further keyboard-and-mouse automation of the new windows has been built.
+//! The suite runs with `cargo test --features desktop-tests --test desktop -- --test-threads=1`. Each test uses a
+//! temporary data folder, injected source folders, the hotkey Ctrl+Alt+Shift+F9 and an editor probe, and puts the
+//! foreground window and the pointer back. Input goes only to windows of processes the test started; see the kit.
 
 #[path = "desktop/kit.rs"]
 mod kit;
@@ -210,6 +213,207 @@ mod command_hotkeys {
         assert_eq!(count(&after, "shows"), count(&before, "shows"), "K-409: the input window was never shown");
         assert!(!l.shown(), "K-409: the input window stays hidden");
         assert_eq!(need(&after, "confirm_only"), "0");
+        l.quit();
+    }
+}
+
+/// 04-preferences, the settings files: what needs no window of ours shown.
+mod preferences {
+    use super::*;
+    use ft_prefs_core::groups::{decode, Group, Value};
+
+    const DARK: &str = r#"{"v":1,"data":{"theme":"dark"}}"#;
+
+    fn name(g: Group) -> &'static str {
+        match g {
+            Group::Launcher => "launcher",
+            Group::Clipboard => "clipboard",
+            Group::Actions => "actions",
+            Group::Preferences => "preferences",
+        }
+    }
+
+    /// What group `g` runs, from its `settings` line.
+    fn runs(s: &kit::State, g: Group) -> Value {
+        let line = s.settings.get(name(g)).unwrap_or_else(|| panic!("no settings line for {}", name(g)));
+        decode(g, line).unwrap_or_else(|e| panic!("the {} line does not decode: {e:?}", name(g)))
+    }
+
+    fn write(setup: &Setup, file: &str, text: &str) {
+        std::fs::write(setup.data.join(file), text).unwrap();
+    }
+
+    /// A hand edit of `preferences.json` applies while the launcher runs; a broken edit is named in the log and the
+    /// last good value stays.
+    #[test]
+    fn preferences_json_applies_while_running() {
+        let _one = serial();
+        let setup = Setup::new("prefs-live");
+        let l = setup.start();
+        assert_eq!(runs(&l.state(), Group::Preferences), Value::default_for(Group::Preferences));
+        write(&setup, "preferences.json", DARK);
+        let dark = decode(Group::Preferences, DARK).unwrap();
+        l.wait("the hand edit applies", |s| s.settings.get("preferences").and_then(|t| decode(Group::Preferences, t).ok()) == Some(dark.clone()));
+        write(&setup, "preferences.json", "{ broken");
+        assert!(
+            wait_until(WAIT, || l.log_text().contains("preferences file changed but could not be used")),
+            "the log names the broken edit"
+        );
+        assert_eq!(runs(&l.state(), Group::Preferences), dark, "the last good value stays");
+        l.quit();
+    }
+}
+
+/// The checks the capture of the notice window used, with no window: whether a capture holds more than its frame,
+/// and where the covering check looks.
+mod notice {
+    use ft_launcher_win::windows::Win32::Foundation::{POINT, RECT};
+
+    /// Points of a window's rectangle, in screen coordinates: three across, on its top edge, a quarter down, its
+    /// middle and its bottom row.
+    fn probe_points(r: RECT) -> Vec<POINT> {
+        let xs = [r.left, (r.left + r.right) / 2, r.right - 1];
+        let ys = [r.top, r.top + (r.bottom - r.top) / 4, (r.top + r.bottom) / 2, r.bottom - 1];
+        ys.iter().flat_map(|&y| xs.iter().map(move |&x| POINT { x, y })).collect()
+    }
+
+    /// Whether the area `inner` of a capture `width` pixels wide, 32 bits a pixel, holds more than one colour.
+    fn painted(pixels: &[u8], width: i32, inner: RECT) -> bool {
+        let at = |x: i32, y: i32| {
+            let i = ((y * width + x) * 4) as usize;
+            &pixels[i..i + 3]
+        };
+        let first = at(inner.left, inner.top);
+        (inner.top..inner.bottom).any(|y| (inner.left..inner.right).any(|x| at(x, y) != first))
+    }
+
+    /// Codex 5, with no window: a blank notice inside a frame of another colour is not painted; one text pixel is.
+    #[test]
+    fn the_painted_check_needs_more_than_the_frame() {
+        let (w, h) = (40, 20);
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let frame = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+                pixels.extend_from_slice(if frame { &[0, 0, 0, 0] } else { &[255, 255, 255, 0] });
+            }
+        }
+        let inner = RECT { left: 3, top: 3, right: w - 3, bottom: h - 3 };
+        assert!(!painted(&pixels, w, inner), "a blank client area inside a frame");
+        assert!(painted(&pixels, w, RECT { left: 0, top: 0, right: w, bottom: h }), "the old check, over the frame, passed it");
+        let i = ((10 * w + 10) * 4) as usize;
+        pixels[i..i + 3].copy_from_slice(&[0, 0, 0]);
+        assert!(painted(&pixels, w, inner), "one text pixel");
+    }
+
+    /// With no window: the points the covering check looks at lie inside the rectangle, and its top edge is among them.
+    #[test]
+    fn the_covering_check_looks_at_the_top_edge() {
+        let r = RECT { left: 100, top: 50, right: 820, bottom: 632 };
+        let points = probe_points(r);
+        assert_eq!(points.len(), 12);
+        assert!(points.iter().all(|p| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom), "inside: {points:?}");
+        assert_eq!(points.iter().filter(|p| p.y == r.top).count(), 3, "three on the top edge: {points:?}");
+        assert!(points.iter().any(|p| p.y == r.bottom - 1), "the bottom row: {points:?}");
+    }
+}
+
+/// 04-preferences' PR 10: the backup through the test command `WM_TEST_BACKUP` (the plan's section 9: the backup's
+/// path comes from a file in the data folder, and the confirm step answers at once). No window of ours is shown.
+mod backup {
+    use super::*;
+    use ft_launcher_core::catalog::EntryKey;
+    use ft_launcher_core::persist::{encode_user_data, USER_DATA_FILE};
+    use ft_launcher_core::user::UserData;
+    use ft_launcher_win::app::WM_TEST_BACKUP;
+    use ft_prefs_core::groups::{decode, Group, Value};
+    use ft_prefs_core::startup::{encode_fake, RawEntry};
+
+    const ACTIONS: &str = r#"{"v":1,"data":{"bring_in_seconds":0,"disabled":["lock"],"engines":[{"name":"Example","template":"https://example.com/s?q={q}","enabled":true}]}}"#;
+    const FAKE: &str = "startup-entry.json";
+
+    fn name(g: Group) -> &'static str {
+        match g {
+            Group::Launcher => "launcher",
+            Group::Clipboard => "clipboard",
+            Group::Actions => "actions",
+            Group::Preferences => "preferences",
+        }
+    }
+
+    fn runs(s: &kit::State, g: Group) -> Value {
+        let line = s.settings.get(name(g)).unwrap_or_else(|| panic!("no settings line for {}", name(g)));
+        decode(g, line).unwrap_or_else(|e| panic!("the {} line does not decode: {e:?}", name(g)))
+    }
+
+    /// Runs `WM_TEST_BACKUP` with `wp`; the answer and the result line (`ok`, `refused` or `cancelled`, then the
+    /// notice). The question the confirm step was asked is left out.
+    fn backup(l: &Launcher, setup: &Setup, wp: usize) -> (isize, String) {
+        let _ = std::fs::remove_file(setup.data.join("backup-result.txt"));
+        let code = l.command(WM_TEST_BACKUP, wp);
+        let line = std::fs::read_to_string(setup.data.join("backup-result.txt")).unwrap_or_default();
+        let mut parts = line.splitn(3, '\t');
+        (code, format!("{}\t{}", parts.next().unwrap_or_default(), parts.next().unwrap_or_default()))
+    }
+
+    fn use_path(setup: &Setup, path: &std::path::Path) {
+        std::fs::write(setup.data.join("backup-path.txt"), path.to_string_lossy().as_bytes()).unwrap();
+    }
+
+    /// The settings files and the user data, byte for byte.
+    fn snapshot(setup: &Setup) -> Vec<(String, Option<Vec<u8>>)> {
+        Group::ALL.iter().map(|g| g.file()).chain([USER_DATA_FILE, FAKE]).map(|f| (f.to_string(), std::fs::read(setup.data.join(f)).ok())).collect()
+    }
+
+    fn user_data() -> UserData {
+        let mut u = UserData::default();
+        u.add_user_item(r"C:\FT-Test\Tool.exe", false);
+        let key = EntryKey::for_user_item(r"C:\FT-Test\Tool.exe");
+        u.set_aliases(&key, vec!["zb".to_string()]);
+        u.pin(&key);
+        u.record_open(Some("secret-示例"), &key);
+        u
+    }
+
+    /// A launcher on settings away from their defaults in every group, user data and a startup entry.
+    fn started(name: &str) -> (Setup, Launcher) {
+        let mut setup = Setup::new(name);
+        setup.settings.pinned_limit = 7;
+        setup.write_settings();
+        std::fs::write(setup.data.join("preferences.json"), r#"{"v":1,"data":{"theme":"dark","no_summon":["Game.exe"],"command_hotkeys":[{"hotkey":{"ctrl":true,"alt":true,"shift":true,"win":false,"virtual_key":127},"target":"action|lock"}]}}"#).unwrap();
+        std::fs::write(setup.data.join("actions.json"), ACTIONS).unwrap();
+        std::fs::write(setup.data.join(USER_DATA_FILE), encode_user_data(&user_data())).unwrap();
+        std::fs::write(setup.data.join(FAKE), encode_fake(&RawEntry { command: Some(r#""C:\FT\finaltools.exe" --autostart"#.to_string()), approved: None })).unwrap();
+        let l = setup.start_as_written();
+        (setup, l)
+    }
+
+    /// K-427: a backup cut short, and one whose engine has no {q}: nothing changes, with the reason; the second names
+    /// the engine.
+    #[test]
+    fn k427_a_cut_backup_and_a_bad_engine_change_nothing() {
+        let _one = serial();
+        let (setup, l) = started("k427");
+        let out = setup.root.0.join("whole.json");
+        use_path(&setup, &out);
+        assert_eq!(backup(&l, &setup, 1).0, 1, "export");
+        let whole = std::fs::read_to_string(&out).unwrap();
+        let before = snapshot(&setup);
+        let state_before: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        let cut = setup.root.0.join("cut.json");
+        std::fs::write(&cut, &whole.as_bytes()[..whole.len() / 2]).unwrap();
+        use_path(&setup, &cut);
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (2, "refused\t无法导入：文件内容不完整或不是 JSON 文本。什么都没有改变。"));
+        assert_eq!(whole.matches("https://example.com/s?q={q}").count(), 1);
+        let bad = setup.root.0.join("bad.json");
+        std::fs::write(&bad, whole.replace("https://example.com/s?q={q}", "https://example.com/")).unwrap();
+        use_path(&setup, &bad);
+        let (code, result) = backup(&l, &setup, 2);
+        assert_eq!((code, result.as_str()), (2, "refused\t无法导入：第 1 个搜索引擎「Example」的地址模板不含 {q}。什么都没有改变。"));
+        assert_eq!(snapshot(&setup), before, "K-427: no file changed");
+        let state_after: Vec<Value> = Group::ALL.iter().map(|g| runs(&l.state(), *g)).collect();
+        assert_eq!(state_after, state_before, "K-427: nothing in effect changed");
         l.quit();
     }
 }

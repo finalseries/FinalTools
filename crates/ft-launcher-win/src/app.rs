@@ -131,6 +131,12 @@ pub const WM_TEST_WRITE_FAULT: u32 = WM_APP + 0x33;
 /// UTF-8. Posted: a confirm may open. Returns 1 if the centre shows, else 0.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_FORM: u32 = WM_APP + 0x3C;
+/// Test builds only (04's PR 10, plan 9): wParam 1 exports, 2 imports, 3 restores defaults, each confirmed at once,
+/// with the backup's path read from `backup-path.txt` in the data folder (`backup.json` there when absent). The
+/// result goes to `backup-result.txt`: `ok` or `refused`, a tab, the notice. Returns 1 done, 2 refused, 0 unknown.
+/// K-427's desktop test drives the import through it, with no window shown.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_BACKUP: u32 = WM_APP + 0x50;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
 const HOTKEY_LINK: &str = "点击此提示，打开设置";
 const NOTICE_CLASS: &str = "FinalTools.Notice";
@@ -986,10 +992,6 @@ fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System) -> settings
     }
 }
 
-/// Test builds only (R18): one more appearance save request accepted.
-fn appearance_saved() {
-}
-
 /// The hub of the 外观 page: one edit, applied against the values the page showed under the store's generation
 /// (as [`general_apply`]), then the palette everywhere before it returns (K-402). R13: stale compares the stored
 /// theme and accent only ([`settings::AppearanceNow::stored`]); after each stale drain it compares again against
@@ -1033,7 +1035,6 @@ fn appearance_apply(edit: settings::AppearanceEdit, base: settings::appearance::
         match saved {
             Ok(p) => {
                 with(|a| a.prefs = p);
-                appearance_saved();
                 // K-402: every window of the program in the new palette before the page shows the answer.
                 refresh_palette();
                 return AppearanceDone::Applied(appearance_current().unwrap_or(now));
@@ -2035,6 +2036,47 @@ fn command_name(key: &ft_launcher_core::catalog::EntryKey) -> String {
         return n.row().display.to_string();
     }
     with(|a| a.session.entries().get(key).map(|i| i.entry.name.display.to_string())).flatten().unwrap_or_else(|| key.as_str().to_string())
+}
+
+/// Test builds only: [`WM_TEST_BACKUP`]. The low byte is the flow (1 export, 2 import, 3 restore); bit 8 answers the
+/// confirm step with 取消 instead of the confirming button; 5 answers that another flow is open and nothing was done
+/// (L4). An import changes the current directory to the backup's folder first, as the system's Open dialog may
+/// (finding 6).
+#[cfg(feature = "desktop-tests")]
+fn test_backup(wp: usize) -> isize {
+    // L4: another flow open, nothing at all; no result file is written.
+    let Some(_open) = FlowOpen::begin() else { return 5 };
+    let Some(dir) = with(|a| a.store.dir().to_path_buf()) else { return 0 };
+    let path = std::fs::read_to_string(dir.join(crate::backup_dialogs::PATH_FILE)).map(|p| std::path::PathBuf::from(p.trim())).unwrap_or_else(|_| dir.join("backup.json"));
+    let answer = wp & 0x100 == 0;
+    let asked = std::cell::RefCell::new(String::new());
+    let confirm = |q: &str| {
+        *asked.borrow_mut() = q.to_string();
+        answer
+    };
+    let r = match earlier_record(matches!(wp & 0xFF, 2 | 3)) {
+        Err(t) => with_notices_held(|| Err(t)),
+        Ok(()) => match wp & 0xFF {
+            1 => with_notices_held(|| export_backup(&path, confirm)),
+            2 => {
+                // The change must happen for the test to say anything: one that fails is answered as such.
+                if path.parent().is_none_or(|folder| std::env::set_current_dir(folder).is_err()) {
+                    let _ = std::fs::write(dir.join("backup-result.txt"), "no-directory-change		");
+                    return 4;
+                }
+                with_notices_held(|| import_backup(&path, confirm))
+            }
+            3 => with_notices_held(|| restore_defaults(confirm)),
+            _ => return 0,
+        },
+    };
+    let (code, word, text) = match &r {
+        Ok(t) => (1, "ok", t.as_str()),
+        Err(t) if t.is_empty() => (3, "cancelled", ""),
+        Err(t) => (2, "refused", t.as_str()),
+    };
+    let _ = std::fs::write(dir.join("backup-result.txt"), format!("{word}	{text}	{}", asked.borrow()));
+    code
 }
 
 /// The session takes the command data of an import, keeping recents and usage history (D3); then the user items'
@@ -5588,6 +5630,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let done = settings::test_act(id, action, row, &text);
             write_test_state();
             Some(LRESULT(isize::from(done)))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_BACKUP => {
+            let done = test_backup(wp.0);
+            write_test_state();
+            Some(LRESULT(done))
         }
         #[cfg(feature = "desktop-tests")]
         WM_TEST_WRITE_FAULT => {

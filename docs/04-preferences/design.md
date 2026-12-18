@@ -1201,5 +1201,5 @@ overwritten.
 The owner's final order (2026-12-17), in `PageId::ALL`: 常规, 输入窗, 外观, 快捷键, 免打扰, 剪贴板历史, 动作, 指令, 数据,
 关于. The window opens on the first page it lists and lists a page only when the app installed its hooks
 (`pages_shown`), keeping this order; the test command for a page (`WM_TEST_SETTINGS` 6) takes its row in that list. In the management
-centre the same ten pages are reached through the rail: 指令 holds 指令, 剪贴板历史 holds 剪贴板历史, 设置 holds the
-rest in this order, and the avatar opens 关于.
+centre the same ten pages are reached through the rail (`centre/page.rs`): 指令 holds 指令 and 动作, 剪贴板历史 holds
+剪贴板历史, 设置 holds the other seven in this order (数据 second to last, 关于 last), and the avatar opens 关于.

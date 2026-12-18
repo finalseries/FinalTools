@@ -543,12 +543,15 @@ as it is.
   existence checks, bursts of changes, an unwatched source while shown) and the storage, log, icon cache,
   single-instance name, monitor fallback and launch mailbox through their failure paths.
 - **Desktop** (`tests/desktop.rs`, feature `desktop-tests`, run one at a time, under the desktop lock). What is
-  left of the suite needs no window of ours shown: a second start that cannot hand over, the hotkey registered before
-  the window can be found, a taken hotkey (S-09), the segment heap, 04's K-409, the brand icon and the update. The
-  real binary runs on a temporary data folder with injected source folders (`--start-menu-user` and the like,
-  packaged apps off), the hotkey Ctrl+Alt+Shift+F9 and a state file it writes on request; `src/bin/ft-probe.rs`
-  stands in for the text editor on the desk. The tests that typed into, clicked and read the old Win32 input window
-  went with it; no keyboard-and-mouse automation of the GPUI window has been built (set aside). The input's
+  left of the suite works no window of ours by hand, with one exception: a second start that cannot hand over, the
+  hotkey registered before the window can be found, a taken hotkey (S-09), the segment heap, 04's K-409, the hand
+  edit of `preferences.json` while running, 04's K-427 through `WM_TEST_BACKUP`, two checks of the notice capture
+  with no window, the brand icon, and the update, whose tests summon the GPUI input window by its hotkey, type the
+  pinyin of 设置 and press Enter before driving the management centre through its test commands. The real binary
+  runs on a temporary data folder with injected source folders (`--start-menu-user` and the like, packaged apps off),
+  the hotkey Ctrl+Alt+Shift+F9 and a state file it writes on request; `src/bin/ft-probe.rs` stands in for the text
+  editor on the desk. The tests that typed into, clicked and read the old Win32 input window went with it; beyond
+  the update tests' summon, no keyboard-and-mouse automation of the GPUI windows has been built (set aside). The input's
   behaviour is covered by the core tests and by `ft-ui`'s headless tests on GPUI's `TestAppContext` (typing gives
   results, the arrow keys, Enter opens the selected entry, Esc clears then hides, a press lands on the row drawn
   under it), with 01's real session as the host.

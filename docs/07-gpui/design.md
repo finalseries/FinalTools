@@ -73,16 +73,20 @@ manifest asks for Common Controls v6 (`TaskDialogIndirect`, which GPUI imports) 
   counting allocator, `WM_MEMPROBE`, `WM_RENDERER_RELEASE` and `RELEASE_NO_RENDERER`, which 04's K-431 used). The
   old settings window (`settings/`) and the old windows' painting, child controls and hit-testing in `app.rs` went
   with the three earlier pull requests.
-- The desktop tests that drove the old windows and the harness around them: the small tools, the preferences and the
-  backup modules of `tests/desktop.rs` (they summoned the old input window), `tests/perf.rs` (the phase 4 and 02
-  measurements), the probe's swatch, raw, rich-edit, full-screen and rival modes, and about 1,600 lines of helpers in
-  `tests/desktop/kit.rs`. The test-only messages whose only callers were those tests (`WM_TEST_TRAY`, `_HOLD`,
-  `_FRONT`, `_LOOK`, `_RECORD`, `_QUIET`, `_BACKUP`, `_PICK`) and the hooks behind them.
+- The desktop tests that drove the old windows and the harness around them: in `tests/desktop.rs` the small tools
+  module and every test of the preferences and backup modules that summoned the old input window (what those two
+  modules check through files and a test command alone stays: the hand edit of `preferences.json` while running,
+  and K-427 through `WM_TEST_BACKUP`), `tests/perf.rs` (the phase 4 and 02 measurements), the probe's swatch, raw,
+  rich-edit, full-screen and rival modes, and about 1,600 lines of helpers in `tests/desktop/kit.rs`. The test-only
+  messages whose only callers were those tests (`WM_TEST_TRAY`, `_HOLD`, `_FRONT`, `_LOOK`, `_RECORD`, `_QUIET`,
+  `_PICK`) and the hooks behind them; `WM_TEST_BACKUP` and its hook stay for K-427.
 - `windows` features no longer named by any code: `Win32_Security`, `Win32_System_Com_StructuredStorage`,
   `Win32_System_IO`, `Win32_System_ProcessStatus` and `Win32_System_Variant` of `ft-launcher-win`, the three the
   probe needed under `desktop-tests` (`Win32_System_Ole`, `Win32_System_Memory`,
-  `Win32_System_Diagnostics_ToolHelp`), `Win32_Security` of `ft-actions-win` and `ft-clip-win`, `Win32_Foundation`
-  of `ft-update-win`. The Direct2D, DirectWrite and the four drawing features went with the earlier pull requests.
+  `Win32_System_Diagnostics_ToolHelp`), `Win32_Security` of `ft-clip-win`, `Win32_Foundation` of `ft-update-win`.
+  `ft-actions-win` keeps `Win32_Security`: its `CreateProcessW` needs it when the crate is built on its own, and
+  the workspace build had hidden that behind the root crate's features. The Direct2D, DirectWrite and the four
+  drawing features went with the earlier pull requests.
 
 ## 5. Tests now
 
@@ -92,12 +96,16 @@ manifest asks for Common Controls v6 (`TaskDialogIndirect`, which GPUI imports) 
   drawn under it; the centre switches pages; the history window's keys and a DPI change.
 - `ft-launcher-win`: `tests/headless.rs`, `tests/failures.rs`, `tests/store.rs` and the unit tests (the centre's
   hooks, the hosts' row arithmetic), none of which shows a window.
-- `tests/desktop.rs` (feature `desktop-tests`, one at a time, under the desktop lock): what needs no window of ours
-  shown: a second start that cannot hand over, the hotkey registered before the window can be found, a taken hotkey,
-  the segment heap, K-409 (a command hotkey with the input window hidden), the brand icon (`desktop/brand.rs`) and
-  the update (`desktop/update.rs`, u01 to u06, ported to the centre's state lines). The kit still drives the desk
-  through the editor probe (`ft-probe editor`), checks the foreground before every injected key and keeps the
-  timeline of a person's input.
+- `tests/desktop.rs` (feature `desktop-tests`, one at a time, under the desktop lock): a second start that cannot
+  hand over, the hotkey registered before the window can be found, a taken hotkey, the segment heap, K-409 (a
+  command hotkey with the input window hidden), the hand edit of `preferences.json` while running, K-427 (a cut
+  backup and one with a bad engine refused through `WM_TEST_BACKUP`, nothing changed), two checks of the notice
+  capture with no window, the brand icon (`desktop/brand.rs`) and the update (`desktop/update.rs`, u01 to u06). None
+  of these works a window of ours by hand except the update tests: their `open_page` summons the GPUI input window by
+  its hotkey, types the pinyin of 设置, presses Enter, and then drives the management centre's controls through
+  `WM_TEST_FORM` and reads its state lines; the kit finds the input window as the shown `Zed::Window` with an empty
+  title. The kit still drives the desk through the editor probe (`ft-probe editor`), checks the foreground before
+  every injected key and keeps the timeline of a person's input.
 - The gate before a pull request: `cargo clippy --workspace --all-targets --all-features -- -D warnings` on stable
   and on 1.100.0, the tests above, `cargo deny check`, `cargo build --release`, and a walk through the release
   build by hand: summon, search, open an application, the clipboard history (summon, search, Esc), the tray menu,
@@ -107,9 +115,10 @@ manifest asks for Common Controls v6 (`TaskDialogIndirect`, which GPUI imports) 
 
 Costly and not needed for daily use; none is a known breakage of the program.
 
-- Keyboard-and-mouse desktop automation of the new windows, and with it the old desktop tests that are not rebuilt:
-  the small tools, the tray through the icon, the backup flows, the preferences' notices, K-412 (full screen hands
-  the summon to the program) and K-416 (the tray summons over a listed program).
+- Keyboard-and-mouse desktop automation of the new windows beyond what the update tests do (a summon, a typed
+  search, Enter), and with it the old desktop tests that are not rebuilt: the small tools, the tray through the icon,
+  the backup flows through the dialogs, the preferences' notices, K-412 (full screen hands the summon to the program)
+  and K-416 (the tray summons over a listed program).
 - The measurements: the memory baseline, PERF-01 to PERF-08, PERF-201 to PERF-208, and their harness.
 - Undo (Ctrl+Z) in the input field: the old edit control had it, `ft-ui::text_field` does not.
 - REQ-270: a row of the history shows the matched piece cut at the row's width; a match far into a short text can

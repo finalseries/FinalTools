@@ -905,7 +905,7 @@ impl Drop for Desk {
 /// Where one launcher keeps its data and finds its sources.
 pub struct Setup {
     /// The temporary folder, deleted with the setup.
-    _root: Temp,
+    pub root: Temp,
     pub data: PathBuf,
     pub start_menu: PathBuf,
     pub desktop: PathBuf,
@@ -944,7 +944,7 @@ impl Setup {
         let settings = Settings { hotkey: HOTKEY, ..Settings::default() };
         let gate = root.0.join("gate");
         Setup {
-            _root: root,
+            root,
             data,
             start_menu,
             desktop,
@@ -1027,6 +1027,18 @@ impl Setup {
     /// Starts a launcher and waits until its window exists, without waiting for its sources.
     pub fn launch(&self) -> Launcher {
         self.write_settings();
+        self.spawn()
+    }
+
+    /// [`Setup::start`] on the files as the test left them in the data folder: nothing is written first.
+    pub fn start_as_written(&self) -> Launcher {
+        let l = self.spawn();
+        l.wait("the catalog scanned", |s| s.all_scanned);
+        l
+    }
+
+    /// The launcher started on the data folder as it is, found by its message window.
+    fn spawn(&self) -> Launcher {
         let _ = std::fs::remove_file(self.state_file());
         let child = ChildGuard::spawn(&mut self.command());
         let mut l = Launcher { child: Some(child), state: self.state_file(), hwnd: HWND::default(), log: self.data.join("launcher.log") };
@@ -1416,6 +1428,10 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// The launcher's log as written so far.
+    pub fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
 
     /// The reported view; `None` when it cannot be read (yet).
     pub fn try_state(&self) -> Option<State> {
