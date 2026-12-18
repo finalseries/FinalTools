@@ -652,6 +652,20 @@ mod tests {
         .unwrap();
     }
 
+    /// A summon held before the windows exist stays held while either is missing: handled then, it would be held
+    /// again, as a new message with another time and pointer.
+    #[test]
+    fn a_held_summon_waits_for_both_windows() {
+        std::thread::spawn(|| {
+            assert!(!is_ready() && !hgui::is_ready(), "a thread that made no window");
+            hold_summon(WM_HOTKEY, WPARAM(1), LPARAM(0));
+            replay_held();
+            assert_eq!(HELD.with(|h| h.borrow().len()), 1);
+        })
+        .join()
+        .unwrap();
+    }
+
     /// A click is a press and a release on the same line: a drag out of the input box, or from one line to another,
     /// clicks nothing.
     #[test]
