@@ -163,7 +163,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(folder.join(manifest::FILE).is_file() && folder.join("shell.wasm").is_file() && folder.join("LICENSE").is_file(), "the files under plugins/shell");
     assert!(!install::folder(&setup.data).join(install::STAGING).join("shell-").exists());
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.plugins.contains_key("shell"))), "plugins.json has the plug-in");
-    query(&l, &setup, "the row marked installed", |m| m.values().any(|v| v == text::INSTALLED_MARK) || says(m, &text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 })));
+    query(&l, &setup, "the row marked installed", |m| m.values().any(|v| v == text::INSTALLED_MARK) || says(m, text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 })));
 
     // 已安装: the row; 停用 then 启用; the keywords.
     show_page(&l, &setup, text::INSTALLED);

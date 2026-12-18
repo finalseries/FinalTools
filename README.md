@@ -20,9 +20,9 @@ to keep them (the default keeps them). Silent install: `FinalTools-<version>-Set
 
 FinalTools checks for a new version by itself (设置 → 常规 → 自动检查更新, on by default): when it starts and then
 every six hours it fetches one small signed file, `FinalTools-update.json`, from the latest release of this
-repository and sends nothing but its own name and version. That is the only network request the program makes;
-with the switch off it makes none. An installed copy downloads a new version in the background and verifies it
-against the signed manifest; a notice and 设置 → 关于 then offer 重新启动以更新, which installs it at once and starts
+repository and sends nothing but its own name and version. That and the plug-in store below are the only network
+requests the program makes; with the switch off the update makes none. An installed copy downloads a new version in
+the background and verifies it against the signed manifest; a notice and 设置 → 关于 then offer 重新启动以更新, which installs it at once and starts
 the new version. Otherwise it is installed silently as FinalTools exits (设置 → 常规 → 退出时自动安装更新, on by
 default) without starting it again, or, when Windows was shutting down or signing out, at the next start before
 anything else. It is never installed while FinalTools is in use. 检查更新 and 打开下载页面 are on 关于 too; retries
@@ -30,6 +30,14 @@ on their own are bounded (a cut download hourly, three times; the install at sta
 works. A copy that was not installed by the installer, a development build (`cargo run`) and a test build install
 nothing; the last two never contact GitHub. The state lives in `%LOCALAPPDATA%\FinalTools\launcher\update.json`.
 Details in `docs/06-update/design.md`.
+
+The plug-in store (设置 → 插件 → 商店) is the one other place the program goes online, and only when asked: opening
+the store page, 刷新, 检查插件更新, 安装 or 更新 fetch the signed index or a plug-in package from the public
+`finalseries/FinalTools-plugins` repository's releases, with the same name-and-version header and nothing else; a
+plug-in is installed only when its package's size and SHA-256 are the index's and its manifest says what the store
+showed. 设置 → 常规 → 允许连接插件商店 (on by default) off means the store makes no request at all. A development build
+and a test build never contact it. Installed plug-ins live under `%LOCALAPPDATA%\FinalTools\launcher\plugins\<id>\`,
+their settings in `plugins.json` beside `update.json`. Details in `docs/08-plugins/store.md`.
 
 ## Making a release
 
