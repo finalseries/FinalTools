@@ -72,7 +72,8 @@ to: CON, PRN, AUX, NUL, COM0 to COM9, LPT0 to LPT9, in any case, with any extens
 `Com1.tar.gz` are refused). `install::install` checks the id and every file name once more before it writes
 anything (`Failure::Name`). Methods are stored (0) and
 deflate (8); encryption, zip64 (the record's or an entry's `0xFFFFFFFF` markers, the `0x0001` extra field, a second
-disk, counts that disagree), every other method and a directory that does not line up with its headers are refused.
+disk, counts that disagree, a zip64 end-of-central-directory record or locator even when the classic record's fields
+fit), every other method and a directory that does not line up with its headers are refused.
 Each local header must say what its directory entry says: the same name (byte for byte), method and flags, and,
 unless the flags announce a data descriptor (bit 3), the same CRC-32 and sizes; with a descriptor the local CRC-32
 and sizes may be zeros, and the directory's are used. Sizes and the CRC-32 come from the central directory (a data
@@ -148,8 +149,8 @@ before the switch moves.
 
 ## 7. Tests
 
-- `ft-plugin-store` (45): the zip reader's every refusal (device names, local headers that differ from the
-  directory, a data descriptor's zeros among them), each its own test (names, case-only repeats, counts and
+- `ft-plugin-store` (46): the zip reader's every refusal (device names, local headers that differ from the
+  directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
   do not line up); the index's addresses, the asset rule, a good index back to its file, each entry rule and the
   index's own; the signature file; the package without each of its parts and against a differing entry, field by

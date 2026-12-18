@@ -6,8 +6,10 @@
 //! is PKWARE's APPNOTE as read on 2026-12-19: the end-of-central-directory record (`PK\x05\x06`) closes the file with
 //! a comment of up to 65,535 bytes after it, each central-directory header (`PK\x01\x02`) names a local header
 //! (`PK\x03\x04`) whose own name and extra fields are skipped to reach the data. Zip64 is refused wherever it shows: the
-//! record's `0xFFFF` and `0xFFFFFFFF` markers, a directory entry's or a local header's `0xFFFFFFFF` sizes, or the
-//! zip64 extra field (`0x0001`) in either header. The local header must say what the
+//! record's `0xFFFF` and `0xFFFFFFFF` markers, a directory entry's or a local header's `0xFFFFFFFF` sizes, the zip64
+//! extra field (`0x0001`) in either header, and the zip64 end-of-central-directory record (`PK\x06\x06`) or its
+//! locator (`PK\x06\x07`, the 20 bytes just before the classic record) even when the classic record's own fields fit,
+//! since a reader that prefers them would see another directory. The local header must say what the
 //! directory says: the same name, method and flags, and, unless the flags announce a data descriptor (bit 3, where
 //! a writer may leave the local CRC and sizes at zero), the same CRC-32 and sizes.
 
@@ -83,6 +85,11 @@ impl fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 const EOCD: &[u8; 4] = b"PK\x05\x06";
+/// The zip64 end-of-central-directory record, after the directory.
+const EOCD64: &[u8; 4] = b"PK\x06\x06";
+/// The zip64 locator, just before the classic record.
+const LOCATOR64: &[u8; 4] = b"PK\x06\x07";
+const LOCATOR64_LEN: usize = 20;
 const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 const LOCAL: &[u8; 4] = b"PK\x03\x04";
 const EOCD_LEN: usize = 22;
@@ -142,10 +149,18 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
     if count == 0xFFFF || dir_size == 0xFFFF_FFFF || dir_at == 0xFFFF_FFFF {
         return Err(Refusal::Zip64);
     }
+    // A zip64 locator in its place, whatever the classic record says.
+    if eocd >= LOCATOR64_LEN && &bytes[eocd - LOCATOR64_LEN..eocd - LOCATOR64_LEN + 4] == LOCATOR64 {
+        return Err(Refusal::Zip64);
+    }
     let dir_at = dir_at as usize;
     let dir_end = dir_at.checked_add(dir_size as usize).ok_or(Refusal::NotZip)?;
     if dir_end > eocd {
         return Err(Refusal::NotZip);
+    }
+    // Between the directory and the classic record: a zip64 record or locator anywhere there is zip64.
+    if bytes[dir_end..eocd].windows(4).any(|w| w == EOCD64 || w == LOCATOR64) {
+        return Err(Refusal::Zip64);
     }
     if usize::from(count) > limits.entries {
         return Err(Refusal::TooManyEntries);
@@ -578,6 +593,50 @@ mod tests {
         let dir = len - EOCD_LEN - (CENTRAL_LEN + 5);
         bad[dir + 20..dir + 24].copy_from_slice(&[0xFF; 4]);
         assert_eq!(read(&bad, &WIDE), Err(Refusal::Zip64));
+    }
+
+    /// `z` with a zip64 end-of-central-directory record and/or locator put between its directory and its classic
+    /// record, as a writer that went to zip64 for its entry count leaves them; the classic record still fits.
+    fn with_zip64_end(z: &[u8], record: bool, locator: bool) -> Vec<u8> {
+        let eocd = z.len() - EOCD_LEN;
+        let count = u64::from(u16_at(z, eocd + 10).unwrap());
+        let dir_size = u64::from(u32_at(z, eocd + 12).unwrap());
+        let dir_at = u64::from(u32_at(z, eocd + 16).unwrap());
+        let mut out = z[..eocd].to_vec();
+        let record_at = out.len() as u64;
+        if record {
+            out.extend_from_slice(EOCD64);
+            out.extend_from_slice(&44u64.to_le_bytes());
+            out.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for v in [count, count, dir_size, dir_at] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if locator {
+            out.extend_from_slice(LOCATOR64);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&record_at.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+        }
+        out.extend_from_slice(&z[eocd..]);
+        out
+    }
+
+    #[test]
+    fn a_zip64_end_record_or_locator_is_refused_though_the_classic_record_fits() {
+        let z = write(&[("a.txt", b"a"), ("b.txt", b"bb"), ("c.txt", b"ccc")], true);
+        assert_eq!(read(&z, &WIDE).map(|e| e.len()), Ok(3), "the archive as written is good");
+        for (record, locator, case) in [(true, true, "record and locator"), (true, false, "the record alone"), (false, true, "the locator alone")] {
+            let bad = with_zip64_end(&z, record, locator);
+            assert_eq!(bad.len(), z.len() + if record { 56 } else { 0 } + if locator { LOCATOR64_LEN } else { 0 }, "{case}");
+            assert_eq!(read(&bad, &WIDE), Err(Refusal::Zip64), "{case}");
+        }
+        // The locator counts in its place even when the directory's size takes in its bytes.
+        let mut bad = with_zip64_end(&z, false, true);
+        let eocd = bad.len() - EOCD_LEN;
+        let size = u32_at(&bad, eocd + 12).unwrap() + LOCATOR64_LEN as u32;
+        bad[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(read(&bad, &WIDE), Err(Refusal::Zip64), "a locator inside the directory's size");
     }
 
     #[test]
