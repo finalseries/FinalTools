@@ -16,13 +16,14 @@ supersedes them.
 | Screens | `ft-ui` | New: everything the person sees of the three windows |
 
 `ft-ui` depends on `gpui 0.3.0` and `gpui_platform_windows 0.3.0` (feature `d3d11`), both Apache-2.0 from
-crates.io. The `gpui_platform` selector and `gpui-component` are not used: they bring crates whose licences
+crates.io, and on `unicode-segmentation` (already in GPUI's tree, for the history row's cut at grapheme
+clusters). The `gpui_platform` selector and `gpui-component` are not used: they bring crates whose licences
 `deny.toml` does not allow, so the components are the crate's own.
 
 | Module of `ft-ui` | What |
 | --- | --- |
 | `theme` | 04's palette (light, dark, high contrast, the accent) as GPUI colours, installed into the app context and set again when the palette changes |
-| `text_field` | A single-line text field: caret, selection, the ordinary editing keys, cut, copy, paste, and input-method composition through GPUI's `InputHandler` (no undo; see section 5) |
+| `text_field` | A single-line text field: caret, selection, the ordinary editing keys, cut, copy, paste, undo and redo (Ctrl+Z; Ctrl+Y and Ctrl+Shift+Z), an optional length in UTF-16 units, and input-method composition through GPUI's `InputHandler` (section 7) |
 | `picture` | A picture from BGRA pixels (icons, thumbnails, the logo) |
 | `input_window` | The input window: the input row with the logo and the attached-content chip, the result rows, the confirm steps |
 | `history_window` | The clipboard history window: the search row with the filter chips, the list, the preview pane, the status line |
@@ -93,7 +94,9 @@ manifest asks for Common Controls v6 (`TaskDialogIndirect`, which GPUI imports) 
 - Every `*-core` crate's tests, unchanged.
 - `ft-ui`: headless tests on GPUI's `TestAppContext`: typing gives results, the arrow keys move, Enter asks the host
   to open the selected entry, Esc clears and then hides (the host is 01's real session); a press lands on the row
-  drawn under it; the centre switches pages; the history window's keys and a DPI change.
+  drawn under it; the centre switches pages; the history window's keys and a DPI change; the text field's undo
+  steps and its length (a refused paste, a refused composition); a history row moved to a far match (REQ-270),
+  measured by the test platform's text system.
 - `ft-launcher-win`: `tests/headless.rs`, `tests/failures.rs`, `tests/store.rs` and the unit tests (the centre's
   hooks, the hosts' row arithmetic), none of which shows a window.
 - `tests/desktop.rs` (feature `desktop-tests`, one at a time, under the desktop lock): a second start that cannot
@@ -120,13 +123,38 @@ Costly and not needed for daily use; none is a known breakage of the program.
   the backup flows through the dialogs, the preferences' notices, K-412 (full screen hands the summon to the program)
   and K-416 (the tray summons over a listed program).
 - The measurements: the memory baseline, PERF-01 to PERF-08, PERF-201 to PERF-208, and their harness.
-- Undo (Ctrl+Z) in the input field: the old edit control had it, `ft-ui::text_field` does not.
-- REQ-270: a row of the history shows the matched piece cut at the row's width; a match far into a short text can
-  fall behind the ellipsis (the old window had the same limit).
-- 外观's custom colour field: text pasted beyond the field's length is cut, and what is left is accepted if it is a
-  colour; the old window refused it (`EN_MAXTEXT`).
 - Multiple monitors and a DPI change between monitors: the code is written and covered by a headless test, not
   walked on two real monitors (this machine has one).
 - The Japanese input method: this machine offers zh-CN pinyin and en-US; the walks used pinyin.
 - Animation and transitions, drag-and-drop ordering (move up and down are there), the plug-in store (a placeholder
   page), accounts and avatars (the app icon stands in), macOS.
+
+## 7. Added after the clean-up (2026-12-18)
+
+Three items of section 6 as it first stood, done in one pull request:
+
+- **Undo and redo in `text_field`.** Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z redo, as in an ordinary one-line edit:
+  a run of typing is one step, so is a run of Backspace or of Delete while each goes on where the last ended; a
+  paste, a cut and the deletion of a selection are a step each; a run ends when the caret moved or a selection is
+  replaced; the input method's composition is no step while it lasts (its keys are the input method's) and one
+  step once committed, from the text before the composition began; a composition cancelled either way (an empty
+  marked text, or the Windows platform's empty commit) and any other edit that changes nothing is no step and
+  leaves the redo as it was. Each step keeps the field before and after it, so redo puts the caret where the step
+  left it. The steps go when the host puts a text in the field (`set_text`): a summon, Esc clearing the box, a
+  committed value shown again. At most 200 steps are kept. Every field of the three windows has it.
+- **REQ-270 at the row's width.** The core's `text_row` already moves the summary to a fragment when the first mark
+  lies outside the 96-unit summary; the row is narrower than that, so a match inside the summary could still fall
+  behind the row's closing ellipsis. `history_window::fitted_for` measures the one-line text as the row draws it
+  (bold marks included) with the window's text system, by grapheme cluster, and cuts it itself: when the first
+  matched run would be cut, the row starts at an ellipsis a third of the row's width before the match
+  (`fragment_start`), and it ends where the closing ellipsis still fits (`fragment_end`), never inside a cluster
+  (`cut`; all three pure, with their own tests). A row with a match is drawn whole, without GPUI's truncation,
+  which trims punctuation before its ellipsis and could take a matched `!` with it; a row with no match keeps
+  GPUI's truncation. A text that fits, or a match at the very start, keep the row's start. The host's `Marked`
+  is unchanged; the fitting is the window's.
+- **外观's custom colour field has a length.** `Item::Field` carries `limit`, the field's length in UTF-16 units;
+  the colour field's is 7 (`#RRGGBB`, the form REQ-413 names). An insertion that would take the text past it (a
+  typed character, a paste, a committed composition, a composition the input method leaves as it stands) is
+  refused whole, not cut to fit (the field goes back to before a composition), and told as `Event::Cut`, which
+  marks the typed edit as the old control's `EN_MAXTEXT` did: the commit then refuses it (S6). Deletions and
+  replacements that do not grow the text always go through.

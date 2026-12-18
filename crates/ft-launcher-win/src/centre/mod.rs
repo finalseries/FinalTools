@@ -453,6 +453,12 @@ fn page_event(page: PageId, event: &Event) {
                     e.typed(&now);
                     t.set(e);
                 }),
+                // S6: the refused insertion marks the edit, as `EN_MAXTEXT` did; the commit then refuses it.
+                appearance::AppearanceSaid::Cut => APPEARANCE_TYPED.with(|t| {
+                    let mut e = t.get();
+                    e.cut();
+                    t.set(e);
+                }),
                 appearance::AppearanceSaid::Left => {
                     // As PR 2's number fields: the text is marked, then committed.
                     let left = APPEARANCE_TYPED.with(|t| {
