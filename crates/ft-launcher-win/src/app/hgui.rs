@@ -107,6 +107,14 @@ pub(super) fn is_ready() -> bool {
     !handles().history.is_invalid()
 }
 
+/// At a summon the search box starts empty (REQ-250), whatever it held: a text typed after the last hide, or an
+/// input method's text that was never committed, which is no part of the committed text and is dropped with it.
+pub(super) fn clear_text() {
+    if let Some(w) = window() {
+        w.set_text("");
+    }
+}
+
 /// The text of the search box as committed.
 pub(super) fn set_text(text: &str) {
     if let Some(w) = window() {
@@ -200,20 +208,26 @@ fn on_event(event: HistoryEvent) {
         HistoryEvent::LeftDown { double: false, .. } => {
             with(|a| a.history_pressed = true);
         }
-        // A double click on a row takes it as Enter does (REQ-276), when its first press was in the history.
-        HistoryEvent::LeftDown { x, y, double: true } => {
+        // A double click on a row takes it as Enter does (REQ-276), when its first press was in the history. The row
+        // is the item that was drawn under the pointer: the list may have changed since (REQ-258), and an item that
+        // has left it is not replaced by the one now in its place.
+        HistoryEvent::LeftDown { row, double: true, .. } => {
             if with(|a| std::mem::take(&mut a.history_pressed)).unwrap_or(false) {
-                if let Some(r) = history_row_at(x, y) {
+                if let Some(r) = row.and_then(history_row_of) {
                     history_dispatch(clip::Event::RowDoubleClicked(r));
                 }
             }
         }
-        HistoryEvent::LeftUp { x, y } => history_click(x, y),
-        // A right-click on a row opens its item menu (REQ-276); anywhere else in the window, the window menu.
-        HistoryEvent::RightUp { x, y } => {
+        HistoryEvent::LeftUp { x, y, row } => history_click(x, y, row),
+        // A right-click on a row opens its item menu (REQ-276, REQ-278); anywhere else in the window, the window menu.
+        HistoryEvent::RightUp { row, .. } => {
             with(|a| a.menu_at_pointer = true);
-            match history_row_at(x, y) {
-                Some(r) => history_dispatch(clip::Event::RowMenu(r)),
+            match row {
+                Some(id) => {
+                    if let Some(r) = history_row_of(id) {
+                        history_dispatch(clip::Event::RowMenu(r));
+                    }
+                }
                 None => history_window_menu(),
             }
         }
@@ -279,7 +293,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         // there opens the window menu, not the system's.
         WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_CONTEXTMENU => Some(LRESULT(0)),
         WM_NCRBUTTONUP => {
-            queue(HistoryEvent::RightUp { x: -1, y: -1 });
+            queue(HistoryEvent::RightUp { x: -1, y: -1, row: None });
             Some(LRESULT(0))
         }
         WM_EXITSIZEMOVE => {

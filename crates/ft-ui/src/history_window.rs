@@ -66,6 +66,9 @@ impl Picture {
 /// One visible row of the list (REQ-259 to REQ-262).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
+    /// The host's name for the item: a press on the row tells it back, whatever the host's list has become since
+    /// the row was drawn.
+    pub id: u64,
     pub selected: bool,
     /// The type mark.
     pub kind: &'static str,
@@ -127,7 +130,8 @@ impl Default for Scene {
     }
 }
 
-/// What the person did. Points are physical pixels from the window's top left.
+/// What the person did. Points are physical pixels from the window's top left; `row` is the [`Row::id`] of the row
+/// drawn under the point when it happened, which is what the person pressed on (REQ-258, REQ-276, REQ-278).
 #[derive(Clone, Debug, PartialEq)]
 pub enum HistoryEvent {
     /// The committed text of the search box changed by the person's hand.
@@ -137,9 +141,9 @@ pub enum HistoryEvent {
     Key { key: Key, mods: Mods, composing: bool },
     /// Alt+F4, which the host takes as it sees fit; the window is never closed by it.
     CloseKey,
-    LeftDown { x: i32, y: i32, double: bool },
-    LeftUp { x: i32, y: i32 },
-    RightUp { x: i32, y: i32 },
+    LeftDown { x: i32, y: i32, row: Option<u64>, double: bool },
+    LeftUp { x: i32, y: i32, row: Option<u64> },
+    RightUp { x: i32, y: i32, row: Option<u64> },
 }
 
 /// The other side of the window: the session, the history and the system services.
@@ -333,6 +337,16 @@ fn window_key(key: &str, ctrl: bool, alt: bool) -> Option<Key> {
     }
 }
 
+/// Which of the `rows` rows drawn is under a point of the window, when the list is `list_width` wide.
+fn slot_at(p: gpui::Point<Pixels>, list_width: Pixels, rows: usize) -> Option<usize> {
+    let (x, y) = (f32::from(p.x), f32::from(p.y) - INPUT_ROW_DIP as f32);
+    if x < 0.0 || x >= f32::from(list_width) || y < 0.0 {
+        return None;
+    }
+    let slot = (y / ROW_DIP as f32) as usize;
+    (slot < rows).then_some(slot)
+}
+
 /// Byte ranges of the marked characters, neighbours joined.
 fn mark_ranges(text: &str, marks: &[u32]) -> Vec<Range<usize>> {
     let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -488,11 +502,16 @@ impl Render for HistoryWindow {
 
         let mouse_host = self.host.clone();
         let focus = self.field.focus_handle(cx);
+        // The rows of this frame: a press is on what was drawn, not on what the host's list holds when it is told.
+        let drawn: Rc<[u64]> = scene.rows.iter().map(|r| r.id).collect();
+        let list_width = if scene.preview.is_some() { px(LIST_DIP as f32) } else { client.width };
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 let at = move |p: gpui::Point<Pixels>| (to_px(p.x), to_px(p.y));
-                let host = mouse_host.clone();
+                let rows = drawn.clone();
+                let row_at = move |p: gpui::Point<Pixels>| slot_at(p, list_width, rows.len()).map(|slot| rows[slot]);
+                let (host, row_down) = (mouse_host.clone(), row_at.clone());
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
@@ -503,7 +522,8 @@ impl Render for HistoryWindow {
                     }
                     if e.button == MouseButton::Left {
                         let (x, y) = at(e.position);
-                        host.event(HistoryEvent::LeftDown { x, y, double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
+                        let double = e.click_count >= 2 && e.click_count.is_multiple_of(2);
+                        host.event(HistoryEvent::LeftDown { x, y, row: row_down(e.position), double });
                     }
                 });
                 let host = mouse_host.clone();
@@ -512,9 +532,10 @@ impl Render for HistoryWindow {
                         return;
                     }
                     let (x, y) = at(e.position);
+                    let row = row_at(e.position);
                     match e.button {
-                        MouseButton::Left => host.event(HistoryEvent::LeftUp { x, y }),
-                        MouseButton::Right => host.event(HistoryEvent::RightUp { x, y }),
+                        MouseButton::Left => host.event(HistoryEvent::LeftUp { x, y, row }),
+                        MouseButton::Right => host.event(HistoryEvent::RightUp { x, y, row }),
                         _ => {}
                     }
                 });
@@ -630,27 +651,28 @@ impl Render for HistoryWindow {
 mod tests {
     use super::*;
 
-    /// A host that shows a fixed scene and keeps what it is told.
-    #[derive(Default)]
+    /// A host that shows one row for each of its ids and keeps what it is told.
     struct Recorder {
+        ids: RefCell<Vec<u64>>,
         events: RefCell<Vec<HistoryEvent>>,
     }
 
     impl HistoryHost for Recorder {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
-            let lines = Lines { token: 1, body: "one
-	two".into(), pieces: vec![0..3, 4..8].into() };
+            let lines = Lines { token: 1, body: "one\n\ttwo".into(), pieces: vec![0..3, 4..8].into() };
+            let row = |id: &u64| Row {
+                id: *id,
+                selected: *id == 7,
+                kind: "文本",
+                text: Marked { text: "one two".into(), marks: vec![0] },
+                thumb: Picture::from_straight_bgra(2, 1, &[0; 8]).map(|p| (p, 2.0, 1.0)),
+                detail: "记事本  ·  刚刚".into(),
+                pinned: true,
+                rule_above: false,
+            };
             Scene {
                 chips: vec![("全部", true), ("文本", false), ("图片", false), ("文件", false)],
-                rows: vec![Row {
-                    selected: true,
-                    kind: "文本",
-                    text: Marked { text: "one two".into(), marks: vec![0] },
-                    thumb: Picture::from_straight_bgra(2, 1, &[0; 8]).map(|p| (p, 2.0, 1.0)),
-                    detail: "记事本  ·  刚刚".into(),
-                    pinned: true,
-                    rule_above: false,
-                }],
+                rows: self.ids.borrow().iter().map(row).collect(),
                 empty: None,
                 preview: Some(Preview { info: "记事本".into(), body: PreviewBody::Lines(lines) }),
                 status: "共 1 条".into(),
@@ -662,16 +684,22 @@ mod tests {
         }
     }
 
+    /// The window over a host with these rows, drawn once, without a display.
+    fn opened(ids: &[u64], cx: &mut gpui::TestAppContext) -> (Rc<Recorder>, WindowHandle<HistoryWindow>) {
+        cx.update(crate::theme::install);
+        let host = Rc::new(Recorder { ids: RefCell::new(ids.to_vec()), events: RefCell::default() });
+        let for_view: Rc<dyn HistoryHost> = host.clone();
+        let window = cx.add_window(move |window, cx| HistoryWindow::new(for_view, Rc::new(Shared::default()), window, cx));
+        cx.run_until_parked();
+        (host, window)
+    }
+
     /// Without a display: the window draws a full scene, the keys of REQ-274 to REQ-277 go to the host and not into
     /// the search box, and what is typed goes into the box and is told as its text (REQ-265).
     #[gpui::test]
     fn the_window_takes_its_keys_and_tells_what_is_typed(cx: &mut gpui::TestAppContext) {
-        cx.update(crate::theme::install);
-        let host = Rc::new(Recorder::default());
-        let for_view: Rc<dyn HistoryHost> = host.clone();
-        let window = cx.add_window(move |window, cx| HistoryWindow::new(for_view, Rc::new(Shared::default()), window, cx));
+        let (host, window) = opened(&[7], cx);
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
-        cx.run_until_parked();
 
         cx.simulate_keystrokes("down ctrl-enter tab ctrl-p escape");
         let key = |key, mods| HistoryEvent::Key { key, mods, composing: false };
@@ -689,6 +717,69 @@ mod tests {
         );
         let text = window.update(&mut cx, |view, _, cx| view.field.read(cx).text().to_string()).unwrap();
         assert_eq!(text, "a", "the window's keys never reached the box");
+    }
+
+    /// REQ-279: Enter held down takes once: its repeats are not told. The keys that move the highlight repeat.
+    #[gpui::test]
+    fn a_held_enter_is_told_once(cx: &mut gpui::TestAppContext) {
+        let (host, window) = opened(&[7], cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let press = |name: &'static str, is_held| KeyDownEvent { keystroke: gpui::Keystroke::parse(name).unwrap(), is_held, prefer_character_input: false };
+        cx.simulate_event(press("enter", false));
+        cx.simulate_event(press("enter", true));
+        cx.simulate_event(press("enter", true));
+        cx.simulate_event(press("ctrl-enter", true));
+        cx.simulate_event(press("down", true));
+        let key = |key| HistoryEvent::Key { key, mods: Mods::NONE, composing: false };
+        assert_eq!(*host.events.borrow(), vec![key(Key::Enter), key(Key::Down)]);
+        let text = window.update(&mut cx, |view, _, cx| view.field.read(cx).text().to_string()).unwrap();
+        assert_eq!(text, "", "a repeat of Enter is not typed either");
+    }
+
+    /// REQ-258, REQ-276, REQ-278: a press is on the row that was drawn under it. When the host's list has changed and
+    /// no frame of the new list is drawn yet, the press still names the item the person saw there.
+    #[gpui::test]
+    fn a_press_names_the_row_drawn_under_it_whatever_the_list_has_become(cx: &mut gpui::TestAppContext) {
+        let (host, window) = opened(&[7, 8], cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let none = gpui::Modifiers::default();
+        let in_row = |slot: u32| point(px(100.0), px((INPUT_ROW_DIP + slot * ROW_DIP) as f32 + 10.0));
+        let take = || std::mem::take(&mut *host.events.borrow_mut());
+
+        // A new item arrives at the top of the host's list; the window still shows the frame before it.
+        *host.ids.borrow_mut() = vec![9, 7, 8];
+        cx.simulate_mouse_down(in_row(0), MouseButton::Left, none);
+        assert!(matches!(take()[..], [HistoryEvent::LeftDown { row: Some(7), double: false, .. }]), "the row drawn there, not the list's first");
+        cx.simulate_mouse_up(in_row(0), MouseButton::Left, none);
+        take();
+
+        // The new list drawn: the same point is the new item's row.
+        window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        cx.simulate_click(in_row(0), none);
+        assert!(matches!(take()[..], [HistoryEvent::LeftDown { row: Some(9), .. }, HistoryEvent::LeftUp { row: Some(9), .. }]));
+        cx.simulate_mouse_down(in_row(2), MouseButton::Right, none);
+        cx.simulate_mouse_up(in_row(2), MouseButton::Right, none);
+        assert!(matches!(take()[..], [HistoryEvent::RightUp { row: Some(8), .. }]));
+
+        // Under the last row, in the preview pane and in the input row there is no row.
+        for nowhere in [in_row(3), point(px(LIST_DIP as f32 + 20.0), in_row(0).y), point(px(100.0), px(20.0))] {
+            cx.simulate_click(nowhere, none);
+            assert!(matches!(take()[..], [HistoryEvent::LeftDown { row: None, .. }, HistoryEvent::LeftUp { row: None, .. }]), "{nowhere:?}");
+        }
+    }
+
+    #[test]
+    fn the_rows_under_a_point_are_the_list_s_alone() {
+        let at = |x: f32, y: f32| slot_at(point(px(x), px(y)), px(LIST_DIP as f32), 2);
+        let top = INPUT_ROW_DIP as f32;
+        assert_eq!(at(0.0, top), Some(0));
+        assert_eq!(at(411.9, top + 43.9), Some(0));
+        assert_eq!(at(0.0, top + 44.0), Some(1));
+        assert_eq!(at(0.0, top + 88.0), None, "no row is drawn there");
+        assert_eq!(at(412.0, top), None, "the preview pane");
+        assert_eq!(at(10.0, top - 0.1), None, "the input row");
+        assert_eq!(at(-1.0, top), None);
     }
 
     #[test]

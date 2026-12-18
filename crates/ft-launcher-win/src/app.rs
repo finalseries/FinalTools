@@ -15,7 +15,7 @@ use ft_actions_core::content::{FrontWindow, Unread, WindowKind};
 use ft_actions_core::offer::{ContentAction, StartAt};
 use ft_actions_core::registry::Named;
 use ft_actions_win::System;
-use ft_clip_core::session::{self as clip, layout::Layout as HistoryLayout};
+use ft_clip_core::session as clip;
 use ft_clip_core::history::{Clear, Refusal};
 use ft_clip_core::model::Kind;
 use ft_clip_core::settings::ClipSettings;
@@ -4285,21 +4285,13 @@ fn history_dispatch(event: clip::Event) {
     write_test_state();
 }
 
-/// The preview pane's size in pixels at the history's layout, when it has one.
-fn preview_pane(l: &HistoryLayout) -> Option<(u32, u32)> {
-    let p = l.preview?;
-    let pad = l.dpi.px(ft_clip_core::session::layout::PREVIEW_PAD_DIP);
-    let info = l.dpi.px(ft_ui::history_window::PREVIEW_INFO as u32);
-    Some(((p.width() - 2 * pad).max(1) as u32, (p.height() - info - pad).max(1) as u32))
-}
-
 /// Asks the worker for the preview of the highlighted item when it changed (REQ-250, REQ-263).
 fn follow_highlight() {
     with(|a| {
         if !a.history.session.visible() {
             return;
         }
-        let pane = a.history.session.layout().as_ref().and_then(preview_pane);
+        let pane = a.history.session.layout().as_ref().and_then(crate::history::preview_pane);
         if let Some((id, pane)) = a.history.preview_wanted(pane) {
             a.history.send(Job::Preview { id, pane });
         }
@@ -4316,7 +4308,7 @@ fn apply_history(effect: clip::Effect) {
             with(|a| a.history_pressed = false);
             surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
             with(|a| a.history.start_worker(h.hwnd.0 as isize, WM_HISTORY_WORKER));
-            hgui::set_text("");
+            hgui::clear_text();
             place_history(placement);
             hgui::show();
         }
@@ -4586,8 +4578,8 @@ fn drain_history_worker() {
     for answer in answers {
         match answer {
             Answer::Found { generation, hits } => history_dispatch(clip::Event::Found { generation, hits }),
-            Answer::Preview { id, preview } => {
-                if with(|a| a.history.preview_read(id, preview)) == Some(true) {
+            Answer::Preview { id, pane, preview } => {
+                if with(|a| a.history.preview_read(id, pane, preview)) == Some(true) {
                     history_dispatch(clip::Event::Refused(Refusal::TextDamaged));
                 }
                 redraw = true;
@@ -4600,32 +4592,20 @@ fn drain_history_worker() {
     }
 }
 
-/// A click in the history window, at a pixel of it: a filter chip, or a row (REQ-269, REQ-273).
-fn history_click(x: i32, y: i32) {
-    let Some((chip, row)) = with(|a| {
-        let l = a.history.session.layout()?;
-        let v = a.history.session.view();
-        let row = l.row_at(x, y).map(|s| v.top + s as usize).filter(|r| *r < v.rows.len());
-        Some((l.chip_at(x, y), row))
-    })
-    .flatten() else {
-        return;
-    };
+/// A click in the history window: on a filter chip, at this pixel of the window, or on the row the window drew
+/// under the pointer (REQ-269, REQ-273).
+fn history_click(x: i32, y: i32, row: Option<u64>) {
+    let chip = with(|a| a.history.session.layout().and_then(|l| l.chip_at(x, y))).flatten();
     if let Some(c) = chip {
         history_dispatch(clip::Event::FilterChosen(ft_clip_core::search::Filter::ORDER[c]));
-    } else if let Some(r) = row {
+    } else if let Some(r) = row.and_then(history_row_of) {
         history_dispatch(clip::Event::RowClicked(r));
     }
 }
 
-/// The row under a pixel of the history window, if any.
-fn history_row_at(x: i32, y: i32) -> Option<usize> {
-    with(|a| {
-        let l = a.history.session.layout()?;
-        let v = a.history.session.view();
-        l.row_at(x, y).map(|s| v.top + s as usize).filter(|r| *r < v.rows.len())
-    })
-    .flatten()
+/// Where the item a row was drawn for is in the list now; `None` once it has left the list.
+fn history_row_of(id: u64) -> Option<usize> {
+    with(|a| crate::history::row_of(a.history.session.view(), ft_clip_core::model::ItemId(id))).flatten()
 }
 
 /// The window menu, as Ctrl+M opens it.
