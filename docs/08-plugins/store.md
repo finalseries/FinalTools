@@ -39,7 +39,9 @@ and no live button. Unknown fields are ignored.
 
 `package.url` must be a release asset of the plug-in repository: `<releases>/download/<tag>/<file>`, exactly two
 segments of 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, neither starting with `.`, no query, no fragment
-(`index::is_asset`; the recommended tag is `<id>-v<version>` and file `<id>-<version>.zip`). `size` is 1 to 64 MiB
+(`index::is_asset`; the recommended tag is `<id>-v<version>` and file `<id>-<version>.zip`). Both addresses are read
+with `ft_plugin_core::url::parse`, the parser every request goes out with, and the scheme, host and port as written
+must be the repository's. `size` is 1 to 64 MiB
 and `sha256` the zip's SHA-256 as exactly 64 lower-case hexadecimal digits (upper case, another length or anything
 around them is refused). `icon` is optional and follows the same rule with a `.png` name;
 PR 3 checks it and does not fetch or show it (the list row has no picture).
@@ -54,17 +56,21 @@ build never reads it.
 
 Every request of the store goes through `http::get_guarded`: WinHTTP's own following of redirects is turned off on
 it (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`, so a 3xx comes back as it is), and each address a redirect names is
-checked before it is requested (`index::may_redirect_to`): `https`, no user name or port, and a host that is
-exactly `github.com`, `objects.githubusercontent.com` or `release-assets.githubusercontent.com`; anything else ends
-the request. At most `index::MAX_REDIRECTS` (5) hops. A test build also follows its loopback server's own origin.
+checked before it is requested (`index::may_redirect_to`): an address `ft_plugin_core::manifest::plugin_url` takes
+(`https`, no user name or port, a lower-case host) whose host is exactly `github.com`, `objects.githubusercontent.com`
+or `release-assets.githubusercontent.com`; anything else ends the request. A `Location` is resolved on the parser's
+reading of the address it came from, and the result must parse too. At most `index::MAX_REDIRECTS` (5) hops. A test
+build also follows its loopback server's own origin (the same scheme, host and port as the parser reads them).
 
 ## 3. The package
 
 A zip, read whole from memory after its size and SHA-256 matched the index (`zip::read`, then `package::read_for`).
 Entries are plain file names at the root: 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, not starting or
 ending with `.`; nothing with `/` or `\`, no folder entries, no names that differ only in letter case, and no name
-Windows keeps for a device (CON, PRN, AUX, NUL, COM0 to COM9, LPT0 to LPT9, in any case, with any extension after
-them: `nul.txt` and `Com1.tar.gz` are refused). Methods are stored (0) and
+Windows keeps for a device (`ft_plugin_core::manifest::is_device_name`, the rule a plug-in's id and files are held
+to: CON, PRN, AUX, NUL, COM0 to COM9, LPT0 to LPT9, in any case, with any extension after them: `nul.txt` and
+`Com1.tar.gz` are refused). `install::install` checks the id and every file name once more before it writes
+anything (`Failure::Name`). Methods are stored (0) and
 deflate (8); encryption, zip64 (the record's or an entry's `0xFFFFFFFF` markers, the `0x0001` extra field, a second
 disk, counts that disagree), every other method and a directory that does not line up with its headers are refused.
 Each local header must say what its directory entry says: the same name (byte for byte), method and flags, and,
@@ -142,13 +148,13 @@ before the switch moves.
 
 ## 7. Tests
 
-- `ft-plugin-store` (44): the zip reader's every refusal (device names, local headers that differ from the
+- `ft-plugin-store` (45): the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
   do not line up); the index's addresses, the asset rule, a good index back to its file, each entry rule and the
   index's own; the signature file; the package without each of its parts and against a differing entry, field by
   field; the record and the keyword rules; the catalogue's search and standings; the texts; the installer's first
-  install, update, each failing step's rollback, removal (a refused rename touching nothing, a refused delete
+  install, update, a device name or a bad name refused before anything is written, each failing step's rollback, removal (a refused rename touching nothing, a refused delete
   finished at the next start), a set-aside version put back at start (after a cut between the renames, after
   `Lost`, the latest of two), the scan, and the real disk once in a temporary folder; the redirect hosts; the
   permissions an update adds.

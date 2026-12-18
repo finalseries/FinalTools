@@ -13,6 +13,7 @@
 use std::fmt;
 
 use ft_plugin_core::manifest::{self, Files, Manifest, Permissions, Plugin};
+use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_update_core::{base64, hex};
 use serde::{Deserialize, Serialize};
@@ -43,8 +44,14 @@ pub fn signature_url(releases: &str) -> String {
 
 /// Whether `url` is a release asset of the plug-in repository: `<releases>/download/<tag>/<file>`, exactly two
 /// segments of 1 to 128 bytes of ASCII letters, digits, `.`, `_` and `-`, neither starting with `.`, nothing after.
+/// Both addresses are read by [`url::parse`], the parser requests go out with; the scheme, the host and the port as
+/// written must be `releases`' own.
 pub fn is_asset(releases: &str, url: &str) -> bool {
-    let Some(rest) = url.strip_prefix(releases).and_then(|r| r.strip_prefix("/download/")) else { return false };
+    let (Some(u), Some(r)) = (url::parse(url), url::parse(releases)) else { return false };
+    if (u.secure, &u.host, u.port) != (r.secure, &r.host, r.port) {
+        return false;
+    }
+    let Some(rest) = u.path.strip_prefix(r.path.as_str()).and_then(|p| p.strip_prefix("/download/")) else { return false };
     let mut parts = rest.split('/');
     let (Some(tag), Some(file), None) = (parts.next(), parts.next(), parts.next()) else { return false };
     let segment = |s: &str| !s.is_empty() && s.len() <= MAX_SEGMENT && !s.starts_with('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
@@ -57,10 +64,11 @@ pub const REDIRECT_HOSTS: [&str; 3] = ["github.com", "objects.githubusercontent.
 /// The most redirects one download follows (GitHub uses one for a release asset).
 pub const MAX_REDIRECTS: u32 = 5;
 
-/// Whether a redirect to `url` may be followed: `https`, no user name or port, and a host that is one of
-/// [`REDIRECT_HOSTS`] exactly; anything else, `http` among it, is refused.
+/// Whether a redirect to `url` may be followed: an address [`manifest::plugin_url`] takes (`https`, no user name, no
+/// port, a lower-case host) whose host is one of [`REDIRECT_HOSTS`] exactly; anything else, `http` among it, is
+/// refused.
 pub fn may_redirect_to(url: &str) -> bool {
-    manifest::url_host(url).is_some_and(|host| REDIRECT_HOSTS.contains(&host))
+    manifest::plugin_url(url).is_some_and(|u| REDIRECT_HOSTS.contains(&u.host.as_str()))
 }
 
 /// The file as written.
@@ -343,6 +351,8 @@ mod tests {
         assert!(is_asset(R, &format!("{R}/download/echo-v0.1.0/echo-0.1.0.zip")));
         assert!(is_asset(R, &format!("{R}/download/store-index/index.json")));
         assert!(is_asset("http://127.0.0.1:9/r", "http://127.0.0.1:9/r/download/t/f.zip"));
+        assert!(!is_asset("http://127.0.0.1:9/r", "http://127.0.0.1:19/r/download/t/f.zip"), "another port");
+        assert!(!is_asset("http://127.0.0.1:9/r", "https://127.0.0.1:9/r/download/t/f.zip"), "another scheme");
         for bad in [
             format!("{R}/download/echo-v0.1.0/echo-0.1.0.zip?x=1"),
             format!("{R}/download/echo-v0.1.0/echo-0.1.0.zip#f"),
@@ -358,6 +368,10 @@ mod tests {
             "https://github.com/finalseries/FinalTools/releases/download/v0.1.0/f.zip".to_string(),
             "https://evil.example/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
             "http://github.com/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
+            "https://github.com:443/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
+            "https://user@github.com/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
+            "https://GitHub.com/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
+            "https://github.com/finalseries/FinalTools-plugins/releases/download/t/f%2Ezip".to_string(),
             String::new(),
         ] {
             assert!(!is_asset(R, &bad), "{bad:?}");

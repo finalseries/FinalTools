@@ -16,9 +16,10 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ft_plugin_core::manifest::{self, is_id, Plugin};
+use ft_plugin_core::manifest::{self, is_device_name, is_id, Plugin};
 
 use crate::package::Package;
+use crate::zip;
 
 /// The plug-ins folder under the data folder.
 pub const FOLDER: &str = "plugins";
@@ -82,6 +83,9 @@ impl Fs for StdFs {
 /// Which step failed, with the system's words; nothing of the install is left behind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
+    /// The id or a file name is not one the folder may hold (a name Windows keeps for a device among them); nothing
+    /// was written.
+    Name(String),
     /// The plug-ins or staging folder could not be made.
     Folder(String),
     /// A file could not be written to the staging folder.
@@ -100,6 +104,7 @@ pub enum Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Failure::Name(n) => write!(f, "{n:?} is not a name a plug-in's folder may hold"),
             Failure::Folder(e) => write!(f, "the plug-ins folder could not be made ({e})"),
             Failure::Write(e) => write!(f, "a file could not be written ({e})"),
             Failure::SetAside(e) => write!(f, "the installed version could not be set aside ({e})"),
@@ -113,9 +118,17 @@ impl fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 /// The package written under `plugins/<id>/`, replacing what was there. `nonce` names this attempt's staging
-/// folder (the app passes the time); two installs of one id never run at once.
+/// folder (the app passes the time); two installs of one id never run at once. The id and every file name are
+/// checked before anything is written: an id by [`is_id`], a file by [`zip::is_plain_name`], and neither may be a
+/// name Windows keeps for a device ([`is_device_name`]), whatever the package was read with.
 pub fn install(fs: &dyn Fs, plugins: &Path, package: &Package, nonce: &str) -> Result<PathBuf, Failure> {
     let id = &package.plugin.id;
+    if !is_id(id) || is_device_name(id) {
+        return Err(Failure::Name(id.clone()));
+    }
+    if let Some(bad) = package.files.iter().find(|f| !zip::is_plain_name(&f.name) || is_device_name(&f.name)) {
+        return Err(Failure::Name(bad.name.clone()));
+    }
     let staging_root = plugins.join(STAGING);
     fs.create_dir_all(&staging_root).map_err(|e| Failure::Folder(e.to_string()))?;
     let staging = staging_root.join(format!("{id}-{nonce}"));
@@ -410,6 +423,27 @@ mod tests {
         assert_eq!(installed_files(&fs), ["D:/data/plugins/echo/LICENSE", "D:/data/plugins/echo/echo.wasm", "D:/data/plugins/echo/plugin.json"], "the stale file went with the old folder");
         assert_eq!(scan(&fs, &plugins())[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.2.0".into()));
         assert!(!fs.under(&plugins().join(STAGING).join("echo-2.old")));
+    }
+
+    #[test]
+    fn a_name_windows_keeps_for_a_device_is_refused_before_anything_is_written() {
+        for bad in ["CON", "nul.txt", "Com1.wasm", "lpt9", "AUX.json", "conin$", "a/b", "..", ""] {
+            let mut p = pkg("0.1.0");
+            p.files.push(zip::Entry { name: bad.to_string(), data: b"x".to_vec() });
+            let fs = Fake::default();
+            assert_eq!(install(&fs, &plugins(), &p, "1"), Err(Failure::Name(bad.to_string())), "{bad:?}");
+            assert!(fs.paths().is_empty(), "{bad:?}: nothing written");
+        }
+        for bad in ["con", "prn", "com3", "lpt1"] {
+            let mut p = pkg("0.1.0");
+            p.plugin.id = bad.to_string();
+            let fs = Fake::default();
+            assert_eq!(install(&fs, &plugins(), &p, "1"), Err(Failure::Name(bad.to_string())), "{bad:?}");
+            assert!(fs.paths().is_empty(), "{bad:?}: nothing written");
+        }
+        let mut p = pkg("0.1.0");
+        p.files.push(zip::Entry { name: "console.txt".into(), data: b"x".to_vec() });
+        assert!(install(&Fake::default(), &plugins(), &p, "1").is_ok(), "a name that only starts like one is fine");
     }
 
     #[test]

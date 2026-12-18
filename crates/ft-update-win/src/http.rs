@@ -210,17 +210,18 @@ fn location(request: &Handle) -> Option<String> {
 
 /// The address a `Location` names from `base`: an absolute `http:` or `https:` address as it is, a path that starts
 /// with one `/` on `base`'s scheme, host and port; anything else (a relative path, `//host`, another scheme) is
-/// `None`.
+/// `None`. Both the base and the result must be addresses [`parse`] takes, as every request's is.
 fn resolve(base: &str, location: &str) -> Option<String> {
-    if location.starts_with("https://") || location.starts_with("http://") {
-        return Some(location.to_string());
-    }
-    if !location.starts_with('/') || location.starts_with("//") {
+    let next = if location.starts_with("https://") || location.starts_with("http://") {
+        location.to_string()
+    } else if location.starts_with('/') && !location.starts_with("//") {
+        let b = parse(base)?;
+        let port = b.port.map(|p| format!(":{p}")).unwrap_or_default();
+        format!("{}://{}{port}{location}", if b.secure { "https" } else { "http" }, b.host)
+    } else {
         return None;
-    }
-    let scheme_end = base.find("://")? + 3;
-    let host_end = base[scheme_end..].find(['/', '?', '#']).map_or(base.len(), |i| scheme_end + i);
-    Some(format!("{}{location}", &base[..host_end]))
+    };
+    parse(&next).map(|_| next)
 }
 
 /// `GET url` as [`get`] does, following redirects only as `redirects` allows: each hop's address is checked before
@@ -324,9 +325,10 @@ mod tests {
         assert_eq!(resolve(base, "/o/r/x").as_deref(), Some("https://github.com/o/r/x"));
         assert_eq!(resolve("http://127.0.0.1:8/a/b", "/c?d").as_deref(), Some("http://127.0.0.1:8/c?d"));
         assert_eq!(resolve("http://127.0.0.1:8", "/c").as_deref(), Some("http://127.0.0.1:8/c"));
-        for bad in ["x/y", "../y", "//evil.example/y", "ftp://h/y", "", "javascript:x"] {
+        for bad in ["x/y", "../y", "//evil.example/y", "ftp://h/y", "", "javascript:x", "https://user@evil.example/y", "https://h/y#f", "/a b", "/a\\b","https://h:0/y"] {
             assert_eq!(resolve(base, bad), None, "{bad:?}");
         }
+        assert_eq!(resolve("not an address", "/c"), None, "a base the parser refuses gives nothing");
     }
 
     /// A server on a loopback port of the test's own: each request's path is answered from `routes` (status, extra

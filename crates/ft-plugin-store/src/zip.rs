@@ -13,6 +13,8 @@
 
 use std::fmt;
 
+use ft_plugin_core::manifest::is_device_name;
+
 /// What the reader refuses to go past; the package's limits are [`package::LIMITS`](crate::package::LIMITS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -104,8 +106,8 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 }
 
 /// A plain file name at the root: 1 to 128 bytes of ASCII letters, digits, `.`, `_` and `-`, not starting or ending
-/// with `.`, and not a name Windows keeps for a device ([`is_device_name`]). Nothing with a separator, a drive, `..`
-/// or a space passes.
+/// with `.`, and not a name Windows keeps for a device (the manifest's [`is_device_name`], the rule a plug-in's id
+/// and file names are held to). Nothing with a separator, a drive, `..` or a space passes.
 pub fn is_plain_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_NAME
@@ -113,17 +115,6 @@ pub fn is_plain_name(s: &str) -> bool {
         && !s.ends_with('.')
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
         && !is_device_name(s)
-}
-
-/// The names Windows keeps for devices, in any letter case and with any extension after them (`con`, `NUL.txt`,
-/// `com1.tar.gz`): CON, PRN, AUX, NUL, COM0 to COM9 and LPT0 to LPT9. The part before the first `.` is what counts.
-pub fn is_device_name(s: &str) -> bool {
-    let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
-    match stem.as_bytes() {
-        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
-        [b'C', b'O', b'M', d] | [b'L', b'P', b'T', d] => d.is_ascii_digit(),
-        _ => false,
-    }
 }
 
 /// The end-of-central-directory record: the last one in the trailing [`MAX_COMMENT`] + 22 bytes whose comment length

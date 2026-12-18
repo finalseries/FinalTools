@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_plugin_store::index::{self, Entry, Index};
 use ft_plugin_store::install::{self, Found, Removed, StdFs};
@@ -118,14 +119,16 @@ pub(crate) fn fetch_package(get: Getter<'_>, entry: &Entry) -> Result<Package, S
 }
 
 /// Whether a redirect to `url` may be followed: one of GitHub's hosts over `https`, or the store's own origin (a test
-/// build's loopback server; for a normal build that is `https://github.com`, already among GitHub's hosts).
-fn may_follow(url: &str, releases: &str) -> bool {
-    if index::may_redirect_to(url) {
+/// build's loopback server; for a normal build that is `https://github.com`, already among GitHub's hosts): the
+/// scheme, host and port as [`url::parse`] reads them, the parser the request goes out with.
+fn may_follow(target: &str, releases: &str) -> bool {
+    if index::may_redirect_to(target) {
         return true;
     }
-    let scheme_end = releases.find("://").map_or(0, |i| i + 3);
-    let origin_end = releases[scheme_end..].find('/').map_or(releases.len(), |i| scheme_end + i);
-    url.starts_with(&format!("{}/", &releases[..origin_end]))
+    match (url::parse(target), url::parse(releases)) {
+        (Some(u), Some(r)) => (u.secure, u.host, u.port) == (r.secure, r.host, r.port),
+        _ => false,
+    }
 }
 
 /// One `GET` of the store through the update module's WinHTTP, redirects checked hop by hop, stopped by `stop`.
@@ -237,12 +240,11 @@ fn setting(data_dir: &Path, _place: Place) -> Setting {
     s
 }
 
-/// `http://127.x.x.x[:port]/...` or `http://localhost[:port]/...`, the only addresses a test build may reach.
+/// `http://127.x.x.x[:port]/...` or `http://localhost[:port]/...`, the only addresses a test build may reach, as
+/// [`url::parse`] reads them.
 #[cfg(feature = "desktop-tests")]
-fn is_loopback(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else { return false };
-    let host = rest.split(['/', '?', ':']).next().unwrap_or("");
-    host.eq_ignore_ascii_case("localhost") || host.starts_with("127.")
+fn is_loopback(address: &str) -> bool {
+    url::parse(address).is_some_and(|u| !u.secure && (u.host.eq_ignore_ascii_case("localhost") || u.host.starts_with("127.")))
 }
 
 /// Reads `plugins.json`, cleans the staging folder, scans the installed plug-ins and places this copy. Called once,
@@ -901,6 +903,9 @@ mod tests {
         assert!(!may_follow("http://127.0.0.1:4568/r", local));
         assert!(!may_follow("http://127.0.0.1:45670/r", local));
         assert!(!may_follow("https://evil.example/a", local));
+        assert!(!may_follow("https://127.0.0.1:4567/r", local), "another scheme");
+        assert!(!may_follow("http://user@127.0.0.1:4567/r", local), "what the parser refuses");
+        assert!(!may_follow("http://127.0.0.1:4567/r#f", local), "what the parser refuses");
     }
 
     #[test]

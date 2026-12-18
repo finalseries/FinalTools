@@ -315,7 +315,10 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     click(&l, ids::CHECK_UPDATES);
     wait_store(&l, &setup, "the refresh failed", |s| s.index == "stale:1" && s.job == "idle");
     query(&l, &setup, "刷新失败 shown", |m| says(m, text::refresh_failed(&text::http(404))));
-    // Shown again with no row chosen, so the page is short and its top (the status line) is in view for the picture.
+    // 商店 then 已安装 again: a new visit of the page, which starts scrolled to the top, so the status line with
+    // 刷新失败 is in view for the picture.
+    show_page(&l, &setup, text::STORE);
+    query(&l, &setup, "刷新失败 shown on 商店 too", |m| says(m, text::refresh_failed(&text::http(404))));
     show_page(&l, &setup, text::INSTALLED);
     query(&l, &setup, "刷新失败 shown on the page shown again", |m| says(m, text::refresh_failed(&text::http(404))));
     capture(&l, "refresh-failed");
