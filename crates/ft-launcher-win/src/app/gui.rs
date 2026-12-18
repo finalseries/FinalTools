@@ -316,8 +316,14 @@ pub(super) fn ask_own_loop() {
     if OWN_LOOP.with(|c| c.get()) || OWN_LOOP_ASKED.with(|c| c.get()) {
         return;
     }
+    // The launcher's window is not known yet while it is being made, and its first messages come then. A post to
+    // no window goes to the thread, where nobody takes it: the ask would stand for good and no later one be posted.
+    let hwnd = handles().hwnd;
+    if hwnd.is_invalid() {
+        return;
+    }
     // SAFETY: posting to our own window.
-    if unsafe { PostMessageW(Some(handles().hwnd), WM_OWN_LOOP, WPARAM(0), LPARAM(0)) }.is_ok() {
+    if unsafe { PostMessageW(Some(hwnd), WM_OWN_LOOP, WPARAM(0), LPARAM(0)) }.is_ok() {
         OWN_LOOP_ASKED.with(|c| c.set(true));
     }
 }
@@ -626,6 +632,19 @@ mod tests {
         assert_eq!(spot_of(Some(0)), Spot::Elsewhere, "the question");
         assert_eq!(spot_of(Some(3)), Spot::Elsewhere);
         assert_eq!(spot_of(None), Spot::Elsewhere, "the input row, or outside the window");
+    }
+
+    /// An ask for the own loop before the launcher's window is known posts nothing and does not stand: the ask made
+    /// once the window is known is then posted (the keys of a hotkey field being recorded are taken by that loop).
+    #[test]
+    fn an_ask_before_the_window_is_known_does_not_stand() {
+        std::thread::spawn(|| {
+            assert!(handles().hwnd.is_invalid(), "a thread that made no window");
+            ask_own_loop();
+            assert!(!OWN_LOOP_ASKED.with(|c| c.get()));
+        })
+        .join()
+        .unwrap();
     }
 
     /// A click is a press and a release on the same line: a drag out of the input box, or from one line to another,
