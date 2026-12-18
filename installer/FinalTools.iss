@@ -81,8 +81,11 @@ Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversio
 Name: "{userprograms}\FinalTools"; Filename: "{app}\finaltools.exe"
 
 [Run]
-; Started in every mode, a silent update included (no skipifsilent); the wizard shows it as a checked box.
-Filename: "{app}\finaltools.exe"; Description: "{cm:LaunchProgram,FinalTools}"; Flags: nowait postinstall
+; Started in every mode, a silent update included (no skipifsilent); the wizard shows it as a checked box. Not when
+; Setup was started with /NOSTART=1: the update installing as FinalTools exits, because the person chose 退出
+; ("{param:ParamName|DefaultValue}" "Embeds a command-line parameter value", the Constants help topic; a Check
+; parameter takes "boolean expressions", the Check Parameters topic).
+Filename: "{app}\finaltools.exe"; Description: "{cm:LaunchProgram,FinalTools}"; Flags: nowait postinstall; Check: not NoStart
 #endif
 
 [CustomMessages]
@@ -107,6 +110,12 @@ function WaitForSingleObject(Handle: THandle; Milliseconds: DWORD): DWORD;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
+
+{ /NOSTART=1 on Setup's command line: FinalTools is not started at the end (an update installed as it exits). }
+function NoStart: Boolean;
+begin
+  Result := ExpandConstant('{param:NOSTART|0}') = '1';
+end;
 
 { Asks every running FinalTools to close the way its 退出 does (WM_CLOSE to the launcher window, REQ-407's one close
   path, so its data is written), and waits for each process to end. True when none is left. Restart Manager only sends

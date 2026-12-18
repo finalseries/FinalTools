@@ -1,0 +1,709 @@
+//! PR B: the update, wired into the app (the owner's decisions 1, 5, 7, 8, 10, 11, 15 and 20 of 2026-12-18). The rules
+//! are [`ft_update_core::policy`]'s; this module keeps time for it (one timer a minute, one tick at start), runs its
+//! steps (a check or a download on a short-lived thread, the installer, `update.json`, a notice, the pages) and
+//! answers the two pages' hooks. The only code of the launcher that reaches a network, and it reaches the one address
+//! of [`ft_update_core::manifest::RELEASES`] (a test build may be pointed at a loopback server of the test's own).
+//!
+//! Network (rule 2): a normal build reaches [`ft_update_core::manifest::RELEASES`] unless 03's gate says it is a
+//! development build; a test build reaches only a loopback server named in its `update-test.txt`, and without one it
+//! reaches nothing at all. Both are [`ft_update_core::policy::Place::Development`] to the policy, which then asks
+//! for no network step; this module refuses one anyway should it get it.
+//!
+//! The install (rule 5, decision 20): the policy gives [`Step::Install`] only for 重新启动以更新, and
+//! [`Step::InstallAtExit`] only from [`at_exit`], which the close path calls on the person's 退出. When the Windows
+//! session ends instead, [`session_ending`] is set first and nothing is started: "the session can end any time after
+//! all applications have returned from processing this message" (Microsoft Learn, WM_ENDSESSION, 2026-12-18), and
+//! "Applications that have unsaved data could save the data to a temporary location and restore it the next time the
+//! application starts" (the same page). The downloaded file stays in the record as `pending`, and the next start
+//! installs it before anything else ([`pending_at_start`]), which starts the new version.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ft_update_core::installer;
+use ft_update_core::key::PUBLIC_KEY;
+use ft_update_core::manifest::{self, Manifest, Release};
+#[cfg(feature = "desktop-tests")]
+use ft_update_core::policy::Phase;
+use ft_update_core::policy::{self, CheckOutcome, DownloadFailure, Place, Step, Timing, Updater};
+use ft_update_core::record::{self, Record, Switches};
+use ft_update_core::text;
+use ft_update_core::version::Version;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
+
+use crate::settings;
+use crate::settings::general::UpdateEdit;
+use crate::settings::more::{UpdateAct, UpdateNow};
+use crate::util::log;
+
+/// A check or a download came back; posted by its thread to the launcher window. `WM_APP + 0x3D`: the first value
+/// after the test messages that no module of the launcher uses.
+pub(super) const WM_UPDATE: u32 = WM_APP + 0x3D;
+/// The policy's clock: one tick a minute.
+pub(super) const UPDATE_TIMER: usize = 5;
+const TICK_MS: u32 = 60_000;
+/// Test builds with `fast` in their test file: the clock and the waits in seconds instead of minutes and hours.
+#[cfg(feature = "desktop-tests")]
+const FAST_TICK_MS: u32 = 500;
+#[cfg(feature = "desktop-tests")]
+const FAST: Timing = Timing { first_check: 0, check_every: 10, retry_download: 3, install_timeout: 6 };
+
+/// What the program's binary hands over.
+#[derive(Clone, Debug)]
+pub struct UpdateOptions {
+    /// The binary's version (`CARGO_PKG_VERSION` of the program, not of this library): the one 关于 shows and the one
+    /// a manifest's version is compared with.
+    pub version: &'static str,
+    /// 03's gate found a development build: never an installed copy, so never a network step.
+    pub dev_build: bool,
+}
+
+impl Default for UpdateOptions {
+    fn default() -> UpdateOptions {
+        UpdateOptions { version: env!("CARGO_PKG_VERSION"), dev_build: false }
+    }
+}
+
+/// Test builds only: a file in the data folder that points the update at a server of the test's own, one line per
+/// setting: `url\t<releases address>` (a loopback address, `http://127.0.0.1:<port>/...` or `localhost`; anything
+/// else is refused), `key\t<64 bytes of hex>` (the key the test signed with), `fast` (the waits in seconds) and
+/// `installed` (this copy counts as installed, which no run with `--data-dir` is). Read once at start; a normal build
+/// never reads it. Without the file, or without a `url` line, a test build reaches no network at all.
+#[cfg(feature = "desktop-tests")]
+pub const TEST_FILE: &str = "update-test.txt";
+
+/// What a thread brought back.
+enum Arrived {
+    Checked(CheckOutcome, String),
+    Downloaded(Result<PathBuf, DownloadFailure>, String),
+}
+
+struct Live {
+    updater: Updater,
+    /// The releases address; `None` for a build that reaches nothing (rule 2).
+    releases: Option<String>,
+    user_agent: String,
+    key: Option<[u8; 64]>,
+    data_dir: PathBuf,
+    /// `update.json`.
+    file: PathBuf,
+    hwnd: isize,
+    mailbox: Arc<Mutex<Vec<Arrived>>>,
+    /// A check or download thread is out: no second one until it has reported.
+    working: bool,
+    /// The thread that is out, joined at exit.
+    worker: Option<JoinHandle<()>>,
+    /// Set at exit: a download stops at its next chunk.
+    cancel: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static LIVE: RefCell<Option<Live>> = const { RefCell::new(None) };
+}
+
+static VERSION: OnceLock<&'static str> = OnceLock::new();
+/// The Windows session is ending (WM_QUERYENDSESSION or WM_ENDSESSION seen): no installer is started from here on.
+static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
+
+/// The program's version as the binary handed it over; this library's own before [`start`].
+pub(super) fn version() -> &'static str {
+    VERSION.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// `update.json` as stored, or the defaults.
+fn read_record(file: &Path) -> Record {
+    match std::fs::read_to_string(file) {
+        Ok(t) => match record::decode(&t) {
+            Ok(r) => r,
+            Err(e) => {
+                log(&format!("update: {} not read ({e:?}); the defaults", record::FILE));
+                Record::default()
+            }
+        },
+        Err(_) => Record::default(),
+    }
+}
+
+/// Where this copy stands, by 03's gate and the install folder, then by a test build's file.
+fn placed(opts: &UpdateOptions, data_dir: &Path, data_dir_given: bool) -> Setting {
+    let local_app_data = crate::storage::default_data_dir().parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+    let exe = std::env::current_exe().ok();
+    let place = policy::place(exe.as_deref(), &local_app_data, opts.dev_build, data_dir_given);
+    setting(data_dir, place)
+}
+
+/// The release a stored manifest names; the manifest was verified when it was stored, the file is checked against
+/// its hash before anything is started.
+fn release_of(m: &Manifest) -> Option<Release> {
+    manifest::decode(&manifest::encode(m)).ok()
+}
+
+/// The very first thing of a start, before any window: a downloaded installer that waited through a session's end
+/// is installed now, and it starts the new version. `true`: the installer runs, this process ends at once. Counted
+/// in the record first (rule 4: at most [`policy::MAX_START_INSTALLS`] starts), so a start that comes back to this
+/// version does not loop; a record that cannot be written starts nothing.
+pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_given: bool) -> bool {
+    let Some(current) = Version::parse(opts.version) else { return false };
+    let file = data_dir.join(record::FILE);
+    let record = read_record(&file);
+    if record.pending.is_none() {
+        return false;
+    }
+    let Setting { place, .. } = placed(opts, data_dir, data_dir_given);
+    let mut updater = Updater::new(current, record, place);
+    let Some(release) = updater.pending_to_install().and_then(release_of) else {
+        log("update: a waiting installer in the record, but not for this start; left to the run");
+        return false;
+    };
+    let Some(setup) = ft_update_win::check::verified_file(&installer::folder(data_dir), &release) else {
+        log(&format!("update: the waiting installer {} is not whole; left to the run", release.version));
+        return false;
+    };
+    let _ = updater.pending_start_begun();
+    if write_record(&file, &record::encode(updater.record())).is_err() {
+        log("update: the start count could not be written; the waiting installer is left to the run");
+        return false;
+    }
+    let log_file = installer::log_file(data_dir);
+    #[cfg(not(feature = "desktop-tests"))]
+    let started = match ft_update_win::installer::start(&setup, &log_file) {
+        Ok(pid) => {
+            log(&format!("update: installer {} started at start (process {pid}); it starts the new version", release.version));
+            true
+        }
+        Err(e) => {
+            log(&format!("update: the waiting installer {} could not be started ({e})", release.version));
+            false
+        }
+    };
+    #[cfg(feature = "desktop-tests")]
+    let started = {
+        log(&format!("update: installer {} would start at start (test build)", release.version));
+        hand_in(data_dir, "install-at-start", &format!("{}\t{}", setup.display(), installer::args(&log_file).join("\t")))
+    };
+    started
+}
+
+/// Reads `update.json`, places this copy, resumes a waiting installer, and starts the clock with one tick now (the
+/// check at start, decision 20). Called once, before the message loop, after the pages' hooks are installed.
+pub(super) fn start(opts: UpdateOptions, data_dir: &Path, data_dir_given: bool, hwnd: HWND) {
+    let _ = VERSION.set(opts.version);
+    let Some(current) = Version::parse(opts.version) else {
+        log(&format!("update: the program's version {:?} is not MAJOR.MINOR.PATCH; no update check", opts.version));
+        return;
+    };
+    let file = data_dir.join(record::FILE);
+    let record = read_record(&file);
+    let Setting { place, timing, tick, releases, key } = placed(&opts, data_dir, data_dir_given);
+    let folder = installer::folder(data_dir);
+    let gone = ft_update_win::check::remove_partials(&folder);
+    if gone > 0 {
+        log(&format!("update: {gone} partial download(s) removed"));
+    }
+    log(&format!(
+        "update: version {current}, {}, 自动检查更新 {}, 退出时自动安装更新 {}, last check {:?}, waiting {:?}, key {}",
+        match place {
+            Place::Installed => "an installed copy",
+            Place::Elsewhere => "not an installed copy",
+            Place::Development => "a development build: no network",
+        },
+        on_off(record.switches.auto_check),
+        on_off(record.switches.install_on_exit),
+        record.last_check,
+        record.pending.as_ref().map(|m| m.version.clone()),
+        if key.is_some() { "present" } else { "none" }
+    ));
+    let mut updater = Updater::with_timing(current, record, place, timing);
+    let verified = updater.record().pending.as_ref().and_then(release_of).and_then(|r| ft_update_win::check::verified_file(&folder, &r));
+    let resumed = updater.resume(verified);
+    let live = Live {
+        updater,
+        releases,
+        user_agent: manifest::user_agent(opts.version),
+        key,
+        data_dir: data_dir.to_path_buf(),
+        file,
+        hwnd: hwnd.0 as isize,
+        mailbox: Arc::new(Mutex::new(Vec::new())),
+        working: false,
+        worker: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    LIVE.with(|l| *l.borrow_mut() = Some(live));
+    run(resumed);
+    // SAFETY: a timer on our own window; it goes with the window.
+    if unsafe { SetTimer(Some(hwnd), UPDATE_TIMER, tick, None) } == 0 {
+        log("update: the timer could not be set; checks on their own will not run");
+    }
+    tick_now();
+}
+
+/// What the update runs with: the one setting of a normal build, or a test build's overrides.
+struct Setting {
+    place: Place,
+    timing: Timing,
+    tick: u32,
+    /// `None`: nothing reaches a network (a development build, a test build without a server of the test's own).
+    releases: Option<String>,
+    key: Option<[u8; 64]>,
+}
+
+/// A normal build: the one address, unless 03's gate found a development build, which reaches nothing.
+#[cfg(not(feature = "desktop-tests"))]
+fn setting(_data_dir: &Path, place: Place) -> Setting {
+    let releases = (place != Place::Development).then(|| manifest::RELEASES.to_string());
+    Setting { place, timing: Timing::default(), tick: TICK_MS, releases, key: PUBLIC_KEY }
+}
+
+/// A test build: no network unless the test file ([`TEST_FILE`]) names a loopback server; its other lines are
+/// taken as they are, a line that is not one of them is logged.
+#[cfg(feature = "desktop-tests")]
+fn setting(data_dir: &Path, _place: Place) -> Setting {
+    let mut s = Setting { place: Place::Development, timing: Timing::default(), tick: TICK_MS, releases: None, key: PUBLIC_KEY };
+    let Ok(text) = std::fs::read_to_string(data_dir.join(TEST_FILE)) else {
+        log(&format!("update: no {TEST_FILE}: a test build reaches no network"));
+        return s;
+    };
+    let mut installed = false;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match line.split_once('\t').unwrap_or((line, "")) {
+            ("url", url) if is_loopback(url) => s.releases = Some(url.to_string()),
+            ("url", _) => log(&format!("update: {TEST_FILE}: the url is not a loopback address; refused, no network")),
+            ("key", hex) => match ft_update_core::hex::decode(hex).and_then(|v| <[u8; 64]>::try_from(v).ok()) {
+                Some(k) => s.key = Some(k),
+                None => log(&format!("update: {TEST_FILE}: the key is not 64 bytes of hex; the build's own stays")),
+            },
+            ("fast", _) => {
+                s.timing = FAST;
+                s.tick = FAST_TICK_MS;
+            }
+            ("installed", _) => installed = true,
+            _ => log(&format!("update: {TEST_FILE}: a line not understood")),
+        }
+    }
+    if s.releases.is_some() {
+        s.place = if installed { Place::Installed } else { Place::Elsewhere };
+    }
+    log(&format!("update: {TEST_FILE} read; the test's server, key or clock stand in; network {}", if s.releases.is_some() { "to the test's server" } else { "none" }));
+    s
+}
+
+/// `http://127.x.x.x[:port]/...` or `http://localhost[:port]/...`, the only addresses a test build may reach.
+#[cfg(feature = "desktop-tests")]
+fn is_loopback(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let host = rest.split(['/', '?', ':']).next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host.starts_with("127.")
+}
+
+/// Test builds only: what would have been started, written to the data folder's `desk-handed.txt` the way
+/// `pr9::hand` does, for a moment with no app yet (the install at start).
+#[cfg(feature = "desktop-tests")]
+fn hand_in(data_dir: &Path, kind: &str, what: &str) -> bool {
+    use std::io::Write;
+    let line = format!("{kind}\t{}\n", what.replace('\\', "\\\\").replace('\n', "\\n"));
+    std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("desk-handed.txt")).and_then(|mut f| f.write_all(line.as_bytes())).is_ok()
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b { "on" } else { "off" }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Runs `f` on the policy and returns its steps; nothing of the app is called while the state is borrowed.
+fn drive(f: impl FnOnce(&mut Updater, u64) -> Vec<Step>) -> Vec<Step> {
+    let now = now_secs();
+    LIVE.with(|l| l.borrow_mut().as_mut().map(|live| f(&mut live.updater, now))).unwrap_or_default()
+}
+
+/// The timer: anything a thread brought back first, then the policy's tick.
+pub(super) fn tick() {
+    drain();
+    tick_now();
+}
+
+fn tick_now() {
+    let uptime = super::with(|a| a.start.elapsed().as_secs()).unwrap_or(0);
+    run(drive(|u, now| u.tick(now, uptime)));
+}
+
+/// What the check and download threads brought back, applied; [`WM_UPDATE`]'s body, and part of every mailbox drain,
+/// so a result whose post failed arrives with the next message.
+pub(super) fn drain() {
+    let arrived: Vec<Arrived> = LIVE.with(|l| l.borrow().as_ref().map(|live| std::mem::take(&mut *live.mailbox.lock().unwrap_or_else(|e| e.into_inner())))).unwrap_or_default();
+    for a in arrived {
+        LIVE.with(|l| {
+            if let Some(live) = l.borrow_mut().as_mut() {
+                live.working = false;
+            }
+        });
+        let steps = match a {
+            Arrived::Checked(outcome, detail) => {
+                log(&format!("update: check: {detail}"));
+                drive(|u, now| u.checked(now, outcome))
+            }
+            Arrived::Downloaded(result, detail) => {
+                log(&format!("update: download: {detail}"));
+                drive(|u, now| u.downloaded(now, result))
+            }
+        };
+        run(steps);
+    }
+}
+
+fn run(steps: Vec<Step>) {
+    for step in steps {
+        match step {
+            Step::Check => start_check(),
+            Step::Download(release) => start_download(release),
+            Step::Install(release, file) => install(&release.version, &file),
+            Step::InstallAtExit(release, file) => install_at_exit(&release.version, &file),
+            Step::Save => {
+                let _ = save();
+            }
+            Step::Notify(text) => super::show_notice(&text),
+            Step::Refresh => refresh(),
+        }
+    }
+}
+
+/// The pages follow the state, and a test build writes it.
+fn refresh() {
+    settings::more::refresh();
+    super::write_test_state();
+}
+
+/// The releases address, or the arrival that stands for a step refused: this build reaches nothing (rule 2).
+fn endpoint(refused: impl FnOnce() -> Arrived) -> Option<String> {
+    let releases = LIVE.with(|l| l.borrow().as_ref().and_then(|live| live.releases.clone()));
+    if releases.is_none() {
+        log("update: a network step in a build that reaches nothing: refused");
+        LIVE.with(|l| {
+            if let Some(live) = l.borrow_mut().as_mut() {
+                live.mailbox.lock().unwrap_or_else(|e| e.into_inner()).push(refused());
+            }
+        });
+    }
+    releases
+}
+
+/// The check on a thread of its own; its outcome comes back through the mailbox.
+fn start_check() {
+    let Some(releases) = endpoint(|| Arrived::Checked(CheckOutcome::Unreachable, "no network in this build".into())) else {
+        return;
+    };
+    let Some((url, agent, key, mailbox, hwnd)) = LIVE.with(|l| {
+        let mut l = l.borrow_mut();
+        let live = l.as_mut()?;
+        if live.working {
+            return None;
+        }
+        live.working = true;
+        Some((manifest::manifest_url(&releases), live.user_agent.clone(), live.key, live.mailbox.clone(), live.hwnd))
+    }) else {
+        return;
+    };
+    let work = move || {
+        let done = ft_update_win::check::check(&url, &agent, key.as_ref());
+        deliver(&mailbox, hwnd, Arrived::Checked(done.outcome, done.detail));
+    };
+    match std::thread::Builder::new().name("ft-update-check".into()).spawn(work) {
+        Ok(handle) => keep_worker(handle),
+        Err(e) => {
+            log(&format!("update: the check thread could not start ({e})"));
+            LIVE.with(|l| {
+                if let Some(live) = l.borrow_mut().as_mut() {
+                    live.working = false;
+                    live.mailbox.lock().unwrap_or_else(|e| e.into_inner()).push(Arrived::Checked(CheckOutcome::Unreachable, "no thread".into()));
+                }
+            });
+        }
+    }
+}
+
+fn keep_worker(handle: JoinHandle<()>) {
+    LIVE.with(|l| {
+        if let Some(live) = l.borrow_mut().as_mut() {
+            live.worker = Some(handle);
+        }
+    });
+}
+
+/// The Windows session is ending: from here on no installer is started, not at exit and not by a button; the file
+/// waits in the record for the next start.
+pub(super) fn session_ending() {
+    if !SESSION_ENDING.swap(true, Ordering::SeqCst) {
+        log("update: the Windows session ends; no installer is started; a downloaded file waits for the next start");
+    }
+}
+
+/// The person's 退出, before the windows go: a downloaded file is installed as FinalTools exits when
+/// 退出时自动安装更新 is on (decision 20), never while the Windows session is ending.
+pub(super) fn at_exit() {
+    if SESSION_ENDING.load(Ordering::SeqCst) {
+        return;
+    }
+    run(drive(|u, _| u.at_exit()));
+}
+
+/// At exit: a download under way is stopped and its thread given [`STOP_WITHIN`] to end, then every partial file
+/// goes. Nothing else of the update is touched; the next run reads `update.json` as it was last written.
+pub(super) fn stop() {
+    let Some((cancel, worker, folder)) = LIVE.with(|l| {
+        let mut l = l.borrow_mut();
+        let live = l.as_mut()?;
+        Some((live.cancel.clone(), live.worker.take(), installer::folder(&live.data_dir)))
+    }) else {
+        return;
+    };
+    cancel.store(true, Ordering::SeqCst);
+    if let Some(handle) = worker {
+        let until = Instant::now() + STOP_WITHIN;
+        while !handle.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            log("update: a transfer did not stop in time; left to the process's end");
+        }
+    }
+    let gone = ft_update_win::check::remove_partials(&folder);
+    if gone > 0 {
+        log(&format!("update: {gone} partial download(s) removed at exit"));
+    }
+}
+
+/// How long the exit waits for a transfer to stop.
+const STOP_WITHIN: Duration = Duration::from_secs(2);
+
+/// The download on a thread of its own, into the data folder's `updates`.
+fn start_download(release: Release) {
+    let Some(releases) = endpoint(|| Arrived::Downloaded(Err(DownloadFailure::Fetch), "no network in this build".into())) else {
+        return;
+    };
+    let Some((url, agent, folder, mailbox, hwnd, cancel)) = LIVE.with(|l| {
+        let mut l = l.borrow_mut();
+        let live = l.as_mut()?;
+        if live.working {
+            return None;
+        }
+        live.working = true;
+        Some((manifest::installer_url(&releases, &release.version), live.user_agent.clone(), installer::folder(&live.data_dir), live.mailbox.clone(), live.hwnd, live.cancel.clone()))
+    }) else {
+        return;
+    };
+    let work = move || {
+        let done = ft_update_win::check::download(&url, &agent, &release, &folder, &cancel);
+        deliver(&mailbox, hwnd, Arrived::Downloaded(done.outcome, done.detail));
+    };
+    match std::thread::Builder::new().name("ft-update-download".into()).spawn(work) {
+        Ok(handle) => keep_worker(handle),
+        Err(e) => {
+            log(&format!("update: the download thread could not start ({e})"));
+            LIVE.with(|l| {
+                if let Some(live) = l.borrow_mut().as_mut() {
+                    live.working = false;
+                    live.mailbox.lock().unwrap_or_else(|e| e.into_inner()).push(Arrived::Downloaded(Err(DownloadFailure::Fetch), "no thread".into()));
+                }
+            });
+        }
+    }
+}
+
+/// On the thread: the result into the mailbox, then a post to the window; a failed post is picked up by the next
+/// mailbox drain.
+fn deliver(mailbox: &Mutex<Vec<Arrived>>, hwnd: isize, arrived: Arrived) {
+    mailbox.lock().unwrap_or_else(|e| e.into_inner()).push(arrived);
+    // SAFETY: posting a message with no pointers to the launcher window.
+    let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_UPDATE, WPARAM(0), LPARAM(0)) };
+}
+
+/// 重新启动以更新: starts the verified installer silently; it closes FinalTools itself and starts the new version at
+/// its end (decision 15). A test build records what it would have started and starts nothing.
+fn install(version: &Version, file: &Path) {
+    let Some(log_file) = LIVE.with(|l| l.borrow().as_ref().map(|live| installer::log_file(&live.data_dir))) else { return };
+    if SESSION_ENDING.load(Ordering::SeqCst) {
+        log(&format!("update: installer {version} not started: the Windows session ends"));
+        run(drive(|u, now| u.install_started(now, false)));
+        return;
+    }
+    #[cfg(not(feature = "desktop-tests"))]
+    let ok = match ft_update_win::installer::start(file, &log_file) {
+        Ok(pid) => {
+            log(&format!("update: installer {version} started (process {pid}); FinalTools will be closed by it"));
+            true
+        }
+        Err(e) => {
+            log(&format!("update: the installer {version} could not be started ({e})"));
+            false
+        }
+    };
+    #[cfg(feature = "desktop-tests")]
+    let ok = {
+        log(&format!("update: installer {version} would start (test build)"));
+        super::pr9::hand("install", &format!("{}\t{}", file.display(), installer::args(&log_file).join("\t")))
+    };
+    run(drive(|u, now| u.install_started(now, ok)));
+}
+
+/// 退出 with a downloaded file: the installer is started silently and told not to start the new version
+/// (`/NOSTART=1`); FinalTools goes on exiting, and nothing is reported back. The file stays in the record: should the
+/// installer not run, the next start installs it.
+fn install_at_exit(version: &Version, file: &Path) {
+    let Some(log_file) = LIVE.with(|l| l.borrow().as_ref().map(|live| installer::log_file(&live.data_dir))) else { return };
+    #[cfg(not(feature = "desktop-tests"))]
+    match ft_update_win::installer::start_at_exit(file, &log_file) {
+        Ok(pid) => log(&format!("update: installer {version} started at exit (process {pid}); it does not start FinalTools")),
+        Err(e) => log(&format!("update: the installer {version} could not be started at exit ({e}); it waits for the next start")),
+    }
+    #[cfg(feature = "desktop-tests")]
+    {
+        log(&format!("update: installer {version} would start at exit (test build)"));
+        super::pr9::hand("install-at-exit", &format!("{}\t{}", file.display(), installer::args_at_exit(&log_file).join("\t")));
+    }
+}
+
+/// `update.json` as the policy holds it; the policy hears whether it was written (rule 3).
+fn save() -> std::io::Result<()> {
+    let Some((file, text)) = LIVE.with(|l| l.borrow().as_ref().map(|live| (live.file.clone(), record::encode(live.updater.record())))) else {
+        return Ok(());
+    };
+    let r = write_record(&file, &text);
+    let ok = r.is_ok();
+    LIVE.with(|l| {
+        if let Some(live) = l.borrow_mut().as_mut() {
+            live.updater.saved(ok);
+        }
+    });
+    r
+}
+
+fn write_record(file: &Path, text: &str) -> std::io::Result<()> {
+    let r = ft_win_common::files::write_replace(file, text);
+    if let Err(e) = &r {
+        log(&format!("update: {} not written ({e})", record::FILE));
+    }
+    r
+}
+
+// ------------------------------------------------------------------------------------------------ the pages' hooks
+
+/// The 常规 page: the switches as stored; `None` before [`start`], when the page shows none.
+pub(super) fn switches_current() -> Option<Switches> {
+    LIVE.with(|l| l.borrow().as_ref().map(|live| live.updater.switches()))
+}
+
+/// The 常规 page: one switch clicked. The record with the new switch is written first; only then does the policy
+/// take the switch (rule 3): a write that fails leaves the switch, the phase and everything else as they were, and
+/// the page says so.
+pub(super) fn switches_apply(edit: UpdateEdit) -> Result<Switches, String> {
+    let not_saved = || settings::general::text::NOT_SAVED.to_string();
+    let old = switches_current().ok_or_else(not_saved)?;
+    let mut new = old;
+    match edit {
+        UpdateEdit::AutoCheck(on) => new.auto_check = on,
+        UpdateEdit::InstallOnExit(on) => new.install_on_exit = on,
+    }
+    let Some((file, text)) = LIVE.with(|l| l.borrow().as_ref().map(|live| (live.file.clone(), record::encode(&live.updater.record_with(new))))) else {
+        return Err(not_saved());
+    };
+    if write_record(&file, &text).is_err() {
+        return Err(not_saved());
+    }
+    log(&format!("update: 自动检查更新 {}, 退出时自动安装更新 {}", on_off(new.auto_check), on_off(new.install_on_exit)));
+    let steps = drive(|u, _| {
+        u.saved(true);
+        u.set_switches(new)
+    });
+    run(steps);
+    Ok(new)
+}
+
+/// The 关于 page: the status line and which buttons show.
+pub(super) fn current() -> UpdateNow {
+    status_now().unwrap_or_default()
+}
+
+fn status_now() -> Option<UpdateNow> {
+    let now = now_secs();
+    LIVE.with(|l| {
+        l.borrow().as_ref().map(|live| {
+            let s = live.updater.status(now);
+            UpdateNow { line: s.line, can_check: s.can_check, can_install: s.can_install, can_open: s.page.is_some() }
+        })
+    })
+}
+
+/// The 关于 page: one of its buttons pressed.
+pub(super) fn act(act: UpdateAct) -> UpdateNow {
+    match act {
+        UpdateAct::Check => {
+            log("update: 检查更新 clicked");
+            run(drive(|u, _| u.check_asked()));
+        }
+        UpdateAct::Install => {
+            log("update: 重新启动以更新 clicked");
+            run(drive(|u, now| u.install_asked(now)));
+        }
+        UpdateAct::OpenPage => {
+            let now = now_secs();
+            // The page is the browser's business, not a request of this program: a build that reaches nothing still
+            // names the real one.
+            let url = LIVE.with(|l| l.borrow().as_ref().map(|live| manifest::release_page(live.releases.as_deref().unwrap_or(manifest::RELEASES), live.updater.status(now).page.flatten().as_ref())));
+            let Some(url) = url else { return current() };
+            let opened = super::with(|a| a.system.clone()).is_some_and(|s| s.open_address(&url) == ft_actions_core::action::Outcome::Done);
+            log(&format!("update: 打开下载页面 {}", if opened { "opened" } else { "failed" }));
+            let line = if opened { text::OPENED } else { text::OPEN_FAILED };
+            return UpdateNow { line: line.to_string(), ..current() };
+        }
+    }
+    current()
+}
+
+/// Test builds only: `update\t<自动检查更新>\t<退出时自动安装更新>\t<phase>\t<check button>\t<install button>\t<page button>\t<line>`,
+/// and `update_line\t<text>` for the 常规 page's line while that page is shown.
+#[cfg(feature = "desktop-tests")]
+pub(super) fn test_lines() -> String {
+    let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
+    let mut out = String::new();
+    let now = now_secs();
+    let line = LIVE.with(|l| {
+        l.borrow().as_ref().map(|live| {
+            let s = live.updater.status(now);
+            let sw = live.updater.switches();
+            let phase = match live.updater.phase() {
+                Phase::Idle => "idle",
+                Phase::Checking { .. } => "checking",
+                Phase::Found(_) => "found",
+                Phase::Downloading { .. } => "downloading",
+                Phase::Ready { .. } => "ready",
+                Phase::Installing { .. } => "installing",
+            };
+            format!(
+                "update\t{}\t{}\t{phase}\t{}\t{}\t{}\t{}\n",
+                on_off(sw.auto_check),
+                on_off(sw.install_on_exit),
+                u8::from(s.can_check),
+                u8::from(s.can_install),
+                u8::from(s.page.is_some()),
+                esc(&s.line)
+            )
+        })
+    });
+    if let Some(l) = line {
+        out.push_str(&l);
+    }
+    if let Some(l) = settings::general::test_update_line() {
+        out.push_str(&format!("update_line\t{}\n", esc(&l)));
+    }
+    out
+}

@@ -172,24 +172,36 @@ impl Form {
         let column = (width - 2 * inset).max(1);
         let mut y = inset;
         let mut row: Option<(i32, i32, i32)> = None; // (top, right edge, height)
-        for (n, i) in self.items.iter().filter(|i| !i.hidden).enumerate() {
+        // A hidden item that began a row (and whether it began a block): the next shown item of that row begins it
+        // instead of going beside what is above, which would put it past the right edge.
+        let mut lead: Option<bool> = None;
+        for i in &self.items {
+            if i.hidden {
+                if !i.beside {
+                    lead = Some(i.block);
+                }
+                continue;
+            }
+            let (beside, block) = match lead.take() {
+                Some(block) if i.beside => (false, block),
+                _ => (i.beside, i.block),
+            };
             let h = s(i.height, dpi);
             let w = i.width.map_or(column, |w| s(w, dpi).min(column));
             let (left, top) = match row {
-                Some((top, right, _)) if i.beside => (right + s(ITEM_GAP_DIP, dpi), top),
+                Some((top, right, _)) if beside => (right + s(ITEM_GAP_DIP, dpi), top),
                 Some((top, _, rh)) => {
-                    let gap = if i.block { s(BLOCK_GAP_DIP, dpi) } else { s(ITEM_GAP_DIP, dpi) };
+                    let gap = if block { s(BLOCK_GAP_DIP, dpi) } else { s(ITEM_GAP_DIP, dpi) };
                     (inset, top + rh + gap)
                 }
                 None => (inset, y),
             };
-            let _ = n;
             let framed = matches!(i.kind, Kind::Field | Kind::Choice | Kind::List | Kind::Text);
             let r = RECT { left, top: top - scroll, right: left + w, bottom: top - scroll + h };
             let r = if framed { RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 } } else { r };
             place(i.hwnd, r);
             let rh = match row {
-                Some((rt, _, rh)) if i.beside && rt == top => rh.max(h),
+                Some((rt, _, rh)) if beside && rt == top => rh.max(h),
                 _ => h,
             };
             row = Some((top, left + w, rh));

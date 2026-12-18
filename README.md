@@ -16,6 +16,21 @@ unrecognized file the first time: compare its SHA-256 with `SHA256SUMS.txt` from
 「更多信息」→「仍要运行」. Settings and history live in `%LOCALAPPDATA%\FinalTools\launcher`; uninstalling asks whether
 to keep them (the default keeps them). Silent install: `FinalTools-<version>-Setup.exe /VERYSILENT /NORESTART`.
 
+## Updates
+
+FinalTools checks for a new version by itself (设置 → 常规 → 自动检查更新, on by default): when it starts and then
+every six hours it fetches one small signed file, `FinalTools-update.json`, from the latest release of this
+repository and sends nothing but its own name and version. That is the only network request the program makes;
+with the switch off it makes none. An installed copy downloads a new version in the background and verifies it
+against the signed manifest; a notice and 设置 → 关于 then offer 重新启动以更新, which installs it at once and starts
+the new version. Otherwise it is installed silently as FinalTools exits (设置 → 常规 → 退出时自动安装更新, on by
+default) without starting it again, or, when Windows was shutting down or signing out, at the next start before
+anything else. It is never installed while FinalTools is in use. 检查更新 and 打开下载页面 are on 关于 too; retries
+on their own are bounded (a cut download hourly, three times; the install at start twice), and 检查更新 always
+works. A copy that was not installed by the installer, a development build (`cargo run`) and a test build install
+nothing; the last two never contact GitHub. The state lives in `%LOCALAPPDATA%\FinalTools\launcher\update.json`.
+Details in `docs/06-update/design.md`.
+
 ## Making a release
 
 Needs Rust (as for any build), Inno Setup 7 (`winget install --id JRSoftware.InnoSetup.7 --exact`) and, to publish,
@@ -27,8 +42,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1
 ```
 
 which builds offline from the lockfile, runs the non-desktop tests, builds `target\installer\FinalTools-<version>-Setup.exe`
-and `SHA256SUMS.txt`, and prints the publish command. Publishing is a separate, explicit step:
-`scripts\release.ps1 -Publish -Notes <release notes file>`. Details in `docs/05-installer/design.md`.
+and `SHA256SUMS.txt`, writes and signs `FinalTools-update.json` (the release signing key is read from the maintainer's
+1Password with one `op read`; `-SkipSign` for a dry run without it), and prints the publish command. Publishing is a
+separate, explicit step: `scripts\release.ps1 -Publish -Notes <release notes file>`, which uploads all three files.
+Details in `docs/05-installer/design.md` and `docs/06-update/design.md`.
 
 ## How this repository is built
 
