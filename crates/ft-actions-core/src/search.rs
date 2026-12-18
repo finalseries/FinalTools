@@ -142,14 +142,16 @@ impl Engine {
     }
 }
 
-/// REQ-322: the list on first run, every engine enabled.
+/// REQ-322: the list on first run, and what 恢复默认列表 puts back. Google comes first and is the only engine
+/// enabled; 必应 and 百度 are listed, switched off (the owner's ruling of 2026-12-18). A list already saved is kept
+/// as it is.
 pub fn default_engines() -> Vec<Engine> {
     [
-        ("必应", "https://www.bing.com/search?q={q}"),
-        ("Google", "https://www.google.com/search?q={q}"),
-        ("百度", "https://www.baidu.com/s?wd={q}"),
+        ("Google", "https://www.google.com/search?q={q}", true),
+        ("必应", "https://www.bing.com/search?q={q}", false),
+        ("百度", "https://www.baidu.com/s?wd={q}", false),
     ]
     .into_iter()
-    .map(|(name, template)| Engine::new(name, template, true).expect("the default engines are valid"))
+    .map(|(name, template, enabled)| Engine::new(name, template, enabled).expect("the default engines are valid"))
     .collect()
 }

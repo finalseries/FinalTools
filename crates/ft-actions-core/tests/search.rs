@@ -47,12 +47,13 @@ fn req_322_the_default_list() {
         .into_iter()
         .map(|e| (e.name().to_owned(), e.template.as_str().to_owned(), e.enabled))
         .collect();
+    // Google first and the only one switched on; 必应 and 百度 listed, switched off (the owner's ruling of 2026-12-18).
     let expected = [
-        ("必应", "https://www.bing.com/search?q={q}"),
-        ("Google", "https://www.google.com/search?q={q}"),
-        ("百度", "https://www.baidu.com/s?wd={q}"),
+        ("Google", "https://www.google.com/search?q={q}", true),
+        ("必应", "https://www.bing.com/search?q={q}", false),
+        ("百度", "https://www.baidu.com/s?wd={q}", false),
     ]
-    .map(|(n, t)| (n.to_owned(), t.to_owned(), true));
+    .map(|(n, t, on)| (n.to_owned(), t.to_owned(), on));
     assert_eq!(engines, expected);
 }
 

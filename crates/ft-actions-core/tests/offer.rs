@@ -79,11 +79,21 @@ fn editor() -> FrontWindow {
     FrontWindow { program: "notepad.exe".into(), kind: WindowKind::Other }
 }
 
-/// The three default engines' actions for a text that encodes as `encoded`, in list order (REQ-322, REQ-323).
+/// The default list with every engine switched on: Google, 必应, 百度. The default itself enables Google alone.
+fn all_on() -> ActionSettings {
+    let mut s = ActionSettings::default();
+    for e in &mut s.engines {
+        e.enabled = true;
+    }
+    s
+}
+
+/// The three default engines' actions for a text that encodes as `encoded`, in list order (REQ-322, REQ-323), with
+/// every engine switched on ([`all_on`]).
 fn searches(encoded: &str) -> Vec<A> {
     [
-        ("必应", "https://www.bing.com/search?q="),
         ("Google", "https://www.google.com/search?q="),
+        ("必应", "https://www.bing.com/search?q="),
         ("百度", "https://www.baidu.com/s?wd="),
     ]
     .into_iter()
@@ -127,7 +137,7 @@ fn req_309_which_content_the_rules_look_at() {
         (Some(&files), typed, None, O::Query { searched: on_files.clone(), after: vec![] }),
         (Some(&files), typed, Some(&window), O::Query { searched: on_files.clone(), after: vec![] }),
     ];
-    let settings = ActionSettings::default();
+    let settings = all_on();
     for (i, (attached, typed, window, expected)) in cases.into_iter().enumerate() {
         assert_eq!(show(&cx(attached, typed, window), &settings), expected, "case {i}");
     }
@@ -197,7 +207,7 @@ fn spec_2_2_file_and_window_conditions() {
 
 #[test]
 fn k06_k07_k08_recognition_in_section_two_before_web_search() {
-    let settings = ActionSettings::default();
+    let settings = all_on();
     assert_eq!(view(&after("github.com/rust-lang", &settings)[0]), A::OpenUrl("https://github.com/rust-lang".into()));
     for typed in ["3.14", "v1.2", "hello world.com"] {
         let kinds: Vec<ContentKind> = after(typed, &settings).iter().map(ContentAction::kind).collect();
@@ -220,14 +230,15 @@ fn req_301_whitespace_alone_is_an_empty_input() {
 
 #[test]
 fn k12_attached_text_is_searched_and_found_by_engine_name() {
-    let settings = ActionSettings::default();
+    let settings = all_on();
     let hello = Attached::Text("hello".into());
     assert_eq!(show(&cx(Some(&hello), "", None), &settings), O::Attached(searches("hello")));
     let Offer::Query { searched, after } = offer(&cx(Some(&hello), "bing", None), &settings) else { panic!() };
     assert_eq!(views(&searched), searches("hello"));
     assert_eq!(after, []);
-    let names: Vec<String> = searched[0].names().into_iter().map(|n| n.into_owned()).collect();
-    assert_eq!(searched[0].display(), "用必应搜索");
+    // 必应 is the second engine of the default list.
+    let names: Vec<String> = searched[1].names().into_iter().map(|n| n.into_owned()).collect();
+    assert_eq!(searched[1].display(), "用必应搜索");
     assert_eq!(names[0], "用必应搜索");
     for name in ["必应", "bing", "网页搜索", "Web Search", "網頁搜尋"] {
         assert!(names.contains(&name.to_owned()), "{name}: {names:?}");
@@ -238,11 +249,11 @@ fn k12_attached_text_is_searched_and_found_by_engine_name() {
 /// `www` find none of them (the operator's decision of 2026-12-07).
 #[test]
 fn k12_the_default_engines_lookup_names() {
-    let searched = after("hello", &ActionSettings::default());
+    let searched = after("hello", &all_on());
     let names: Vec<Vec<String>> =
         searched.iter().map(|a| a.names().into_iter().map(|n| n.into_owned()).collect()).collect();
     let lookups: Vec<&str> = names.iter().map(|n| n[2].as_str()).collect();
-    assert_eq!(lookups, ["bing", "google", "baidu"]);
+    assert_eq!(lookups, ["google", "bing", "baidu"]);
     for (action, names) in searched.iter().zip(&names) {
         for typed in ["com", "www", ".com", "www."] {
             assert!(
@@ -303,7 +314,7 @@ fn req_331_332_attached_files() {
 
 #[test]
 fn req_323_the_text_limit() {
-    let settings = ActionSettings::default();
+    let settings = all_on();
     let kinds = |text: String| match offer(&cx(Some(&Attached::Text(text)), "", None), &settings) {
         Offer::Attached(list) => list.iter().filter(|a| a.kind() == ContentKind::WebSearch).count(),
         other => panic!("{other:?}"),
@@ -343,7 +354,7 @@ fn req_323_one_action_per_enabled_engine_in_list_order() {
 
 #[test]
 fn spec_2_8_switched_off_actions_appear_nowhere() {
-    let mut settings = ActionSettings::default();
+    let mut settings = all_on();
     settings.disabled.insert(ContentKind::OpenUrl.into());
     settings.disabled.insert(ContentKind::OpenInTerminal.into());
     assert_eq!(views(&after("example.com", &settings)), searches("example.com"));

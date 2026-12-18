@@ -206,7 +206,7 @@ mod tests {
         let s = apply(&s, &edit(&s, 3, RowOp::Up)).unwrap();
         assert_eq!(s.engines[2].name(), "Ex");
         let s = apply(&s, &edit(&s, 0, RowOp::Up)).unwrap();
-        assert_eq!(s.engines[0].name(), "必应", "the first row does not move up");
+        assert_eq!(s.engines[0].name(), "Google", "the first row does not move up");
         let s = apply(&s, &edit(&s, 2, RowOp::Toggle)).unwrap();
         assert!(!s.engines[2].enabled);
         let save = |name: &str| RowOp::Save { name: name.into(), template: "https://e.com/{q}".into() };
