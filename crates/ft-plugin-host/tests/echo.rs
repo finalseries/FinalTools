@@ -192,15 +192,16 @@ fn a_trap_a_bad_tree_a_flood_or_a_repeated_request_stops_the_plug_in() {
 }
 
 #[test]
-fn fuel_and_memory_are_limited_and_memory_comes_back_on_drop() {
+fn time_and_memory_are_limited_and_memory_comes_back_on_drop() {
     for engine in engines() {
-        // Enough fuel to open and draw, not enough to spin for long: the debug interpreter runs about five million
-        // fuel units a second on a busy machine.
-        let limits = Limits { fuel_per_message: 5_000_000, ..Limits::default() };
+        // A spin is looked at after each slice of a million fuel units and ended when the message's two seconds
+        // are up.
+        let limits = Limits { fuel_per_slice: 1_000_000, time_per_message: std::time::Duration::from_secs(2), ..Limits::default() };
         let (mut s, _) = open(&engine, echo_plugin(), limits);
         let t = std::time::Instant::now();
-        assert_eq!(s.input("!spin"), Err(Fault::Trap(Trap::Fuel)));
-        assert!(t.elapsed() < std::time::Duration::from_secs(60), "{:?}", t.elapsed());
+        assert_eq!(s.input("!spin"), Err(Fault::Trap(Trap::Time)));
+        assert!(t.elapsed() >= std::time::Duration::from_secs(2) && t.elapsed() < std::time::Duration::from_secs(30), "{:?}", t.elapsed());
+        assert_eq!(s.input("x"), Err(Fault::Stopped));
 
         let limits = Limits { memory_bytes: 64 << 20, ..Limits::default() };
         let (mut s, _) = open(&engine, echo_plugin(), limits);

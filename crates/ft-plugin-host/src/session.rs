@@ -15,7 +15,7 @@ use ft_plugin_core::protocol::{self, FileId, FileOutcome, FromPlugin, Header, Ht
 use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
 use ft_plugin_core::{wire, API};
 
-use crate::engine::{Engine, LoadError, Sandbox, Trap};
+use crate::engine::{Engine, LoadError, Sandbox, Stop, Trap, Watch};
 use crate::Limits;
 
 /// Pictures a plug-in may have sent at once (their bytes together are bounded by [`crate::Limits::picture_bytes`]).
@@ -99,6 +99,8 @@ pub struct Session {
     requests: HashMap<RequestId, Pending>,
     pictures: HashMap<PictureId, Vec<u8>>,
     picture_bytes: usize,
+    /// The program's handle to end a running call from another thread ([`Session::stop_handle`]).
+    stop: Stop,
     state: State,
 }
 
@@ -113,8 +115,14 @@ impl Session {
     /// Checks `plugin`'s manifest again, loads `wasm` under it and sends `Open`; the actions are the plug-in's
     /// first tree.
     pub fn open(engine: &Engine, plugin: Plugin, wasm: &[u8], limits: Limits) -> Result<(Session, Vec<Action>), Fault> {
+        Session::open_with(engine, plugin, wasm, limits, Stop::new())
+    }
+
+    /// [`Session::open`] under a [`Stop`] the program already holds, so that the load and `Open` can be ended from
+    /// another thread too (the panel closed while the plug-in was still starting).
+    pub fn open_with(engine: &Engine, plugin: Plugin, wasm: &[u8], limits: Limits, stop: Stop) -> Result<(Session, Vec<Action>), Fault> {
         let plugin = manifest::check(&plugin.to_manifest()).map_err(Fault::Manifest)?;
-        let sandbox = engine.load(wasm, &limits).map_err(Fault::Load)?;
+        let sandbox = engine.load(wasm, &limits, &stop).map_err(Fault::Load)?;
         let mut session = Session {
             plugin,
             limits,
@@ -126,10 +134,18 @@ impl Session {
             requests: HashMap::new(),
             pictures: HashMap::new(),
             picture_bytes: 0,
+            stop,
             state: State::Open,
         };
         let actions = session.send(ToPlugin::Open { api: API }, Vec::new())?;
         Ok((session, actions))
+    }
+
+    /// A handle the program keeps on its interface thread while this session runs on the plug-in's: using it ends the
+    /// call that is running at the end of its current fuel slice with [`Trap::Cancelled`] (and so stops the session),
+    /// and every later call. The way to close a panel whose plug-in is busy.
+    pub fn stop_handle(&self) -> Stop {
+        self.stop.clone()
     }
 
     pub fn plugin(&self) -> &Plugin {
@@ -284,9 +300,12 @@ impl Session {
         let mut replies = 0usize;
         let mut bytes = 0usize;
         let (reply_limit, byte_limit) = (self.limits.replies_per_message, self.limits.bytes_per_message);
+        // One time limit for the whole program call, the session's own answers included.
+        let stop = self.stop.clone();
+        let watch = Watch::new(&stop, &self.limits);
         while let Some((message, payload)) = queue.pop_front() {
             let frame = wire::to_plugin(&message, &payload);
-            let frames = self.sandbox.handle(&frame).map_err(Fault::Trap)?;
+            let frames = self.sandbox.handle(&frame, &watch).map_err(Fault::Trap)?;
             bytes = bytes.saturating_add(frames.iter().map(Vec::len).sum());
             if bytes > byte_limit {
                 return Err(Fault::Bytes);

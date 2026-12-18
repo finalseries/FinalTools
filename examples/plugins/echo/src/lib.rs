@@ -5,12 +5,13 @@
 //! for the document.
 //!
 //! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests of the sandbox:
-//! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!trap` panics, `!flood` sends a hundred
-//! trees, `!bad` sends a tree the host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`,
-//! `!http <url>`, `!write <name>` (five bytes), `!picture` and `!reveal <file>` make those requests,
-//! `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and `!greedy` makes the plug-in answer every
-//! message from then on with a read of file 1, `!greedy <url>` with a request for that address (the loop a host must
-//! bound). What came back is shown where the typed text is.
+//! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!busy <n>` works through `n` million rounds of
+//! a hash and says so (long, but it ends), `!trap` panics, `!flood` sends a hundred trees, `!bad` sends a tree the
+//! host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`, `!http <url>`, `!write <name>`
+//! (five bytes), `!picture` and `!reveal <file>` make those requests, `!pictures <n> <KiB>` sends `n` pictures of
+//! that size in one call, and `!greedy` makes the plug-in answer every message from then on with a read of file 1,
+//! `!greedy <url>` with a request for that address (the loop a host must bound). What came back is shown where the
+//! typed text is.
 
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RequestId, ToPlugin, WriteOutcome};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
@@ -119,6 +120,14 @@ impl Echo {
                 let mib: usize = arg.parse().unwrap_or(1);
                 self.grown.push(vec![1u8; mib << 20]);
                 self.typed = format!("grown to {} MiB", self.grown.iter().map(Vec::len).sum::<usize>() >> 20);
+            }
+            "busy" => {
+                let rounds: u64 = arg.parse::<u64>().unwrap_or(1) * 1_000_000;
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for i in 0..rounds {
+                    h = std::hint::black_box((h ^ i).wrapping_mul(0x0100_0000_01b3));
+                }
+                self.typed = format!("busy {arg}: {h:016x}");
             }
             "spin" => loop {
                 std::hint::black_box(());

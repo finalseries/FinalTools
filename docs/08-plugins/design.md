@@ -191,7 +191,8 @@ For each message the host calls `ft_alloc`, writes the frame, calls `ft_handle`.
 calls `ft_send` for each frame it answers with, in the order the host is to act on them, and returns; the host
 collects the frames during the call, checks each (`wire::from_plugin`, then `FromPlugin::check`) and acts on them
 after `ft_handle` returned. Nothing happens between calls: a plug-in has no thread, no timer, no entry but
-`ft_handle`, and the host calls it from one thread. A trap, a frame the host cannot read, a message that fails the
+`ft_handle`, and the host calls it from one thread (the program's thread for that plug-in, not the interface's;
+section 7). A trap, a frame the host cannot read, a message that fails the
 check, more than the host's number of frames in one call, or `ft_api` not equal to `API`, stops the plug-in: the
 panel closes and the instance is dropped.
 
@@ -238,8 +239,14 @@ less private memory with a plug-in open and 1 MB less at rest, and a load fifty 
 panel that is summoned by a keyword and dropped when it closes. What it gives up is speed inside the plug-in: on the
 one workload measured, a byte-at-a-time hash over 16 and 64 MiB, two and a half times slower than machine code.
 That is the measured fact; how a real plug-in's work compares (an image codec is not a hash loop) is for that
-plug-in's pull request to measure, with the fuel limit per message and settable if it turns out to need more.
-Should a plug-in ever need Cranelift's speed, the trait is where it would go back in.
+plug-in's pull request to measure. Long work is not cut off for being long: fuel only slices a call so the host can
+look at it, and the bound is the time limit per message (section 7). The first such measure: TinyImg (the plug-in
+repository's head `52c144f`, release wasm, release host, default limits, 2026-12-19) compressing its test images
+took 3.2 s for `gradient.png` (282 KB to 123 KB), 3.3 s for `screenshot.png` (88 KB to 23 KB) and 2.1 s for
+`icon.png` (25 KB to 12 KB), the time of the one `file_read` call that hands the image over, two runs each agreeing
+within 0.1 s; under the earlier fixed allowance of 4,000,000,000 fuel per message, TinyImg's review found such
+images trapping for fuel. Should a
+plug-in ever need Cranelift's speed, the trait is where it would go back in.
 
 The file's bytes are in the plug-in's memory once: the program's buffer is moved into the frame, the frame is written
 into the module's memory, and both host copies are dropped before the call returns, which is why the 16 MiB file
@@ -261,6 +268,8 @@ program carries out and takes the program's answers back as messages, so all of 
 | `Session` | |
 | --- | --- |
 | `open(engine, plugin, wasm, limits)` | Checks the manifest again (`Fault::Manifest`), loads the module under it, checks the exports and `ft_api`, sends `Open`; the actions are the first tree |
+| `open_with(engine, plugin, wasm, limits, stop)` | The same under a `Stop` the program already holds, so the load and `Open` can be ended too |
+| `stop_handle()` | A clone of the session's `Stop`, for the interface thread |
 | `input(text)`, `event(event)` | What the person typed after the keyword; a component used |
 | `drop_files(zone, files)` | Files dropped on a drop zone of the last tree: the zone's `accept` and `multiple` are applied here, the files taken are numbered, the paths kept in the session, and the `dropped` event sent with the numbers |
 | `file_read`, `written`, `http` | The program's answers, by request number; an answer to a request that is not open is ignored; a payload over the limit becomes `too_large`. `written` takes the path of the file as written (the session numbers it and tells the plug-in the number and the name) or the outcome that says why not |
@@ -291,6 +300,19 @@ large pictures, too many replies, too many bytes) stops the session: the call re
 returns `Stopped`, and the program drops the session and the panel. No plug-in is restarted on its own; the person
 summons it again.
 
+**Threads, fuel and time.** A `Session` is `Send`: the program runs each plug-in on a thread of its own and keeps the
+`Stop` from `stop_handle()` on the interface thread, so a plug-in at work never holds up drawing or typing. Every
+call into the module runs in slices of `fuel_per_slice` (wasmi's resumable calls: a slice that runs out pauses the
+call where it was). Between two slices the host checks the `Stop` and the message's time; if neither says stop, the
+call gets another slice and goes on, so the plug-in does nothing for it and long work is never cut off by fuel. The
+time is counted from the start of the program call (`open`, `input`, `file_read`...) and covers the session's own
+answers inside it; past `time_per_message` the call ends with `Trap::Time`, and after `stop()` with
+`Trap::Cancelled`, each at the end of the slice running then, and the session is stopped like after any trap. The
+panel closing while its plug-in is busy is `stop()` and then dropping the session; the person cancelling a long piece
+of work is the same, and the plug-in is summoned again. In a release build a slice of the default 100,000,000 is a
+few hundredths of a second: a spin under a one-second limit ended 3 to 70 ms after it (2026-12-19), and a loop of a
+billion rounds (some 5,000,000,000 fuel) finished in 5 s.
+
 **Limits** (`Limits`, settable by the program), each on something a plug-in could otherwise make the host spend
 without end:
 
@@ -298,7 +320,8 @@ without end:
 | --- | --- | --- |
 | `memory_bytes` | 512 MB | The module's linear memory; a growth past it traps |
 | `table_elements` | 10,000 | The module's function table; a `table.grow` past it traps (a table is not memory, and each element costs the host a pointer) |
-| `fuel_per_message` | 4,000,000,000 | One `ft_handle` call, about one unit per instruction (the `!spin` test runs out of 5,000,000 in about a second in the debug interpreter); set again before every call |
+| `fuel_per_slice` | 100,000,000 | Not a bound but a rhythm: how much a call runs (about one unit per instruction) before the host looks at its `Stop` and its time, and gives it the next slice |
+| `time_per_message` | 120 s | One program call, the session's own answers included: past it `Trap::Time` |
 | `frames_per_message` | 64 | Frames one `ft_handle` call may send |
 | `frame_bytes` | 4 B + 1 MiB + 256 MiB | One frame, either way |
 | `bytes_per_message` | 4 B + 1 MiB + 256 MiB | All frames of one `ft_handle` call together, checked on the length before a byte is copied out of the module; and all frames of one program call together, across the session's own answers |
@@ -317,7 +340,7 @@ their sizes, a read answered with bytes shows the count and the hash, a `missing
 button removes a row and 清空 empties the list, `Close` closes; the drop zone's filter and an unknown zone; the
 refusals (no `files: read`, no `files: write`, a host not listed) answered by the session and the same requests
 granted under a manifest that allows them, with the write's `beside` path; a picture kept; a trap, a bad tree, a
-flood of frames, a repeated request each stopping the plug-in; a spin stopped by fuel and a growth stopped by the
+flood of frames, a repeated request each stopping the plug-in; a spin stopped by the time limit and a growth stopped by the
 memory limit, both followed by `Stopped`; a module that is not WebAssembly and the empty module refused at load;
 a 4 MiB file handed over whole and `too_large` when the frame limit is lower. `tests/sandbox.rs` is the security
 review's findings as regression tests: the refusal loop stopped by the reply budget (with `files: read` missing,
@@ -328,8 +351,10 @@ manifest checked again at `open`, only `Close` heard while closing, `reveal` of 
 cannot be these), a start function refused before it runs, a `table.grow` of forty million elements stopped by the
 table limit, the limit holding across calls, and a table declared past it refused at load. The checks of names,
 headers and addresses (device names, blocked extensions, blocked headers, the address forms of the review) are unit
-tests of `ft-plugin-core`. The echo plug-in's own logic and the guest glue
-have native tests too.
+tests of `ft-plugin-core`. Long work has its own three: two million rounds of a hash in slices of a hundred
+thousand fuel units finishing, a spin ended by the time limit, and the echo plug-in spinning on a thread of its own
+while the test's main thread goes on, then ended by `Stop` from that thread. The echo plug-in's own logic and the
+guest glue have native tests too.
 
 **Measuring.** `cargo build --release -p ft-plugin-host --example measure`, then
 `scripts/plugin-memory.ps1 -Exe target/release/examples/measure.exe -MiB 16`: the script starts the example, which

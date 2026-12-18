@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use ft_plugin_core::manifest;
 use ft_plugin_core::protocol::{FileId, PictureId, RequestId};
 use ft_plugin_core::API;
-use ft_plugin_host::{Action, Dropped, Engine, Fault, LoadError, Limits, Session, Trap};
+use ft_plugin_host::{Action, Dropped, Engine, Fault, LoadError, Limits, Session, Stop, Trap};
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -176,6 +176,68 @@ fn reveal_names_a_written_file_and_nothing_else() {
     assert_eq!(s.input("!reveal 1"), Err(Fault::Reveal(FileId(1))), "a dropped file is not the plug-in's to reveal");
     let (mut s, _) = Session::open(&Engine::new(), manifest::check(&all).unwrap(), echo_wasm(), small()).unwrap();
     assert_eq!(s.input("!reveal 7"), Err(Fault::Reveal(FileId(7))));
+}
+
+// Long work: fuel comes in slices, so a long piece of work finishes; time and the program's `Stop` end a spin.
+
+fn typed(actions: &[Action]) -> String {
+    let tree = actions.iter().rev().find_map(|a| if let Action::Ui(t) = a { Some(t) } else { None }).expect("a tree");
+    match &tree.find("typed").expect("the typed text").kind {
+        ft_plugin_core::ui::Kind::Text { text, .. } => text.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn work_longer_than_a_slice_of_fuel_finishes() {
+    // Two million rounds of a few instructions each, in slices of a hundred thousand fuel units: dozens of slices,
+    // each resumed where the last one ran out.
+    let mut s = open(Limits { fuel_per_slice: 100_000, ..small() });
+    let actions = s.input("!busy 2").unwrap_or_else(|f| panic!("{f:?}"));
+    assert!(typed(&actions).starts_with("busy 2: "), "{actions:?}");
+    assert!(s.is_open());
+}
+
+#[test]
+fn a_spin_is_ended_by_the_time_limit() {
+    let limits = Limits { fuel_per_slice: 1_000_000, time_per_message: std::time::Duration::from_millis(500), ..small() };
+    let mut s = open(limits);
+    let t = std::time::Instant::now();
+    assert_eq!(s.input("!spin"), Err(Fault::Trap(Trap::Time)));
+    assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
+    assert_eq!(s.input("x"), Err(Fault::Stopped));
+}
+
+#[test]
+fn a_plug_in_runs_on_its_own_thread_and_the_program_stops_it_from_another() {
+    fn send<T: Send>(_: &T) {}
+    let stop = Stop::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let plug_in_stop = stop.clone();
+    let plug_in = std::thread::spawn(move || {
+        let (mut s, _) = Session::open_with(&Engine::new(), manifest::check(&echo_manifest()).unwrap(), echo_wasm(), Limits { fuel_per_slice: 1_000_000, ..small() }, plug_in_stop).unwrap();
+        send(&s);
+        tx.send(()).unwrap();
+        let spun = s.input("!spin");
+        (spun, s.input("x"))
+    });
+    // The interface thread is free while the plug-in spins: it waits for the plug-in to start, goes on with its
+    // own work, then closes the panel.
+    rx.recv_timeout(std::time::Duration::from_secs(120)).expect("the plug-in opened");
+    let mut frames = 0u32;
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_millis(300) {
+        frames += 1;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(frames >= 10, "{frames}");
+    assert!(!plug_in.is_finished(), "still spinning");
+    let t = std::time::Instant::now();
+    stop.stop();
+    let (spun, after) = plug_in.join().unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(20), "ended within a slice or so: {:?}", t.elapsed());
+    assert_eq!(spun, Err(Fault::Trap(Trap::Cancelled)));
+    assert_eq!(after, Err(Fault::Stopped));
 }
 
 // M4 and S3 need modules the echo plug-in cannot be. A module is written here from its sections; only what these

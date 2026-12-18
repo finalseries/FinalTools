@@ -8,14 +8,17 @@
 //!
 //! - [`engine`]: `wasmi` behind a small trait (the two candidates were measured through it).
 //! - [`session`]: the sandbox policy and the message loop.
-//! - [`Limits`]: memory, fuel, frames per message.
+//! - [`Limits`]: memory, tables, time and fuel slices, frames and bytes per message, pictures.
+//! - [`Stop`]: how the program ends a running call from another thread.
 
 #![forbid(unsafe_code)]
 
 pub mod engine;
 pub mod session;
 
-pub use engine::{Engine, LoadError, Trap};
+use std::time::Duration;
+
+pub use engine::{Engine, LoadError, Stop, Trap};
 pub use session::{Action, Dropped, Fault, Session};
 
 /// What one plug-in instance may use. The defaults are the document's; the program may lower them from a setting.
@@ -27,8 +30,13 @@ pub struct Limits {
     pub memory_bytes: usize,
     /// The most elements the instance's table may grow to (each costs the host a pointer; a table is not memory).
     pub table_elements: usize,
-    /// Fuel for one `ft_handle` call (about one unit per instruction). Running out traps.
-    pub fuel_per_message: u64,
+    /// Fuel for one slice of a call (about one unit per instruction). A slice that runs out pauses the call; the host
+    /// checks [`Stop`] and the time and, if neither says stop, gives it another slice where it was. So a long piece of
+    /// work is never cut off by fuel, and this is how often a running plug-in is looked at.
+    pub fuel_per_slice: u64,
+    /// The longest one program call may keep the plug-in running (`open`, `input`, an answer...), the session's own
+    /// answers inside it included. Past it the call ends with [`Trap::Time`].
+    pub time_per_message: Duration,
     /// Frames one `ft_handle` call may send.
     pub frames_per_message: usize,
     /// The longest frame the plug-in may send (JSON and payload), and the longest payload the host hands it.
@@ -49,7 +57,8 @@ impl Default for Limits {
         Limits {
             memory_bytes: 512 << 20,
             table_elements: 10_000,
-            fuel_per_message: 4_000_000_000,
+            fuel_per_slice: 100_000_000,
+            time_per_message: Duration::from_secs(120),
             frames_per_message: 64,
             frame_bytes: ft_plugin_core::wire::HEADER + ft_plugin_core::wire::MAX_JSON + ft_plugin_core::wire::MAX_PAYLOAD,
             bytes_per_message: ft_plugin_core::wire::HEADER + ft_plugin_core::wire::MAX_JSON + ft_plugin_core::wire::MAX_PAYLOAD,
