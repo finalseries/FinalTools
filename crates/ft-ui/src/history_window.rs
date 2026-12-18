@@ -1,0 +1,829 @@
+//! The clipboard history window (02-clipboard): the search box with the four filter chips, the list of history
+//! items, the preview pane to its right, and the status line.
+//!
+//! Like the input window, it draws what its host says and decides nothing: each frame asks the host for the
+//! [`Scene`], and what the person does is told to the host as a [`HistoryEvent`]. The host owns the session and the
+//! history, places the native window, and shows and hides it; the window is made hidden once and kept for the life
+//! of the program. Only the preview's scroll position lives here: it starts at the top for every text the host
+//! hands over.
+
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use ft_clip_core::session::layout::{CHIP_DIP, INPUT_ROW_DIP, LIST_DIP, MAX_ROWS, ROW_DIP, STATUS_DIP, THUMB_BOX_DIP, WIDTH_DIP};
+use ft_clip_core::session::{Key, Mods};
+use gpui::{
+    canvas, div, img, list, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight,
+    Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseUpEvent,
+    Pixels, RenderImage, SharedString, StyledText, Subscription, Window, WindowBounds, WindowControlArea, WindowHandle, WindowKind,
+    WindowOptions,
+};
+use image::{Frame, RgbaImage};
+
+pub use crate::input_window::Marked;
+use crate::picture::Picture;
+use crate::text_field::{FieldColours, TextField, TextFieldEvent};
+use crate::theme::{Theme, UI_FONT};
+
+/// The preview pane's margin, and the height of its line of source, time and size, in logical units. The host
+/// sizes a preview picture by them.
+pub const PREVIEW_MARGIN: f32 = 8.0;
+pub const PREVIEW_INFO: f32 = 24.0;
+/// The space left and right of the search box, the list's texts and the status line.
+const MARGIN: f32 = 16.0;
+/// A row: where its type mark and its texts start, and the gap after a thumbnail.
+const KIND_LEFT: f32 = 10.0;
+const ROW_TEXT_LEFT: f32 = 52.0;
+const THUMB_GAP: f32 = 8.0;
+/// The search box: its height and font, as the input window's.
+const FIELD_HEIGHT: f32 = 32.0;
+const FIELD_FONT: f32 = 20.0;
+const NAME_FONT: f32 = 15.0;
+const SMALL_FONT: f32 = 12.0;
+/// The preview's text: its font and the height of one of its lines.
+const BODY_FONT: f32 = 13.0;
+const BODY_LINE: f32 = 19.0;
+/// How far above and below the pane the preview's lines are laid out ahead of a scroll.
+const PREVIEW_AHEAD: f32 = 400.0;
+/// A tab in the preview takes this many spaces (the text system gives a tab no width of its own).
+const TAB: &str = "    ";
+
+impl Picture {
+    /// From straight-alpha BGRA rows, top row first: what the clipboard history keeps of a picture (a row's
+    /// thumbnail, the preview scaled to the pane), and what GPUI draws. `None` when the bytes are not
+    /// `width` x `height` pixels.
+    pub fn from_straight_bgra(width: u32, height: u32, pixels: &[u8]) -> Option<Picture> {
+        if width == 0 || height == 0 || pixels.len() != width as usize * height as usize * 4 {
+            return None;
+        }
+        let buffer = RgbaImage::from_raw(width, height, pixels.to_vec())?;
+        Some(Picture(Arc::new(RenderImage::new(vec![Frame::new(buffer)]))))
+    }
+}
+
+/// One visible row of the list (REQ-259 to REQ-262).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    /// The host's name for the item: a press on the row tells it back, whatever the host's list has become since
+    /// the row was drawn.
+    pub id: u64,
+    pub selected: bool,
+    /// The type mark.
+    pub kind: &'static str,
+    /// The summary, or the piece the search matched, with the matched characters (REQ-260, REQ-270).
+    pub text: Marked,
+    /// An image row's thumbnail and the size, in logical units, it is drawn at (REQ-261).
+    pub thumb: Option<(Picture, f32, f32)>,
+    /// Source application and time of last use.
+    pub detail: String,
+    pub pinned: bool,
+    /// The first row of the normal zone after pinned rows: a rule above it (REQ-259).
+    pub rule_above: bool,
+}
+
+/// A text for the preview pane, as lines: `pieces` are byte ranges of `body`, each drawn as a paragraph of its own.
+/// `token` changes when the text does: the pane then starts over at the first line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lines {
+    pub token: u64,
+    pub body: Arc<str>,
+    pub pieces: Arc<[Range<usize>]>,
+}
+
+/// What the preview pane holds (REQ-263).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreviewBody {
+    /// A text or a list of paths; the wheel scrolls it.
+    Lines(Lines),
+    /// A picture, drawn at this size in logical units.
+    Picture(Picture, f32, f32),
+    /// The preview is being read.
+    Waiting,
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preview {
+    /// Source, time and size.
+    pub info: String,
+    pub body: PreviewBody,
+}
+
+/// Everything one frame draws around the search box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scene {
+    /// 全部, 文本, 图片, 文件, and whether each is the filter in effect (REQ-269).
+    pub chips: Vec<(&'static str, bool)>,
+    pub rows: Vec<Row>,
+    /// What the list area says when it has no row (REQ-256, REQ-271).
+    pub empty: Option<String>,
+    /// `None` on a work area narrower than the window: the list takes the width (WIN-203).
+    pub preview: Option<Preview>,
+    pub status: String,
+}
+
+impl Default for Scene {
+    fn default() -> Scene {
+        Scene { chips: Vec::new(), rows: Vec::new(), empty: None, preview: Some(Preview { info: String::new(), body: PreviewBody::Waiting }), status: String::new() }
+    }
+}
+
+/// What the person did. Points are physical pixels from the window's top left; `row` is the [`Row::id`] of the row
+/// drawn under the point when it happened, which is what the person pressed on (REQ-258, REQ-276, REQ-278).
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryEvent {
+    /// The committed text of the search box changed by the person's hand.
+    TextChanged(String),
+    /// A key the window acts on instead of the search box (REQ-253, REQ-269, REQ-274 to REQ-277). `composing` is set
+    /// while an input method holds uncommitted text: the key is then the input method's too (REQ-272).
+    Key { key: Key, mods: Mods, composing: bool },
+    /// Alt+F4, which the host takes as it sees fit; the window is never closed by it.
+    CloseKey,
+    LeftDown { x: i32, y: i32, row: Option<u64>, double: bool },
+    LeftUp { x: i32, y: i32, row: Option<u64> },
+    RightUp { x: i32, y: i32, row: Option<u64> },
+}
+
+/// The other side of the window: the session, the history and the system services.
+pub trait HistoryHost {
+    /// What to draw now, for a client area of this many physical pixels at this scale.
+    fn scene(&self, width_px: i32, height_px: i32, scale: f32) -> Scene;
+    /// Called from inside GPUI's handling of an input message: the host must not show, hide, move, size or
+    /// activate a window before it returns (queue the event and act on it from its own message).
+    fn event(&self, event: HistoryEvent);
+}
+
+/// What the host and the window both see, without either borrowing GPUI's state.
+#[derive(Default)]
+struct Shared {
+    /// The committed text, as the window last had it.
+    text: RefCell<String>,
+    composing: Cell<bool>,
+    /// A text the host wants in the box.
+    pending_text: RefCell<Option<String>>,
+}
+
+pub struct HistoryWindow {
+    host: Rc<dyn HistoryHost>,
+    shared: Rc<Shared>,
+    field: Entity<TextField>,
+    /// The preview's text now shown: its token and where it is scrolled to.
+    lines: Option<(u64, ListState)>,
+    _field_changes: Subscription,
+}
+
+/// The host's hold on the window. Main thread only.
+#[derive(Clone)]
+pub struct HistoryHandle {
+    shared: Rc<Shared>,
+    window: WindowHandle<HistoryWindow>,
+    cx: AsyncApp,
+    hwnd: isize,
+}
+
+impl HistoryHandle {
+    /// The native window, for the host's placing, showing and hiding.
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    /// The committed text of the search box.
+    pub fn text(&self) -> String {
+        self.shared.text.borrow().clone()
+    }
+
+    /// An input method holds uncommitted text in the box (REQ-272).
+    pub fn composing(&self) -> bool {
+        self.shared.composing.get()
+    }
+
+    /// Puts `text` in the box, caret at its end; no [`HistoryEvent::TextChanged`] comes back for it.
+    pub fn set_text(&self, text: &str) {
+        *self.shared.text.borrow_mut() = text.to_string();
+        *self.shared.pending_text.borrow_mut() = Some(text.to_string());
+        self.refresh();
+    }
+
+    /// Draws the window again: the host's scene changed. Safe from anywhere on the main thread: when GPUI is in the
+    /// middle of a message, the redraw is asked for right after it.
+    pub fn refresh(&self) {
+        let window = self.window;
+        let apply = move |cx: &mut AsyncApp| window.update(cx, |view, window, cx| view.apply_pending(window, cx)).is_ok();
+        let mut cx = self.cx.clone();
+        if !apply(&mut cx) {
+            self.cx.spawn(async move |cx| {
+                apply(cx);
+            })
+            .detach();
+        }
+    }
+}
+
+/// Makes the history window, hidden: a borderless tool window that stays on top and has no taskbar button
+/// (REQ-254). GPUI opens windows from its own queue, so the window exists a moment later: `ready` gets the handle
+/// then, from outside GPUI's state, and the host shows the window with the native handle whenever it is summoned.
+pub fn open(cx: &mut App, host: Rc<dyn HistoryHost>, ready: impl FnOnce(gpui::Result<HistoryHandle>) + 'static) {
+    let shared = Rc::new(Shared::default());
+    let height = INPUT_ROW_DIP + MAX_ROWS * ROW_DIP + STATUS_DIP;
+    let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(WIDTH_DIP as f32), px(height as f32)));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        ..Default::default()
+    };
+    let for_view = shared.clone();
+    let opening = cx.open_window(options, move |window, cx| cx.new(|cx| HistoryWindow::new(host, for_view, window, cx)));
+    cx.spawn(async move |cx| {
+        let opened = opening.await.and_then(|window| {
+            let hwnd = window.update(cx, |_, window, _| crate::native::hwnd(window))?;
+            let hwnd = hwnd.ok_or_else(|| gpui::private::anyhow::anyhow!("the history window has no native handle"))?;
+            Ok(HistoryHandle { shared, window, cx: cx.clone(), hwnd })
+        });
+        ready(opened);
+    })
+    .detach();
+}
+
+impl HistoryWindow {
+    fn new(host: Rc<dyn HistoryHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> HistoryWindow {
+        let field = cx.new(|cx| TextField::new("", px(FIELD_FONT), cx));
+        window.focus(&field.focus_handle(cx), cx);
+        let changes = cx.subscribe(&field, |this: &mut HistoryWindow, field, _: &TextFieldEvent, cx| {
+            let (text, composing) = {
+                let f = field.read(cx);
+                (f.committed(), f.composing())
+            };
+            this.shared.composing.set(composing);
+            let changed = *this.shared.text.borrow() != text;
+            if changed {
+                *this.shared.text.borrow_mut() = text.clone();
+                this.host.event(HistoryEvent::TextChanged(text));
+            }
+        });
+        HistoryWindow { host, shared, field, lines: None, _field_changes: changes }
+    }
+
+    /// Takes what the host left in the shared state, then draws again. The keyboard stays in the search box
+    /// whatever was clicked (REQ-274).
+    fn apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.shared.pending_text.borrow_mut().take() {
+            self.field.update(cx, |f, cx| f.set_text(&text, cx));
+            self.shared.composing.set(false);
+        }
+        window.focus(&self.field.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let composing = self.field.read(cx).composing();
+        self.shared.composing.set(composing);
+        let m = event.keystroke.modifiers;
+        if event.keystroke.key.as_str() == "f4" && m.alt {
+            self.host.event(HistoryEvent::CloseKey);
+            cx.stop_propagation();
+            return;
+        }
+        let Some(key) = window_key(event.keystroke.key.as_str(), m.control, m.alt) else { return };
+        // A held Enter's repeat never takes; during a composition it is the input method's.
+        if key == Key::Enter && event.is_held && !composing {
+            cx.stop_propagation();
+            return;
+        }
+        // Alt is no part of a chord: Enter with Alt still held from the summon takes as Enter does (REQ-284).
+        let mods = Mods { ctrl: m.control, shift: m.shift, alt: false };
+        self.host.event(HistoryEvent::Key { key, mods, composing });
+        // During a composition the input method keeps its keys (REQ-272).
+        if !composing {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The scroll state for the preview's text: a new one, at the top, for a text not shown before.
+    fn lines_state(&mut self, lines: &Lines) -> ListState {
+        match &self.lines {
+            Some((token, state)) if *token == lines.token && state.item_count() == lines.pieces.len() => state.clone(),
+            _ => {
+                let state = ListState::new(lines.pieces.len(), ListAlignment::Top, px(PREVIEW_AHEAD)).with_uniform_item_height(px(BODY_LINE));
+                self.lines = Some((lines.token, state.clone()));
+                state
+            }
+        }
+    }
+}
+
+/// The key of the session a key press is, if any: none of them is a single key that edits the search box (REQ-277).
+/// The arrows, Esc, Tab and the three letters are not taken with Alt, which is the system's.
+fn window_key(key: &str, ctrl: bool, alt: bool) -> Option<Key> {
+    match key {
+        "up" if !alt => Some(Key::Up),
+        "down" if !alt => Some(Key::Down),
+        "escape" if !alt => Some(Key::Escape),
+        "tab" if !alt => Some(Key::Tab),
+        "enter" => Some(Key::Enter),
+        "menu" => Some(Key::Apps),
+        "f10" => Some(Key::F10),
+        "p" if ctrl && !alt => Some(Key::P),
+        "d" if ctrl && !alt => Some(Key::D),
+        "m" if ctrl && !alt => Some(Key::M),
+        _ => None,
+    }
+}
+
+/// Which of the `rows` rows drawn is under a point of the window, when the list is `list_width` wide.
+fn slot_at(p: gpui::Point<Pixels>, list_width: Pixels, rows: usize) -> Option<usize> {
+    let (x, y) = (f32::from(p.x), f32::from(p.y) - INPUT_ROW_DIP as f32);
+    if x < 0.0 || x >= f32::from(list_width) || y < 0.0 {
+        return None;
+    }
+    let slot = (y / ROW_DIP as f32) as usize;
+    (slot < rows).then_some(slot)
+}
+
+/// Byte ranges of the marked characters, neighbours joined.
+fn mark_ranges(text: &str, marks: &[u32]) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (i, (at, c)) in text.char_indices().enumerate() {
+        if marks.contains(&(i as u32)) {
+            match ranges.last_mut() {
+                Some(last) if last.end == at => last.end = at + c.len_utf8(),
+                _ => ranges.push(at..at + c.len_utf8()),
+            }
+        }
+    }
+    ranges
+}
+
+/// A one-line text with its marked characters bold and in `mark`. Every line break and tab shows as a space
+/// (REQ-260); each takes one character, so the marks stay where they are.
+fn marked_text(m: &Marked, mark: Hsla) -> StyledText {
+    let style = HighlightStyle { color: Some(mark), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    let one_line: String =
+        m.text.chars().map(|c| if matches!(c, '\r' | '\n' | '\t' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
+    let ranges = mark_ranges(&one_line, &m.marks);
+    StyledText::new(SharedString::from(one_line)).with_highlights(ranges.into_iter().map(|r| (r, style)))
+}
+
+/// One paragraph of the preview's text as it is drawn: its tabs as spaces, so indentation stays (REQ-263).
+fn shown_piece(piece: &str) -> SharedString {
+    if piece.contains('\t') {
+        SharedString::from(piece.replace('\t', TAB))
+    } else {
+        SharedString::from(piece.to_string())
+    }
+}
+
+fn row(r: &Row, t: &Theme) -> AnyElement {
+    let (fg, mark, sec): (Hsla, Hsla, Hsla) = if r.selected {
+        (t.selected_text.into(), t.selected_text.into(), t.selected_text.into())
+    } else {
+        (t.text.into(), t.mark.into(), t.secondary.into())
+    };
+    let detail = if r.pinned { format!("置顶  ·  {}", r.detail) } else { r.detail.clone() };
+    let small = || div().text_size(px(SMALL_FONT)).line_height(px(17.0)).text_color(sec).whitespace_nowrap().overflow_hidden();
+    div()
+        .w_full()
+        .h(px(ROW_DIP as f32))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .overflow_hidden()
+        .pr(px(MARGIN))
+        .when(r.selected, |d| d.bg(t.selected_background))
+        .when(r.rule_above, |d| d.border_t_1().border_color(t.border))
+        .child(div().w(px(ROW_TEXT_LEFT - KIND_LEFT)).ml(px(KIND_LEFT)).flex_none().child(small().child(SharedString::from(r.kind))))
+        .children(r.thumb.as_ref().map(|(p, w, h)| {
+            div()
+                .w(px(THUMB_BOX_DIP.0 as f32))
+                .h(px(THUMB_BOX_DIP.1 as f32))
+                .mr(px(THUMB_GAP))
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(img(ImageSource::Render(p.0.clone())).w(px(*w)).h(px(*h)).flex_none())
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).truncate().child(marked_text(&r.text, mark)))
+                .child(small().child(SharedString::from(detail))),
+        )
+        .into_any_element()
+}
+
+impl HistoryWindow {
+    fn preview(&mut self, p: &Preview, t: &Theme) -> AnyElement {
+        let body = match &p.body {
+            PreviewBody::Lines(lines) => {
+                let state = self.lines_state(lines);
+                let (text, pieces, colour): (Arc<str>, Arc<[Range<usize>]>, Hsla) = (lines.body.clone(), lines.pieces.clone(), t.text.into());
+                list(state, move |ix, _, _| {
+                    let piece = pieces.get(ix).and_then(|r| text.get(r.clone())).unwrap_or("");
+                    div()
+                        .w_full()
+                        .min_h(px(BODY_LINE))
+                        .font_family(UI_FONT)
+                        .text_size(px(BODY_FONT))
+                        .line_height(px(BODY_LINE))
+                        .text_color(colour)
+                        .child(shown_piece(piece))
+                        .into_any_element()
+                })
+                .size_full()
+                .into_any_element()
+            }
+            PreviewBody::Picture(picture, w, h) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(ImageSource::Render(picture.0.clone())).w(px(*w)).h(px(*h)).flex_none())
+                .into_any_element(),
+            PreviewBody::Waiting => div().into_any_element(),
+            PreviewBody::Unavailable(text) => div()
+                .h(px(32.0))
+                .flex()
+                .items_center()
+                .text_size(px(NAME_FONT))
+                .text_color(t.secondary)
+                .child(SharedString::from(text.clone()))
+                .into_any_element(),
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .px(px(PREVIEW_MARGIN))
+            .pb(px(PREVIEW_MARGIN))
+            .child(
+                div()
+                    .h(px(PREVIEW_INFO))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .text_size(px(SMALL_FONT))
+                    .text_color(t.secondary)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(SharedString::from(p.info.clone())),
+            )
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(body))
+            .into_any_element()
+    }
+}
+
+impl Render for HistoryWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::of(cx);
+        let scale = window.scale_factor();
+        let client = window.viewport_size();
+        let to_px = move |v: Pixels| (f32::from(v) * scale).round() as i32;
+        let scene = self.host.scene(to_px(client.width), to_px(client.height), scale);
+        if !matches!(scene.preview, Some(Preview { body: PreviewBody::Lines(_), .. })) {
+            self.lines = None;
+        }
+
+        let mouse_host = self.host.clone();
+        let focus = self.field.focus_handle(cx);
+        // The rows of this frame: a press is on what was drawn, not on what the host's list holds when it is told.
+        let drawn: Rc<[u64]> = scene.rows.iter().map(|r| r.id).collect();
+        let list_width = if scene.preview.is_some() { px(LIST_DIP as f32) } else { client.width };
+        let mouse = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let at = move |p: gpui::Point<Pixels>| (to_px(p.x), to_px(p.y));
+                let rows = drawn.clone();
+                let row_at = move |p: gpui::Point<Pixels>| slot_at(p, list_width, rows.len()).map(|slot| rows[slot]);
+                let (host, row_down) = (mouse_host.clone(), row_at.clone());
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    // Wherever the press lands, the keyboard stays in the search box (REQ-274).
+                    if !focus.is_focused(window) {
+                        window.focus(&focus, cx);
+                    }
+                    if e.button == MouseButton::Left {
+                        let (x, y) = at(e.position);
+                        let double = e.click_count >= 2 && e.click_count.is_multiple_of(2);
+                        host.event(HistoryEvent::LeftDown { x, y, row: row_down(e.position), double });
+                    }
+                });
+                let host = mouse_host.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, _| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let (x, y) = at(e.position);
+                    let row = row_at(e.position);
+                    match e.button {
+                        MouseButton::Left => host.event(HistoryEvent::LeftUp { x, y, row }),
+                        MouseButton::Right => host.event(HistoryEvent::RightUp { x, y, row }),
+                        _ => {}
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+
+        let field_colours =
+            FieldColours { text: t.text.into(), placeholder: t.secondary.into(), selection: Hsla::from(t.selected_background).opacity(0.45), caret: t.text.into() };
+        let input_row = div()
+            .relative()
+            .w_full()
+            .h(px(INPUT_ROW_DIP as f32))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .pl(px(MARGIN))
+            .border_b_1()
+            .border_color(t.border)
+            // The row outside the search box and the chips moves the window (REQ-257).
+            .child(div().absolute().top_0().left_0().size_full().window_control_area(WindowControlArea::Drag))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mr(px(8.0))
+                    .h(px(FIELD_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .occlude()
+                    .text_size(px(FIELD_FONT))
+                    .line_height(px(FIELD_HEIGHT - 4.0))
+                    .child(TextField::element(&self.field, field_colours, cx)),
+            )
+            .children(scene.chips.iter().map(|(label, on)| {
+                div().w(px(CHIP_DIP as f32)).h_full().flex_none().occlude().flex().items_center().justify_center().child(
+                    div()
+                        .w(px(CHIP_DIP as f32 - 4.0))
+                        .h(px(INPUT_ROW_DIP as f32 - 24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(SMALL_FONT))
+                        .text_color(if *on { t.selected_text } else { t.secondary })
+                        .when(*on, |d| d.bg(t.selected_background))
+                        .child(SharedString::from(*label)),
+                )
+            }));
+
+        let rows = div()
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // The rule between the list and the pane is the list's: the pane keeps the width the host sized its picture by.
+            .map(|d| if scene.preview.is_some() { d.w(px(LIST_DIP as f32)).border_r_1().border_color(t.border) } else { d.w_full() })
+            .children(scene.rows.iter().map(|r| row(r, &t)))
+            .children(scene.empty.as_ref().map(|text| {
+                div()
+                    .w_full()
+                    .h(px(ROW_DIP as f32))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(MARGIN))
+                    .text_size(px(NAME_FONT))
+                    .text_color(t.secondary)
+                    .whitespace_nowrap()
+                    .child(SharedString::from(text.clone()))
+            }));
+        let preview = scene.preview.as_ref().map(|p| self.preview(p, &t));
+
+        div()
+            .id("ft-history-window")
+            .key_context("FtHistoryWindow")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(t.background)
+            .font_family(UI_FONT)
+            .text_color(t.text)
+            .capture_key_down(cx.listener(Self::on_key))
+            .child(mouse)
+            .child(input_row)
+            .child(div().flex_1().min_h_0().w_full().flex().flex_row().overflow_hidden().child(rows).children(preview))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(STATUS_DIP as f32))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(MARGIN))
+                    .border_t_1()
+                    .border_color(t.border)
+                    .text_size(px(SMALL_FONT))
+                    .text_color(t.secondary)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(SharedString::from(scene.status.clone())),
+            )
+            // The window's edge, drawn over its parts so that none of them loses a unit to it.
+            .child(div().absolute().top_0().left_0().size_full().border_1().border_color(t.border))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host that shows one row for each of its ids and keeps what it is told.
+    struct Recorder {
+        ids: RefCell<Vec<u64>>,
+        events: RefCell<Vec<HistoryEvent>>,
+    }
+
+    impl HistoryHost for Recorder {
+        fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
+            let lines = Lines { token: 1, body: "one\n\ttwo".into(), pieces: vec![0..3, 4..8].into() };
+            let row = |id: &u64| Row {
+                id: *id,
+                selected: *id == 7,
+                kind: "文本",
+                text: Marked { text: "one two".into(), marks: vec![0] },
+                thumb: Picture::from_straight_bgra(2, 1, &[0; 8]).map(|p| (p, 2.0, 1.0)),
+                detail: "记事本  ·  刚刚".into(),
+                pinned: true,
+                rule_above: false,
+            };
+            Scene {
+                chips: vec![("全部", true), ("文本", false), ("图片", false), ("文件", false)],
+                rows: self.ids.borrow().iter().map(row).collect(),
+                empty: None,
+                preview: Some(Preview { info: "记事本".into(), body: PreviewBody::Lines(lines) }),
+                status: "共 1 条".into(),
+            }
+        }
+
+        fn event(&self, event: HistoryEvent) {
+            self.events.borrow_mut().push(event);
+        }
+    }
+
+    /// The window over a host with these rows, drawn once, without a display.
+    fn opened(ids: &[u64], cx: &mut gpui::TestAppContext) -> (Rc<Recorder>, WindowHandle<HistoryWindow>) {
+        cx.update(crate::theme::install);
+        let host = Rc::new(Recorder { ids: RefCell::new(ids.to_vec()), events: RefCell::default() });
+        let for_view: Rc<dyn HistoryHost> = host.clone();
+        let window = cx.add_window(move |window, cx| HistoryWindow::new(for_view, Rc::new(Shared::default()), window, cx));
+        cx.run_until_parked();
+        (host, window)
+    }
+
+    /// Without a display: the window draws a full scene, the keys of REQ-274 to REQ-277 go to the host and not into
+    /// the search box, and what is typed goes into the box and is told as its text (REQ-265).
+    #[gpui::test]
+    fn the_window_takes_its_keys_and_tells_what_is_typed(cx: &mut gpui::TestAppContext) {
+        let (host, window) = opened(&[7], cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+
+        cx.simulate_keystrokes("down ctrl-enter tab ctrl-p escape");
+        let key = |key, mods| HistoryEvent::Key { key, mods, composing: false };
+        assert_eq!(
+            *host.events.borrow(),
+            vec![key(Key::Down, Mods::NONE), key(Key::Enter, Mods::CTRL), key(Key::Tab, Mods::NONE), key(Key::P, Mods::CTRL), key(Key::Escape, Mods::NONE)]
+        );
+        host.events.borrow_mut().clear();
+
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("backspace alt-f4");
+        assert_eq!(
+            *host.events.borrow(),
+            vec![HistoryEvent::TextChanged("a".into()), HistoryEvent::TextChanged("ab".into()), HistoryEvent::TextChanged("a".into()), HistoryEvent::CloseKey]
+        );
+        let text = window.update(&mut cx, |view, _, cx| view.field.read(cx).text().to_string()).unwrap();
+        assert_eq!(text, "a", "the window's keys never reached the box");
+    }
+
+    /// REQ-279: Enter held down takes once: its repeats are not told. The keys that move the highlight repeat.
+    #[gpui::test]
+    fn a_held_enter_is_told_once(cx: &mut gpui::TestAppContext) {
+        let (host, window) = opened(&[7], cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let press = |name: &'static str, is_held| KeyDownEvent { keystroke: gpui::Keystroke::parse(name).unwrap(), is_held, prefer_character_input: false };
+        cx.simulate_event(press("enter", false));
+        cx.simulate_event(press("enter", true));
+        cx.simulate_event(press("enter", true));
+        cx.simulate_event(press("ctrl-enter", true));
+        cx.simulate_event(press("down", true));
+        let key = |key| HistoryEvent::Key { key, mods: Mods::NONE, composing: false };
+        assert_eq!(*host.events.borrow(), vec![key(Key::Enter), key(Key::Down)]);
+        let text = window.update(&mut cx, |view, _, cx| view.field.read(cx).text().to_string()).unwrap();
+        assert_eq!(text, "", "a repeat of Enter is not typed either");
+    }
+
+    /// REQ-258, REQ-276, REQ-278: a press is on the row that was drawn under it. When the host's list has changed and
+    /// no frame of the new list is drawn yet, the press still names the item the person saw there.
+    #[gpui::test]
+    fn a_press_names_the_row_drawn_under_it_whatever_the_list_has_become(cx: &mut gpui::TestAppContext) {
+        let (host, window) = opened(&[7, 8], cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let none = gpui::Modifiers::default();
+        let in_row = |slot: u32| point(px(100.0), px((INPUT_ROW_DIP + slot * ROW_DIP) as f32 + 10.0));
+        let take = || std::mem::take(&mut *host.events.borrow_mut());
+
+        // A new item arrives at the top of the host's list; the window still shows the frame before it.
+        *host.ids.borrow_mut() = vec![9, 7, 8];
+        cx.simulate_mouse_down(in_row(0), MouseButton::Left, none);
+        assert!(matches!(take()[..], [HistoryEvent::LeftDown { row: Some(7), double: false, .. }]), "the row drawn there, not the list's first");
+        cx.simulate_mouse_up(in_row(0), MouseButton::Left, none);
+        take();
+
+        // The new list drawn: the same point is the new item's row.
+        window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        cx.simulate_click(in_row(0), none);
+        assert!(matches!(take()[..], [HistoryEvent::LeftDown { row: Some(9), .. }, HistoryEvent::LeftUp { row: Some(9), .. }]));
+        cx.simulate_mouse_down(in_row(2), MouseButton::Right, none);
+        cx.simulate_mouse_up(in_row(2), MouseButton::Right, none);
+        assert!(matches!(take()[..], [HistoryEvent::RightUp { row: Some(8), .. }]));
+
+        // Under the last row, in the preview pane and in the input row there is no row.
+        for nowhere in [in_row(3), point(px(LIST_DIP as f32 + 20.0), in_row(0).y), point(px(100.0), px(20.0))] {
+            cx.simulate_click(nowhere, none);
+            assert!(matches!(take()[..], [HistoryEvent::LeftDown { row: None, .. }, HistoryEvent::LeftUp { row: None, .. }]), "{nowhere:?}");
+        }
+    }
+
+    #[test]
+    fn the_rows_under_a_point_are_the_list_s_alone() {
+        let at = |x: f32, y: f32| slot_at(point(px(x), px(y)), px(LIST_DIP as f32), 2);
+        let top = INPUT_ROW_DIP as f32;
+        assert_eq!(at(0.0, top), Some(0));
+        assert_eq!(at(411.9, top + 43.9), Some(0));
+        assert_eq!(at(0.0, top + 44.0), Some(1));
+        assert_eq!(at(0.0, top + 88.0), None, "no row is drawn there");
+        assert_eq!(at(412.0, top), None, "the preview pane");
+        assert_eq!(at(10.0, top - 0.1), None, "the input row");
+        assert_eq!(at(-1.0, top), None);
+    }
+
+    #[test]
+    fn req_277_the_keys_the_window_takes_leave_the_search_box_its_editing_keys() {
+        assert_eq!(window_key("up", false, false), Some(Key::Up));
+        assert_eq!(window_key("down", false, false), Some(Key::Down));
+        assert_eq!(window_key("escape", false, false), Some(Key::Escape));
+        assert_eq!(window_key("tab", false, false), Some(Key::Tab));
+        assert_eq!(window_key("menu", false, false), Some(Key::Apps));
+        assert_eq!(window_key("f10", false, false), Some(Key::F10));
+        // Enter with Alt still held from the summon takes as Enter does (REQ-284).
+        assert_eq!(window_key("enter", false, true), Some(Key::Enter));
+        assert_eq!(window_key("enter", true, false), Some(Key::Enter));
+        // The three letters only with Ctrl: alone they are typed into the box.
+        for (name, key) in [("p", Key::P), ("d", Key::D), ("m", Key::M)] {
+            assert_eq!(window_key(name, true, false), Some(key));
+            assert_eq!(window_key(name, false, false), None);
+            assert_eq!(window_key(name, true, true), None, "AltGr types a character");
+        }
+        // Keys that edit the box are never the window's.
+        for name in ["left", "right", "home", "end", "backspace", "delete", "a", "c", "v", "x", "space"] {
+            assert_eq!(window_key(name, false, false), None);
+            assert_eq!(window_key(name, true, false), None);
+        }
+    }
+
+    #[test]
+    fn req_260_a_row_shows_line_breaks_and_tabs_as_spaces_and_keeps_its_marks() {
+        assert_eq!(mark_ranges("a b", &[0, 2]), vec![0..1, 2..3]);
+        assert_eq!(mark_ranges("…剪贴板", &[1, 2]), vec![3..9]);
+        assert_eq!(mark_ranges("abc", &[7]), Vec::<Range<usize>>::new());
+    }
+
+    #[test]
+    fn req_263_the_preview_keeps_indentation() {
+        assert_eq!(shown_piece("\tx\ty").as_ref(), "    x    y");
+        assert_eq!(shown_piece("  x").as_ref(), "  x");
+        assert_eq!(shown_piece("").as_ref(), "");
+    }
+
+    #[test]
+    fn pictures_of_the_wrong_size_are_refused() {
+        assert!(Picture::from_straight_bgra(2, 1, &[0; 8]).is_some());
+        assert!(Picture::from_straight_bgra(2, 1, &[0; 7]).is_none());
+        assert!(Picture::from_straight_bgra(0, 1, &[]).is_none());
+    }
+}

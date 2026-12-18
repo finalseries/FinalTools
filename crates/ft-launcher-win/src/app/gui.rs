@@ -127,6 +127,7 @@ pub(super) fn run() -> bool {
         });
         // The management centre, hidden until it is asked for.
         settings::make(cx, ask_own_loop);
+        hgui::open(cx);
         // Until the window exists, the messages already waiting are handled by the own loop, as before.
         ask_own_loop();
     })
@@ -174,8 +175,11 @@ pub(super) fn hold_summon(msg: u32, wp: WPARAM, lp: LPARAM) {
 }
 
 /// The held summons: the first is handled as the message it was, the rest are dropped (a second press would only
-/// hide what the first showed).
+/// hide what the first showed). They stay held until the history window exists too: a summon may be for it.
 fn replay_held() {
+    if !(is_ready() && hgui::is_ready()) {
+        return;
+    }
     let held = HELD.with(|h| std::mem::take(&mut *h.borrow_mut()));
     let Some(&Held { msg, wp, lp, time, at }) = held.first() else { return };
     if held.len() > 1 {
@@ -284,8 +288,8 @@ pub(super) fn show() {
         let _ = ShowWindow(h.input, SW_SHOW);
         let front = SetForegroundWindow(h.input).as_bool();
         // The history's window, when this is the other half of a switch (REQ-255).
-        if IsWindowVisible(h.hwnd).as_bool() {
-            let _ = ShowWindow(h.hwnd, SW_HIDE);
+        if IsWindowVisible(h.history).as_bool() {
+            let _ = ShowWindow(h.history, SW_HIDE);
         }
         // The first frame is drawn now, not at the next refresh of the screen.
         let _ = UpdateWindow(h.input);
@@ -393,9 +397,6 @@ fn own_loop() -> bool {
             continue;
         }
         if guarded("settings keys", || settings::pre_translate(&msg)).unwrap_or(false) {
-            continue;
-        }
-        if guarded("key handling", || pre_translate(&msg)).unwrap_or(false) {
             continue;
         }
         // SAFETY: as above.
@@ -646,6 +647,20 @@ mod tests {
             assert!(handles().hwnd.is_invalid(), "a thread that made no window");
             ask_own_loop();
             assert!(!OWN_LOOP_ASKED.with(|c| c.get()));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A summon held before the windows exist stays held while either is missing: handled then, it would be held
+    /// again, as a new message with another time and pointer.
+    #[test]
+    fn a_held_summon_waits_for_both_windows() {
+        std::thread::spawn(|| {
+            assert!(!is_ready() && !hgui::is_ready(), "a thread that made no window");
+            hold_summon(WM_HOTKEY, WPARAM(1), LPARAM(0));
+            replay_held();
+            assert_eq!(HELD.with(|h| h.borrow().len()), 1);
         })
         .join()
         .unwrap();

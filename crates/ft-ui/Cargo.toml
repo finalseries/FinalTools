@@ -5,10 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "FinalTools' windows, drawn with GPUI: the theme, the text field and the input window."
+description = "FinalTools' windows, drawn with GPUI: the theme, the text field, the input window and the clipboard history window."
 
 [dependencies]
 ft-actions-core = { path = "../ft-actions-core", version = "0.0.0" }
+ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-prefs-core = { path = "../ft-prefs-core", version = "0.0.0" }
 # The Windows platform crate is named directly: the `gpui_platform` selector also names the macOS crates, whose
