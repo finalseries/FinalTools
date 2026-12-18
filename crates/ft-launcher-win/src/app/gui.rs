@@ -180,7 +180,8 @@ fn replay_held() {
         log(&format!("input window: {} more held summons dropped", held.len() - 1));
     }
     REPLAYED.with(|r| r.set(Some((time, at))));
-    let _ = guarded("held summon", || on_message(handles().hwnd, msg, wp, lp));
+    // The launcher's own handler, by its path: `on_message` alone is this module's, the input window's.
+    let _ = guarded("held summon", || super::on_message(handles().hwnd, msg, wp, lp));
     REPLAYED.with(|r| r.set(None));
 }
 
