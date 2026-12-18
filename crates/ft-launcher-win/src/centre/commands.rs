@@ -575,7 +575,7 @@ pub fn items(out: &mut Vec<Item>) {
         out.push(kit::choice(ID_FILTER, "", &filters, FILTERS.iter().position(|f| *f == st.filter)));
         let rows: Vec<kit::Row> = st.shown.iter().map(|&i| kit::Row { first: st.rows[i].line1(), second: st.rows[i].line2(), mark: String::new() }).collect();
         let selected = st.selected.as_ref().and_then(|id| st.shown.iter().position(|&i| st.rows[i].id == *id));
-        out.push(Item::List { id: ID_LIST, rows, selected, visible: 7, two_lines: true, empty: String::new() });
+        out.push(Item::List { id: ID_LIST, rows, selected, visible: 7, two_lines: true, empty: String::new(), sortable: false });
         let row = selected.map(|n| &st.rows[st.shown[n]]);
         // 固定 / 取消固定 and 停用 / 启用 follow the selected row; 绑定快捷键 is offered only for a row that can be a
         // command hotkey's target (REQ-425).

@@ -145,6 +145,13 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 /// The editor probe of the current desk, which a test may click to the front.
 static DESK_EDITOR: AtomicIsize = AtomicIsize::new(0);
 
+/// A copy of the probe executable at `path`, standing in for an installed app or for a program of the desk (a
+/// full-screen program, a program on the do-not-summon list), told apart by its file name.
+pub fn probe_copy(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_ft-probe"), path).unwrap();
+}
+
 /// A process this test drives.
 pub fn allow_process(pid: u32) {
     ALLOWED.lock().unwrap_or_else(|p| p.into_inner()).push(pid);
@@ -1548,6 +1555,12 @@ timeline:
         let alive = unsafe { ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(self.hwnd)).as_bool() };
         assert!(alive && pid_of(self.hwnd) == self.pid(), "not this test's launcher");
         send_to(self.hwnd, msg, wp)
+    }
+
+    /// The tray seam (04-preferences PR 3, 2.5; K-416): `cmd` is 2 press or 3 select (a left click is both); the
+    /// answer is 1 handled, 2 refused because a nested loop of ours runs, 0 when the tray is not shown.
+    pub fn tray(&self, cmd: usize) -> isize {
+        self.command(ft_launcher_win::app::WM_TEST_TRAY, cmd)
     }
 
     /// Posts `WM_CLOSE` to the input window only while the child was just polled as running and the handle is a

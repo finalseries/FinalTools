@@ -77,6 +77,19 @@ impl Draft {
                     _ => r,
                 }
             }
+            ActionsEdit::PlaceEngine { index, to, .. } => {
+                if to >= after.len() || index == to {
+                    r
+                } else if r == index {
+                    to
+                } else if index < r && to >= r {
+                    r - 1
+                } else if index > r && to <= r {
+                    r + 1
+                } else {
+                    r
+                }
+            }
             ActionsEdit::ToggleEngine { index: i, .. } => {
                 if i == r {
                     expect.enabled = !expect.enabled;
@@ -126,6 +139,24 @@ mod tests {
         let save = ActionsEdit::SetEngine { index: d.row, was: after[d.row].clone(), name: "A2".into(), template: "https://A2/?q=%s".into() };
         let saved = list(&["B", "A2"]);
         assert_eq!(d.after_edit(&save, &after, &saved).map(|d| d.row), Some(1), "saved onto A's row");
+    }
+
+    /// A drag's place carries the draft as the move does: the dragged row goes to its new place, a row between
+    /// shifts, a row outside the span stays.
+    #[test]
+    fn a_dragged_row_carries_the_draft_and_shifts_the_rows_between() {
+        let before = list(&["A", "B", "C", "D"]);
+        let after = list(&["B", "C", "A", "D"]);
+        let place = ActionsEdit::PlaceEngine { index: 0, to: 2, was: before[0].clone() };
+        let at = |r: usize| Draft::of(before.clone(), r).unwrap().after_edit(&place, &before, &after).map(|d| d.row);
+        assert_eq!(at(0), Some(2), "A follows the drag");
+        assert_eq!(at(1), Some(0), "B shifts up");
+        assert_eq!(at(2), Some(1), "C shifts up");
+        assert_eq!(at(3), Some(3), "D stays");
+        let after = list(&["D", "A", "B", "C"]);
+        let place = ActionsEdit::PlaceEngine { index: 3, to: 0, was: before[3].clone() };
+        let at = |r: usize| Draft::of(before.clone(), r).unwrap().after_edit(&place, &before, &after).map(|d| d.row);
+        assert_eq!((at(3), at(0), at(2)), (Some(0), Some(1), Some(3)), "D first, the others down one");
     }
 
     #[test]

@@ -114,8 +114,10 @@ pub enum Item {
     /// A hotkey field: a click (or Enter on it) is [`Event::Click`]; the host records the keys itself.
     Hotkey { id: Id, label: String, text: String, recording: bool },
     Buttons(Vec<Button>),
-    /// A list with its own scrolling, `visible` rows high. With no row it shows `empty`.
-    List { id: Id, rows: Vec<Row>, selected: Option<usize>, visible: u8, two_lines: bool, empty: String },
+    /// A list with its own scrolling, `visible` rows high. With no row it shows `empty`. A `sortable` list lets a
+    /// row be dragged to another place: a line between the rows shows where it would land, and letting go there is
+    /// [`Event::Dragged`]; Esc, or letting go outside the list, drops nothing.
+    List { id: Id, rows: Vec<Row>, selected: Option<usize>, visible: u8, two_lines: bool, empty: String, sortable: bool },
     /// A text to read, in a box `rows` lines high that scrolls.
     Box { text: String, rows: u8 },
 }
@@ -162,6 +164,9 @@ pub enum Event {
     Choose(Id, usize),
     /// Row `usize` of a list.
     Select(Id, usize),
+    /// Row `from` of a sortable list let go so that it stands at `to` (the list's indices after the move); never
+    /// told for a drag that ends where it began.
+    Dragged { id: Id, from: usize, to: usize },
     /// The committed text of a field, after the person changed it.
     Typed(Id, String),
     /// Enter in a field, outside a composition.
@@ -193,6 +198,51 @@ struct FieldSlot {
     _listeners: [Subscription; 3],
 }
 
+/// A row of a sortable list under the pointer: which list, which row, and its first line for the picture that
+/// follows the pointer.
+#[derive(Clone)]
+struct DragRow {
+    id: Id,
+    from: usize,
+    text: SharedString,
+}
+
+/// A drag in progress: the row it took, and the slot it would land in (between rows `slot - 1` and `slot`), none while
+/// the pointer is outside the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dragging {
+    id: Id,
+    from: usize,
+    slot: Option<usize>,
+}
+
+/// The picture of the row that follows the pointer.
+struct Ghost {
+    text: SharedString,
+    look: Look,
+}
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = self.look.t;
+        div()
+            .h(px(ROW))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(self.look.accent)
+            .bg(t.background)
+            .font_family(UI_FONT)
+            .text_size(px(FONT))
+            .line_height(px(LINE))
+            .text_color(t.text)
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
 pub struct Centre {
     host: Rc<dyn CentreHost>,
     page: u32,
@@ -205,6 +255,8 @@ pub struct Centre {
     focus_given: Option<(Id, u32)>,
     scroll: ScrollHandle,
     avatar: Option<(u32, Picture)>,
+    /// A row of a sortable list being dragged.
+    drag: Option<Dragging>,
 }
 
 /// The host's hold on the window. Main thread only.
@@ -317,7 +369,40 @@ impl Centre {
             focus_given: None,
             scroll: ScrollHandle::new(),
             avatar: None,
+            drag: None,
         }
+    }
+
+    /// The pointer moved during a drag of row `from` of list `id`: it would land in `slot` (none: outside the list).
+    fn drag_to(&mut self, id: Id, from: usize, slot: Option<usize>, cx: &mut Context<Self>) {
+        let next = Some(Dragging { id, from, slot });
+        if self.drag != next {
+            self.drag = next;
+            cx.notify();
+        }
+    }
+
+    /// Row `from` of list `id`, `count` rows long, let go over the list: the host hears where it lands, unless that is
+    /// where it was.
+    fn dropped(&mut self, id: Id, from: usize, count: usize, cx: &mut Context<Self>) {
+        let slot = self.drag.take().filter(|d| d.id == id && d.from == from).and_then(|d| d.slot);
+        cx.notify();
+        let Some(slot) = slot else { return };
+        let to = if slot > from { slot - 1 } else { slot };
+        if to != from && to < count {
+            self.host.event(Event::Dragged { id, from, to });
+        }
+    }
+
+    /// Esc during a drag: nothing lands.
+    fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.drag.is_none() {
+            return false;
+        }
+        self.drag = None;
+        cx.stop_active_drag(window);
+        cx.notify();
+        true
     }
 
     /// Every field of the scene exists and holds what the host last put in it.
@@ -618,8 +703,8 @@ impl Centre {
                 }
                 div().flex().flex_row().flex_wrap().gap(px(8.0)).children(made).into_any_element()
             }
-            Item::List { id, rows, selected, visible, two_lines, empty } => {
-                let (id, selected, two_lines) = (*id, *selected, *two_lines);
+            Item::List { id, rows, selected, visible, two_lines, empty, sortable } => {
+                let (id, selected, two_lines, sortable) = (*id, *selected, *two_lines, *sortable);
                 let row_height = if two_lines { ROW_TWO } else { ROW };
                 let height = row_height * f32::from((*visible).max(1)) + 2.0;
                 let frame = |d: Stateful<Div>| d.w_full().h(px(height)).flex_none().rounded(px(4.0)).border_1().border_color(t.border).bg(t.background).overflow_hidden();
@@ -646,6 +731,10 @@ impl Centre {
                 let handle = handle.clone();
                 let (for_rows, for_keys) = (scene.clone(), host.clone());
                 let look = *look;
+                // The drag of this list, if one is on.
+                let dragging = self.drag.filter(|d| d.id == id);
+                let view = cx.entity();
+                let for_drop = view.clone();
                 let list = uniform_list(("ft-list-rows", id as usize), count, move |range, _, _| {
                     let Some(Item::List { rows, .. }) = for_rows.items.get(at) else { return Vec::new() };
                     range
@@ -657,9 +746,17 @@ impl Centre {
                             let line = |text: &str, colour: Hsla, size: f32| {
                                 div().text_size(px(size)).text_color(colour).whitespace_nowrap().overflow_hidden().text_ellipsis().child(shared(text))
                             };
+                            // Where the dragged row would land: a line along this row's top edge, or along the last
+                            // row's bottom edge for the slot after it.
+                            let marker = |top: bool| div().absolute().left_0().right_0().h(px(2.0)).bg(look.accent).when(top, |d| d.top_0()).when(!top, |d| d.bottom_0());
+                            let lands_above = dragging.is_some_and(|d| d.slot == Some(r));
+                            let lands_below = r + 1 == count && dragging.is_some_and(|d| d.slot == Some(count));
+                            let taken = dragging.is_some_and(|d| d.from == r);
+                            let view = view.clone();
                             Some(
                                 div()
                                     .id(("ft-list-row", r))
+                                    .relative()
                                     .w_full()
                                     .h(px(row_height))
                                     .flex()
@@ -669,8 +766,27 @@ impl Centre {
                                     .px(px(10.0))
                                     .cursor_pointer()
                                     .when(chosen, |d| d.bg(look.accent))
-                                    .when(!chosen, |d| d.hover(|s| s.bg(look.hover)))
+                                    .when(!chosen && !taken, |d| d.hover(|s| s.bg(look.hover)))
+                                    .when(taken, |d| d.bg(look.hover))
                                     .on_click(move |_, _, _| host.event(Event::Select(id, r)))
+                                    .when(sortable, |d| {
+                                        d.on_drag(DragRow { id, from: r, text: shared(&row.first) }, move |d, _, _, cx| cx.new(|_| Ghost { text: d.text.clone(), look }))
+                                            // The row under the pointer names the slot: its upper half the slot
+                                            // before it, its lower half the one after. Runs after the list's own
+                                            // listener (a parent's listeners come first in this phase).
+                                            .on_drag_move::<DragRow>(move |e, _, cx| {
+                                                let d = e.drag(cx);
+                                                let at = e.event.position;
+                                                if d.id != id || !e.bounds.contains(&at) {
+                                                    return;
+                                                }
+                                                let slot = if at.y < e.bounds.origin.y + e.bounds.size.height / 2.0 { r } else { r + 1 };
+                                                let from = d.from;
+                                                view.update(cx, |this, cx| this.drag_to(id, from, Some(slot), cx));
+                                            })
+                                    })
+                                    .when(lands_above, |d| d.child(marker(true)))
+                                    .when(lands_below, |d| d.child(marker(false)))
                                     .child(
                                         div()
                                             .flex_1()
@@ -690,6 +806,24 @@ impl Centre {
                 .size_full();
                 frame(pressable(("ft-list", id as usize), &look, |_| {}))
                     .cursor_default()
+                    .when(sortable, |d| {
+                        let for_move = for_drop.clone();
+                        // Inside the list but on no row (under the last one): the slot after the last row; outside
+                        // the list: no slot, so letting go there drops nothing.
+                        d.on_drag_move::<DragRow>(move |e, _, cx| {
+                            let d = e.drag(cx);
+                            if d.id != id {
+                                return;
+                            }
+                            let (from, inside) = (d.from, e.bounds.contains(&e.event.position));
+                            for_move.update(cx, |this, cx| this.drag_to(id, from, inside.then_some(count), cx));
+                        })
+                        .can_drop(move |value, _, _| value.downcast_ref::<DragRow>().is_some_and(|d| d.id == id))
+                        .on_drop::<DragRow>(move |d, _, cx| {
+                            let from = d.from;
+                            for_drop.update(cx, |this, cx| this.dropped(id, from, count, cx));
+                        })
+                    })
                     .on_key_down(move |event: &KeyDownEvent, _, cx| {
                         let to = match (event.keystroke.key.as_str(), selected) {
                             ("down", None) | ("home", _) => 0,
@@ -731,6 +865,10 @@ impl Render for Centre {
         let look = Look::of(Theme::of(cx));
         let t = look.t;
         let scene = self.host.scene();
+        // A drag that ended with nothing dropped (let go outside the list, or GPUI ended it) is over.
+        if self.drag.is_some() && !cx.has_active_drag() {
+            self.drag = None;
+        }
         if scene.page != self.page {
             // Another page: its fields are made new, and it starts at its top.
             self.page = scene.page;
@@ -799,8 +937,12 @@ impl Render for Centre {
             .text_size(px(FONT))
             .line_height(px(LINE))
             .text_color(t.text)
-            .on_key_down(|event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let m = event.keystroke.modifiers;
+                if event.keystroke.key == "escape" && !m.modified() && this.cancel_drag(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "tab" && !m.control && !m.alt && !m.platform {
                     if m.shift {
                         window.focus_prev(cx);
@@ -809,7 +951,7 @@ impl Render for Centre {
                     }
                     cx.stop_propagation();
                 }
-            })
+            }))
             .child(rail)
             .children(tabs)
             .child(page)
@@ -959,6 +1101,141 @@ mod tests {
         assert!(host.told().contains(&Event::Focus(FIELD)), "the field said it has the keyboard");
         cx.simulate_input("ab");
         assert_eq!(host.told().last(), Some(&Event::Typed(FIELD, "ab".to_string())));
+    }
+
+    /// A host with one sortable list of four rows, the only item of its page; it reorders them as it is told.
+    struct Sorted {
+        rows: RefCell<Vec<String>>,
+        told: RefCell<Vec<Event>>,
+    }
+
+    const LIST: Id = 11;
+
+    impl CentreHost for Sorted {
+        fn scene(&self) -> Rc<Scene> {
+            let rows = self.rows.borrow().iter().map(|r| Row::plain(r.clone())).collect();
+            let items = vec![Item::List { id: LIST, rows, selected: None, visible: 5, two_lines: false, empty: String::new(), sortable: true }];
+            Rc::new(Scene { rail: vec![Rail { glyph: '\u{E713}', label: "指令".to_string(), selected: true }], tabs: Vec::new(), page: 0, title: "页".to_string(), items, focus: None })
+        }
+
+        fn event(&self, event: Event) {
+            if let Event::Dragged { id: LIST, from, to } = event {
+                let mut rows = self.rows.borrow_mut();
+                let row = rows.remove(from);
+                rows.insert(to, row);
+            }
+            self.told.borrow_mut().push(event);
+        }
+
+        fn avatar(&self, _: u32) -> Option<Picture> {
+            None
+        }
+    }
+
+    impl Sorted {
+        fn told(&self) -> Vec<Event> {
+            std::mem::take(&mut *self.told.borrow_mut())
+        }
+
+        fn rows(&self) -> Vec<String> {
+            self.rows.borrow().clone()
+        }
+    }
+
+    /// The window of the sortable list's tests, drawn once, and the centre of row `r` of the list: the list is the
+    /// page's first item, under the title, inside the page's padding and the list's border.
+    fn sorted(cx: &mut TestAppContext) -> (Rc<Sorted>, gpui::Entity<Centre>, VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::install(cx);
+            crate::text_field::bind_keys(cx);
+        });
+        let host = Rc::new(Sorted { rows: RefCell::new(["甲", "乙", "丙", "丁"].map(str::to_string).to_vec()), told: RefCell::new(Vec::new()) });
+        let for_view = host.clone() as Rc<dyn CentreHost>;
+        let window = cx.add_window(move |_, _| Centre::new(for_view));
+        let view = window.root(cx).expect("the window's view");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        (host, view, cx)
+    }
+
+    /// The top edge of row `r` of the sortable list, and a point `dy` below it.
+    fn row_point(r: usize, dy: f32) -> gpui::Point<gpui::Pixels> {
+        point(px(RAIL + PAGE_PAD + 100.0), px(PAGE_PAD + 34.0 + 10.0 + 1.0 + ROW * r as f32 + dy))
+    }
+
+    /// The left button pressed at `from` and moved past the drag threshold, then to `to`, held.
+    fn drag(cx: &mut VisualTestContext, from: gpui::Point<gpui::Pixels>, to: gpui::Point<gpui::Pixels>) {
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(point(from.x, from.y + px(6.0)), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::default());
+    }
+
+    fn release(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// A row dragged to the upper half of another lands before it, one dragged below the last row lands last; the
+    /// slot shows while the pointer is over the list; the host is told the row's index after the move, and the list
+    /// then draws the host's new order.
+    #[gpui::test]
+    fn a_row_dragged_to_another_place_is_placed_there(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = sorted(cx);
+        // 丙 (row 2) to the upper half of 甲 (row 0).
+        let above_first = row_point(0, 5.0);
+        drag(&mut cx, row_point(2, 15.0), above_first);
+        assert_eq!(view.update(&mut cx, |this, _| this.drag), Some(Dragging { id: LIST, from: 2, slot: Some(0) }), "the slot before 甲 is shown");
+        release(&mut cx, above_first);
+        assert_eq!(host.told(), [Event::Dragged { id: LIST, from: 2, to: 0 }]);
+        assert_eq!(host.rows(), ["丙", "甲", "乙", "丁"]);
+        assert_eq!(view.update(&mut cx, |this, _| this.drag), None, "the drag is over");
+        view.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        // 丙 (now row 0) to the empty space under 丁 (row 3), still inside the list's five rows.
+        let below_last = row_point(4, 15.0);
+        drag(&mut cx, row_point(0, 15.0), below_last);
+        assert_eq!(view.update(&mut cx, |this, _| this.drag), Some(Dragging { id: LIST, from: 0, slot: Some(4) }), "the slot after 丁");
+        release(&mut cx, below_last);
+        assert_eq!(host.told(), [Event::Dragged { id: LIST, from: 0, to: 3 }]);
+        assert_eq!(host.rows(), ["甲", "乙", "丁", "丙"]);
+        // The lower half of a row is the slot after it; a drop there that is where the row was tells nothing.
+        view.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let under_first = row_point(0, 25.0);
+        drag(&mut cx, row_point(1, 15.0), under_first);
+        assert_eq!(view.update(&mut cx, |this, _| this.drag), Some(Dragging { id: LIST, from: 1, slot: Some(1) }));
+        release(&mut cx, under_first);
+        assert_eq!(host.told(), [], "乙 let go where it was");
+    }
+
+    /// Esc during a drag drops nothing, and so does letting go outside the list; the release after Esc is no click;
+    /// a press and release on a row without a move is still a selection.
+    #[gpui::test]
+    fn escape_and_a_release_outside_the_list_drop_nothing(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = sorted(cx);
+        let above_first = row_point(0, 5.0);
+        drag(&mut cx, row_point(2, 15.0), above_first);
+        assert!(view.update(&mut cx, |this, _| this.drag.is_some()), "a drag is on");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(view.update(&mut cx, |this, _| this.drag), None, "Esc ended it");
+        release(&mut cx, above_first);
+        assert_eq!(host.told(), [], "nothing dropped, nothing clicked");
+        assert_eq!(host.rows(), ["甲", "乙", "丙", "丁"]);
+        // Out of the list (below its frame), the slot goes; letting go there drops nothing.
+        let outside = row_point(8, 15.0);
+        drag(&mut cx, row_point(2, 15.0), above_first);
+        assert_eq!(view.update(&mut cx, |this, _| this.drag.and_then(|d| d.slot)), Some(0));
+        cx.simulate_mouse_move(outside, gpui::MouseButton::Left, Modifiers::default());
+        assert_eq!(view.update(&mut cx, |this, _| this.drag.and_then(|d| d.slot)), None, "no slot outside the list");
+        release(&mut cx, outside);
+        assert_eq!(host.told(), []);
+        assert_eq!(host.rows(), ["甲", "乙", "丙", "丁"]);
+        assert_eq!(view.update(&mut cx, |this, _| this.drag), None);
+        // A click is a click.
+        cx.simulate_click(row_point(1, 15.0), Modifiers::default());
+        assert_eq!(host.told(), [Event::Select(LIST, 1)]);
     }
 
     /// The button the host names gets the keyboard, once for each ask: Enter then presses it (a confirm row's 取消

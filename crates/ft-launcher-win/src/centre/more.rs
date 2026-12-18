@@ -264,6 +264,8 @@ enum Did {
     Clicked,
     /// Option or row `usize` chosen.
     Chose(usize),
+    /// Row `from` of a sortable list dragged so that it stands at `to`.
+    Placed { from: usize, to: usize },
 }
 
 thread_local! {
@@ -618,6 +620,7 @@ pub fn event(event: &Event) -> bool {
         }
         Event::Click(id) => command(*id, Did::Clicked),
         Event::Choose(id, i) | Event::Select(id, i) => command(*id, Did::Chose(*i)),
+        Event::Dragged { id, from, to } => command(*id, Did::Placed { from: *from, to: *to }),
         _ => false,
     }
 }
@@ -629,7 +632,11 @@ fn command(id: Id, did: Did) -> bool {
     let clicked = did == Did::Clicked;
     let chosen = match did {
         Did::Chose(i) => Some(i),
-        Did::Clicked => None,
+        Did::Clicked | Did::Placed { .. } => None,
+    };
+    let placed = match did {
+        Did::Placed { from, to } => Some((from, to)),
+        Did::Clicked | Did::Chose(_) => None,
     };
     match shown {
         Shown::Clip(now) => {
@@ -650,7 +657,7 @@ fn command(id: Id, did: Did) -> bool {
         Shown::Actions(_) => {
             // S3: every pending commit of the page first (a typed 自定义终端命令, as a list edit commits typed text on
             // the other pages), so the edit is built on the values as they stand after it.
-            if (clicked || id == ids::BRING_IN) && with_live(|l| l.fields.get(&ids::COMMAND).is_some_and(FieldText::is_typed)).unwrap_or(false) {
+            if (clicked || placed.is_some() || id == ids::BRING_IN) && with_live(|l| l.fields.get(&ids::COMMAND).is_some_and(FieldText::is_typed)).unwrap_or(false) {
                 commit(ids::COMMAND);
             }
             let Some(Shown::Actions(base)) = self::shown() else { return true };
@@ -680,6 +687,9 @@ fn command(id: Id, did: Did) -> bool {
                     }
                     None => None,
                 },
+                // A row dragged to another place (REQ-321's 调整顺序 in one step; the buttons 上移 and 下移 stay).
+                // S3 as the buttons: the edit carries the row it was built from.
+                ids::ENGINES if placed.is_some() => placed.and_then(|(from, to)| actionfields::row_edit(&base, from, RowOp::Place(to))),
                 ids::ENGINES => {
                     if let Some(r) = chosen.filter(|r| *r < base.engines.len()) {
                         load_draft(&base, r);
@@ -724,7 +734,13 @@ fn command(id: Id, did: Did) -> bool {
             if let Some(edit) = edit {
                 let engine_edit = matches!(
                     edit,
-                    ActionsEdit::AddEngine { .. } | ActionsEdit::SetEngine { .. } | ActionsEdit::RemoveEngine { .. } | ActionsEdit::MoveEngine { .. } | ActionsEdit::ToggleEngine { .. } | ActionsEdit::DefaultEngines
+                    ActionsEdit::AddEngine { .. }
+                        | ActionsEdit::SetEngine { .. }
+                        | ActionsEdit::RemoveEngine { .. }
+                        | ActionsEdit::MoveEngine { .. }
+                        | ActionsEdit::PlaceEngine { .. }
+                        | ActionsEdit::ToggleEngine { .. }
+                        | ActionsEdit::DefaultEngines
                 );
                 let terminal_edit = matches!(edit, ActionsEdit::Terminal(_));
                 // R3: the draft is out of the page while the edit is applied, so the list the edit itself shows again
@@ -863,7 +879,7 @@ pub fn items(out: &mut Vec<Item>) {
                 }
                 out.push(Item::Gap);
                 out.push(kit::heading(text::ENGINES));
-                out.push(kit::list(ids::ENGINES, a.engines.iter().map(|e| kit::Row::plain(actionfields::engine_row(e))).collect(), l.engine_row, 5, ""));
+                out.push(kit::sortable_list(ids::ENGINES, a.engines.iter().map(|e| kit::Row::plain(actionfields::engine_row(e))).collect(), l.engine_row, 5, ""));
                 out.push(kit::buttons([
                     kit::button(ids::UP, text::UP),
                     kit::button(ids::DOWN, text::DOWN),
@@ -928,4 +944,115 @@ pub fn items(out: &mut Vec<Item>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use ft_actions_core::search::Engine;
+
+    thread_local! {
+        /// The stored 动作 settings of the test's app; the hooks read and write them on this thread.
+        static STORED: RefCell<ActionSettings> = RefCell::new(ActionSettings::default());
+    }
+
+    fn actions_current() -> Option<ActionSettings> {
+        Some(STORED.with(|s| s.borrow().clone()))
+    }
+
+    /// The hub as the app runs it, without the file: stale against the stored values, else 03's rule applied and
+    /// the result stored.
+    fn actions_apply(edit: &ActionsEdit, base: &ActionSettings) -> Done<ActionSettings> {
+        let current = actions_current().unwrap();
+        if current != *base {
+            return Done::Stale(current);
+        }
+        match actionfields::apply(&current, edit) {
+            Ok(next) if next == current => Done::Same(current),
+            Ok(next) => {
+                STORED.with(|s| *s.borrow_mut() = next.clone());
+                Done::Applied(next)
+            }
+            Err(actionfields::Refusal::Stale) => Done::Stale(current),
+            Err(r) => Done::Refused { reason: r.text(), now: current },
+        }
+    }
+
+    fn unused_clip() -> Option<ClipNow> {
+        None
+    }
+
+    fn unused_clip_apply(_: ClipEdit, _: ClipSettings) -> Done<ClipNow> {
+        unreachable!()
+    }
+
+    fn hooks() -> MoreHooks {
+        MoreHooks {
+            clip_current: unused_clip,
+            clip_apply: unused_clip_apply,
+            actions_current,
+            actions_apply,
+            data_current: DataNow::default,
+            clear: |_| unreachable!(),
+            verbose: |_| unreachable!(),
+            open: |_| unreachable!(),
+            backup: |_| unreachable!(),
+            copy_diagnostics: || unreachable!(),
+            about: || unreachable!(),
+            update_current: UpdateNow::default,
+            update_act: |_| unreachable!(),
+        }
+    }
+
+    fn names() -> Vec<String> {
+        STORED.with(|s| s.borrow().engines.iter().map(|e| e.name().to_string()).collect())
+    }
+
+    fn engines_shown() -> (Vec<String>, Option<usize>, bool) {
+        let mut out = Vec::new();
+        items(&mut out);
+        out.into_iter()
+            .find_map(|i| match i {
+                Item::List { id, rows, selected, sortable, .. } if id == ids::ENGINES => Some((rows.into_iter().map(|r| r.first).collect(), selected, sortable)),
+                _ => None,
+            })
+            .expect("the engine list")
+    }
+
+    /// A row dragged to another place on the 动作 page: the list is sortable, the edit goes through the hub and the
+    /// page shows the new order; the selected row (the draft) follows its engine; a drag built on a list that
+    /// changed meanwhile is stale and changes nothing, and the page says so.
+    #[test]
+    fn a_dragged_engine_row_is_placed_through_the_hub_and_the_draft_follows() {
+        STORED.with(|s| {
+            let engines = ["A", "B", "C", "D"].iter().map(|n| Engine::new(n, &format!("https://{n}.example/?q={{q}}"), true).unwrap()).collect();
+            *s.borrow_mut() = ActionSettings { engines, ..ActionSettings::default() };
+        });
+        install(hooks());
+        assert!(create(PageId::Actions));
+        let (rows, selected, sortable) = engines_shown();
+        assert!(sortable, "the engine list can be sorted by a drag");
+        assert_eq!((rows.len(), selected), (4, None));
+        // C selected: its fields are the draft.
+        assert!(event(&Event::Select(ids::ENGINES, 2)));
+        assert_eq!(field_text(ids::ENGINE_NAME), "C");
+        // A dragged after C.
+        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 2 }));
+        assert_eq!(names(), ["B", "C", "A", "D"]);
+        let (rows, selected, _) = engines_shown();
+        assert!(rows[2].starts_with('A'), "the page shows the new order: {rows:?}");
+        assert_eq!(selected, Some(1), "the draft follows C");
+        assert_eq!(field_text(ids::ENGINE_NAME), "C");
+        assert_eq!(with_live(|l| l.lines.get(&ids::ENGINE_REASON).cloned()).flatten(), None, "nothing to explain");
+        // A drag let go where the row was changes nothing.
+        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 3, to: 3 }));
+        assert_eq!(names(), ["B", "C", "A", "D"]);
+        // The list changed elsewhere, unseen by the page: the drag is stale, nothing moves, the page says so.
+        STORED.with(|s| s.borrow_mut().engines.swap(0, 3));
+        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 1 }));
+        assert_eq!(names(), ["D", "C", "A", "B"], "nothing moved");
+        assert_eq!(with_live(|l| l.lines.get(&ids::ACTIONS_LINE).cloned()).flatten().as_deref(), Some(text::FILE_CHANGED));
+        forget();
+    }
 }

@@ -1,12 +1,13 @@
 //! Desktop tests that drive the real binary without working a window of ours by hand: a second start that cannot
 //! hand over, the hotkey registered before the window can be found, a taken hotkey, the segment heap, a command
-//! hotkey with the input window hidden (`command_hotkeys`), a hand edit of `preferences.json` while running
-//! (`preferences`), K-427's refused backups through the test command (`backup`), two checks of the notice capture
-//! with no window (`notice`), and the brand icon (`desktop/brand.rs`). The update (`desktop/update.rs`) is the one
-//! exception: it summons the GPUI input window by its hotkey, types the pinyin of 设置 and presses Enter, then drives
-//! the management centre through its test commands. The tests that typed into, clicked and read the old Win32
-//! input, settings and clipboard history windows, the small tools and the tray went with those windows: all three
-//! are drawn by `ft-ui` now (GPUI), and no further keyboard-and-mouse automation of the new windows has been built.
+//! hotkey with the input window hidden (`command_hotkeys`), 04's K-412 and K-416 over programs the test starts
+//! itself (`quiet`), a hand edit of `preferences.json` while running (`preferences`), K-427's refused backups
+//! through the test command (`backup`), two checks of the notice capture with no window (`notice`), and the brand
+//! icon (`desktop/brand.rs`). The update (`desktop/update.rs`) is the one exception: it summons the GPUI input window
+//! by its hotkey, types the pinyin of 设置 and presses Enter, then drives the management centre through its test
+//! commands. The tests that typed into, clicked and read the old Win32 input, settings and clipboard history
+//! windows, the small tools and the tray went with those windows: all three are drawn by `ft-ui` now (GPUI), and no
+//! further keyboard-and-mouse automation of the new windows has been built.
 //! The suite runs with `cargo test --features desktop-tests --test desktop -- --test-threads=1`. Each test uses a
 //! temporary data folder, injected source folders, the hotkey Ctrl+Alt+Shift+F9 and an editor probe, and puts the
 //! foreground window and the pointer back. Input goes only to windows of processes the test started; see the kit.
@@ -150,17 +151,30 @@ mod command_hotkeys {
     const F18: u16 = 0x81;
     const LOCK: &str = "action|lock";
 
-    /// One complete state file (it ends with the `catalog` line), each line by its key.
+    /// One complete state file (it ends with the `catalog` line), each line by its key. The `hotkey` lines, one a
+    /// slot, are keyed `hotkey <slot>` so that none hides another.
     fn raw(setup: &Setup) -> Option<BTreeMap<String, String>> {
         let text = std::fs::read_to_string(setup.state_file()).ok()?;
         if !text.lines().any(|l| l.starts_with("catalog\t")) {
             return None;
         }
-        Some(text.lines().filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+        Some(
+            text.lines()
+                .filter_map(|l| {
+                    let (k, v) = l.split_once('\t')?;
+                    if k == "hotkey" {
+                        let (slot, rest) = v.split_once('\t')?;
+                        Some((format!("hotkey {slot}"), rest.to_string()))
+                    } else {
+                        Some((k.to_string(), v.to_string()))
+                    }
+                })
+                .collect(),
+        )
     }
 
     /// Asks the launcher to write its state until one complete state passes `pred`; panics with the last seen.
-    fn state(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
+    pub(super) fn state(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
         let mut last = None;
         let ok = wait_until(WAIT, || {
             assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
@@ -172,23 +186,23 @@ mod command_hotkeys {
     }
 
     /// The value of `key`; a missing line fails, so an empty value and an absent line are told apart.
-    fn need<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+    pub(super) fn need<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
         m.get(key).map(String::as_str).unwrap_or_else(|| panic!("no {key} line in the state: {m:?}"))
     }
 
-    fn count(m: &BTreeMap<String, String>, key: &str) -> u64 {
+    pub(super) fn count(m: &BTreeMap<String, String>, key: &str) -> u64 {
         need(m, key).parse().unwrap_or_else(|_| panic!("a count on the {key} line: {m:?}"))
     }
 
     /// `preferences.json` with one command row: Ctrl+Alt+Shift+`vk` runs `target`.
-    fn one_command(setup: &Setup, vk: u16, target: &str) {
+    pub(super) fn one_command(setup: &Setup, vk: u16, target: &str) {
         let hotkey = format!(r#"{{"ctrl":true,"alt":true,"shift":true,"win":false,"virtual_key":{vk}}}"#);
         let data = format!(r#"{{"command_hotkeys":[{{"hotkey":{hotkey},"target":"{target}"}}]}}"#);
         std::fs::write(setup.data.join(Group::Preferences.file()), format!(r#"{{"v":1,"data":{data}}}"#)).unwrap();
     }
 
     /// The one command row's status starts with `status` and its target is `target_state`.
-    fn command_is(m: &BTreeMap<String, String>, status: &str, target_state: &str) -> bool {
+    pub(super) fn command_is(m: &BTreeMap<String, String>, status: &str, target_state: &str) -> bool {
         m.get("command").is_some_and(|v| {
             let f: Vec<&str> = v.split('\t').collect();
             f.len() == 5 && f[3].starts_with(status) && f[4] == target_state
@@ -213,6 +227,311 @@ mod command_hotkeys {
         assert_eq!(count(&after, "shows"), count(&before, "shows"), "K-409: the input window was never shown");
         assert!(!l.shown(), "K-409: the input window stays hidden");
         assert_eq!(need(&after, "confirm_only"), "0");
+        l.quit();
+    }
+}
+
+/// 04-preferences' 2.5 (全屏免打扰 and the do-not-summon list) over programs the test starts itself, never a real one:
+/// K-412 and K-416 as 04's table gives them, written again for the GPUI input window (whether it shows is read from
+/// the real window, `Launcher::shown`). The program in front is a copy of the probe under its own file name in its
+/// `fullscreen` mode, which logs its keys, its activation and its focus to a file the test reads; the full-screen
+/// program keeps that shape, the listed program is put in the framed shape.
+mod quiet {
+    use super::command_hotkeys::{command_is, count, need, one_command, state};
+    use super::*;
+    use ft_launcher_core::catalog::EntryKey;
+    use ft_launcher_core::persist::{encode_user_data, USER_DATA_FILE};
+    use ft_launcher_core::user::UserData;
+    use ft_launcher_win::windows::Win32::Foundation::HWND;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_APP};
+    use ft_prefs_core::groups::Group;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    /// The probe's give-the-foreground message, in every mode, and its shape message (`fullscreen` mode): 0 framed.
+    const WM_GIVE_FOREGROUND: u32 = WM_APP + 1;
+    const WM_PROBE_SHAPE: u32 = WM_APP + 2;
+    const FRAMED: usize = 0;
+    /// The tray seam: a press, then the select a left click ends with.
+    const TRAY_PRESS: usize = 2;
+    const TRAY_SELECT: usize = 3;
+    const F9: u16 = 0x78;
+    const F11: u16 = 0x7A;
+    const F18: u16 = 0x81;
+    const F20: u16 = 0x83;
+    const LOCK: &str = "action|lock";
+    const LISTED: &str = "ft-listed.exe";
+
+    /// The name every text gives Ctrl+Alt+Shift+`vk`, for F1 to F24.
+    fn name_of(vk: u16) -> String {
+        format!("Ctrl+Alt+Shift+F{}", vk - 0x70 + 1)
+    }
+
+    fn is(m: &BTreeMap<String, String>, key: &str, value: &str) -> bool {
+        m.get(key).is_some_and(|v| v == value)
+    }
+
+    /// Both rows (summon, history) in `status`.
+    fn rows(m: &BTreeMap<String, String>, status: &str) -> bool {
+        ["summon", "history"].iter().all(|s| m.get(&format!("hotkey {s}")).is_some_and(|v| v.ends_with(&format!("\t{status}"))))
+    }
+
+    /// A copy of the probe in its `fullscreen` mode under its own file name, logging to its own file; ended when
+    /// dropped.
+    struct Fixture {
+        _child: ChildGuard,
+        hwnd: HWND,
+        log: PathBuf,
+        name: &'static str,
+    }
+
+    impl Fixture {
+        fn start(setup: &Setup, name: &'static str, full: bool) -> Fixture {
+            let exe = setup.root.dir("fixtures").join(name);
+            probe_copy(&exe);
+            let log = setup.root.0.join(format!("{name}.log"));
+            let title = format!("{name} {}", std::process::id());
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["fullscreen", &title]);
+            cmd.env("FT_PROBE_LOG", &log);
+            let child = ChildGuard::spawn(&mut cmd);
+            let mut hwnd = HWND::default();
+            assert!(
+                wait_until(WAIT, || {
+                    hwnd = find("FtFull", &title).unwrap_or_default();
+                    !hwnd.is_invalid()
+                }),
+                "the {name} fixture's window"
+            );
+            let f = Fixture { _child: child, hwnd, log, name };
+            // Its first line is written before its window shows any input.
+            f.wait_log(0, "the fixture's first log line", |t| t.contains("probe: full"));
+            if !full {
+                f.shape(FRAMED);
+            }
+            f
+        }
+
+        /// The full-screen program.
+        fn full(setup: &Setup) -> Fixture {
+            Fixture::start(setup, "ft-full.exe", true)
+        }
+
+        /// The program on the do-not-summon list: a framed window, not full screen.
+        fn listed(setup: &Setup) -> Fixture {
+            Fixture::start(setup, LISTED, false)
+        }
+
+        /// One read of the log; `None` when the read failed.
+        fn read(&self) -> Option<String> {
+            std::fs::read_to_string(&self.log).ok()
+        }
+
+        /// The log's length now, from a successful read (a bounded wait): the mark an interval starts at.
+        fn mark(&self) -> usize {
+            let mut n = None;
+            assert!(
+                wait_until(WAIT, || {
+                    n = self.read().map(|t| t.len());
+                    n.is_some()
+                }),
+                "the {} log could be read for a mark",
+                self.name
+            );
+            n.unwrap_or(0)
+        }
+
+        /// The log written since `from`, from a successful read that reaches the mark (a bounded wait).
+        fn tail(&self, from: usize) -> String {
+            let mut text = None;
+            assert!(
+                wait_until(WAIT, || {
+                    text = self.read().and_then(|t| t.get(from..).map(str::to_string));
+                    text.is_some()
+                }),
+                "the {} log could be read past its mark",
+                self.name
+            );
+            text.unwrap_or_default()
+        }
+
+        /// Waits until the log since `from` meets `pred`; panics with what it holds then.
+        fn wait_log(&self, from: usize, what: &str, pred: impl Fn(&str) -> bool) -> String {
+            let mut text = String::new();
+            let met = wait_until(WAIT, || match self.read().and_then(|t| t.get(from..).map(str::to_string)) {
+                Some(t) => {
+                    text = t;
+                    pred(&text)
+                }
+                None => false,
+            });
+            assert!(met, "{what}: the {} log since the mark:\n{text}\n{}", self.name, desk_report());
+            text
+        }
+
+        /// A key-down of `vk` in `text`.
+        fn key_in(&self, text: &str, vk: u16) -> bool {
+            text.lines().any(|l| l.ends_with(&format!("probe: key {vk}")))
+        }
+
+        /// A loss of focus or activation in `text`.
+        fn lost_focus_in(&self, text: &str) -> bool {
+            text.contains("probe: activate 0") || text.contains("probe: focus 0")
+        }
+
+        /// The fixture's own last focus line says it holds the focus (a failed read says no).
+        fn has_focus(&self) -> bool {
+            let Some(text) = self.read() else { return false };
+            text.lines().rev().find(|l| l.contains("probe: focus ")).is_some_and(|l| l.ends_with("probe: focus 1"))
+        }
+
+        /// The fixture in shape `n`, its own log line seen after a mark taken before the message.
+        fn shape(&self, n: usize) {
+            let from = self.mark();
+            assert_eq!(send_to(self.hwnd, WM_PROBE_SHAPE, n), 1, "the fixture took shape {n}");
+            self.wait_log(from, &format!("shape {n} logged"), |t| t.contains(&format!("probe: shape {n}")));
+        }
+    }
+
+    /// `h` in front: the desk's editor clicked to the front, then asked to give `h` the foreground (the probe's
+    /// `WM_APP + 1`, which it may do while in front); confirmed by the kit's foreground read.
+    fn give(desk: &Desk, h: HWND) {
+        if foreground() == h {
+            return;
+        }
+        desk.focus_editor();
+        if h != desk.editor {
+            send_to(desk.editor, WM_GIVE_FOREGROUND, h.0 as usize);
+        }
+        assert!(wait_until(WAIT, || foreground() == h), "{} in front; {}", describe_window(h), desk_report());
+    }
+
+    /// The fixture in front with its focus, by [`give`].
+    fn front(desk: &Desk, f: &Fixture) {
+        give(desk, f.hwnd);
+        assert!(wait_until(WAIT, || f.has_focus()), "{} holds its focus; its log:\n{}", f.name, f.read().unwrap_or_default());
+    }
+
+    /// `preferences.json` with this `data`, written as the file's own JSON.
+    fn prefs_file(setup: &Setup, data: &str) {
+        std::fs::write(setup.data.join(Group::Preferences.file()), format!(r#"{{"v":1,"data":{data}}}"#)).unwrap();
+    }
+
+    fn json_str(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    /// The `command_hotkeys` member with one row: Ctrl+Alt+Shift+`vk` runs `target`.
+    fn one_command_member(vk: u16, target: &str) -> String {
+        let hotkey = format!(r#"{{"ctrl":true,"alt":true,"shift":true,"win":false,"virtual_key":{vk}}}"#);
+        format!(r#""command_hotkeys":[{{"hotkey":{hotkey},"target":"{}"}}]"#, json_str(target))
+    }
+
+    /// A copy of the probe as a user item of `setup`, written to its user data: its path, and its key as the session
+    /// keys it.
+    fn user_item(setup: &Setup, name: &str) -> (PathBuf, String) {
+        let exe = setup.root.0.join("Apps").join(name);
+        probe_copy(&exe);
+        let key = EntryKey::for_user_item(&exe.display().to_string()).as_str().to_string();
+        let mut u = UserData::default();
+        u.add_user_item(&exe.display().to_string(), false);
+        std::fs::write(setup.data.join(USER_DATA_FILE), encode_user_data(&u)).unwrap();
+        (exe, key)
+    }
+
+    /// The probe started by a launch has written its record.
+    fn opened(setup: &Setup) -> bool {
+        wait_until(WAIT, || std::fs::read_to_string(&setup.record).is_ok())
+    }
+
+    /// The probe's window opened by a launch: awaited, closed, and seen to go.
+    fn close_the_target() {
+        let targets = || windows_of("FtProbe", "ft-probe target").into_iter().filter(|h| driven(*h)).collect::<Vec<_>>();
+        assert!(wait_until(WAIT, || !targets().is_empty()), "the target's window; {}", desk_report());
+        for h in targets() {
+            close(h);
+        }
+        assert!(wait_until(WAIT, || targets().is_empty()), "the target's window closed; {}", desk_report());
+    }
+
+    /// A click on the tray icon by the seam: the press, then the select.
+    fn tray_click(l: &Launcher) {
+        l.wait("the tray icon shown", |s| s.tray.as_ref().is_some_and(|t| t.shown));
+        assert_eq!(l.tray(TRAY_PRESS), 1, "the tray's press");
+        assert_eq!(l.tray(TRAY_SELECT), 1, "the tray's select");
+    }
+
+    /// A press of Ctrl+Alt+Shift+`vk` over `f` that the guard hands to `f`: `f` in front with its focus before; its
+    /// key line in its log over the press's interval; then a fresh state: nothing shown, `shows` and `notices`
+    /// unchanged; `f` still in front; the final tail, read whole, holds the key and no loss of focus or activation
+    /// (REQ-420, SAFE-408).
+    fn goes_to(l: &Launcher, setup: &Setup, f: &Fixture, vk: u16) {
+        assert_eq!(foreground(), f.hwnd, "{} in front before the press; {}", f.name, desk_report());
+        assert!(wait_until(WAIT, || f.has_focus()), "{} holds its focus before the press", f.name);
+        let before = state(l, setup, "the counts before the press", |m| m.contains_key("shows") && m.contains_key("notices"));
+        let from = f.mark();
+        hotkey_with(VIRTUAL_KEY(vk));
+        f.wait_log(from, &format!("{} logged {}", f.name, name_of(vk)), |t| f.key_in(t, vk));
+        let after = state(l, setup, "the state after the fixture logged the key", |m| m.contains_key("shows"));
+        assert_eq!(need(&after, "visible"), "0", "nothing shown over {}", f.name);
+        assert_eq!(count(&after, "shows"), count(&before, "shows"), "no showing over {}", f.name);
+        assert_eq!(count(&after, "notices"), count(&before, "notices"), "no notice over {}", f.name);
+        assert!(!l.shown(), "the input window stays hidden");
+        assert_eq!(foreground(), f.hwnd, "{} still in front after the press; {}", f.name, desk_report());
+        let text = f.tail(from);
+        assert!(f.key_in(&text, vk), "the final tail holds the key:\n{text}");
+        assert!(!f.lost_focus_in(&text), "{} kept its focus and activation over the press:\n{text}", f.name);
+    }
+
+    /// K-412: 全屏免打扰 at its default (on), a full-screen program in front; the summon hotkey, the history hotkey
+    /// and the command hotkey of 锁屏 (K-409's) are each handed to the program: no window of ours appears, the
+    /// session is not locked, the program stays in front with its focus.
+    #[test]
+    fn k412_a_full_screen_program_in_front_is_handed_every_hotkey() {
+        let _one = serial();
+        let desk = Desk::new();
+        let setup = Setup::new("k412");
+        one_command(&setup, F18, LOCK);
+        let l = setup.start_test_build();
+        let full = Fixture::full(&setup);
+        front(&desk, &full);
+        state(&l, &setup, "every row yielded to the full-screen program", |m| rows(m, "yielded") && command_is(m, "yielded", "ready"));
+        goes_to(&l, &setup, &full, F9);
+        goes_to(&l, &setup, &full, F11);
+        goes_to(&l, &setup, &full, F18);
+        assert!(l.state().ran.is_empty(), "K-412: nothing was locked");
+        assert!(unsafe { IsWindow(Some(full.hwnd)) }.as_bool(), "the program lives on (SAFE-408)");
+        l.quit();
+    }
+
+    /// K-416: a program on the do-not-summon list in front, with user item X bound to a command hotkey: the hotkey
+    /// opens X (the list never blocks a command hotkey, REQ-422); then a left click on the tray icon shows the input
+    /// window over the listed program (REQ-423), and a second click hides it.
+    #[test]
+    fn k416_the_list_never_blocks_a_command_hotkey_and_the_tray_summons_over_the_program() {
+        let _one = serial();
+        let desk = Desk::new();
+        let setup = Setup::new("k416");
+        let (_exe, key) = user_item(&setup, "ft-x.exe");
+        prefs_file(&setup, &format!(r#"{{"no_summon":["{LISTED}"],{}}}"#, one_command_member(F20, &key)));
+        let l = setup.start_test_build();
+        let listed = Fixture::listed(&setup);
+        front(&desk, &listed);
+        let before = state(&l, &setup, "the summon and history yielded to the listed program, the command row registered", |m| {
+            rows(m, "yielded") && command_is(m, "registered", "ready")
+        });
+        assert_eq!(foreground(), listed.hwnd, "the listed program in front before the press; {}", desk_report());
+        hotkey_with(VIRTUAL_KEY(F20));
+        assert!(opened(&setup), "K-416: X opened over the listed program");
+        close_the_target();
+        tray_click(&l);
+        l.wait_shown("K-416: the tray click shows the input window", |_| true);
+        state(&l, &setup, "the tray summons over the listed program", |m| count(m, "shows") > count(&before, "shows") && is(m, "visible", "1") && is(m, "mode", "launcher"));
+        assert!(wait_until(WAIT, || l.input_window().is_some_and(|h| foreground() == h)), "the input window in front; {}", desk_report());
+        tray_click(&l);
+        state(&l, &setup, "hidden by the second tray click", |m| is(m, "visible", "0"));
+        assert!(wait_until(WAIT, || !l.shown()), "the input window hidden");
         l.quit();
     }
 }

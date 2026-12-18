@@ -131,6 +131,10 @@ pub const WM_TEST_WRITE_FAULT: u32 = WM_APP + 0x33;
 /// UTF-8. Posted: a confirm may open. Returns 1 if the centre shows, else 0.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_FORM: u32 = WM_APP + 0x3C;
+/// Test builds only: the tray seam of the desktop tests (K-416). wParam 2 is a press on the icon, 3 the select a
+/// left click ends with; the answer is 1 handled, 2 refused because a nested loop of ours runs, 0 when the tray is
+/// not shown or the command is none of these.
+pub const WM_TEST_TRAY: u32 = WM_APP + 0x37;
 /// Test builds only (04's PR 10, plan 9): wParam 1 exports, 2 imports, 3 restores defaults, each confirmed at once,
 /// with the backup's path read from `backup-path.txt` in the data folder (`backup.json` there when absent). The
 /// result goes to `backup-result.txt`: `ok` or `refused`, a tab, the notice. Returns 1 done, 2 refused, 0 unknown.
@@ -5634,6 +5638,18 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         #[cfg(feature = "desktop-tests")]
         WM_TEST_BACKUP => {
             let done = test_backup(wp.0);
+            write_test_state();
+            Some(LRESULT(done))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_TRAY => {
+            // The seam passes the gate a real click passes; the icon's own messages take the same path.
+            let ev = match wp.0 {
+                2 => Some(TrayEvent::Press),
+                3 => Some(TrayEvent::Select { at: POINT::default(), keyboard: false }),
+                _ => None,
+            };
+            let done = ev.map_or(0, |ev| on_tray(ev, false));
             write_test_state();
             Some(LRESULT(done))
         }
