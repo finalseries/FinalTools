@@ -19,6 +19,11 @@ pub struct Settings {
     /// The keywords the person chose on the installed page; `None` means the manifest's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keywords: Option<Vec<String>>,
+    /// The installation these settings belong to (the mark in the plug-in's folder, [`crate::install::MARK`]); a
+    /// folder with another mark is another installation, and these settings are not its own. `None` in a file written
+    /// before the mark existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
 }
 
 fn yes() -> bool {
@@ -27,7 +32,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { enabled: true, keywords: None }
+        Settings { enabled: true, keywords: None, install: None }
     }
 }
 

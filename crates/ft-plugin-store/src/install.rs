@@ -1,17 +1,38 @@
-//! A package into the plug-ins folder, whole or not at all: its files are written to a staging folder under
-//! `plugins/.staging/`, the folder that is there (an update) is set aside, the staging folder is renamed into place,
-//! and the set-aside folder goes. A failure at any step undoes what came before it: the staging folder is removed,
-//! a set-aside folder is put back, and the person is told which step failed. A crash or a power cut between the two
-//! renames leaves the installed version only as `<id>-<nonce>.old` under staging; [`clean_staging`] at the next start
-//! puts it back under its name before it removes anything.
+//! A package into the plug-ins folder, whole or not at all; a plug-in taken out; what a start finds left over. Every
+//! step is a few renames of whole folders, and what each folder under `plugins/.staging/` is follows from its name:
 //!
-//! Taking a plug-in out commits when its folder is renamed under staging (`<id>-<nonce>.gone`): a rename that fails
-//! leaves the plug-in as it was, whole, and says so; after it, the settings go and the renamed folder is removed, and
-//! what cannot be removed now (a file held open) is left for [`clean_staging`] to try again.
+//! - `<id>-<nonce>.new`: the files of an install being written. Never committed; always removed.
+//! - `<id>-<nonce>.old`: the installed version set aside by an update, a **backup**. While `plugins/<id>` is absent
+//!   the latest backup of the id is the plug-in itself (a cut between the two renames of an update, or an update
+//!   that could not put it back) and goes back under its name at the next start; while `plugins/<id>` is there,
+//!   every backup of the id is stale.
+//! - `<id>-<nonce>.done`: a stale backup, retired by renaming; always removed.
+//! - `<id>-<nonce>.gone`: a removal that committed; always removed, never put back.
 //!
-//! Every file operation goes through [`Fs`], so the steps and their rollback are tested without a disk
-//! ([`tests`]), and the app passes [`StdFs`].
+//! Each plug-in folder holds a mark, [`MARK`]: the number of the install that first put the plug-in there, carried
+//! over by every update. The plug-in's settings in `plugins.json` name the mark they belong to, so settings left by
+//! a removal whose write of `plugins.json` never happened are not taken for those of a later installation.
+//!
+//! What holds after every single file operation, and so after a failure or a crash anywhere (the tests try them all):
+//!
+//! 1. The id's committed version (the last update or install whose files were renamed into place, or none after a
+//!    removal whose rename into `.gone` happened) is whole in `plugins/<id>`, or, with `plugins/<id>` absent, whole in
+//!    the latest backup of the id; nothing else holds it.
+//! 2. After a committed removal there is neither `plugins/<id>` nor any backup of the id, so nothing can come back.
+//! 3. A backup is never removed. A stale one is renamed to `.done` first; one that cannot be renamed stays and is
+//!    tried again later. The only copy is never touched but by the rename that puts it back.
+//!
+//! The steps that keep it: an update clears the id's stale backups before it sets the installed version aside, so at
+//! most one backup is ever the plug-in; a removal clears every stale backup before its commit and refuses if one
+//! will not go; a start puts the latest backup back where `plugins/<id>` is absent, retires the rest, and removes
+//! everything that is not a backup. A plug-in's settings in `plugins.json` follow the same commits
+//! ([`install_recorded`], [`remove_recorded`]), and a start forgets the settings of an id that has neither a folder
+//! nor a backup waiting, or whose mark is not the folder's ([`start`]).
+//!
+//! Every file operation goes through [`Fs`], so the steps are tested without a disk ([`tests`]), and the app passes
+//! [`StdFs`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,6 +40,7 @@ use std::path::{Path, PathBuf};
 use ft_plugin_core::manifest::{self, is_device_name, is_id, Plugin};
 
 use crate::package::Package;
+use crate::record::Record;
 use crate::zip;
 
 /// The plug-ins folder under the data folder.
@@ -32,6 +54,17 @@ pub fn folder(data_dir: &Path) -> PathBuf {
 
 pub fn plugin_dir(plugins: &Path, id: &str) -> PathBuf {
     plugins.join(id)
+}
+
+/// The file in a plug-in's folder that names its installation: the decimal number of the install that first put it
+/// there. A package file never starts with a dot ([`zip::is_plain_name`]), so it cannot be one of the plug-in's own.
+pub const MARK: &str = ".install";
+
+/// The mark of the plug-in folder `dir`, if it holds a readable one.
+fn mark_of(fs: &dyn Fs, dir: &Path) -> Option<String> {
+    let bytes = fs.read(&dir.join(MARK)).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.is_empty() && text.len() <= 40 && text.bytes().all(|b| b.is_ascii_digit())).then_some(text)
 }
 
 /// The file operations the installer makes.
@@ -80,7 +113,47 @@ impl Fs for StdFs {
     }
 }
 
-/// Which step failed, with the system's words; nothing of the install is left behind.
+/// What a folder under staging is, by the suffix of its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An install's files being written.
+    New,
+    /// The installed version set aside by an update.
+    Backup,
+    /// A stale backup, retired.
+    Done,
+    /// A removal that committed.
+    Gone,
+}
+
+impl Kind {
+    fn suffix(self) -> &'static str {
+        match self {
+            Kind::New => ".new",
+            Kind::Backup => ".old",
+            Kind::Done => ".done",
+            Kind::Gone => ".gone",
+        }
+    }
+}
+
+/// The name of the folder of `kind` for attempt `nonce` of `id`.
+pub fn staged_name(id: &str, nonce: &str, kind: Kind) -> String {
+    format!("{id}-{nonce}{}", kind.suffix())
+}
+
+/// A name under staging read back: the id, the attempt's number and the kind; `None` for a name the installer never
+/// makes (removed by a start as a leftover).
+pub fn staged(name: &str) -> Option<(&str, u128, Kind)> {
+    let (stem, kind) = [Kind::New, Kind::Backup, Kind::Done, Kind::Gone].into_iter().find_map(|k| name.strip_suffix(k.suffix()).map(|s| (s, k)))?;
+    let (id, nonce) = stem.rsplit_once('-')?;
+    if !is_id(id) || nonce.is_empty() || !nonce.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((id, nonce.parse().ok()?, kind))
+}
+
+/// Which step failed, with the system's words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The id or a file name is not one the folder may hold (a name Windows keeps for a device among them); nothing
@@ -90,14 +163,14 @@ pub enum Failure {
     Folder(String),
     /// A file could not be written to the staging folder.
     Write(String),
-    /// The folder already there could not be set aside.
+    /// The folder already there could not be set aside (or an earlier backup of it cleared first); it is unchanged.
     SetAside(String),
     /// The staging folder could not be renamed into place; what was there is back.
     Place(String),
     /// The staging folder could not be renamed into place and the set-aside folder could not be put back: the
-    /// plug-in is gone from its folder.
+    /// plug-in waits under staging and goes back under its name at the next start.
     Lost(String),
-    /// Taking out: the folder could not be removed.
+    /// Taking out: the folder (or a stale backup of it) could not be renamed away; the plug-in is as it was.
     Remove(String),
 }
 
@@ -109,7 +182,7 @@ impl fmt::Display for Failure {
             Failure::Write(e) => write!(f, "a file could not be written ({e})"),
             Failure::SetAside(e) => write!(f, "the installed version could not be set aside ({e})"),
             Failure::Place(e) => write!(f, "the new files could not be put in place ({e}); the installed version is unchanged"),
-            Failure::Lost(e) => write!(f, "the new files could not be put in place and the installed version could not be put back ({e})"),
+            Failure::Lost(e) => write!(f, "the new files could not be put in place and the installed version could not be put back ({e}); it is put back at the next start"),
             Failure::Remove(e) => write!(f, "the folder could not be removed ({e})"),
         }
     }
@@ -117,11 +190,48 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-/// The package written under `plugins/<id>/`, replacing what was there. `nonce` names this attempt's staging
-/// folder (the app passes the time); two installs of one id never run at once. The id and every file name are
-/// checked before anything is written: an id by [`is_id`], a file by [`zip::is_plain_name`], and neither may be a
-/// name Windows keeps for a device ([`is_device_name`]), whatever the package was read with.
-pub fn install(fs: &dyn Fs, plugins: &Path, package: &Package, nonce: &str) -> Result<PathBuf, Failure> {
+/// The staged folders of `id` of `kind`, the latest attempt first.
+fn staged_of(fs: &dyn Fs, root: &Path, id: &str, kind: Kind) -> io::Result<Vec<String>> {
+    let mut found: Vec<(u128, String)> = fs.dir_names(root)?.into_iter().filter_map(|n| staged(&n).filter(|(i, _, k)| *i == id && *k == kind).map(|(_, nonce, _)| (nonce, n.clone()))).collect();
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    Ok(found.into_iter().map(|(_, n)| n).collect())
+}
+
+/// A stale backup retired: renamed to its `.done` name (a leftover `.done` of that name removed first).
+fn retire(fs: &dyn Fs, root: &Path, backup: &str) -> io::Result<()> {
+    let (id, nonce, _) = staged(backup).ok_or_else(|| io::Error::other("not a backup"))?;
+    let done = root.join(staged_name(id, &nonce.to_string(), Kind::Done));
+    if fs.exists(&done) {
+        fs.remove_dir_all(&done)?;
+    }
+    fs.rename(&root.join(backup), &done)
+}
+
+/// Every backup of `id` retired; the first one that will not go is the error.
+fn retire_all(fs: &dyn Fs, root: &Path, backups: &[String]) -> Result<(), String> {
+    for b in backups {
+        retire(fs, root, b).map_err(|e| format!("{b}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The `.done` folders of `id` removed where they can be; the next start tries the rest.
+fn sweep_done(fs: &dyn Fs, root: &Path, id: &str) {
+    for n in staged_of(fs, root, id, Kind::Done).unwrap_or_default() {
+        let _ = fs.remove_dir_all(&root.join(n));
+    }
+}
+
+/// The package written under `plugins/<id>/`, replacing what was there. `nonce` names this attempt (the app passes
+/// the time, so a later attempt has a larger number); two steps of one id never run at once. The id and every file
+/// name are checked before anything is written: an id by [`is_id`], a file by [`zip::is_plain_name`], and neither may
+/// be a name Windows keeps for a device ([`is_device_name`]), whatever the package was read with.
+///
+/// The steps: the files into `<id>-<nonce>.new`, with the mark (the installed version's, or `nonce` for a first
+/// install); with a version installed, its stale backups retired and the version renamed to `<id>-<nonce>.old`; the
+/// new folder renamed to `plugins/<id>`, the commit; then every backup of the id is stale and is retired and removed
+/// where it can be.
+pub fn install(fs: &dyn Fs, plugins: &Path, package: &Package, nonce: &str) -> Result<Placed, Failure> {
     let id = &package.plugin.id;
     if !is_id(id) || is_device_name(id) {
         return Err(Failure::Name(id.clone()));
@@ -129,110 +239,165 @@ pub fn install(fs: &dyn Fs, plugins: &Path, package: &Package, nonce: &str) -> R
     if let Some(bad) = package.files.iter().find(|f| !zip::is_plain_name(&f.name) || is_device_name(&f.name)) {
         return Err(Failure::Name(bad.name.clone()));
     }
-    let staging_root = plugins.join(STAGING);
-    fs.create_dir_all(&staging_root).map_err(|e| Failure::Folder(e.to_string()))?;
-    let staging = staging_root.join(format!("{id}-{nonce}"));
-    if fs.exists(&staging) {
-        fs.remove_dir_all(&staging).map_err(|e| Failure::Folder(e.to_string()))?;
+    let root = plugins.join(STAGING);
+    fs.create_dir_all(&root).map_err(|e| Failure::Folder(e.to_string()))?;
+    let new = root.join(staged_name(id, nonce, Kind::New));
+    if fs.exists(&new) {
+        fs.remove_dir_all(&new).map_err(|e| Failure::Folder(e.to_string()))?;
     }
-    fs.create_dir_all(&staging).map_err(|e| Failure::Folder(e.to_string()))?;
-    for file in &package.files {
-        if let Err(e) = fs.write(&staging.join(&file.name), &file.data) {
-            let _ = fs.remove_dir_all(&staging);
+    fs.create_dir_all(&new).map_err(|e| Failure::Folder(e.to_string()))?;
+    let target = plugin_dir(plugins, id);
+    let mark = if fs.exists(&target) { mark_of(fs, &target) } else { None }.unwrap_or_else(|| nonce.to_string());
+    let files = package.files.iter().map(|f| (f.name.as_str(), f.data.as_slice())).chain([(MARK, mark.as_bytes())]);
+    for (name, data) in files {
+        if let Err(e) = fs.write(&new.join(name), data) {
+            let _ = fs.remove_dir_all(&new);
             return Err(Failure::Write(e.to_string()));
         }
     }
-    let target = plugin_dir(plugins, id);
-    let aside = staging_root.join(format!("{id}-{nonce}{OLD}"));
+    let backup = root.join(staged_name(id, nonce, Kind::Backup));
     let had = fs.exists(&target);
     if had {
-        if let Err(e) = fs.rename(&target, &aside) {
-            let _ = fs.remove_dir_all(&staging);
-            return Err(Failure::SetAside(e.to_string()));
+        // With the version in place every backup of the id is stale: cleared first, so the one made now is the only one.
+        let stale = staged_of(fs, &root, id, Kind::Backup).map_err(|e| e.to_string()).and_then(|b| retire_all(fs, &root, &b));
+        if let Err(e) = stale.and_then(|()| fs.rename(&target, &backup).map_err(|e| e.to_string())) {
+            let _ = fs.remove_dir_all(&new);
+            return Err(Failure::SetAside(e));
         }
     }
-    if let Err(e) = fs.rename(&staging, &target) {
-        let _ = fs.remove_dir_all(&staging);
+    if let Err(e) = fs.rename(&new, &target) {
+        let _ = fs.remove_dir_all(&new);
         if had {
-            if let Err(back) = fs.rename(&aside, &target) {
+            if let Err(back) = fs.rename(&backup, &target) {
                 return Err(Failure::Lost(format!("{e}; {back}")));
             }
         }
         return Err(Failure::Place(e.to_string()));
     }
-    if had {
-        let _ = fs.remove_dir_all(&aside);
+    // Committed. Every backup of the id is stale now (an older one too, left by an update that lost its version).
+    if let Ok(stale) = staged_of(fs, &root, id, Kind::Backup) {
+        for b in stale {
+            let _ = retire(fs, &root, &b);
+        }
     }
-    Ok(target)
+    sweep_done(fs, &root, id);
+    Ok(Placed { target, mark })
+}
+
+/// Where an install put the plug-in, and the mark of its installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub target: PathBuf,
+    pub mark: String,
 }
 
 /// How a removal ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Removed {
-    /// The folder was not there.
+    /// There was nothing of the plug-in: no folder, no backup.
     Absent,
-    /// The folder was renamed away and removed.
+    /// The plug-in was renamed away and removed.
     Gone,
-    /// The folder was renamed away, so the plug-in is out; its files could not all be removed yet and wait under
-    /// staging for [`clean_staging`] at the next start.
+    /// The plug-in was renamed away, so it is out; its files could not all be removed yet and wait under staging for
+    /// [`clean_staging`] at the next start.
     Deferred,
 }
 
-/// The plug-in taken out. The commit point is the rename of its folder to `<id>-<nonce>.gone` under staging: a
-/// rename that fails is [`Failure::Remove`] and nothing was touched; after it the plug-in is out whatever follows,
-/// and the renamed folder is removed if it can be.
+/// The plug-in taken out. The plug-in is `plugins/<id>`, or, without it, the latest backup of the id (an update that
+/// could not put it back). Every other backup of the id is stale and is retired first: one that would not go is
+/// [`Failure::Remove`] with the plug-in untouched, since a backup left behind would come back at the next start. The
+/// commit is the rename of the plug-in to `<id>-<nonce>.gone`; a rename that fails is [`Failure::Remove`] and the
+/// plug-in is as it was; after it the plug-in is out whatever follows, and the renamed folder is removed if it can be.
 pub fn remove(fs: &dyn Fs, plugins: &Path, id: &str, nonce: &str) -> Result<Removed, Failure> {
     let target = plugin_dir(plugins, id);
-    if !fs.exists(&target) {
-        return Ok(Removed::Absent);
-    }
-    let staging_root = plugins.join(STAGING);
-    fs.create_dir_all(&staging_root).map_err(|e| Failure::Remove(e.to_string()))?;
-    let gone = staging_root.join(format!("{id}-{nonce}{GONE}"));
-    fs.rename(&target, &gone).map_err(|e| Failure::Remove(e.to_string()))?;
+    let root = plugins.join(STAGING);
+    let had = fs.exists(&target);
+    let backups = staged_of(fs, &root, id, Kind::Backup).map_err(|e| Failure::Remove(e.to_string()))?;
+    let (plugin, stale) = match (had, backups.split_first()) {
+        (true, _) => (target, &backups[..]),
+        (false, Some((latest, rest))) => (root.join(latest), rest),
+        (false, None) => return Ok(Removed::Absent),
+    };
+    fs.create_dir_all(&root).map_err(|e| Failure::Remove(e.to_string()))?;
+    retire_all(fs, &root, stale).map_err(Failure::Remove)?;
+    let gone = root.join(staged_name(id, nonce, Kind::Gone));
+    fs.rename(&plugin, &gone).map_err(|e| Failure::Remove(e.to_string()))?;
+    sweep_done(fs, &root, id);
     Ok(if fs.remove_dir_all(&gone).is_ok() { Removed::Gone } else { Removed::Deferred })
 }
 
-const OLD: &str = ".old";
-const GONE: &str = ".gone";
+/// [`install`], and on success the plug-in given its settings in `record`: kept as they were for an update (the same
+/// mark, or settings that name none yet), the defaults for another installation. The app writes `record` after.
+pub fn install_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, package: &Package, nonce: &str) -> Result<Placed, Failure> {
+    let placed = install(fs, plugins, package, nonce)?;
+    let settings = record.plugins.entry(package.plugin.id.clone()).or_default();
+    if settings.install.as_ref().is_some_and(|m| *m != placed.mark) {
+        *settings = crate::record::Settings::default();
+    }
+    settings.install = Some(placed.mark.clone());
+    Ok(placed)
+}
 
-/// The id a set-aside folder `<id>-<nonce>.old` belongs to, and its nonce.
-fn set_aside_of(name: &str) -> Option<(&str, &str)> {
-    let (id, nonce) = name.strip_suffix(OLD)?.rsplit_once('-')?;
-    (is_id(id) && !nonce.is_empty()).then_some((id, nonce))
+/// [`remove`], and on success the plug-in's settings forgotten in `record`. The app writes `record` after; a start
+/// forgets them too if that write never happened ([`start`]).
+pub fn remove_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str, nonce: &str) -> Result<Removed, Failure> {
+    let removed = remove(fs, plugins, id, nonce)?;
+    record.forget(id);
+    Ok(removed)
 }
 
 /// What a start found under staging and did with it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cleaned {
-    /// Ids whose installed version was found set aside with nothing under its name, and put back.
+    /// Ids whose plug-in was found only as a backup, and put back under its name.
     pub restored: Vec<String>,
+    /// Ids whose plug-in is only a backup that could not be put back now; it stays for the next start.
+    pub pending: Vec<String>,
     /// Leftovers removed.
     pub removed: usize,
-    /// Leftovers that could not be removed; tried again at the next start.
+    /// Leftovers that could not be removed or retired now (backups among them, which are never removed here); tried
+    /// again at the next start.
     pub left: usize,
+    /// The staging folder could not be listed: nothing was done, and nothing is known of the backups in it.
+    pub unlisted: bool,
 }
 
-/// What attempts that did not finish left under staging (a crash, a power cut, a file that was held open), cleared.
-/// First, an installed version set aside (`<id>-<nonce>.old`) whose id has no folder is renamed back into place,
-/// the latest of them if there are several: it is the only copy of that plug-in. Then everything else under staging
-/// is removed: unfinished staging folders, set-aside folders whose id has a folder again, removed plug-ins.
+/// What steps that did not finish left under staging (a crash, a power cut, a file that was held open), settled.
+/// First, for each id with backups: without `plugins/<id>`, the latest backup is the plug-in and is renamed back
+/// into place (if that fails, every backup of the id stays as it is); the others are stale and retired. Then every
+/// folder under staging that is not a backup is removed: unfinished installs, retired backups, removed plug-ins, and
+/// names the installer never makes.
 pub fn clean_staging(fs: &dyn Fs, plugins: &Path) -> Cleaned {
-    let staging_root = plugins.join(STAGING);
+    let root = plugins.join(STAGING);
     let mut cleaned = Cleaned::default();
-    let Ok(names) = fs.dir_names(&staging_root) else { return cleaned };
-    let mut aside: Vec<(&str, u128, &str)> = names.iter().filter_map(|n| set_aside_of(n).map(|(id, nonce)| (id, nonce.parse::<u128>().unwrap_or(0), n.as_str()))).collect();
-    // The latest first, so it is the one put back.
-    aside.sort_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
-    for (id, _, name) in aside {
-        let target = plugin_dir(plugins, id);
-        if !fs.exists(&target) && fs.rename(&staging_root.join(name), &target).is_ok() {
-            cleaned.restored.push(id.to_string());
+    let Ok(names) = fs.dir_names(&root) else { return Cleaned { unlisted: true, ..cleaned } };
+    let mut backups: BTreeMap<&str, Vec<(u128, &str)>> = BTreeMap::new();
+    for n in &names {
+        if let Some((id, nonce, Kind::Backup)) = staged(n) {
+            backups.entry(id).or_default().push((nonce, n.as_str()));
         }
     }
-    let Ok(names) = fs.dir_names(&staging_root) else { return cleaned };
+    for (id, mut list) in backups {
+        list.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let target = plugin_dir(plugins, id);
+        let stale = if fs.exists(&target) {
+            &list[..]
+        } else if fs.rename(&root.join(list[0].1), &target).is_ok() {
+            cleaned.restored.push(id.to_string());
+            &list[1..]
+        } else {
+            cleaned.pending.push(id.to_string());
+            continue;
+        };
+        for (_, b) in stale {
+            let _ = retire(fs, &root, b);
+        }
+    }
+    let Ok(names) = fs.dir_names(&root) else { return cleaned };
     for n in names {
-        if fs.remove_dir_all(&staging_root.join(&n)).is_ok() {
+        if matches!(staged(&n), Some((_, _, Kind::Backup))) {
+            cleaned.left += 1;
+        } else if fs.remove_dir_all(&root.join(&n)).is_ok() {
             cleaned.removed += 1;
         } else {
             cleaned.left += 1;
@@ -241,18 +406,54 @@ pub fn clean_staging(fs: &dyn Fs, plugins: &Path) -> Cleaned {
     cleaned
 }
 
+/// What a start settled and found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Started {
+    pub cleaned: Cleaned,
+    pub found: Vec<Found>,
+    /// Ids whose settings were in `plugins.json` with neither a folder nor a backup waiting, or with a folder of another
+    /// installation: forgotten in the record (a removal whose write of `plugins.json` never happened). The app writes
+    /// the record when this is not empty.
+    pub forgotten: Vec<String>,
+}
+
+/// A start: staging settled ([`clean_staging`]), the plug-ins listed ([`scan`]), and forgotten in `record` the
+/// settings of ids that are neither installed nor waiting as a backup, and those that name another installation than
+/// the folder's mark. When the plug-ins folder or the staging folder cannot be listed, nothing is forgotten for want
+/// of a folder: a plug-in may be waiting there; a folder whose mark cannot be read keeps its settings.
+pub fn start(fs: &dyn Fs, plugins: &Path, record: &mut Record) -> Started {
+    let cleaned = clean_staging(fs, plugins);
+    let Ok(names) = fs.dir_names(plugins) else { return Started { cleaned, ..Started::default() } };
+    let found = found_in(fs, plugins, names);
+    let stale = |(id, s): (&String, &crate::record::Settings)| match found.iter().find(|f| &f.id == id) {
+        Some(f) => matches!((&f.mark, &s.install), (Some(here), Some(theirs)) if here != theirs),
+        None => !cleaned.unlisted && !cleaned.pending.contains(id),
+    };
+    let forgotten: Vec<String> = record.plugins.iter().filter(|e| stale(*e)).map(|(id, _)| id.clone()).collect();
+    for id in &forgotten {
+        record.forget(id);
+    }
+    Started { cleaned, found, forgotten }
+}
+
 /// One folder under `plugins/` named like an id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub id: String,
     /// The checked manifest, or why the folder is not a plug-in that can be loaded.
     pub plugin: Result<Plugin, String>,
+    /// The folder's [`MARK`], if it holds a readable one.
+    pub mark: Option<String>,
 }
 
 /// Every folder under `plugins/` whose name is an id, with its manifest checked: the file read, the manifest
 /// decoded, its id the folder's, its module there. Folders with other names (staging among them) are not listed.
 pub fn scan(fs: &dyn Fs, plugins: &Path) -> Vec<Found> {
     let Ok(names) = fs.dir_names(plugins) else { return Vec::new() };
+    found_in(fs, plugins, names)
+}
+
+fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> Vec<Found> {
     names
         .into_iter()
         .filter(|n| is_id(n))
@@ -273,370 +474,11 @@ pub fn scan(fs: &dyn Fs, plugins: &Path) -> Vec<Found> {
                 }
                 Ok(p)
             })();
-            Found { id, plugin }
+            let mark = mark_of(fs, &dir);
+            Found { id, plugin, mark }
         })
         .collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::package;
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-
-    /// A disk in memory: folders and files by path, with one operation told to fail.
-    #[derive(Default)]
-    struct Fake {
-        dirs: RefCell<Vec<PathBuf>>,
-        files: RefCell<BTreeMap<PathBuf, Vec<u8>>>,
-        /// `(operation, path suffix)` that fails.
-        fail: RefCell<Option<(&'static str, &'static str)>>,
-        /// A second one.
-        fail_too: RefCell<Option<(&'static str, &'static str)>>,
-    }
-
-    impl Fake {
-        fn failing(op: &'static str, suffix: &'static str) -> Fake {
-            Fake { fail: RefCell::new(Some((op, suffix))), ..Fake::default() }
-        }
-
-        fn fails(&self, op: &str, p: &Path) -> io::Result<()> {
-            let path = p.to_string_lossy().replace('\\', "/");
-            for rule in [*self.fail.borrow(), *self.fail_too.borrow()].into_iter().flatten() {
-                if rule.0 == op && path.ends_with(rule.1) {
-                    return Err(io::Error::other(format!("{op} refused")));
-                }
-            }
-            Ok(())
-        }
-
-        fn paths(&self) -> Vec<String> {
-            let mut all: Vec<String> = self.dirs.borrow().iter().chain(self.files.borrow().keys()).map(|p| p.to_string_lossy().replace('\\', "/")).collect();
-            all.sort();
-            all.dedup();
-            all
-        }
-
-        fn under(&self, p: &Path) -> bool {
-            self.dirs.borrow().iter().any(|d| d.starts_with(p)) || self.files.borrow().keys().any(|f| f.starts_with(p))
-        }
-    }
-
-    impl Fs for Fake {
-        fn exists(&self, p: &Path) -> bool {
-            self.dirs.borrow().contains(&p.to_path_buf()) || self.files.borrow().contains_key(p)
-        }
-        fn create_dir_all(&self, p: &Path) -> io::Result<()> {
-            self.fails("mkdir", p)?;
-            for a in p.ancestors() {
-                if a.as_os_str().is_empty() {
-                    break;
-                }
-                if !self.dirs.borrow().contains(&a.to_path_buf()) {
-                    self.dirs.borrow_mut().push(a.to_path_buf());
-                }
-            }
-            Ok(())
-        }
-        fn write(&self, p: &Path, data: &[u8]) -> io::Result<()> {
-            self.fails("write", p)?;
-            if !self.exists(p.parent().unwrap()) {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "no folder"));
-            }
-            self.files.borrow_mut().insert(p.to_path_buf(), data.to_vec());
-            Ok(())
-        }
-        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-            self.fails("rename", from)?;
-            if !self.exists(from) {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "no source"));
-            }
-            if self.exists(to) {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "target exists"));
-            }
-            let moved_dirs: Vec<PathBuf> = self.dirs.borrow().iter().filter(|d| d.starts_with(from)).cloned().collect();
-            for d in moved_dirs {
-                let rel = d.strip_prefix(from).unwrap().to_path_buf();
-                self.dirs.borrow_mut().retain(|x| *x != d);
-                self.dirs.borrow_mut().push(if rel.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rel) });
-            }
-            let moved: Vec<(PathBuf, Vec<u8>)> = self.files.borrow().iter().filter(|(f, _)| f.starts_with(from)).map(|(f, d)| (f.clone(), d.clone())).collect();
-            for (f, d) in moved {
-                self.files.borrow_mut().remove(&f);
-                self.files.borrow_mut().insert(to.join(f.strip_prefix(from).unwrap()), d);
-            }
-            Ok(())
-        }
-        fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
-            self.fails("rmdir", p)?;
-            if !self.exists(p) {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "no folder"));
-            }
-            self.dirs.borrow_mut().retain(|d| !d.starts_with(p));
-            self.files.borrow_mut().retain(|f, _| !f.starts_with(p));
-            Ok(())
-        }
-        fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
-            self.files.borrow().get(p).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no file"))
-        }
-        fn dir_names(&self, p: &Path) -> io::Result<Vec<String>> {
-            let mut names: Vec<String> = self.dirs.borrow().iter().filter(|d| d.parent() == Some(p)).filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
-            names.sort();
-            Ok(names)
-        }
-    }
-
-    fn plugins() -> PathBuf {
-        PathBuf::from("D:/data/plugins")
-    }
-
-    fn pkg(version: &str) -> Package {
-        let m = ft_plugin_core::manifest::Manifest { version: version.into(), ..package::tests::manifest() };
-        package::read(&package::tests::package_of(&m)).unwrap()
-    }
-
-    fn installed_files(fs: &Fake) -> Vec<String> {
-        fs.paths().into_iter().filter(|p| p.starts_with("D:/data/plugins/echo/")).collect()
-    }
-
-    #[test]
-    fn a_first_install_writes_the_files_under_the_id_and_leaves_no_staging() {
-        let fs = Fake::default();
-        let target = install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        assert_eq!(target, plugins().join("echo"));
-        assert_eq!(installed_files(&fs), ["D:/data/plugins/echo/LICENSE", "D:/data/plugins/echo/echo.wasm", "D:/data/plugins/echo/plugin.json"]);
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-1")));
-        assert_eq!(fs.read(&target.join("echo.wasm")).unwrap(), package::tests::WASM);
-        let found = scan(&fs, &plugins());
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].id, "echo");
-        assert_eq!(found[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.1.0".into()));
-    }
-
-    #[test]
-    fn an_update_replaces_the_folder_whole_and_removes_the_old_one() {
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        fs.write(&plugins().join("echo").join("stale.txt"), b"old").unwrap();
-        install(&fs, &plugins(), &pkg("0.2.0"), "2").unwrap();
-        assert_eq!(installed_files(&fs), ["D:/data/plugins/echo/LICENSE", "D:/data/plugins/echo/echo.wasm", "D:/data/plugins/echo/plugin.json"], "the stale file went with the old folder");
-        assert_eq!(scan(&fs, &plugins())[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.2.0".into()));
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-2.old")));
-    }
-
-    #[test]
-    fn a_name_windows_keeps_for_a_device_is_refused_before_anything_is_written() {
-        for bad in ["CON", "nul.txt", "Com1.wasm", "lpt9", "AUX.json", "conin$", "a/b", "..", ""] {
-            let mut p = pkg("0.1.0");
-            p.files.push(zip::Entry { name: bad.to_string(), data: b"x".to_vec() });
-            let fs = Fake::default();
-            assert_eq!(install(&fs, &plugins(), &p, "1"), Err(Failure::Name(bad.to_string())), "{bad:?}");
-            assert!(fs.paths().is_empty(), "{bad:?}: nothing written");
-        }
-        for bad in ["con", "prn", "com3", "lpt1"] {
-            let mut p = pkg("0.1.0");
-            p.plugin.id = bad.to_string();
-            let fs = Fake::default();
-            assert_eq!(install(&fs, &plugins(), &p, "1"), Err(Failure::Name(bad.to_string())), "{bad:?}");
-            assert!(fs.paths().is_empty(), "{bad:?}: nothing written");
-        }
-        let mut p = pkg("0.1.0");
-        p.files.push(zip::Entry { name: "console.txt".into(), data: b"x".to_vec() });
-        assert!(install(&Fake::default(), &plugins(), &p, "1").is_ok(), "a name that only starts like one is fine");
-    }
-
-    #[test]
-    fn a_failed_write_leaves_nothing_of_the_attempt() {
-        let fs = Fake::failing("write", "echo.wasm");
-        assert!(matches!(install(&fs, &plugins(), &pkg("0.1.0"), "1"), Err(Failure::Write(_))));
-        assert!(!fs.under(&plugins().join("echo")));
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-1")));
-        // With a version installed, that version is untouched.
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        *fs.fail.borrow_mut() = Some(("write", "LICENSE"));
-        assert!(matches!(install(&fs, &plugins(), &pkg("0.2.0"), "2"), Err(Failure::Write(_))));
-        assert_eq!(scan(&fs, &plugins())[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.1.0".into()));
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-2")));
-    }
-
-    #[test]
-    fn a_folder_that_cannot_be_made_is_said_and_nothing_is_written() {
-        let fs = Fake::failing("mkdir", "plugins/.staging");
-        assert!(matches!(install(&fs, &plugins(), &pkg("0.1.0"), "1"), Err(Failure::Folder(_))));
-        assert_eq!(fs.paths(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn an_installed_version_that_cannot_be_set_aside_stays_and_the_staging_goes() {
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        *fs.fail.borrow_mut() = Some(("rename", "plugins/echo"));
-        assert!(matches!(install(&fs, &plugins(), &pkg("0.2.0"), "2"), Err(Failure::SetAside(_))));
-        assert_eq!(scan(&fs, &plugins())[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.1.0".into()));
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-2")));
-    }
-
-    #[test]
-    fn a_staging_folder_that_cannot_be_placed_puts_the_old_version_back() {
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        *fs.fail.borrow_mut() = Some(("rename", ".staging/echo-2"));
-        assert!(matches!(install(&fs, &plugins(), &pkg("0.2.0"), "2"), Err(Failure::Place(_))));
-        let found = scan(&fs, &plugins());
-        assert_eq!(found[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.1.0".into()), "the old version is back under its name");
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-2")));
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-2.old")));
-        // A first install that cannot be placed leaves no folder at all.
-        let fs = Fake::failing("rename", ".staging/echo-1");
-        assert!(matches!(install(&fs, &plugins(), &pkg("0.1.0"), "1"), Err(Failure::Place(_))));
-        assert!(!fs.under(&plugins().join("echo")));
-    }
-
-    #[test]
-    fn removal_takes_the_folder_and_a_missing_folder_is_already_gone() {
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        assert_eq!(remove(&fs, &plugins(), "echo", "3"), Ok(Removed::Gone));
-        assert!(!fs.under(&plugins().join("echo")));
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-3.gone")));
-        assert_eq!(remove(&fs, &plugins(), "echo", "4"), Ok(Removed::Absent));
-    }
-
-    #[test]
-    fn a_removal_whose_rename_fails_touches_nothing_and_says_so() {
-        // The folder cannot be renamed away (a file of it held open): no file is removed in place.
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        let before = fs.paths();
-        *fs.fail.borrow_mut() = Some(("rename", "plugins/echo"));
-        assert!(matches!(remove(&fs, &plugins(), "echo", "5"), Err(Failure::Remove(_))));
-        assert_eq!(fs.paths(), before, "the plug-in is whole under its name");
-        assert_eq!(scan(&fs, &plugins())[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.1.0".into()));
-        // The staging folder cannot be made: the same.
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        fs.remove_dir_all(&plugins().join(STAGING)).unwrap();
-        *fs.fail.borrow_mut() = Some(("mkdir", ".staging"));
-        assert!(matches!(remove(&fs, &plugins(), "echo", "6"), Err(Failure::Remove(_))));
-        assert!(fs.exists(&plugins().join("echo").join("echo.wasm")));
-    }
-
-    #[test]
-    fn a_removal_whose_delete_fails_is_done_and_the_next_start_finishes_it() {
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        *fs.fail.borrow_mut() = Some(("rmdir", ".gone"));
-        assert_eq!(remove(&fs, &plugins(), "echo", "7"), Ok(Removed::Deferred));
-        assert!(!fs.under(&plugins().join("echo")), "nothing is left under its name");
-        assert_eq!(scan(&fs, &plugins()), []);
-        assert!(fs.under(&plugins().join(STAGING).join("echo-7.gone")));
-        // Still held at the next start: left again, counted, and never put back as a plug-in.
-        assert_eq!(clean_staging(&fs, &plugins()), Cleaned { restored: vec![], removed: 0, left: 1 });
-        assert_eq!(scan(&fs, &plugins()), []);
-        // Free at the start after.
-        *fs.fail.borrow_mut() = None;
-        assert_eq!(clean_staging(&fs, &plugins()), Cleaned { restored: vec![], removed: 1, left: 0 });
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-7.gone")));
-    }
-
-    #[test]
-    fn a_set_aside_version_with_nothing_under_its_name_is_put_back_at_start() {
-        // A power cut between the two renames of an update: the old version only as `.old`, the new one in staging.
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        let staging = plugins().join(STAGING);
-        fs.rename(&plugins().join("echo"), &staging.join("echo-2.old")).unwrap();
-        fs.create_dir_all(&staging.join("echo-2")).unwrap();
-        fs.write(&staging.join("echo-2").join("plugin.json"), b"{").unwrap();
-        assert_eq!(clean_staging(&fs, &plugins()), Cleaned { restored: vec!["echo".into()], removed: 1, left: 0 });
-        assert_eq!(scan(&fs, &plugins())[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.1.0".into()));
-        assert_eq!(fs.dir_names(&staging).unwrap(), Vec::<String>::new());
-        // Two set-aside versions: the latest goes back, the other is removed.
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        fs.rename(&plugins().join("echo"), &staging.join("echo-10.old")).unwrap();
-        install(&fs, &plugins(), &pkg("0.2.0"), "2").unwrap();
-        fs.rename(&plugins().join("echo"), &staging.join("echo-9.old")).unwrap();
-        assert_eq!(clean_staging(&fs, &plugins()), Cleaned { restored: vec!["echo".into()], removed: 1, left: 0 });
-        assert_eq!(scan(&fs, &plugins())[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.1.0".into()), "nonce 10 is later than 9");
-        // A set-aside folder whose id has a folder again (the old one was not removed after a good update) goes.
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.2.0"), "1").unwrap();
-        fs.create_dir_all(&staging.join("echo-4.old")).unwrap();
-        assert_eq!(clean_staging(&fs, &plugins()), Cleaned { restored: vec![], removed: 1, left: 0 });
-        assert_eq!(scan(&fs, &plugins())[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.2.0".into()));
-        // Names that are not a set-aside folder of an id are never renamed out of staging.
-        assert_eq!(set_aside_of("echo-1.old"), Some(("echo", "1")));
-        assert_eq!(set_aside_of("unit-convert-17.old"), Some(("unit-convert", "17")));
-        for n in ["echo-1", "echo-1.gone", "echo.old", "Echo-1.old", "-1.old", "echo-.old"] {
-            assert_eq!(set_aside_of(n), None, "{n}");
-        }
-    }
-
-    #[test]
-    fn an_update_that_lost_its_old_version_gets_it_back_at_the_next_start() {
-        // The new files cannot be placed and the set-aside version cannot be put back: `Lost`, the old version only
-        // under staging. The next start puts it back.
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        *fs.fail.borrow_mut() = Some(("rename", ".staging/echo-2"));
-        *fs.fail_too.borrow_mut() = Some(("rename", ".staging/echo-2.old"));
-        assert!(matches!(install(&fs, &plugins(), &pkg("0.2.0"), "2"), Err(Failure::Lost(_))));
-        assert!(!fs.under(&plugins().join("echo")));
-        assert!(fs.under(&plugins().join(STAGING).join("echo-2.old")));
-        *fs.fail.borrow_mut() = None;
-        *fs.fail_too.borrow_mut() = None;
-        assert_eq!(clean_staging(&fs, &plugins()).restored, ["echo"]);
-        assert_eq!(scan(&fs, &plugins())[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.1.0".into()));
-        assert_eq!(fs.dir_names(&plugins().join(STAGING)).unwrap(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn the_scan_lists_id_folders_only_and_says_what_is_wrong_with_each() {
-        let fs = Fake::default();
-        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
-        fs.create_dir_all(&plugins().join(STAGING).join("echo-9")).unwrap();
-        fs.create_dir_all(&plugins().join("Not-An-Id")).unwrap();
-        fs.create_dir_all(&plugins().join("empty")).unwrap();
-        fs.create_dir_all(&plugins().join("wrong-id")).unwrap();
-        fs.write(&plugins().join("wrong-id").join(manifest::FILE), manifest::encode(&package::tests::manifest()).as_bytes()).unwrap();
-        fs.create_dir_all(&plugins().join("no-module")).unwrap();
-        let m = ft_plugin_core::manifest::Manifest { id: "no-module".into(), ..package::tests::manifest() };
-        fs.write(&plugins().join("no-module").join(manifest::FILE), manifest::encode(&m).as_bytes()).unwrap();
-        fs.create_dir_all(&plugins().join("bad-json")).unwrap();
-        fs.write(&plugins().join("bad-json").join(manifest::FILE), b"{").unwrap();
-        let found = scan(&fs, &plugins());
-        assert_eq!(found.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["bad-json", "echo", "empty", "no-module", "wrong-id"]);
-        assert!(found[0].plugin.as_ref().is_err_and(|e| e.contains("JSON")));
-        assert!(found[1].plugin.is_ok());
-        assert!(found[2].plugin.as_ref().is_err_and(|e| e.contains("not read")));
-        assert!(found[3].plugin.as_ref().is_err_and(|e| e.contains("missing")));
-        assert!(found[4].plugin.as_ref().is_err_and(|e| e.contains("not the folder's")));
-        assert_eq!(clean_staging(&fs, &plugins()), Cleaned { restored: vec![], removed: 1, left: 0 });
-        assert!(!fs.under(&plugins().join(STAGING).join("echo-9")));
-        assert_eq!(scan(&Fake::default(), &plugins()), []);
-    }
-
-    /// The real disk once, in a temporary folder of the test's own: the trait's `StdFs` does what the fake does.
-    #[test]
-    fn the_std_fs_installs_updates_and_removes_in_a_temporary_folder() {
-        let root = std::env::temp_dir().join(format!("ft-plugin-store-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let plugins = root.join("plugins");
-        let fs = StdFs;
-        let target = install(&fs, &plugins, &pkg("0.1.0"), "1").unwrap();
-        assert!(target.join("echo.wasm").is_file() && target.join("plugin.json").is_file());
-        assert!(!plugins.join(STAGING).join("echo-1").exists());
-        std::fs::write(target.join("stale.txt"), b"x").unwrap();
-        install(&fs, &plugins, &pkg("0.2.0"), "2").unwrap();
-        assert!(!target.join("stale.txt").exists());
-        assert_eq!(scan(&fs, &plugins)[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.2.0".into()));
-        assert_eq!(fs.dir_names(&plugins).unwrap(), [STAGING, "echo"]);
-        assert_eq!(remove(&fs, &plugins, "echo", "3"), Ok(Removed::Gone));
-        assert!(!target.exists());
-        assert_eq!(scan(&fs, &plugins), []);
-        assert_eq!(fs.dir_names(&root.join("nowhere")).unwrap(), Vec::<String>::new());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+mod tests;

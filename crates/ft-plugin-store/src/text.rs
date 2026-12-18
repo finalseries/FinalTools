@@ -51,6 +51,11 @@ pub const INSTALLED_MARK: &str = "已安装";
 pub const UPDATE_MARK: &str = "可更新";
 pub const DISABLED_MARK: &str = "已停用";
 pub const BROKEN_MARK: &str = "无法加载";
+pub const REINSTALL: &str = "重新安装";
+pub const NOT_LISTED: &str = "商店列表里没有这个插件。";
+pub const NOT_IN_STORE: &str = "商店列表里没有这个插件，无法重新安装；可以移除它。";
+pub const REINSTALL_NEEDS_LIST: &str = "获取插件列表后可以重新安装（点击「检查插件更新」）；也可以移除它。";
+pub const DOWNLOAD_STOPPED: &str = "已停止下载插件包。";
 pub const NO_PERMISSIONS: &str = "权限：无（不读取文件，不联网）";
 
 pub fn http(status: u32) -> String {
@@ -170,6 +175,11 @@ pub fn broken_line(why: &str) -> String {
     format!("无法加载：{why}")
 }
 
+/// What 重新安装 would install for a plug-in whose folder does not load.
+pub fn reinstall_line(v: &Version) -> String {
+    format!("可以从商店重新安装 {v}。")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,10 +200,10 @@ mod tests {
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, CONFIRM_UPDATE, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, SANDBOX, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, PICK_ONE, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, NO_PERMISSIONS] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, CONFIRM_UPDATE, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, SANDBOX, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, PICK_ONE, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, NO_PERMISSIONS, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        for t in [http(429), fetched(0), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), confirm_update("E", &v), refresh_failed("x"), new_version_permissions(&v, Files::default(), &[]), added_permissions_line(Files::default(), &["a.com".into()]), version_line(&v), version_update_line(&v, &v), version_installed_newer(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x")] {
+        for t in [http(429), fetched(0), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), confirm_update("E", &v), refresh_failed("x"), new_version_permissions(&v, Files::default(), &[]), added_permissions_line(Files::default(), &["a.com".into()]), version_line(&v), version_update_line(&v, &v), version_installed_newer(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x"), reinstall_line(&v)] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         assert_eq!(keywords_line(&["a".into(), "b".into()]), "触发关键字：a、b");

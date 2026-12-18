@@ -17,6 +17,8 @@ pub enum Standing {
     Installed(Version),
     /// Installed at an older version than the index offers.
     Updatable { installed: Version },
+    /// Its folder is there and does not load, so it has no version; this build can install the entry over it.
+    Broken,
 }
 
 /// One row of the store page.
@@ -37,7 +39,10 @@ pub fn found(entry: &Entry, query: &str) -> bool {
     hit(&entry.id) || hit(&entry.name) || hit(&entry.author) || hit(&entry.description) || entry.keywords.iter().any(|k| hit(k))
 }
 
-fn standing(entry: &Entry, installed: &[Plugin]) -> Standing {
+fn standing(entry: &Entry, installed: &[Plugin], broken: &[&str]) -> Standing {
+    if broken.contains(&entry.id.as_str()) {
+        return if entry.runnable() { Standing::Broken } else { Standing::NeedsNewerHost };
+    }
     match installed.iter().find(|p| p.id == entry.id) {
         Some(p) if p.version < entry.version && entry.runnable() => Standing::Updatable { installed: p.version },
         Some(p) => Standing::Installed(p.version),
@@ -46,9 +51,10 @@ fn standing(entry: &Entry, installed: &[Plugin]) -> Standing {
     }
 }
 
-/// The index's plug-ins found by `query`, in the index's order, each with its standing.
-pub fn listings<'a>(index: &'a [Entry], installed: &[Plugin], query: &str) -> Vec<Listing<'a>> {
-    index.iter().filter(|e| found(e, query)).map(|e| Listing { entry: e, standing: standing(e, installed) }).collect()
+/// The index's plug-ins found by `query`, in the index's order, each with its standing against the installed
+/// plug-ins that load and the ids of folders that do not.
+pub fn listings<'a>(index: &'a [Entry], installed: &[Plugin], broken: &[&str], query: &str) -> Vec<Listing<'a>> {
+    index.iter().filter(|e| found(e, query)).map(|e| Listing { entry: e, standing: standing(e, installed, broken) }).collect()
 }
 
 /// What a version asks for beyond what the installed one has: file access it did not have and hosts it did not list.
@@ -104,7 +110,7 @@ mod tests {
     #[test]
     fn a_search_finds_by_id_name_author_description_or_keyword_without_case() {
         let idx = entries(&[("echo", "0.1.0", 1), ("unit-convert", "1.0.0", 1)]);
-        let ids = |q: &str| listings(&idx, &[], q).iter().map(|l| l.entry.id.as_str()).collect::<Vec<_>>();
+        let ids = |q: &str| listings(&idx, &[], &[], q).iter().map(|l| l.entry.id.as_str()).collect::<Vec<_>>();
         assert_eq!(ids(""), ["echo", "unit-convert"]);
         assert_eq!(ids("  "), ["echo", "unit-convert"]);
         assert_eq!(ids("ECHO"), ["echo"]);
@@ -119,7 +125,7 @@ mod tests {
     fn each_listing_stands_against_what_is_installed() {
         let idx = entries(&[("echo", "0.2.0", 1), ("unit-convert", "1.0.0", 1), ("future", "1.0.0", 2), ("same", "1.0.0", 1), ("ahead", "1.0.0", 1)]);
         let inst = installed(&[("echo", "0.1.0"), ("same", "1.0.0"), ("ahead", "2.0.0")]);
-        let standings: Vec<Standing> = listings(&idx, &inst, "").into_iter().map(|l| l.standing).collect();
+        let standings: Vec<Standing> = listings(&idx, &inst, &[], "").into_iter().map(|l| l.standing).collect();
         let v = |s: &str| Version::parse(s).unwrap();
         assert_eq!(standings, [Standing::Updatable { installed: v("0.1.0") }, Standing::Available, Standing::NeedsNewerHost, Standing::Installed(v("1.0.0")), Standing::Installed(v("2.0.0"))]);
         assert_eq!(update_for(&inst[0], &idx).map(|e| e.version), Some(v("0.2.0")));
@@ -128,7 +134,14 @@ mod tests {
         // A newer version for another host API is not an update.
         let idx = entries(&[("echo", "0.3.0", 2)]);
         assert_eq!(update_for(&inst[0], &idx), None);
-        assert_eq!(listings(&idx, &inst, "").remove(0).standing, Standing::Installed(v("0.1.0")));
+        assert_eq!(listings(&idx, &inst, &[], "").remove(0).standing, Standing::Installed(v("0.1.0")));
+    }
+
+    #[test]
+    fn a_folder_that_does_not_load_stands_apart_with_no_version() {
+        let idx = entries(&[("echo", "0.2.0", 1), ("future", "1.0.0", 2)]);
+        let standings: Vec<Standing> = listings(&idx, &[], &["echo", "future"], "").into_iter().map(|l| l.standing).collect();
+        assert_eq!(standings, [Standing::Broken, Standing::NeedsNewerHost], "never an update from 0.0.0");
     }
 
     #[test]

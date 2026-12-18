@@ -8,7 +8,9 @@
 //! When it connects: only when the store page is opened, 刷新 or 检查插件更新 is pressed, or 安装 or 更新 is pressed, and
 //! only while 允许连接插件商店 is on. A development build (03's gate, as the update module places it) and a build
 //! without the public key never connect and say so. Nothing is fetched on a clock. Leaving the 插件 pages stops an
-//! index fetch under way: no request is sent after that. Every request goes through
+//! index fetch under way; turning 允许连接插件商店 off stops any step under way, the index or a package. Either way no
+//! request (and no further hop of a redirect) is sent after the stop, and what the step brought is dropped: nothing
+//! is installed from a download stopped by the switch. Every request goes through
 //! [`http::get_guarded`]: a redirect is followed only to GitHub's hosts over `https` ([`index::may_redirect_to`]),
 //! at most [`index::MAX_REDIRECTS`] of them, each hop checked before it is requested.
 //!
@@ -37,7 +39,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::centre as settings;
-use crate::centre::plugins::{IndexNow, InstalledNow, PluginsAct, PluginsNow};
+use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, PluginsAct, PluginsNow};
 use crate::util::log;
 
 /// A fetch came back; posted by its thread to the launcher window. `WM_APP + 0x3E`: the value after the update's.
@@ -172,8 +174,8 @@ struct Live {
     hwnd: isize,
     mailbox: Arc<Mutex<Vec<Arrived>>>,
     worker: Option<JoinHandle<()>>,
-    /// The step under way's own stop: set when the pages are left (an index fetch) or at exit; its thread sends no
-    /// request after it is set.
+    /// The step under way's own stop: set when the pages are left (an index fetch), when 允许连接插件商店 is turned
+    /// off (any step) or at exit; its thread sends no request after it is set, and its result is dropped.
     job_stop: Arc<AtomicBool>,
     /// Set at exit: a thread's result is dropped.
     cancel: Arc<AtomicBool>,
@@ -247,24 +249,34 @@ fn is_loopback(address: &str) -> bool {
     url::parse(address).is_some_and(|u| !u.secure && (u.host.eq_ignore_ascii_case("localhost") || u.host.starts_with("127.")))
 }
 
-/// Reads `plugins.json`, cleans the staging folder, scans the installed plug-ins and places this copy. Called once,
-/// before the message loop, after the pages' hooks are installed. Nothing is fetched here.
+/// Reads `plugins.json`, finishes or undoes the steps an earlier run left ([`install::start`]: the staging folder
+/// cleaned, a plug-in set aside put back, the settings of a plug-in that is gone forgotten), scans the installed
+/// plug-ins and places this copy. Called once, before the message loop, after the pages' hooks are installed. Nothing
+/// is fetched here.
 pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_given: bool, hwnd: HWND) {
     let local_app_data = crate::storage::default_data_dir().parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
     let exe = std::env::current_exe().ok();
     let place = policy::place(exe.as_deref(), &local_app_data, dev_build, data_dir_given);
     let Setting { releases, key } = setting(data_dir, place);
     let plugins_dir = install::folder(data_dir);
-    let cleaned = install::clean_staging(&StdFs, &plugins_dir);
+    let record_file = data_dir.join(record::FILE);
+    let mut record = read_record(&record_file);
+    let install::Started { cleaned, found, forgotten } = install::start(&StdFs, &plugins_dir, &mut record);
     for id in &cleaned.restored {
-        log(&format!("plugins: {id} was found set aside by an update that did not finish; put back"));
+        log(&format!("plugins: {id} was found set aside by a step that did not finish; put back"));
+    }
+    for id in &cleaned.pending {
+        log(&format!("plugins: {id} is set aside and could not be put back; kept, and tried again at the next start"));
+    }
+    if cleaned.unlisted {
+        log("plugins: the staging folder could not be read; tried again at the next start");
     }
     if cleaned.removed > 0 || cleaned.left > 0 {
         log(&format!("plugins: {} leftover(s) of unfinished steps removed, {} left for the next start", cleaned.removed, cleaned.left));
     }
-    let record_file = data_dir.join(record::FILE);
-    let record = read_record(&record_file);
-    let found = install::scan(&StdFs, &plugins_dir);
+    for id in &forgotten {
+        log(&format!("plugins: the settings of {id} forgotten: its folder is gone, or is another installation"));
+    }
     for f in &found {
         if let Err(why) = &f.plugin {
             log(&format!("plugins: {} does not load: {why}", f.id));
@@ -297,6 +309,9 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         cancel: Arc::new(AtomicBool::new(false)),
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
+    if !forgotten.is_empty() {
+        save_record();
+    }
 }
 
 fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
@@ -326,6 +341,8 @@ pub(super) fn drain() {
             Arrived::Index(result) => {
                 with_live(|l| {
                     l.job = None;
+                    // A fetch that was stopped (the pages left, the switch turned off) is dropped, whatever it brought.
+                    let result = if l.job_stop.load(Ordering::SeqCst) { Err(FetchFailure::Cancelled) } else { result };
                     match &result {
                         Ok(index) => log(&format!("plugins: index fetched and verified: {} plug-in(s)", index.plugins.len())),
                         Err(FetchFailure::Cancelled) => log("plugins: the index fetch was stopped"),
@@ -335,12 +352,20 @@ pub(super) fn drain() {
                 });
             }
             Arrived::Package(id, result) => {
-                let name = with_live(|l| match &l.job {
-                    Some(Job::Install { name, .. }) => name.clone(),
-                    _ => id.clone(),
+                let (name, stopped) = with_live(|l| {
+                    let name = match &l.job {
+                        Some(Job::Install { name, .. }) => name.clone(),
+                        _ => id.clone(),
+                    };
+                    (name, l.job_stop.load(Ordering::SeqCst) || !l.record.store_allowed)
                 })
                 .unwrap_or_default();
                 match result {
+                    // The switch was turned off while the package came: nothing of it is installed, even whole.
+                    _ if stopped => {
+                        log(&format!("plugins: the download of {id} was stopped; nothing installed"));
+                        with_live(|l| l.line = text::DOWNLOAD_STOPPED.to_string());
+                    }
                     Ok(package) => install_package(&package, &name),
                     Err(line) => {
                         log(&format!("plugins: {id} not installed: {line}"));
@@ -377,18 +402,17 @@ fn index_now(fetching: bool, index: &Option<(Index, u64)>, failed: &Option<Fetch
     }
 }
 
-/// A verified package written into the plug-ins folder, the record given the plug-in, the pages told.
+/// A verified package written into the plug-ins folder, the record given the plug-in (an update keeps its settings;
+/// another installation does not take over the settings of one removed: [`install::install_recorded`]), the pages
+/// told.
 fn install_package(package: &Package, name: &str) {
     let had = with_live(|l| l.found.iter().any(|f| f.id == package.plugin.id && f.plugin.is_ok())).unwrap_or(false);
-    let result = with_live(|l| install::install(&StdFs, &l.plugins_dir, package, &nonce())).unwrap_or_else(|| Err(install::Failure::Folder("no state".into())));
+    let result = with_live(|l| install::install_recorded(&StdFs, &l.plugins_dir, &mut l.record, package, &nonce())).unwrap_or_else(|| Err(install::Failure::Folder("no state".into())));
     match result {
         Ok(_) => {
             let v = package.plugin.version;
             log(&format!("plugins: {} {} installed", package.plugin.id, v));
-            with_live(|l| {
-                l.record.plugins.entry(package.plugin.id.clone()).or_default();
-                l.line = if had { text::updated(name, &v) } else { text::installed(name, &v) };
-            });
+            with_live(|l| l.line = if had { text::updated(name, &v) } else { text::installed(name, &v) });
             save_record();
         }
         Err(e) => {
@@ -494,7 +518,10 @@ fn start_install(id: &str, version: Version) {
         if !may_connect(l) {
             return None;
         }
-        let entry = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned()?;
+        let Some(entry) = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned() else {
+            l.line = text::NOT_LISTED.to_string();
+            return None;
+        };
         if entry.version != version {
             l.line = text::LIST_CHANGED.to_string();
             return None;
@@ -520,7 +547,8 @@ fn start_install(id: &str, version: Version) {
 }
 
 /// The plug-in taken out: its folder renamed away first (the commit: a rename that fails changes nothing and says
-/// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held.
+/// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held
+/// ([`install::remove_recorded`]).
 fn remove(id: &str) {
     let Some(result) = with_live(|l| {
         if l.job.is_some() {
@@ -528,7 +556,7 @@ fn remove(id: &str) {
             return None;
         }
         let name = l.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
-        Some((install::remove(&StdFs, &l.plugins_dir, id, &nonce()), name))
+        Some((install::remove_recorded(&StdFs, &l.plugins_dir, &mut l.record, id, &nonce()), name))
     })
     .flatten() else {
         return;
@@ -544,10 +572,7 @@ fn remove(id: &str) {
                     Removed::Deferred => "; some of its files are held and go at the next start",
                 }
             ));
-            with_live(|l| {
-                l.record.forget(id);
-                l.line = text::removed(&name);
-            });
+            with_live(|l| l.line = text::removed(&name));
             save_record();
         }
         Err(e) => {
@@ -559,7 +584,8 @@ fn remove(id: &str) {
 }
 
 /// The 插件 pages were left (another page, or the window closed): an index fetch under way sends no further request
-/// and its result is dropped. A package being fetched for an install the person confirmed goes on.
+/// and its result is dropped. A package being fetched for an install the person confirmed goes on (turning
+/// 允许连接插件商店 off stops it: [`store_switch_apply`]).
 pub(super) fn leave() {
     with_live(|l| {
         if l.job == Some(Job::Index) {
@@ -591,14 +617,16 @@ const STOP_WITHIN: Duration = Duration::from_secs(2);
 
 // ------------------------------------------------------------------------------------------------ the pages' hooks
 
-fn installed_now(l: &Live) -> Vec<InstalledNow> {
+/// The installed plug-ins as the pages show them: the ones that load, and apart from them the folders that do not
+/// (no version, nothing to enable; each with the index's entry under its id, what 重新安装 would install).
+fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
     let index = l.index.as_ref().map(|(i, _)| i.plugins.as_slice()).unwrap_or(&[]);
-    l.found
-        .iter()
-        .map(|f| {
-            let s = l.record.settings(&f.id);
-            match &f.plugin {
-                Ok(p) => InstalledNow {
+    let (mut loaded, mut broken) = (Vec::new(), Vec::new());
+    for f in &l.found {
+        match &f.plugin {
+            Ok(p) => {
+                let s = l.record.settings(&f.id);
+                loaded.push(InstalledNow {
                     id: p.id.clone(),
                     name: p.name.clone(),
                     version: p.version,
@@ -610,25 +638,12 @@ fn installed_now(l: &Live) -> Vec<InstalledNow> {
                     files: p.files,
                     net: p.net.clone(),
                     update: ft_plugin_store::catalog::update_for(p, index).cloned(),
-                    broken: None,
-                },
-                Err(why) => InstalledNow {
-                    id: f.id.clone(),
-                    name: f.id.clone(),
-                    version: Version { major: 0, minor: 0, patch: 0 },
-                    author: String::new(),
-                    description: String::new(),
-                    keywords: Vec::new(),
-                    custom_keywords: false,
-                    enabled: false,
-                    files: Default::default(),
-                    net: Vec::new(),
-                    update: None,
-                    broken: Some(why.clone()),
-                },
+                });
             }
-        })
-        .collect()
+            Err(why) => broken.push(BrokenNow { id: f.id.clone(), why: why.clone(), entry: index.iter().find(|e| e.id == f.id).cloned() }),
+        }
+    }
+    (loaded, broken)
 }
 
 fn now_of(l: &Live) -> PluginsNow {
@@ -646,7 +661,8 @@ fn now_of(l: &Live) -> PluginsNow {
         None => None,
     };
     let line = if l.record_unsaved { format!("{} {}", text::RECORD_NOT_SAVED, l.line) } else { l.line.clone() };
-    PluginsNow { store_allowed: l.record.store_allowed, offline, index, installed: installed_now(l), busy, line }
+    let (installed, broken) = installed_now(l);
+    PluginsNow { store_allowed: l.record.store_allowed, offline, index, installed, broken, busy, line }
 }
 
 /// The pages: the values as they stand; `None` before [`start`].
@@ -687,7 +703,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), busy: None, line: String::new() })
+    current().unwrap_or(PluginsNow { store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), busy: None, line: String::new() })
 }
 
 /// The 常规 page: the switch as stored; `None` before [`start`].
@@ -696,6 +712,7 @@ pub(super) fn store_switch_current() -> Option<bool> {
 }
 
 /// The 常规 page: the switch clicked. The record is written first; a write that fails leaves the switch as it was.
+/// Turned off, it stops the step under way, the index or a package: no request after this, and its result dropped.
 pub(super) fn store_switch_apply(on: bool) -> Result<bool, String> {
     let Some(was) = store_switch_current() else { return Err(text::NOT_SAVED.to_string()) };
     with_live(|l| l.record.store_allowed = on);
@@ -704,12 +721,20 @@ pub(super) fn store_switch_apply(on: bool) -> Result<bool, String> {
         return Err(text::NOT_SAVED.to_string());
     }
     log(&format!("plugins: 允许连接插件商店 {}", if on { "on" } else { "off" }));
+    if !on {
+        with_live(|l| {
+            if l.job.is_some() {
+                l.job_stop.store(true, Ordering::SeqCst);
+                log("plugins: the step under way stops");
+            }
+        });
+    }
     changed();
     Ok(on)
 }
 
 /// Test builds only: `plugins\t<switch>\t<index>\t<job>\t<line>` and one `plugin\t<id>\t<version>\t<enabled>\t<keywords>`
-/// per installed plug-in.
+/// per installed plug-in (`plugin\t<id>\t-\tbroken\t` for a folder that does not load).
 #[cfg(feature = "desktop-tests")]
 pub(super) fn test_lines() -> String {
     let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
@@ -724,7 +749,10 @@ pub(super) fn test_lines() -> String {
         };
         let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() { "busy" } else { "idle" }, esc(&now.line));
         for p in &now.installed {
-            out.push_str(&format!("plugin\t{}\t{}\t{}\t{}\n", p.id, p.version, if p.broken.is_some() { "broken" } else if p.enabled { "on" } else { "off" }, esc(&p.keywords.join(" "))));
+            out.push_str(&format!("plugin\t{}\t{}\t{}\t{}\n", p.id, p.version, if p.enabled { "on" } else { "off" }, esc(&p.keywords.join(" "))));
+        }
+        for b in &now.broken {
+            out.push_str(&format!("plugin\t{}\t-\tbroken\t\n", b.id));
         }
         out
     })
@@ -906,6 +934,141 @@ mod tests {
         assert!(!may_follow("https://127.0.0.1:4567/r", local), "another scheme");
         assert!(!may_follow("http://user@127.0.0.1:4567/r", local), "what the parser refuses");
         assert!(!may_follow("http://127.0.0.1:4567/r#f", local), "what the parser refuses");
+    }
+
+    /// The app's state as `start` makes it, over a temporary folder, pointed at `releases`, with `index` in hand.
+    fn live_at(dir: &Path, releases: &str, index: Index) -> Live {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        Live {
+            releases: Some(releases.to_string()),
+            user_agent: "FinalTools/0.0.0".into(),
+            key: Some([0; 64]),
+            plugins_dir: install::folder(dir),
+            record_file: dir.join(record::FILE),
+            record: Record::default(),
+            record_unsaved: false,
+            found: Vec::new(),
+            index: Some((index, 0)),
+            index_failed: None,
+            job: None,
+            line: String::new(),
+            hwnd: 0,
+            mailbox: Arc::new(Mutex::new(Vec::new())),
+            worker: None,
+            job_stop: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Until the step's thread delivered, then its result applied.
+    fn wait_and_drain() {
+        let until = Instant::now() + Duration::from_secs(20);
+        while with_live(|l| l.mailbox.lock().unwrap().is_empty()).unwrap() {
+            assert!(Instant::now() < until, "the step never came back");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drain();
+        if let Some(h) = with_live(|l| l.worker.take()).flatten() {
+            h.join().unwrap();
+        }
+    }
+
+    /// 允许连接插件商店 turned off while a package is coming (the server holds its answer until the switch is off):
+    /// no request after it, nothing installed, the line says the download stopped. The same download with the switch
+    /// left on installs. And a step whose result came whole before the stop is dropped all the same, a package or the
+    /// index.
+    #[test]
+    fn turning_the_switch_off_stops_a_package_download_and_installs_nothing() {
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let releases = format!("http://127.0.0.1:{}/r", listener.local_addr().unwrap().port());
+        let m = manifest();
+        let bytes = package(&m);
+        let mut e = entry_of(&m, &bytes);
+        e.package.url = e.package.url.replace(R, &releases);
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap();
+        let version = index.plugins[0].version;
+        // The server: each request logged and announced, its answer held until the test says go.
+        let (asked_tx, asked_rx) = mpsc::channel::<String>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let body = bytes.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("/").to_string();
+                let _ = asked_tx.send(path);
+                if go_rx.recv().is_err() {
+                    return;
+                }
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("ft-plugins-switch-{}", std::process::id()));
+        let target = install::plugin_dir(&install::folder(&dir), "echo");
+
+        // The switch left on: the package comes and is installed.
+        LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, &releases, index.clone())));
+        go_tx.send(()).unwrap();
+        act(PluginsAct::Install { id: "echo".into(), version });
+        assert!(asked_rx.recv_timeout(Duration::from_secs(20)).unwrap().ends_with("/echo.zip"));
+        wait_and_drain();
+        assert!(target.join("plugin.json").exists(), "{:?}", with_live(|l| l.line.clone()));
+
+        // Turned off while the answer is held: the step stops, and nothing more is asked.
+        LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, &releases, index.clone())));
+        act(PluginsAct::Install { id: "echo".into(), version });
+        assert!(asked_rx.recv_timeout(Duration::from_secs(20)).unwrap().ends_with("/echo.zip"));
+        assert_eq!(store_switch_apply(false), Ok(false));
+        assert!(with_live(|l| l.job_stop.load(Ordering::SeqCst)).unwrap(), "the package's stop is set");
+        go_tx.send(()).unwrap();
+        wait_and_drain();
+        assert!(!target.exists(), "nothing installed");
+        assert_eq!(with_live(|l| (l.job.clone(), l.line.clone(), l.record.store_allowed)).unwrap(), (None, text::DOWNLOAD_STOPPED.to_string(), false));
+        assert_eq!(asked_rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout), "no request after the stop");
+        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version }).line, text::STORE_OFF, "and none started while off");
+
+        // A package that came whole before the switch was turned off: dropped all the same.
+        let whole = package::read(&bytes).unwrap();
+        LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, &releases, index.clone())));
+        with_live(|l| l.job = Some(Job::Install { id: "echo".into(), name: "Echo".into() }));
+        assert_eq!(store_switch_apply(false), Ok(false));
+        with_live(|l| l.mailbox.lock().unwrap().push(Arrived::Package("echo".into(), Ok(Box::new(whole)))));
+        drain();
+        assert!(!target.exists());
+        assert_eq!(with_live(|l| l.line.clone()).unwrap(), text::DOWNLOAD_STOPPED);
+        // The index likewise: the list in hand stays as it was.
+        let mut empty = index.clone();
+        empty.plugins.clear();
+        LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, &releases, index.clone())));
+        with_live(|l| l.job = Some(Job::Index));
+        assert_eq!(store_switch_apply(false), Ok(false));
+        with_live(|l| l.mailbox.lock().unwrap().push(Arrived::Index(Ok(empty))));
+        drain();
+        assert_eq!(with_live(|l| (l.job.clone(), l.index.as_ref().map(|(i, _)| i.plugins.len()))).unwrap(), (None, Some(1)));
+
+        LIVE.with(|l| *l.borrow_mut() = None);
+        drop(go_tx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 安装 for an id the list in hand does not have says so; it never comes to nothing.
+    #[test]
+    fn an_install_of_what_the_list_does_not_have_says_so() {
+        let dir = std::env::temp_dir().join(format!("ft-plugins-unlisted-{}", std::process::id()));
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
+        with_live(|l| l.record.store_allowed = true);
+        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line, text::NOT_LISTED);
+        with_live(|l| l.index = None);
+        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line, text::NOT_LISTED);
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

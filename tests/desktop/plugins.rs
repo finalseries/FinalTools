@@ -230,7 +230,9 @@ fn read_record(setup: &Setup) -> Option<record::Record> {
 /// it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 move the bit in `plugins.json`; 检查插件更新 finds 0.2.0,
 /// which asks for more: its permissions, what it adds, the source and the sandbox note are shown, 更新 asks again
 /// and fetches nothing until 确认更新; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
-/// the folder and the entry; 允许连接插件商店 off on 常规 makes 刷新 dead and no request goes out.
+/// the folder and the entry; a folder that does not load (found by the rescan after the removal) stands apart with
+/// the reason, no version and nothing to enable, says the list has nothing to reinstall it from, and 移除 removes it;
+/// 允许连接插件商店 off on 常规 makes 刷新 dead and no request goes out.
 #[test]
 fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     let _one = serial();
@@ -330,11 +332,30 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     click(&l, ids::REMOVE);
     query(&l, &setup, "the confirm", |m| says(m, text::confirm_remove("空壳插件")));
     capture(&l, "remove-confirm");
+    // A folder that does not load, there before the removal's rescan: a manifest that is not one.
+    let bad = install::folder(&setup.data).join("broken");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join(manifest::FILE), "not a manifest").unwrap();
     click(&l, ids::CONFIRM_REMOVE);
-    let s = wait_store(&l, &setup, "removed", |s| s.plugins.is_empty());
+    let s = wait_store(&l, &setup, "removed", |s| !s.plugins.iter().any(|p| p[0] == "shell"));
     assert_eq!(s.line, text::removed("空壳插件"));
     assert!(!folder.exists(), "the folder is gone");
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| !r.plugins.contains_key("shell"))), "plugins.json forgot the plug-in");
+
+    // The folder that does not load: its own row, the reason, no version, nothing to enable; the list in hand has no
+    // such plug-in, so the page says so and 移除 is the one thing to do.
+    assert_eq!(s.plugins, vec![vec!["broken".to_string(), "-".into(), "broken".into(), String::new()]], "{s:?}");
+    choose(&l, ids::INSTALLED_LIST, 0);
+    let m = query(&l, &setup, "the broken details", |m| says(m, text::NOT_IN_STORE));
+    assert!(headed(&m, "broken") && m.values().any(|v| v.starts_with("无法加载：")), "{m:?}");
+    assert!(!m.values().any(|v| v.starts_with("版本 ")), "no version: {m:?}");
+    capture(&l, "broken");
+    click(&l, ids::REMOVE);
+    query(&l, &setup, "the broken one's confirm", |m| says(m, text::confirm_remove("broken")));
+    click(&l, ids::CONFIRM_REMOVE);
+    let s = wait_store(&l, &setup, "the broken one removed", |s| s.plugins.is_empty());
+    assert_eq!(s.line, text::removed("broken"));
+    assert!(!bad.exists(), "its folder is gone");
 
     // 常规: the switch off; 商店's 刷新 then makes no request.
     show_page(&l, &setup, "常规");
