@@ -5,7 +5,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use gpui::RenderImage;
-use image::{DynamicImage, Frame, ImageReader, Limits, RgbaImage};
+use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits, RgbaImage};
 
 /// The most pixels a decoded picture keeps on either side: a larger one is scaled down to fit, so a plug-in's
 /// picture or a dropped photograph costs at most this square of pixels whatever its file says.
@@ -56,6 +56,11 @@ impl Picture {
     /// kinds, or one the decoder's limits refuse.
     pub fn from_encoded(bytes: &[u8]) -> Option<Picture> {
         let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+        // The five kinds a plug-in may send, named here: GPUI switches on more of the decoder's formats (TIFF and
+        // others), which a plug-in's bytes must not reach.
+        if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif | ImageFormat::Bmp)) {
+            return None;
+        }
         let mut limits = Limits::default();
         limits.max_image_width = Some(DECODE_SIDE);
         limits.max_image_height = Some(DECODE_SIDE);
@@ -116,6 +121,11 @@ mod tests {
         image::RgbaImage::from_pixel(6, 2, image::Rgba([9, 9, 9, 255])).write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP).unwrap();
         assert_eq!(Picture::from_encoded(&webp).unwrap().size(), (6, 2));
         assert!(Picture::from_encoded(b"not a picture").is_none());
+        // A kind GPUI's decoders know but a plug-in may not send.
+        let mut tiff = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])).write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+        assert!(image::load_from_memory(&tiff).is_ok(), "the decoder itself reads it");
+        assert!(Picture::from_encoded(&tiff).is_none());
         assert!(Picture::from_encoded(b"").is_none());
         let mut wide = Vec::new();
         image::RgbaImage::from_pixel(MAX_SIDE * 2, 10, image::Rgba([1, 2, 3, 255])).write_to(&mut Cursor::new(&mut wide), image::ImageFormat::Png).unwrap();

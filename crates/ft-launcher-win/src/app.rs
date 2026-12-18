@@ -639,7 +639,7 @@ pub fn run(opts: Options) -> i32 {
     let startup = opts.startup;
     let app = App {
         session,
-        plugins: plugins::Plugins::new(plugin_runtime()),
+        plugins: plugins::Plugins::new(plugin_runtime(), plugin_wake(h.hwnd.0 as isize)),
         history,
         table,
         clip_link: links.clip.clone(),
@@ -2536,6 +2536,9 @@ fn dispatch(event: Event) {
         let effects = guarded("session event", || a.session.handle(now, event));
         // In the same step as the change: nothing runs between the session's change and the revision's advance.
         advance_revision(marks, effects.as_deref());
+        // 08-plugins: the plug-in rows for the text as it is now take their lines from the session's.
+        let rows = plugin_lines(a);
+        a.session.set_reserved_lines(rows);
         effects
     })
     .flatten()
@@ -2545,6 +2548,7 @@ fn dispatch(event: Event) {
             break;
         }
     }
+    yield_to_confirm();
     gui::refresh();
     show_step();
     // A target that went or came back (a scan, a removed user item, a disabled entry): the marks on 快捷键 (REQ-419).
@@ -2870,6 +2874,8 @@ fn apply(effect: Effect) {
     let h = handles();
     match effect {
         Effect::Show { placement, text } => {
+            // 08-plugins: the rows' selection follows the text the window shows with.
+            with(|a| a.plugins.text_changed(&text));
             let was = with(|a| a.surface.shown()).flatten();
             let fg = foreground();
             surface_step(surface::Event::Shown { mode: Mode::Launcher, foreground: fg }, None);
@@ -4878,8 +4884,10 @@ fn menu_point() -> POINT {
     }
 }
 
-/// The launcher's text into the input box.
+/// The launcher's text into the input box. The box tells no change for a text the program puts there, so the
+/// plug-in rows' selection follows it here (08-plugins: Esc clearing `mock` leaves no row selected).
 fn set_text(text: &str) {
+    with(|a| a.plugins.text_changed(text));
     gui::set_text(text);
 }
 
@@ -4895,16 +4903,31 @@ fn plugin_runtime() -> Box<dyn plugins::Runtime> {
     }
 }
 
-/// The plug-in rows over the session's lines for the typed text: none in a confirm step or while a panel is open.
+/// The plug-ins' thread tells the launcher window that a result waits; the window's [`gui::WM_UI`] takes it.
+fn plugin_wake(hwnd: isize) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let _ = post_to(hwnd, gui::WM_UI);
+    })
+}
+
+/// The plug-in rows over the session's lines for the typed text: at most [`plugins::MAX_ROWS`], a line always left
+/// for the session's own (the session keeps its selection inside the rest, [`Session::set_reserved_lines`]); none
+/// in a confirm step or while a panel is open.
 fn plugin_lines(a: &App) -> usize {
     if a.session.confirm().is_some() || a.plugins.is_open() {
         return 0;
     }
-    a.plugins.matches(a.session.text()).len()
+    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
+    plugins::rows_shown(a.plugins.matches(a.session.text()).len(), max)
 }
 
-/// Result lines shown now: the plug-in rows, then the session's from its first visible one, at most as many as the
-/// placement allows; none while a plug-in's panel takes the area.
+/// The selected plug-in row, if it is one of the rows shown.
+fn plugin_selected(a: &App) -> Option<usize> {
+    a.plugins.selected().filter(|s| *s < plugin_lines(a))
+}
+
+/// Result lines shown now: the plug-in rows, then the session's from its first visible one, as many as the
+/// session's own lines (the placement's, less the rows); none while a plug-in's panel takes the area.
 fn shown_lines(a: &App) -> usize {
     if a.session.confirm().is_some() {
         return CONFIRM_LINES;
@@ -4913,8 +4936,32 @@ fn shown_lines(a: &App) -> usize {
         return 0;
     }
     let v = a.session.view();
+    let rows = plugin_lines(a);
     let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    (plugin_lines(a) + v.lines.len().saturating_sub(v.top)).min(max)
+    let own = a.session.session_lines().min(max.saturating_sub(rows));
+    rows + v.lines.len().saturating_sub(v.top).min(own)
+}
+
+/// The panel yields to the session's confirm step, if one shows: closed (the plug-in told), and the session's text
+/// for the box.
+fn yield_panel(session: &mut Session, plugins: &mut plugins::Plugins) -> Option<String> {
+    (plugins.is_open() && session.confirm().is_some()).then(|| {
+        plugins.close();
+        session.set_reserved_lines(0);
+        session.text().to_string()
+    })
+}
+
+/// 08-plugins: a confirm step that opened while a panel was open (a command hotkey's, which shows over whatever the
+/// window holds) takes the window and its keys: the panel closes, the plug-in is told, and the box shows the
+/// session's text again, which the step keeps.
+fn yield_to_confirm() {
+    let text = with(|a| yield_panel(&mut a.session, &mut a.plugins)).flatten();
+    if let Some(text) = text {
+        log("plugins: a confirm step opened over the panel; the panel closed");
+        gui::set_text(&text);
+        plugin_resize();
+    }
 }
 
 /// Of the lines shown, the session's own: those after the plug-in rows.
@@ -5060,8 +5107,8 @@ fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
 /// wholly inside the window).
 fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     // A plug-in's panel takes the whole result area; the chip names the plug-in. Until its first tree arrives the
-    // area is empty.
-    if a.plugins.is_open() {
+    // area is empty. A confirm step comes first (it closes the panel as soon as it opens, `yield_to_confirm`).
+    if a.plugins.is_open() && a.session.confirm().is_none() {
         let chip = a.plugins.open_plugin().map(|p| p.name.clone());
         let shown = Shown { step: None, front: None, showing: None };
         return match a.plugins.panel_scene() {
@@ -5085,8 +5132,8 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let n = session_lines_shown(a);
     let mut lines = Vec::with_capacity(n + plugin_rows);
     // The plug-in rows first (08-plugins); while one of them is selected, no line of the session's is.
-    lines.extend(a.plugins.lines(a.session.text()));
-    let plugin_selected = a.plugins.selected().is_some();
+    lines.extend(a.plugins.lines(a.session.text(), plugin_rows));
+    let plugin_selected = plugin_selected(a).is_some();
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for line in v.lines.iter().skip(v.top).take(n) {
@@ -5153,9 +5200,10 @@ pub fn status_text(s: Status) -> String {
 
 /// The item menu of the selected row from the keyboard.
 fn row_menu_from_keyboard() {
+    // 08-plugins: a selected plug-in row has no item menu; the session's pick under it is not the one shown.
     let selected = with(|a| {
         a.menu_at_pointer = false;
-        a.session.view().selected
+        gui::row_menu_target(plugin_selected(a), a.session.view().selected)
     })
     .flatten();
     if let Some(r) = selected {
@@ -6165,7 +6213,7 @@ fn write_test_state() {
         if let Some(id) = a.plugins.open_id() {
             out.push_str(&format!("plugin_panel\t{id}\n"));
         }
-        out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), a.plugins.selected().map_or("-".to_string(), |s| s.to_string())));
+        out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), plugin_selected(a).map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
         if let Some(p) = a.session.placement() {
             out.push_str(&format!("placement\t{}\t{}\t{}\t{}\n", p.monitor, p.x, p.y, p.width));
@@ -7246,6 +7294,27 @@ mod tests {
         };
         let events = vec![changed(3, !s.settings().show_recents), changed(4, s.settings().show_recents)];
         (s, events)
+    }
+
+    /// Fix round 1, item 1: a command hotkey whose action asks first, pressed while a plug-in's panel is open: the
+    /// session goes into its confirm step and the panel yields to it (closed, the plug-in told, the session's text
+    /// for the box), so the step is what the window draws and what takes the keys.
+    #[test]
+    fn a_confirm_step_over_an_open_panel_closes_the_panel() {
+        let (mut s, _) = shown_session();
+        s.handle(3, Event::TextChanged("mock 你好".into()));
+        let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
+        assert!(p.open_row(0, s.text()));
+        assert_eq!(yield_panel(&mut s, &mut p), None, "no step: the panel stays");
+        assert!(p.is_open());
+        let hotkey = ft_launcher_core::settings::Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x75 };
+        let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+        s.handle(4, Event::CommandHotkey { key: ft_launcher_core::catalog::EntryKey::for_named(ft_actions_core::registry::Named::ShutDown), hotkey, at });
+        assert!(s.confirm().is_some(), "关机 asks first");
+        assert_eq!(yield_panel(&mut s, &mut p), Some("mock 你好".to_string()));
+        assert!(!p.is_open(), "the panel yielded");
+        assert!(s.confirm().is_some(), "the step stands");
+        assert_eq!(yield_panel(&mut s, &mut p), None);
     }
 
     /// Review B4: the end-of-session drain applies the saves only. The same events handed to the session as

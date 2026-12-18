@@ -7,15 +7,19 @@
 //! notice, a file to read, a close), hands the panel's events on, and numbers the files dropped on the panel.
 //!
 //! **Rows.** While no panel is open, the first word typed is compared with every plug-in's keywords: a keyword it
-//! begins puts the plug-in's row at the top of the result area; a keyword it equals selects that row, so Enter opens
-//! the panel (and what follows the word on the line goes to the plug-in as its first input). The rows and the
-//! session's picks make one column for the arrow keys ([`move_selection`]); the session itself knows nothing of the
-//! rows.
+//! begins puts the plug-in's row at the top of the result area, the exact ones first; a keyword it equals selects the
+//! first row, so Enter opens the panel (and what follows the word on the line goes to the plug-in as its first
+//! input). At most [`MAX_ROWS`] show, and the session gives them its lines ([`rows_shown`]). The rows and the
+//! session's picks make one column for the arrow keys ([`move_selection`]).
 //!
 //! **Panel.** While a panel is open the input box is the plug-in's (the chip shows the plug-in's name, every change
 //! of the text is sent as `Input`), the session is left as it was, and Esc or Backspace on an empty box closes the
 //! panel; the window's hide closes it too. A plug-in whose message fails the protocol's check is stopped and its
-//! panel closed, as the design says.
+//! panel closed, as the design says. The panel's events are checked against the tree on screen before they are
+//! handed on ([`event_fits`]).
+//!
+//! **Thread.** Files are read and pictures decoded on the plug-ins' own thread, within limits per panel; the window's
+//! thread takes the results when the thread wakes it ([`Plugins::poll`]).
 //!
 //! Plug-ins PR 3: the store, wired into the app. The formats and the file steps are `ft_plugin_store`'s; this module
 //! keeps the state (the index last fetched, the installed plug-ins, `plugins.json`), runs the network steps on a
@@ -63,9 +67,11 @@ use crate::util::log;
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
+use std::sync::mpsc;
 
 use ft_plugin_core::manifest::Plugin;
-use ft_plugin_core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, ToPlugin, WriteOutcome};
+use ft_plugin_core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, RequestId, ToPlugin, WriteOutcome};
 use ft_plugin_core::ui::{self as pui, DroppedFile, Kind, Node, Tree};
 use ft_plugin_core::wire::MAX_PAYLOAD;
 use ft_plugin_core::API;
@@ -120,6 +126,21 @@ const MAX_PICTURE_FILE: u64 = 64 << 20;
 const MAX_ROUND: usize = 256;
 /// The second line of a plug-in's row, before the keyword.
 const ROW_PREFIX: &str = "插件 · ";
+/// The most plug-in rows the result area shows above the session's lines.
+pub const MAX_ROWS: usize = 3;
+/// The bytes of files being read for the open plug-in at once: a read that would go past it is answered `failed`
+/// at once instead of waiting. One file as large as a frame's payload may be on its way.
+const MAX_READING: u64 = MAX_PAYLOAD as u64;
+/// Reads on their way at once, whatever their sizes.
+const MAX_READS: usize = 16;
+/// The bytes the open plug-in's pictures may hold, decoded or being decoded (a picture being decoded counts as the
+/// largest a decode gives, plus the encoded bytes it waits with). A picture the plug-in sends past it is not
+/// shown; a dropped file past it waits until pictures go.
+const MAX_PICTURE_BYTES: u64 = 64 << 20;
+/// Dropped files being decoded at once; the others the tree shows wait for these.
+const MAX_DECODING: usize = 4;
+/// What a picture being decoded counts for until it is done: the largest a decode gives.
+const DECODE_RESERVE: u64 = (ft_ui::picture::MAX_SIDE as u64) * (ft_ui::picture::MAX_SIDE as u64) * 4;
 
 /// A plug-in's row for the typed text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,15 +162,16 @@ fn split_word(text: &str) -> (&str, &str) {
     (&text[..end], text[end..].trim_start())
 }
 
-/// The plug-ins whose keyword the first typed word begins, one row each, in the plug-ins' order; an exact keyword
-/// is preferred among a plug-in's own. Case does not count. Nothing for an empty text.
+/// The plug-ins whose keyword the first typed word begins, one row each: the plug-ins with a keyword the word equals
+/// first, then the others, each group in the plug-ins' order; an exact keyword is preferred among a plug-in's own.
+/// Case does not count. Nothing for an empty text.
 pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
     let (word, _) = split_word(text);
     if word.is_empty() {
         return Vec::new();
     }
     let word: Vec<char> = word.chars().flat_map(char::to_lowercase).collect();
-    plugins
+    let mut found: Vec<Match> = plugins
         .iter()
         .enumerate()
         .filter_map(|(index, p)| {
@@ -166,7 +188,16 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
             }
             best
         })
-        .collect()
+        .collect();
+    // A stable sort: the exact ones first, the plug-ins' order kept inside each group.
+    found.sort_by_key(|m| !m.exact);
+    found
+}
+
+/// How many plug-in rows show above the session's lines when `found` match and the placement has `max_lines`: at
+/// most [`MAX_ROWS`], and always a line left for the session's own.
+pub fn rows_shown(found: usize, max_lines: usize) -> usize {
+    found.min(MAX_ROWS).min(max_lines.saturating_sub(1))
 }
 
 /// What the typed text gives the plug-in as its first input when its row is opened: what follows the keyword.
@@ -213,19 +244,195 @@ pub fn move_selection(arrow: Arrow, selected: Option<usize>, rows: usize, picks:
     }
 }
 
+/// Whether a component's event still fits the tree on screen: the component is there, of the kind that tells such
+/// an event, enabled, and the row and the row button it names are its own. An event queued behind a tree that
+/// changed is not handed on when it no longer fits.
+pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
+    match event {
+        pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })),
+        pui::Event::Changed { id, .. } | pui::Event::Submitted { id, .. } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::TextField { .. })),
+        pui::Event::RowClicked { list, row } => list_row(tree, list, row).is_some(),
+        pui::Event::RowButton { list, row, button } => list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
+        // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
+        pui::Event::Dropped { id, .. } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::DropZone { .. })),
+    }
+}
+
+fn list_row<'a>(tree: &'a Tree, list: &str, row: &str) -> Option<&'a pui::ListRow> {
+    match tree.find(list).map(|n| &n.kind) {
+        Some(Kind::List { rows }) => rows.iter().find(|r| r.id == row),
+        _ => None,
+    }
+}
+
+/// The files of a drop a zone of the tree on screen takes, each with its size: the zone must still be there; folders
+/// and paths that are gone are left out first, then the zone's `accept` and `multiple` are applied again (the tree
+/// may have changed since the window filtered them).
+fn dropped_files(tree: &Tree, zone: &str, paths: Vec<PathBuf>) -> Vec<(PathBuf, u64)> {
+    let Some(Kind::DropZone { accept, multiple, .. }) = tree.find(zone).map(|n| &n.kind) else { return Vec::new() };
+    let files: Vec<(PathBuf, u64)> = paths
+        .into_iter()
+        .filter_map(|p| match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() => Some((p, m.len())),
+            _ => None,
+        })
+        .collect();
+    let taken = plugin_panel::accepted(&files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), accept, true);
+    let mut out: Vec<(PathBuf, u64)> = files.into_iter().filter(|(p, _)| taken.contains(p)).collect();
+    if !*multiple {
+        out.truncate(1);
+    }
+    out
+}
+
+/// Work for the plug-ins' own thread, so that no file is read and no picture decoded on the window's thread.
+enum IoJob {
+    /// A file read for the plug-in; `budget` is the size it was dropped with, the most read.
+    Read { open: u64, request: RequestId, path: PathBuf, budget: u64 },
+    /// A dropped file decoded for the tree's `picture` components and row icons.
+    File { open: u64, file: FileId, path: PathBuf },
+    /// A picture the plug-in sent, decoded.
+    Sent { open: u64, picture: PictureId, bytes: Vec<u8> },
+}
+
+impl IoJob {
+    fn open(&self) -> u64 {
+        match self {
+            IoJob::Read { open, .. } | IoJob::File { open, .. } | IoJob::Sent { open, .. } => *open,
+        }
+    }
+}
+
+/// A job done (or skipped because its panel closed), back on the window's thread.
+enum Done {
+    Read { open: u64, request: RequestId, outcome: FileOutcome, bytes: Vec<u8> },
+    File { open: u64, file: FileId, picture: Option<Picture> },
+    Sent { open: u64, picture: PictureId, decoded: Option<Picture> },
+    Skipped,
+}
+
+/// The plug-ins' thread: jobs in, results out, and a wake for the window's thread after each result. It skips the
+/// jobs of a panel that closed, and ends when the [`Plugins`] that made it goes.
+struct Worker {
+    jobs: mpsc::Sender<IoJob>,
+    done: mpsc::Receiver<Done>,
+}
+
+impl Worker {
+    fn spawn(wake: Arc<dyn Fn() + Send + Sync>, seen: Arc<AtomicU64>) -> Option<Worker> {
+        let (jobs, rx) = mpsc::channel::<IoJob>();
+        let (tx, done) = mpsc::channel::<Done>();
+        let spawned = std::thread::Builder::new().name("plugin-io".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let out = if job.open() != seen.load(Ordering::Acquire) { Done::Skipped } else { work(job) };
+                if tx.send(out).is_err() {
+                    return;
+                }
+                wake();
+            }
+        });
+        match spawned {
+            Ok(_) => Some(Worker { jobs, done }),
+            Err(e) => {
+                log(&format!("plugins: the reading thread could not start ({e})"));
+                None
+            }
+        }
+    }
+}
+
+/// One job, on the plug-ins' thread.
+fn work(job: IoJob) -> Done {
+    match job {
+        IoJob::Read { open, request, path, budget } => {
+            let (outcome, bytes) = read_file(&path, budget);
+            Done::Read { open, request, outcome, bytes }
+        }
+        IoJob::File { open, file, path } => Done::File { open, file, picture: decode_file(&path) },
+        IoJob::Sent { open, picture, bytes } => Done::Sent { open, picture, decoded: Picture::from_encoded(&bytes) },
+    }
+}
+
+/// A file read for the plug-in: no more than `budget` bytes (its size when it was dropped, which the read was
+/// counted by). A file that grew past that since is `failed`, one that went is `missing`.
+fn read_file(path: &Path, budget: u64) -> (FileOutcome, Vec<u8>) {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (FileOutcome::Missing, Vec::new()),
+        Err(_) => return (FileOutcome::Failed, Vec::new()),
+    };
+    match file.metadata() {
+        Ok(m) if !m.is_file() => return (FileOutcome::Missing, Vec::new()),
+        Ok(m) if m.len() > MAX_PAYLOAD as u64 => return (FileOutcome::TooLarge { size: m.len() }, Vec::new()),
+        Ok(m) if m.len() > budget => return (FileOutcome::Failed, Vec::new()),
+        Ok(_) => {}
+        Err(_) => return (FileOutcome::Failed, Vec::new()),
+    }
+    let mut bytes = Vec::new();
+    match file.take(budget.saturating_add(1)).read_to_end(&mut bytes) {
+        Ok(_) if bytes.len() as u64 <= budget => (FileOutcome::Data { size: bytes.len() as u64 }, bytes),
+        _ => (FileOutcome::Failed, Vec::new()),
+    }
+}
+
+/// The bytes a decoded picture holds.
+fn picture_bytes(p: &Picture) -> u64 {
+    let (w, h) = p.size();
+    u64::from(w) * u64::from(h) * 4
+}
+
 /// The open plug-in.
 struct Open {
+    /// This panel's number: the jobs it started carry it, and a result for another panel is dropped.
+    seq: u64,
     index: usize,
     instance: Box<dyn Instance>,
     tree: Option<Rc<Tree>>,
-    /// The files dropped on the panel, by the ids they were given.
-    files: Vec<(FileId, PathBuf)>,
+    /// The files dropped on the panel, by the ids they were given, with their sizes then.
+    files: Vec<(FileId, PathBuf, u64)>,
     next_file: u32,
-    /// The pictures the plug-in sent, decoded.
-    sent: HashMap<PictureId, Picture>,
-    /// The dropped files a tree showed as pictures, decoded once (`None`: not a picture, or too large).
+    /// The pictures the plug-in sent, decoded; `fresh` while no tree came since it arrived (a picture may come
+    /// before the tree that shows it).
+    sent: HashMap<PictureId, (Picture, bool)>,
+    /// The pictures the plug-in sent that are being decoded, with what each holds until it is done.
+    sending: HashMap<PictureId, u64>,
+    /// The dropped files the tree shows as pictures, decoded (`None`: not a picture, or too large).
     decoded: HashMap<FileId, Option<Picture>>,
+    /// The dropped files being decoded.
+    decoding: Vec<FileId>,
+    /// The bytes the pictures hold: decoded ones by their pixels, the ones being decoded by what they wait with.
+    picture_bytes: u64,
+    /// The reads on their way by request, each with the bytes it was counted by, and their sum.
+    reading_by: HashMap<RequestId, u64>,
+    reading: u64,
     notice: Option<Notice>,
+}
+
+impl Open {
+    /// The pictures the tree no longer shows are let go at once; a sent picture that came after the last tree stays
+    /// for the tree that will show it.
+    fn let_go(&mut self, tree: &Tree) {
+        let mut named = Vec::new();
+        collect_pictures(&tree.root, &mut |k| named.push(k));
+        let mut freed = 0;
+        self.decoded.retain(|file, p| {
+            let keep = named.contains(&pui::Picture::File { file: *file });
+            if !keep {
+                freed += p.as_ref().map_or(0, picture_bytes);
+            }
+            keep
+        });
+        self.sent.retain(|picture, (p, fresh)| {
+            let keep = *fresh || named.contains(&pui::Picture::Sent { picture: *picture });
+            if !keep {
+                freed += picture_bytes(p);
+            }
+            *fresh = false;
+            keep
+        });
+        self.picture_bytes = self.picture_bytes.saturating_sub(freed);
+    }
 }
 
 /// What a step of the plug-in's did to the panel.
@@ -242,13 +449,23 @@ pub struct Plugins {
     /// shows.
     selected: Option<usize>,
     icons: HashMap<String, Option<Picture>>,
+    /// Told from the plug-ins' thread after each result, so the window's thread takes it ([`Plugins::poll`]).
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// The plug-ins' thread, started with the first job.
+    worker: Option<Worker>,
+    /// The panel whose jobs are wanted (the open one's `seq`), shared with the thread.
+    current: Arc<AtomicU64>,
+    seq: u64,
+    /// Jobs sent and not come back.
+    pending: usize,
 }
 
 impl Plugins {
-    pub fn new(runtime: Box<dyn Runtime>) -> Plugins {
+    /// `wake` is called on the plug-ins' thread whenever a result waits for [`Plugins::poll`].
+    pub fn new(runtime: Box<dyn Runtime>, wake: Arc<dyn Fn() + Send + Sync>) -> Plugins {
         // The rows' icons, decoded once: a plug-in's icon is a small PNG beside its manifest.
         let icons = runtime.plugins().iter().map(|p| (p.id.clone(), runtime.icon(&p.id).and_then(|bytes| Picture::from_encoded(&bytes)))).collect();
-        Plugins { runtime, open: None, selected: None, icons }
+        Plugins { runtime, open: None, selected: None, icons, wake, worker: None, current: Arc::new(AtomicU64::new(0)), seq: 0, pending: 0 }
     }
 
     pub fn is_open(&self) -> bool {
@@ -277,16 +494,17 @@ impl Plugins {
         self.selected = selected;
     }
 
-    /// The text changed: an exact keyword selects its plug-in's row; anything else leaves the session's selection.
+    /// The text of the box is now this, typed or put there by the program: an exact keyword selects its plug-in's
+    /// row (the first, as the exact ones come first); anything else leaves the session's selection.
     pub fn text_changed(&mut self, text: &str) {
         self.selected = self.matches(text).first().filter(|m| m.exact).map(|_| 0);
     }
 
-    /// The rows as the window draws them.
-    pub fn lines(&self, text: &str) -> Vec<SceneLine> {
+    /// The first `rows` plug-in rows as the window draws them.
+    pub fn lines(&self, text: &str, rows: usize) -> Vec<SceneLine> {
         let found = self.matches(text);
-        let mut out = Vec::with_capacity(found.len());
-        for (j, m) in found.into_iter().enumerate() {
+        let mut out = Vec::with_capacity(found.len().min(rows));
+        for (j, m) in found.into_iter().take(rows).enumerate() {
             let Some(p) = self.runtime.plugins().get(m.index) else { continue };
             let (id, name) = (p.id.clone(), p.name.clone());
             let icon = self.icons.get(&id).cloned().flatten();
@@ -319,7 +537,24 @@ impl Plugins {
             return false;
         };
         log(&format!("plugin {id}: opened"));
-        self.open = Some(Open { index, instance, tree: None, files: Vec::new(), next_file: 1, sent: HashMap::new(), decoded: HashMap::new(), notice: None });
+        self.seq += 1;
+        self.current.store(self.seq, Ordering::Release);
+        self.open = Some(Open {
+            seq: self.seq,
+            index,
+            instance,
+            tree: None,
+            files: Vec::new(),
+            next_file: 1,
+            sent: HashMap::new(),
+            sending: HashMap::new(),
+            decoded: HashMap::new(),
+            decoding: Vec::new(),
+            picture_bytes: 0,
+            reading_by: HashMap::new(),
+            reading: 0,
+            notice: None,
+        });
         self.selected = None;
         let mut outcome = self.send(ToPlugin::Open { api: API }, Vec::new());
         if !outcome.closed && !rest.is_empty() {
@@ -333,23 +568,28 @@ impl Plugins {
         self.send(ToPlugin::Input { text: text.to_string() }, Vec::new())
     }
 
-    /// What the person did in the panel.
+    /// What the person did in the panel. Checked against the tree on screen first: an event for a component that
+    /// went, changed kind, was disabled, or a drop the zone no longer takes, is dropped here.
     pub fn panel_event(&mut self, event: PanelEvent) -> Outcome {
+        let Some(tree) = self.open.as_ref().and_then(|o| o.tree.clone()) else { return Outcome::default() };
         match event {
-            PanelEvent::Component(e) => self.send(ToPlugin::Event { event: e }, Vec::new()),
+            PanelEvent::Component(e) => {
+                if !event_fits(&tree, &e) {
+                    log(&format!("plugin {}: an event no longer fits the panel; not handed on", self.open_plugin().map(|p| p.id.clone()).unwrap_or_default()));
+                    return Outcome::default();
+                }
+                self.send(ToPlugin::Event { event: e }, Vec::new())
+            }
             PanelEvent::Dropped { id, paths } => {
+                let taken = dropped_files(&tree, &id, paths);
                 let Some(open) = self.open.as_mut() else { return Outcome::default() };
                 let mut files = Vec::new();
-                for path in paths {
-                    let Ok(meta) = std::fs::metadata(&path) else { continue };
-                    if !meta.is_file() {
-                        continue;
-                    }
+                for (path, size) in taken {
                     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
                     let file = FileId(open.next_file);
                     open.next_file += 1;
-                    open.files.push((file, path));
-                    files.push(DroppedFile { file, name, size: meta.len() });
+                    open.files.push((file, path, size));
+                    files.push(DroppedFile { file, name, size });
                 }
                 if files.is_empty() {
                     return Outcome::default();
@@ -360,9 +600,12 @@ impl Plugins {
         }
     }
 
-    /// Closes the panel: the plug-in is told and dropped. Nothing when none is open.
+    /// Closes the panel: the plug-in is told and dropped, and what it held (its pictures, the reads and decodes on
+    /// their way) goes with it. Nothing when none is open.
     pub fn close(&mut self) {
         if let Some(mut open) = self.open.take() {
+            // The thread skips what is still queued for this panel.
+            self.current.store(0, Ordering::Release);
             let id = self.runtime.plugins().get(open.index).map(|p| p.id.clone()).unwrap_or_default();
             let _ = open.instance.handle(ToPlugin::Close, &[]);
             log(&format!("plugin {id}: closed"));
@@ -376,7 +619,7 @@ impl Plugins {
         let mut pictures = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
             let found = match k {
-                pui::Picture::Sent { picture } => open.sent.get(&picture).cloned(),
+                pui::Picture::Sent { picture } => open.sent.get(&picture).map(|(p, _)| p.clone()),
                 pui::Picture::File { file } => open.decoded.get(&file).cloned().flatten(),
             };
             if let Some(p) = found {
@@ -393,6 +636,132 @@ impl Plugins {
         self.panel_scene().map(|s| plugin_panel::wanted_height(&s))
     }
 
+    /// The results of the plug-ins' thread that came back: each read answered to the plug-in, each picture kept for
+    /// the panel. `None` when nothing came back; otherwise what the answers did to the panel.
+    pub fn poll(&mut self) -> Option<Outcome> {
+        let mut any = false;
+        let mut outcome = Outcome::default();
+        while let Some(done) = self.worker.as_ref().and_then(|w| w.done.try_recv().ok()) {
+            any = true;
+            if self.take(done).closed {
+                outcome.closed = true;
+            }
+        }
+        any.then_some(outcome)
+    }
+
+    /// One result of the plug-ins' thread.
+    fn take(&mut self, done: Done) -> Outcome {
+        self.pending = self.pending.saturating_sub(1);
+        match done {
+            Done::Skipped => Outcome::default(),
+            Done::Read { open, request, outcome, bytes } => {
+                let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
+                // The read's count comes off now; the bytes go to the plug-in at once and are not kept.
+                let counted = o.reading_by.remove(&request).unwrap_or(0);
+                o.reading = o.reading.saturating_sub(counted);
+                self.send(ToPlugin::File { request, outcome }, bytes)
+            }
+            Done::File { open, file, picture } => {
+                let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
+                o.decoding.retain(|f| *f != file);
+                o.picture_bytes = o.picture_bytes.saturating_sub(DECODE_RESERVE);
+                let shown = o.tree.as_ref().is_some_and(|t| {
+                    let mut named = false;
+                    collect_pictures(&t.root, &mut |k| named |= k == pui::Picture::File { file });
+                    named
+                });
+                // A picture the tree stopped showing while it was decoded is let go at once.
+                if shown {
+                    o.picture_bytes += picture.as_ref().map_or(0, picture_bytes);
+                    o.decoded.insert(file, picture);
+                }
+                self.want_pictures();
+                Outcome::default()
+            }
+            Done::Sent { open, picture, decoded } => {
+                let id = self.open_plugin().map(|p| p.id.clone()).unwrap_or_default();
+                let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
+                let held = o.sending.remove(&picture).unwrap_or(0);
+                o.picture_bytes = o.picture_bytes.saturating_sub(held);
+                match decoded {
+                    Some(p) => {
+                        o.picture_bytes += picture_bytes(&p);
+                        // Fresh while no tree that shows it has come: the tree on screen may already be that tree.
+                        let shown = o.tree.as_ref().is_some_and(|t| {
+                            let mut named = false;
+                            collect_pictures(&t.root, &mut |k| named |= k == pui::Picture::Sent { picture });
+                            named
+                        });
+                        if let Some((old, _)) = o.sent.insert(picture, (p, !shown)) {
+                            o.picture_bytes = o.picture_bytes.saturating_sub(picture_bytes(&old));
+                        }
+                    }
+                    None => log(&format!("plugin {id}: picture {} is not a picture it may send; not shown", picture.0)),
+                }
+                self.want_pictures();
+                Outcome::default()
+            }
+        }
+    }
+
+    /// A job for the plug-ins' thread, which starts with the first. `false` when it could not be handed over.
+    fn submit(&mut self, job: IoJob) -> bool {
+        if self.worker.is_none() {
+            self.worker = Worker::spawn(self.wake.clone(), self.current.clone());
+        }
+        let Some(w) = self.worker.as_ref() else { return false };
+        if w.jobs.send(job).is_err() {
+            self.worker = None;
+            return false;
+        }
+        self.pending += 1;
+        true
+    }
+
+    /// The dropped files the tree shows as pictures and that are not decoded yet: as many as the limits let start
+    /// now; the rest wait for those to come back or for pictures to go.
+    fn want_pictures(&mut self) {
+        let Some(o) = self.open.as_ref() else { return };
+        let Some(tree) = o.tree.clone() else { return };
+        let mut wanted = Vec::new();
+        collect_pictures(&tree.root, &mut |k| {
+            if let pui::Picture::File { file } = k {
+                if !wanted.contains(&file) {
+                    wanted.push(file);
+                }
+            }
+        });
+        for file in wanted {
+            let Some(o) = self.open.as_mut() else { return };
+            if o.decoded.contains_key(&file) || o.decoding.contains(&file) {
+                continue;
+            }
+            let Some((_, path, size)) = o.files.iter().find(|(f, _, _)| *f == file).cloned() else {
+                // Not a file of this panel's: nothing to show.
+                o.decoded.insert(file, None);
+                continue;
+            };
+            if size > MAX_PICTURE_FILE {
+                o.decoded.insert(file, None);
+                continue;
+            }
+            if o.decoding.len() >= MAX_DECODING || o.picture_bytes + DECODE_RESERVE > MAX_PICTURE_BYTES {
+                return;
+            }
+            o.decoding.push(file);
+            o.picture_bytes += DECODE_RESERVE;
+            let seq = o.seq;
+            if !self.submit(IoJob::File { open: seq, file, path }) {
+                if let Some(o) = self.open.as_mut() {
+                    o.decoding.retain(|f| *f != file);
+                    o.picture_bytes = o.picture_bytes.saturating_sub(DECODE_RESERVE);
+                    o.decoded.insert(file, None);
+                }
+            }
+        }
+    }
+
     /// One message to the plug-in, and everything it answers with, acted on in order.
     fn send(&mut self, message: ToPlugin, payload: Vec<u8>) -> Outcome {
         if self.open.is_none() {
@@ -403,6 +772,7 @@ impl Plugins {
         while let Some((message, payload)) = queue.pop() {
             let Some(open) = self.open.as_mut() else { return Outcome { closed: true } };
             let replies = open.instance.handle(message, &payload);
+            drop(payload);
             for (reply, payload) in replies {
                 handled += 1;
                 if handled > MAX_ROUND {
@@ -424,49 +794,55 @@ impl Plugins {
         Outcome { closed: false }
     }
 
-    /// One message from the plug-in. A request's answer comes back as the next message to send.
+    /// One message from the plug-in. A request answered at once comes back as the next message to send; a read and
+    /// a picture's decoding go to the plug-ins' thread and are answered from [`Plugins::poll`].
     fn act(&mut self, reply: FromPlugin, payload: Vec<u8>) -> Option<(ToPlugin, Vec<u8>)> {
         let plugin = self.open_plugin().cloned();
-        let open = self.open.as_mut()?;
-        let id = plugin.as_ref().map(|p| p.id.as_str()).unwrap_or("?");
+        let id = plugin.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| "?".into());
         match reply {
             FromPlugin::Ui { tree } => {
                 if let Err(fault) = tree.check() {
                     self.stop(&format!("its tree failed the check: {fault:?}"));
                     return None;
                 }
-                // The dropped files the tree shows as pictures are decoded now, once each.
-                let mut wanted = Vec::new();
-                collect_pictures(&tree.root, &mut |k| {
-                    if let pui::Picture::File { file } = k {
-                        wanted.push(file);
-                    }
-                });
-                for file in wanted {
-                    if !open.decoded.contains_key(&file) {
-                        let path = open.files.iter().find(|(f, _)| *f == file).map(|(_, p)| p.clone());
-                        open.decoded.insert(file, path.as_deref().and_then(decode_file));
-                    }
-                }
+                let open = self.open.as_mut()?;
+                open.let_go(&tree);
                 open.tree = Some(Rc::new(tree));
+                // The dropped files the tree shows as pictures are decoded on the plug-ins' thread, once each.
+                self.want_pictures();
                 None
             }
             FromPlugin::Read { request, file } => {
                 let allowed = plugin.as_ref().is_some_and(|p| p.files.read);
-                let path = open.files.iter().find(|(f, _)| *f == file).map(|(_, p)| p.clone());
-                let (outcome, bytes) = match (allowed, path) {
-                    (false, _) => (FileOutcome::Refused, Vec::new()),
-                    (true, None) => (FileOutcome::Missing, Vec::new()),
-                    (true, Some(path)) => match std::fs::metadata(&path) {
-                        Err(_) => (FileOutcome::Missing, Vec::new()),
-                        Ok(m) if m.len() > MAX_PAYLOAD as u64 => (FileOutcome::TooLarge { size: m.len() }, Vec::new()),
-                        Ok(_) => match std::fs::read(&path) {
-                            Ok(bytes) => (FileOutcome::Data { size: bytes.len() as u64 }, bytes),
-                            Err(_) => (FileOutcome::Failed, Vec::new()),
-                        },
-                    },
+                let open = self.open.as_mut()?;
+                let seq = open.seq;
+                let found = open.files.iter().find(|(f, _, _)| *f == file).map(|(_, p, s)| (p.clone(), *s));
+                let refused = match (allowed, found) {
+                    (false, _) => FileOutcome::Refused,
+                    (true, None) => FileOutcome::Missing,
+                    (true, Some((_, size))) if size > MAX_PAYLOAD as u64 => FileOutcome::TooLarge { size },
+                    (true, Some(_)) if open.reading_by.contains_key(&request) => {
+                        log(&format!("plugin {id}: read request {} is already on its way; answered failed", request.0));
+                        FileOutcome::Failed
+                    }
+                    (true, Some((_, size))) if open.reading_by.len() >= MAX_READS || open.reading + size > MAX_READING => {
+                        log(&format!("plugin {id}: a read past the host's limit of reads on their way; answered failed"));
+                        FileOutcome::Failed
+                    }
+                    (true, Some((path, size))) => {
+                        open.reading_by.insert(request, size);
+                        open.reading += size;
+                        if self.submit(IoJob::Read { open: seq, request, path, budget: size }) {
+                            return None;
+                        }
+                        if let Some(open) = self.open.as_mut() {
+                            open.reading_by.remove(&request);
+                            open.reading = open.reading.saturating_sub(size);
+                        }
+                        FileOutcome::Failed
+                    }
                 };
-                Some((ToPlugin::File { request, outcome }, bytes))
+                Some((ToPlugin::File { request, outcome: refused }, Vec::new()))
             }
             // Where a written file goes is the host crate's to settle with the person; until it is wired in, no
             // place is agreed.
@@ -480,16 +856,28 @@ impl Plugins {
                 Some((ToPlugin::Http { request, outcome: HttpOutcome::Unreachable }, Vec::new()))
             }
             FromPlugin::Picture { picture } => {
-                match Picture::from_encoded(&payload) {
-                    Some(p) => {
-                        open.sent.insert(picture, p);
+                let open = self.open.as_mut()?;
+                let held = payload.len() as u64 + DECODE_RESERVE;
+                // A picture sent again before the last of that id was decoded: the newer one counts instead.
+                let before = open.sending.remove(&picture).unwrap_or(0);
+                open.picture_bytes = open.picture_bytes.saturating_sub(before);
+                if open.picture_bytes + held > MAX_PICTURE_BYTES {
+                    log(&format!("plugin {id}: picture {} is past the host's limit for pictures; not shown", picture.0));
+                    return None;
+                }
+                open.picture_bytes += held;
+                open.sending.insert(picture, held);
+                let seq = open.seq;
+                if !self.submit(IoJob::Sent { open: seq, picture, bytes: payload }) {
+                    if let Some(open) = self.open.as_mut() {
+                        open.sending.remove(&picture);
+                        open.picture_bytes = open.picture_bytes.saturating_sub(held);
                     }
-                    None => log(&format!("plugin {id}: picture {} is not a picture it may send; not shown", picture.0)),
                 }
                 None
             }
             FromPlugin::Notify { text, level } => {
-                open.notice = Some(Notice { text, level });
+                self.open.as_mut()?.notice = Some(Notice { text, level });
                 None
             }
             FromPlugin::Close => {
@@ -511,6 +899,19 @@ impl Plugins {
     pub fn open_id(&self) -> Option<String> {
         self.open_plugin().map(|p| p.id.clone())
     }
+
+    /// Unit tests: waits for every job on its way and takes the results, as the window's thread would.
+    #[cfg(test)]
+    fn settle(&mut self) -> Outcome {
+        let mut outcome = Outcome::default();
+        while self.pending > 0 {
+            let done = self.worker.as_ref().and_then(|w| w.done.recv_timeout(std::time::Duration::from_secs(10)).ok()).expect("a result from the plug-ins' thread");
+            if self.take(done).closed {
+                outcome.closed = true;
+            }
+        }
+        outcome
+    }
 }
 
 /// Every picture a tree names: the `picture` components and the list rows' icons.
@@ -523,7 +924,7 @@ fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
     }
 }
 
-/// A dropped file as a picture, when it is one and not too large.
+/// A dropped file as a picture, when it is one and not too large. On the plug-ins' thread.
 fn decode_file(path: &Path) -> Option<Picture> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_PICTURE_FILE {
@@ -537,8 +938,14 @@ fn decode_file(path: &Path) -> Option<Picture> {
 mod panel_tests {
     use super::*;
     use ft_plugin_core::manifest::Files;
-    use ft_plugin_core::protocol::{Level, RequestId};
+    use ft_plugin_core::protocol::Level;
+    use ft_plugin_core::ui::TextStyle;
     use ft_plugin_core::version::Version;
+
+    /// No wake: the tests take the results themselves ([`Plugins::settle`]).
+    fn quiet() -> Arc<dyn Fn() + Send + Sync> {
+        Arc::new(|| {})
+    }
 
     fn plugin(id: &str, keywords: &[&str]) -> Plugin {
         Plugin {
@@ -598,8 +1005,8 @@ mod panel_tests {
     /// file numbered and read back, a notice shown, a row button acted on, and Esc's close told.
     #[test]
     fn the_mock_opens_takes_a_drop_reads_it_and_closes() {
-        let mut p = Plugins::new(Box::new(mock::MockRuntime::new()));
-        assert_eq!(p.lines("mo").len(), 1);
+        let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
+        assert_eq!(p.lines("mo", MAX_ROWS).len(), 1);
         assert_eq!(p.selected(), None, "a prefix selects nothing");
         p.text_changed("mock 你好");
         assert_eq!(p.selected(), Some(0), "the whole keyword selects the row");
@@ -619,6 +1026,8 @@ mod panel_tests {
         let missing = dir.join("gone.png");
         let out = p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths: vec![png.clone(), missing, dir.clone()] });
         assert!(!out.closed);
+        assert!(p.panel_scene().unwrap().pictures.is_empty(), "nothing is read or decoded on the window's thread");
+        assert!(!p.settle().closed);
         let scene = p.panel_scene().unwrap();
         let Some(Kind::List { rows }) = scene.tree.find("files").map(|n| &n.kind) else { panic!("{:?}", scene.tree) };
         assert_eq!(rows.len(), 1, "the missing file and the folder were not handed over");
@@ -627,11 +1036,15 @@ mod panel_tests {
         assert_eq!(scene.notice, Some(Notice { text: format!("读到 {} 字节", bytes.len()), level: Level::Info }), "the mock read the file back through the host");
         assert_eq!(scene.pictures.len(), 1, "the dropped picture is decoded for the preview: {:?}", scene.pictures);
 
+        assert!(p.open.as_ref().unwrap().picture_bytes > 0);
         p.panel_event(PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: rows[0].id.clone(), button: "remove".into() }));
         let scene = p.panel_scene().unwrap();
         assert!(matches!(scene.tree.find("files").map(|n| &n.kind), Some(Kind::List { rows }) if rows.is_empty()));
+        let o = p.open.as_ref().unwrap();
+        assert!(o.decoded.is_empty() && o.picture_bytes == 0, "the removed file's picture is let go at once");
 
         p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "picture".into() }));
+        p.settle();
         let scene = p.panel_scene().unwrap();
         assert!(scene.pictures.iter().any(|(k, _)| *k == pui::Picture::Sent { picture: PictureId(1) }), "the picture the mock sent is decoded");
 
@@ -665,12 +1078,12 @@ mod panel_tests {
                 Some(Box::new(Bad))
             }
         }
-        let mut p = Plugins::new(Box::new(One(vec![plugin("bad", &["bad"])])));
+        let mut p = Plugins::new(Box::new(One(vec![plugin("bad", &["bad"])])), quiet());
         assert!(p.open_row(0, "bad"));
         assert!(p.panel_scene().is_some());
         assert_eq!(p.input("x"), Outcome { closed: true });
         assert!(!p.is_open());
-        assert_eq!(p.lines("bad").len(), 1, "the rows are back");
+        assert_eq!(p.lines("bad", MAX_ROWS).len(), 1, "the rows are back");
     }
 
     /// A read without the permission is refused, not a fault; a file the plug-in never got is missing.
@@ -712,17 +1125,304 @@ mod panel_tests {
         }
         let mut no_read = plugin("p", &["p"]);
         no_read.files.read = false;
-        let mut p = Plugins::new(Box::new(R(vec![no_read], seen.clone())));
+        let mut p = Plugins::new(Box::new(R(vec![no_read], seen.clone())), quiet());
         assert!(p.open_row(0, "p"));
         assert!(seen.borrow().iter().any(|(m, _)| *m == ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Refused }), "{:?}", seen.borrow());
         p.close();
         seen.borrow_mut().clear();
-        let mut p = Plugins::new(Box::new(R(vec![plugin("p", &["p"])], seen.clone())));
+        let mut p = Plugins::new(Box::new(R(vec![plugin("p", &["p"])], seen.clone())), quiet());
         assert!(p.open_row(0, "p"));
         assert!(seen.borrow().iter().any(|(m, _)| *m == ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Missing }), "{:?}", seen.borrow());
         assert!(matches!(seen.borrow().last(), Some((ToPlugin::File { .. }, 0))));
         p.close();
         assert!(matches!(seen.borrow().last(), Some((ToPlugin::Close, 0))), "the host speaks last");
+    }
+
+    type Seen = Rc<std::cell::RefCell<Vec<(ToPlugin, usize)>>>;
+    type Script = Box<dyn FnMut(&ToPlugin, &[u8]) -> Vec<(FromPlugin, Vec<u8>)>>;
+
+    /// A plug-in run by a closure, every message it gets recorded with its payload's length.
+    struct Scripted(Script, Seen);
+
+    impl Instance for Scripted {
+        fn handle(&mut self, message: ToPlugin, payload: &[u8]) -> Vec<(FromPlugin, Vec<u8>)> {
+            let out = (self.0)(&message, payload);
+            self.1.borrow_mut().push((message, payload.len()));
+            out
+        }
+    }
+
+    /// The installed plug-ins, the first of which opens as the scripted one (once).
+    struct Once(Vec<Plugin>, Option<Scripted>);
+
+    impl Runtime for Once {
+        fn plugins(&self) -> &[Plugin] {
+            &self.0
+        }
+        fn icon(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn open(&mut self, _: &str) -> Option<Box<dyn Instance>> {
+            self.1.take().map(|s| Box::new(s) as Box<dyn Instance>)
+        }
+    }
+
+    fn scripted(script: Script) -> (Plugins, Seen) {
+        let seen: Seen = Rc::default();
+        let p = Plugins::new(Box::new(Once(vec![plugin("p", &["p"])], Some(Scripted(script, seen.clone())))), quiet());
+        (p, seen)
+    }
+
+    fn ui(root: Node) -> (FromPlugin, Vec<u8>) {
+        (FromPlugin::Ui { tree: Tree { root } }, Vec::new())
+    }
+
+    fn node(id: &str, kind: Kind) -> Node {
+        Node { id: id.into(), kind }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ft-plugin-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Fix round 1, item 3: with tinyimg and tiny installed, `tiny` puts tiny's row (the exact keyword) first and
+    /// selects it, so Enter opens tiny; the order inside each group stays the plug-ins' own.
+    #[test]
+    fn an_exact_keyword_comes_first_whatever_the_order() {
+        let plugins = [plugin("tinyimg", &["tinyimg"]), plugin("tiny", &["tiny"]), plugin("tinted", &["tinted"]), plugin("ti", &["ti"])];
+        let found: Vec<usize> = matches(&plugins, "tiny").iter().map(|m| m.index).collect();
+        assert_eq!(found, [1, 0], "the exact one first");
+        let found: Vec<(usize, bool)> = matches(&plugins, "ti").iter().map(|m| (m.index, m.exact)).collect();
+        assert_eq!(found, [(3, true), (0, false), (1, false), (2, false)], "the others keep their order");
+        let seen: Seen = Rc::default();
+        let mut p = Plugins::new(Box::new(Once(plugins.to_vec(), Some(Scripted(Box::new(|_, _| vec![ui(node("r", Kind::Divider))]), seen)))), quiet());
+        p.text_changed("tiny");
+        assert_eq!(p.selected(), Some(0));
+        assert!(p.open_row(0, "tiny"));
+        assert_eq!(p.open_plugin().map(|x| x.id.as_str()), Some("tiny"));
+    }
+
+    /// Fix round 1, item 2: at most three plug-in rows, and the session always keeps a line.
+    #[test]
+    fn the_rows_are_capped_and_leave_the_session_a_line() {
+        assert_eq!(rows_shown(1, 8), 1);
+        assert_eq!(rows_shown(8, 8), MAX_ROWS);
+        assert_eq!(rows_shown(5, 3), 2);
+        assert_eq!(rows_shown(2, 1), 0);
+        assert_eq!(rows_shown(0, 8), 0);
+        let many: Vec<Plugin> = (0..6).map(|i| plugin(&format!("p{i}"), &[&format!("kw{i}")])).collect();
+        let p = Plugins::new(Box::new(Once(many, None)), quiet());
+        assert_eq!(p.lines("kw", rows_shown(6, 8)).len(), MAX_ROWS);
+    }
+
+    /// Fix round 1, item 4: the program putting a text in the box (Esc clearing it) forgets a row selected for the
+    /// text before.
+    #[test]
+    fn a_text_set_by_the_program_forgets_the_rows_selection() {
+        let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
+        p.text_changed("mock");
+        assert_eq!(p.selected(), Some(0));
+        p.text_changed("");
+        assert_eq!(p.selected(), None);
+    }
+
+    /// Fix round 1, item 7: two events queued behind each other, the first of which changed the tree: the second is
+    /// checked against the tree on screen and dropped when its button went, was disabled, its row or row button
+    /// went, its field became something else, or its drop zone went (no file is numbered then).
+    #[test]
+    fn an_event_that_no_longer_fits_the_tree_is_dropped() {
+        let full = || {
+            node(
+                "root",
+                Kind::Column {
+                    children: vec![
+                        node("go", Kind::Button { label: "go".into(), enabled: true }),
+                        node("f", Kind::TextField { value: String::new(), placeholder: String::new() }),
+                        node(
+                            "l",
+                            Kind::List {
+                                rows: vec![pui::ListRow {
+                                    id: "a".into(),
+                                    icon: None,
+                                    title: "a".into(),
+                                    subtitle: String::new(),
+                                    right: String::new(),
+                                    buttons: vec![pui::RowButton { id: "rm".into(), label: "rm".into() }],
+                                }],
+                            },
+                        ),
+                        node("drop", Kind::DropZone { label: "d".into(), accept: vec!["png".into()], multiple: false }),
+                    ],
+                },
+            )
+        };
+        let bare = || {
+            node(
+                "root",
+                Kind::Column {
+                    children: vec![
+                        node("go", Kind::Button { label: "go".into(), enabled: false }),
+                        node("f", Kind::Text { text: String::new(), style: TextStyle::Body }),
+                        node("l", Kind::List { rows: vec![] }),
+                    ],
+                },
+            )
+        };
+        let (mut p, seen) = scripted(Box::new(move |m, _| match m {
+            ToPlugin::Open { .. } => vec![ui(full())],
+            ToPlugin::Event { event: pui::Event::Clicked { .. } } => vec![ui(bare())],
+            _ => Vec::new(),
+        }));
+        assert!(p.open_row(0, "p"));
+        let events = |seen: &Seen| seen.borrow().iter().filter(|(m, _)| matches!(m, ToPlugin::Event { .. })).count();
+        assert!(!p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "go".into() })).closed);
+        assert_eq!(events(&seen), 1);
+        let stale = [
+            pui::Event::Clicked { id: "go".into() },
+            pui::Event::Clicked { id: "gone".into() },
+            pui::Event::Changed { id: "f".into(), value: "x".into() },
+            pui::Event::Submitted { id: "f".into(), value: "x".into() },
+            pui::Event::RowClicked { list: "l".into(), row: "a".into() },
+            pui::Event::RowButton { list: "l".into(), row: "a".into(), button: "rm".into() },
+        ];
+        for e in stale {
+            p.panel_event(PanelEvent::Component(e));
+        }
+        let dir = temp_dir("stale");
+        let png = dir.join("a.png");
+        std::fs::write(&png, b"x").unwrap();
+        p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths: vec![png] });
+        assert_eq!(events(&seen), 1, "none of them reached the plug-in: {:?}", seen.borrow());
+        assert_eq!(p.open.as_ref().unwrap().next_file, 1, "no file was numbered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The drop is checked again on the host's side: folders and gone paths out first, then the zone's extensions,
+    /// then one file for a zone that takes one, so a folder first in the drop does not take the one place.
+    #[test]
+    fn a_drop_leaves_out_folders_before_it_takes_the_one_file() {
+        let dir = temp_dir("drop");
+        let folder = dir.join("folder.png");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (txt, png) = (dir.join("b.txt"), dir.join("c.png"));
+        std::fs::write(&txt, b"t").unwrap();
+        std::fs::write(&png, b"pp").unwrap();
+        let tree = Tree { root: node("drop", Kind::DropZone { label: "d".into(), accept: vec!["png".into()], multiple: false }) };
+        let got = dropped_files(&tree, "drop", vec![folder.clone(), dir.join("gone.png"), txt.clone(), png.clone()]);
+        assert_eq!(got, [(png.clone(), 2)]);
+        assert_eq!(dropped_files(&tree, "other", vec![png.clone()]), [], "no such zone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fix round 1, item 5: reads go to the plug-ins' thread; while their bytes are on their way, a read past the
+    /// host's limit (in bytes, or in reads) is answered `failed` at once instead of waiting with them.
+    #[test]
+    fn reads_on_their_way_are_bounded() {
+        let dir = temp_dir("reads");
+        let small = dir.join("s.bin");
+        std::fs::write(&small, b"12345").unwrap();
+        let (mut p, seen) = scripted(Box::new(|m, _| match m {
+            ToPlugin::Open { .. } => vec![ui(node("r", Kind::Divider))],
+            ToPlugin::Input { text } if text == "big" => vec![(FromPlugin::Read { request: RequestId(1), file: FileId(50) }, Vec::new()), (FromPlugin::Read { request: RequestId(2), file: FileId(50) }, Vec::new())],
+            ToPlugin::Input { text } if text == "many" => (10..10 + MAX_READS as u32 + 1).map(|r| (FromPlugin::Read { request: RequestId(r), file: FileId(51) }, Vec::new())).collect(),
+            _ => Vec::new(),
+        }));
+        assert!(p.open_row(0, "p"));
+        let o = p.open.as_mut().unwrap();
+        // Counted by its size when dropped: a file that was as large as the limit then.
+        o.files.push((FileId(50), small.clone(), MAX_READING));
+        o.files.push((FileId(51), small.clone(), 5));
+        p.input("big");
+        assert_eq!(p.pending, 1, "the first read went to the thread");
+        let answered = |seen: &Seen| seen.borrow().iter().filter_map(|(m, n)| if let ToPlugin::File { request, outcome } = m { Some((request.0, outcome.clone(), *n)) } else { None }).collect::<Vec<_>>();
+        assert_eq!(answered(&seen), [(2, FileOutcome::Failed, 0)], "the second would go past the bytes on their way");
+        p.settle();
+        assert_eq!(answered(&seen)[1], (1, FileOutcome::Data { size: 5 }, 5));
+        assert_eq!(p.open.as_ref().unwrap().reading, 0, "nothing is counted once answered");
+        seen.borrow_mut().clear();
+        p.input("many");
+        let now = answered(&seen);
+        assert_eq!(now, [(10 + MAX_READS as u32, FileOutcome::Failed, 0)], "one more than the reads on their way");
+        p.settle();
+        assert_eq!(answered(&seen).len(), MAX_READS + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fix round 1, item 5: hundreds of dropped pictures are decoded on the plug-ins' thread a few at a time and
+    /// within the pictures' limit; pictures the plug-in sends past the limit are not kept; what the tree stops
+    /// showing is let go at once.
+    #[test]
+    fn pictures_are_decoded_off_the_thread_within_the_limit_and_let_go() {
+        let dir = temp_dir("pictures");
+        let mut png = Vec::new();
+        image_png(&mut png);
+        let paths: Vec<PathBuf> = (0..200)
+            .map(|i| {
+                let path = dir.join(format!("{i}.png"));
+                std::fs::write(&path, &png).unwrap();
+                path
+            })
+            .collect();
+        let icons = Rc::new(std::cell::Cell::new(true));
+        let shown = icons.clone();
+        let mut dropped: Vec<FileId> = Vec::new();
+        let (mut p, _seen) = scripted(Box::new(move |m, _| {
+            let mut out = Vec::new();
+            match m {
+                ToPlugin::Event { event: pui::Event::Dropped { files, .. } } => dropped.extend(files.iter().map(|f| f.file)),
+                ToPlugin::Event { event: pui::Event::Clicked { id } } if id == "clear" => shown.set(false),
+                ToPlugin::Event { event: pui::Event::Clicked { id } } if id == "send" => {
+                    let mut big = Vec::new();
+                    image_png(&mut big);
+                    out.extend((1..=40).map(|i| (FromPlugin::Picture { picture: PictureId(i) }, big.clone())));
+                }
+                _ => {}
+            }
+            let rows = if shown.get() {
+                dropped.iter().map(|f| pui::ListRow { id: format!("f{}", f.0), icon: Some(pui::Picture::File { file: *f }), title: "x".into(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect()
+            } else {
+                Vec::new()
+            };
+            let sent: Vec<Node> = (1..=40).map(|i| node(&format!("s{i}"), Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(i) }, caption: String::new() })).collect();
+            let mut children = vec![
+                node("drop", Kind::DropZone { label: "d".into(), accept: vec![], multiple: true }),
+                node("clear", Kind::Button { label: "c".into(), enabled: true }),
+                node("send", Kind::Button { label: "s".into(), enabled: true }),
+                node("l", Kind::List { rows }),
+            ];
+            if shown.get() {
+                children.extend(sent);
+            }
+            out.push(ui(node("root", Kind::Column { children })));
+            out
+        }));
+        assert!(p.open_row(0, "p"));
+        p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths });
+        let o = p.open.as_ref().unwrap();
+        assert_eq!(o.files.len(), 200);
+        assert!(o.decoding.len() <= MAX_DECODING && p.pending <= MAX_DECODING, "a few at a time: {} {}", o.decoding.len(), p.pending);
+        assert!(o.decoded.is_empty(), "nothing decoded on the window's thread");
+        // As the results come back, more start, until every one is decoded.
+        while p.pending > 0 {
+            p.settle();
+            let o = p.open.as_ref().unwrap();
+            assert!(o.decoding.len() <= MAX_DECODING && o.picture_bytes <= MAX_PICTURE_BYTES);
+        }
+        assert_eq!(p.panel_scene().unwrap().pictures.len(), 200);
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "send".into() }));
+        let o = p.open.as_ref().unwrap();
+        assert!(o.picture_bytes <= MAX_PICTURE_BYTES, "{}", o.picture_bytes);
+        assert!(o.sending.len() < 40, "the ones past the limit are not kept: {}", o.sending.len());
+        p.settle();
+        assert!(p.open.as_ref().unwrap().picture_bytes <= MAX_PICTURE_BYTES);
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "clear".into() }));
+        let o = p.open.as_ref().unwrap();
+        assert!(o.decoded.is_empty() && o.sent.is_empty(), "let go with the tree that stopped showing them");
+        assert_eq!(o.picture_bytes, 0);
+        p.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A small PNG, written by hand: the signature, a header, one row of three red pixels, the end.

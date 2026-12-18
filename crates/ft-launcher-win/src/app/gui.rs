@@ -437,6 +437,74 @@ fn plugin_row_on(line: usize) -> Option<usize> {
     with(|a| (line < plugin_lines(a)).then_some(line)).flatten()
 }
 
+/// What Alt+F4, or a close asked of the window, does (D10: it acts as Esc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAs {
+    /// A repeat held down while a confirm step shows: no fresh close (K-410), counted.
+    Repeat,
+    /// A repeat held down while a panel is open: nothing, as for a held Esc.
+    Nothing,
+    /// The panel closes, as Esc closes it (the plug-in is told); the window stays.
+    Panel,
+    /// Esc for the session.
+    Escape,
+}
+
+/// A confirm step comes first (it takes every key, and closes a panel the moment it opens); then an open panel,
+/// which Esc closes before anything of the session's.
+fn close_as(held: bool, confirm: bool, panel_open: bool) -> CloseAs {
+    match (confirm, panel_open, held) {
+        (true, _, true) => CloseAs::Repeat,
+        (true, _, false) => CloseAs::Escape,
+        (false, true, true) => CloseAs::Nothing,
+        (false, true, false) => CloseAs::Panel,
+        (false, false, _) => CloseAs::Escape,
+    }
+}
+
+/// Alt+F4 or a close asked of the input window (`SC_CLOSE`, `WM_CLOSE`): Esc's effect, the panel's first.
+fn close_asked(held: bool, how: &str) {
+    let (confirm, open) = with(|a| (a.session.confirm().is_some(), a.plugins.is_open())).unwrap_or((false, false));
+    match close_as(held, confirm, open) {
+        CloseAs::Repeat => {
+            #[cfg(feature = "desktop-tests")]
+            REPEATS_SWALLOWED.with(|c| c.set(c.get() + 1));
+        }
+        CloseAs::Nothing => {}
+        CloseAs::Panel => {
+            log(&format!("input window: {how}, taken as Esc; the plug-in's panel closes"));
+            leave_panel();
+            write_test_state();
+        }
+        CloseAs::Escape => {
+            log(&format!("input window: {how}, taken as Esc"));
+            dispatch(Event::Key { key: Key::Escape, composing: false });
+        }
+    }
+}
+
+/// The item menu Shift+F10 (or the menu key) opens: the selected pick's, unless a plug-in row is selected, which has
+/// no item menu (the session's selection under it is not the one shown).
+pub(super) fn row_menu_target(plugin_selected: Option<usize>, session_selected: Option<usize>) -> Option<usize> {
+    match plugin_selected {
+        Some(_) => None,
+        None => session_selected,
+    }
+}
+
+/// [`WM_UI`] also announces the plug-ins' thread's results: each read is answered to the plug-in and each decoded
+/// picture drawn.
+fn plugin_results() {
+    if let Some(out) = with(|a| a.plugins.poll()).flatten() {
+        if out.closed {
+            leave_panel();
+        } else {
+            plugin_resize();
+        }
+        write_test_state();
+    }
+}
+
 /// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in.
 fn open_plugin_row(row: usize) {
     let text = with(|a| a.session.text().to_string()).unwrap_or_default();
@@ -476,10 +544,14 @@ fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
 fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     let Some((open, rows, selected, picks, session_selected, confirm)) = with(|a| {
         let v = a.session.view();
-        (a.plugins.is_open(), plugin_lines(a), a.plugins.selected(), v.pick_count(), v.selected, a.session.confirm().is_some())
+        (a.plugins.is_open(), plugin_lines(a), plugin_selected(a), v.pick_count(), v.selected, a.session.confirm().is_some())
     }) else {
         return false;
     };
+    // A confirm step takes every key, a panel open under it or not.
+    if confirm {
+        return false;
+    }
     if open {
         match key {
             ui::Key::Escape | ui::Key::Backspace => {
@@ -491,7 +563,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
         }
         return true;
     }
-    if rows == 0 || confirm {
+    if rows == 0 {
         return false;
     }
     match key {
@@ -533,6 +605,7 @@ pub(super) fn drain() {
             break;
         }
     }
+    let _ = guarded("plug-in results", plugin_results);
 }
 
 fn on_event(event: InputEvent, at: u32) {
@@ -568,15 +641,8 @@ fn on_event(event: InputEvent, at: u32) {
             dispatch(event);
         }
         // D10 and K-410: Alt+F4 acts as Esc; held down while a confirm step shows, its repeats are no fresh close.
-        InputEvent::CloseKey { held } => {
-            if held && with(|a| a.session.confirm().is_some()).unwrap_or(false) {
-                #[cfg(feature = "desktop-tests")]
-                REPEATS_SWALLOWED.with(|c| c.set(c.get() + 1));
-                return;
-            }
-            log("input window: Alt+F4, taken as Esc");
-            dispatch(Event::Key { key: Key::Escape, composing: false });
-        }
+        // 08-plugins: with a panel open it closes the panel, as Esc does.
+        InputEvent::CloseKey { held } => close_asked(held, "Alt+F4"),
         InputEvent::RowMenuKey => row_menu_from_keyboard(),
         InputEvent::WindowMenuKey => dispatch(Event::WindowMenu),
         // 03's REQ-328: a paste key with files on the clipboard attaches them; any paste key ends a read still out.
@@ -709,13 +775,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         // D10: a close asked of the input window as a window acts as Esc; the program ends through 退出 alone.
         WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
-            log("input window: SC_CLOSE, taken as Esc");
-            dispatch(Event::Key { key: Key::Escape, composing: false });
+            close_asked(false, "SC_CLOSE");
             Some(LRESULT(0))
         }
         WM_CLOSE => {
-            log("input window: WM_CLOSE, taken as Esc");
-            dispatch(Event::Key { key: Key::Escape, composing: false });
+            close_asked(false, "WM_CLOSE");
             Some(LRESULT(0))
         }
         WM_EXITSIZEMOVE => {
@@ -780,6 +844,27 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Fix round 1, item 4: Alt+F4 (and a close asked of the window) with a panel open closes the panel, as Esc
+    /// does, and a held repeat does nothing more; a confirm step comes first; with neither it is the session's Esc.
+    #[test]
+    fn a_close_with_a_panel_open_closes_the_panel() {
+        assert_eq!(close_as(false, false, true), CloseAs::Panel);
+        assert_eq!(close_as(true, false, true), CloseAs::Nothing);
+        assert_eq!(close_as(false, false, false), CloseAs::Escape);
+        assert_eq!(close_as(true, false, false), CloseAs::Escape);
+        assert_eq!(close_as(true, true, false), CloseAs::Repeat, "K-410");
+        assert_eq!(close_as(true, true, true), CloseAs::Repeat);
+        assert_eq!(close_as(false, true, true), CloseAs::Escape, "the confirm step's");
+    }
+
+    /// Fix round 1, item 4: Shift+F10 on a selected plug-in row opens no item menu of the session's pick under it.
+    #[test]
+    fn the_menu_key_on_a_plugin_row_opens_nothing() {
+        assert_eq!(row_menu_target(Some(0), Some(0)), None);
+        assert_eq!(row_menu_target(None, Some(2)), Some(2));
+        assert_eq!(row_menu_target(None, None), None);
     }
 
     /// A click is a press and a release on the same line: a drag out of the input box, or from one line to another,

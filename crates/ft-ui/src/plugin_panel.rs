@@ -22,13 +22,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ft_plugin_core::protocol::Level;
 use ft_plugin_core::ui::{self, Kind, ListRow, Node, TextStyle, Tree};
 use gpui::{
     canvas, div, img, prelude::*, px, relative, uniform_list, AnyElement, App, Bounds, Context, ElementId, Entity, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, Hsla, ImageSource, ObjectFit, Pixels, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    FocusHandle, Focusable, FontWeight, Hsla, ImageSource, ObjectFit, Pixels, RenderImage, ScrollHandle, ScrollStrategy, SharedString, Subscription,
     UniformListScrollHandle, Window,
 };
 
@@ -124,9 +125,9 @@ fn node_height(node: &Node) -> f32 {
     }
 }
 
-/// The files of `paths` a zone with these accepted extensions takes, in order: every path when `accept` is empty,
-/// else those whose extension (after the last dot, compared in lower case) is listed. One at most when `multiple`
-/// is off.
+/// The files of `paths` a zone with these accepted extensions takes, in order: folders left out first, then every
+/// path when `accept` is empty, else those whose extension (after the last dot, compared in lower case) is listed.
+/// One at most when `multiple` is off, so a folder dropped first does not take the one place.
 pub fn accepted(paths: &[PathBuf], accept: &[String], multiple: bool) -> Vec<PathBuf> {
     let takes = |p: &Path| {
         if accept.is_empty() {
@@ -137,7 +138,7 @@ pub fn accepted(paths: &[PathBuf], accept: &[String], multiple: bool) -> Vec<Pat
             None => false,
         }
     };
-    let mut out: Vec<PathBuf> = paths.iter().filter(|p| takes(p)).cloned().collect();
+    let mut out: Vec<PathBuf> = paths.iter().filter(|p| !p.is_dir() && takes(p)).cloned().collect();
     if !multiple {
         out.truncate(1);
     }
@@ -168,10 +169,11 @@ struct Field {
     _changes: Subscription,
 }
 
-/// A list's keyboard state: the selected row by its id, and which of the row (0) and its buttons (1 on) Enter takes.
+/// A list's keyboard state: the selected row by its id, and what Enter takes there: the row (`None`) or one of its
+/// buttons, by the button's id (a tree that reorders the buttons keeps the same one chosen).
 struct ListState {
     row: Option<String>,
-    target: usize,
+    target: Option<String>,
     scroll: UniformListScrollHandle,
     /// The row index last brought into view, so a selection that stayed leaves the list where it was scrolled.
     shown: Option<usize>,
@@ -211,12 +213,23 @@ pub(crate) struct Panel {
     drawn: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// The tree the state was last brought in line with.
     tree: Option<Rc<Tree>>,
+    /// The pictures the last frame drew: one the scene no longer has is dropped from GPUI's atlas at once.
+    images: Vec<Arc<RenderImage>>,
     started: Instant,
 }
 
 impl Panel {
     pub(crate) fn new() -> Panel {
-        Panel { fields: HashMap::new(), handles: HashMap::new(), lists: HashMap::new(), scroll: ScrollHandle::new(), drawn: Rc::default(), tree: None, started: Instant::now() }
+        Panel {
+            fields: HashMap::new(),
+            handles: HashMap::new(),
+            lists: HashMap::new(),
+            scroll: ScrollHandle::new(),
+            drawn: Rc::default(),
+            tree: None,
+            images: Vec::new(),
+            started: Instant::now(),
+        }
     }
 
     /// Where component `id` was drawn in the last frame; a list's row as `list/row`, a row's button as
@@ -237,6 +250,12 @@ impl Panel {
         self.scroll.set_offset(offset);
     }
 
+    /// Where the panel's scrolling area was drawn in the last frame.
+    #[cfg(test)]
+    pub(crate) fn view_bounds(&self) -> Bounds<Pixels> {
+        self.scroll.bounds()
+    }
+
     /// The selected row of list `id`, as its id.
     #[cfg(test)]
     pub(crate) fn selected_row(&self, id: &str) -> Option<String> {
@@ -249,8 +268,12 @@ impl Panel {
         self.fields.get(id).map(|f| f.entity.read(cx).text().to_string())
     }
 
-    /// The panel closed: everything kept by id goes, and the next panel starts afresh.
-    pub(crate) fn clear(&mut self) {
+    /// The panel closed: everything kept by id goes, its pictures leave GPUI's atlas, and the next panel starts
+    /// afresh.
+    pub(crate) fn clear(&mut self, window: &mut Window) {
+        for image in self.images.drain(..) {
+            let _ = window.drop_image(image);
+        }
         self.fields.clear();
         self.handles.clear();
         self.lists.clear();
@@ -318,15 +341,15 @@ impl Panel {
         // Lists: the selected row stays while it is there; otherwise the first row.
         self.lists.retain(|id, _| lists.contains_key(id));
         for (id, rows) in lists {
-            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: 0, scroll: UniformListScrollHandle::new(), shown: None });
+            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, scroll: UniformListScrollHandle::new(), shown: None });
             let row = match &state.row {
                 Some(r) if rows.iter().any(|x| &x.id == r) => Some(r.clone()),
                 _ => rows.first().map(|r| r.id.clone()),
             };
             state.row = row;
-            let buttons = state.row.as_ref().and_then(|r| rows.iter().find(|x| &x.id == r)).map_or(0, |r| r.buttons.len());
-            if state.target > buttons {
-                state.target = 0;
+            let kept = state.target.as_ref().is_some_and(|b| state.row.as_ref().and_then(|r| rows.iter().find(|x| &x.id == r)).is_some_and(|r| r.buttons.iter().any(|x| &x.id == b)));
+            if !kept {
+                state.target = None;
             }
         }
         // Buttons and lists share the handles.
@@ -373,10 +396,40 @@ impl Panel {
             Some(i) => {
                 let id = stops[i].clone();
                 self.focus(&id, window, cx);
+                self.reveal(&id);
                 Some(id)
             }
             None => None,
         }
+    }
+
+    /// Scrolls the panel the least that brings control `id` wholly into sight (its top, when it is taller than the
+    /// panel), by where the last frame drew it: a control the keyboard moved to is always one the person sees.
+    pub(crate) fn reveal(&self, id: &str) {
+        let Some(b) = self.drawn.borrow().get(id).copied() else { return };
+        let view = self.scroll.bounds();
+        if view.size.height <= px(0.0) {
+            return;
+        }
+        let mut offset = self.scroll.offset();
+        if b.top() < view.top() || b.size.height > view.size.height {
+            offset.y += view.top() - b.top();
+        } else if b.bottom() > view.bottom() {
+            offset.y -= b.bottom() - view.bottom();
+        } else {
+            return;
+        }
+        let max = self.scroll.max_offset();
+        offset.y = offset.y.min(px(0.0)).max(-max.y);
+        self.scroll.set_offset(offset);
+    }
+
+    /// Whether control `id` is wholly in sight in the last frame drawn, as far as the panel knows (`true` when it
+    /// was not recorded).
+    fn in_sight(&self, id: &str) -> bool {
+        let Some(b) = self.drawn.borrow().get(id).copied() else { return true };
+        let view = self.scroll.bounds();
+        view.size.height <= px(0.0) || (b.top() >= view.top() - px(0.5) && b.bottom() <= view.bottom() + px(0.5))
     }
 
     /// A key while the panel is open, from the window's capture of it. `in_box` says the input box has the focus;
@@ -406,11 +459,13 @@ impl Panel {
                         let at = state.row.as_ref().and_then(|r| rows.iter().position(|x| &x.id == r)).unwrap_or(0);
                         let to = if key == "down" { (at + 1).min(rows.len().saturating_sub(1)) } else { at.saturating_sub(1) };
                         if let Some(row) = rows.get(to) {
-                            state.row = Some(row.id.clone());
-                            if state.target > row.buttons.len() {
-                                state.target = 0;
+                            if state.row.as_ref() != Some(&row.id) {
+                                // Another row: the choice is the row again.
+                                state.target = None;
                             }
+                            state.row = Some(row.id.clone());
                         }
+                        self.reveal(&id);
                     }
                     None => go(self, if key == "down" { Step::Next } else { Step::Prev }, window, cx),
                 }
@@ -419,18 +474,27 @@ impl Panel {
                 let Some(id) = focused.as_deref().filter(|id| self.lists.contains_key(*id)).map(str::to_string) else { return (Took::No, false) };
                 let rows = rows_of(tree, &id);
                 let Some(state) = self.lists.get_mut(&id) else { return (Took::No, false) };
-                let buttons = state.row.as_ref().and_then(|r| rows.iter().find(|x| &x.id == r)).map_or(0, |r| r.buttons.len());
-                state.target = if key == "right" { (state.target + 1).min(buttons) } else { state.target.saturating_sub(1) };
+                let buttons: Vec<String> = state.row.as_ref().and_then(|r| rows.iter().find(|x| &x.id == r)).map(|r| r.buttons.iter().map(|b| b.id.clone()).collect()).unwrap_or_default();
+                // 0 is the row, 1 on its buttons.
+                let at = state.target.as_ref().and_then(|t| buttons.iter().position(|b| b == t)).map_or(0, |i| i + 1);
+                let to = if key == "right" { (at + 1).min(buttons.len()) } else { at.saturating_sub(1) };
+                state.target = to.checked_sub(1).map(|b| buttons[b].clone());
             }
             "enter" => {
                 let Some(id) = focused else { return (Took::No, false) };
+                if !self.in_sight(&id) {
+                    // Scrolled out of sight since it took the focus: Enter brings it back first, and does nothing
+                    // the person cannot see.
+                    self.reveal(&id);
+                    return (Took::Handled, false);
+                }
                 if let Some(f) = self.fields.get(&id) {
                     let value = f.entity.read(cx).committed();
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Submitted { id, value })));
                 } else if let Some(state) = self.lists.get(&id) {
                     let rows = rows_of(tree, &id);
                     if let Some(row) = state.row.as_ref().and_then(|r| rows.iter().find(|x| &x.id == r)) {
-                        let event = match state.target.checked_sub(1).and_then(|b| row.buttons.get(b)) {
+                        let event = match state.target.as_ref().and_then(|t| row.buttons.iter().find(|b| &b.id == t)) {
                             Some(b) => ui::Event::RowButton { list: id, row: row.id.clone(), button: b.id.clone() },
                             None => ui::Event::RowClicked { list: id, row: row.id.clone() },
                         };
@@ -447,6 +511,14 @@ impl Panel {
 
     /// The panel as an element: the tree inside a scrolling box, then the notice strip.
     pub(crate) fn render(&mut self, scene: &PanelScene, host: &Rc<dyn InputHost>, t: &Theme, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
+        // A picture the host let go (its file removed, its tree gone) leaves GPUI's atlas too.
+        let now: Vec<Arc<RenderImage>> = scene.pictures.iter().map(|(_, p)| p.0.clone()).collect();
+        for image in std::mem::take(&mut self.images) {
+            if !now.iter().any(|n| n.id == image.id) {
+                let _ = window.drop_image(image);
+            }
+        }
+        self.images = now;
         let look = Look::of(t);
         let mut animate = false;
         let body = self.node(&scene.tree.root, scene, host, &look, window, cx, &mut animate);
@@ -668,7 +740,7 @@ impl Panel {
                 state.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
             }
         }
-        let target = state.target;
+        let target = state.target.clone();
         let scroll = state.scroll.clone();
         let with_icons = rows.iter().any(|r| r.icon.is_some());
         let rows: Rc<Vec<ListRow>> = Rc::new(rows.to_vec());
@@ -700,7 +772,7 @@ impl Panel {
                         .enumerate()
                         .map(|(b, button)| {
                             let (view, host, list_id, row_id, button_id) = (view.clone(), host.clone(), list_id.clone(), row.id.clone(), button.id.clone());
-                            let outlined = chosen && target == b + 1;
+                            let outlined = chosen && target.as_deref() == Some(button.id.as_str());
                             let (drawn, key) = (drawn.clone(), format!("{list_id}/{}/{}", row.id, button.id));
                             div()
                                 .id(ElementId::NamedInteger(SharedString::from(format!("ft-plugin-row-button-{list_id}-{}", row.id)), b as u64))
@@ -721,7 +793,7 @@ impl Panel {
                                     cx.stop_propagation();
                                     let (list, row, button) = (list_id.clone(), row_id.clone(), button_id.clone());
                                     view.update(cx, |this, cx| {
-                                        this.panel.choose_row(&list, &row, b + 1, window, cx);
+                                        this.panel.choose_row(&list, &row, Some(button.clone()), window, cx);
                                         cx.notify();
                                     });
                                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowButton { list, row, button })));
@@ -750,7 +822,7 @@ impl Panel {
                             .on_click(move |_, window, cx| {
                                 let (list, row) = (list_id.clone(), row_id.clone());
                                 view.update(cx, |this, cx| {
-                                    this.panel.choose_row(&list, &row, 0, window, cx);
+                                    this.panel.choose_row(&list, &row, None, window, cx);
                                     cx.notify();
                                 });
                                 host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowClicked { list, row })));
@@ -789,7 +861,7 @@ impl Panel {
     }
 
     /// A row or a row button was clicked: the list takes the focus, the row the selection, `target` the choice.
-    fn choose_row(&mut self, list: &str, row: &str, target: usize, window: &mut Window, cx: &mut App) {
+    fn choose_row(&mut self, list: &str, row: &str, target: Option<String>, window: &mut Window, cx: &mut App) {
         if let Some(state) = self.lists.get_mut(list) {
             state.row = Some(row.to_string());
             state.target = target;
@@ -870,6 +942,21 @@ mod tests {
         assert_eq!(accepted(&paths, &["png".into()], false), [PathBuf::from("C:\\a\\one.PNG")], "the first accepted one");
         assert_eq!(accepted(&paths, &["gif".into()], true), Vec::<PathBuf>::new());
         assert_eq!(accepted(&paths, &[], false), [PathBuf::from("C:\\a\\one.PNG")]);
+    }
+
+    /// A folder is left out before a zone that takes one file takes the first: a folder first in the drop (named
+    /// like a picture or not) does not take the one place.
+    #[test]
+    fn a_folder_does_not_take_the_one_place() {
+        let dir = std::env::temp_dir().join(format!("ft-panel-accept-{}", std::process::id()));
+        let folder = dir.join("album.png");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = dir.join("one.png");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(accepted(&[folder.clone(), file.clone()], &["png".into()], false), vec![file.clone()]);
+        assert_eq!(accepted(&[folder.clone(), file.clone()], &[], false), vec![file.clone()]);
+        assert_eq!(accepted(&[folder], &[], true), Vec::<PathBuf>::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

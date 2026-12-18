@@ -522,7 +522,7 @@ impl Render for InputWindow {
             }
             None => {
                 if self.panel_tree.take().is_some() {
-                    self.panel.clear();
+                    self.panel.clear(window);
                     window.focus(&self.field.focus_handle(cx), cx);
                 }
             }
@@ -1255,6 +1255,66 @@ mod tests {
         assert!(host.keys().is_empty(), "none of these keys reached the host as the box's");
         cx.simulate_keystrokes(window, "tab enter");
         assert_eq!(host.keys(), [Key::Enter], "Enter in the box with the panel open is told to the host");
+    }
+
+    /// Fix round 1, item 6: a long panel scrolls to the control Tab moves to, so the button below the fold is in
+    /// sight before Enter presses it; one scrolled out of sight since it took the focus is brought back by Enter,
+    /// which presses nothing until it is seen.
+    #[gpui::test]
+    fn the_focus_scrolls_into_sight_and_enter_presses_only_what_is_seen(cx: &mut TestAppContext) {
+        let mut children: Vec<Node> = vec![node("top", Kind::Button { label: "上".into(), enabled: true })];
+        children.extend((0..40).map(|i| node(&format!("t{i}"), Kind::Text { text: format!("行 {i}"), style: TextStyle::Body })));
+        children.push(node("far", Kind::Button { label: "下面的按钮".into(), enabled: true }));
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let in_sight = |cx: &mut TestAppContext, id: &str| {
+            let (b, v) = view.read_with(cx, |v, _| (v.panel.drawn(id).unwrap(), v.panel.view_bounds()));
+            b.top() >= v.top() - px(0.5) && b.bottom() <= v.bottom() + px(0.5)
+        };
+        assert!(in_sight(cx, "top") && !in_sight(cx, "far"), "the far button starts out of sight");
+        host.events.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "shift-tab");
+        assert_eq!(focused_control(cx, &view, window), Some("far".into()));
+        redraw(cx, &view, window);
+        assert!(view.read_with(cx, |v, _| v.panel.scroll_offset()).y < px(0.0), "scrolled down");
+        assert!(in_sight(cx, "far"), "the focused button is in sight");
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Clicked { id: "far".into() })]);
+        // Tab round to the first: it scrolls back up.
+        cx.simulate_keystrokes(window, "tab tab");
+        assert_eq!(focused_control(cx, &view, window), Some("top".into()));
+        redraw(cx, &view, window);
+        assert!(in_sight(cx, "top"));
+        // Scrolled away with the focus left on it (the wheel): Enter brings it back and presses nothing.
+        view.read_with(cx, |v, _| v.panel.set_scroll_offset(point(px(0.0), px(-10_000.0))));
+        redraw(cx, &view, window);
+        assert!(!in_sight(cx, "top"));
+        host.events.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [], "not pressed while out of sight");
+        redraw(cx, &view, window);
+        assert!(in_sight(cx, "top"));
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Clicked { id: "top".into() })]);
+    }
+
+    /// A list's chosen row button is kept by its id: a tree that reorders the row's buttons leaves the same button
+    /// chosen, and one whose button went makes the row the choice again.
+    #[gpui::test]
+    fn the_chosen_row_button_is_kept_by_its_id(cx: &mut TestAppContext) {
+        let list = |buttons: &[&str]| Tree { root: node("root", Kind::Column { children: vec![node("files", Kind::List { rows: vec![row("f1", "a.png", buttons)] })] }) };
+        let host = PanelHost::open(list(&["remove", "open"]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        cx.simulate_keystrokes(window, "tab right");
+        *host.tree.borrow_mut() = Some(Rc::new(list(&["open", "share", "remove"])));
+        redraw(cx, &view, window);
+        host.events.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: "f1".into(), button: "remove".into() })]);
+        *host.tree.borrow_mut() = Some(Rc::new(list(&["open"])));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "files".into(), row: "f1".into() })]);
     }
 
     #[test]

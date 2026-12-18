@@ -544,6 +544,10 @@ pub struct Session {
     /// 04-preferences' D8: the window shows only a command hotkey's confirm step, over the session as it was, hidden
     /// or shown. Holds the hide time from before, so the retained query's clock is not restarted by this showing.
     confirm_only: Option<ConfirmOnly>,
+    /// Result lines at the top of the area that the window gives to something else (08-plugins: the plug-in rows a
+    /// typed keyword brings up): the session's own lines have the placement's lines less these, and its selection is
+    /// kept inside them.
+    reserved: usize,
 }
 
 /// The session as it was before a confirm-only showing (D8).
@@ -627,6 +631,7 @@ impl Session {
             front: FrontRows::default(),
             last_press: None,
             confirm_only: None,
+            reserved: 0,
         }
     }
 
@@ -647,6 +652,19 @@ impl Session {
     }
     pub fn placement(&self) -> Option<&Placement> {
         self.placement.as_ref()
+    }
+    /// The result lines the session's own lines have: the placement's, less the ones the window reserves.
+    pub fn session_lines(&self) -> usize {
+        self.visible_lines()
+    }
+    /// The window reserves `lines` result lines above the session's own (08-plugins' plug-in rows): the session's
+    /// lines are fewer by that many, and the view scrolls so the selected pick stays inside them. The reservation is
+    /// taken at most to the placement's lines less one, so the session always keeps a line.
+    pub fn set_reserved_lines(&mut self, lines: usize) {
+        if self.reserved != lines {
+            self.reserved = lines;
+            self.view.reveal(self.visible_lines());
+        }
     }
     pub fn catalog(&self) -> &Arc<CatalogSnapshot> {
         &self.catalog
@@ -1019,7 +1037,7 @@ impl Session {
                 let p = dragged(top_left, monitor, &self.monitors);
                 self.user.remembered_position = Some(PointPx { x: p.x, y: p.y });
                 self.placement = Some(p);
-                self.view.reveal(p.max_lines as usize);
+                self.view.reveal(self.visible_lines());
                 out.push(Effect::Move(p));
                 out.push(Effect::SaveUserData);
             }
@@ -1122,7 +1140,7 @@ impl Session {
                             out.push(Effect::SaveUserData);
                         }
                         self.placement = Some(p);
-                        self.view.reveal(p.max_lines as usize);
+                        self.view.reveal(self.visible_lines());
                         out.push(Effect::Move(p));
                         if let Some(n) = self.asking.as_ref().map(|a| a.shown.action).filter(|_| !confirm::fits(&p)) {
                             self.close_step(&mut out);
@@ -1219,7 +1237,7 @@ impl Session {
         if let Some(n) = kept.and_then(|id| (0..self.view.pick_count()).find(|&n| self.pick_id(n).as_ref() == Some(&id))) {
             self.view.selected = Some(n);
         }
-        self.view.reveal(p.max_lines as usize);
+        self.view.reveal(self.visible_lines());
         out.push(Effect::Move(p));
         out.push(Effect::SetText(self.text.clone()));
         out.push(Effect::Redraw);
@@ -1690,7 +1708,8 @@ impl Session {
     }
 
     fn visible_lines(&self) -> usize {
-        self.placement.map_or(MAX_LINES, |p| p.max_lines) as usize
+        let all = self.placement.map_or(MAX_LINES, |p| p.max_lines) as usize;
+        all.saturating_sub(self.reserved.min(all.saturating_sub(1))).max(1)
     }
 
     fn refresh(&mut self, out: &mut Vec<Effect>) {
