@@ -167,11 +167,14 @@ fn reveal_names_a_written_file_and_nothing_else() {
     let actions = s.input("!write out.txt").unwrap();
     let Action::Write { request, .. } = &actions[0] else { panic!("{actions:?}") };
     assert_eq!(*request, RequestId(1));
-    s.written(RequestId(1), Ok(PathBuf::from("C:/fake/out/out.txt"))).unwrap();
-    let actions = s.input("!reveal 2").unwrap();
+    // The number comes from the `written` answer, as a plug-in has it.
+    let said = typed(&s.written(RequestId(1), Ok(PathBuf::from("C:/fake/out/out.txt"))).unwrap());
+    let file: u32 = said.rsplit_once("as file ").and_then(|(_, n)| n.parse().ok()).unwrap_or_else(|| panic!("{said:?}"));
+    assert_ne!(file, 1, "not the dropped file's number");
+    let actions = s.input(&format!("!reveal {file}")).unwrap();
     assert_eq!(actions[0], Action::Reveal { path: PathBuf::from("C:/fake/out/out.txt") });
     // A written file's number is for `reveal` alone: reading it back is `missing`, not the file.
-    let actions = s.input("!read 2").unwrap();
+    let actions = s.input(&format!("!read {file}")).unwrap();
     assert!(!actions.iter().any(|a| matches!(a, Action::Read { .. })), "{actions:?}");
     assert_eq!(s.input("!reveal 1"), Err(Fault::Reveal(FileId(1))), "a dropped file is not the plug-in's to reveal");
     let (mut s, _) = Session::open(&Engine::new(), manifest::check(&all).unwrap(), echo_wasm(), small()).unwrap();
@@ -353,13 +356,21 @@ impl Module {
 
 /// The four exports around `handle`: `ft_api` answers `api`, `ft_alloc` answers 1024.
 fn plug_in(api: i32, handle: &[u8]) -> Module {
+    let mut api_code = vec![0x41];
+    leb_i32(api, &mut api_code);
+    plug_in_with_api(&api_code, handle)
+}
+
+/// `ft_api` spins for ever (`loop br 0 end unreachable`).
+const SPIN_API: &[u8] = &[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x00];
+
+/// The four exports, `ft_api`'s body being `api_code` (it must leave an i32).
+fn plug_in_with_api(api_code: &[u8], handle: &[u8]) -> Module {
     let mut m = Module::new();
     let t_i32 = m.ty(&[], &[0x7f]);
     let t_i32_i32 = m.ty(&[0x7f], &[0x7f]);
     let t_i32_i32_none = m.ty(&[0x7f, 0x7f], &[]);
-    let mut api_code = vec![0x41];
-    leb_i32(api, &mut api_code);
-    let f_api = m.func(t_i32, &api_code);
+    let f_api = m.func(t_i32, api_code);
     let f_alloc = m.func(t_i32_i32, &[0x41, 0x80, 0x08]);
     let f_handle = m.func(t_i32_i32_none, handle);
     m.export_memory("memory");
@@ -426,4 +437,43 @@ fn a_table_cannot_grow_past_its_limit() {
     m.table = Some(40_000_000);
     let bad = Session::open(&Engine::new(), manifest::check(&echo_manifest()).unwrap(), &m.bytes(), Limits::default()).err();
     assert!(matches!(bad, Some(Fault::Load(LoadError::Link(_)))), "{bad:?}");
+}
+
+// Cancelled while starting: `open` is one program call, `ft_api` and `Open` under one watch, and a stop or the time
+// running out in it is a trap like in any later call.
+
+#[test]
+fn a_plug_in_stopped_before_it_starts_is_cancelled_not_a_load_error() {
+    let stop = Stop::new();
+    stop.stop();
+    let bad = Session::open_with(&Engine::new(), manifest::check(&echo_manifest()).unwrap(), echo_wasm(), small(), stop).err();
+    assert_eq!(bad, Some(Fault::Trap(Trap::Cancelled)));
+}
+
+#[test]
+fn a_plug_in_stopped_while_its_ft_api_spins_is_cancelled() {
+    let m = plug_in_with_api(SPIN_API, &[]);
+    let stop = Stop::new();
+    let starting = stop.clone();
+    let opening = std::thread::spawn(move || {
+        Session::open_with(&Engine::new(), manifest::check(&echo_manifest()).unwrap(), &m.bytes(), Limits { fuel_per_slice: 100_000, ..small() }, starting).err()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!opening.is_finished(), "still in ft_api");
+    let t = std::time::Instant::now();
+    stop.stop();
+    assert_eq!(opening.join().unwrap(), Some(Fault::Trap(Trap::Cancelled)));
+    assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
+}
+
+#[test]
+fn a_spin_in_ft_api_or_in_open_runs_into_the_time_limit() {
+    let limits = Limits { fuel_per_slice: 100_000, time_per_message: std::time::Duration::from_millis(300), ..small() };
+    let in_api = plug_in_with_api(SPIN_API, &[]);
+    let bad = Session::open(&Engine::new(), manifest::check(&echo_manifest()).unwrap(), &in_api.bytes(), limits).err();
+    assert_eq!(bad, Some(Fault::Trap(Trap::Time)));
+    // `ft_handle` spinning on `Open` (`loop br 0 end`).
+    let in_open = plug_in(API as i32, &[0x03, 0x40, 0x0c, 0x00, 0x0b]);
+    let bad = Session::open(&Engine::new(), manifest::check(&echo_manifest()).unwrap(), &in_open.bytes(), limits).err();
+    assert_eq!(bad, Some(Fault::Trap(Trap::Time)));
 }

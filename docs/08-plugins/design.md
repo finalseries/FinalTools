@@ -268,7 +268,7 @@ program carries out and takes the program's answers back as messages, so all of 
 | `Session` | |
 | --- | --- |
 | `open(engine, plugin, wasm, limits)` | Checks the manifest again (`Fault::Manifest`), loads the module under it, checks the exports and `ft_api`, sends `Open`; the actions are the first tree |
-| `open_with(engine, plugin, wasm, limits, stop)` | The same under a `Stop` the program already holds, so the load and `Open` can be ended too |
+| `open_with(engine, plugin, wasm, limits, stop)` | The same under a `Stop` the program already holds, so `ft_api` and `Open` can be ended too (`Fault::Trap(Trap::Cancelled)`) |
 | `stop_handle()` | A clone of the session's `Stop`, for the interface thread |
 | `input(text)`, `event(event)` | What the person typed after the keyword; a component used |
 | `drop_files(zone, files)` | Files dropped on a drop zone of the last tree: the zone's `accept` and `multiple` are applied here, the files taken are numbered, the paths kept in the session, and the `dropped` event sent with the numbers |
@@ -305,9 +305,12 @@ summons it again.
 call into the module runs in slices of `fuel_per_slice` (wasmi's resumable calls: a slice that runs out pauses the
 call where it was). Between two slices the host checks the `Stop` and the message's time; if neither says stop, the
 call gets another slice and goes on, so the plug-in does nothing for it and long work is never cut off by fuel. The
-time is counted from the start of the program call (`open`, `input`, `file_read`...) and covers the session's own
-answers inside it; past `time_per_message` the call ends with `Trap::Time`, and after `stop()` with
-`Trap::Cancelled`, each at the end of the slice running then, and the session is stopped like after any trap. The
+time is counted from the start of the program call (`open`, `input`, `file_read`...) and covers every call into the
+module that program call makes: for `open`, `ft_api` and `Open` together; for the others, the session's own answers
+inside it. Past `time_per_message` the call ends with `Fault::Trap(Trap::Time)`, and after `stop()` with
+`Fault::Trap(Trap::Cancelled)`, each at the end of the slice running then (or before the first, if the `Stop` was
+already used), and the session is stopped like after any trap; `open` reports these the same way, never as a load
+error. The
 panel closing while its plug-in is busy is `stop()` and then dropping the session; the person cancelling a long piece
 of work is the same, and the plug-in is summoned again. In a release build a slice of the default 100,000,000 is a
 few hundredths of a second: a spin under a one-second limit ended 3 to 70 ms after it (2026-12-19), and a loop of a
@@ -321,7 +324,7 @@ without end:
 | `memory_bytes` | 512 MB | The module's linear memory; a growth past it traps |
 | `table_elements` | 10,000 | The module's function table; a `table.grow` past it traps (a table is not memory, and each element costs the host a pointer) |
 | `fuel_per_slice` | 100,000,000 | Not a bound but a rhythm: how much a call runs (about one unit per instruction) before the host looks at its `Stop` and its time, and gives it the next slice |
-| `time_per_message` | 120 s | One program call, the session's own answers included: past it `Trap::Time` |
+| `time_per_message` | 120 s | One program call: `open` (`ft_api` and `Open` together), or any other with the session's own answers in it; past it `Trap::Time` |
 | `frames_per_message` | 64 | Frames one `ft_handle` call may send |
 | `frame_bytes` | 4 B + 1 MiB + 256 MiB | One frame, either way |
 | `bytes_per_message` | 4 B + 1 MiB + 256 MiB | All frames of one `ft_handle` call together, checked on the length before a byte is copied out of the module; and all frames of one program call together, across the session's own answers |
@@ -353,8 +356,9 @@ table limit, the limit holding across calls, and a table declared past it refuse
 headers and addresses (device names, blocked extensions, blocked headers, the address forms of the review) are unit
 tests of `ft-plugin-core`. Long work has its own three: two million rounds of a hash in slices of a hundred
 thousand fuel units finishing, a spin ended by the time limit, and the echo plug-in spinning on a thread of its own
-while the test's main thread goes on, then ended by `Stop` from that thread. The echo plug-in's own logic and the
-guest glue have native tests too.
+while the test's main thread goes on, then ended by `Stop` from that thread; and starting has three: a `Stop` used
+before `open` and one used while a module's `ft_api` spins, both `Fault::Trap(Trap::Cancelled)`, and a spin in
+`ft_api` or in `Open` ended by the time limit. The echo plug-in's own logic and the guest glue have native tests too.
 
 **Measuring.** `cargo build --release -p ft-plugin-host --example measure`, then
 `scripts/plugin-memory.ps1 -Exe target/release/examples/measure.exe -MiB 16`: the script starts the example, which
