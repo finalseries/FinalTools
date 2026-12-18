@@ -944,6 +944,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-plugin-core"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ft-prefs-core"
 version = "0.0.0"
 dependencies = [
