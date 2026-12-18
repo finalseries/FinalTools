@@ -61,31 +61,7 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-struct Url {
-    secure: bool,
-    host: String,
-    port: u16,
-    path: String,
-}
-
-/// `http://host[:port][/path]` or `https://...`; the path keeps its query. Nothing else is accepted.
-fn parse(url: &str) -> Option<Url> {
-    let (secure, rest) = match url.strip_prefix("https://") {
-        Some(r) => (true, r),
-        None => (false, url.strip_prefix("http://")?),
-    };
-    let end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(end);
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()?),
-        None => (authority, if secure { 443 } else { 80 }),
-    };
-    if host.is_empty() || host.contains(['@', '/', '\\', ' ']) {
-        return None;
-    }
-    let path = if path.is_empty() { "/".to_string() } else if path.starts_with('?') { format!("/{path}") } else { path.to_string() };
-    Some(Url { secure, host: host.to_string(), port, path })
-}
+use ft_plugin_core::url::parse;
 
 fn loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.starts_with("127.")
@@ -122,7 +98,7 @@ fn send(url: &str, user_agent: &str) -> Result<(Handle, Handle, Handle, u32), Fe
         let session = Handle(session);
         WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS).map_err(|e| FetchError::Session(e.message()))?;
         let host = HSTRING::from(u.host.as_str());
-        let connect = WinHttpConnect(session.0, &host, u.port, 0);
+        let connect = WinHttpConnect(session.0, &host, u.port(), 0);
         if connect.is_null() {
             return Err(FetchError::Session(last_error()));
         }
@@ -226,18 +202,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_takes_the_two_schemes_with_host_port_and_path() {
-        let u = parse("https://github.com/finalseries/FinalTools/releases/latest/download/FinalTools-update.json").unwrap();
-        assert!(u.secure);
-        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("github.com", 443, "/finalseries/FinalTools/releases/latest/download/FinalTools-update.json"));
-        let u = parse("http://127.0.0.1:8080").unwrap();
-        assert!(!u.secure);
-        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("127.0.0.1", 8080, "/"));
-        assert_eq!(parse("http://localhost?x=1").unwrap().path, "/?x=1");
-        assert_eq!(parse("http://h/a?b=c").unwrap().path, "/a?b=c");
-        for bad in ["ftp://x/", "github.com/x", "https://", "https:///x", "http://user@host/", "http://host:port/", "http://ho st/"] {
-            assert!(parse(bad).is_none(), "{bad}");
-        }
+    fn loopback_is_localhost_or_127() {
         assert!(loopback("127.0.0.1") && loopback("LocalHost") && !loopback("github.com"));
     }
 

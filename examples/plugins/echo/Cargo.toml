@@ -1,0 +1,14 @@
+[package]
+name = "ft-plugin-echo"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The example plug-in: a drop zone and a list; each dropped file's name, size and bytes read. Built for wasm32-unknown-unknown and run by the host crate's tests."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ft-plugin-guest = { path = "../../../crates/ft-plugin-guest", version = "0.0.0" }
