@@ -39,7 +39,7 @@ features = [
 # The headless tests' private window station and desktop (plan 4.1, S9), and their clipboard writers.
 [dev-dependencies.windows]
 version = "0.101"
-features = ["Win32_Security", "Win32_System_StationsAndDesktops"]
+features = ["Win32_System_StationsAndDesktops"]
 
 # Two lints the workspace's raised `rust-version` switched on. This crate's code predates it and is left as it is.
 [lints.clippy]

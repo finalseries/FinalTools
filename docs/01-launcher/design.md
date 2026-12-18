@@ -51,6 +51,12 @@ matches (section 3, cost), and `817dee5` added one flag to the index there.
 Inputs: `specs/`, this repository, the crates in `Cargo.lock`, and reference documentation for the Windows API
 and for those crates.
 
+**GPUI (2026-12-18).** The input window is drawn by GPUI now (`crates/ft-ui/src/input_window.rs`, hosted by
+`crates/ft-launcher-win/src/app/gui.rs`); the Direct2D drawing, the edit control, the memory probe and the desktop
+tests that drove the old window are gone. Section 5's "Window and input", "Memory" and "Drawing" and section 6's
+"Desktop" are written as they stand now; `docs/07-gpui/design.md` has the architecture and the list of what is set
+aside. The rest of this document (the data, the matching, the session, the sources, the refresh) is unchanged.
+
 ## 1. Shape
 
 One Cargo workspace, three packages, four direct dependencies.
@@ -381,7 +387,7 @@ instead of panicking.
 
 | Thread | Owns | Talks by |
 | --- | --- | --- |
-| UI (STA) | window, input box, hotkey, render target, `Session` | window messages; search runs here |
+| UI (STA) | the message window, the GPUI windows and their hosts, hotkey, `Session` | window messages; GPUI's loop and the program's own loop take turns (`docs/07-gpui/design.md`); search runs here |
 | Indexer | `CatalogBuilder`, directory change watches, scan and retry times | waits on the watches and a wake event; makes no file-system call of its own; posts a new snapshot to the UI thread |
 | Scan workers (STA, one per running scan) | one source scan, including its known-folder lookup and the watch it creates | send the outcome to the indexer's mailbox; at most one per source; one that misses its deadline is left to finish and its source is not scanned again until it returns |
 | Check worker (one at a time) | the existence checks of user items | sends the results to the indexer's mailbox |
@@ -406,18 +412,20 @@ a failed launch, so the session retires it); on the writer, each file write (a p
 and tried again); on the log thread, each batch of lines; on the settings watch, each change; on the UI
 thread, each window message. A panic therefore costs that one action, not the thread or the process. Every profile keeps the default unwinding panic strategy.
 
-**Window and input.** One top-level popup with the tool-window and topmost styles, created hidden at start and
-reused, so it has no taskbar button and no Alt+Tab entry (REQ-09). The input box is the system edit control,
-so caret, selection, clipboard and every input method behave as in any edit box. Enter and Esc are taken
-from the message loop before translation; during input-method composition the system delivers them as the
-process key, so they reach the input method, not the launcher (REQ-54).
+**Window and input.** The input window is a GPUI window, made hidden at start and kept: borderless, rounded by
+DWM, topmost, a tool window (no taskbar button, no Alt+Tab entry, REQ-09); a summon shows it through its native
+handle and takes the foreground. The input field is `ft-ui`'s own (`text_field`): caret, selection, clipboard and
+input-method composition through GPUI's input handler; Enter during composition commits the composition and opens
+nothing (REQ-54). Each frame the window asks the host (`app/gui.rs`) for the scene, and what the person does comes
+back as events, queued and handled on the message window (`WM_UI`). The old popup with the system edit control and
+its Direct2D drawing is gone.
 
 **Memory.** The executable embeds a manifest (`src/finaltools.manifest`, linked in by `build.rs`) asking for the
 segment heap. The default heap keeps memory that the launcher has freed committed, so the hidden launcher's
 private bytes followed the most it had ever held; the segment heap gives freed memory back to the system.
-Nothing is released when the window hides and no timer runs for memory. Test builds carry a memory probe
-(`memprobe.rs`): on `WM_MEMPROBE` it writes where its private bytes are (each heap, thread stacks, other
-private allocations, charged image pages, threads and modules), for the measurement harness.
+Nothing is released when the window hides and no timer runs for memory. The memory probe of the phase 4
+measurements (`memprobe.rs`, `WM_MEMPROBE`) was removed with the measurement harness; the memory baseline of the
+GPUI build is not measured (set aside, `docs/07-gpui/design.md` section 6).
 
 **Start.** Open the data folder, then the single-instance check, then the window, then settings, user data,
 monitors and the hotkey; the known-folder lookups run later on the scan workers, so nothing slow sits before
@@ -445,16 +453,15 @@ the launched window to the front every time, and hide-first is kept (section 8).
 whose target is missing, is reported before the shell is called; the shell runs without its own error UI, and
 its failure becomes the launcher's notice (REQ-74); a declined elevation prompt is a cancel (REQ-75).
 
-**Drawing.** Direct2D with a software render target and DirectWrite, colour fonts on. Layout and hit testing
-come from one core function, so what is drawn and what is clickable agree. Single column. Width 640 DIP or
-the work-area width when smaller (WIN-06); height follows content up to the rows that fit. The render target
-is kept while hidden: releasing it gave back no measurable private memory (section 8). Font "Microsoft YaHei
-UI"; highlighted characters in bold and the mark colour. Colours follow the system: high contrast colours when
-high contrast is on, otherwise the app light or dark mode. Icons come from an icon thread through the shell
-item image factory; a row shows a placeholder until its icon arrives, and a missing icon stays a placeholder.
-The icon cache holds only keys of the current catalog and user items and is pruned when the catalog is
-replaced; an icon that failed is asked for again after a replacement. When resizing the render target fails,
-the target is dropped and made again.
+**Drawing.** GPUI, through `ft-ui::input_window`: the input row with the logo and the attached-content chip, then
+the rows, in the layout 01's session computes (single column, 640 DIP or the work-area width when smaller, WIN-06;
+the height follows the content up to the rows that fit). Each row records its frame when the scene is laid out, so
+a press names the row under it and what is drawn and what is clickable agree. Font "Microsoft YaHei UI";
+highlighted characters in bold and the mark colour; colours from 04's palette through `ft-ui::theme` (light, dark,
+high contrast, the accent). Icons come from an icon thread through the shell item image factory, as pixels the
+window turns into pictures; a row shows a placeholder until its icon arrives, and a missing icon stays a placeholder.
+The icon cache holds only keys of the current catalog and user items and is pruned when the catalog is replaced; an
+icon that failed is asked for again after a replacement.
 
 **Sources.** Start-menu folders of the current user and all users, recursively; the user and public desktop,
 top level only. Shortcut target, arguments and start directory through the shell link object, every getter's
@@ -535,37 +542,34 @@ as it is.
   `crates/ft-launcher-win/tests/failures.rs` drives the indexer through a fake scanner (hung scans, slow
   existence checks, bursts of changes, an unwatched source while shown) and the storage, log, icon cache,
   single-instance name, monitor fallback and launch mailbox through their failure paths.
-- **Desktop** (`tests/desktop.rs`, feature `desktop-tests`, run one at a time). The real binary with injected
-  input. Always a temporary data folder, injected source folders (`--start-menu-user` and the like, packaged
-  apps off unless the test needs them), the hotkey Ctrl+Alt+Shift+F9, and the foreground window and pointer put
-  back. The launcher under test writes its visible state (window rectangle, text, rows, highlight, menu,
-  notice) to a file the test names, and the test waits on that file; `src/bin/ft-probe.rs` stands in for the
-  text editor and for launched programs, recording its start directory and arguments. The probe that stands in for a text editor
-  has no input method attached; the launcher under test takes a test-only switch that detaches the input method
-  from its input box for the tests that type letters, and S-11 runs without it. The input method active on the
-  development machine turns injected letters into composition otherwise. The switch exists only under a cargo
-  feature that the release binary does not enable, and the phase 4 measurements are taken on a build without
-  it. Typing tests assert the final query.
-  Desktop tests touch only what they created. Before every injected key the foreground window, and before
-  every click or drag the window under the point, must belong to a process the test started (its launchers,
-  the editor probe, or a probe copy in one of its temporary folders); otherwise the test fails and injects
-  nothing more. Every process a test starts is killed by a guard on every way out. File manager windows are
-  listed through the shell before a test, and only new ones whose folder is the test's own folder, matched by
-  full path, are closed. Shown and hidden are read from the real window; the state file is used only for what
-  the window holds, and a state that cannot be read fails the test.
+- **Desktop** (`tests/desktop.rs`, feature `desktop-tests`, run one at a time, under the desktop lock). What is
+  left of the suite works no window of ours by hand, with one exception: a second start that cannot hand over, the
+  hotkey registered before the window can be found, a taken hotkey (S-09), the segment heap, 04's K-409, the hand
+  edit of `preferences.json` while running, 04's K-427 through `WM_TEST_BACKUP`, two checks of the notice capture
+  with no window, the brand icon, and the update, whose tests summon the GPUI input window by its hotkey, type the
+  pinyin of 设置 and press Enter before driving the management centre through its test commands. The real binary
+  runs on a temporary data folder with injected source folders (`--start-menu-user` and the like, packaged apps off),
+  the hotkey Ctrl+Alt+Shift+F9 and a state file it writes on request; `src/bin/ft-probe.rs` stands in for the text
+  editor on the desk. The tests that typed into, clicked and read the old Win32 input window went with it; beyond
+  the update tests' summon, no keyboard-and-mouse automation of the GPUI windows has been built (set aside). The input's
+  behaviour is covered by the core tests and by `ft-ui`'s headless tests on GPUI's `TestAppContext` (typing gives
+  results, the arrow keys, Enter opens the selected entry, Esc clears then hides, a press lands on the row drawn
+  under it), with 01's real session as the host.
+  Desktop tests touch only what they created. Before every injected key the foreground window must belong to a
+  process the test started (its launchers or the editor probe); otherwise the test fails and injects nothing more.
+  Every process a test starts is killed by a guard on every way out. Shown and hidden are read from the real window;
+  the state file is used only for what the window holds, and a state that cannot be read fails the test.
 
   **A person at the same desk.** The tests share the keyboard, the pointer and the foreground with whoever uses
   the machine, and a person's input cannot be told apart from the test's by the launcher. So the kit watches
   the desk from its own thread (a foreground-change hook and low-level keyboard and mouse hooks, which only
   observe) and keeps a timeline per test: every foreground change, every key and button event marked injected
   or physical, and its own steps. Before it injects anything it waits until nobody has used the keyboard or
-  mouse for 1.5 s and no key or button is held, for at most five minutes; a click is one input batch that moves
-  the pointer to the exact pixel and presses there, so a person's pointer move cannot come between the two
-  (`the_kits_clicks_land_on_the_exact_pixel` checks the pixel). Every failure message says whether a person's
-  input arrived during the test and carries the timeline. Which physical key was pressed is never recorded,
-  titles of windows the test does not drive are not printed, and the launcher's text is withheld from a
+  mouse for 1.5 s and no key or button is held, for at most five minutes. Every failure message says whether a
+  person's input arrived during the test and carries the timeline. Which physical key was pressed is never
+  recorded, titles of windows the test does not drive are not printed, and the launcher's text is withheld from a
   failure message when a person typed during the test. In test builds the launcher also logs what each hotkey
-  found, what showing and hiding achieved and where an activation went; the measured release build does not.
+  found, what showing and hiding achieved and where an activation went; the release build does not.
 - **Needs a person.** The consent prompt (O-06, O-07), unplugging a monitor (D-07), changing scale (D-09),
   moving the taskbar (D-10), installing a packaged app (U-03, which also needs developer mode). They are not
   automated; the phase report gives the steps for each, and their decision logic is covered by core tests.
@@ -607,7 +611,8 @@ Declared before any measurement. A change needs a measurement that forces it.
 ## 8. Spike results
 
 The spikes were throw-away programs; what they proved became the desktop tests and their helpers
-(`tests/desktop/kit.rs`, `src/bin/ft-probe.rs`), and the spike files are deleted.
+(`tests/desktop/kit.rs`, `src/bin/ft-probe.rs`; most of those tests went with the old window, see section 6), and
+the spike files are deleted.
 
 Machine: Intel Core i7-12700K (20 logical processors), 31.8 GB, NVIDIA GeForce RTX 5070 Ti and Intel UHD 770,
 Windows 11 Pro 10.0.26200, one monitor 2560 x 1440 at 150 % (work area 2560 x 1368), en-US display language,

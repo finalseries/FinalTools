@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Windows adapters for the launcher: window, input, rendering, sources, launching."
+description = "Windows adapters for the launcher: the message window and the hosts of the GPUI windows, hotkeys, tray, sources, launching."
 
 [dependencies]
 ft-actions-core = { path = "../ft-actions-core", version = "0.0.0" }
@@ -21,11 +21,11 @@ ft-update-win = { path = "../ft-update-win", version = "0.0.0" }
 ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
 
 [features]
-# Test-only switches: no input method on the input boxes, a state file for the desktop tests, and the memory
-# probe. The OLE bindings let the desktop tests read the file manager's selection; the memory and tool-help
-# bindings serve the probe; `ft-clip-win/diag` is the paste's diagnostic trace; `ft-actions-win/desktop-tests` records
-# addresses and network paths instead of handing them to a browser or Explorer. Release builds compile none of them.
-desktop-tests = ["windows/Win32_System_Ole", "windows/Win32_System_Memory", "windows/Win32_System_Diagnostics_ToolHelp", "ft-clip-win/diag", "ft-actions-win/desktop-tests"]
+# Test-only switches: no input method on the input boxes, a state file for the desktop tests, and the test
+# stand-ins (the recorder, the startup fake, the fixed system look). `ft-clip-win/diag` is the paste's diagnostic
+# trace; `ft-actions-win/desktop-tests` records addresses and network paths instead of handing them to a browser or
+# Explorer. Release builds compile none of them.
+desktop-tests = ["ft-clip-win/diag", "ft-actions-win/desktop-tests"]
 
 [dependencies.windows]
 version = "0.101"
@@ -33,18 +33,13 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
-    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_IO",
     "Win32_System_LibraryLoader",
-    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_System_Variant",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",

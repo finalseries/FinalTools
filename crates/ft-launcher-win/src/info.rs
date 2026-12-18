@@ -25,7 +25,7 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::render::FONT;
+use crate::tool::FONT;
 use crate::theme::Palette;
 use crate::tool::{after_hide, check, give_back, give_back_after, Lost, Started};
 use crate::util::{guarded, log};

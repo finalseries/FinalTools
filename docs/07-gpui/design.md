@@ -1,0 +1,132 @@
+# 07-gpui: the windows drawn by GPUI (2026-12-18)
+
+The owner's ruling of 2026-12-18 (#51): the whole interface is drawn by GPUI; the logic crates and the system
+services stay as they were. Three pull requests did it (#54 the input window, #53 the management centre and the
+default search list of #48, #52 the clipboard history window), and a fourth removed what only the old Win32 screens
+needed. This document says how the program is put together now and what the earlier documents under `docs/` still
+describe; where they describe the old screens, the old settings window or the old desktop test suite, this one
+supersedes them.
+
+## 1. Shape
+
+| Layer | Crates | Changed by the GPUI work |
+| --- | --- | --- |
+| Pure logic | `ft-launcher-core`, `ft-clip-core`, `ft-actions-core`, `ft-prefs-core`, `ft-common`, `ft-update-core` | No: the sessions decide, the windows only draw |
+| System services | `ft-launcher-win` (hotkeys, tray, single instance, the indexer and its watches, the message window, launching, storage, the settings links), `ft-clip-win` (the clipboard thread, the engine, the store), `ft-actions-win`, `ft-update-win`, `ft-win-common` | Only where a service was tied to a screen |
+| Screens | `ft-ui` | New: everything the person sees of the three windows |
+
+`ft-ui` depends on `gpui 0.3.0` and `gpui_platform_windows 0.3.0` (feature `d3d11`), both Apache-2.0 from
+crates.io. The `gpui_platform` selector and `gpui-component` are not used: they bring crates whose licences
+`deny.toml` does not allow, so the components are the crate's own.
+
+| Module of `ft-ui` | What |
+| --- | --- |
+| `theme` | 04's palette (light, dark, high contrast, the accent) as GPUI colours, installed into the app context and set again when the palette changes |
+| `text_field` | A single-line text field: caret, selection, the ordinary editing keys, cut, copy, paste, and input-method composition through GPUI's `InputHandler` (no undo; see section 5) |
+| `picture` | A picture from BGRA pixels (icons, thumbnails, the logo) |
+| `input_window` | The input window: the input row with the logo and the attached-content chip, the result rows, the confirm steps |
+| `history_window` | The clipboard history window: the search row with the filter chips, the list, the preview pane, the status line |
+| `centre` | The management centre: the rail of functions on the left, the pages under each, the avatar at the bottom that opens 关于 |
+| `native` | A window's native handle (`raw-window-handle`), for showing, hiding and moving through Win32 |
+
+A window makes no decision. Each frame it asks its host for a `Scene` (plain items: texts, rows, marks, what is
+selected) and hands what the person did back as an event. The hosts are in `ft-launcher-win`: `app/gui.rs` for the
+input window, `app/hgui.rs` for the history window, `centre/` for the management centre (one file per page,
+`centre/page.rs` the page list in the owner's order).
+
+## 2. How the message loop is shared
+
+GPUI owns the main thread's message loop on Windows. The experiments of the first pull request settled the
+arrangement; the later two kept it.
+
+- **One thread, two loops.** The hidden message window of `ft-launcher-win::app` stays on GPUI's main thread, and
+  GPUI's loop dispatches its messages: the hotkeys (`WM_HOTKEY`), the tray, the single-instance hand-over, the
+  WinEvent hook for full-screen detection, the indexer's and the threads' mailboxes, the settings watches, the
+  update's timer. No platform thread, no keyboard hook. GPUI handles key presses only inside its own loop, before
+  dispatch, so the two loops take turns: while a GPUI window has the keyboard focus GPUI's loop runs; otherwise GPUI
+  is asked for one message (`WM_OWN_LOOP`, `gui::ask_own_loop`, posted from a GPUI window's `WM_KILLFOCUS`) inside
+  which the program's own loop runs, with the pre-translation the remaining Win32 windows need (the tools, the
+  notice, the dialogs, hotkey recording on the 快捷键 page). A GPUI window that takes the focus ends the own loop.
+- **Nothing is touched from inside a GPUI callback.** What a window tells (a key, a click, a scroll, a focus change)
+  is queued and announced with a posted message to the message window (`WM_UI` for the input window, `WM_HISTORY_UI`
+  for the history window, the centre's own), and handled there, where the app state may be borrowed and the sessions
+  driven. The message numbers are `WM_APP + 27` and `+28` (input), `+29` on (the centre), `+33` on (the history).
+- **Show, hide, move, foreground through the native handle.** Each window is made once at start, hidden, and kept;
+  a summon is `ShowWindow` plus `SetForegroundWindow` on the handle `ft_ui::native` gives, placed where 01's and 02's
+  placement rules say. The input window and the history window are borderless, rounded by DWM, topmost, tool windows
+  (no taskbar button, no Alt+Tab entry), and hide on deactivation; `WM_NCCALCSIZE` is answered so GPUI leaves no
+  invisible frame. Closing the management centre hides it; a second 设置 brings the same window forward.
+- **Pointer events name rows, not coordinates.** A row records its frame when the scene is laid out; a press and a
+  release report which row they fell on, and a click is a press and a release on the same row.
+
+## 3. What stays Win32
+
+Not screens of ours in the sense of the ruling, so unchanged: the system dialogs (`dialogs.rs`: the alias prompt,
+the clear dialog, `TaskDialog`, the colour and file dialogs, the owner-drawn popup menus), the hotkey notice window,
+the tray icon and its menu, and the two small tools of 03: the colour picker's overlay (`picker.rs`) and window info
+(`info.rs`), with what they share in `tool.rs` (the font every remaining Win32 window draws with is there too). The
+manifest asks for Common Controls v6 (`TaskDialogIndirect`, which GPUI imports) and the segment heap.
+
+## 4. Removed in the clean-up (the fourth pull request)
+
+- The last of the Direct2D drawing (`render.rs`) and the memory probe of the old measurements (`memprobe.rs`, the
+  counting allocator, `WM_MEMPROBE`, `WM_RENDERER_RELEASE` and `RELEASE_NO_RENDERER`, which 04's K-431 used). The
+  old settings window (`settings/`) and the old windows' painting, child controls and hit-testing in `app.rs` went
+  with the three earlier pull requests.
+- The desktop tests that drove the old windows and the harness around them: in `tests/desktop.rs` the small tools
+  module and every test of the preferences and backup modules that summoned the old input window (what those two
+  modules check through files and a test command alone stays: the hand edit of `preferences.json` while running,
+  and K-427 through `WM_TEST_BACKUP`), `tests/perf.rs` (the phase 4 and 02 measurements), the probe's swatch, raw,
+  rich-edit, full-screen and rival modes, and about 1,600 lines of helpers in `tests/desktop/kit.rs`. The test-only
+  messages whose only callers were those tests (`WM_TEST_TRAY`, `_HOLD`, `_FRONT`, `_LOOK`, `_RECORD`, `_QUIET`,
+  `_PICK`) and the hooks behind them; `WM_TEST_BACKUP` and its hook stay for K-427.
+- `windows` features no longer named by any code: `Win32_Security`, `Win32_System_Com_StructuredStorage`,
+  `Win32_System_IO`, `Win32_System_ProcessStatus` and `Win32_System_Variant` of `ft-launcher-win`, the three the
+  probe needed under `desktop-tests` (`Win32_System_Ole`, `Win32_System_Memory`,
+  `Win32_System_Diagnostics_ToolHelp`), `Win32_Security` of `ft-clip-win`, `Win32_Foundation` of `ft-update-win`.
+  `ft-actions-win` keeps `Win32_Security`: its `CreateProcessW` needs it when the crate is built on its own, and
+  the workspace build had hidden that behind the root crate's features. The Direct2D, DirectWrite and the four
+  drawing features went with the earlier pull requests.
+
+## 5. Tests now
+
+- Every `*-core` crate's tests, unchanged.
+- `ft-ui`: headless tests on GPUI's `TestAppContext`: typing gives results, the arrow keys move, Enter asks the host
+  to open the selected entry, Esc clears and then hides (the host is 01's real session); a press lands on the row
+  drawn under it; the centre switches pages; the history window's keys and a DPI change.
+- `ft-launcher-win`: `tests/headless.rs`, `tests/failures.rs`, `tests/store.rs` and the unit tests (the centre's
+  hooks, the hosts' row arithmetic), none of which shows a window.
+- `tests/desktop.rs` (feature `desktop-tests`, one at a time, under the desktop lock): a second start that cannot
+  hand over, the hotkey registered before the window can be found, a taken hotkey, the segment heap, K-409 (a
+  command hotkey with the input window hidden), the hand edit of `preferences.json` while running, K-427 (a cut
+  backup and one with a bad engine refused through `WM_TEST_BACKUP`, nothing changed), two checks of the notice
+  capture with no window, the brand icon (`desktop/brand.rs`) and the update (`desktop/update.rs`, u01 to u06). None
+  of these works a window of ours by hand except the update tests: their `open_page` summons the GPUI input window by
+  its hotkey, types the pinyin of 设置, presses Enter, and then drives the management centre's controls through
+  `WM_TEST_FORM` and reads its state lines; the kit finds the input window as the shown `Zed::Window` with an empty
+  title. The kit still drives the desk through the editor probe (`ft-probe editor`), checks the foreground before
+  every injected key and keeps the timeline of a person's input.
+- The gate before a pull request: `cargo clippy --workspace --all-targets --all-features -- -D warnings` on stable
+  and on 1.100.0, the tests above, `cargo deny check`, `cargo build --release`, and a walk through the release
+  build by hand: summon, search, open an application, the clipboard history (summon, search, Esc), the tray menu,
+  every page of the management centre.
+
+## 6. Set aside (plan section 6, and what each pull request listed)
+
+Costly and not needed for daily use; none is a known breakage of the program.
+
+- Keyboard-and-mouse desktop automation of the new windows beyond what the update tests do (a summon, a typed
+  search, Enter), and with it the old desktop tests that are not rebuilt: the small tools, the tray through the icon,
+  the backup flows through the dialogs, the preferences' notices, K-412 (full screen hands the summon to the program)
+  and K-416 (the tray summons over a listed program).
+- The measurements: the memory baseline, PERF-01 to PERF-08, PERF-201 to PERF-208, and their harness.
+- Undo (Ctrl+Z) in the input field: the old edit control had it, `ft-ui::text_field` does not.
+- REQ-270: a row of the history shows the matched piece cut at the row's width; a match far into a short text can
+  fall behind the ellipsis (the old window had the same limit).
+- 外观's custom colour field: text pasted beyond the field's length is cut, and what is left is accepted if it is a
+  colour; the old window refused it (`EN_MAXTEXT`).
+- Multiple monitors and a DPI change between monitors: the code is written and covered by a headless test, not
+  walked on two real monitors (this machine has one).
+- The Japanese input method: this machine offers zh-CN pinyin and en-US; the walks used pinyin.
+- Animation and transitions, drag-and-drop ordering (move up and down are there), the plug-in store (a placeholder
+  page), accounts and avatars (the app icon stands in), macOS.

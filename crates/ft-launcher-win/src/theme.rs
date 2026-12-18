@@ -95,8 +95,8 @@ mod real {
 }
 
 /// The system's side of the palette (the mode, B7's high contrast and its colours), read here and nowhere else (R1):
-/// once per `refresh_palette`. A desktop-tests build reads the stand-in instead ([`set_test_system`]): a test never
-/// depends on, or changes, the machine's theme.
+/// once per `refresh_palette`. A desktop-tests build reads a fixed stand-in instead (light, no high
+/// contrast): a test never depends on, or changes, the machine's theme.
 pub fn system() -> ft_prefs_core::palette::System {
     #[cfg(not(feature = "desktop-tests"))]
     return real::read_system();
@@ -109,12 +109,6 @@ thread_local! {
     static TEST_SYSTEM: std::cell::Cell<ft_prefs_core::palette::System> = const {
         std::cell::Cell::new(ft_prefs_core::palette::System { dark: false, high_contrast: None })
     };
-}
-
-/// The desktop tests' stand-in for the system: light with no high contrast until a test command sets it.
-#[cfg(feature = "desktop-tests")]
-pub fn set_test_system(s: ft_prefs_core::palette::System) {
-    TEST_SYSTEM.with(|t| t.set(s));
 }
 
 impl From<ft_actions_core::tools::Rgb> for Rgb {

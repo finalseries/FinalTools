@@ -9,6 +9,11 @@ Section 11 lists what was not run and the steps left for the owner.
 Prototype ids are the plan's: S8 is the owner's lock, sleep and remote-desktop trial, and S9 is the private window
 station. Requirements are named by the ids `specs/02-clipboard.md` gives them.
 
+**Historical (2026-12-18).** S2 and section 10 measure the Direct2D drawing of the old history window. The window is
+drawn by GPUI now (`docs/07-gpui/design.md`); the render target, the factory replacement at hide and the
+`desktop-tests` renderer diagnostic no longer exist, and the hidden-memory numbers are not measured again. S1, S3 to
+S6 and S9 (the clipboard, the search, the paste, the private station) describe the services as they still are.
+
 The prototypes were written outside the repository, in `C:/dev/ft-spikes-02/`, and are not committed. They use only
 crates and versions in this repository's `Cargo.lock`; their lock file differs from the repository's only in the
 name of the root package. The S2 prototype is a patch to the launcher in a detached worktree of this branch, built

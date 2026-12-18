@@ -6,14 +6,21 @@ This document records the design of 04-preferences as it is built, PR by PR. Req
 startup entry and the 常规 page (section 5); PR 4 adds the theme mode, the accent, high contrast and the 外观 page
 (section 6); PR 5 adds the hotkey table, the recorder and the 快捷键 page (section 7).
 
-## 1. The settings window (PR 2)
+**GPUI (2026-12-18).** The settings window of section 1 is replaced by the management centre: a GPUI window
+(`crates/ft-ui/src/centre.rs`) with a rail of functions (指令, 剪贴板历史, 插件, 设置) and the pages under each, hosted
+by `crates/ft-launcher-win/src/centre/` (one file per page where this document says `settings/…`; `centre/page.rs`
+keeps the page order of section 13). What each page shows and does, the fields, the hub, the recorder, the tray, the
+theme, the backup and the diagnostics are as the sections below say; the window itself, its classic controls, its
+geometry and the desktop tests through it (including K-431 of section 4, whose `WM_RENDERER_RELEASE` is gone) are
+not. `docs/07-gpui/design.md` has the arrangement and what is set aside.
+
+## 1. The settings window (PR 2; replaced by the management centre, see above)
 
 | Part | Where | What |
 | --- | --- | --- |
-| The window | `ft-launcher-win/src/settings/mod.rs` | An unowned top-level window, class `FinalTools.Settings`, title `FinalTools 设置`, with a taskbar button (REQ-402). One at a time; closing destroys it. Created on the first run of 设置, never at start. |
+| The window | `ft-launcher-win/src/centre/mod.rs` (was `settings/mod.rs`) | Now: a GPUI window with a taskbar button (REQ-402), made once at start and hidden; closing hides it, 设置 shows the same one. Before: an unowned top-level window, class `FinalTools.Settings`, created on the first run of 设置 and destroyed at close. |
 | The pages | `settings/page.rs`, `settings/launcher.rs` | A list of pages beside the page shown. A page is an enum variant; PR 2 has one, 输入窗, which holds 01's settings (REQ-409). |
-| Geometry | `settings/layout.rs` | Pure: the window centred on the input window's monitor at a client area of 720 × 460 DIP, clipped to the work area less 12 DIP; two columns, or one when the page is narrower than two columns of 240 DIP. |
-| Controls | `settings/controls.rs` | Classic user32 controls: owner-drawn lists for the choices, one-line edits for the numbers, labels, and owner-drawn switches for on and off (section 3). |
+| Geometry, controls | `ft-ui/src/centre.rs` (were `settings/layout.rs`, `settings/controls.rs`) | Now: the rail, the page list and the page drawn by GPUI, `ft-ui`'s own lists, fields and switches. Before: a pure layout of 720 × 460 DIP in two columns, and classic user32 controls, owner-drawn lists and switches (section 3). |
 | Fields | `ft-prefs-core/src/fields.rs` | Pure: the number rule (section 2), one change over the values in effect, the store's own check, and the waiting changes. |
 | The action | `ft-actions-core/src/registry.rs` | 设置 is the eleventh named action: id `settings`, names 设置, 偏好设置, Settings, Preferences, and the owner's Traditional 設定, 偏好設定, 設置, 偏好設置. It is never switched off (SAFE-401): `actions.json` never holds it, and a session the program builds always offers it. |
 
@@ -1193,4 +1200,6 @@ overwritten.
 
 The owner's final order (2026-12-17), in `PageId::ALL`: 常规, 输入窗, 外观, 快捷键, 免打扰, 剪贴板历史, 动作, 指令, 数据,
 关于. The window opens on the first page it lists and lists a page only when the app installed its hooks
-(`pages_shown`), keeping this order; the test command for a page (`WM_TEST_SETTINGS` 6) takes its row in that list.
+(`pages_shown`), keeping this order; the test command for a page (`WM_TEST_SETTINGS` 6) takes its row in that list. In the management
+centre the same ten pages are reached through the rail (`centre/page.rs`): 指令 holds 指令 and 动作, 剪贴板历史 holds
+剪贴板历史, 设置 holds the other seven in this order (数据 second to last, 关于 last), and the avatar opens 关于.

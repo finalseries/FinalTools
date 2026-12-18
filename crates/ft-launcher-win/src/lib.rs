@@ -21,11 +21,7 @@ pub mod live;
 pub mod logo;
 pub mod paste_slot;
 pub mod picker;
-/// Test builds only: where the process's private bytes are, for the memory measurement.
-#[cfg(feature = "desktop-tests")]
-pub mod memprobe;
 pub mod monitors;
-pub mod render;
 pub mod sources;
 pub mod startup;
 pub mod storage;

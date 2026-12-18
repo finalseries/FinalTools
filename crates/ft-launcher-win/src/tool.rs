@@ -4,11 +4,15 @@
 use std::cell::Cell;
 
 use ft_actions_core::action::Failure;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, SetForegroundWindow};
 
 use crate::dialogs::counts_as_ours;
+
+/// The font of every text the Win32 windows that remain draw: the tools, the notice and the dialogs.
+pub const FONT: PCWSTR = w!("Microsoft YaHei UI");
 
 /// How a tool's start ended. Only [`Started::Up`] leaves a window open; the start completes nothing itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

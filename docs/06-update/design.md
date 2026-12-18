@@ -17,10 +17,10 @@ publishes. `specs/` is unchanged.
 | Piece | Where | Notes |
 |---|---|---|
 | Versions, manifest, record, texts, the policy | `crates/ft-update-core` | Pure Rust, `#![forbid(unsafe_code)]`, no I/O but the file formats. `policy::Updater` is the one state machine: fed seconds and answered with `Step`s. |
-| The one request, SHA-256, the signature, the installer start | `crates/ft-update-win` | WinHTTP (`Win32_Networking_WinHttp`) and CNG (`Win32_Security_Cryptography`), the two features decision 13 approved, plus `Win32_Foundation` as every Windows crate here. The only code of FinalTools that reaches a network. |
+| The one request, SHA-256, the signature, the installer start | `crates/ft-update-win` | WinHTTP (`Win32_Networking_WinHttp`) and CNG (`Win32_Security_Cryptography`), the two features decision 13 approved (`Win32_Foundation` was dropped on 2026-12-18: nothing in the crate named it). The only code of FinalTools that reaches a network. |
 | The clock, the threads, the steps, the exit, the start, the pages' hooks | `crates/ft-launcher-win/src/app/update.rs` | A timer a minute (`UPDATE_TIMER`) and one tick at start, `WM_UPDATE` from the worker threads, `update.json` in the data folder, `at_exit`, `session_ending`, `pending_at_start`. |
-| The switches | `crates/ft-launcher-win/src/settings/general.rs` | 自动检查更新, 退出时自动安装更新, a note on what a check does, a line for a refused click; through `UpdateHooks` of their own, so `GeneralNow` and the window's own tests are untouched. |
-| The status and buttons | `crates/ft-launcher-win/src/settings/more.rs` | The 关于 line "本程序不联网…" is now `text::ABOUT_NOTE`; under it the status line, 检查更新, 重新启动以更新 and 打开下载页面, each shown as the policy's `Status` says. |
+| The switches | `crates/ft-launcher-win/src/centre/general.rs` (the 常规 page of the management centre, GPUI since 2026-12-18) | 自动检查更新, 退出时自动安装更新, a note on what a check does, a line for a refused click; through `UpdateHooks` of their own, so `GeneralNow` and the window's own tests are untouched. |
+| The status and buttons | `crates/ft-launcher-win/src/centre/more.rs` (the 关于 page) | The 关于 line "本程序不联网…" is now `text::ABOUT_NOTE`; under it the status line, 检查更新, 重新启动以更新 and 打开下载页面, each shown as the policy's `Status` says. |
 | The version | `src/main.rs` → `Options.update.version` | The program's `CARGO_PKG_VERSION`. 关于 and the diagnostics used to read the library's own (`0.0.0`); they now read the handed-over one. |
 | The public key | `crates/ft-update-core/src/key.rs` | `PUBLIC_KEY` (64 bytes, X‖Y) and `PUBLIC_KEY_HEX`, the same key; a test checks they agree. |
 | The manifest | `releases/latest/download/FinalTools-update.json` | `{"v":1,"version","file","size","sha256","sig"}`; the signed line is `v1\n<version>\n<file>\n<size>\n<sha256>\n`. |
@@ -153,7 +153,9 @@ function (or the boolean expression) returns True, the entry is processed otherw
   an installed copy downloads in the background, starts nothing while running, records the silent start on the
   button, gives up after the install wait and records the `/NOSTART=1` start at 退出; a foreign signature, a wrong
   hash and no release each say so; without the file a test build reaches nothing, says so, and offers the real page;
-  a waiting installer is installed at the next start, at most twice, and not at an exit with the switch off.
+  a waiting installer is installed at the next start, at most twice, and not at an exit with the switch off. Since
+  the management centre (2026-12-18) the tests read the centre's state lines; they are kept but were not run again
+  in the GPUI clean-up (`docs/07-gpui/design.md`, section 6).
 - `tests/update_install.rs`: the `/DTEST` installer run with exactly `installer::args`, into a temporary folder,
   writes its log where the update looks for it; then a silent uninstall.
 - `src/gate.rs`'s scans still pass: no registry function, no Run key path, no new inclusion, the writer's module as

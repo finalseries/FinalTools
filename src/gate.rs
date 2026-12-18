@@ -478,7 +478,7 @@ mod tests {
         let feature = ["Win32_System_", "Registry"].concat();
         let feature_allowed = [manifest.clone(), root.join("crates/ft-launcher-win/Cargo.toml"), root.join("crates/ft-actions-win/Cargo.toml")];
         // Each inclusion as it stands today: the file (relative, `/` separators) and the literal it names.
-        let includes_allowed: [(&str, &str); 20] = [
+        let includes_allowed: [(&str, &str); 19] = [
             ("crates/ft-clip-core/tests/common/mod.rs", "../../../../specs/02-clipboard.md"),
             ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/02-clipboard.md"),
             ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/01-launcher.md"),
@@ -491,7 +491,6 @@ mod tests {
             ("crates/ft-clip-win/src/lib.rs", "diag_off.rs"),
             ("crates/ft-clip-win/tests/h_vectors.rs", "../../ft-clip-core/tests/common/mod.rs"),
             ("tests/desktop.rs", "desktop/kit.rs"),
-            ("tests/perf.rs", "desktop/kit.rs"),
             ("build.rs", "crates/ft-launcher-win/src/base64.rs"),
             ("crates/ft-launcher-win/src/logo.rs", "../../../assets/brand/in-app-logo-28.bgra.b64"),
             ("crates/ft-launcher-win/src/logo.rs", "../../../assets/brand/in-app-logo-35.bgra.b64"),

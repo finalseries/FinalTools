@@ -235,8 +235,16 @@ keeps the matcher as the only definition of a hit and bounds the work around it.
 
 ### 1.6 The history window
 
-One top-level window, two modes. The window, its edit control, its render target, the hotkey handling and the
-remembered "previous window" already exist in `ft-launcher-win::app`; the history is a second mode of that surface.
+**As built after GPUI (2026-12-18).** The history window is a GPUI window of its own (`crates/ft-ui/src/history_window.rs`,
+hosted by `crates/ft-launcher-win/src/app/hgui.rs`, the scene built by `history.rs`); the "one window, two modes"
+of this section became two windows that are never both shown (`surface.rs` still holds the rule and the origin).
+The rows of the table hold except the drawing ones: there is no edit control and no render target, the preview is
+scaled on the worker and drawn by GPUI, and nothing is replaced at hide (PERF-208's measurement is set aside).
+`docs/07-gpui/design.md` has the arrangement.
+
+One top-level window, two modes (the design before GPUI). The window, its edit control, its render target, the hotkey
+handling and the remembered "previous window" already exist in `ft-launcher-win::app`; the history is a second mode
+of that surface.
 
 | Topic | Design | Requirement |
 | --- | --- | --- |
@@ -407,7 +415,9 @@ give for making a write fail after the clipboard was emptied (the fault switch o
 **C** core unit test, no operating system (`crates/ft-clip-core/tests/vectors.rs`, tables parsed from the spec text
 with `include_str!`). **H** headless Windows (`crates/ft-clip-win/tests/`): the real clipboard through a test window,
 real files, the real engine and store, no application window. **D** desktop (`tests/desktop.rs`): the real binary,
-injected input, real editors and the file manager, the state file. **M** manual, steps in the report.
+injected input, real editors and the file manager, the state file. **M** manual, steps in the report. (2026-12-18: the
+D rows of the history were run against the old Win32 window and went with it; the GPUI window has `ft-ui`'s headless
+tests and no desktop automation, `docs/07-gpui/design.md` sections 5 and 6. C and H are unchanged.)
 
 **Rule: a vector is proven at the layer where its observable is real.** The history's contents and order after real
 copies, real files or a restart: H. Anything the window shows (rows, preview, dialog), focus, keys, the input method,
@@ -466,10 +476,9 @@ clipboard; the check is the operator's sequence number, unchanged across the run
 drive the real desktop, so they always save and restore.
 
 Test means added, all behind the `desktop-tests` feature: the state file gains mode, filter, rows, marks, highlight,
-preview descriptor, status line and readouts; the clock-offset file; `ft-probe` gains modes to copy text, a bitmap, a
-file list or any named format with given bytes, to hold the clipboard open for a time, to race a write against the
-program's close (S3), and a multi-line editor and a rich edit control; a fault switch that fails one
-`SetClipboardData` after `EmptyClipboard`, the method CP-17 asks the implementation notes to give (REQ-286).
+preview descriptor, status line and readouts; the clock-offset file; a fault switch that fails one
+`SetClipboardData` after `EmptyClipboard`, the method CP-17 asks the implementation notes to give (REQ-286). The
+probe's clipboard, rich-edit and racing modes served the D rows alone and were removed with them (2026-12-18).
 
 ### 4.2 Performance
 
