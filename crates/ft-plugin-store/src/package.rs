@@ -13,6 +13,9 @@ use crate::zip;
 
 /// The limits a package is read with (the store format's).
 pub const LIMITS: zip::Limits = zip::Limits { entries: 32, entry: 64 << 20, total: 96 << 20, ratio: 100 };
+/// The largest module a package may carry: the host's default `Limits::wasm_bytes` (`ft-plugin-host`), so a plug-in
+/// that installs also loads.
+pub const MAX_WASM: usize = 32 << 20;
 /// The first bytes of every WebAssembly module: `\0asm`.
 pub const WASM_MAGIC: &[u8; 4] = b"\0asm";
 
@@ -42,6 +45,8 @@ pub enum Refusal {
     NoEntry(String),
     /// The module does not begin as WebAssembly does.
     NotWasm(String),
+    /// The module is larger than [`MAX_WASM`]; the host would not load it.
+    WasmTooLarge(String),
     /// The icon the manifest names is not in the archive.
     NoIcon(String),
     /// The manifest and the index entry disagree on a field.
@@ -56,6 +61,7 @@ impl fmt::Display for Refusal {
             Refusal::Manifest(why) => write!(f, "{}: {why}", manifest::FILE),
             Refusal::NoEntry(n) => write!(f, "the module {n:?} is not in the package"),
             Refusal::NotWasm(n) => write!(f, "{n:?} is not a WebAssembly module"),
+            Refusal::WasmTooLarge(n) => write!(f, "the module {n:?} is larger than {} MiB, more than the host loads", MAX_WASM >> 20),
             Refusal::NoIcon(n) => write!(f, "the icon {n:?} is not in the package"),
             Refusal::Mismatch(field) => write!(f, "the package's {field} is not what the store listed"),
         }
@@ -75,6 +81,9 @@ pub fn read(bytes: &[u8]) -> Result<Package, Refusal> {
     let module = files.iter().find(|f| f.name == plugin.entry).ok_or_else(|| Refusal::NoEntry(plugin.entry.clone()))?;
     if !module.data.starts_with(WASM_MAGIC) {
         return Err(Refusal::NotWasm(plugin.entry.clone()));
+    }
+    if module.data.len() > MAX_WASM {
+        return Err(Refusal::WasmTooLarge(plugin.entry.clone()));
     }
     if let Some(icon) = &plugin.icon {
         if !files.iter().any(|f| &f.name == icon) {
@@ -194,6 +203,12 @@ pub(crate) mod tests {
         assert_eq!(read(&zip::write(&[("echo.wasm", WASM)], false)), Err(Refusal::NoManifest));
         assert_eq!(read(&zip::write(&[(manifest::FILE, text.as_bytes())], false)), Err(Refusal::NoEntry("echo.wasm".into())));
         assert_eq!(read(&zip::write(&[(manifest::FILE, text.as_bytes()), ("echo.wasm", b"MZ\0\0")], false)), Err(Refusal::NotWasm("echo.wasm".into())));
+        // A module the host would not load: refused at install, not found out at the first use.
+        let mut big = WASM.to_vec();
+        big.resize(MAX_WASM + 1, 0);
+        assert_eq!(read(&zip::write(&[(manifest::FILE, text.as_bytes()), ("echo.wasm", &big)], false)), Err(Refusal::WasmTooLarge("echo.wasm".into())));
+        big.truncate(MAX_WASM);
+        assert!(read(&zip::write(&[(manifest::FILE, text.as_bytes()), ("echo.wasm", &big)], false)).is_ok(), "exactly the limit");
         let with_icon = manifest::encode(&Manifest { icon: Some("icon.png".into()), ..manifest() });
         assert_eq!(read(&zip::write(&[(manifest::FILE, with_icon.as_bytes()), ("echo.wasm", WASM)], false)), Err(Refusal::NoIcon("icon.png".into())));
         assert!(matches!(read(&zip::write(&[(manifest::FILE, b"{}"), ("echo.wasm", WASM)], false)), Err(Refusal::Manifest(_))));
