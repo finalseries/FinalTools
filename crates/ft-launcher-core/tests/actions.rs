@@ -121,13 +121,22 @@ fn off(kinds: &[ContentKind]) -> ActionSettings {
     s
 }
 
-const SEARCHES: [&str; 3] = ["用必应搜索", "用Google搜索", "用百度搜索"];
+/// The default list with every engine switched on: Google, 必应, 百度. The default itself enables Google alone.
+fn all_on() -> ActionSettings {
+    let mut s = ActionSettings::default();
+    for e in &mut s.engines {
+        e.enabled = true;
+    }
+    s
+}
+
+const SEARCHES: [&str; 3] = ["用Google搜索", "用必应搜索", "用百度搜索"];
 
 /// REQ-301: entries, then the recognized actions, then one web search per enabled engine in list order; the first
 /// line is selected, and no header separates the sections (the operator's decision 7.4).
 #[test]
 fn three_sections_in_order() {
-    let mut h = H::new(ActionSettings::default(), &[r"D:\docs\readme.txt"]);
+    let mut h = H::new(all_on(), &[r"D:\docs\readme.txt"]);
     h.type_text("readme.txt");
     assert_eq!(h.picks(), ["readme.txt", "打开网址", SEARCHES[0], SEARCHES[1], SEARCHES[2]]);
     assert_eq!(h.sections(), [Section::Results, Section::Recognized, Section::WebSearch, Section::WebSearch, Section::WebSearch]);
@@ -167,7 +176,7 @@ fn k06_open_url_is_offered_and_runs_with_https() {
 /// K-07: numbers, versions and text with spaces are not addresses; each gets the three web searches.
 #[test]
 fn k07_numbers_versions_and_spaces_are_not_urls() {
-    let mut h = H::new(ActionSettings::default(), &[]);
+    let mut h = H::new(all_on(), &[]);
     for q in ["3.14", "v1.2", "hello world.com"] {
         h.type_text(q);
         assert_eq!(h.kinds(), [ContentKind::WebSearch; 3], "{q}");
@@ -178,7 +187,7 @@ fn k07_numbers_versions_and_spaces_are_not_urls() {
 /// K-08: a matching entry comes first, the open-URL action right after it.
 #[test]
 fn k08_a_matching_entry_comes_first() {
-    let mut h = H::new(ActionSettings::default(), &[r"D:\docs\readme.txt"]);
+    let mut h = H::new(all_on(), &[r"D:\docs\readme.txt"]);
     h.type_text("readme.txt");
     let v = h.s.view();
     assert!(matches!(v.pick(0), Some(Pick::Entry(r)) if &*r.entry.name.display == "readme.txt"));
@@ -191,7 +200,7 @@ fn k08_a_matching_entry_comes_first() {
 /// opens a window of its own); the ticket is not one a launch has.
 #[test]
 fn enter_and_click_run_the_action_after_hiding() {
-    let mut h = H::new(ActionSettings::default(), &[r"D:\docs\readme.txt"]);
+    let mut h = H::new(all_on(), &[r"D:\docs\readme.txt"]);
     h.type_text("readme.txt");
     let launch = h.key(Key::Enter);
     let launch_ticket = launch
@@ -214,7 +223,7 @@ fn enter_and_click_run_the_action_after_hiding() {
     assert_eq!(fx[0], Effect::Hide { restore_previous: false });
     let (_, action) = run_of(&fx);
     let ContentAction::WebSearch(s) = content(&action) else { panic!("{action:?}") };
-    assert_eq!(s.engine(), "Google");
+    assert_eq!(s.engine(), "必应");
 }
 
 /// REQ-307: a failure is a notice naming the action and why; nothing is recorded or saved, and the ticket is
@@ -267,7 +276,7 @@ fn an_unknown_ticket_does_nothing() {
 fn selection_wraps_across_entries_and_actions() {
     let items: Vec<String> = (0..10).map(|i| format!(r"D:\docs\item{i}.txt")).collect();
     let refs: Vec<&str> = items.iter().map(String::as_str).collect();
-    let mut h = H::new(ActionSettings::default(), &refs);
+    let mut h = H::new(all_on(), &refs);
     h.type_text("item");
     let n = h.s.view().pick_count();
     assert_eq!(n, 13);
@@ -290,18 +299,18 @@ fn selection_wraps_across_entries_and_actions() {
 /// Spec 2.8: new settings apply while the window shows, and the launcher never writes them.
 #[test]
 fn action_settings_apply_while_shown() {
-    let mut h = H::new(ActionSettings::default(), &[]);
+    let mut h = H::new(all_on(), &[]);
     h.type_text("abc");
-    let mut s = ActionSettings::default();
+    let mut s = all_on();
     s.engines[0].enabled = false;
     s.engines.swap(1, 2);
     let fx = h.ev(Event::ActionSettingsChanged(s.clone()));
     assert_eq!(fx, [Effect::Redraw]);
-    assert_eq!(h.picks(), ["用百度搜索", "用Google搜索"]);
+    assert_eq!(h.picks(), ["用百度搜索", "用必应搜索"]);
     assert_eq!(h.s.action_settings(), &s);
     s.engines.push(Engine::new("Example", "https://example.com/?q={q}", true).unwrap());
     h.ev(Event::ActionSettingsChanged(s));
-    assert_eq!(h.picks(), ["用百度搜索", "用Google搜索", "用Example搜索"]);
+    assert_eq!(h.picks(), ["用百度搜索", "用必应搜索", "用Example搜索"]);
     h.key(Key::Escape);
     h.key(Key::Escape);
     assert!(h.ev(Event::ActionSettingsChanged(off(&[ContentKind::WebSearch]))).is_empty(), "hidden: no redraw");

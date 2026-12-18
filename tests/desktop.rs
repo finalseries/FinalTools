@@ -45,18 +45,6 @@ fn user_with(items: &[(&std::path::Path, bool)]) -> UserData {
     u
 }
 
-fn record(setup: &Setup) -> Option<String> {
-    std::fs::read_to_string(&setup.record).ok()
-}
-
-fn close_targets() {
-    for h in windows_of("FtProbe", "ft-probe target") {
-        if driven(h) {
-            close(h);
-        }
-    }
-}
-
 /// A second start that cannot hand over says why and exits with a failure code.
 #[test]
 fn a_second_start_that_cannot_hand_over_fails_visibly() {
