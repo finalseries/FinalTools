@@ -425,13 +425,15 @@ fn build_about(f: &mut Form, host: HWND, about: &AboutNow) {
     f.label(host, ids::VERSION + 1, &format!("许可证：{}", about.licence), Role::Secondary, 1);
     f.label(host, ids::ABOUT_NOTE, ft_update_core::text::ABOUT_NOTE, Role::Secondary, 2);
     f.gap();
+    f.label(host, ids::NOTICES - 1, text::NOTICES, Role::Text, 1);
+    f.text(host, ids::NOTICES, about.notices, 9);
+    f.gap();
+    // PR B's update block goes below the notices box, so the box stays the page's first control in the Tab order
+    // and the visual order is the Tab order (the gate's K-431 Tabs from the page list onto it).
     f.label(host, ids::UPDATE_LINE, "", Role::Text, 2);
     f.button(host, ids::CHECK_UPDATE, ft_update_core::text::CHECK, 120, false);
     f.button(host, ids::INSTALL_UPDATE, ft_update_core::text::INSTALL, 120, true);
     f.button(host, ids::OPEN_RELEASE, ft_update_core::text::OPEN_PAGE, 140, true);
-    f.gap();
-    f.label(host, ids::NOTICES - 1, text::NOTICES, Role::Text, 1);
-    f.text(host, ids::NOTICES, about.notices, 9);
     f.gap();
     f.button(host, ids::COPY_DIAGNOSTICS, text::COPY_DIAGNOSTICS, 120, false);
     f.button(host, ids::OPEN_LOG, text::OPEN_LOG, 120, true);
