@@ -1,10 +1,16 @@
 //! The example plug-in. It shows a title, what was typed after the keyword, a drop zone that takes any file and a
 //! list with one row per dropped file: the name, the size the host reported, and once the file is read, how many
-//! bytes arrived. 清空 empties the list. It is what the host crate's tests load, and the model of a plug-in for the
-//! document.
+//! bytes arrived and their FNV-1a hash (a few instructions per byte, so the host crate's measurement has a number
+//! for the engines' speed). 清空 empties the list. It is what the host crate's tests load, and the model of a plug-in
+//! for the document.
+//!
+//! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests of the sandbox:
+//! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!trap` panics, `!flood` sends a hundred
+//! trees, `!bad` sends a tree the host refuses, `!dup <n>` reads file 1 twice under request `n`, `!http <url>`,
+//! `!write <name>` (five bytes) and `!picture` make those requests. What came back is shown where the typed text is.
 
-use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, Level, RequestId, ToPlugin};
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, RowButton, TextStyle, Tree};
+use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RequestId, ToPlugin, WriteOutcome};
+use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
 #[derive(Default)]
@@ -12,6 +18,10 @@ pub struct Echo {
     typed: String,
     files: Vec<Entry>,
     next_request: u32,
+    /// `!grow` keeps its memory here.
+    grown: Vec<Vec<u8>>,
+    /// Whether a `!picture` was sent, so the tree shows it.
+    picture: bool,
 }
 
 struct Entry {
@@ -20,20 +30,27 @@ struct Entry {
     size: u64,
     /// The request its read went out under, until the answer came.
     request: Option<RequestId>,
-    /// How many bytes the host handed over, or what went wrong.
-    read: Option<Result<usize, String>>,
+    /// How many bytes the host handed over and their FNV-1a hash, or what went wrong.
+    read: Option<Result<(usize, u64), String>>,
 }
 
 impl Plugin for Echo {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         match message {
             ToPlugin::Open { .. } => {}
-            ToPlugin::Input { text } => self.typed = text,
+            ToPlugin::Input { text } => {
+                if let Some(command) = text.strip_prefix('!') {
+                    if !self.command(command, host) {
+                        return;
+                    }
+                } else {
+                    self.typed = text;
+                }
+            }
             ToPlugin::Event { event } => match event {
                 Event::Dropped { files, .. } => {
                     for f in files {
-                        let request = RequestId(self.next_request);
-                        self.next_request = self.next_request.wrapping_add(1);
+                        let request = self.request();
                         host.send(&FromPlugin::Read { request, file: f.file }, &[]);
                         self.files.push(Entry { file: f.file, name: f.name, size: f.size, request: Some(request), read: None });
                     }
@@ -48,7 +65,7 @@ impl Plugin for Echo {
                 if let Some(entry) = self.files.iter_mut().find(|e| e.request == Some(request)) {
                     entry.request = None;
                     entry.read = Some(match outcome {
-                        FileOutcome::Data { size } if size == payload.len() as u64 => Ok(payload.len()),
+                        FileOutcome::Data { size } if size == payload.len() as u64 => Ok((payload.len(), fnv1a(payload))),
                         FileOutcome::Data { size } => Err(format!("说有 {size} 字节，收到 {}", payload.len())),
                         FileOutcome::Refused => Err("没有读取权限".into()),
                         FileOutcome::Missing => Err("文件不见了".into()),
@@ -60,7 +77,18 @@ impl Plugin for Echo {
                     }
                 }
             }
-            ToPlugin::Written { .. } | ToPlugin::Http { .. } => {}
+            ToPlugin::Written { request, outcome } => {
+                self.typed = match outcome {
+                    WriteOutcome::Written { name } => format!("written #{}: {name}", request.0),
+                    other => format!("written #{}: {other:?}", request.0),
+                };
+            }
+            ToPlugin::Http { request, outcome } => {
+                self.typed = match outcome {
+                    HttpOutcome::Response { status, .. } => format!("http #{}: {status}, {} bytes", request.0, payload.len()),
+                    other => format!("http #{}: {other:?}", request.0),
+                };
+            }
             ToPlugin::Close => {
                 host.close();
                 return;
@@ -71,6 +99,56 @@ impl Plugin for Echo {
 }
 
 impl Echo {
+    /// A test command; false when nothing more is to be sent.
+    fn command(&mut self, command: &str, host: &mut Host) -> bool {
+        let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
+        match verb {
+            "grow" => {
+                let mib: usize = arg.parse().unwrap_or(1);
+                self.grown.push(vec![1u8; mib << 20]);
+                self.typed = format!("grown to {} MiB", self.grown.iter().map(Vec::len).sum::<usize>() >> 20);
+            }
+            "spin" => loop {
+                std::hint::black_box(());
+            },
+            "trap" => panic!("asked to trap"),
+            "flood" => {
+                for _ in 0..100 {
+                    host.ui(self.tree());
+                }
+            }
+            "bad" => {
+                host.ui(Tree { root: Node { id: String::new(), kind: Kind::Divider } });
+                return false;
+            }
+            "dup" => {
+                let request = RequestId(arg.parse().unwrap_or(0));
+                host.send(&FromPlugin::Read { request, file: FileId(1) }, &[]);
+                host.send(&FromPlugin::Read { request, file: FileId(1) }, &[]);
+            }
+            "http" => {
+                let request = self.request();
+                host.send(&FromPlugin::Http { request, method: Method::Get, url: arg.to_string(), headers: vec![] }, &[]);
+            }
+            "write" => {
+                let request = self.request();
+                host.send(&FromPlugin::Write { request, name: arg.to_string(), beside: self.files.first().map(|e| e.file) }, b"hello");
+            }
+            "picture" => {
+                host.send(&FromPlugin::Picture { picture: PictureId(1) }, &[1, 2, 3]);
+                self.picture = true;
+            }
+            _ => self.typed = format!("unknown command {verb:?}"),
+        }
+        true
+    }
+
+    fn request(&mut self) -> RequestId {
+        let request = RequestId(self.next_request);
+        self.next_request = self.next_request.wrapping_add(1);
+        request
+    }
+
     fn tree(&self) -> Tree {
         let mut children = vec![
             Node { id: "title".into(), kind: Kind::Text { text: "Echo".into(), style: TextStyle::Title } },
@@ -87,7 +165,7 @@ impl Echo {
                     title: e.name.clone(),
                     subtitle: match &e.read {
                         None => "正在读取…".into(),
-                        Some(Ok(n)) => format!("读到 {n} 字节"),
+                        Some(Ok((n, hash))) => format!("读到 {n} 字节，FNV {hash:016x}"),
                         Some(Err(why)) => why.clone(),
                     },
                     right: size_text(e.size),
@@ -97,8 +175,16 @@ impl Echo {
             children.push(Node { id: "files".into(), kind: Kind::List { rows } });
             children.push(Node { id: "clear".into(), kind: Kind::Button { label: "清空".into(), enabled: true } });
         }
+        if self.picture {
+            children.push(Node { id: "picture".into(), kind: Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "sent".into() } });
+        }
         Tree { root: Node { id: "root".into(), kind: Kind::Column { children } } }
     }
+}
+
+/// FNV-1a over the bytes, 64-bit.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 /// `1.2 MB`, `340 KB`, `12 B`.
@@ -150,7 +236,7 @@ mod tests {
         deliver(&mut echo, ToPlugin::File { request: RequestId(0), outcome: FileOutcome::Data { size: 1200 } }, &[7u8; 1200]);
         let out = sent();
         let Kind::List { rows } = &ui(&out).find("files").unwrap().kind else { panic!() };
-        assert_eq!(rows[0].subtitle, "读到 1200 字节");
+        assert_eq!(rows[0].subtitle, format!("读到 1200 字节，FNV {:016x}", fnv1a(&[7u8; 1200])));
         deliver(&mut echo, ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Refused }, &[]);
         let out = sent();
         assert_eq!(out[0].0, FromPlugin::Notify { text: "b.txt：读取失败".into(), level: Level::Warning });
@@ -172,5 +258,32 @@ mod tests {
         let out = sent();
         assert_eq!(ui(&out).find("typed").unwrap().kind, Kind::Text { text: "你好".into(), style: TextStyle::Hint });
         assert_eq!(size_text(12), "12 B");
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn test_commands_send_what_they_say() {
+        let mut echo = Echo::default();
+        deliver(&mut echo, ToPlugin::Input { text: "!http https://a.b/c".into() }, &[]);
+        let out = sent();
+        assert_eq!(out[0].0, FromPlugin::Http { request: RequestId(0), method: Method::Get, url: "https://a.b/c".into(), headers: vec![] });
+        deliver(&mut echo, ToPlugin::Http { request: RequestId(0), outcome: HttpOutcome::Refused }, &[]);
+        let out = sent();
+        assert_eq!(ui(&out).find("typed").unwrap().kind, Kind::Text { text: "http #0: Refused".into(), style: TextStyle::Hint });
+        deliver(&mut echo, ToPlugin::Input { text: "!write out.txt".into() }, &[]);
+        let out = sent();
+        assert_eq!(out[0], (FromPlugin::Write { request: RequestId(1), name: "out.txt".into(), beside: None }, b"hello".to_vec()));
+        deliver(&mut echo, ToPlugin::Input { text: "!picture".into() }, &[]);
+        let out = sent();
+        assert_eq!(out[0], (FromPlugin::Picture { picture: PictureId(1) }, vec![1, 2, 3]));
+        assert!(ui(&out).find("picture").is_some());
+        deliver(&mut echo, ToPlugin::Input { text: "!bad".into() }, &[]);
+        let out = sent();
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0].0, FromPlugin::Ui { tree } if tree.check().is_err()));
+        deliver(&mut echo, ToPlugin::Input { text: "!grow 1".into() }, &[]);
+        let out = sent();
+        assert_eq!(ui(&out).find("typed").unwrap().kind, Kind::Text { text: "grown to 1 MiB".into(), style: TextStyle::Hint });
     }
 }

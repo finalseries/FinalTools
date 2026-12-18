@@ -4,9 +4,9 @@ The owner's ruling of 2026-12-18, recorded outside the repository: a plug-in has
 in the input window, shown as a panel under the input row), drawn by FinalTools with fixed GPUI components from the
 plug-in's description; a plug-in is Rust compiled to WebAssembly and run in a sandbox, touching only the files the
 person hands it and the domains it declares, with its memory measured; the store is a public GitHub repository whose
-index the owner signs. This document covers the first pull request: the model crate `ft-plugin-core` (this
-skeleton), and the host crate, the sandbox, the example plug-in and the memory measurement that follow in the same
-pull request. Drawing and the input window (PR 2), the store and the management centre's page (PR 3) and the first
+index the owner signs. This document covers the first pull request: the model crate `ft-plugin-core`, the ABI and the plug-in side
+`ft-plugin-guest`, the host crate `ft-plugin-host` with the engine's choice and the sandbox, the example plug-in and
+the memory measurement. Drawing and the input window (PR 2), the store and the management centre's page (PR 3) and the first
 official plug-in (PR 4) are later documents' matter.
 
 ## 1. Shape
@@ -15,7 +15,7 @@ official plug-in (PR 4) are later documents' matter.
 | --- | --- | --- |
 | Pure logic | `ft-plugin-core`: `plugin.json`, the messages, the interface tree, the frame | This pull request |
 | Plug-in side | `ft-plugin-guest`: the module's exports and import around a `Plugin` trait; `examples/plugins/echo`, the example plug-in | This pull request |
-| Engine | `ft-plugin-host`: the WebAssembly engine, the sandbox, the limits, the host functions | This pull request |
+| Engine | `ft-plugin-host`: `wasmi`, the sandbox, the limits, the session that turns messages into actions | This pull request |
 | Screens | `ft-ui`: drawing a tree as a panel, events back | PR 2 |
 | Services | `ft-launcher-win`: the keyword in the session, file and HTTP requests through the system, the store | PR 2 and 3 |
 
@@ -170,16 +170,112 @@ as `examples/plugins/echo` does. The echo plug-in is built with
 which the host crate's tests run themselves (section 6), so no `.wasm` is checked in. The target is installed with
 `rustup target add wasm32-unknown-unknown` on each toolchain the gate uses.
 
-## 6. Still to come in this pull request
+## 6. The engine
 
-- **The engine.** `wasmtime` against `wasmi`, both tried on the example plug-in: the release binary's growth, the
-  resident memory added by loading it and handling one message, the first load's time. The choice and the numbers go
-  here and in the pull request's description; the owner's concern is memory. Licences within `deny.toml` as it
-  stands, from crates.io.
-- **The sandbox.** Host functions for exactly the protocol above: the plug-in gets a frame, returns frames; files
-  only by id and only with `files: read`, writes only to the host's chosen place with `files: write`, HTTP only to
-  the listed hosts through the system HTTP the update module already uses. A memory limit (512 MB to start, settable),
-  a fuel or time limit per message, a trap or a fault stops that plug-in alone, and closing the panel drops the
-  instance and gives its memory back.
-- **The memory measurement**: a release build at rest, with the echo panel open, after it closed; private bytes and
-  working set.
+The plan named two candidates, `wasmi` (an interpreter) and `wasmtime` (a compiler, Cranelift, machine code at
+load). Both were put behind the same `Sandbox` trait in `ft-plugin-host`, each as a cargo feature, and the same
+example (`examples/measure.rs`, driven by `scripts/plugin-memory.ps1`) ran over both in a release build on
+2026-12-19: the engine made, the echo plug-in loaded and opened, a 16 MiB file handed over and hashed by the plug-in
+(FNV-1a, a few instructions a byte), the session dropped, the engine dropped. Private bytes and working set are the
+process's, read from outside at each stop; the baseline is the same example built with no engine. Both passed
+`cargo deny` under `deny.toml` as it stands, from crates.io. The numbers are the median of three runs; the runs
+agreed within a few hundred KB.
+
+| | No engine | `wasmi` 2.0.6 | `wasmtime` 51.0.2 (`runtime`, `cranelift`, `std`) |
+| --- | --- | --- | --- |
+| Crates brought in | | 11 | about 100 |
+| Release example, size | 250 KB | 1,862 KB (+1.6 MB) | 12,934 KB (+12.7 MB) |
+| Private bytes at start | 1.0 MB | 1.0 MB | 1.0 MB |
+| Engine made, echo loaded and opened: private / working set | | 4.4 / 8.4 MB | 6.3 to 8.1 / 12.6 to 21.6 MB |
+| The same with a 16 MiB file inside the plug-in | | 19.9 / 24.9 MB | 22.8 to 24.6 / 29.0 to 38.0 MB |
+| Session dropped, engine kept | | 2.3 / 7.3 MB | 3.2 to 4.2 / 11.4 to 20.1 MB |
+| Engine dropped | | 2.1 / 6.2 MB | 3.2 / 11.2 to 20.1 MB |
+| First load and open (compile, instantiate, `Open`) | | 5 ms | 240 ms |
+| Hashing 16 MiB inside the plug-in | | 52 to 64 ms | 21 to 22 ms |
+| Hashing 64 MiB | | 216 to 264 ms | 87 ms |
+
+**`wasmi` is the engine.** On the three measures the plan asked for it wins each: a tenth of the size, about 2 MB
+less private memory with a plug-in open and 1 MB less at rest, and a load fifty times faster, which matters for a
+panel that is summoned by a keyword and dropped when it closes. What it gives up is speed inside the plug-in, two
+and a half times slower than machine code on a tight loop; for the plug-ins planned (a panel that lists, converts,
+hashes, talks to a service, and the first official one that compresses images) the work is a fraction of a second
+either way, and the fuel limit is per message and settable if a plug-in turns out to need more. Should a plug-in
+ever need Cranelift's speed, the trait is where it would go back in; the measurement says not now.
+
+The file's bytes are in the plug-in's memory once: the program's buffer is moved into the frame, the frame is written
+into the module's memory, and both host copies are dropped before the call returns, which is why the 16 MiB file
+adds 15.5 MB and not 32 or 48. Dropping the session gives the module's memory back at once (phase 3), on both
+engines; what stays above the start is the allocator's retention, not the engine's.
+
+The debug build of `wasmi` needs its `auto-dispatch` feature: optimised, the interpreter dispatches by tail calls;
+unoptimised, LLVM does not make them sibling calls and the interpreter would recurse once per instruction and
+overflow a test thread's stack, so the feature switches debug builds to a loop. The host crate's tests run in debug.
+
+## 7. The host: `ft-plugin-host`
+
+The engine is behind a small trait (`engine::Sandbox`: `api`, `handle` a frame and give back the frames sent,
+`memory_bytes`); for the measurement above each candidate was a module of the same shape behind a cargo feature, and
+only `wasmi`'s is kept. Around it, `Session` is the sandbox's policy and the
+message loop, with no file, network or screen call of its own: it turns the plug-in's messages into `Action`s the
+program carries out and takes the program's answers back as messages, so all of it is tested in memory.
+
+| `Session` | |
+| --- | --- |
+| `open(engine, plugin, wasm, limits)` | Loads the module under the manifest, checks the exports and `ft_api`, sends `Open`; the actions are the first tree |
+| `input(text)`, `event(event)` | What the person typed after the keyword; a component used |
+| `drop_files(zone, files)` | Files dropped on a drop zone of the last tree: the zone's `accept` and `multiple` are applied here, the files taken are numbered, the paths kept in the session, and the `dropped` event sent with the numbers |
+| `file_read`, `written`, `http` | The program's answers, by request number; an answer to a request that is not open is ignored; a payload over the limit becomes `too_large` |
+| `close()` | `Close` to the plug-in; the session is closed whatever it answers, and the program drops it, which drops the instance and its memory |
+| `tree()`, `picture(id)`, `file(id)`, `memory_bytes()` | What the drawing side needs |
+
+| `Action` | The program |
+| --- | --- |
+| `Ui(tree)` | Draws it |
+| `Read { request, file, path }` | Reads the file and answers `file_read` |
+| `Write { request, name, bytes, beside }` | Writes where the person agreed and answers `written` |
+| `Http { request, method, url, headers, body }` | Sends it through the system HTTP the update module uses and answers `http`; the address already passed the manifest's `net` |
+| `Picture(id)` | Decodes the bytes `picture(id)` holds and shows them where the tree says |
+| `Notify { text, level }` | Shows the line |
+| `Close` | Closes the panel and drops the session |
+
+Inside the loop, a `read` without `files: read`, a `write` without `files: write` and an `http` to a host the
+manifest does not list are answered `refused` by the session itself, in the same call, before the actions are
+returned; a `read` of an unknown number is `missing`. A fault (`Fault`: a trap, a frame that cannot be read, a
+message that fails its check, a request number still open used again, more than 64 pictures) stops the session: the
+call returns the fault, every later call returns `Stopped`, and the program drops the session and the panel. No
+plug-in is restarted on its own; the person summons it again.
+
+**Limits** (`Limits`, settable by the program): memory 512 MB (a growth past it traps), fuel 4,000,000,000 per
+`ft_handle` call (about one unit per instruction: the `!spin` test runs out of 5,000,000 in about a second in the debug interpreter),
+64 frames per call, and a frame of at most the JSON limit and the payload limit of `wire`, which also bounds what
+the program hands the plug-in. The engine's memory limiter is wasmi's `StoreLimits` on the one memory, one table,
+one instance a module may have; fuel is set again before every call, so a message gets the whole allowance.
+
+**Tests.** `ft-plugin-host`'s `tests/echo.rs` builds the echo plug-in for `wasm32-unknown-unknown` (into
+`target/plugins`, its own target directory, so the test's own cargo lock is not in the way) and runs it on every
+engine compiled in: the panel opens, typed text is echoed, two dropped files are asked to be read and shown with
+their sizes, a read answered with bytes shows the count and the hash, a `missing` answer gives a notice, a row
+button removes a row and 清空 empties the list, `Close` closes; the drop zone's filter and an unknown zone; the
+refusals (no `files: read`, no `files: write`, a host not listed) answered by the session and the same requests
+granted under a manifest that allows them, with the write's `beside` path; a picture kept; a trap, a bad tree, a
+flood of frames, a repeated request each stopping the plug-in; a spin stopped by fuel and a growth stopped by the
+memory limit, both followed by `Stopped`; a module that is not WebAssembly and the empty module refused at load;
+a 4 MiB file handed over whole and `too_large` when the frame limit is lower. The echo plug-in's own logic and the
+guest glue have native tests too.
+
+**Measuring.** `cargo build --release -p ft-plugin-host --example measure`, then
+`scripts\plugin-memory.ps1 -Exe target
+elease\examples\measure.exe -Engine wasmi -MiB 16`: the script starts the
+example, which stops between phases, and reads its private bytes and working set at each; the engine's name is the
+feature's, and `--no-default-features` builds the example without an engine for the program size's baseline.
+
+## 8. Set aside
+
+- Drawing the tree and the panel under the input row, the keyword in the session, the file dialogs, the HTTP and
+  file actions on Windows: PR 2.
+- The store, installation into the data folder, the installed page, changing a plug-in's keywords: PR 3.
+- A plug-in's settings of its own (an API key for a cloud service): the first official plug-in's pull request says
+  how; the manifest has no field for it yet.
+- A plug-in kept loaded between summons, or running in the background: the ruling is one instance per panel, dropped
+  when the panel closes.
+- The component model and WASI: not needed by the ABI; a plug-in links no system interface.
