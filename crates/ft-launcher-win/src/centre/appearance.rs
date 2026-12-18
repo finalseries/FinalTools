@@ -13,6 +13,9 @@ use crate::theme::Rgb;
 pub const ID_THEME: Id = 141;
 pub const ID_ACCENT: Id = 143;
 pub const ID_CUSTOM: Id = 145;
+/// The length of 自定义颜色 in UTF-16 units: `#RRGGBB`, the form REQ-413 names. An insertion that would take the
+/// field past it is refused whole, as the old edit control's limit did (S6), not cut to fit.
+pub const CUSTOM_UNITS: u32 = 7;
 pub const ID_PICK: Id = 146;
 
 /// What the page shows: the two settings as the preferences hold them, the shade the theme mode gives on this
@@ -325,6 +328,8 @@ pub enum AppearanceSaid {
     Edit(AppearanceEdit),
     /// The field's text changed.
     Typed,
+    /// The field refused an insertion past its length (S6, as `EN_MAXTEXT`).
+    Cut,
     /// The field lost the focus: typed text, and only typed text, is committed (R12, as PR 2's `left()`).
     Left,
     /// Enter in the field.
@@ -373,6 +378,7 @@ pub fn said(event: &Event, now: &AppearanceNow) -> AppearanceSaid {
             STATE.with(|s| s.borrow_mut().custom.typed(text.clone()));
             AppearanceSaid::Typed
         }
+        Event::Cut(ID_CUSTOM) => AppearanceSaid::Cut,
         Event::Blur(ID_CUSTOM) => AppearanceSaid::Left,
         Event::Enter(ID_CUSTOM) => AppearanceSaid::Commit,
         Event::Escape(ID_CUSTOM) => AppearanceSaid::Revert,
@@ -419,7 +425,7 @@ pub fn items(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rg
     out.push(Item::Choice { id: ID_ACCENT, label: text::ACCENT.to_string(), options: accents, selected: Some(accent_row(now.accent)) });
     STATE.with(|s| {
         let s = s.borrow();
-        out.push(s.custom.item(ID_CUSTOM, text::CUSTOM));
+        out.push(s.custom.limited(ID_CUSTOM, text::CUSTOM, CUSTOM_UNITS));
         out.push(kit::buttons([kit::button(ID_PICK, text::PICK)]));
         out.push(kit::warn(&s.reason));
     });
@@ -437,6 +443,23 @@ mod tests {
 
     const BLUE: Accent = Accent::Preset(Preset::Blue);
     const GREEN: Accent = Accent::Preset(Preset::Green);
+
+    /// S6 on the GPUI window: the field is seven units long (`#RRGGBB`), and the window's word that it refused an
+    /// insertion is the cut that marks the edit.
+    #[test]
+    fn the_colour_field_has_a_length_and_its_cut_is_told() {
+        let shown = now(ThemeMode::System, BLUE, Shade::Light, false);
+        let mut page = Vec::new();
+        items(&shown, None, &mut page);
+        let field = page.iter().find_map(|i| match i {
+            Item::Field { id: ID_CUSTOM, limit, .. } => Some(*limit),
+            _ => None,
+        });
+        assert_eq!(field, Some(Some(CUSTOM_UNITS)));
+        assert_eq!(CUSTOM_UNITS as usize, "#RRGGBB".encode_utf16().count());
+        assert_eq!(said(&Event::Cut(ID_CUSTOM), &shown), AppearanceSaid::Cut);
+        assert_eq!(said(&Event::Cut(ID_PICK), &shown), AppearanceSaid::Nothing, "another field's cut is not this one's");
+    }
 
     /// R13: a change of the system's shade or of high contrast alone leaves the stored values: retry.
     #[test]

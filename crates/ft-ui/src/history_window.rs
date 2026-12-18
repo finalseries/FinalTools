@@ -17,8 +17,8 @@ use ft_clip_core::session::{Key, Mods};
 use gpui::{
     canvas, div, img, list, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight,
     Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseUpEvent,
-    Pixels, RenderImage, SharedString, StyledText, Subscription, Window, WindowBounds, WindowControlArea, WindowHandle, WindowKind,
-    WindowOptions,
+    Pixels, RenderImage, SharedString, StyledText, Subscription, TextRun, Window, WindowBounds, WindowControlArea, WindowHandle,
+    WindowKind, WindowOptions,
 };
 use image::{Frame, RgbaImage};
 
@@ -361,14 +361,91 @@ fn mark_ranges(text: &str, marks: &[u32]) -> Vec<Range<usize>> {
     ranges
 }
 
-/// A one-line text with its marked characters bold and in `mark`. Every line break and tab shows as a space
-/// (REQ-260); each takes one character, so the marks stay where they are.
+/// The text as a row shows it: every line break and tab as a space (REQ-260); each takes one character, so the
+/// marks stay where they are.
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if matches!(c, '\r' | '\n' | '\t' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect()
+}
+
+/// A one-line text with its marked characters bold and in `mark`.
 fn marked_text(m: &Marked, mark: Hsla) -> StyledText {
     let style = HighlightStyle { color: Some(mark), font_weight: Some(FontWeight::BOLD), ..Default::default() };
-    let one_line: String =
-        m.text.chars().map(|c| if matches!(c, '\r' | '\n' | '\t' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
-    let ranges = mark_ranges(&one_line, &m.marks);
-    StyledText::new(SharedString::from(one_line)).with_highlights(ranges.into_iter().map(|r| (r, style)))
+    let shown = one_line(&m.text);
+    let ranges = mark_ranges(&shown, &m.marks);
+    StyledText::new(SharedString::from(shown)).with_highlights(ranges.into_iter().map(|r| (r, style)))
+}
+
+/// The ellipsis mark a row is cut with, at either end.
+const ELLIPSIS: &str = "…";
+/// How much of a row's width the text before a far match may take once the row is moved to the match (REQ-270):
+/// the match then stands in the first third, with what leads up to it before it.
+const LEAD_SHARE: f32 = 1.0 / 3.0;
+
+/// Where each character of `text` (a one-line text) begins, and where the last ends, in logical units when the
+/// row draws it: `marks` are drawn bold, as the row draws them.
+fn boundaries(window: &Window, text: &str, marks: &[u32]) -> Vec<f32> {
+    let (plain, bold) = (gpui::font(UI_FONT), gpui::Font { weight: FontWeight::BOLD, ..gpui::font(UI_FONT) });
+    let run = |len: usize, font: &gpui::Font| TextRun { len, font: font.clone(), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+    let mut runs = Vec::new();
+    let mut at = 0;
+    for range in mark_ranges(text, marks) {
+        if range.start > at {
+            runs.push(run(range.start - at, &plain));
+        }
+        runs.push(run(range.end - range.start, &bold));
+        at = range.end;
+    }
+    if text.len() > at {
+        runs.push(run(text.len() - at, &plain));
+    }
+    let line = window.text_system().shape_line(SharedString::from(text.to_string()), px(NAME_FONT), &runs, None);
+    text.char_indices().map(|(i, _)| i).chain([text.len()]).map(|i| f32::from(line.x_for_index(i))).collect()
+}
+
+/// REQ-270: the character a row of `width` units starts showing from, so that the first matched character is seen
+/// and not lost behind the row's closing ellipsis. `x` are the character boundaries ([`boundaries`]), `first` the
+/// first marked character and `run_end` one past the last of the marked run it begins, `ellipsis` the width of
+/// the mark that stands for what is cut. 0 leaves the row as it is: the text fits, or the match is in view already,
+/// or it begins the text.
+fn fragment_start(x: &[f32], first: usize, run_end: usize, width: f32, ellipsis: f32) -> usize {
+    let Some(&total) = x.last() else { return 0 };
+    let run_end = run_end.clamp(first, x.len() - 1);
+    if first == 0 || first >= x.len() - 1 || total <= width || x[run_end] <= width - ellipsis {
+        return 0;
+    }
+    // As much of what leads up to the match as the lead share holds, the opening ellipsis included.
+    let lead = width * LEAD_SHARE;
+    let mut start = (0..=first).find(|&s| x[first] - x[s] + ellipsis <= lead).unwrap_or(first);
+    // Then, when the matched run itself would still be cut, less of the lead, down to none.
+    while start < first && x[run_end] - x[start] + ellipsis > width - ellipsis {
+        start += 1;
+    }
+    start
+}
+
+/// `m` shown from its character `start`, an ellipsis mark in place of what is cut; marks before `start` go.
+fn fitted(m: &Marked, start: usize) -> Marked {
+    if start == 0 {
+        return m.clone();
+    }
+    let text: String = ELLIPSIS.chars().chain(m.text.chars().skip(start)).collect();
+    let marks = m.marks.iter().filter_map(|&i| (i as usize).checked_sub(start).map(|i| i as u32 + 1)).collect();
+    Marked { text, marks }
+}
+
+/// A row's text as a row `width` units wide shows it (REQ-260, REQ-270): as it is when it fits or has no match in
+/// it, else moved to its first match when that would otherwise be lost behind the closing ellipsis.
+fn fitted_for(window: &Window, m: &Marked, width: f32) -> Marked {
+    let Some(&first) = m.marks.iter().min() else { return m.clone() };
+    let text = one_line(&m.text);
+    let first = first as usize;
+    let mut run_end = first + 1;
+    while m.marks.contains(&(run_end as u32)) {
+        run_end += 1;
+    }
+    let x = boundaries(window, &text, &m.marks);
+    let ellipsis = boundaries(window, ELLIPSIS, &[]).last().copied().unwrap_or(0.0);
+    fitted(m, fragment_start(&x, first, run_end, width, ellipsis))
 }
 
 /// One paragraph of the preview's text as it is drawn: its tabs as spaces, so indentation stays (REQ-263).
@@ -380,7 +457,8 @@ fn shown_piece(piece: &str) -> SharedString {
     }
 }
 
-fn row(r: &Row, t: &Theme) -> AnyElement {
+/// One row of the list, its text fitted to `text_width` logical units (REQ-270).
+fn row(r: &Row, t: &Theme, window: &Window, text_width: f32) -> AnyElement {
     let (fg, mark, sec): (Hsla, Hsla, Hsla) = if r.selected {
         (t.selected_text.into(), t.selected_text.into(), t.selected_text.into())
     } else {
@@ -419,7 +497,7 @@ fn row(r: &Row, t: &Theme) -> AnyElement {
                 .min_w_0()
                 .h_full()
                 .overflow_hidden()
-                .child(div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).truncate().child(marked_text(&r.text, mark)))
+                .child(div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).truncate().child(marked_text(&fitted_for(window, &r.text, text_width), mark)))
                 .child(small().child(SharedString::from(detail))),
         )
         .into_any_element()
@@ -595,7 +673,7 @@ impl Render for HistoryWindow {
             .overflow_hidden()
             // The rule between the list and the pane is the list's: the pane keeps the width the host sized its picture by.
             .map(|d| if scene.preview.is_some() { d.w(px(LIST_DIP as f32)).border_r_1().border_color(t.border) } else { d.w_full() })
-            .children(scene.rows.iter().map(|r| row(r, &t)))
+            .children(scene.rows.iter().map(|r| row(r, &t, window, f32::from(list_width) - ROW_TEXT_LEFT - MARGIN)))
             .children(scene.empty.as_ref().map(|text| {
                 div()
                     .w_full()
@@ -811,6 +889,52 @@ mod tests {
         assert_eq!(mark_ranges("a b", &[0, 2]), vec![0..1, 2..3]);
         assert_eq!(mark_ranges("…剪贴板", &[1, 2]), vec![3..9]);
         assert_eq!(mark_ranges("abc", &[7]), Vec::<Range<usize>>::new());
+        assert_eq!(one_line("a\r\nb\tc\u{2028}d"), "a  b c d");
+    }
+
+    /// REQ-270 on a row of 100 units whose characters are 10 wide and whose ellipsis is 10: a match that would be
+    /// cut moves the row to it, with up to a third of the row leading up to it; a match in view, a text that fits,
+    /// or a match at the very start leave the row as it is; a long matched run gives up its lead.
+    #[test]
+    fn req_270_a_far_match_moves_the_row_to_itself() {
+        let x: Vec<f32> = (0..=30).map(|i| i as f32 * 10.0).collect();
+        // 30 characters, 300 wide; the match is characters 20 to 22.
+        assert_eq!(fragment_start(&x, 20, 23, 100.0, 10.0), 18, "18 characters cut: the ellipsis and two characters lead");
+        assert_eq!(fragment_start(&x, 8, 9, 100.0, 10.0), 0, "the match ends at 90, before the closing ellipsis");
+        assert_eq!(fragment_start(&x, 9, 10, 100.0, 10.0), 7, "the match would end under the closing ellipsis");
+        assert_eq!(fragment_start(&x, 0, 3, 100.0, 10.0), 0, "a match at the start cannot be brought nearer");
+        assert_eq!(fragment_start(&x[..=8], 5, 6, 100.0, 10.0), 0, "the whole text fits");
+        assert_eq!(fragment_start(&x, 20, 31, 100.0, 10.0), 20, "a run to the end: no lead, the run itself is cut");
+        assert_eq!(fragment_start(&x, 29, 30, 100.0, 10.0), 27, "the last character");
+        assert_eq!(fragment_start(&[0.0], 0, 1, 100.0, 10.0), 0, "no text");
+        let m = Marked { text: "abcdefghijklmnopqrstuvwxyz0123".into(), marks: vec![20, 21, 22, 3] };
+        assert_eq!(fitted(&m, 18), Marked { text: "…stuvwxyz0123".into(), marks: vec![3, 4, 5] }, "a mark before the cut goes; the rest move with the text");
+        assert_eq!(fitted(&m, 0), m);
+    }
+
+    /// REQ-270 with the window's own measuring: a row whose match lies far into a long text is moved so that the
+    /// match is inside the row's width, the opening ellipsis before it; a match near the start is left alone.
+    #[gpui::test]
+    fn req_270_the_row_drawn_shows_its_far_match(cx: &mut gpui::TestAppContext) {
+        let (_host, window) = opened(&[7], cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let width = LIST_DIP as f32 - ROW_TEXT_LEFT - MARGIN;
+        let text: String = (0..120).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let far = Marked { text: text.clone(), marks: vec![90, 91, 92] };
+        let (shown, x) = cx.update(|window, _| {
+            let shown = fitted_for(window, &far, width);
+            let x = boundaries(window, &shown.text, &shown.marks);
+            (shown, x)
+        });
+        assert!(shown.text.starts_with(ELLIPSIS), "{}", shown.text);
+        assert_eq!(shown.marks.len(), 3);
+        let first = shown.marks[0] as usize;
+        assert_eq!(shown.text.chars().nth(first), text.chars().nth(90), "the mark is on the same character");
+        assert!(x[first] < width * LEAD_SHARE, "the match stands in the first third: {} of {width}", x[first]);
+        assert!(x[first + 3] < width, "the whole run is in view: {} of {width}", x[first + 3]);
+
+        let near = Marked { text, marks: vec![2, 3] };
+        assert_eq!(cx.update(|window, _| fitted_for(window, &near, width)), near, "a match in view is left where it is");
     }
 
     #[test]
