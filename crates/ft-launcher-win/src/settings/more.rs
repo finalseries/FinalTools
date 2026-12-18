@@ -426,7 +426,10 @@ fn build_about(f: &mut Form, host: HWND, about: &AboutNow) {
     f.label(host, ids::ABOUT_NOTE, ft_update_core::text::ABOUT_NOTE, Role::Secondary, 2);
     f.gap();
     f.label(host, ids::NOTICES - 1, text::NOTICES, Role::Text, 1);
-    f.text(host, ids::NOTICES, about.notices, 9);
+    // Five rows (nine before PR B): with the update block below, the page down to the first line of the message
+    // under 复制诊断信息 and 打开日志文件 fits the window's size at open (layout::CLIENT_DIP) without scrolling; the box
+    // scrolls its own text.
+    f.text(host, ids::NOTICES, about.notices, 5);
     f.gap();
     // PR B's update block goes below the notices box, so the box stays the page's first control in the Tab order
     // and the visual order is the Tab order (the gate's K-431 Tabs from the page list onto it).
