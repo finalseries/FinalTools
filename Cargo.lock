@@ -980,6 +980,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-plugin-store"
+version = "0.0.0"
+dependencies = [
+ "ft-plugin-core",
+ "ft-update-core",
+ "miniz_oxide 0.8.9",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ft-prefs-core"
 version = "0.0.0"
 dependencies = [

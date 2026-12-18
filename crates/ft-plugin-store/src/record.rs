@@ -1,0 +1,177 @@
+//! `plugins.json` in the data folder: the store switch (允许连接插件商店, on by default) and each installed plug-in's
+//! settings (enabled, the keywords the person chose over the manifest's). Its own file, outside `preferences.json`
+//! and outside the backup, in the same outer shape as the other settings files (`{ "v": 1, "data": { ... } }`), as
+//! `update.json` is. A file that cannot be read gives the defaults; the app logs it. Taking a plug-in out removes
+//! its settings with its folder.
+
+use std::collections::BTreeMap;
+
+use ft_plugin_core::manifest::{is_keyword, MAX_KEYWORDS};
+use serde::{Deserialize, Serialize};
+
+pub const FILE: &str = "plugins.json";
+pub const FORMAT: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// The keywords the person chose on the installed page; `None` means the manifest's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<Vec<String>>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { enabled: true, keywords: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    #[serde(default = "yes")]
+    pub store_allowed: bool,
+    #[serde(default)]
+    pub plugins: BTreeMap<String, Settings>,
+}
+
+impl Default for Record {
+    fn default() -> Record {
+        Record { store_allowed: true, plugins: BTreeMap::new() }
+    }
+}
+
+impl Record {
+    pub fn settings(&self, id: &str) -> Settings {
+        self.plugins.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn enabled(&self, id: &str) -> bool {
+        self.settings(id).enabled
+    }
+
+    pub fn set_enabled(&mut self, id: &str, on: bool) {
+        self.plugins.entry(id.to_string()).or_default().enabled = on;
+    }
+
+    /// The person's keywords for `id`, checked; `None` puts the manifest's back.
+    pub fn set_keywords(&mut self, id: &str, keywords: Option<Vec<String>>) -> Result<(), KeywordsRefusal> {
+        if let Some(k) = &keywords {
+            check_keywords(k)?;
+        }
+        self.plugins.entry(id.to_string()).or_default().keywords = keywords;
+        Ok(())
+    }
+
+    /// The plug-in's settings go with it.
+    pub fn forget(&mut self, id: &str) {
+        self.plugins.remove(id);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeywordsRefusal {
+    /// None, more than eight, or a repeat.
+    Count,
+    /// One is longer than 32 characters or holds white space or a control character.
+    Word,
+}
+
+pub fn check_keywords(k: &[String]) -> Result<(), KeywordsRefusal> {
+    if k.is_empty() || k.len() > MAX_KEYWORDS || k.iter().enumerate().any(|(i, w)| k[..i].contains(w)) {
+        return Err(KeywordsRefusal::Count);
+    }
+    if k.iter().any(|w| !is_keyword(w)) {
+        return Err(KeywordsRefusal::Word);
+    }
+    Ok(())
+}
+
+/// The keywords as typed in one field: split on white space and commas (ASCII and full-width), empties dropped.
+pub fn parse_keywords(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || c == ',' || c == '，' || c == '、' || c == ';' || c == '；').filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// The keywords as the field shows them.
+pub fn join_keywords(k: &[String]) -> String {
+    k.join(" ")
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    v: u32,
+    data: Record,
+}
+
+pub fn encode(r: &Record) -> String {
+    serde_json::to_string_pretty(&File { v: FORMAT, data: r.clone() }).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    Json(String),
+    Format(u32),
+}
+
+pub fn decode(text: &str) -> Result<Record, DecodeError> {
+    let f: File = serde_json::from_str(text).map_err(|e| DecodeError::Json(e.to_string()))?;
+    if f.v != FORMAT {
+        return Err(DecodeError::Format(f.v));
+    }
+    Ok(f.data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_defaults_are_the_switch_on_and_no_plug_ins() {
+        let r = Record::default();
+        assert!(r.store_allowed && r.plugins.is_empty());
+        assert!(r.enabled("echo"), "a plug-in with no record is enabled");
+        assert_eq!(r.settings("echo"), Settings::default());
+        assert_eq!(decode(r#"{"v":1,"data":{}}"#), Ok(Record::default()));
+        assert_eq!(decode(r#"{"v":1,"data":{"plugins":{"echo":{}}}}"#).unwrap().settings("echo"), Settings::default());
+    }
+
+    #[test]
+    fn the_file_round_trips_and_a_bad_one_says_why() {
+        let mut r = Record { store_allowed: false, ..Record::default() };
+        r.set_enabled("echo", false);
+        r.set_keywords("echo", Some(vec!["e".into(), "回声".into()])).unwrap();
+        r.set_enabled("unit", true);
+        let text = encode(&r);
+        assert!(text.starts_with("{\n  \"v\": 1,"), "{text}");
+        assert_eq!(decode(&text), Ok(r.clone()));
+        assert!(matches!(decode("nope"), Err(DecodeError::Json(_))));
+        assert_eq!(decode(r#"{"v":2,"data":{}}"#), Err(DecodeError::Format(2)));
+        r.forget("echo");
+        assert!(!r.plugins.contains_key("echo") && r.plugins.contains_key("unit"));
+    }
+
+    #[test]
+    fn keywords_are_checked_as_the_manifest_checks_them() {
+        let mut r = Record::default();
+        assert_eq!(r.set_keywords("e", Some(vec![])), Err(KeywordsRefusal::Count));
+        assert_eq!(r.set_keywords("e", Some((0..=MAX_KEYWORDS).map(|i| i.to_string()).collect())), Err(KeywordsRefusal::Count));
+        assert_eq!(r.set_keywords("e", Some(vec!["a".into(), "a".into()])), Err(KeywordsRefusal::Count));
+        assert_eq!(r.set_keywords("e", Some(vec!["a b".into()])), Err(KeywordsRefusal::Word));
+        assert_eq!(r.set_keywords("e", Some(vec!["k".repeat(33)])), Err(KeywordsRefusal::Word));
+        assert_eq!(r.set_keywords("e", Some(vec!["tr".into(), "翻译".into()])), Ok(()));
+        assert_eq!(r.settings("e").keywords.as_deref(), Some(&["tr".to_string(), "翻译".to_string()][..]));
+        assert_eq!(r.set_keywords("e", None), Ok(()));
+        assert_eq!(r.settings("e").keywords, None);
+    }
+
+    #[test]
+    fn typed_keywords_split_on_spaces_and_commas_of_either_width() {
+        assert_eq!(parse_keywords("tr  翻译,fy，yi、x;y；z\n"), ["tr", "翻译", "fy", "yi", "x", "y", "z"]);
+        assert_eq!(parse_keywords("   "), Vec::<String>::new());
+        assert_eq!(join_keywords(&["a".into(), "b".into()]), "a b");
+    }
+}
