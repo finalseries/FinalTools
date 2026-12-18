@@ -13,8 +13,12 @@ use ft_launcher_win::app::update_win::crypto::{self, KeyPair};
 use ft_launcher_win::app::{STORE_TEST_FILE, WM_TEST_FORM, WM_TEST_SETTINGS};
 use ft_launcher_win::centre::general::ID_STORE;
 use ft_launcher_win::centre::plugins::ids;
-use ft_launcher_win::windows::Win32::Foundation::{LPARAM, WPARAM};
-use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use ft_launcher_win::windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use ft_launcher_win::windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+};
+use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
 
 use crate::desktop::update::{click, close_settings, open_page, query, says, show_page, Answer, Server};
 use crate::kit::*;
@@ -131,6 +135,83 @@ fn choose(l: &Launcher, id: u32, row: usize) {
     unsafe { PostMessageW(Some(l.hwnd), WM_TEST_FORM, WPARAM(wp), LPARAM(0)) }.expect("the post");
 }
 
+/// The walk's pictures: with `FT_WALK_CAPTURES` naming a folder (outside the repository), the centre window's area
+/// of the screen is saved there as `<n>-<name>.png` after a short settle; without it nothing is captured. The window
+/// is this test's own and in front (the desk was checked clear before the run).
+fn capture(l: &Launcher, name: &str) {
+    let Ok(folder) = std::env::var("FT_WALK_CAPTURES") else { return };
+    let Some(h) = windows_of_process(ft_launcher_win::centre::CLASS, l.pid()).into_iter().find(|h| is_shown(*h)) else { return };
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let Some((w, h_px, bgra)) = grab(h) else { return };
+    let n = std::fs::read_dir(&folder).map(|d| d.count()).unwrap_or(0) + 1;
+    let _ = std::fs::create_dir_all(&folder);
+    let _ = std::fs::write(std::path::Path::new(&folder).join(format!("{n:02}-{name}.png")), png(w, h_px, &bgra));
+}
+
+/// The screen's pixels under window `h`'s rectangle, top row first, BGRA.
+fn grab(h: HWND) -> Option<(u32, u32, Vec<u8>)> {
+    let mut r = RECT::default();
+    // SAFETY: plain queries and GDI objects made and released here, on a window of this test's own process.
+    unsafe {
+        GetWindowRect(h, &mut r).ok()?;
+        let (w, ht) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, ht);
+        let old = SelectObject(mem, bmp.into());
+        let ok = BitBlt(mem, 0, 0, w, ht, Some(screen), r.left, r.top, SRCCOPY).is_ok();
+        let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -ht, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+        let mut px = vec![0u8; (w * ht * 4) as usize];
+        let rows = GetDIBits(mem, bmp, 0, ht as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        (ok && rows == ht).then_some((w as u32, ht as u32, px))
+    }
+}
+
+/// A PNG of BGRA pixels: RGB, 8 bits, the image data in stored (uncompressed) deflate blocks.
+fn png(w: u32, h: u32, bgra: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((w * h * 3 + h) as usize);
+    for row in bgra.chunks(w as usize * 4) {
+        raw.push(0);
+        for p in row.chunks(4) {
+            raw.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (i, b) in blocks.iter().enumerate() {
+        z.push(u8::from(i + 1 == blocks.len()));
+        z.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(b.len() as u16)).to_le_bytes());
+        z.extend_from_slice(b);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + u32::from(x)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&zip::crc32(&body).to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    out
+}
+
 fn read_record(setup: &Setup) -> Option<record::Record> {
     record::decode(&std::fs::read_to_string(setup.data.join(record::FILE)).ok()?).ok()
 }
@@ -169,6 +250,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     let m = query(&l, &setup, "the details", |m| says(m, text::SANDBOX));
     assert!(says(&m, "空壳插件") && says(&m, "版本 0.1.0") && says(&m, "作者：FinalTools"), "{m:?}");
     assert!(says(&m, "权限：读取你交给它的文件"), "{m:?}");
+    capture(&l, "store-details");
     // 安装: the package fetched, verified and installed.
     click(&l, ids::INSTALL);
     let s = wait_store(&l, &setup, "installed", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[1] == "0.1.0" && p[2] == "on"));
@@ -204,15 +286,19 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     let m = query(&l, &setup, "the update's permissions", |m| says(m, "新版本 0.2.0 的权限：读取你交给它的文件；在你同意的位置写出文件；连接 api.example.com"));
     assert!(says(&m, "已安装 0.1.0，可更新到 0.2.0") && says(&m, "权限：读取你交给它的文件"), "{m:?}");
     assert!(says(&m, "新版本新增的权限：在你同意的位置写出文件；连接 api.example.com") && says(&m, text::SOURCE) && says(&m, text::SANDBOX), "{m:?}");
+    capture(&l, "installed-update-details");
     // 更新 asks first, and nothing is fetched until 确认更新.
     let v020 = ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 2, patch: 0 };
     click(&l, ids::UPDATE);
     query(&l, &setup, "the update's confirm", |m| says(m, text::confirm_update("空壳插件", &v020)));
+    capture(&l, "update-confirm");
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert_eq!(server.paths().len(), 5, "nothing fetched before the confirm: {:?}", server.paths());
     click(&l, ids::CONFIRM_UPDATE);
     let s = wait_store(&l, &setup, "updated", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[1] == "0.2.0" && p[2] == "on"));
     assert_eq!(s.line, text::updated("空壳插件", &v020));
+    query(&l, &setup, "the updated line shown", |m| says(m, text::updated("空壳插件", &v020)));
+    capture(&l, "updated");
     assert_eq!(server.paths().last().map(String::as_str), Some(NEWER_PATH));
     assert!(!install::folder(&setup.data).join(install::STAGING).exists() || std::fs::read_dir(install::folder(&setup.data).join(install::STAGING)).unwrap().next().is_none(), "nothing left under staging");
     // A 检查插件更新 that fails (the index is gone): the list stays, under 刷新失败 and the reason.
@@ -220,11 +306,13 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     click(&l, ids::CHECK_UPDATES);
     wait_store(&l, &setup, "the refresh failed", |s| s.index == "stale:1" && s.job == "idle");
     query(&l, &setup, "刷新失败 shown", |m| says(m, text::refresh_failed(&text::http(404))));
+    capture(&l, "refresh-failed");
     assert_eq!(server.paths().len(), 7, "the index asked for once, the signature not: {:?}", server.paths());
 
     // 移除… asks; 移除 removes the folder and the entry.
     click(&l, ids::REMOVE);
     query(&l, &setup, "the confirm", |m| says(m, text::confirm_remove("空壳插件")));
+    capture(&l, "remove-confirm");
     click(&l, ids::CONFIRM_REMOVE);
     let s = wait_store(&l, &setup, "removed", |s| s.plugins.is_empty());
     assert_eq!(s.line, text::removed("空壳插件"));
@@ -239,6 +327,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| !r.store_allowed)), "plugins.json says off");
     show_page(&l, &setup, text::STORE);
     query(&l, &setup, "the page says the store is off", |m| says(m, text::STORE_OFF));
+    capture(&l, "store-off");
     click(&l, ids::REFRESH);
     std::thread::sleep(std::time::Duration::from_millis(800));
     assert_eq!(server.paths().len(), 7, "no request with the switch off: {:?}", server.paths());
