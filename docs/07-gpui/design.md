@@ -27,7 +27,7 @@ clusters). The `gpui_platform` selector and `gpui-component` are not used: they 
 | `picture` | A picture from BGRA pixels (icons, thumbnails, the logo) |
 | `input_window` | The input window: the input row with the logo and the attached-content chip, the result rows, the confirm steps |
 | `history_window` | The clipboard history window: the search row with the filter chips, the list, the preview pane, the status line |
-| `centre` | The management centre: the rail of functions on the left, the pages under each, the avatar at the bottom that opens 关于 |
+| `centre` | The management centre: the rail of functions on the left, the pages under each, the avatar at the bottom that opens 关于. A sortable list (`Item::List` with `sortable`) lets a row be dragged to another place through GPUI's drag and drop: a line between the rows shows the slot, the drop is `Event::Dragged` with the row's new index and the rows as they stood when the drag began, and a press and release without a move stays a selection. The drag goes on record the moment GPUI makes it (in the constructor of the picture that follows the pointer, since GPUI makes the drag in the bubble phase of the move past its threshold, after the capture-phase listeners); the slot is read from the pointer and the list's layout and scroll offset whenever it is drawn or dropped, so a list scrolled under a still pointer moves it; the marker is the text's colour between two hairlines of the page's, in sight on the selected row too. Nothing drops on Esc, on a release outside the list, when the rows change under the drag (the host refreshed the list; the window ends the drag at its next draw and checks again at the drop), when the window goes inactive, when the pointer is seen moving with its button up (a release the window never got), and, from the host's side, on `WM_KILLFOCUS`, `WM_CAPTURECHANGED` and deactivation, each carried out after the message in hand |
 | `native` | A window's native handle (`raw-window-handle`), for showing, hiding and moving through Win32 |
 
 A window makes no decision. Each frame it asks its host for a `Scene` (plain items: texts, rows, marks, what is
@@ -94,21 +94,35 @@ manifest asks for Common Controls v6 (`TaskDialogIndirect`, which GPUI imports) 
 - Every `*-core` crate's tests, unchanged.
 - `ft-ui`: headless tests on GPUI's `TestAppContext`: typing gives results, the arrow keys move, Enter asks the host
   to open the selected entry, Esc clears and then hides (the host is 01's real session); a press lands on the row
-  drawn under it; the centre switches pages; the history window's keys and a DPI change; the text field's undo
-  steps and its length (a refused paste, a refused composition); a history row moved to a far match (REQ-270),
-  measured by the test platform's text system.
+  drawn under it; the centre switches pages; a row of a sortable list dragged to another place is told to the host
+  with its new index and the rows the drag began on, the slot shows while the pointer is over the list and follows
+  a scroll under it, the drag is on from the move that made it, and Esc, a release outside the list, rows that
+  changed under the drag, a move with the button up or the window going inactive each drop nothing; the slot's
+  marker contrasts with the page and the selected row in both themes; the history window's keys and a DPI change; the text field's undo steps and its length (a refused paste,
+  a refused composition); a history row moved to a far match (REQ-270), measured by the test platform's text system.
 - `ft-launcher-win`: `tests/headless.rs`, `tests/failures.rs`, `tests/store.rs` and the unit tests (the centre's
-  hooks, the hosts' row arithmetic), none of which shows a window.
+  hooks, the hosts' row arithmetic, the 动作 page's drag of an engine row through the hub, with a drag that began
+  on a list the page has since refreshed moving nothing), none of which shows a window.
 - `tests/desktop.rs` (feature `desktop-tests`, one at a time, under the desktop lock): a second start that cannot
   hand over, the hotkey registered before the window can be found, a taken hotkey, the segment heap, K-409 (a
-  command hotkey with the input window hidden), the hand edit of `preferences.json` while running, K-427 (a cut
-  backup and one with a bad engine refused through `WM_TEST_BACKUP`, nothing changed), two checks of the notice
-  capture with no window, the brand icon (`desktop/brand.rs`) and the update (`desktop/update.rs`, u01 to u06). None
-  of these works a window of ours by hand except the update tests: their `open_page` summons the GPUI input window by
-  its hotkey, types the pinyin of 设置, presses Enter, and then drives the management centre's controls through
-  `WM_TEST_FORM` and reads its state lines; the kit finds the input window as the shown `Zed::Window` with an empty
-  title. The kit still drives the desk through the editor probe (`ft-probe editor`), checks the foreground before
-  every injected key and keeps the timeline of a person's input.
+  command hotkey with the input window hidden), K-412 and K-416 (`quiet`, below), the hand edit of
+  `preferences.json` while running, K-427 (a cut backup and one with a bad engine refused through `WM_TEST_BACKUP`,
+  nothing changed), two checks of the notice capture with no window, the brand icon (`desktop/brand.rs`) and the
+  update (`desktop/update.rs`, u01 to u06). None of these works a window of ours by hand except the update tests:
+  their `open_page` summons the GPUI input window by its hotkey, types the pinyin of 设置, presses Enter, and then
+  drives the management centre's controls through `WM_TEST_FORM` and reads its state lines; the kit finds the input
+  window as the shown `Zed::Window` with an empty title. The kit still drives the desk through the editor probe
+  (`ft-probe editor`), checks the foreground before every injected key and keeps the timeline of a person's input.
+- K-412 and K-416 (04's 2.5), written again for the GPUI windows: the program in front is a copy of the probe under
+  its own file name in its `fullscreen` mode (`FtFull`, a popup over the primary monitor that logs its keys, its
+  activation and its focus to a file; shape 0 is a framed window, the program on the do-not-summon list), never a
+  real program. K-412 presses the summon, the history and 锁屏's command hotkey over the full-screen program and
+  reads from its log that each key reached it and its focus never left, from the state file that nothing showed and
+  nothing was locked, and from the real window that the input window stayed hidden. K-416 presses user item X's
+  command hotkey over the listed program (X, another probe copy, writes its record), brings the listed program to
+  the front again once X is closed and sees both rows yielded to it, then clicks the tray icon through the seam
+  `WM_TEST_TRAY` (a press, then the select; test builds only) and sees the GPUI input window shown and in front,
+  and hidden again by a second click. Both end with `quit_clean`: the launcher must exit 0 after `WM_CLOSE`.
 - The gate before a pull request: `cargo clippy --workspace --all-targets --all-features -- -D warnings` on stable
   and on 1.100.0, the tests above, `cargo deny check`, `cargo build --release`, and a walk through the release
   build by hand: summon, search, open an application, the clipboard history (summon, search, Esc), the tray menu,
@@ -119,15 +133,15 @@ manifest asks for Common Controls v6 (`TaskDialogIndirect`, which GPUI imports) 
 Costly and not needed for daily use; none is a known breakage of the program.
 
 - Keyboard-and-mouse desktop automation of the new windows beyond what the update tests do (a summon, a typed
-  search, Enter), and with it the old desktop tests that are not rebuilt: the small tools, the tray through the icon,
-  the backup flows through the dialogs, the preferences' notices, K-412 (full screen hands the summon to the program)
-  and K-416 (the tray summons over a listed program).
+  search, Enter), and with it the old desktop tests that are not rebuilt: the small tools, the tray through the icon
+  (K-416 clicks it through the seam), the backup flows through the dialogs, the preferences' notices.
 - The measurements: the memory baseline, PERF-01 to PERF-08, PERF-201 to PERF-208, and their harness.
 - Multiple monitors and a DPI change between monitors: the code is written and covered by a headless test, not
   walked on two real monitors (this machine has one).
 - The Japanese input method: this machine offers zh-CN pinyin and en-US; the walks used pinyin.
-- Animation and transitions, drag-and-drop ordering (move up and down are there), the plug-in store (a placeholder
-  page), accounts and avatars (the app icon stands in), macOS.
+- Animation and transitions, the plug-in store (a placeholder page), accounts and avatars (the app icon stands in),
+  macOS. (The search engine list of 动作 is sorted by dragging a row as well as by 上移 and 下移; the other lists are
+  not sortable.)
 
 ## 7. Added after the clean-up (2026-12-18)
 

@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle,
-    FontWeight, Focusable, Hsla, ImageSource, KeyDownEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
+    div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    FontWeight, Focusable, Hsla, ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
@@ -115,8 +115,11 @@ pub enum Item {
     /// A hotkey field: a click (or Enter on it) is [`Event::Click`]; the host records the keys itself.
     Hotkey { id: Id, label: String, text: String, recording: bool },
     Buttons(Vec<Button>),
-    /// A list with its own scrolling, `visible` rows high. With no row it shows `empty`.
-    List { id: Id, rows: Vec<Row>, selected: Option<usize>, visible: u8, two_lines: bool, empty: String },
+    /// A list with its own scrolling, `visible` rows high. With no row it shows `empty`. A `sortable` list lets a
+    /// row be dragged to another place: a line between the rows shows where it would land, and letting go there is
+    /// [`Event::Dragged`]. Esc, letting go outside the list, the rows changing under the drag, the window going
+    /// inactive, or the pointer seen moving with its button up (the release went elsewhere), each drops nothing.
+    List { id: Id, rows: Vec<Row>, selected: Option<usize>, visible: u8, two_lines: bool, empty: String, sortable: bool },
     /// A text to read, in a box `rows` lines high that scrolls.
     Box { text: String, rows: u8 },
 }
@@ -163,6 +166,11 @@ pub enum Event {
     Choose(Id, usize),
     /// Row `usize` of a list.
     Select(Id, usize),
+    /// Row `from` of a sortable list let go so that it stands at `to` (the list's indices after the move), with
+    /// `was`, the first line of every row as the list stood when the drag began: the host checks that it still
+    /// shows that list before it moves anything. Never told for a drag that ends where it began, nor for one whose
+    /// rows changed under it.
+    Dragged { id: Id, from: usize, to: usize, was: Vec<String> },
     /// The committed text of a field, after the person changed it.
     Typed(Id, String),
     /// A field refused an insertion that would have taken its text past its length (as a Win32 edit control's
@@ -197,6 +205,84 @@ struct FieldSlot {
     _listeners: [Subscription; 3],
 }
 
+/// A row of a sortable list under the pointer: which list, which row, and its first line for the picture that
+/// follows the pointer.
+#[derive(Clone)]
+struct DragRow {
+    id: Id,
+    from: usize,
+    text: SharedString,
+}
+
+/// A drag in progress: the row it took, and the rows of the list as they stood when it began (rows that change under
+/// the drag end it). The slot it would land in is read from the pointer and the list's layout whenever it is wanted
+/// ([`Centre::slot_at`]), so a list scrolled under a still pointer moves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Dragging {
+    id: Id,
+    from: usize,
+    rows: Vec<Row>,
+}
+
+/// Where a drag over the list that scrolls by `handle`, `count` rows long, would land with the pointer at `at`:
+/// between rows `slot - 1` and `slot`, by the list's layout as the handle last recorded it (its place in the window
+/// and how far it is scrolled; the place is this frame's when read while the list lays out its rows, the last
+/// frame's before that). The upper half of a row is the slot before it, the lower half the one after, the space
+/// under the last row the slot after it; none outside the list.
+fn slot_in(handle: &UniformListScrollHandle, count: usize, at: Point<Pixels>) -> Option<usize> {
+    let state = handle.0.borrow();
+    let bounds = state.base_handle.bounds();
+    // What the list recorded at its last layout: `item` is its padded viewport, `contents` all its rows.
+    let row = f32::from(state.last_item_size?.contents.height) / count.max(1) as f32;
+    if !bounds.contains(&at) || row <= 0.0 {
+        return None;
+    }
+    let y = f32::from(at.y - bounds.origin.y - state.base_handle.offset().y);
+    let r = (y / row).floor().max(0.0) as usize;
+    let within = y - (r as f32) * row;
+    Some(if r >= count {
+        count
+    } else if within < row / 2.0 {
+        r
+    } else {
+        r + 1
+    })
+}
+
+/// The colours of the line that marks the slot a dragged row would land in: the text's, between two hairlines of
+/// the page's background. The page's colour against the selected row's accent and the text's against the page keep
+/// it in sight on either, in the light theme and the dark one (the accent itself would vanish on the selected row).
+fn marker_colours(t: &Theme) -> (Hsla, Hsla) {
+    (Hsla::from(t.text), Hsla::from(t.background))
+}
+
+/// The picture of the row that follows the pointer.
+struct Ghost {
+    text: SharedString,
+    look: Look,
+}
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = self.look.t;
+        div()
+            .h(px(ROW))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(self.look.accent)
+            .bg(t.background)
+            .font_family(UI_FONT)
+            .text_size(px(FONT))
+            .line_height(px(LINE))
+            .text_color(t.text)
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
 pub struct Centre {
     host: Rc<dyn CentreHost>,
     page: u32,
@@ -209,6 +295,10 @@ pub struct Centre {
     focus_given: Option<(Id, u32)>,
     scroll: ScrollHandle,
     avatar: Option<(u32, Picture)>,
+    /// A row of a sortable list being dragged.
+    drag: Option<Dragging>,
+    /// The window's activation watched: a drag ends when it goes.
+    _activation: Subscription,
 }
 
 /// The host's hold on the window. Main thread only.
@@ -239,6 +329,20 @@ impl CentreHandle {
                 .detach();
         }
     }
+
+    /// Ends a drag of a list row with nothing dropped: the window lost the keyboard or the pointer's capture, so no
+    /// release of the drag will reach it. Carried out right after the message in hand, never during it: the
+    /// capture the window gives up as it handles a release must not take that release's drop with it.
+    pub fn cancel_drag(&self) {
+        let window = self.window;
+        self.cx
+            .spawn(async move |cx| {
+                let _ = window.update(cx, |this, window, cx| {
+                    this.cancel_drag(window, cx);
+                });
+            })
+            .detach();
+    }
 }
 
 /// Makes the management centre, hidden: an ordinary window with the system's title bar (04's REQ-402). As the input
@@ -260,7 +364,7 @@ pub fn open(cx: &mut App, host: Rc<dyn CentreHost>, title: &str, ready: impl FnO
     };
     let opening = cx.open_window(options, move |window, cx| {
         window.on_window_should_close(cx, |_, _| false);
-        cx.new(|_| Centre::new(host))
+        cx.new(|cx| Centre::new(host, window, cx))
     });
     cx.spawn(async move |cx| {
         let opened = opening.await.and_then(|window| {
@@ -311,7 +415,13 @@ fn button_focus(cx: &mut Context<Centre>) -> FocusHandle {
 }
 
 impl Centre {
-    pub fn new(host: Rc<dyn CentreHost>) -> Centre {
+    pub fn new(host: Rc<dyn CentreHost>, window: &mut Window, cx: &mut Context<Centre>) -> Centre {
+        // Another window taking the foreground during a drag: no release of it will reach this one.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.cancel_drag(window, cx);
+            }
+        });
         Centre {
             host,
             page: u32::MAX,
@@ -321,7 +431,63 @@ impl Centre {
             focus_given: None,
             scroll: ScrollHandle::new(),
             avatar: None,
+            drag: None,
+            _activation: activation,
         }
+    }
+
+    /// GPUI made the drag of row `from` of list `id`: the pointer crossed its threshold. GPUI does so in the bubble
+    /// phase of that move, after the capture-phase listeners ran, so the drag goes on record here, the moment it is
+    /// made, with the rows as they stand: Esc, or a release before another move, find it on.
+    fn drag_begun(&mut self, id: Id, from: usize, rows: Vec<Row>, cx: &mut Context<Self>) {
+        self.drag = Some(Dragging { id, from, rows });
+        cx.notify();
+    }
+
+    /// Where a drag over list `id` of `count` rows would land with the pointer at `at`, by the list's layout as it
+    /// was last recorded ([`slot_in`]).
+    fn slot_at(&self, id: Id, count: usize, at: Point<Pixels>) -> Option<usize> {
+        let (handle, _) = self.lists.get(&id)?;
+        slot_in(handle, count, at)
+    }
+
+    /// The rows list `id` has in `scene`.
+    fn rows_of(scene: &Scene, id: Id) -> Option<&Vec<Row>> {
+        scene.items.iter().find_map(|i| match i {
+            Item::List { id: l, rows, .. } if *l == id => Some(rows),
+            _ => None,
+        })
+    }
+
+    /// Row `from` of list `id` let go over the list: the host hears where it lands, by the pointer and the list's
+    /// layout as they are now, unless that is where it was, or the rows are no longer those the drag began on.
+    fn dropped(&mut self, id: Id, from: usize, window: &Window, cx: &mut Context<Self>) {
+        let taken = self.drag.take().filter(|d| d.id == id && d.from == from);
+        cx.notify();
+        let Some(d) = taken else { return };
+        let scene = self.host.scene();
+        if Self::rows_of(&scene, id) != Some(&d.rows) {
+            return;
+        }
+        let count = d.rows.len();
+        let Some(slot) = self.slot_at(id, count, window.mouse_position()) else { return };
+        let to = if slot > from { slot - 1 } else { slot };
+        if to != from && to < count {
+            let was = d.rows.iter().map(|r| r.first.clone()).collect();
+            self.host.event(Event::Dragged { id, from, to, was });
+        }
+    }
+
+    /// Ends the drag on with nothing dropped: Esc, the rows changing under it, the window going inactive, or the
+    /// pointer seen moving with its button up. False when no drag is on.
+    fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.drag.is_none() {
+            return false;
+        }
+        self.drag = None;
+        cx.stop_active_drag(window);
+        cx.notify();
+        true
     }
 
     /// Every field of the scene exists and holds what the host last put in it.
@@ -627,8 +793,8 @@ impl Centre {
                 }
                 div().flex().flex_row().flex_wrap().gap(px(8.0)).children(made).into_any_element()
             }
-            Item::List { id, rows, selected, visible, two_lines, empty } => {
-                let (id, selected, two_lines) = (*id, *selected, *two_lines);
+            Item::List { id, rows, selected, visible, two_lines, empty, sortable } => {
+                let (id, selected, two_lines, sortable) = (*id, *selected, *two_lines, *sortable);
                 let row_height = if two_lines { ROW_TWO } else { ROW };
                 let height = row_height * f32::from((*visible).max(1)) + 2.0;
                 let frame = |d: Stateful<Div>| d.w_full().h(px(height)).flex_none().rounded(px(4.0)).border_1().border_color(t.border).bg(t.background).overflow_hidden();
@@ -655,8 +821,16 @@ impl Centre {
                 let handle = handle.clone();
                 let (for_rows, for_keys) = (scene.clone(), host.clone());
                 let look = *look;
-                let list = uniform_list(("ft-list-rows", id as usize), count, move |range, _, _| {
+                // The drag of this list, if one is on: the row it took. The slot it would land in is read as the rows
+                // are laid out, when the list's place in this frame is known (the page may have scrolled with the
+                // same wheel that scrolled the list), with the pointer where it is.
+                let taken_row = self.drag.as_ref().filter(|d| d.id == id).map(|d| d.from);
+                let view = cx.entity();
+                let for_drop = view.clone();
+                let for_slot = handle.clone();
+                let list = uniform_list(("ft-list-rows", id as usize), count, move |range, window, _| {
                     let Some(Item::List { rows, .. }) = for_rows.items.get(at) else { return Vec::new() };
+                    let dragging = taken_row.map(|from| (from, slot_in(&for_slot, count, window.mouse_position())));
                     range
                         .filter_map(|r| {
                             let row = rows.get(r)?;
@@ -666,9 +840,20 @@ impl Centre {
                             let line = |text: &str, colour: Hsla, size: f32| {
                                 div().text_size(px(size)).text_color(colour).whitespace_nowrap().overflow_hidden().text_ellipsis().child(shared(text))
                             };
+                            // Where the dragged row would land: a line along this row's top edge, or along the last
+                            // row's bottom edge for the slot after it, in colours that show on the selected row too.
+                            let marker = |top: bool| {
+                                let (core, edge) = marker_colours(&look.t);
+                                div().absolute().left_0().right_0().h(px(4.0)).border_y_1().border_color(edge).bg(core).when(top, |d| d.top_0()).when(!top, |d| d.bottom_0())
+                            };
+                            let lands_above = dragging.is_some_and(|(_, slot)| slot == Some(r));
+                            let lands_below = r + 1 == count && dragging.is_some_and(|(_, slot)| slot == Some(count));
+                            let taken = dragging.is_some_and(|(from, _)| from == r);
+                            let (view, scene) = (view.clone(), for_rows.clone());
                             Some(
                                 div()
                                     .id(("ft-list-row", r))
+                                    .relative()
                                     .w_full()
                                     .h(px(row_height))
                                     .flex()
@@ -678,8 +863,22 @@ impl Centre {
                                     .px(px(10.0))
                                     .cursor_pointer()
                                     .when(chosen, |d| d.bg(look.accent))
-                                    .when(!chosen, |d| d.hover(|s| s.bg(look.hover)))
+                                    .when(!chosen && !taken, |d| d.hover(|s| s.bg(look.hover)))
+                                    .when(taken, |d| d.bg(look.hover))
                                     .on_click(move |_, _, _| host.event(Event::Select(id, r)))
+                                    .when(sortable, |d| {
+                                        // The picture that follows the pointer is made the moment GPUI makes the
+                                        // drag (the move past its threshold, in the bubble phase): the window puts
+                                        // the drag on record there, with the rows as they stand.
+                                        d.on_drag(DragRow { id, from: r, text: shared(&row.first) }, move |d, _, _, cx| {
+                                            let rows = Centre::rows_of(&scene, id).cloned().unwrap_or_default();
+                                            let (id, from) = (d.id, d.from);
+                                            view.update(cx, |this, cx| this.drag_begun(id, from, rows, cx));
+                                            cx.new(|_| Ghost { text: d.text.clone(), look })
+                                        })
+                                    })
+                                    .when(lands_above, |d| d.child(marker(true)))
+                                    .when(lands_below, |d| d.child(marker(false)))
                                     .child(
                                         div()
                                             .flex_1()
@@ -699,6 +898,14 @@ impl Centre {
                 .size_full();
                 frame(pressable(("ft-list", id as usize), &look, |_| {}))
                     .cursor_default()
+                    .when(sortable, |d| {
+                        // The list takes the drop of its own row, where the pointer is then; outside the list no
+                        // element takes it, so letting go there drops nothing.
+                        d.can_drop(move |value, _, _| value.downcast_ref::<DragRow>().is_some_and(|d| d.id == id)).on_drop::<DragRow>(move |d, window, cx| {
+                            let from = d.from;
+                            for_drop.update(cx, |this, cx| this.dropped(id, from, window, cx));
+                        })
+                    })
                     .on_key_down(move |event: &KeyDownEvent, _, cx| {
                         let to = match (event.keystroke.key.as_str(), selected) {
                             ("down", None) | ("home", _) => 0,
@@ -740,6 +947,14 @@ impl Render for Centre {
         let look = Look::of(Theme::of(cx));
         let t = look.t;
         let scene = self.host.scene();
+        // A drag that ended with nothing dropped (let go outside the list, or GPUI ended it) is over; so is one whose
+        // rows are no longer those it began on (the host refreshed the list: a drop would move another row).
+        if self.drag.is_some() && !cx.has_active_drag() {
+            self.drag = None;
+        }
+        if self.drag.as_ref().is_some_and(|d| Self::rows_of(&scene, d.id) != Some(&d.rows)) {
+            self.cancel_drag(window, cx);
+        }
         if scene.page != self.page {
             // Another page: its fields are made new, and it starts at its top.
             self.page = scene.page;
@@ -808,8 +1023,19 @@ impl Render for Centre {
             .text_size(px(FONT))
             .line_height(px(LINE))
             .text_color(t.text)
-            .on_key_down(|event: &KeyDownEvent, window, cx| {
+            // The pointer moving with its button up during a drag: the release went to another window (the capture
+            // was lost), so the drag ends, instead of landing on the next click.
+            .on_drag_move::<DragRow>(cx.listener(|this, e: &DragMoveEvent<DragRow>, window, cx| {
+                if e.event.pressed_button != Some(MouseButton::Left) {
+                    this.cancel_drag(window, cx);
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let m = event.keystroke.modifiers;
+                if event.keystroke.key == "escape" && !m.modified() && this.cancel_drag(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "tab" && !m.control && !m.alt && !m.platform {
                     if m.shift {
                         window.focus_prev(cx);
@@ -818,7 +1044,7 @@ impl Render for Centre {
                     }
                     cx.stop_propagation();
                 }
-            })
+            }))
             .child(rail)
             .children(tabs)
             .child(page)
@@ -901,7 +1127,7 @@ mod tests {
         });
         let host = Rc::new(Pages::default());
         let for_view = host.clone() as Rc<dyn CentreHost>;
-        let window = cx.add_window(move |_, _| Centre::new(for_view));
+        let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
         let view = window.root(cx).expect("the window's view");
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
@@ -941,7 +1167,7 @@ mod tests {
         });
         let host = Rc::new(Pages::default());
         let for_view = host.clone() as Rc<dyn CentreHost>;
-        let window = cx.add_window(move |_, _| Centre::new(for_view));
+        let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
         let view = window.root(cx).expect("the window's view");
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         // In front, as a window in use is: a window that is not tells nobody where its keyboard went.
@@ -975,6 +1201,312 @@ mod tests {
         assert_eq!(host.told(), [Event::Cut(FIELD)]);
         cx.simulate_input("cd");
         assert_eq!(host.told(), [Event::Typed(FIELD, "abc".to_string()), Event::Cut(FIELD)]);
+    }
+
+    /// A host with one sortable list, the only item of its page; it reorders the rows as it is told.
+    struct Sorted {
+        rows: RefCell<Vec<String>>,
+        told: RefCell<Vec<Event>>,
+    }
+
+    const LIST: Id = 11;
+
+    impl CentreHost for Sorted {
+        fn scene(&self) -> Rc<Scene> {
+            let rows = self.rows.borrow().iter().map(|r| Row::plain(r.clone())).collect();
+            let items = vec![Item::List { id: LIST, rows, selected: None, visible: 5, two_lines: false, empty: String::new(), sortable: true }];
+            Rc::new(Scene { rail: vec![Rail { glyph: '\u{E713}', label: "指令".to_string(), selected: true }], tabs: Vec::new(), page: 0, title: "页".to_string(), items, focus: None })
+        }
+
+        fn event(&self, event: Event) {
+            if let Event::Dragged { id: LIST, from, to, .. } = &event {
+                let mut rows = self.rows.borrow_mut();
+                let row = rows.remove(*from);
+                rows.insert(*to, row);
+            }
+            self.told.borrow_mut().push(event);
+        }
+
+        fn avatar(&self, _: u32) -> Option<Picture> {
+            None
+        }
+    }
+
+    impl Sorted {
+        fn told(&self) -> Vec<Event> {
+            std::mem::take(&mut *self.told.borrow_mut())
+        }
+
+        fn rows(&self) -> Vec<String> {
+            self.rows.borrow().clone()
+        }
+
+        /// The rows as another writer leaves them: the host shows them at its next draw.
+        fn put(&self, rows: &[&str]) {
+            *self.rows.borrow_mut() = rows.iter().map(|r| (*r).to_string()).collect();
+        }
+    }
+
+    /// The window of the sortable list's tests with these rows, drawn once; the list is the page's first item,
+    /// under the title, inside the page's padding and the list's border.
+    fn sorted_with(cx: &mut TestAppContext, rows: &[&str]) -> (Rc<Sorted>, gpui::Entity<Centre>, VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::install(cx);
+            crate::text_field::bind_keys(cx);
+        });
+        let host = Rc::new(Sorted { rows: RefCell::new(rows.iter().map(|r| (*r).to_string()).collect()), told: RefCell::new(Vec::new()) });
+        let for_view = host.clone() as Rc<dyn CentreHost>;
+        let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
+        let view = window.root(cx).expect("the window's view");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        (host, view, cx)
+    }
+
+    const FOUR: [&str; 4] = ["甲", "乙", "丙", "丁"];
+
+    fn sorted(cx: &mut TestAppContext) -> (Rc<Sorted>, gpui::Entity<Centre>, VisualTestContext) {
+        sorted_with(cx, &FOUR)
+    }
+
+    /// The top edge of row `r` of the sortable list, and a point `dy` below it.
+    fn row_point(r: usize, dy: f32) -> gpui::Point<gpui::Pixels> {
+        point(px(RAIL + PAGE_PAD + 100.0), px(PAGE_PAD + 34.0 + 10.0 + 1.0 + ROW * r as f32 + dy))
+    }
+
+    /// The left button pressed at `from` and moved past the drag threshold, then to `to`, held.
+    fn drag(cx: &mut VisualTestContext, from: gpui::Point<gpui::Pixels>, to: gpui::Point<gpui::Pixels>) {
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(point(from.x, from.y + px(6.0)), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::default());
+    }
+
+    fn release(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// Whether a drag is on record.
+    fn on(view: &gpui::Entity<Centre>, cx: &mut VisualTestContext) -> bool {
+        view.update(cx, |this, _| this.drag.is_some())
+    }
+
+    /// The slot the list marks for the drag on, with the pointer where the last event left it; none with no drag
+    /// on or the pointer outside the list.
+    fn slot(view: &gpui::Entity<Centre>, cx: &mut VisualTestContext) -> Option<usize> {
+        let at = cx.update(|window, _| window.mouse_position());
+        view.update(cx, |this, _| this.drag.as_ref().and_then(|d| this.slot_at(d.id, d.rows.len(), at)))
+    }
+
+    /// The host's list drawn again, as after an event that changed it.
+    fn redraw(view: &gpui::Entity<Centre>, cx: &mut VisualTestContext) {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+
+    /// The event a drop of row `from` at `to` tells, over a list that read `was` when the drag began.
+    fn dragged(from: usize, to: usize, was: &[&str]) -> Event {
+        Event::Dragged { id: LIST, from, to, was: was.iter().map(|r| (*r).to_string()).collect() }
+    }
+
+    /// A row dragged to the upper half of another lands before it, one dragged below the last row lands last; the
+    /// slot shows while the pointer is over the list; the host is told the row's index after the move and the rows
+    /// the drag began on, and the list then draws the host's new order.
+    #[gpui::test]
+    fn a_row_dragged_to_another_place_is_placed_there(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = sorted(cx);
+        // 丙 (row 2) to the upper half of 甲 (row 0).
+        let above_first = row_point(0, 5.0);
+        drag(&mut cx, row_point(2, 15.0), above_first);
+        assert_eq!(slot(&view, &mut cx), Some(0), "the slot before 甲 is shown");
+        release(&mut cx, above_first);
+        assert_eq!(host.told(), [dragged(2, 0, &FOUR)]);
+        assert_eq!(host.rows(), ["丙", "甲", "乙", "丁"]);
+        assert!(!on(&view, &mut cx), "the drag is over");
+        redraw(&view, &mut cx);
+        // 丙 (now row 0) to the empty space under 丁 (row 3), still inside the list's five rows.
+        let below_last = row_point(4, 15.0);
+        drag(&mut cx, row_point(0, 15.0), below_last);
+        assert_eq!(slot(&view, &mut cx), Some(4), "the slot after 丁");
+        release(&mut cx, below_last);
+        assert_eq!(host.told(), [dragged(0, 3, &["丙", "甲", "乙", "丁"])]);
+        assert_eq!(host.rows(), ["甲", "乙", "丁", "丙"]);
+        // The lower half of a row is the slot after it; a drop there that is where the row was tells nothing.
+        redraw(&view, &mut cx);
+        let under_first = row_point(0, 25.0);
+        drag(&mut cx, row_point(1, 15.0), under_first);
+        assert_eq!(slot(&view, &mut cx), Some(1));
+        release(&mut cx, under_first);
+        assert_eq!(host.told(), [], "乙 let go where it was");
+    }
+
+    /// Esc during a drag drops nothing, and so does letting go outside the list; the release after Esc is no click;
+    /// a press and release on a row without a move is still a selection.
+    #[gpui::test]
+    fn escape_and_a_release_outside_the_list_drop_nothing(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = sorted(cx);
+        let above_first = row_point(0, 5.0);
+        drag(&mut cx, row_point(2, 15.0), above_first);
+        assert!(on(&view, &mut cx), "a drag is on");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!on(&view, &mut cx), "Esc ended it");
+        release(&mut cx, above_first);
+        assert_eq!(host.told(), [], "nothing dropped, nothing clicked");
+        assert_eq!(host.rows(), FOUR);
+        // Out of the list (below its frame), the slot goes; letting go there drops nothing.
+        let outside = row_point(8, 15.0);
+        drag(&mut cx, row_point(2, 15.0), above_first);
+        assert_eq!(slot(&view, &mut cx), Some(0));
+        cx.simulate_mouse_move(outside, gpui::MouseButton::Left, Modifiers::default());
+        assert!(on(&view, &mut cx), "the drag goes on outside the list");
+        assert_eq!(slot(&view, &mut cx), None, "no slot outside the list");
+        release(&mut cx, outside);
+        assert_eq!(host.told(), []);
+        assert_eq!(host.rows(), FOUR);
+        assert!(!on(&view, &mut cx));
+        // A click is a click.
+        cx.simulate_click(row_point(1, 15.0), Modifiers::default());
+        assert_eq!(host.told(), [Event::Select(LIST, 1)]);
+    }
+
+    /// GPUI makes the drag on the move that crosses its threshold, in the bubble phase, after the capture-phase
+    /// listeners ran: the window has it on record from that very move, so a release right after it places the row
+    /// where the pointer is, and Esc right after it drops nothing.
+    #[gpui::test]
+    fn the_drag_is_on_from_the_move_that_made_it(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = sorted(cx);
+        let above_first = row_point(0, 5.0);
+        // One move: past the threshold and at its target at once.
+        cx.simulate_mouse_down(row_point(2, 15.0), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(above_first, gpui::MouseButton::Left, Modifiers::default());
+        assert_eq!(slot(&view, &mut cx), Some(0), "on record from the first move, at the pointer");
+        release(&mut cx, above_first);
+        assert_eq!(host.told(), [dragged(2, 0, &FOUR)]);
+        assert_eq!(host.rows(), ["丙", "甲", "乙", "丁"]);
+        // Esc right after the first move.
+        redraw(&view, &mut cx);
+        cx.simulate_mouse_down(row_point(2, 15.0), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(above_first, gpui::MouseButton::Left, Modifiers::default());
+        assert!(on(&view, &mut cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!on(&view, &mut cx), "Esc ended the drag made by the move before it");
+        release(&mut cx, above_first);
+        assert_eq!(host.told(), [], "nothing dropped after Esc");
+        assert_eq!(host.rows(), ["丙", "甲", "乙", "丁"]);
+    }
+
+    /// The rows change under a drag (the host refreshed the list): the drag ends when the change is drawn, and a
+    /// change the window has not drawn yet is still seen at the drop. Neither moves anything: the drop would have
+    /// placed another row.
+    #[gpui::test]
+    fn a_list_that_changed_under_the_drag_drops_nothing(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = sorted(cx);
+        let below_last = row_point(4, 15.0);
+        // 甲 toward the end; meanwhile 乙 is put first, and the window draws it.
+        drag(&mut cx, row_point(0, 15.0), below_last);
+        assert_eq!(slot(&view, &mut cx), Some(4));
+        host.put(&["乙", "甲", "丙", "丁"]);
+        redraw(&view, &mut cx);
+        assert!(!on(&view, &mut cx), "the drag ended with the rows");
+        release(&mut cx, below_last);
+        assert_eq!(host.told(), []);
+        assert_eq!(host.rows(), ["乙", "甲", "丙", "丁"]);
+        // The rows change after the last draw, right before the release.
+        drag(&mut cx, row_point(0, 15.0), below_last);
+        assert_eq!(slot(&view, &mut cx), Some(4));
+        host.put(&FOUR);
+        release(&mut cx, below_last);
+        assert_eq!(host.told(), [], "the drop saw the rows change");
+        assert_eq!(host.rows(), FOUR);
+        assert!(!on(&view, &mut cx));
+        // Rows that stay as they were place as ever.
+        redraw(&view, &mut cx);
+        drag(&mut cx, row_point(0, 15.0), below_last);
+        release(&mut cx, below_last);
+        assert_eq!(host.told(), [dragged(0, 3, &FOUR)]);
+    }
+
+    /// A list longer than its frame scrolled under a still pointer during a drag: the slot and the drop follow the
+    /// rows as they lie after the scroll, not the row the pointer was last moved over.
+    #[gpui::test]
+    fn a_scroll_under_the_still_pointer_moves_the_slot(cx: &mut TestAppContext) {
+        let eight = ["一", "二", "三", "四", "五", "六", "七", "八"];
+        let (host, view, mut cx) = sorted_with(cx, &eight);
+        // 一 (row 0) to the upper half of the fifth visible row, 五: the slot before it.
+        let at = row_point(4, 5.0);
+        drag(&mut cx, row_point(0, 15.0), at);
+        assert_eq!(slot(&view, &mut cx), Some(4));
+        // The wheel turns two rows down; the pointer stays. The fifth visible row is now 七.
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-2.0 * ROW))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(slot(&view, &mut cx), Some(6), "the slot follows the scroll");
+        release(&mut cx, at);
+        assert_eq!(host.told(), [dragged(0, 5, &eight)]);
+        assert_eq!(host.rows(), ["二", "三", "四", "五", "六", "一", "七", "八"]);
+    }
+
+    /// A release the window never saw (the pointer's capture went elsewhere) shows as a move with the button up:
+    /// the drag ends, and the release that follows drops nothing. So does the window going inactive during a drag.
+    #[gpui::test]
+    fn a_move_with_the_button_up_or_the_window_going_inactive_ends_the_drag(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = sorted(cx);
+        let above_first = row_point(0, 5.0);
+        drag(&mut cx, row_point(2, 15.0), above_first);
+        assert!(on(&view, &mut cx));
+        cx.simulate_mouse_move(above_first, None::<gpui::MouseButton>, Modifiers::default());
+        assert!(!on(&view, &mut cx), "a move with no button down ended the drag");
+        release(&mut cx, above_first);
+        assert_eq!(host.told(), []);
+        assert_eq!(host.rows(), FOUR);
+        // Another window takes the foreground.
+        drag(&mut cx, row_point(2, 15.0), above_first);
+        assert!(on(&view, &mut cx));
+        cx.deactivate_window();
+        assert!(!on(&view, &mut cx), "the window going inactive ended the drag");
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        release(&mut cx, above_first);
+        assert_eq!(host.told(), []);
+        assert_eq!(host.rows(), FOUR);
+        // And the list still sorts.
+        drag(&mut cx, row_point(2, 15.0), above_first);
+        release(&mut cx, above_first);
+        assert_eq!(host.told(), [dragged(2, 0, &FOUR)]);
+    }
+
+    /// The line that marks the slot is in sight on the page and on the selected row alike, in the light theme and
+    /// the dark one: its colour against the page's, and its edges against the selection's accent, each in contrast
+    /// (the ratio of relative luminances, 3 and over).
+    #[test]
+    fn the_slot_marker_contrasts_with_the_page_and_the_selected_row() {
+        fn luminance(c: Hsla) -> f32 {
+            let c = gpui::Rgba::from(c);
+            let f = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+        }
+        fn contrast(a: Hsla, b: Hsla) -> f32 {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        for dark in [false, true] {
+            let system = ft_prefs_core::palette::System { dark, high_contrast: None };
+            let prefs = ft_prefs_core::prefs::Prefs::default();
+            let t = Theme::from(ft_prefs_core::palette::Palette::resolve(prefs.theme, prefs.accent, system));
+            assert_eq!(t.dark, dark, "the theme follows the system");
+            let (core, edge) = marker_colours(&t);
+            let (page, accent) = (Hsla::from(t.background), Hsla::from(t.selected_background));
+            assert_ne!(core, accent, "dark {dark}: the line is not the selection's colour");
+            assert!(contrast(core, page) >= 4.5, "dark {dark}: the line against the page: {}", contrast(core, page));
+            assert!(contrast(edge, accent) >= 3.0, "dark {dark}: the line's edges against the selected row: {}", contrast(edge, accent));
+        }
     }
 
     /// The button the host names gets the keyboard, once for each ask: Enter then presses it (a confirm row's 取消

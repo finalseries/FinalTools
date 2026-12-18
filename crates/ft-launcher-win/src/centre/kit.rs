@@ -110,7 +110,12 @@ pub fn buttons(all: impl IntoIterator<Item = Button>) -> Item {
 }
 
 pub fn list(id: Id, rows: Vec<Row>, selected: Option<usize>, visible: u8, empty: &str) -> Item {
-    Item::List { id, rows, selected, visible, two_lines: false, empty: empty.to_string() }
+    Item::List { id, rows, selected, visible, two_lines: false, empty: empty.to_string(), sortable: false }
+}
+
+/// A list whose rows the person may drag to another place ([`Event::Dragged`]).
+pub fn sortable_list(id: Id, rows: Vec<Row>, selected: Option<usize>, visible: u8, empty: &str) -> Item {
+    Item::List { id, rows, selected, visible, two_lines: false, empty: empty.to_string(), sortable: true }
 }
 
 #[cfg(test)]

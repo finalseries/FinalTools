@@ -50,6 +50,9 @@ pub enum ActionsEdit {
     RemoveEngine { index: usize, was: Row },
     /// The engine at `index` one place up (`true`) or down.
     MoveEngine { index: usize, up: bool, was: Row },
+    /// The engine at `index` taken out and put back so that it stands at `to` (the list's indices after the move);
+    /// the rows between shift one place. A drag of the row to a new place (REQ-321's 调整顺序 in one step).
+    PlaceEngine { index: usize, to: usize, was: Row },
     ToggleEngine { index: usize, was: Row },
     DefaultEngines,
     Terminal(Terminal),
@@ -76,6 +79,8 @@ pub enum RowOp {
     Remove,
     Up,
     Down,
+    /// The row at `usize` after the move.
+    Place(usize),
     Toggle,
 }
 
@@ -88,6 +93,7 @@ pub fn row_edit(shown: &ActionSettings, index: usize, op: RowOp) -> Option<Actio
         RowOp::Remove => ActionsEdit::RemoveEngine { index, was },
         RowOp::Up => ActionsEdit::MoveEngine { index, up: true, was },
         RowOp::Down => ActionsEdit::MoveEngine { index, up: false, was },
+        RowOp::Place(to) => ActionsEdit::PlaceEngine { index, to, was },
         RowOp::Toggle => ActionsEdit::ToggleEngine { index, was },
     })
 }
@@ -159,6 +165,14 @@ pub fn apply(s: &ActionSettings, edit: &ActionsEdit) -> Result<ActionSettings, R
                 out.engines.swap(i, j);
             }
         }
+        ActionsEdit::PlaceEngine { index, to, was } => {
+            let i = row(*index, was)?;
+            // A place outside the list, as a move past its ends, changes nothing.
+            if *to < s.engines.len() && *to != i {
+                let e = out.engines.remove(i);
+                out.engines.insert(*to, e);
+            }
+        }
         ActionsEdit::ToggleEngine { index, was } => {
             let i = row(*index, was)?;
             out.engines[i].enabled = !out.engines[i].enabled;
@@ -219,6 +233,22 @@ mod tests {
         assert_eq!(row_edit(&s, 9, RowOp::Remove), None, "no such row");
         let s = apply(&s, &ActionsEdit::DefaultEngines).unwrap();
         assert_eq!(s.engines, default_engines());
+    }
+
+    /// A drag's place: the row is taken out and put back at the index named, the rows between shifting; a place at
+    /// its own index or past the end changes nothing; the edit is stale when its row moved meanwhile.
+    #[test]
+    fn a_row_dragged_to_a_place_shifts_the_rows_between() {
+        let names = |s: &ActionSettings| s.engines.iter().map(|e| e.name().to_string()).collect::<Vec<_>>();
+        let s = named(&["A", "B", "C", "D"]);
+        let down = apply(&s, &row_edit(&s, 0, RowOp::Place(2)).unwrap()).unwrap();
+        assert_eq!(names(&down), ["B", "C", "A", "D"], "A dropped after C");
+        let up = apply(&s, &row_edit(&s, 3, RowOp::Place(0)).unwrap()).unwrap();
+        assert_eq!(names(&up), ["D", "A", "B", "C"], "D dropped before A");
+        assert_eq!(apply(&s, &row_edit(&s, 1, RowOp::Place(1)).unwrap()).unwrap(), s, "its own place");
+        assert_eq!(apply(&s, &row_edit(&s, 1, RowOp::Place(4)).unwrap()).unwrap(), s, "past the end");
+        assert!(matches!(row_edit(&s, 1, RowOp::Place(0)), Some(ActionsEdit::PlaceEngine { index: 1, to: 0, .. })));
+        assert_eq!(apply(&up, &row_edit(&s, 0, RowOp::Place(3)).unwrap()), Err(Refusal::Stale), "A is not at 0 any more");
     }
 
     fn named(names: &[&str]) -> ActionSettings {
