@@ -525,6 +525,15 @@ pub(super) fn leave_panel() {
     set_text("");
     dispatch(Event::TextChanged(String::new()));
     plugin_resize();
+    // The window stayed through a deactivation for the panel only: closed while another program's window has the
+    // activation, it hides now as that deactivation would have hidden it.
+    // SAFETY: plain queries.
+    let (fg, active) = unsafe { (GetForegroundWindow(), GetActiveWindow()) };
+    let ours = counts_as_ours(fg) || active == handles().input;
+    let visible = with(|a| a.session.visible() && a.surface.shown() == Some(Mode::Launcher)).unwrap_or(false);
+    if hides_after_panel(visible, ours) && !modal_open() {
+        dispatch(Event::Deactivated);
+    }
 }
 
 /// A step of the open plug-in's: its outcome drawn, or the panel left when it closed.
@@ -756,7 +765,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 if crate::centre::is_other(other) {
                     defer_deactivation(Mode::Launcher);
                 } else {
-                    dispatch(Event::Deactivated);
+                    // 08-plugins: not while a plug-in's panel is open.
+                    launcher_deactivated();
                 }
             }
             if !inactive {

@@ -444,9 +444,33 @@ fn settle_deactivation(arrived: usize) {
 /// Tells the session of `mode` it was deactivated.
 fn deactivated(mode: Mode) {
     match mode {
-        Mode::Launcher => dispatch(Event::Deactivated),
+        Mode::Launcher => launcher_deactivated(),
         Mode::History => history_dispatch(clip::Event::Deactivated),
     }
+}
+
+/// Whether the launcher's window hides when it loses the activation to another program's window (01's rule): not
+/// while a plug-in's panel is open (08-plugins: the person drags files into the panel from File Explorer, whose
+/// press takes the activation). Esc, the hotkey, a launch, the tray and the panel's close hide or close as before.
+fn deactivation_hides(panel_open: bool) -> bool {
+    !panel_open
+}
+
+/// The launcher's window lost the activation to another program's window: the session hides it, unless a plug-in's
+/// panel is open.
+fn launcher_deactivated() {
+    let open = with(|a| a.plugins.is_open()).unwrap_or(false);
+    if deactivation_hides(open) {
+        dispatch(Event::Deactivated);
+    } else {
+        trace(|| "deactivated with a plug-in's panel open: the window stays".to_string());
+    }
+}
+
+/// When a panel closes, whether the window then hides: it is shown and another program's window has the activation
+/// (it stayed for the panel only), so it does what that deactivation would have done.
+fn hides_after_panel(visible: bool, ours_in_front: bool) -> bool {
+    visible && !ours_in_front
 }
 
 /// Runs `f` on the app state. The borrow ends when `f` returns; `f` must not call anything that can send a
@@ -4608,8 +4632,10 @@ fn after_modal() {
     unsafe {
         if counts_as_ours(GetForegroundWindow()) {
             let _ = SetFocus(Some(if history_shown() { h.history } else { h.input }));
-        } else {
+        } else if history_shown() {
             dispatch(Event::Deactivated);
+        } else {
+            launcher_deactivated();
         }
     }
 }
@@ -7315,6 +7341,22 @@ mod tests {
         assert!(!p.is_open(), "the panel yielded");
         assert!(s.confirm().is_some(), "the step stands");
         assert_eq!(yield_panel(&mut s, &mut p), None);
+    }
+
+    /// Fix round 1 (the coordinator's ruling A): with a panel open, losing the activation to another program's
+    /// window (File Explorer, for a drag) does not hide the window; once the panel is closed it hides again, and a
+    /// panel that closes while another window has the activation hides it then.
+    #[test]
+    fn a_panel_keeps_the_window_through_a_deactivation() {
+        let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
+        assert!(deactivation_hides(p.is_open()), "no panel: the window hides as before");
+        assert!(p.open_row(0, "mock"));
+        assert!(!deactivation_hides(p.is_open()), "a panel open: it stays");
+        p.close();
+        assert!(deactivation_hides(p.is_open()), "the panel closed: it hides again");
+        assert!(hides_after_panel(true, false), "closed while Explorer has the activation");
+        assert!(!hides_after_panel(true, true), "closed while the window is active");
+        assert!(!hides_after_panel(false, false), "closed by the hide itself");
     }
 
     /// Review B4: the end-of-session drain applies the saves only. The same events handed to the session as

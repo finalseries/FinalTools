@@ -121,6 +121,13 @@ after keystrokes.
   lines' height again. Hiding (a deactivation, a launch, Esc on the empty box) closes the panel before the hide.
   Alt+F4, `SC_CLOSE` and `WM_CLOSE` act as Esc (D10), so with a panel open they close the panel the same way; a
   held Alt+F4 closes nothing more.
+- **The window stays while a panel is open** (a change of 01's hide on deactivation, the coordinator's ruling of
+  2026-12-19): the person opens the panel and then drags a picture in from File Explorer, whose press takes the
+  activation. So while a panel is open, losing the activation to another program's window does not hide the input
+  window (it stays topmost over Explorer); Esc, the hotkey, a launch, the tray and the panel's close hide or close
+  as before. Once the panel is closed the next deactivation hides again, and a panel that closes while another
+  window has the activation (the plug-in's own `close`, a fault) hides the window then, as that deactivation would
+  have.
 - **A confirm step comes first.** A command hotkey whose action asks first can be pressed while a panel is open; the
   session goes into its confirm step, and at the end of that event the panel yields: it closes (the plug-in is told),
   the box shows the session's text again, and the step is drawn and takes the keys as it does over the result
@@ -192,7 +199,7 @@ build has `NoPlugins` behind it until then, a `desktop-tests` build the mock.
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures
   decoded off the thread a few at a time within the limit and let go with the tree, a confirm step closing an open
-  panel (`app.rs`, with the real session), Alt+F4 closing a panel and Shift+F10 on a plug-in row (`gui.rs`); and in
+  panel (`app.rs`, with the real session), a deactivation hiding the window only while no panel is open, Alt+F4 closing a panel and Shift+F10 on a plug-in row (`gui.rs`); and in
   `ft-launcher-core`, reserved lines keeping the session's selection inside the lines left.
 - The walk through the release build with `desktop-tests` (the mock): the keyword's row, the panel, a picture
   dragged into the zone, the list and the buttons, Esc twice.
