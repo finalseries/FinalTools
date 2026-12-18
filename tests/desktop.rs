@@ -18,6 +18,7 @@ mod kit;
 /// so no path attribute).
 mod desktop {
     pub mod brand;
+    pub mod plugins;
     pub mod update;
 }
 

@@ -79,16 +79,22 @@ use crate::sources::SourceDirs;
 /// The input window drawn by GPUI, and the two message loops of the thread.
 mod gui;
 mod hgui;
+mod plugins;
 mod pr9;
 /// PR B: the update (the owner's decisions of 2026-12-18), its clock, threads and the pages' hooks.
 mod update;
 pub use update::UpdateOptions;
 #[cfg(feature = "desktop-tests")]
 pub use update::TEST_FILE as UPDATE_TEST_FILE;
+#[cfg(feature = "desktop-tests")]
+pub use plugins::TEST_FILE as STORE_TEST_FILE;
 /// PR B: the update crates, reachable from the program's tests through this library (the root manifest names no
 /// other crate; decision 17 approved the dependency here).
 pub use ft_update_core as update_core;
 pub use ft_update_win as update_win;
+/// Plug-ins PR 3: the store's model and formats, for the desktop tests.
+pub use ft_plugin_core as plugin_core;
+pub use ft_plugin_store as plugin_store;
 use crate::storage::{Flusher, Start, Store};
 use crate::theme::{self, Palette};
 use crate::util::{flush_log, guarded, log, open_log, Apartment};
@@ -729,6 +735,10 @@ pub fn run(opts: Options) -> i32 {
     // PR B: the update's switches on 常规 and its clock; its buttons on 关于 went in with PR 9's hooks.
     settings::general::install_update(settings::general::UpdateHooks { current: update::switches_current, apply: update::switches_apply });
     update::start(opts.update.clone(), &opts.data_dir, opts.data_dir_given, h.hwnd);
+    // Plug-ins PR 3: the store's switch on 常规, its two pages under 插件, and its state (nothing is fetched here).
+    settings::general::install_store(settings::general::StoreHooks { current: plugins::store_switch_current, apply: plugins::store_switch_apply });
+    settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act });
+    plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     // PR 6: after the start notices, as PR 5 registered; then the first evaluation places the hooks.
@@ -895,8 +905,9 @@ fn drain_mailboxes() {
 }
 
 fn drain_mailboxes_held() {
-    // PR B: a check or download whose post failed arrives here.
+    // PR B: a check or download whose post failed arrives here; plug-ins PR 3: a fetch of the store's.
     update::drain();
+    plugins::drain();
     let Some((outcomes, acted, settings, clip, actions, prefs, kept)) = with(|a| {
         (a.launched.drain(), a.acted.drain(), a.settings_link.take(), a.clip_link.take(), a.actions_link.take(), a.prefs_link.take(), a.store.take_kept())
     }) else {
@@ -1494,6 +1505,7 @@ fn finish_close() {
     // way is stopped and its partial file removed before the windows go.
     update::at_exit();
     update::stop();
+    plugins::stop();
     if let Some((_, unresolved)) = crate::guard::hooks() {
         log(&format!("guard: closed; {unresolved} hooks unresolved"));
     }
@@ -5505,6 +5517,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             update::drain();
             Some(LRESULT(0))
         }
+        plugins::WM_PLUGINS => {
+            plugins::drain();
+            Some(LRESULT(0))
+        }
         // D10: a close asked of this window as a window ends nothing; the program ends through 退出 and `WM_CLOSE`
         // alone. The input window's own is in `gui`, the history window's in `hgui`.
         WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
@@ -5701,6 +5717,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_DESTROY => {
             crate::guard::close();
             update::stop();
+            plugins::stop();
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
             Some(LRESULT(0))
@@ -6166,6 +6183,8 @@ fn write_test_state() {
         out.push_str(&info::test_lines());
         out.push_str(&settings::test_lines());
         out.push_str(&update::test_lines());
+        out.push_str(&plugins::test_lines());
+        out.push_str(&settings::plugins::test_lines());
         if let Some(phase) = picker::test_phase() {
             out.push_str(&format!("picker\t{phase}\n"));
         }

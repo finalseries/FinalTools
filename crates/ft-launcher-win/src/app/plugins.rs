@@ -1,0 +1,784 @@
+//! Plug-ins PR 3: the store, wired into the app. The formats and the file steps are `ft_plugin_store`'s; this module
+//! keeps the state (the index last fetched, the installed plug-ins, `plugins.json`), runs the network steps on a
+//! short-lived thread through the update module's WinHTTP and CNG adapters, and answers the two pages' hooks and the
+//! 常规 page's switch. After the update, the second code of the launcher that reaches a network, and it reaches the
+//! plug-in repository's releases alone ([`ft_plugin_store::RELEASES`]; a test build may be pointed at a loopback
+//! server of the test's own).
+//!
+//! When it connects: only when the store page is opened, 刷新 or 检查插件更新 is pressed, or 安装 or 更新 is pressed, and
+//! only while 允许连接插件商店 is on. A development build (03's gate, as the update module places it) and a build
+//! without the public key never connect and say so. Nothing is fetched on a clock.
+//!
+//! What is believed: an index whose signature verifies with the release key over the bytes as served, and a
+//! package whose size and SHA-256 are the index's and whose manifest says what the index said. Anything else is
+//! refused with a line on the page and nothing on disk.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ft_plugin_store::index::{self, Entry, Index};
+use ft_plugin_store::install::{self, Found, StdFs};
+use ft_plugin_store::package::{self, Package};
+use ft_plugin_store::record::{self, Record};
+use ft_plugin_store::text;
+use ft_update_core::key::PUBLIC_KEY;
+use ft_update_core::policy::{self, Place};
+use ft_update_win::http::{self, FetchError, Response};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+use crate::centre as settings;
+use crate::centre::plugins::{IndexNow, InstalledNow, PluginsAct, PluginsNow};
+use crate::util::log;
+
+/// A fetch came back; posted by its thread to the launcher window. `WM_APP + 0x3E`: the value after the update's.
+pub(super) const WM_PLUGINS: u32 = WM_APP + 0x3E;
+
+/// Test builds only: a file in the data folder that points the store at a server of the test's own, one line per
+/// setting: `url\t<releases address>` (a loopback address; anything else is refused) and `key\t<64 bytes of hex>`.
+/// Read once at start; a normal build never reads it. Without the file, or without a `url` line, a test build's
+/// store reaches no network at all.
+#[cfg(feature = "desktop-tests")]
+pub const TEST_FILE: &str = "store-test.txt";
+
+/// Why a fetch of the index came to nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FetchFailure {
+    /// No connection, no name, a timeout, a cut.
+    Unreachable(String),
+    /// GitHub answered, but not with the file.
+    Http(u32),
+    /// The index or its signature was read but not believed.
+    Unverifiable(String),
+}
+
+impl FetchFailure {
+    fn line(&self) -> String {
+        match self {
+            FetchFailure::Unreachable(_) => text::UNREACHABLE.to_string(),
+            FetchFailure::Http(s) => text::http(*s),
+            FetchFailure::Unverifiable(_) => text::UNVERIFIABLE.to_string(),
+        }
+    }
+}
+
+/// A `GET` as the steps take it: the address and the body limit; the real one is [`http::get`].
+pub(crate) type Getter<'a> = &'a dyn Fn(&str, usize) -> Result<Response, FetchError>;
+
+/// The index and its signature fetched, the signature checked over the index's bytes, the shape checked.
+pub(crate) fn fetch_index(get: Getter<'_>, releases: &str, key: &[u8; 64]) -> Result<Index, FetchFailure> {
+    let body = |url: &str, limit: usize| -> Result<Vec<u8>, FetchFailure> {
+        match get(url, limit) {
+            Ok(Response { status: 200, body }) => Ok(body),
+            Ok(Response { status, .. }) => Err(FetchFailure::Http(status)),
+            Err(FetchError::TooLarge) => Err(FetchFailure::Unverifiable("over the size limit".into())),
+            Err(e) => Err(FetchFailure::Unreachable(format!("{e:?}"))),
+        }
+    };
+    let index_bytes = body(&index::index_url(releases), index::MAX_INDEX)?;
+    let sig_bytes = body(&index::signature_url(releases), index::MAX_SIGNATURE)?;
+    let signature = index::decode_signature(&String::from_utf8_lossy(&sig_bytes)).ok_or_else(|| FetchFailure::Unverifiable("the signature file is not 64 bytes of base64".into()))?;
+    let hash = ft_update_win::crypto::sha256(&index_bytes).ok_or_else(|| FetchFailure::Unverifiable("the hash provider refused".into()))?;
+    if !ft_update_win::crypto::verify_p256(key, &hash, &signature) {
+        return Err(FetchFailure::Unverifiable("the signature did not verify".into()));
+    }
+    let text = std::str::from_utf8(&index_bytes).map_err(|_| FetchFailure::Unverifiable("the index is not UTF-8".into()))?;
+    index::decode(text, releases).map_err(|r| FetchFailure::Unverifiable(r.to_string()))
+}
+
+/// The package of `entry` fetched to memory, its size and SHA-256 the index's, its archive and manifest checked
+/// against the entry. `Err` is the line for the page.
+pub(crate) fn fetch_package(get: Getter<'_>, entry: &Entry) -> Result<Package, String> {
+    let bytes = match get(&entry.url, entry.size as usize) {
+        Ok(Response { status: 200, body }) => body,
+        Ok(Response { status, .. }) => return Err(format!("{} GitHub 返回了 {status}。", text::DOWNLOAD_FAILED)),
+        Err(FetchError::TooLarge) => return Err(text::HASH_FAILED.to_string()),
+        Err(FetchError::Cancelled) => return Err(text::DOWNLOAD_FAILED.to_string()),
+        Err(_) => return Err(text::DOWNLOAD_FAILED.to_string()),
+    };
+    if bytes.len() as u64 != entry.size || ft_update_win::crypto::sha256(&bytes).is_none_or(|h| h != entry.sha256) {
+        return Err(text::HASH_FAILED.to_string());
+    }
+    package::read_for(&bytes, entry).map_err(|r| text::package_refused(&r.to_string()))
+}
+
+/// What a thread brought back.
+enum Arrived {
+    Index(Result<Index, FetchFailure>),
+    /// The package of the plug-in with this id, verified, or the line that says why not.
+    Package(String, Result<Box<Package>, String>),
+}
+
+/// The step under way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Job {
+    Index,
+    /// Fetching, then installing, the plug-in with this id and name.
+    Install { id: String, name: String },
+}
+
+struct Live {
+    /// The releases address; `None` for a build that reaches nothing.
+    releases: Option<String>,
+    user_agent: String,
+    key: Option<[u8; 64]>,
+    plugins_dir: PathBuf,
+    record_file: PathBuf,
+    record: Record,
+    /// `plugins.json` could not be written: the line says so until a write succeeds.
+    record_unsaved: bool,
+    /// Every folder under `plugins/` named like an id, as last scanned.
+    found: Vec<Found>,
+    index: Option<(Index, u64)>,
+    index_failed: Option<FetchFailure>,
+    /// The index was fetched at least once this run (or tried).
+    index_tried: bool,
+    job: Option<Job>,
+    line: String,
+    hwnd: isize,
+    mailbox: Arc<Mutex<Vec<Arrived>>>,
+    worker: Option<JoinHandle<()>>,
+    /// Set at exit: a thread's result is dropped.
+    cancel: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static LIVE: RefCell<Option<Live>> = const { RefCell::new(None) };
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn nonce() -> String {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_string()
+}
+
+/// `plugins.json` as stored, or the defaults.
+fn read_record(file: &Path) -> Record {
+    match std::fs::read_to_string(file) {
+        Ok(t) => match record::decode(&t) {
+            Ok(r) => r,
+            Err(e) => {
+                log(&format!("plugins: {} not read ({e:?}); the defaults", record::FILE));
+                Record::default()
+            }
+        },
+        Err(_) => Record::default(),
+    }
+}
+
+/// What the store runs with: the one setting of a normal build, or a test build's overrides.
+struct Setting {
+    releases: Option<String>,
+    key: Option<[u8; 64]>,
+}
+
+/// A normal build: the one address, unless 03's gate places this copy as a development build, which reaches nothing.
+#[cfg(not(feature = "desktop-tests"))]
+fn setting(_data_dir: &Path, place: Place) -> Setting {
+    Setting { releases: (place != Place::Development).then(|| ft_plugin_store::RELEASES.to_string()), key: PUBLIC_KEY }
+}
+
+/// A test build: no network unless the test file names a loopback server.
+#[cfg(feature = "desktop-tests")]
+fn setting(data_dir: &Path, _place: Place) -> Setting {
+    let mut s = Setting { releases: None, key: PUBLIC_KEY };
+    let Ok(text) = std::fs::read_to_string(data_dir.join(TEST_FILE)) else {
+        log(&format!("plugins: no {TEST_FILE}: a test build's store reaches no network"));
+        return s;
+    };
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match line.split_once('\t').unwrap_or((line, "")) {
+            ("url", url) if is_loopback(url) => s.releases = Some(url.to_string()),
+            ("url", _) => log(&format!("plugins: {TEST_FILE}: the url is not a loopback address; refused, no network")),
+            ("key", hex) => match ft_update_core::hex::decode(hex).and_then(|v| <[u8; 64]>::try_from(v).ok()) {
+                Some(k) => s.key = Some(k),
+                None => log(&format!("plugins: {TEST_FILE}: the key is not 64 bytes of hex; the build's own stays")),
+            },
+            _ => log(&format!("plugins: {TEST_FILE}: a line not understood")),
+        }
+    }
+    log(&format!("plugins: {TEST_FILE} read; network {}", if s.releases.is_some() { "to the test's server" } else { "none" }));
+    s
+}
+
+/// `http://127.x.x.x[:port]/...` or `http://localhost[:port]/...`, the only addresses a test build may reach.
+#[cfg(feature = "desktop-tests")]
+fn is_loopback(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let host = rest.split(['/', '?', ':']).next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host.starts_with("127.")
+}
+
+/// Reads `plugins.json`, cleans the staging folder, scans the installed plug-ins and places this copy. Called once,
+/// before the message loop, after the pages' hooks are installed. Nothing is fetched here.
+pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_given: bool, hwnd: HWND) {
+    let local_app_data = crate::storage::default_data_dir().parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+    let exe = std::env::current_exe().ok();
+    let place = policy::place(exe.as_deref(), &local_app_data, dev_build, data_dir_given);
+    let Setting { releases, key } = setting(data_dir, place);
+    let plugins_dir = install::folder(data_dir);
+    let gone = install::clean_staging(&StdFs, &plugins_dir);
+    if gone > 0 {
+        log(&format!("plugins: {gone} unfinished install(s) removed"));
+    }
+    let record_file = data_dir.join(record::FILE);
+    let record = read_record(&record_file);
+    let found = install::scan(&StdFs, &plugins_dir);
+    for f in &found {
+        if let Err(why) = &f.plugin {
+            log(&format!("plugins: {} does not load: {why}", f.id));
+        }
+    }
+    log(&format!(
+        "plugins: {} installed, 允许连接插件商店 {}, network {}, key {}",
+        found.len(),
+        if record.store_allowed { "on" } else { "off" },
+        if releases.is_some() { "to the plug-in repository" } else { "none" },
+        if key.is_some() { "present" } else { "none" }
+    ));
+    let live = Live {
+        releases,
+        user_agent: ft_update_core::manifest::user_agent(version),
+        key,
+        plugins_dir,
+        record_file,
+        record,
+        record_unsaved: false,
+        found,
+        index: None,
+        index_failed: None,
+        index_tried: false,
+        job: None,
+        line: String::new(),
+        hwnd: hwnd.0 as isize,
+        mailbox: Arc::new(Mutex::new(Vec::new())),
+        worker: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    LIVE.with(|l| *l.borrow_mut() = Some(live));
+}
+
+fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
+    LIVE.with(|l| l.borrow_mut().as_mut().map(f))
+}
+
+/// `plugins.json` written whole; a failure is kept for the pages' line.
+fn save_record() -> bool {
+    let Some((file, text)) = with_live(|l| (l.record_file.clone(), record::encode(&l.record))) else { return false };
+    let ok = ft_win_common::files::write_replace(&file, &text).is_ok();
+    if !ok {
+        log(&format!("plugins: {} not written", record::FILE));
+    }
+    with_live(|l| l.record_unsaved = !ok);
+    ok
+}
+
+fn rescan() {
+    with_live(|l| l.found = install::scan(&StdFs, &l.plugins_dir));
+}
+
+/// What the threads brought back, applied; [`WM_PLUGINS`]'s body, and part of every mailbox drain.
+pub(super) fn drain() {
+    let arrived: Vec<Arrived> = with_live(|l| std::mem::take(&mut *l.mailbox.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
+    for a in arrived {
+        match a {
+            Arrived::Index(result) => {
+                with_live(|l| {
+                    l.job = None;
+                    l.index_tried = true;
+                    match result {
+                        Ok(index) => {
+                            log(&format!("plugins: index fetched and verified: {} plug-in(s)", index.plugins.len()));
+                            l.index = Some((index, now_secs()));
+                            l.index_failed = None;
+                        }
+                        Err(why) => {
+                            log(&format!("plugins: the index was not taken: {why:?}"));
+                            l.index_failed = Some(why);
+                        }
+                    }
+                });
+            }
+            Arrived::Package(id, result) => {
+                let name = with_live(|l| match &l.job {
+                    Some(Job::Install { name, .. }) => name.clone(),
+                    _ => id.clone(),
+                })
+                .unwrap_or_default();
+                match result {
+                    Ok(package) => install_package(&package, &name),
+                    Err(line) => {
+                        log(&format!("plugins: {id} not installed: {line}"));
+                        with_live(|l| l.line = line);
+                    }
+                }
+                with_live(|l| l.job = None);
+            }
+        }
+        changed();
+    }
+}
+
+/// A verified package written into the plug-ins folder, the record given the plug-in, the pages told.
+fn install_package(package: &Package, name: &str) {
+    let had = with_live(|l| l.found.iter().any(|f| f.id == package.plugin.id && f.plugin.is_ok())).unwrap_or(false);
+    let result = with_live(|l| install::install(&StdFs, &l.plugins_dir, package, &nonce())).unwrap_or_else(|| Err(install::Failure::Folder("no state".into())));
+    match result {
+        Ok(_) => {
+            let v = package.plugin.version;
+            log(&format!("plugins: {} {} installed", package.plugin.id, v));
+            with_live(|l| {
+                l.record.plugins.entry(package.plugin.id.clone()).or_default();
+                l.line = if had { text::updated(name, &v) } else { text::installed(name, &v) };
+            });
+            save_record();
+        }
+        Err(e) => {
+            log(&format!("plugins: {} not installed: {e}", package.plugin.id));
+            with_live(|l| l.line = text::install_failed(&e.to_string()));
+        }
+    }
+    rescan();
+}
+
+/// The pages follow the state, and a test build writes it.
+fn changed() {
+    settings::plugins_changed();
+    super::write_test_state();
+}
+
+/// On the thread: the result into the mailbox, then a post to the window; a failed post is picked up by the next
+/// mailbox drain. A result after exit is dropped.
+fn deliver(mailbox: &Mutex<Vec<Arrived>>, cancel: &AtomicBool, hwnd: isize, arrived: Arrived) {
+    if cancel.load(Ordering::SeqCst) {
+        return;
+    }
+    mailbox.lock().unwrap_or_else(|e| e.into_inner()).push(arrived);
+    // SAFETY: posting a message with no pointers to the launcher window.
+    let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_PLUGINS, WPARAM(0), LPARAM(0)) };
+}
+
+/// Whether a network step may start: the switch on, an address and a key, no step under way. The line says why not.
+fn may_connect(l: &mut Live) -> bool {
+    if l.job.is_some() {
+        l.line = text::BUSY.to_string();
+        return false;
+    }
+    if !l.record.store_allowed {
+        l.line = text::STORE_OFF.to_string();
+        return false;
+    }
+    if l.releases.is_none() {
+        l.line = text::DEV_BUILD.to_string();
+        return false;
+    }
+    if l.key.is_none() {
+        l.line = text::NO_KEY.to_string();
+        return false;
+    }
+    true
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
+    match std::thread::Builder::new().name(name.into()).spawn(work) {
+        Ok(handle) => {
+            with_live(|l| {
+                if let Some(old) = l.worker.take() {
+                    if old.is_finished() {
+                        let _ = old.join();
+                    }
+                }
+                l.worker = Some(handle);
+            });
+        }
+        Err(e) => {
+            log(&format!("plugins: the {name} thread could not start ({e})"));
+            with_live(|l| {
+                l.job = None;
+                l.line = text::UNREACHABLE.to_string();
+            });
+        }
+    }
+}
+
+/// The index on a thread of its own.
+fn start_index() {
+    let Some((releases, agent, key, mailbox, cancel, hwnd)) = with_live(|l| {
+        if !may_connect(l) {
+            return None;
+        }
+        l.job = Some(Job::Index);
+        l.line.clear();
+        Some((l.releases.clone()?, l.user_agent.clone(), l.key?, l.mailbox.clone(), l.cancel.clone(), l.hwnd))
+    })
+    .flatten() else {
+        return;
+    };
+    log("plugins: fetching the index");
+    spawn("ft-plugins-index", move || {
+        let get = |url: &str, limit: usize| http::get(url, &agent, limit);
+        let result = fetch_index(&get, &releases, &key);
+        deliver(&mailbox, &cancel, hwnd, Arrived::Index(result));
+    });
+}
+
+/// The package of the index entry `id` on a thread of its own; installed when it comes back verified.
+fn start_install(id: &str) {
+    let Some((entry, agent, mailbox, cancel, hwnd)) = with_live(|l| {
+        if !may_connect(l) {
+            return None;
+        }
+        let entry = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned()?;
+        if !entry.runnable() {
+            l.line = text::NEEDS_NEWER.to_string();
+            return None;
+        }
+        l.job = Some(Job::Install { id: entry.id.clone(), name: entry.name.clone() });
+        l.line.clear();
+        Some((entry, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd))
+    })
+    .flatten() else {
+        return;
+    };
+    log(&format!("plugins: fetching {} {} ({} bytes)", entry.id, entry.version, entry.size));
+    spawn("ft-plugins-package", move || {
+        let get = |url: &str, limit: usize| http::get(url, &agent, limit);
+        let result = fetch_package(&get, &entry).map(Box::new);
+        deliver(&mailbox, &cancel, hwnd, Arrived::Package(entry.id.clone(), result));
+    });
+}
+
+/// The plug-in's folder and settings gone.
+fn remove(id: &str) {
+    let Some(result) = with_live(|l| {
+        if l.job.is_some() {
+            l.line = text::BUSY.to_string();
+            return None;
+        }
+        let name = l.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
+        Some((install::remove(&StdFs, &l.plugins_dir, id, &nonce()), name))
+    })
+    .flatten() else {
+        return;
+    };
+    let (result, name) = result;
+    match result {
+        Ok(()) => {
+            log(&format!("plugins: {id} removed"));
+            with_live(|l| {
+                l.record.forget(id);
+                l.line = text::removed(&name);
+            });
+            save_record();
+        }
+        Err(e) => {
+            log(&format!("plugins: {id} not removed: {e}"));
+            with_live(|l| l.line = text::remove_failed(&e.to_string()));
+        }
+    }
+    rescan();
+}
+
+/// At exit: a transfer's result is dropped and its thread given [`STOP_WITHIN`] to end.
+pub(super) fn stop() {
+    let Some((cancel, worker)) = with_live(|l| (l.cancel.clone(), l.worker.take())) else { return };
+    cancel.store(true, Ordering::SeqCst);
+    if let Some(handle) = worker {
+        let until = Instant::now() + STOP_WITHIN;
+        while !handle.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            log("plugins: a transfer did not stop in time; left to the process's end");
+        }
+    }
+}
+
+const STOP_WITHIN: Duration = Duration::from_secs(2);
+
+// ------------------------------------------------------------------------------------------------ the pages' hooks
+
+fn installed_now(l: &Live) -> Vec<InstalledNow> {
+    let index = l.index.as_ref().map(|(i, _)| i.plugins.as_slice()).unwrap_or(&[]);
+    l.found
+        .iter()
+        .map(|f| {
+            let s = l.record.settings(&f.id);
+            match &f.plugin {
+                Ok(p) => InstalledNow {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    version: p.version,
+                    author: p.author.clone(),
+                    description: p.description.clone(),
+                    keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
+                    custom_keywords: s.keywords.is_some(),
+                    enabled: s.enabled,
+                    files: p.files,
+                    net: p.net.clone(),
+                    update: ft_plugin_store::catalog::update_for(p, index).map(|e| e.version),
+                    broken: None,
+                },
+                Err(why) => InstalledNow {
+                    id: f.id.clone(),
+                    name: f.id.clone(),
+                    version: ft_plugin_core::version::Version { major: 0, minor: 0, patch: 0 },
+                    author: String::new(),
+                    description: String::new(),
+                    keywords: Vec::new(),
+                    custom_keywords: false,
+                    enabled: false,
+                    files: Default::default(),
+                    net: Vec::new(),
+                    update: None,
+                    broken: Some(why.clone()),
+                },
+            }
+        })
+        .collect()
+}
+
+fn now_of(l: &Live) -> PluginsNow {
+    let offline = if l.releases.is_none() {
+        Some(text::DEV_BUILD.to_string())
+    } else if l.key.is_none() {
+        Some(text::NO_KEY.to_string())
+    } else {
+        None
+    };
+    let index = match (&l.job, &l.index, &l.index_failed) {
+        (Some(Job::Index), _, _) => IndexNow::Fetching,
+        (_, Some((i, at)), _) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now_secs().saturating_sub(*at) },
+        (_, None, Some(f)) => IndexNow::Failed(f.line()),
+        (_, None, None) => IndexNow::NotFetched,
+    };
+    let busy = match &l.job {
+        Some(Job::Index) => Some(text::LOADING.to_string()),
+        Some(Job::Install { name, .. }) => Some(text::downloading(name)),
+        None => None,
+    };
+    let line = if l.record_unsaved { format!("{} {}", text::RECORD_NOT_SAVED, l.line) } else { l.line.clone() };
+    PluginsNow { store_allowed: l.record.store_allowed, offline, index, installed: installed_now(l), busy, line }
+}
+
+/// The pages: the values as they stand; `None` before [`start`].
+pub(super) fn current() -> Option<PluginsNow> {
+    with_live(|l| now_of(l))
+}
+
+/// The pages: one act. The answer is the values after it; a step that goes to the network reports later.
+pub(super) fn act(a: PluginsAct) -> PluginsNow {
+    match a {
+        PluginsAct::Refresh => start_index(),
+        PluginsAct::Install(id) => start_install(&id),
+        PluginsAct::Remove(id) => remove(&id),
+        PluginsAct::Enable(id, on) => {
+            with_live(|l| {
+                l.record.set_enabled(&id, on);
+                l.line.clear();
+            });
+            log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
+            save_record();
+        }
+        PluginsAct::Keywords(id, keywords) => {
+            let ok = with_live(|l| l.record.set_keywords(&id, keywords).is_ok()).unwrap_or(false);
+            if ok {
+                with_live(|l| l.line.clear());
+                log(&format!("plugins: keywords of {id} changed"));
+                save_record();
+            } else {
+                with_live(|l| l.line = text::KEYWORDS_REFUSED.to_string());
+            }
+        }
+    }
+    super::write_test_state();
+    current().unwrap_or(PluginsNow { store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), busy: None, line: String::new() })
+}
+
+/// The 常规 page: the switch as stored; `None` before [`start`].
+pub(super) fn store_switch_current() -> Option<bool> {
+    with_live(|l| l.record.store_allowed)
+}
+
+/// The 常规 page: the switch clicked. The record is written first; a write that fails leaves the switch as it was.
+pub(super) fn store_switch_apply(on: bool) -> Result<bool, String> {
+    let Some(was) = store_switch_current() else { return Err(text::NOT_SAVED.to_string()) };
+    with_live(|l| l.record.store_allowed = on);
+    if !save_record() {
+        with_live(|l| l.record.store_allowed = was);
+        return Err(text::NOT_SAVED.to_string());
+    }
+    log(&format!("plugins: 允许连接插件商店 {}", if on { "on" } else { "off" }));
+    changed();
+    Ok(on)
+}
+
+/// Test builds only: `plugins\t<switch>\t<index>\t<job>\t<line>` and one `plugin\t<id>\t<version>\t<enabled>\t<keywords>`
+/// per installed plug-in.
+#[cfg(feature = "desktop-tests")]
+pub(super) fn test_lines() -> String {
+    let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
+    with_live(|l| {
+        let now = now_of(l);
+        let index = match &now.index {
+            IndexNow::NotFetched => "none".to_string(),
+            IndexNow::Fetching => "fetching".to_string(),
+            IndexNow::Ready { entries, .. } => format!("ready:{}", entries.len()),
+            IndexNow::Failed(_) => "failed".to_string(),
+        };
+        let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() { "busy" } else { "idle" }, esc(&now.line));
+        for p in &now.installed {
+            out.push_str(&format!("plugin\t{}\t{}\t{}\t{}\n", p.id, p.version, if p.broken.is_some() { "broken" } else if p.enabled { "on" } else { "off" }, esc(&p.keywords.join(" "))));
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_plugin_core::manifest::{self, Manifest, Permissions};
+    use ft_update_win::crypto::KeyPair;
+    use std::collections::HashMap;
+
+    const R: &str = "http://127.0.0.1:1/r";
+
+    fn manifest() -> Manifest {
+        Manifest {
+            api: ft_plugin_core::API,
+            id: "echo".into(),
+            name: "Echo".into(),
+            version: "0.1.0".into(),
+            author: "FinalTools".into(),
+            description: "Shows the files you drop on it.".into(),
+            keywords: vec!["echo".into()],
+            entry: "echo.wasm".into(),
+            permissions: Permissions::default(),
+            icon: None,
+        }
+    }
+
+    fn package(m: &Manifest) -> Vec<u8> {
+        let text = manifest::encode(m);
+        ft_plugin_store::zip::write(&[(manifest::FILE, text.as_bytes()), (&m.entry, b"\0asm\x01\0\0\0")], true)
+    }
+
+    fn entry_of(m: &Manifest, bytes: &[u8]) -> index::EntryFile {
+        index::EntryFile {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            version: m.version.clone(),
+            author: m.author.clone(),
+            description: m.description.clone(),
+            api: m.api,
+            keywords: m.keywords.clone(),
+            permissions: m.permissions.clone(),
+            icon: None,
+            package: index::PackageFile { url: format!("{R}/download/echo-v{}/echo.zip", m.version), size: bytes.len() as u64, sha256: ft_update_core::hex::encode(&ft_update_win::crypto::sha256(bytes).unwrap()) },
+        }
+    }
+
+    /// A server in memory: addresses to (status, body).
+    fn server(files: HashMap<String, (u32, Vec<u8>)>) -> impl Fn(&str, usize) -> Result<Response, FetchError> {
+        move |url, limit| match files.get(url) {
+            Some((200, body)) if body.len() > limit => Err(FetchError::TooLarge),
+            Some((status, body)) => Ok(Response { status: *status, body: if *status == 200 { body.clone() } else { Vec::new() } }),
+            None => Ok(Response { status: 404, body: Vec::new() }),
+        }
+    }
+
+    fn signed(pair: &KeyPair, index_text: &str) -> HashMap<String, (u32, Vec<u8>)> {
+        let hash = ft_update_win::crypto::sha256(index_text.as_bytes()).unwrap();
+        let sig = pair.sign(&hash).unwrap();
+        let mut files = HashMap::new();
+        files.insert(index::index_url(R), (200, index_text.as_bytes().to_vec()));
+        files.insert(index::signature_url(R), (200, index::encode_signature(&sig).into_bytes()));
+        files
+    }
+
+    #[test]
+    fn the_index_is_taken_only_signed_by_the_key_and_well_formed() {
+        let pair = KeyPair::generate().unwrap();
+        let key = pair.public().unwrap();
+        let m = manifest();
+        let bytes = package(&m);
+        let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &bytes)] });
+        let files = signed(&pair, &text);
+        let got = fetch_index(&server(files.clone()), R, &key).unwrap();
+        assert_eq!(got.plugins.len(), 1);
+        assert_eq!(got.plugins[0].id, "echo");
+        // Another key.
+        let other = KeyPair::generate().unwrap().public().unwrap();
+        assert!(matches!(fetch_index(&server(files.clone()), R, &other), Err(FetchFailure::Unverifiable(_))));
+        // The index changed by a byte under the signature.
+        let mut tampered = files.clone();
+        tampered.get_mut(&index::index_url(R)).unwrap().1 = text.replace("\"generated\": 7", "\"generated\": 8").into_bytes();
+        assert!(matches!(fetch_index(&server(tampered), R, &key), Err(FetchFailure::Unverifiable(_))));
+        // A signature file that is not one.
+        let mut bad_sig = files.clone();
+        bad_sig.get_mut(&index::signature_url(R)).unwrap().1 = b"not base64!".to_vec();
+        assert!(matches!(fetch_index(&server(bad_sig), R, &key), Err(FetchFailure::Unverifiable(_))));
+        // No signature file; no index.
+        let mut no_sig = files.clone();
+        no_sig.remove(&index::signature_url(R));
+        assert_eq!(fetch_index(&server(no_sig), R, &key), Err(FetchFailure::Http(404)));
+        assert_eq!(fetch_index(&server(HashMap::new()), R, &key), Err(FetchFailure::Http(404)));
+        // A signed index whose shape is off (a package address outside the repository).
+        let off = text.replace(R, "https://evil.example/r");
+        assert!(matches!(fetch_index(&server(signed(&pair, &off)), R, &key), Err(FetchFailure::Unverifiable(_))));
+        // The network.
+        let down = |_: &str, _: usize| Err(FetchError::Send("no network".into()));
+        assert!(matches!(fetch_index(&down, R, &key), Err(FetchFailure::Unreachable(_))));
+        let status = |_: &str, _: usize| Ok(Response { status: 503, body: Vec::new() });
+        assert_eq!(fetch_index(&status, R, &key), Err(FetchFailure::Http(503)));
+        let huge = |_: &str, _: usize| Err(FetchError::TooLarge);
+        assert!(matches!(fetch_index(&huge, R, &key), Err(FetchFailure::Unverifiable(_))));
+    }
+
+    #[test]
+    fn a_package_is_taken_only_whole_hashed_and_matching_its_entry() {
+        let m = manifest();
+        let bytes = package(&m);
+        let e = entry_of(&m, &bytes);
+        let text = index::encode(&index::File { v: 1, generated: 0, plugins: vec![e.clone()] });
+        let entry = index::decode(&text, R).unwrap().plugins.remove(0);
+        let mut files = HashMap::new();
+        files.insert(e.package.url.clone(), (200, bytes.clone()));
+        let p = fetch_package(&server(files.clone()), &entry).unwrap();
+        assert_eq!(p.plugin.id, "echo");
+        // A byte changed: the hash fails.
+        let mut changed = files.clone();
+        changed.get_mut(&e.package.url).unwrap().1[10] ^= 1;
+        assert_eq!(fetch_package(&server(changed), &entry), Err(text::HASH_FAILED.to_string()));
+        // A longer body is refused by the limit, a shorter one by the size.
+        let mut longer = files.clone();
+        longer.get_mut(&e.package.url).unwrap().1.push(0);
+        assert_eq!(fetch_package(&server(longer), &entry), Err(text::HASH_FAILED.to_string()));
+        let mut shorter = files.clone();
+        shorter.get_mut(&e.package.url).unwrap().1.pop();
+        assert_eq!(fetch_package(&server(shorter), &entry), Err(text::HASH_FAILED.to_string()));
+        // Gone, or the network down.
+        assert!(fetch_package(&server(HashMap::new()), &entry).unwrap_err().contains("404"));
+        let down = |_: &str, _: usize| Err(FetchError::Send("no network".into()));
+        assert_eq!(fetch_package(&down, &entry), Err(text::DOWNLOAD_FAILED.to_string()));
+        // The right hash of a package whose manifest differs from the entry: refused by field.
+        let other = Manifest { name: "Echo 2".into(), ..manifest() };
+        let other_bytes = package(&other);
+        let mut e2 = entry_of(&other, &other_bytes);
+        e2.name = "Echo".into();
+        let text = index::encode(&index::File { v: 1, generated: 0, plugins: vec![e2.clone()] });
+        let entry2 = index::decode(&text, R).unwrap().plugins.remove(0);
+        let mut files2 = HashMap::new();
+        files2.insert(e2.package.url.clone(), (200, other_bytes));
+        assert!(fetch_package(&server(files2), &entry2).unwrap_err().contains("name"));
+    }
+}

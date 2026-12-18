@@ -1,0 +1,201 @@
+//! Plug-ins PR 3: the store through the real launcher, against a server of the test's own on 127.0.0.1 that stands
+//! in for the plug-in repository (`store-test.txt` in the data folder points the test build at it; a normal build
+//! never reads that file). The index is signed with a key pair made in the test, never the owner's. The plug-in is a
+//! shell: a manifest and an empty WebAssembly module. As the update's tests, `open_page` summons the GPUI input
+//! window by its hotkey, types the pinyin of 设置 and presses Enter, then drives the management centre through
+//! `WM_TEST_FORM` and `WM_TEST_SETTINGS` and reads its state lines.
+
+use ft_launcher_win::app::plugin_core::manifest::{self, FileAccess, Manifest, Permissions};
+use ft_launcher_win::app::plugin_store::index::{self, EntryFile, File, PackageFile};
+use ft_launcher_win::app::plugin_store::{install, record, text, zip};
+use ft_launcher_win::app::update_core::hex;
+use ft_launcher_win::app::update_win::crypto::{self, KeyPair};
+use ft_launcher_win::app::{STORE_TEST_FILE, WM_TEST_FORM, WM_TEST_SETTINGS};
+use ft_launcher_win::centre::general::ID_STORE;
+use ft_launcher_win::centre::plugins::ids;
+use ft_launcher_win::windows::Win32::Foundation::{LPARAM, WPARAM};
+use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use crate::desktop::update::{click, close_settings, open_page, query, says, show_page, Answer, Server};
+use crate::kit::*;
+
+const QUERY: usize = 5;
+const CHOOSE: usize = 2;
+const INDEX_PATH: &str = "/releases/download/store-index/index.json";
+const SIG_PATH: &str = "/releases/download/store-index/index.json.sig";
+const PACKAGE_PATH: &str = "/releases/download/shell-v0.1.0/shell-0.1.0.zip";
+
+fn shell_manifest() -> Manifest {
+    Manifest {
+        api: ft_launcher_win::app::plugin_core::API,
+        id: "shell".into(),
+        name: "空壳插件".into(),
+        version: "0.1.0".into(),
+        author: "FinalTools".into(),
+        description: "走查用的空壳插件。".into(),
+        keywords: vec!["shell".into(), "空壳".into()],
+        entry: "shell.wasm".into(),
+        permissions: Permissions { files: vec![FileAccess::Read], net: vec![] },
+        icon: None,
+    }
+}
+
+fn package() -> Vec<u8> {
+    let m = shell_manifest();
+    let text = manifest::encode(&m);
+    zip::write(&[(manifest::FILE, text.as_bytes()), ("shell.wasm", b"\0asm\x01\0\0\0"), ("LICENSE", b"MIT OR Apache-2.0")], true)
+}
+
+/// The index of the shell plug-in and its signature, for a server at `releases`.
+fn signed_index(pair: &KeyPair, releases: &str, package: &[u8]) -> (String, String) {
+    let m = shell_manifest();
+    let entry = EntryFile {
+        id: m.id.clone(),
+        name: m.name.clone(),
+        version: m.version.clone(),
+        author: m.author.clone(),
+        description: m.description.clone(),
+        api: m.api,
+        keywords: m.keywords.clone(),
+        permissions: m.permissions.clone(),
+        icon: None,
+        package: PackageFile { url: format!("{releases}{}", &PACKAGE_PATH["/releases".len()..]), size: package.len() as u64, sha256: hex::encode(&crypto::sha256(package).unwrap()) },
+    };
+    let text = index::encode(&File { v: index::FORMAT, generated: 1, plugins: vec![entry] });
+    let sig = pair.sign(&crypto::sha256(text.as_bytes()).unwrap()).unwrap();
+    (text, index::encode_signature(&sig))
+}
+
+/// `plugins\t<switch>\t<index>\t<job>\t<line>` and the `plugin\t…` lines of one complete state file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StoreLines {
+    switch: String,
+    index: String,
+    job: String,
+    line: String,
+    plugins: Vec<Vec<String>>,
+}
+
+fn store_lines(setup: &Setup) -> Option<StoreLines> {
+    let text = std::fs::read_to_string(setup.state_file()).ok()?;
+    if !text.lines().any(|l| l.starts_with("catalog\t")) {
+        return None;
+    }
+    let mut out = StoreLines::default();
+    let mut seen = false;
+    for l in text.lines() {
+        if let Some(rest) = l.strip_prefix("plugins\t") {
+            let f: Vec<&str> = rest.split('\t').collect();
+            out.switch = f.first().copied().unwrap_or("").to_string();
+            out.index = f.get(1).copied().unwrap_or("").to_string();
+            out.job = f.get(2).copied().unwrap_or("").to_string();
+            out.line = f.get(3).copied().unwrap_or("").to_string();
+            seen = true;
+        } else if let Some(rest) = l.strip_prefix("plugin\t") {
+            out.plugins.push(rest.split('\t').map(str::to_string).collect());
+        }
+    }
+    seen.then_some(out)
+}
+
+fn wait_store(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&StoreLines) -> bool) -> StoreLines {
+    let mut last = None;
+    let ok = wait_until(WAIT, || {
+        if windows_of_process(ft_launcher_win::centre::CLASS, l.pid()).into_iter().any(is_shown) {
+            l.command(WM_TEST_SETTINGS, QUERY);
+        }
+        last = store_lines(setup);
+        last.as_ref().is_some_and(&pred)
+    });
+    assert!(ok, "{what}: not reached; last store lines {last:?}\n{}", desk_report());
+    last.unwrap()
+}
+
+/// Posts a choice of row `row` of list `id`.
+fn choose(l: &Launcher, id: u32, row: usize) {
+    let wp = id as usize | (CHOOSE << 16) | (row << 24);
+    // SAFETY: posting a message with no pointers to this test's own launcher window.
+    unsafe { PostMessageW(Some(l.hwnd), WM_TEST_FORM, WPARAM(wp), LPARAM(0)) }.expect("the post");
+}
+
+fn read_record(setup: &Setup) -> Option<record::Record> {
+    record::decode(&std::fs::read_to_string(setup.data.join(record::FILE)).ok()?).ok()
+}
+
+/// The store through the pages: nothing fetched at start; 商店 opened fetches the index and its signature once and
+/// lists the shell plug-in; its row shows the permissions and the sandbox note; 安装 fetches the package and puts
+/// it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 move the bit in `plugins.json`, 移除… asks, 移除 removes
+/// the folder and the entry; 允许连接插件商店 off on 常规 makes 刷新 dead and no request goes out.
+#[test]
+fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let pair = KeyPair::generate().unwrap();
+    let package = package();
+    let server = Server::start(vec![]);
+    let (index_text, sig_text) = signed_index(&pair, &server.releases(), &package);
+    server.set(vec![(INDEX_PATH, Answer::ok(index_text)), (SIG_PATH, Answer::ok(sig_text)), (PACKAGE_PATH, Answer::ok(package))]);
+    let setup = Setup::new("plugins-p01");
+    std::fs::write(setup.data.join(STORE_TEST_FILE), format!("url\t{}\nkey\t{}\n", server.releases(), hex::encode(&pair.public().unwrap()))).unwrap();
+    let l = setup.start_test_build();
+    let s = wait_store(&l, &setup, "the store's state at start", |s| s.switch == "on");
+    assert_eq!((s.index.as_str(), s.job.as_str(), s.plugins.len()), ("none", "idle", 0), "{s:?}");
+    assert!(server.paths().is_empty(), "nothing fetched at start: {:?}", server.paths());
+
+    // 商店 opened: the index and its signature, once; the shell plug-in listed.
+    open_page(&l, &setup, text::STORE);
+    let s = wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:1" && s.job == "idle");
+    assert_eq!(s.plugins.len(), 0);
+    assert_eq!(server.paths(), vec![INDEX_PATH.to_string(), SIG_PATH.to_string()]);
+    let m = query(&l, &setup, "the list and the status", |m| m.values().any(|v| v.starts_with("插件列表已更新")));
+    assert!(says(&m, text::SOURCE), "{m:?}");
+    // The row chosen: the details, the permissions, the sandbox note.
+    choose(&l, ids::STORE_LIST, 0);
+    let m = query(&l, &setup, "the details", |m| says(m, text::SANDBOX));
+    assert!(says(&m, "空壳插件") && says(&m, "版本 0.1.0") && says(&m, "作者：FinalTools"), "{m:?}");
+    assert!(says(&m, "权限：读取你交给它的文件"), "{m:?}");
+    // 安装: the package fetched, verified and installed.
+    click(&l, ids::INSTALL);
+    let s = wait_store(&l, &setup, "installed", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[1] == "0.1.0" && p[2] == "on"));
+    assert_eq!(s.line, text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 }));
+    assert_eq!(server.paths(), vec![INDEX_PATH.to_string(), SIG_PATH.to_string(), PACKAGE_PATH.to_string()]);
+    let folder = install::folder(&setup.data).join("shell");
+    assert!(folder.join(manifest::FILE).is_file() && folder.join("shell.wasm").is_file() && folder.join("LICENSE").is_file(), "the files under plugins/shell");
+    assert!(!install::folder(&setup.data).join(install::STAGING).join("shell-").exists());
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.plugins.contains_key("shell"))), "plugins.json has the plug-in");
+    query(&l, &setup, "the row marked installed", |m| m.values().any(|v| v == text::INSTALLED_MARK) || says(m, &text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 })));
+
+    // 已安装: the row; 停用 then 启用; the keywords.
+    show_page(&l, &setup, text::INSTALLED);
+    choose(&l, ids::INSTALLED_LIST, 0);
+    let m = query(&l, &setup, "the installed details", |m| says(m, "权限：读取你交给它的文件"));
+    assert!(says(&m, "空壳插件") && says(&m, "版本 0.1.0"), "{m:?}");
+    click(&l, ids::ENABLE);
+    wait_store(&l, &setup, "disabled", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "off"));
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| !r.enabled("shell"))), "plugins.json says disabled");
+    click(&l, ids::ENABLE);
+    wait_store(&l, &setup, "enabled again", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "on"));
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.enabled("shell"))), "plugins.json says enabled");
+    // 移除… asks; 移除 removes the folder and the entry.
+    click(&l, ids::REMOVE);
+    query(&l, &setup, "the confirm", |m| says(m, text::confirm_remove("空壳插件")));
+    click(&l, ids::CONFIRM_REMOVE);
+    let s = wait_store(&l, &setup, "removed", |s| s.plugins.is_empty());
+    assert_eq!(s.line, text::removed("空壳插件"));
+    assert!(!folder.exists(), "the folder is gone");
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| !r.plugins.contains_key("shell"))), "plugins.json forgot the plug-in");
+
+    // 常规: the switch off; 商店's 刷新 then makes no request.
+    show_page(&l, &setup, "常规");
+    query(&l, &setup, "the switch shown", |m| m.values().any(|v| v == text::SWITCH_NOTE));
+    click(&l, ID_STORE);
+    wait_store(&l, &setup, "the switch off", |s| s.switch == "off");
+    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| !r.store_allowed)), "plugins.json says off");
+    show_page(&l, &setup, text::STORE);
+    query(&l, &setup, "the page says the store is off", |m| says(m, text::STORE_OFF));
+    click(&l, ids::REFRESH);
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert_eq!(server.paths().len(), 3, "no request with the switch off: {:?}", server.paths());
+    close_settings(&l);
+    l.quit();
+}

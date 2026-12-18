@@ -941,6 +941,8 @@ dependencies = [
  "ft-clip-win",
  "ft-common",
  "ft-launcher-core",
+ "ft-plugin-core",
+ "ft-plugin-store",
  "ft-prefs-core",
  "ft-ui",
  "ft-update-core",

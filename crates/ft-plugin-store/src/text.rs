@@ -107,6 +107,11 @@ pub fn version_update_line(installed: &Version, available: &Version) -> String {
     format!("已安装 {installed}，可更新到 {available}")
 }
 
+/// The store lists an older version than the one installed.
+pub fn version_installed_newer(installed: &Version, listed: &Version) -> String {
+    format!("已安装 {installed}，商店列出的是 {listed}")
+}
+
 pub fn author_line(author: &str) -> String {
     format!("作者：{author}")
 }
@@ -157,7 +162,7 @@ mod tests {
         for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, SANDBOX, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, PICK_ONE, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, NO_PERMISSIONS] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        for t in [http(429), fetched(0), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), version_line(&v), version_update_line(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x")] {
+        for t in [http(429), fetched(0), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), version_line(&v), version_update_line(&v, &v), version_installed_newer(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x")] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         assert_eq!(keywords_line(&["a".into(), "b".into()]), "触发关键字：a、b");

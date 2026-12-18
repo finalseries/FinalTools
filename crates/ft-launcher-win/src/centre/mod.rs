@@ -20,6 +20,7 @@ mod kit;
 mod launcher;
 pub mod more;
 pub mod page;
+pub mod plugins;
 pub mod quiet;
 
 use std::cell::{Cell, RefCell};
@@ -58,8 +59,6 @@ use launcher::Reason;
 
 /// The window's title.
 pub const TITLE: &str = "FinalTools";
-/// What the 插件 page says.
-pub const PLUGINS_SOON: &str = "敬请期待";
 /// The window's class: GPUI's own, shared by every window GPUI makes.
 pub const CLASS: &str = "Zed::Window";
 
@@ -526,7 +525,9 @@ fn page_event(page: PageId, event: &Event) {
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => {
             let _ = more::event(event);
         }
-        PageId::Plugins => {}
+        PageId::PluginStore | PageId::PluginsInstalled => {
+            let _ = plugins::event(event);
+        }
     }
 }
 
@@ -604,14 +605,14 @@ fn build_scene() -> Scene {
         }
         PageId::Commands => commands::items(&mut items),
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::items(&mut items),
-        PageId::Plugins => items.push(kit::note(PLUGINS_SOON)),
+        PageId::PluginStore | PageId::PluginsInstalled => plugins::items(&mut items),
     }
     Scene { rail, tabs, page: VISIT.with(|v| v.get()), title: page.title().to_string(), items, focus: FOCUS.with(|f| f.get()) }
 }
 
 /// The window gives the keyboard to button `id` of the page shown and brings it into view: a confirm row's 取消, as
 /// the row appears (SAFE-404), so that Enter cancels.
-fn focus_on(id: kit::Id) {
+pub(super) fn focus_on(id: kit::Id) {
     let asks = FOCUS_ASKS.with(|a| a.replace(a.get().wrapping_add(1)).wrapping_add(1));
     FOCUS.with(|f| f.set(Some((id, asks))));
 }
@@ -620,7 +621,8 @@ fn focus_on(id: kit::Id) {
 /// tests install none).
 fn listed(id: PageId) -> bool {
     match id {
-        PageId::Launcher | PageId::Plugins => true,
+        PageId::Launcher => true,
+        PageId::PluginStore | PageId::PluginsInstalled => plugins::installed(),
         PageId::General => GENERAL.with(|g| g.get().is_some()),
         PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
         PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
@@ -823,7 +825,8 @@ fn enter_page(id: PageId, now: Current) -> bool {
         PageId::Hotkeys => hotkeys.is_some(),
         PageId::Quiet => quiet.is_some(),
         PageId::Commands => commands::installed(),
-        PageId::Launcher | PageId::Plugins => true,
+        PageId::Launcher => true,
+        PageId::PluginStore | PageId::PluginsInstalled => plugins::create(id),
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::create(id),
     };
     if !ready {
@@ -833,6 +836,9 @@ fn enter_page(id: PageId, now: Current) -> bool {
     // What the page left held goes with it: the 程序文件名 box's text (Q11 a), the 指令 page's rows and check.
     if !more::is_more(id) {
         more::forget();
+    }
+    if !plugins::is_plugins(id) {
+        plugins::forget();
     }
     commands::dispose();
     PAGE.with(|p| p.set(id));
@@ -856,7 +862,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
         PageId::Hotkeys => command_hotkeys::enter(),
         PageId::Quiet => quiet::enter(),
         PageId::Commands => commands::enter(),
-        PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About | PageId::Plugins => {}
+        PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About | PageId::PluginStore | PageId::PluginsInstalled => {}
     }
     if id == PageId::Hotkeys {
         hotkeys_retry();
@@ -898,6 +904,7 @@ fn hide_now() {
     // The 指令 page lets go of its rows, names and pending work before any later refresh could reach it.
     commands::dispose();
     more::forget();
+    plugins::forget();
     // Sketch 3.2: the window's going ends a recording, on every path.
     if end_hotkeys_page() {
         log("settings: recording ended (window closed)");
@@ -1000,6 +1007,24 @@ pub fn install_commands(hooks: CommandsHooks) {
 pub fn commands_changed() {
     commands::changed();
     if shows(PageId::Commands) {
+        dirty();
+    }
+}
+
+/// Installs the 插件 pages' hooks; from then on the window lists 商店 and 已安装. Called once, before the message loop.
+pub fn install_plugins(hooks: plugins::PluginsHooks) {
+    plugins::install(hooks);
+}
+
+/// The store's state changed (an index or a package came back, the switch moved): a 插件 page shows it, if one is
+/// shown, and 常规's switch follows.
+pub fn plugins_changed() {
+    let Some(page) = shown_page() else { return };
+    if plugins::is_plugins(page) {
+        plugins::refresh();
+        dirty();
+    } else if page == PageId::General {
+        general::refresh();
         dirty();
     }
 }
@@ -2137,8 +2162,14 @@ mod tests {
         run_queue(|| {}, || test_current().map(|c| c.launcher), |next| PINNED.store(u32::from(next.pinned_limit), Ordering::SeqCst));
     }
 
+    /// The 插件 pages as a test has them: a store that does not connect (so entering 商店 fetches nothing).
+    fn plugins_hooks_for_tests() {
+        install_plugins(plugins::PluginsHooks { current: || Some(plugins::PluginsNow { store_allowed: false, ..plugins::tests::now() }), act: |_| unreachable!() });
+    }
+
     /// The window as a test has it: shown, with no native window behind it, on `page`.
     fn shown_on(page: PageId) {
+        plugins_hooks_for_tests();
         HOOKS.with(|h| h.set(Some(Hooks { run: test_run, current: test_current })));
         OPEN.with(|o| o.set(true));
         begin(test_current().expect("values"), page);
@@ -2148,8 +2179,8 @@ mod tests {
         on_told(Told::Ui(event));
     }
 
-    /// With no hooks of the app installed, the window lists what needs none: 输入窗 and 插件. The rail still shows
-    /// its four functions.
+    /// With only the 插件 pages' hooks installed, the window lists what needs no other hooks: 输入窗, and 商店 and
+    /// 已安装 under 插件. The rail still shows its four functions.
     #[test]
     fn the_rail_has_four_functions_and_a_function_with_one_page_has_no_page_column() {
         std::thread::spawn(|| {
@@ -2159,18 +2190,25 @@ mod tests {
             assert_eq!(scene.rail.iter().map(|r| r.selected).collect::<Vec<_>>(), [false, false, false, true]);
             assert!(scene.tabs.is_empty(), "输入窗 alone under 设置 here: no page column");
             assert_eq!(scene.title, "输入窗");
-            assert_eq!(pages_shown(), [PageId::Plugins, PageId::Launcher]);
-            // A click on 插件: the page says what is to come, and a new visit begins.
+            assert_eq!(pages_shown(), [PageId::PluginStore, PageId::PluginsInstalled, PageId::Launcher]);
+            // A click on 插件: its first page, 商店, with the two pages in the column, and a new visit begins.
             let before = scene.page;
             told(Event::Rail(2));
             let scene = build_scene();
-            assert_eq!(shown_page(), Some(PageId::Plugins));
-            assert_eq!(scene.items, [kit::note(PLUGINS_SOON)]);
+            assert_eq!(shown_page(), Some(PageId::PluginStore));
+            assert_eq!(scene.tabs.iter().map(|t| (t.label.as_str(), t.selected)).collect::<Vec<_>>(), [("商店", true), ("已安装", false)]);
+            assert_eq!(scene.title, "商店");
+            assert!(scene.items.contains(&kit::warn(ft_plugin_store::text::STORE_OFF)), "{:?}", scene.items);
             assert_ne!(scene.page, before);
             assert_eq!(scene.rail.iter().position(|r| r.selected), Some(2));
+            // The second page of the column.
+            told(Event::Tab(1));
+            let scene = build_scene();
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
+            assert_eq!(scene.title, "已安装");
             // A function with no page listed here keeps the page shown.
             told(Event::Rail(0));
-            assert_eq!(shown_page(), Some(PageId::Plugins));
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
             told(Event::Rail(3));
             assert_eq!(shown_page(), Some(PageId::Launcher));
         })
@@ -2183,14 +2221,15 @@ mod tests {
     #[test]
     fn an_entry_lands_on_its_page() {
         std::thread::spawn(|| {
+            plugins_hooks_for_tests();
             install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None });
             assert_eq!(landing(None, None), Some(PageId::Launcher), "closed: the first page of 设置 listed");
             assert_eq!(landing(None, Some(PageId::Hotkeys)), Some(PageId::Hotkeys));
             assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Launcher), "指令 is not listed without its hooks");
             assert_eq!(landing(Some(PageId::Hotkeys), None), None, "open on a page of 设置: it stays");
-            assert_eq!(landing(Some(PageId::Plugins), None), Some(PageId::Launcher), "open elsewhere: 设置 comes up");
+            assert_eq!(landing(Some(PageId::PluginStore), None), Some(PageId::Launcher), "open elsewhere: 设置 comes up");
             assert_eq!(landing(Some(PageId::Launcher), Some(PageId::Launcher)), None);
-            assert_eq!(landing(Some(PageId::Launcher), Some(PageId::Plugins)), Some(PageId::Plugins));
+            assert_eq!(landing(Some(PageId::Launcher), Some(PageId::PluginsInstalled)), Some(PageId::PluginsInstalled));
         })
         .join()
         .unwrap();
@@ -2214,7 +2253,7 @@ mod tests {
             // Esc has nothing typed to put back; a value that passes lets the switch through.
             told(Event::Typed(launcher::ID_PINNED, "9".into()));
             told(Event::Rail(2));
-            assert_eq!((shown_page(), PINNED.load(Ordering::SeqCst)), (Some(PageId::Plugins), 9));
+            assert_eq!((shown_page(), PINNED.load(Ordering::SeqCst)), (Some(PageId::PluginStore), 9));
             // A close hides the window and leaves nothing of the opening.
             on_told(Told::Close);
             assert_eq!(shown_page(), None);
