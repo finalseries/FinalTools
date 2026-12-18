@@ -1457,6 +1457,7 @@ fn hide_from_outside() {
 /// A summon from the tray (REQ-411): the second start's path, at the pointer's monitor, asking no gate and never a
 /// focused hotkey; the history through the same summon with its mode.
 fn summon_from_tray(mode: Mode) {
+    gui::message_taken();
     refresh_monitors();
     let pointer = Monitors::pointer_now();
     match with(|a| (!a.monitors.infos.is_empty()).then(|| a.monitors.place_input(pointer))).flatten() {
@@ -6018,6 +6019,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if summon_refused_by_dialog("a second start") {
                 return Some(LRESULT(0));
             }
+            gui::message_taken();
             refresh_monitors();
             let pointer = Monitors::pointer_now();
             match with(|a| (!a.monitors.infos.is_empty()).then(|| a.monitors.place_input(pointer))).flatten() {
