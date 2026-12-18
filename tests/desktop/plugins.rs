@@ -212,6 +212,11 @@ fn png(w: u32, h: u32, bgra: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Whether the page shows `text` as a heading (the state file's `heading_<n>` lines).
+fn headed(m: &std::collections::BTreeMap<String, String>, text: &str) -> bool {
+    m.iter().any(|(k, v)| k.starts_with("heading_") && v == text)
+}
+
 fn read_record(setup: &Setup) -> Option<record::Record> {
     record::decode(&std::fs::read_to_string(setup.data.join(record::FILE)).ok()?).ok()
 }
@@ -248,7 +253,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     // The row chosen: the details, the permissions, the sandbox note.
     choose(&l, ids::STORE_LIST, 0);
     let m = query(&l, &setup, "the details", |m| says(m, text::SANDBOX));
-    assert!(says(&m, "空壳插件") && says(&m, "版本 0.1.0") && says(&m, "作者：FinalTools"), "{m:?}");
+    assert!(headed(&m, "空壳插件") && says(&m, "版本 0.1.0") && says(&m, "作者：FinalTools"), "{m:?}");
     assert!(says(&m, "权限：读取你交给它的文件"), "{m:?}");
     capture(&l, "store-details");
     // 安装: the package fetched, verified and installed.
@@ -266,7 +271,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     show_page(&l, &setup, text::INSTALLED);
     choose(&l, ids::INSTALLED_LIST, 0);
     let m = query(&l, &setup, "the installed details", |m| says(m, "权限：读取你交给它的文件"));
-    assert!(says(&m, "空壳插件") && says(&m, "版本 0.1.0"), "{m:?}");
+    assert!(headed(&m, "空壳插件") && says(&m, "版本 0.1.0"), "{m:?}");
     click(&l, ids::ENABLE);
     wait_store(&l, &setup, "disabled", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "off"));
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| !r.enabled("shell"))), "plugins.json says disabled");

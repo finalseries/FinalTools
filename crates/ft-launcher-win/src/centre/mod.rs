@@ -1970,19 +1970,24 @@ fn names_left(fields: &[LauncherField], custom_typed: bool) -> String {
 // Test seams.
 
 /// Test builds only: the window as the state file says it: whether it shows, the pages it lists, its page, and
-/// each line of the page that says something.
+/// each line of the page that says something (texts and headings counted apart, so a heading added to a page moves
+/// no text's number).
 #[cfg(feature = "desktop-tests")]
 pub fn test_lines() -> String {
     let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
     let Some(page) = shown_page() else { return "settings_open\t0\n".to_string() };
     let pages = pages_shown().iter().map(|p| p.title()).collect::<Vec<_>>().join(",");
     let mut out = format!("settings_open\t1\nsettings_pages\t{pages}\nsettings_page\t{}\nsettings_recording\t{}\n", page.title(), u8::from(recording()));
-    let mut texts = 0;
+    let (mut texts, mut headings) = (0, 0);
     for item in &build_scene().items {
         match item {
             Item::Text { text, .. } if !text.is_empty() => {
                 out.push_str(&format!("settings_text_{texts}\t{}\n", esc(text)));
                 texts += 1;
+            }
+            Item::Heading(text) => {
+                out.push_str(&format!("settings_heading_{headings}\t{}\n", esc(text)));
+                headings += 1;
             }
             Item::Switch { id, on, .. } => out.push_str(&format!("settings_switch_{id}\t{}\n", u8::from(*on))),
             Item::Choice { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
