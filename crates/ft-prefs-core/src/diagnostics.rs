@@ -282,7 +282,7 @@ mod tests {
         assert!(t.contains("屏幕 2：1920 × 1080，DPI 96（100%）\n"), "{t}");
         assert!(t.contains("自添条目：1\n") && t.contains("别名：2\n") && t.contains("固定：1\n"), "{t}");
         assert!(t.contains("最近区：1\n") && t.contains("学习记录：1\n"), "{t}");
-        assert!(t.contains("搜索引擎：4（启用 3）\n"), "{t}");
+        assert!(t.contains("搜索引擎：4（启用 1）\n"), "{t}");
         assert!(t.contains("剪贴板历史：共 10 条（文本 8、图片 1、文件 1），置顶 2 条\n"), "{t}");
         assert!(t.ends_with("详细日志：关\n"), "{t}");
     }

@@ -67,7 +67,7 @@ use crate::icons::{self, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::info;
 use crate::picker;
-use crate::settings;
+use crate::centre as settings;
 use crate::tool::Started;
 use crate::instance::{self, Acquired, Handover, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
@@ -135,7 +135,7 @@ pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
 /// Test builds only: a window of FinalTools comes to the front (CW-13); wParam 1 closes it again.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_FRONT: u32 = WM_APP + 0x32;
-/// Test builds only: a command for the live settings window (04-preferences' 10.2); wParam names it.
+/// Test builds only: a command for the management centre while it shows (`centre::TestCommand`); wParam names it.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_SETTINGS: u32 = WM_APP + 0x35;
 /// Test builds only: the next clipboard write of a take fails after the clipboard was emptied (the way CP-17
@@ -160,15 +160,14 @@ pub const WM_TEST_RECORD: u32 = WM_APP + 0x3A;
 /// result goes to `backup-result.txt`: `ok` or `refused`, a tab, the notice. Returns 1 done, 2 refused, 0 unknown.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_BACKUP: u32 = WM_APP + 0x50;
-/// Test builds only (04's PR 9): one control of the 剪贴板历史, 动作, 数据 or 关于 page acted on as a person would.
-/// wParam: bits 0-15 the control's id, bits 16-23 the action (0 click, 1 type and commit, 2 select a row, 3 type
-/// without committing), bits 24-39 the row. The text typed is `form-input.txt` in the data folder, UTF-8. Posted:
-/// a confirm may open. Returns 1 if the control exists, else 0.
+/// Test builds only: one control of the management centre's page acted on as a person would (`centre::test_act`).
+/// wParam: bits 0-15 the control's id, bits 16-23 the action (0 click, 1 type and commit, 2 choose an option or a
+/// row, 3 type without committing), bits 24-39 the row. The text typed is `form-input.txt` in the data folder,
+/// UTF-8. Posted: a confirm may open. Returns 1 if the centre shows, else 0.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_FORM: u32 = WM_APP + 0x3C;
 /// Test builds only (04's PR 6): the hub's fault seam (finding 14 of review round 2): wParam 0x100 makes the next save
-/// of the hub refused, 0x101 makes it answer Stale twice, and returns 1. Any other wParam is one of the 免打扰 page's
-/// commands (sketch 8.3, `settings::test_quiet`), and the state is written after it.
+/// of the hub refused, 0x101 makes it answer Stale twice, and returns 1. Any other wParam returns 0.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_QUIET: u32 = WM_APP + 0x3B;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
@@ -1371,20 +1370,6 @@ fn disable_action(b: ft_actions_core::registry::Builtin, off: bool) -> Option<St
         }
     }
     Some(FILE_CHANGED.to_string())
-}
-
-/// Test builds only (WM_TEST_SETTINGS 7): runs the 指令 page's test script from `commands-script.txt` in the data
-/// folder. 1 if it ran whole.
-#[cfg(feature = "desktop-tests")]
-fn commands_script() -> isize {
-    let Some(path) = with(|a| a.store.dir().join("commands-script.txt")) else { return 0 };
-    match std::fs::read_to_string(&path) {
-        Ok(script) => isize::from(settings::commands::test_script(&script)),
-        Err(e) => {
-            log(&format!("settings: the test script could not be read ({e})"));
-            0
-        }
-    }
 }
 
 // -------------------------------------------------------------------------------------------- 04's tray
@@ -6045,7 +6030,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if inactive && !modal_open() && !counts_as_ours(other) {
                 // Toward this program's settings window, once it is up, the hide waits until that activation has
                 // finished (04's D9); every other deactivation is handled here, as before.
-                let toward_settings = crate::settings::is_other(other);
+                let toward_settings = crate::centre::is_other(other);
                 // This window shows the history only; the input window's deactivation is in `gui`.
                 if history_shown() && !with(|a| std::mem::take(&mut a.history.hold)).unwrap_or(false) {
                     if toward_settings {
@@ -6285,12 +6270,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             };
             if armed != 0 {
                 QUIET_FAULT.with(|f| f.set(armed));
-                return Some(LRESULT(1));
             }
-            // The page's own handlers (8.3); the state is written once the command returns, as WM_TEST_SETTINGS does.
-            let done = settings::test_quiet(wp.0);
-            write_test_state();
-            Some(LRESULT(done))
+            Some(LRESULT(isize::from(armed != 0)))
         }
         #[cfg(feature = "desktop-tests")]
         WM_TEST_BACKUP => {
@@ -6304,15 +6285,15 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         #[cfg(feature = "desktop-tests")]
         WM_TEST_SETTINGS => {
-            // The state is written once the command returns, from the controls as they stand then: a change made
-            // only inside the settings window reaches the file through no other event.
-            let done = if wp.0 & 0xFFFF == 7 { commands_script() } else { settings::test_command(settings::TestCommand::from_wparam(wp.0)) };
+            // The state is written once the command returns, from the page as it stands then: a change made only
+            // inside the management centre reaches the file through no other event.
+            let done = settings::test_command(settings::TestCommand::from_wparam(wp.0));
             write_test_state();
             Some(LRESULT(done))
         }
         #[cfg(feature = "desktop-tests")]
         WM_TEST_FORM => {
-            let id = (wp.0 & 0xFFFF) as u16;
+            let id = (wp.0 & 0xFFFF) as u32;
             let action = ((wp.0 >> 16) & 0xFF) as u8;
             let row = (wp.0 >> 24) & 0xFFFF;
             let text = if matches!(action, 1 | 3) {
@@ -6320,8 +6301,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             } else {
                 String::new()
             };
-            // PR B: a click on an update switch of 常规, which has no form of its own.
-            let done = settings::more::test_act(id, action, row, &text) || (action == 0 && settings::general::test_click(id));
+            let done = settings::test_act(id, action, row, &text);
             write_test_state();
             Some(LRESULT(isize::from(done)))
         }

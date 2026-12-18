@@ -125,6 +125,8 @@ pub(super) fn run() -> bool {
                 unsafe { PostQuitMessage(0) };
             }
         });
+        // The management centre, hidden until it is asked for.
+        settings::make(cx, ask_own_loop);
         // Until the window exists, the messages already waiting are handled by the own loop, as before.
         ask_own_loop();
     })
@@ -372,7 +374,8 @@ pub(super) fn enter_own_loop() {
 fn own_loop() -> bool {
     let mut msg = MSG::default();
     loop {
-        if holds_focus() {
+        // While a hotkey field of the management centre records, its keys are taken here, before GPUI sees them.
+        if holds_focus() && !settings::swallowing() {
             return true;
         }
         // SAFETY: the standard message loop of this thread.
@@ -504,15 +507,15 @@ fn on_event(event: InputEvent, at: u32) {
     }
 }
 
-/// A click on the brand logo: the input window hides and the settings open (the management centre, once it
-/// exists), as a click on a notice's entry opens them. Nothing opens while a menu, prompt or dialog of ours is up.
+/// A click on the brand logo: the input window hides and the management centre opens on 指令, as a click on a
+/// notice's entry opens it on 快捷键. Nothing opens while a menu, prompt or dialog of ours is up.
 fn logo_clicked() {
     if nested_loop_running(handles().hwnd) || crate::dialogs::system_dialog_open() {
         log("input window: the logo clicked while a dialog is open; nothing opened");
         return;
     }
     log("input window: the logo clicked");
-    open_settings_at(|h| settings::Entry::Notice { launcher: h }, None);
+    open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::Commands));
 }
 
 /// A frame that drew these is on the screen. A confirm step and the front rows are reported to the session once
@@ -567,7 +570,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if inactive && !modal_open() && !counts_as_ours(other) && !history_shown() {
                 // Toward this program's settings window, once it is up, the hide waits until that activation has
                 // finished (04's D9); every other deactivation is handled here.
-                if crate::settings::is_other(other) {
+                if crate::centre::is_other(other) {
                     defer_deactivation(Mode::Launcher);
                 } else {
                     dispatch(Event::Deactivated);

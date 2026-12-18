@@ -19,7 +19,16 @@ use ft_launcher_core::settings::{InputRetention, Settings};
 use ft_launcher_core::user::UserData;
 
 const AT: PlaceInput = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
-const SEARCHES: [&str; 3] = ["用必应搜索", "用Google搜索", "用百度搜索"];
+const SEARCHES: [&str; 3] = ["用Google搜索", "用必应搜索", "用百度搜索"];
+
+/// The default list with every engine switched on: Google, 必应, 百度. The default itself enables Google alone.
+fn all_on() -> ActionSettings {
+    let mut s = ActionSettings::default();
+    for e in &mut s.engines {
+        e.enabled = true;
+    }
+    s
+}
 
 fn monitors() -> Vec<MonitorInfo> {
     let b = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
@@ -151,7 +160,7 @@ fn with_bring_in(b: BringIn) -> ActionSettings {
 /// the three web searches, with no pinned or recent area (REQ-302, REQ-325).
 #[test]
 fn k12_attached_text_offers_only_its_content_actions() {
-    let mut h = H::new(ActionSettings::default(), &[r"D:\docs\readme.txt"]);
+    let mut h = H::new(all_on(), &[r"D:\docs\readme.txt"]);
     h.summon_after_copy("hello", 500);
     assert_eq!(h.attached_text().as_deref(), Some("hello"));
     assert_eq!(h.picks(), SEARCHES);
@@ -164,7 +173,7 @@ fn k12_attached_text_offers_only_its_content_actions() {
 /// search and still search the attached text; nothing recognizes or searches the typed text (REQ-302, REQ-309).
 #[test]
 fn k12_typing_finds_names_and_the_web_search_still_searches_the_attached_text() {
-    let mut h = H::new(ActionSettings::default(), &[r"D:\docs\readme.txt"]);
+    let mut h = H::new(all_on(), &[r"D:\docs\readme.txt"]);
     h.summon_after_copy("hello", 500);
     h.type_text("bing");
     assert_eq!(h.picks(), ["用必应搜索", "取色"]);
@@ -282,7 +291,7 @@ fn hiding_drops_it_and_the_view_holds_no_content_action() {
 /// the engine, not the text (03's REQ-307 leaves the wording open; the sketch's codex 1).
 #[test]
 fn a_running_attached_action_keeps_no_content() {
-    let mut h = H::new(ActionSettings::default(), &[]);
+    let mut h = H::new(all_on(), &[]);
     h.summon_after_copy("hello", 100);
     let (ticket, action) = h.run("用必应搜索");
     assert_eq!(search_of(&action).1, "hello", "the run itself carries the text to the executor");
@@ -307,7 +316,7 @@ fn a_running_attached_action_keeps_no_content() {
 /// A content action run from typed text fails as before PR 4: the notice carries the action.
 #[test]
 fn a_typed_content_action_fails_as_before() {
-    let mut h = H::new(ActionSettings::default(), &[]);
+    let mut h = H::new(all_on(), &[]);
     h.summon_with(None);
     h.type_text("hello");
     let (ticket, action) = h.run("用必应搜索");
@@ -407,7 +416,7 @@ fn learning_keys_on_the_typed_text() {
 /// keep the order they are offered in.
 #[test]
 fn content_hits_rank_with_entries_and_named_actions_by_the_01_order() {
-    let mut h = H::new(ActionSettings::default(), &[r"D:\docs\搜索工具.txt"]);
+    let mut h = H::new(all_on(), &[r"D:\docs\搜索工具.txt"]);
     h.summon_after_copy("hello", 100);
     h.type_text("搜索");
     let expected = {

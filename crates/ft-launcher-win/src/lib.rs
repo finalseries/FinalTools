@@ -4,6 +4,7 @@ pub mod app;
 mod backup_dialogs;
 /// Compile-time base64, for the committed brand assets.
 pub mod base64;
+pub mod centre;
 mod backup_disk;
 pub mod copy;
 pub mod dialogs;
@@ -25,7 +26,6 @@ pub mod picker;
 pub mod memprobe;
 pub mod monitors;
 pub mod render;
-pub mod settings;
 pub mod sources;
 pub mod startup;
 pub mod storage;

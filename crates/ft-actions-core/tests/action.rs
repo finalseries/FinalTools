@@ -5,8 +5,17 @@ use ft_actions_core::content::{Attached, Context, FileRef, ItemKind};
 use ft_actions_core::offer::{offer, ContentAction, Offer};
 use ft_actions_core::settings::ActionSettings;
 
+/// The default list with every engine switched on: Google, 必应, 百度. The default itself enables Google alone.
+fn all_on() -> ActionSettings {
+    let mut s = ActionSettings::default();
+    for e in &mut s.engines {
+        e.enabled = true;
+    }
+    s
+}
+
 fn after(typed: &str) -> Vec<ContentAction> {
-    match offer(&Context { attached: None, typed, window: None }, &ActionSettings::default()) {
+    match offer(&Context { attached: None, typed, window: None }, &all_on()) {
         Offer::Query { after, .. } => after,
         other => panic!("{typed:?}: {other:?}"),
     }
@@ -15,7 +24,7 @@ fn after(typed: &str) -> Vec<ContentAction> {
 #[test]
 fn an_action_shows_the_name_of_its_content_action() {
     let names: Vec<String> = after("github.com").into_iter().map(|c| Action::Content(c).display().into_owned()).collect();
-    assert_eq!(names, ["打开网址", "用必应搜索", "用Google搜索", "用百度搜索"]);
+    assert_eq!(names, ["打开网址", "用Google搜索", "用必应搜索", "用百度搜索"]);
 }
 
 /// Every action of PR 2 hands its target to another window: the browser or the file manager.
@@ -50,7 +59,7 @@ fn a_web_search_exposes_the_text_it_searches() {
         .collect();
     assert_eq!(typed, ["a&b #1 中文"; 3]);
     let attached = Attached::Text(" hello ".into());
-    let Offer::Query { searched, .. } = offer(&Context { attached: Some(&attached), typed: "bing", window: None }, &ActionSettings::default())
+    let Offer::Query { searched, .. } = offer(&Context { attached: Some(&attached), typed: "bing", window: None }, &all_on())
     else {
         panic!("a query with attached text");
     };

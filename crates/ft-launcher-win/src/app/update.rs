@@ -36,9 +36,9 @@ use ft_update_core::version::Version;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
 
-use crate::settings;
-use crate::settings::general::UpdateEdit;
-use crate::settings::more::{UpdateAct, UpdateNow};
+use crate::centre as settings;
+use crate::centre::general::UpdateEdit;
+use crate::centre::more::{UpdateAct, UpdateNow};
 use crate::util::log;
 
 /// A check or a download came back; posted by its thread to the launcher window. `WM_APP + 0x3D`: the first value

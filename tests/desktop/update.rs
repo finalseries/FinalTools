@@ -16,8 +16,8 @@ use ft_launcher_win::app::update_core::record::{self, Record, Switches};
 use ft_launcher_win::app::update_core::{base64, hex, installer, text};
 use ft_launcher_win::app::update_win::crypto::{self, KeyPair};
 use ft_launcher_win::app::{UPDATE_TEST_FILE, WM_TEST_FORM, WM_TEST_SETTINGS};
-use ft_launcher_win::settings::general::{ID_AUTO_CHECK, ID_AUTO_INSTALL};
-use ft_launcher_win::settings::more::ids;
+use ft_launcher_win::centre::general::{ID_AUTO_CHECK, ID_AUTO_INSTALL};
+use ft_launcher_win::centre::more::ids;
 use ft_launcher_win::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -27,7 +27,7 @@ use crate::kit::*;
 const QUERY: usize = 5;
 const CLOSE: usize = 3;
 const CLICK: usize = 0;
-const CLASS: &str = ft_launcher_win::settings::CLASS;
+const CLASS: &str = ft_launcher_win::centre::CLASS;
 /// The version the test server offers: above any version this program will carry for a while.
 const NEW: &str = "9.9.9";
 const MANIFEST_PATH: &str = "/releases/latest/download/FinalTools-update.json";
@@ -255,8 +255,9 @@ fn line<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     m.get(key).map_or("", String::as_str)
 }
 
-fn form(m: &BTreeMap<String, String>, id: u16) -> &str {
-    line(m, &format!("form_{id}"))
+/// Whether a line of the page shown says `text` (`settings_text_<n>` in the state).
+fn says(m: &BTreeMap<String, String>, text: impl AsRef<str>) -> bool {
+    m.iter().any(|(k, v)| k.starts_with("text_") && v == text.as_ref())
 }
 
 fn picked(s: &State) -> Option<&str> {
@@ -295,9 +296,9 @@ fn show_page(l: &Launcher, setup: &Setup, title: &str) -> BTreeMap<String, Strin
 }
 
 /// Posts a click on control `id` (a form button of 关于, or an update switch of 常规).
-fn click(l: &Launcher, id: u16) {
+fn click(l: &Launcher, id: u32) {
     assert_eq!(pid_of(l.hwnd), l.pid(), "this test's launcher");
-    let wp = usize::from(id) | (CLICK << 16);
+    let wp = id as usize | (CLICK << 16);
     // SAFETY: posting a message with no pointers to this test's own launcher window.
     unsafe { PostMessageW(Some(l.hwnd), WM_TEST_FORM, WPARAM(wp), LPARAM(0)) }.expect("the post");
 }
@@ -358,14 +359,14 @@ fn u01_the_pages_show_the_update_and_a_manual_check_asks_once() {
 
     // 关于: the note, the version, the status; then one more check.
     show_page(&l, &setup, "关于");
-    let m = query(&l, &setup, "关于 shown", |m| form(m, ids::UPDATE_LINE) == expected);
-    assert_eq!(form(&m, ids::ABOUT_NOTE), text::ABOUT_NOTE);
-    assert_eq!(form(&m, ids::VERSION), format!("版本 {}", env!("CARGO_PKG_VERSION")));
+    let m = query(&l, &setup, "关于 shown", |m| says(m, &expected));
+    assert!(says(&m, text::ABOUT_NOTE), "the note: {m:?}");
+    assert!(says(&m, format!("版本 {}", env!("CARGO_PKG_VERSION"))), "the version: {m:?}");
     let u = update_line(&setup).unwrap();
     assert!(u.check && !u.install && u.page, "{u:?}");
     click(&l, ids::CHECK_UPDATE);
     assert!(wait_until(WAIT, || manifest_requests(&server).len() == 2), "the second request: {:?}", server.paths());
-    query(&l, &setup, "the new version found again", |m| form(m, ids::UPDATE_LINE) == expected);
+    query(&l, &setup, "the new version found again", |m| says(m, &expected));
     let u = update_line(&setup).unwrap();
     assert!(u.check && !u.install && u.page, "{u:?}");
     let heads = manifest_requests(&server);
@@ -381,7 +382,7 @@ fn u01_the_pages_show_the_update_and_a_manual_check_asks_once() {
     click(&l, ids::OPEN_RELEASE);
     let page = format!("{}/tag/v{NEW}", server.releases());
     l.wait("the download page handed to the browser seam", |s| s.opened.contains(&page));
-    query(&l, &setup, "the page said opened", |m| form(m, ids::UPDATE_LINE) == text::OPENED);
+    query(&l, &setup, "the page said opened", |m| says(m, text::OPENED));
     close_settings(&l);
     assert_eq!(manifest_requests(&server).len(), 2, "two requests in all: {:?}", server.paths());
     assert!(!setup.data.join(installer::FOLDER).exists(), "nothing downloaded: not an installed copy");
@@ -457,13 +458,13 @@ fn u03_an_installed_copy_downloads_in_the_background_and_installs_on_the_button_
 
     // The button: started at once, with the silent command line.
     open_page(&l, &setup, "关于");
-    query(&l, &setup, "关于 shows the waiting update", |m| form(m, ids::UPDATE_LINE) == text::ready(&version, true));
+    query(&l, &setup, "关于 shows the waiting update", |m| says(m, text::ready(&version, true)));
     click(&l, ids::INSTALL_UPDATE);
     assert!(wait_until(WAIT, || handed(&setup).contains("install\t")), "the installer start recorded:\n{}", handed(&setup));
     let log_file = setup.data.join(installer::FOLDER).join(installer::LOG);
     let want = format!("install\t{}\t{}\n", file.display(), installer::args(&log_file).join("\t")).replace('\\', "\\\\");
     assert!(handed(&setup).contains(&want), "the silent command line:\n{}\nwanted {want}", handed(&setup));
-    query(&l, &setup, "installing", |m| form(m, ids::UPDATE_LINE) == text::installing(&version));
+    query(&l, &setup, "installing", |m| says(m, text::installing(&version)));
     assert_eq!(handed(&setup).matches("install\t").count(), 1, "started once");
     // The test build does not close: after the install wait the policy says so, and the file still waits.
     let u = wait_update_for(&l, &setup, Duration::from_secs(12), "the install given up", |u| u.phase == "ready");
@@ -504,7 +505,7 @@ fn u04_a_bad_signature_a_wrong_hash_and_no_release_each_say_so() {
 
     // 1. Another key's signature.
     click(&l, ids::CHECK_UPDATE);
-    query(&l, &setup, "unverifiable", |m| form(m, ids::UPDATE_LINE) == text::UNVERIFIABLE);
+    query(&l, &setup, "unverifiable", |m| says(m, text::UNVERIFIABLE));
     let u = update_line(&setup).unwrap();
     assert!(u.check && !u.install && u.page, "{u:?}");
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.failed_version.as_deref() == Some(NEW) && r.last_result == Some(record::LastResult::Unverifiable))), "recorded as unverifiable");
@@ -514,12 +515,12 @@ fn u04_a_bad_signature_a_wrong_hash_and_no_release_each_say_so() {
     server.set(vec![(MANIFEST_PATH, Answer::ok(signed(&pair, &bytes))), (INSTALLER_PATH, Answer::ok(wrong))]);
     click(&l, ids::CHECK_UPDATE);
     let found = format!("{}{}", text::found(&version), text::CLICK_TO_INSTALL);
-    query(&l, &setup, "found again", |m| form(m, ids::UPDATE_LINE) == found);
+    query(&l, &setup, "found again", |m| says(m, &found));
     let u = update_line(&setup).unwrap();
     assert!(u.check && u.install && u.page, "{u:?}");
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.failed_version.is_none())), "the check forgave the version");
     click(&l, ids::INSTALL_UPDATE);
-    query(&l, &setup, "the hash failure", |m| form(m, ids::UPDATE_LINE) == text::HASH_FAILED);
+    query(&l, &setup, "the hash failure", |m| says(m, text::HASH_FAILED));
     let folder = setup.data.join(installer::FOLDER);
     assert!(wait_until(WAIT, || std::fs::read_dir(&folder).map(|d| d.count() == 0).unwrap_or(true)), "nothing kept in the updates folder");
     assert!(!handed(&setup).contains("install"), "nothing started");
@@ -528,7 +529,7 @@ fn u04_a_bad_signature_a_wrong_hash_and_no_release_each_say_so() {
     // 3. No release: up to date.
     server.set(vec![]);
     click(&l, ids::CHECK_UPDATE);
-    query(&l, &setup, "up to date", |m| form(m, ids::UPDATE_LINE) == text::up_to_date(0));
+    query(&l, &setup, "up to date", |m| says(m, text::up_to_date(0)));
     let u = update_line(&setup).unwrap();
     assert!(u.check && !u.install && !u.page, "{u:?}");
     assert!(l.state().notice.as_deref().is_none_or(|n| !n.contains("有新版本")), "no notice from manual checks");
@@ -551,7 +552,7 @@ fn u05_without_its_server_file_a_test_build_reaches_nothing_and_offers_the_page(
     assert_eq!(u.line, text::DEV_BUILD);
     assert!(!u.check && !u.install && u.page, "{u:?}");
     open_page(&l, &setup, "关于");
-    query(&l, &setup, "关于 says so", |m| form(m, ids::UPDATE_LINE) == text::DEV_BUILD);
+    query(&l, &setup, "关于 says so", |m| says(m, text::DEV_BUILD));
     click(&l, ids::OPEN_RELEASE);
     let page = manifest::release_page(manifest::RELEASES, None);
     l.wait("the real latest-release page handed to the browser seam", |s| s.opened.contains(&page));

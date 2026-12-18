@@ -33,7 +33,7 @@ use ft_prefs_core::notice::Report;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
-use crate::settings::more::{self, AboutNow, ClipNow, Clearing, DataNow, Done, Folder, MoreHooks};
+use crate::centre::more::{self, AboutNow, ClipNow, Clearing, DataNow, Done, Folder, MoreHooks};
 use crate::storage::SaveRefusal;
 use crate::util::log;
 
@@ -59,7 +59,7 @@ const LOG: &str = "launcher.log";
 const LOG_KEPT: &str = "launcher.log.1";
 
 pub(super) mod text {
-    pub use crate::settings::more::text::{FILE_CHANGED, NOT_SAVED};
+    pub use crate::centre::more::text::{FILE_CHANGED, NOT_SAVED};
     pub const NOT_READY: &str = "剪贴板历史还在启动，请稍后再试。";
     pub const REMOVE_TITLE: &str = "移除剪贴板历史";
     pub const REMOVE_OK: &str = "移除";
@@ -320,7 +320,7 @@ pub(super) fn arrive(_c: ClipSettings) {
 pub(super) fn attached(engine: &Arc<Engine>, _started: ClipSettings) {
     let _ = reconcile_on(&mut App { engine: Some(engine.clone()) });
     // 数据 and 剪贴板历史 read the engine once it is the history's, after this message (G2-10).
-    crate::settings::post_more_refresh();
+    crate::centre::post_more_refresh();
 }
 
 /// One change through [`cliphold::change`], with arrivals in between reconciled once at its end.
@@ -449,7 +449,7 @@ fn backup(b: more::Backup) -> more::BackupLine {
 
 /// The owner, DPI and font of a confirm: over the settings window.
 fn dialog_parts() -> (HWND, u32, HFONT) {
-    let owner = crate::settings::open_window().unwrap_or_else(|| super::handles().hwnd);
+    let owner = crate::centre::open_window().unwrap_or_else(|| super::handles().hwnd);
     let (dpi, font) = super::with(|a| (a.font_dpi, a.font)).unwrap_or((96, HFONT::default()));
     (owner, dpi, font)
 }
