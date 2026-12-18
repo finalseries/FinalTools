@@ -2,8 +2,9 @@
 //! ([`Running`]), so the panel can be driven and walked through without a WebAssembly module. It echoes: the typed
 //! input, the files dropped on it (each read back through the program, its size shown), the text submitted in its
 //! field, how many characters its masked field holds; it sends a picture of its own on request, writes a file next
-//! to the last dropped one (or into Downloads) and shows its folder, runs out of time on 超时, works until it is
-//! stopped on 忙, and closes itself on its 关闭 button.
+//! to the last dropped one and shows its folder, runs out of time on 超时, works until it is stopped on 忙, and closes
+//! itself on its 关闭 button. 写文件 is enabled only once a file is dropped, so a walk with the mock never writes into
+//! the person's Downloads folder.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -267,7 +268,7 @@ impl Mock {
                 Kind::Row {
                     children: vec![
                         node("key", Kind::TextField { value: String::new(), placeholder: "密钥（遮罩显示）".into(), masked: true }),
-                        button("write", "写文件", true),
+                        button("write", "写文件", !self.files.is_empty()),
                         button("reveal", "打开所在文件夹", self.written.is_some()),
                         button("timeout", "超时", true),
                         button("busy", "忙", true),

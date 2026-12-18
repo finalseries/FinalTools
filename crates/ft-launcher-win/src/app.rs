@@ -6241,6 +6241,9 @@ fn write_test_state() {
         if let Some(id) = a.plugins.open_id() {
             out.push_str(&format!("plugin_panel\t{id}\n"));
         }
+        if let Some(text) = a.plugins.notice() {
+            out.push_str(&format!("plugin_notice\t{text}\n"));
+        }
         out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), plugin_selected(a).map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
         if let Some(p) = a.session.placement() {

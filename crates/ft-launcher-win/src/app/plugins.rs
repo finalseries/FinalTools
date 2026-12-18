@@ -1411,6 +1411,12 @@ impl Plugins {
         self.open_plugin().map(|p| p.id.clone())
     }
 
+    /// Test builds: the open panel's notice, for the state file.
+    #[cfg(feature = "desktop-tests")]
+    pub fn notice(&self) -> Option<String> {
+        self.open.as_ref()?.notice.as_ref().map(|n| n.text.clone())
+    }
+
     /// Unit tests: waits for every call and job on its way and takes the results, as the window's thread would.
     #[cfg(test)]
     fn settle(&mut self) -> Outcome {
@@ -2145,8 +2151,8 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #61: the mock writes through the program (into Downloads with nothing dropped, beside the last dropped file
-    /// after a drop) and 打开所在文件夹 shows the file it wrote, on the I/O thread.
+    /// #61: the mock writes through the program, beside the file dropped on it (写文件 waits for one), and
+    /// 打开所在文件夹 shows the file it wrote, on the I/O thread.
     #[test]
     fn a_written_file_is_answered_and_its_folder_shown() {
         let dir = temp_dir("written");
@@ -2158,25 +2164,29 @@ mod panel_tests {
         let mut p = Plugins::with_system(Box::new(mock::MockRuntime::new()), quiet(), system);
         assert!(p.open_row(0, "mock"));
         p.settle();
-        assert!(matches!(p.panel_scene().unwrap().tree.find("reveal").map(|n| &n.kind), Some(Kind::Button { enabled: false, .. })), "nothing written yet");
-        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "write".into() }));
-        p.settle();
-        let written = downloads.join(mock::WRITE_NAME);
-        assert!(written.is_file());
-        assert_eq!(p.panel_scene().unwrap().notice.map(|n| n.text), Some(format!("已写出 {}", mock::WRITE_NAME)));
-        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "reveal".into() }));
-        p.settle();
-        assert_eq!(*shown.lock().unwrap(), vec![written.clone()]);
-
+        let enabled = |p: &Plugins, id: &str| matches!(p.panel_scene().unwrap().tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. }));
+        assert!(!enabled(&p, "write") && !enabled(&p, "reveal"), "nothing dropped, nothing written yet");
         let png = dir.join("one.png");
         let mut bytes = Vec::new();
         image_png(&mut bytes);
         std::fs::write(&png, &bytes).unwrap();
         p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths: vec![png] });
         p.settle();
+        assert!(enabled(&p, "write"));
         p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "write".into() }));
         p.settle();
-        assert!(dir.join(mock::WRITE_NAME).is_file(), "beside the dropped file");
+        let written = dir.join(mock::WRITE_NAME);
+        assert!(written.is_file(), "beside the dropped file");
+        assert!(std::fs::read_dir(&downloads).unwrap().next().is_none(), "not in Downloads");
+        assert!(enabled(&p, "reveal"));
+        assert_eq!(p.panel_scene().unwrap().notice.map(|n| n.text), Some(format!("已写出 {}", mock::WRITE_NAME)));
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "reveal".into() }));
+        p.settle();
+        assert_eq!(*shown.lock().unwrap(), vec![written.clone()]);
+        // A second write takes the next name; the first stays.
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "write".into() }));
+        p.settle();
+        assert!(dir.join("回声 (1).txt").is_file());
         p.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
