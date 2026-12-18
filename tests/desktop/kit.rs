@@ -1548,6 +1548,14 @@ timeline:
         self.stop();
     }
 
+    /// Closes the launcher as [`Launcher::quit`] does and requires it to have exited 0 within 15 s: an abnormal
+    /// exit (a panic on the way out, the guard's kill of a process that hung) fails the test instead of passing
+    /// unseen.
+    pub fn quit_clean(mut self) {
+        let code = self.stop_within(Duration::from_secs(15));
+        assert_eq!(code, Some(0), "the launcher exits 0 after WM_CLOSE");
+    }
+
     /// Sends a test command to this test's own launcher (04-preferences' 10.2). Refuses a handle that is gone or
     /// belongs to another process.
     pub fn command(&self, msg: u32, wp: usize) -> isize {
@@ -1566,15 +1574,20 @@ timeline:
     /// Posts `WM_CLOSE` to the input window only while the child was just polled as running and the handle is a
     /// window of that very process (04-preferences PR 3, 7.6); otherwise only the child is waited for.
     fn stop(&mut self) {
-        let Some(mut c) = self.child.take() else { return };
+        self.stop_within(Duration::from_secs(5));
+    }
+
+    /// [`Launcher::stop`], waiting `within` for the exit: its code, or `None` when it had not ended by then (the
+    /// guard kills it) or there was no child to stop.
+    fn stop_within(&mut self, within: Duration) -> Option<i32> {
+        let mut c = self.child.take()?;
         let running = matches!(c.0.try_wait(), Ok(None));
         let hwnd = std::mem::take(&mut self.hwnd);
         // SAFETY: a plain query.
         if running && !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)) }.as_bool() && pid_of(hwnd) == c.0.id() {
             close(hwnd);
         }
-        // The guard kills it when it has not ended by then.
-        c.wait_for(Duration::from_secs(5));
+        c.wait_for(within)
     }
 }
 

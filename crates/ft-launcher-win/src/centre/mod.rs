@@ -287,6 +287,15 @@ fn dirty() {
     }
 }
 
+/// Ends a drag of a list row with nothing dropped, right after the message in hand: the window lost the keyboard,
+/// the pointer's capture or its activation, so no release of the drag will reach it (a release it never sees would
+/// otherwise leave the drag on, to land on the next click).
+fn cancel_drag() {
+    if let Some(h) = CENTRE.with(|c| c.borrow().clone()) {
+        h.cancel_drag();
+    }
+}
+
 /// Wakes the window from another thread.
 #[derive(Clone, Copy)]
 pub(crate) struct Waker(isize);
@@ -332,11 +341,18 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             tell(Told::Close);
             Some(LRESULT(0))
         }
-        // The keyboard left GPUI's windows: the app's own loop takes over.
+        // The keyboard left GPUI's windows: the app's own loop takes over, and a drag of a list row ends.
         WM_KILLFOCUS => {
+            cancel_drag();
             if let Some(ask) = OWN_LOOP.with(|o| o.get()) {
                 ask();
             }
+            None
+        }
+        // The pointer's capture left the window (a menu or a modal loop took it, or the window gave it up at a
+        // release, which GPUI does before it handles that release): a drag of a list row ends, after this message.
+        WM_CAPTURECHANGED => {
+            cancel_drag();
             None
         }
         // S3: the window's own move, size or menu loop runs with this window still active, so no deactivation ends
@@ -349,6 +365,7 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 cancel_recording("deactivated");
+                cancel_drag();
                 if OPENING.with(|o| o.get()) {
                     Lost::record(&LOST, Lost::Inactive);
                 }

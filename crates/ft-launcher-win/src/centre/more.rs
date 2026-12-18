@@ -259,13 +259,13 @@ struct Live {
 }
 
 /// What the person did to a control that is not a text field.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Did {
     Clicked,
     /// Option or row `usize` chosen.
     Chose(usize),
-    /// Row `from` of a sortable list dragged so that it stands at `to`.
-    Placed { from: usize, to: usize },
+    /// Row `from` of a sortable list dragged so that it stands at `to`; `was` is the list's rows as the drag began.
+    Placed { from: usize, to: usize, was: Vec<String> },
 }
 
 thread_local! {
@@ -620,7 +620,7 @@ pub fn event(event: &Event) -> bool {
         }
         Event::Click(id) => command(*id, Did::Clicked),
         Event::Choose(id, i) | Event::Select(id, i) => command(*id, Did::Chose(*i)),
-        Event::Dragged { id, from, to } => command(*id, Did::Placed { from: *from, to: *to }),
+        Event::Dragged { id, from, to, was } => command(*id, Did::Placed { from: *from, to: *to, was: was.clone() }),
         _ => false,
     }
 }
@@ -630,12 +630,12 @@ fn command(id: Id, did: Did) -> bool {
     let Some(h) = hooks() else { return false };
     let Some(shown) = shown() else { return false };
     let clicked = did == Did::Clicked;
-    let chosen = match did {
-        Did::Chose(i) => Some(i),
+    let chosen = match &did {
+        Did::Chose(i) => Some(*i),
         Did::Clicked | Did::Placed { .. } => None,
     };
-    let placed = match did {
-        Did::Placed { from, to } => Some((from, to)),
+    let placed = match &did {
+        Did::Placed { from, to, was } => Some((*from, *to, was.as_slice())),
         Did::Clicked | Did::Chose(_) => None,
     };
     match shown {
@@ -688,8 +688,18 @@ fn command(id: Id, did: Did) -> bool {
                     None => None,
                 },
                 // A row dragged to another place (REQ-321's 调整顺序 in one step; the buttons 上移 and 下移 stay).
-                // S3 as the buttons: the edit carries the row it was built from.
-                ids::ENGINES if placed.is_some() => placed.and_then(|(from, to)| actionfields::row_edit(&base, from, RowOp::Place(to))),
+                // The drag began on the list as the page showed it then: a list refreshed meanwhile (the file
+                // changed, and the page read it again) is another list, in which `from` is another row, so nothing
+                // moves and the page says what happened, as for a stale edit. S3 as the buttons otherwise: the edit
+                // carries the row it was built from, and the hub refuses it when the store moved on unseen.
+                ids::ENGINES if placed.is_some() => placed.and_then(|(from, to, was)| {
+                    if base.engines.iter().map(actionfields::engine_row).ne(was.iter().cloned()) {
+                        say(ids::ACTIONS_LINE, text::FILE_CHANGED);
+                        show_all();
+                        return None;
+                    }
+                    actionfields::row_edit(&base, from, RowOp::Place(to))
+                }),
                 ids::ENGINES => {
                     if let Some(r) = chosen.filter(|r| *r < base.engines.len()) {
                         load_draft(&base, r);
@@ -1020,9 +1030,19 @@ mod tests {
             .expect("the engine list")
     }
 
+    /// The rows the page shows in the engine list.
+    fn shown_rows() -> Vec<String> {
+        engines_shown().0
+    }
+
+    fn actions_line() -> Option<String> {
+        with_live(|l| l.lines.get(&ids::ACTIONS_LINE).cloned()).flatten()
+    }
+
     /// A row dragged to another place on the 动作 page: the list is sortable, the edit goes through the hub and the
-    /// page shows the new order; the selected row (the draft) follows its engine; a drag built on a list that
-    /// changed meanwhile is stale and changes nothing, and the page says so.
+    /// page shows the new order; the selected row (the draft) follows its engine; a drag that began on a list the
+    /// page has since refreshed (so that `from` names another row) moves nothing and the page says so; a drag on
+    /// the refreshed list goes through; a store that moved on unseen by the page is stale at the hub.
     #[test]
     fn a_dragged_engine_row_is_placed_through_the_hub_and_the_draft_follows() {
         STORED.with(|s| {
@@ -1038,7 +1058,7 @@ mod tests {
         assert!(event(&Event::Select(ids::ENGINES, 2)));
         assert_eq!(field_text(ids::ENGINE_NAME), "C");
         // A dragged after C.
-        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 2 }));
+        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 2, was: rows }));
         assert_eq!(names(), ["B", "C", "A", "D"]);
         let (rows, selected, _) = engines_shown();
         assert!(rows[2].starts_with('A'), "the page shows the new order: {rows:?}");
@@ -1046,13 +1066,26 @@ mod tests {
         assert_eq!(field_text(ids::ENGINE_NAME), "C");
         assert_eq!(with_live(|l| l.lines.get(&ids::ENGINE_REASON).cloned()).flatten(), None, "nothing to explain");
         // A drag let go where the row was changes nothing.
-        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 3, to: 3 }));
+        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 3, to: 3, was: rows.clone() }));
         assert_eq!(names(), ["B", "C", "A", "D"]);
-        // The list changed elsewhere, unseen by the page: the drag is stale, nothing moves, the page says so.
+        // The list is refreshed under the drag (the file changed; the page read it again and shows D C A B): the
+        // drag that took B at row 0 would now move D. Nothing moves; the page says the settings changed.
         STORED.with(|s| s.borrow_mut().engines.swap(0, 3));
-        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 1 }));
+        refresh();
+        let now = shown_rows();
+        assert!(now[0].starts_with('D') && now[3].starts_with('B'), "the page shows the refreshed list: {now:?}");
+        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 2, was: rows }));
         assert_eq!(names(), ["D", "C", "A", "B"], "nothing moved");
-        assert_eq!(with_live(|l| l.lines.get(&ids::ACTIONS_LINE).cloned()).flatten().as_deref(), Some(text::FILE_CHANGED));
+        assert_eq!(actions_line().as_deref(), Some(text::FILE_CHANGED));
+        // The same drag, begun on the list as it is now, goes through.
+        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 2, was: now }));
+        assert_eq!(names(), ["C", "A", "D", "B"]);
+        // The store moved on unseen by the page: the hub refuses the edit as stale, nothing moves, the page says so.
+        let rows = shown_rows();
+        STORED.with(|s| s.borrow_mut().engines.swap(0, 3));
+        assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 1, was: rows }));
+        assert_eq!(names(), ["B", "A", "D", "C"], "nothing moved");
+        assert_eq!(actions_line().as_deref(), Some(text::FILE_CHANGED));
         forget();
     }
 }

@@ -134,6 +134,7 @@ pub const WM_TEST_FORM: u32 = WM_APP + 0x3C;
 /// Test builds only: the tray seam of the desktop tests (K-416). wParam 2 is a press on the icon, 3 the select a
 /// left click ends with; the answer is 1 handled, 2 refused because a nested loop of ours runs, 0 when the tray is
 /// not shown or the command is none of these.
+#[cfg(feature = "desktop-tests")]
 pub const WM_TEST_TRAY: u32 = WM_APP + 0x37;
 /// Test builds only (04's PR 10, plan 9): wParam 1 exports, 2 imports, 3 restores defaults, each confirmed at once,
 /// with the backup's path read from `backup-path.txt` in the data folder (`backup.json` there when absent). The

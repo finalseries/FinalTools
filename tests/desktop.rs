@@ -502,12 +502,13 @@ mod quiet {
         goes_to(&l, &setup, &full, F18);
         assert!(l.state().ran.is_empty(), "K-412: nothing was locked");
         assert!(unsafe { IsWindow(Some(full.hwnd)) }.as_bool(), "the program lives on (SAFE-408)");
-        l.quit();
+        l.quit_clean();
     }
 
     /// K-416: a program on the do-not-summon list in front, with user item X bound to a command hotkey: the hotkey
-    /// opens X (the list never blocks a command hotkey, REQ-422); then a left click on the tray icon shows the input
-    /// window over the listed program (REQ-423), and a second click hides it.
+    /// opens X (the list never blocks a command hotkey, REQ-422); then, with the listed program brought to the
+    /// front again after X is closed and the rows seen yielded to it, a left click on the tray icon shows the
+    /// input window over the listed program (REQ-423), and a second click hides it.
     #[test]
     fn k416_the_list_never_blocks_a_command_hotkey_and_the_tray_summons_over_the_program() {
         let _one = serial();
@@ -518,13 +519,19 @@ mod quiet {
         let l = setup.start_test_build();
         let listed = Fixture::listed(&setup);
         front(&desk, &listed);
-        let before = state(&l, &setup, "the summon and history yielded to the listed program, the command row registered", |m| {
+        state(&l, &setup, "the summon and history yielded to the listed program, the command row registered", |m| {
             rows(m, "yielded") && command_is(m, "registered", "ready")
         });
         assert_eq!(foreground(), listed.hwnd, "the listed program in front before the press; {}", desk_report());
         hotkey_with(VIRTUAL_KEY(F20));
         assert!(opened(&setup), "K-416: X opened over the listed program");
         close_the_target();
+        // X opened and closed in front of the listed program: the program is brought to the front again, so that the
+        // tray's summon is over it and not over whatever the desk left in front, and the baseline is taken there:
+        // both rows yielded to it, the shows so far.
+        front(&desk, &listed);
+        let before = state(&l, &setup, "the rows yielded to the listed program again, after X", |m| rows(m, "yielded") && command_is(m, "registered", "ready"));
+        assert_eq!(foreground(), listed.hwnd, "the listed program in front before the tray click; {}", desk_report());
         tray_click(&l);
         l.wait_shown("K-416: the tray click shows the input window", |_| true);
         state(&l, &setup, "the tray summons over the listed program", |m| count(m, "shows") > count(&before, "shows") && is(m, "visible", "1") && is(m, "mode", "launcher"));
@@ -532,7 +539,7 @@ mod quiet {
         tray_click(&l);
         state(&l, &setup, "hidden by the second tray click", |m| is(m, "visible", "0"));
         assert!(wait_until(WAIT, || !l.shown()), "the input window hidden");
-        l.quit();
+        l.quit_clean();
     }
 }
 
