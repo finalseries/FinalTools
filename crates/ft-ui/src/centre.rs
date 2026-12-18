@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, Context, Div, Entity, ExternalPaths, FontWeight,
-    Focusable, Hsla, ImageSource, KeyDownEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
+    div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle,
+    FontWeight, Focusable, Hsla, ImageSource, KeyDownEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
@@ -145,6 +145,9 @@ pub struct Scene {
     pub page: u32,
     pub title: String,
     pub items: Vec<Item>,
+    /// The button to give the keyboard to and bring into view, once for each new number: a confirm row's 取消, as
+    /// the row appears.
+    pub focus: Option<(Id, u32)>,
 }
 
 /// What the person did.
@@ -165,6 +168,8 @@ pub enum Event {
     Enter(Id),
     /// Esc in a field, outside a composition.
     Escape(Id),
+    /// A field got the keyboard.
+    Focus(Id),
     /// A field lost the keyboard.
     Blur(Id),
     /// Files or folders dropped on the page.
@@ -185,7 +190,7 @@ pub trait CentreHost {
 struct FieldSlot {
     field: Entity<TextField>,
     epoch: u32,
-    _listeners: [Subscription; 2],
+    _listeners: [Subscription; 3],
 }
 
 pub struct Centre {
@@ -193,6 +198,11 @@ pub struct Centre {
     page: u32,
     fields: HashMap<Id, FieldSlot>,
     lists: HashMap<Id, (UniformListScrollHandle, Option<usize>)>,
+    /// The buttons of the page, so that the host can name one to give the keyboard to.
+    buttons: HashMap<Id, FocusHandle>,
+    /// The last [`Scene::focus`] carried out: its number and its button, which draws as the one the keyboard is on
+    /// for as long as it is.
+    focus_given: Option<(Id, u32)>,
     scroll: ScrollHandle,
     avatar: Option<(u32, Picture)>,
 }
@@ -291,9 +301,23 @@ fn pressable(id: (&'static str, usize), look: &Look, act: impl Fn(&mut App) + 's
     div().id(id).tab_index(0).cursor_pointer().focus_visible(move |s| s.border_color(accent)).on_click(move |_, _, cx| act(cx))
 }
 
+/// The keyboard's place for a button: a Tab stop, as every pressable is.
+fn button_focus(cx: &mut Context<Centre>) -> FocusHandle {
+    cx.focus_handle().tab_index(0).tab_stop(true)
+}
+
 impl Centre {
     pub fn new(host: Rc<dyn CentreHost>) -> Centre {
-        Centre { host, page: u32::MAX, fields: HashMap::new(), lists: HashMap::new(), scroll: ScrollHandle::new(), avatar: None }
+        Centre {
+            host,
+            page: u32::MAX,
+            fields: HashMap::new(),
+            lists: HashMap::new(),
+            buttons: HashMap::new(),
+            focus_given: None,
+            scroll: ScrollHandle::new(),
+            avatar: None,
+        }
     }
 
     /// Every field of the scene exists and holds what the host last put in it.
@@ -318,10 +342,12 @@ impl Centre {
                     let typed = cx.subscribe(&field, move |_: &mut Centre, field, _: &TextFieldEvent, cx| {
                         host.event(Event::Typed(id, field.read(cx).committed()));
                     });
-                    let host = self.host.clone();
                     let focus = field.focus_handle(cx);
+                    let host = self.host.clone();
+                    let got = cx.on_focus(&focus, window, move |_: &mut Centre, _, _| host.event(Event::Focus(id)));
+                    let host = self.host.clone();
                     let blur = cx.on_blur(&focus, window, move |_: &mut Centre, _, _| host.event(Event::Blur(id)));
-                    self.fields.insert(id, FieldSlot { field, epoch: *epoch, _listeners: [typed, blur] });
+                    self.fields.insert(id, FieldSlot { field, epoch: *epoch, _listeners: [typed, got, blur] });
                 }
             }
         }
@@ -567,22 +593,29 @@ impl Centre {
                     .into_any_element()
             }
             Item::Buttons(buttons) => {
-                let made = buttons.iter().map(|b| {
+                let mut made = Vec::with_capacity(buttons.len());
+                for b in buttons {
                     let host = host.clone();
                     let id = b.id;
                     let base = |d: Stateful<Div>| {
                         d.h(px(CONTROL)).flex_none().flex().items_center().justify_center().px(px(14.0)).rounded(px(4.0)).border_1().whitespace_nowrap()
                     };
-                    if b.enabled {
+                    made.push(if b.enabled {
+                        // Its own focus handle, a Tab stop as every pressable is: the host can name the button.
+                        let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
+                        // The button the host gave the keyboard to shows it, however the keyboard got there: Enter
+                        // presses it.
+                        let named = self.focus_given.is_some_and(|(given, _)| given == id) && focus.is_focused(window);
                         base(pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id))))
-                            .border_color(t.border)
+                            .track_focus(&focus)
+                            .border_color(if named { look.accent } else { t.border.into() })
                             .text_color(t.text)
                             .hover(|s| s.bg(look.hover))
                             .child(shared(&b.label))
                     } else {
                         base(div().id(("ft-button", id as usize))).border_color(t.border).text_color(t.disabled).child(shared(&b.label))
-                    }
-                });
+                    });
+                }
                 div().flex().flex_row().flex_wrap().gap(px(8.0)).children(made).into_any_element()
             }
             Item::List { id, rows, selected, visible, two_lines, empty } => {
@@ -703,13 +736,41 @@ impl Render for Centre {
             self.page = scene.page;
             self.fields.clear();
             self.lists.clear();
+            self.buttons.clear();
             self.scroll = ScrollHandle::new();
         }
         self.fields.retain(|id, _| scene.items.iter().any(|i| matches!(i, Item::Field { id: shown, .. } if shown == id)));
         self.sync_fields(&scene, window, cx);
         let rail = self.rail(&scene, &look, window.scale_factor());
         let tabs = self.tabs(&scene, &look);
-        let items: Vec<AnyElement> = (0..scene.items.len()).filter_map(|at| self.item(at, &scene, &look, window, cx)).collect();
+        // A button the host names for the first time gets the keyboard before the items are made, so that it draws
+        // with it in this frame.
+        let asked = scene.focus.is_some_and(|(_, number)| self.focus_given.is_none_or(|(_, given)| given != number));
+        if let (true, Some((id, number))) = (asked, scene.focus) {
+            self.focus_given = Some((id, number));
+            let shown = scene.items.iter().any(|i| matches!(i, Item::Buttons(buttons) if buttons.iter().any(|b| b.id == id && b.enabled)));
+            if shown {
+                let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
+                window.focus(&focus, cx);
+            }
+        }
+        // The page's children, top to bottom: the title, then each item that draws something. The scroll handle
+        // names them by their place.
+        let title = (!scene.title.is_empty()).then(|| div().pb(px(6.0)).text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title)).into_any_element());
+        let mut wanted = None;
+        let mut children: Vec<AnyElement> = title.into_iter().collect();
+        for at in 0..scene.items.len() {
+            let Some(item) = self.item(at, &scene, &look, window, cx) else { continue };
+            if let (Some((id, _)), Item::Buttons(buttons)) = (scene.focus, &scene.items[at]) {
+                if buttons.iter().any(|b| b.id == id) {
+                    wanted = Some(children.len());
+                }
+            }
+            children.push(item);
+        }
+        if let (true, Some(child)) = (asked, wanted) {
+            self.scroll.scroll_to_item(child);
+        }
         let host = self.host.clone();
         let page = div()
             .id(("ft-page", scene.page as usize))
@@ -721,17 +782,11 @@ impl Render for Centre {
             .on_drop(move |paths: &ExternalPaths, _, _| {
                 host.event(Event::Dropped(paths.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect()));
             })
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .p(px(PAGE_PAD))
-                    .children((!scene.title.is_empty()).then(|| div().pb(px(6.0)).text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title))))
-                    .children(items),
-            );
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(PAGE_PAD))
+            .children(children.into_iter().map(|child| div().w_full().max_w(px(760.0)).flex_none().child(child)));
         div()
             .id("ft-centre")
             .key_context("FtCentre")
@@ -776,18 +831,26 @@ mod tests {
         tab: Cell<usize>,
         visit: Cell<u32>,
         on: Cell<bool>,
+        focus: Cell<Option<(Id, u32)>>,
         told: RefCell<Vec<Event>>,
     }
 
     const SWITCH: Id = 7;
+    const FIELD: Id = 8;
+    const CANCEL: Id = 9;
+    const OK: Id = 10;
 
     impl CentreHost for Pages {
         fn scene(&self) -> Rc<Scene> {
             let rail = ["指令", "剪贴板历史", "插件", "设置"];
             let rail = rail.iter().enumerate().map(|(i, l)| Rail { glyph: '\u{E713}', label: (*l).to_string(), selected: i == self.rail.get() }).collect();
             let tabs = if self.rail.get() == 3 { ["常规", "关于"].iter().enumerate().map(|(i, l)| Tab { label: (*l).to_string(), selected: i == self.tab.get() }).collect() } else { Vec::new() };
-            let items = vec![Item::Switch { id: SWITCH, label: "开关".to_string(), on: self.on.get() }];
-            Rc::new(Scene { rail, tabs, page: self.visit.get(), title: "页".to_string(), items })
+            let items = vec![
+                Item::Field { id: FIELD, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true },
+                Item::Switch { id: SWITCH, label: "开关".to_string(), on: self.on.get() },
+                Item::Buttons(vec![Button::new(CANCEL, "取消"), Button::new(OK, "移除")]),
+            ];
+            Rc::new(Scene { rail, tabs, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get() })
         }
 
         fn event(&self, event: Event) {
@@ -859,5 +922,62 @@ mod tests {
         // The avatar, at the foot of the rail.
         cx.simulate_click(point(px(RAIL / 2.0), height - px(RAIL_ITEM / 2.0)), Modifiers::default());
         assert_eq!(host.told(), [Event::Avatar]);
+    }
+
+    /// The window of the tests, on the first function (no page column), drawn once.
+    fn shown(cx: &mut TestAppContext) -> (Rc<Pages>, gpui::Entity<Centre>, VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::install(cx);
+            crate::text_field::bind_keys(cx);
+        });
+        let host = Rc::new(Pages::default());
+        let for_view = host.clone() as Rc<dyn CentreHost>;
+        let window = cx.add_window(move |_, _| Centre::new(for_view));
+        let view = window.root(cx).expect("the window's view");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        // In front, as a window in use is: a window that is not tells nobody where its keyboard went.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        (host, view, cx)
+    }
+
+    /// Enter, down and up: a button is pressed when the key is let go.
+    fn enter(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").expect("a key") });
+        cx.run_until_parked();
+    }
+
+    /// A text field that gets the keyboard tells the host (which ends a hotkey recording then, so that what is typed
+    /// is the field's), and what is typed in it is told as its text.
+    #[gpui::test]
+    fn a_field_that_gets_the_keyboard_tells_the_host(cx: &mut TestAppContext) {
+        let (host, _view, mut cx) = shown(cx);
+        // The field is the page's first item: under the title, inside the page's padding.
+        let at = point(px(RAIL + PAGE_PAD + 60.0), px(PAGE_PAD + 34.0 + 10.0 + CONTROL / 2.0));
+        cx.simulate_click(at, Modifiers::default());
+        assert!(host.told().contains(&Event::Focus(FIELD)), "the field said it has the keyboard");
+        cx.simulate_input("ab");
+        assert_eq!(host.told().last(), Some(&Event::Typed(FIELD, "ab".to_string())));
+    }
+
+    /// The button the host names gets the keyboard, once for each ask: Enter then presses it (a confirm row's 取消
+    /// is its default, SAFE-404), and an ask already carried out does not take the keyboard back.
+    #[gpui::test]
+    fn the_button_the_host_names_gets_the_keyboard(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shown(cx);
+        enter(&mut cx);
+        assert_eq!(host.told(), [], "nothing has the keyboard yet");
+        host.focus.set(Some((CANCEL, 1)));
+        view.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        enter(&mut cx);
+        assert_eq!(host.told(), [Event::Click(CANCEL)], "Enter presses 取消");
+        // The next button by Tab; the same ask, drawn again, leaves the keyboard there.
+        cx.simulate_keystrokes("tab");
+        view.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        enter(&mut cx);
+        assert_eq!(host.told(), [Event::Click(OK)]);
     }
 }

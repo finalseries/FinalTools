@@ -542,7 +542,12 @@ impl World for PageWorld {
             Confirm::Remove { name, .. } => (text::confirm_remove(name), text::REMOVE),
             Confirm::Broken { keys, .. } => (text::confirm_remove_broken(keys.len()), text::REMOVE_ALL),
         });
+        let shows = shown.is_some();
         STATE.with(|st| st.borrow_mut().confirm = shown);
+        if shows {
+            // 取消 is the default (SAFE-404): the keyboard goes to it, and the row is brought into view.
+            super::focus_on(ID_CONFIRM_CANCEL);
+        }
     }
 }
 

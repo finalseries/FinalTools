@@ -166,6 +166,86 @@ fn the_launcher_asks_for_the_segment_heap() {
     assert!(text.contains(">SegmentHeap</heapType>"), "the manifest does not ask for the segment heap: {text}");
 }
 
+/// 04-preferences, command hotkeys: what needs no settings window and no summon.
+mod command_hotkeys {
+    use super::*;
+    use ft_launcher_win::app::WM_TEST_SETTINGS;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+    use ft_prefs_core::groups::Group;
+    use std::collections::BTreeMap;
+
+    /// `TestCommand::Query`: the launcher writes its state.
+    const QUERY: usize = 5;
+    const F18: u16 = 0x81;
+    const LOCK: &str = "action|lock";
+
+    /// One complete state file (it ends with the `catalog` line), each line by its key.
+    fn raw(setup: &Setup) -> Option<BTreeMap<String, String>> {
+        let text = std::fs::read_to_string(setup.state_file()).ok()?;
+        if !text.lines().any(|l| l.starts_with("catalog\t")) {
+            return None;
+        }
+        Some(text.lines().filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+    }
+
+    /// Asks the launcher to write its state until one complete state passes `pred`; panics with the last seen.
+    fn state(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
+        let mut last = None;
+        let ok = wait_until(WAIT, || {
+            assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
+            last = raw(setup);
+            last.as_ref().is_some_and(&pred)
+        });
+        assert!(ok, "{what}: not reached; last state {last:?}\n{}", desk_report());
+        last.unwrap()
+    }
+
+    /// The value of `key`; a missing line fails, so an empty value and an absent line are told apart.
+    fn need<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+        m.get(key).map(String::as_str).unwrap_or_else(|| panic!("no {key} line in the state: {m:?}"))
+    }
+
+    fn count(m: &BTreeMap<String, String>, key: &str) -> u64 {
+        need(m, key).parse().unwrap_or_else(|_| panic!("a count on the {key} line: {m:?}"))
+    }
+
+    /// `preferences.json` with one command row: Ctrl+Alt+Shift+`vk` runs `target`.
+    fn one_command(setup: &Setup, vk: u16, target: &str) {
+        let hotkey = format!(r#"{{"ctrl":true,"alt":true,"shift":true,"win":false,"virtual_key":{vk}}}"#);
+        let data = format!(r#"{{"command_hotkeys":[{{"hotkey":{hotkey},"target":"{target}"}}]}}"#);
+        std::fs::write(setup.data.join(Group::Preferences.file()), format!(r#"{{"v":1,"data":{data}}}"#)).unwrap();
+    }
+
+    /// The one command row's status starts with `status` and its target is `target_state`.
+    fn command_is(m: &BTreeMap<String, String>, status: &str, target_state: &str) -> bool {
+        m.get("command").is_some_and(|v| {
+            let f: Vec<&str> = v.split('\t').collect();
+            f.len() == 5 && f[3].starts_with(status) && f[4] == target_state
+        })
+    }
+
+    /// K-409: the command hotkey for 锁屏 pressed with the input window hidden: the session is locked (the
+    /// recorder logs `lock`), and the input window is never shown.
+    #[test]
+    fn k409_a_command_hotkey_locks_with_the_input_window_hidden() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let setup = Setup::new("pr8-k409");
+        one_command(&setup, F18, LOCK);
+        let l = setup.start_test_build();
+        let before = state(&l, &setup, "the row registered", |m| command_is(m, "registered", "ready") && m.contains_key("shows"));
+        front_editor_if_needed();
+        hotkey_with(VIRTUAL_KEY(F18));
+        let s = l.wait("K-409: locked", |s| !s.ran.is_empty());
+        assert_eq!(s.ran, ["lock"]);
+        let after = state(&l, &setup, "the counts after the lock", |m| m.contains_key("shows"));
+        assert_eq!(count(&after, "shows"), count(&before, "shows"), "K-409: the input window was never shown");
+        assert!(!l.shown(), "K-409: the input window stays hidden");
+        assert_eq!(need(&after, "confirm_only"), "0");
+        l.quit();
+    }
+}
+
 /// 02-clipboard phase 6b: the history mode shown. Each history test saves the operator's clipboard text first and
 /// puts it back last (plan 4.1); its own copies are made by this test process into the kit's temporary data
 /// folder. The take, pin, delete and the menus are phase 6c's: the vectors that end in a take run up to it, as

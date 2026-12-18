@@ -132,8 +132,11 @@ thread_local! {
     static SCENE: RefCell<Option<Rc<Scene>>> = const { RefCell::new(None) };
     /// Whether the window has no input method now ([`sync_input_method`]).
     static IME_OFF: Cell<bool> = const { Cell::new(false) };
-    /// Set while what the window told is acted on ([`in_handler`]).
+    /// Set while what the window told is acted on: a dialog a page opened dispatches this window's messages too.
     static HANDLING: Cell<bool> = const { Cell::new(false) };
+    /// The button the window is to give the keyboard to ([`focus_on`]), with the count of such asks.
+    static FOCUS: Cell<Option<(kit::Id, u32)>> = const { Cell::new(None) };
+    static FOCUS_ASKS: Cell<u32> = const { Cell::new(0) };
 
     /// Set for the whole of an open: the window then counts as one of ours (D9).
     static OPENING: Cell<bool> = const { Cell::new(false) };
@@ -406,13 +409,6 @@ fn drain() {
     }
 }
 
-/// Whether a page is acting on what the person did. A dialog or a menu it opened then runs its own message loop
-/// inside one message of the loop outside: the app's own loop must not start in there, or it would take the keys
-/// the dialog's loop handles itself.
-pub fn in_handler() -> bool {
-    HANDLING.with(|h| h.get())
-}
-
 fn on_told(told: Told) {
     // What a window that has closed since still had to tell is dropped.
     let Some(page) = shown_page() else { return };
@@ -478,8 +474,10 @@ fn page_event(page: PageId, event: &Event) {
         }
         PageId::Hotkeys => {
             let said = hotkeys::said(event);
-            // A click anywhere but on a field ends a recording, as the focus leaving the field did.
-            if matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..)) && !matches!(said, hotkeys::HotkeysSaid::Arm(_)) {
+            // A click anywhere but on a hotkey field, and the keyboard going to a text field, end a recording, as the
+            // focus leaving the field did: what is typed next is that field's, not a combination (REQ-414).
+            let elsewhere = matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..) | Event::Focus(_));
+            if elsewhere && !matches!(said, hotkeys::HotkeysSaid::Arm(_)) {
                 cancel_recording("focus lost");
             }
             match said {
@@ -585,7 +583,14 @@ fn build_scene() -> Scene {
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::items(&mut items),
         PageId::Plugins => items.push(kit::note(PLUGINS_SOON)),
     }
-    Scene { rail, tabs, page: VISIT.with(|v| v.get()), title: page.title().to_string(), items }
+    Scene { rail, tabs, page: VISIT.with(|v| v.get()), title: page.title().to_string(), items, focus: FOCUS.with(|f| f.get()) }
+}
+
+/// The window gives the keyboard to button `id` of the page shown and brings it into view: a confirm row's 取消, as
+/// the row appears (SAFE-404), so that Enter cancels.
+fn focus_on(id: kit::Id) {
+    let asks = FOCUS_ASKS.with(|a| a.replace(a.get().wrapping_add(1)).wrapping_add(1));
+    FOCUS.with(|f| f.set(Some((id, asks))));
 }
 
 /// Whether the window lists page `id`: a page whose hooks the app did not install is left out (the window's own
@@ -809,6 +814,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
     commands::dispose();
     PAGE.with(|p| p.set(id));
     VISIT.with(|v| v.set(v.get().wrapping_add(1)));
+    FOCUS.with(|f| f.set(None));
     SHOWN.with(|s| *s.borrow_mut() = Some(now.clone()));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
@@ -875,6 +881,7 @@ fn hide_now() {
     }
     TOLD.with(|q| q.borrow_mut().clear());
     SCENE.with(|s| *s.borrow_mut() = None);
+    FOCUS.with(|f| f.set(None));
     sync_input_method();
     if let Some(hwnd) = hwnd() {
         // SAFETY: hiding our own window.
@@ -1187,6 +1194,11 @@ fn recorder_step(input: ft_prefs_core::recorder::Input) -> Option<bool> {
 /// A click, Space or Enter on `slot`'s field: it records, or starts the attempt over. The app's own loop takes the
 /// thread's messages from here on, so the keys reach the recorder.
 fn hotkeys_arm(slot: Slot) {
+    // Another field was recording: that recording ends first, and with it a 新增 waiting for its combination, so
+    // that what is recorded next is never added to the target chosen for it (REQ-417).
+    if RECORDING.with(|r| r.get()).slot.is_some_and(|s| s != slot) {
+        cancel_recording("another field");
+    }
     if slot == Slot::Command(Binding::NEW) && command_hotkeys::pending().is_none() {
         // The field with no row selected and no 新增 waiting: nothing to record for.
         command_say(command_hotkeys::text::SELECT_ROW);
@@ -1692,20 +1704,28 @@ fn quiet_pick() {
 
 /// The pick menu with nothing to offer (8.1): its one row 没有可加入的程序。, disabled, so it cannot be chosen. A plain
 /// system menu: the owner-drawn menus of `dialogs` have no disabled item. While it is open the thread is in popup-menu
-/// mode, which the tray's and 退出's nested-loop check reads (`app.rs` `gui_thread_in_loop`).
+/// mode, which the tray's and 退出's nested-loop check reads (`app.rs` `gui_thread_in_loop`). It runs under the
+/// launcher's modal mark, as every menu and dialog of `dialogs` does: the app's own loop does not start inside it.
 fn empty_pick_menu(owner: HWND, at: POINT) {
     let text: Vec<u16> = quiet::text::PICK_NONE.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: a menu created, shown and destroyed here; the owner is our window; the text outlives the append.
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        if AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, PCWSTR(text.as_ptr())).is_ok() {
-            let _ = SetForegroundWindow(owner);
-            let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
-            let _ = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None);
-            let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+    under_modal(|| {
+        // SAFETY: a menu created, shown and destroyed here; the owner is our window; the text outlives the append.
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            if AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, PCWSTR(text.as_ptr())).is_ok() {
+                let _ = SetForegroundWindow(owner);
+                let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
+                let _ = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None);
+                let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+            let _ = DestroyMenu(menu);
         }
-        let _ = DestroyMenu(menu);
-    }
+    });
+}
+
+/// Runs a menu or dialog this module shows itself under the launcher's modal mark (`dialogs::modal_open`).
+fn under_modal<R>(show: impl FnOnce() -> R) -> R {
+    crate::dialogs::as_modal(show)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2204,6 +2224,93 @@ mod tests {
             on_told(Told::Close);
             assert_eq!(shown_page(), None);
             assert!(SHOWN.with(|s| s.borrow().is_none()));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The window on 快捷键 as a test has it: shown, with no native window and no hooks of the app.
+    fn on_hotkeys_page() {
+        OPEN.with(|o| o.set(true));
+        PAGE.with(|p| p.set(PageId::Hotkeys));
+    }
+
+    fn armed(slot: Slot) {
+        let mut recorder = ft_prefs_core::recorder::Recorder::OFF;
+        let _ = recorder.step(ft_prefs_core::recorder::Input::Arm);
+        RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder }));
+    }
+
+    /// REQ-414: the keyboard going to a text field of the page (查找指令) ends a recording, so what is typed next is
+    /// the field's and is never taken as a combination. A click on the field that records does not end it.
+    #[test]
+    fn the_keyboard_going_to_a_text_field_ends_a_recording() {
+        std::thread::spawn(|| {
+            on_hotkeys_page();
+            armed(Slot::Summon);
+            page_event(PageId::Hotkeys, &Event::Focus(command_hotkeys::ID_FIND));
+            assert!(!recording() && !swallowing(), "the recording ended with the field's focus");
+            armed(Slot::Summon);
+            page_event(PageId::Hotkeys, &Event::Click(hotkeys::ID_SUMMON));
+            assert!(recording(), "a click on the recording field starts the attempt over");
+            assert_eq!(RECORDING.with(|r| r.get()).slot, Some(Slot::Summon));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// REQ-417: a 新增 waiting for its combination ends when another field starts to record: what that field
+    /// records is its own, and a combination recorded later is not added to the target chosen for the 新增.
+    #[test]
+    fn another_field_recording_ends_a_waiting_add() {
+        use ft_launcher_core::catalog::EntryKey;
+        use ft_launcher_core::session::TargetKind;
+        std::thread::spawn(|| {
+            on_hotkeys_page();
+            command_hotkeys::set_pending(Some(command_hotkeys::Pick { key: EntryKey::new("action|lock"), name: "锁屏".to_string(), kind: TargetKind::Named }));
+            armed(Slot::Command(Binding::NEW));
+            page_event(PageId::Hotkeys, &Event::Click(hotkeys::ID_SUMMON));
+            assert!(command_hotkeys::pending().is_none(), "the add no longer waits");
+            assert_eq!(RECORDING.with(|r| r.get()).slot, Some(Slot::Summon), "the summon's field records");
+            assert!(recording());
+            // The same field clicked again keeps its own waiting add.
+            cancel_recording("test");
+            command_hotkeys::set_pending(Some(command_hotkeys::Pick { key: EntryKey::new("action|lock"), name: "锁屏".to_string(), kind: TargetKind::Named }));
+            armed(Slot::Command(Binding::NEW));
+            hotkeys_arm(Slot::Command(Binding::NEW));
+            assert!(command_hotkeys::pending().is_some(), "the add still waits for its combination");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// SAFE-404: a confirm row asks for the keyboard on its 取消 once each time it appears; a page switch drops the ask.
+    #[test]
+    fn a_confirm_row_asks_for_the_keyboard_on_cancel() {
+        std::thread::spawn(|| {
+            shown_on(PageId::Launcher);
+            assert_eq!(build_scene().focus, None);
+            focus_on(commands::ID_CONFIRM_CANCEL);
+            let first = build_scene().focus.expect("the ask is in the scene");
+            assert_eq!(first.0, commands::ID_CONFIRM_CANCEL);
+            focus_on(commands::ID_CONFIRM_CANCEL);
+            let second = build_scene().focus.expect("the ask is in the scene");
+            assert_ne!(first.1, second.1, "a row that appears again asks again");
+            told(Event::Rail(2));
+            assert_eq!(build_scene().focus, None, "the ask belongs to the page it was made on");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// SAFE-410: a menu this module shows itself runs under the launcher's modal mark, as the menus and dialogs of
+    /// `dialogs` do, so the app's own loop does not start inside it.
+    #[test]
+    fn a_menu_of_this_module_runs_under_the_modal_mark() {
+        std::thread::spawn(|| {
+            assert!(!crate::dialogs::modal_open());
+            assert!(under_modal(crate::dialogs::modal_open), "the mark is set while the menu is up");
+            assert!(!crate::dialogs::modal_open(), "and cleared when it has ended");
         })
         .join()
         .unwrap();
