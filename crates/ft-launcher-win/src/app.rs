@@ -53,7 +53,7 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_F4, VK_INSERT, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+    GetActiveWindow, GetDoubleClickTime, GetKeyState, SetFocus, VIRTUAL_KEY, VK_APPS, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT, VK_TAB,
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -78,9 +78,12 @@ use crate::live::{
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::paste_slot::PasteSlot;
-use crate::render::{Chip, Marked, Renderer, Scene, SceneLine, CHIP_PAD, FONT, ICON_DIP};
+use crate::render::{Renderer, FONT, ICON_DIP};
+use ft_ui::input_window::{Line as SceneLine, Marked, Scene, Shown};
 use crate::sources::SourceDirs;
 
+/// The input window drawn by GPUI, and the two message loops of the thread.
+mod gui;
 mod pr9;
 /// PR B: the update (the owner's decisions of 2026-12-18), its clock, threads and the pages' hooks.
 mod update;
@@ -108,16 +111,10 @@ const WM_ENGINE_STARTED: u32 = WM_APP + 9;
 const WM_HISTORY_OPS: u32 = WM_APP + 10;
 /// An action thread finished (03).
 const WM_ACTED: u32 = WM_APP + 12;
-/// A confirm step is painted and on the screen: `wParam` is its number. Posted, it is taken before any input already
-/// queued, and its message time is the step's shown moment (03's REQ-311).
-const WM_STEP_SHOWN: u32 = WM_APP + 13;
 /// A paste key's reader finished (03's REQ-328).
 const WM_PASTED: u32 = WM_APP + 14;
 /// The read of File Explorer's folder ended; its answer waits in the app's slot (03's REQ-303).
 const WM_FRONT_READ: u32 = WM_APP + 15;
-/// Front rows are painted and on the screen: `wParam` is their generation, `lParam` which rows. Posted, it is taken
-/// before any input already queued, and its message time is their shown moment (03's K-19).
-const WM_FRONT_SHOWN: u32 = WM_APP + 16;
 /// A deactivation toward this program's settings window, settled once that activation has finished (04's D9):
 /// `wParam` is its number, and only the latest one acts.
 const WM_SETTLE_DEACTIVATION: u32 = WM_APP + 22;
@@ -247,9 +244,13 @@ impl Options {
 
 #[derive(Clone, Copy, Default)]
 struct Handles {
+    /// The window that receives the hotkeys, the tray and the mailboxes; it shows the clipboard history.
     hwnd: HWND,
+    /// The history's search box.
     edit: HWND,
     notice: HWND,
+    /// The input window, drawn by GPUI; null until GPUI has made it.
+    input: HWND,
 }
 
 struct App {
@@ -289,8 +290,6 @@ struct App {
     /// The paste key's request for the files on the clipboard and its one reader (03's REQ-328). A hide or the next
     /// paste key ends the request, so a late answer is dropped unread.
     paste: PasteSlot<ClipSettings>,
-    /// The chip label the input box was last laid out for.
-    chip_laid: Option<String>,
     /// Test builds only: the age the tap gave the attached copy at its summon.
     #[cfg(feature = "desktop-tests")]
     brought_age: Option<u32>,
@@ -310,7 +309,7 @@ struct App {
     from_indexer: Receiver<FromIndexer>,
     icon_tx: Sender<IconRequest>,
     icon_rx: Receiver<IconReady>,
-    icons: HashMap<(EntryKey, u32), Option<Arc<Vec<u8>>>>,
+    icons: HashMap<(EntryKey, u32), Option<ft_ui::picture::Picture>>,
     icons_asked: HashSet<(EntryKey, u32)>,
     renderer: Option<Renderer>,
     /// The confirm step whose shown report was posted: reported once, after a frame that drew it.
@@ -464,7 +463,7 @@ fn settle_deactivation(arrived: usize) {
     // SAFETY: plain queries.
     let (fg, active) = unsafe { (GetForegroundWindow(), GetActiveWindow()) };
     let (shown, showings) = with(|a| (a.surface.shown(), a.showings)).unwrap_or((None, 0));
-    let now = SettleNow { arrived, pending, shown, showings, ours_in_front: counts_as_ours(fg) || active == h.hwnd, modal: modal_open() };
+    let now = SettleNow { arrived, pending, shown, showings, ours_in_front: counts_as_ours(fg) || active == h.hwnd || active == h.input, modal: modal_open() };
     let hides = settle_hides(now);
     trace(|| format!("deactivation {arrived}: settled, {}; foreground {}", if hides { "the window hides" } else { "nothing to do" }, describe(fg)));
     if hides {
@@ -514,7 +513,7 @@ fn describe(hwnd: HWND) -> String {
         return "none".into();
     }
     let h = handles();
-    if hwnd == h.hwnd {
+    if hwnd == h.hwnd || hwnd == h.input {
         return "the launcher".into();
     }
     if hwnd == h.notice {
@@ -651,6 +650,7 @@ pub fn run(opts: Options) -> i32 {
     // The palette installed now is the one `refresh_palette` compares with: a first refresh that resolves the same look
     // ends no menu, closes no window info and repaints nothing.
     LAST_RESOLVED.with(|l| l.set(Some(resolved)));
+    gui::set_palette(resolved);
     // A build with the desktop tests has no real system: nothing reaches a browser or a separate Explorer.
     // Terminal starts reach only the test's own helper copies, named by the desktop tests at spawn.
     #[cfg(feature = "desktop-tests")]
@@ -698,7 +698,6 @@ pub fn run(opts: Options) -> i32 {
         acted: ActionMailbox::default(),
         tap,
         paste: PasteSlot::default(),
-        chip_laid: None,
         #[cfg(feature = "desktop-tests")]
         brought_age: None,
         hidden_origin: None,
@@ -806,31 +805,10 @@ pub fn run(opts: Options) -> i32 {
         FLOW.with(|c| c.set(Flow { left_open: true, ..c.get() }));
     }
 
-    let mut msg = MSG::default();
-    // SAFETY: the standard message loop of this thread.
-    unsafe {
-        loop {
-            let r = GetMessageW(&mut msg, None, 0, 0).0;
-            if r <= 0 {
-                break;
-            }
-            // A key message for the hotkey field in hand, for a hand edit the mailboxes bring (V2).
-            let _ = guarded("settings keys", || settings::key_retrieved(&msg));
-            // Outcomes and settings whose announcement could not be posted arrive with the next message.
-            guarded("mailboxes", drain_mailboxes);
-            // 03's window info takes its own keys first; anything not for it goes on as before.
-            if guarded("window info keys", || info::pre_translate(&msg)).unwrap_or(false) {
-                continue;
-            }
-            if guarded("settings keys", || settings::pre_translate(&msg)).unwrap_or(false) {
-                continue;
-            }
-            if guarded("key handling", || pre_translate(&msg)).unwrap_or(false) {
-                continue;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    // GPUI's loop, and inside it this program's own (see `gui`): both end with the quit message.
+    if !gui::run() {
+        log("GPUI could not start; the program ends");
+        refuse("FinalTools 无法启动图形界面。");
     }
     // 03's tools end with the loop, giving nothing back; a pick's ticket ends with the session.
     guarded("tools at exit", || {
@@ -1607,6 +1585,8 @@ fn finish_close() {
     // SAFETY: destroying our own windows.
     unsafe {
         let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
+        // GPUI destroys the input window as it ends; hidden here, it never outlives the program's other windows.
+        let _ = ShowWindow(h.input, SW_HIDE);
         let _ = DestroyWindow(h.notice);
         let _ = DestroyWindow(h.hwnd);
     }
@@ -2611,7 +2591,7 @@ fn create_windows() -> Option<Handles> {
         .ok()?;
         guard.windows.push(notice);
         guard.armed = false;
-        Some(Handles { hwnd, edit, notice })
+        Some(Handles { hwnd, edit, notice, input: HWND::default() })
     }
 }
 
@@ -2645,7 +2625,7 @@ fn dispatch(event: Event) {
             break;
         }
     }
-    sync_chip();
+    gui::refresh();
     show_step();
     // A target that went or came back (a scan, a removed user item, a disabled entry): the marks on 快捷键 (REQ-419).
     if settings::shows_hotkeys() {
@@ -2657,42 +2637,22 @@ fn dispatch(event: Event) {
     write_test_state();
 }
 
-/// Lays the input box out again when the chip changed: added, removed or relabelled.
-fn sync_chip() {
-    let changed = with(|a| a.surface.shown() != Some(Mode::History) && a.chip_laid != chip_label(a)).unwrap_or(false);
-    if changed {
-        let h = handles();
-        let mut rc = RECT::default();
-        // SAFETY: plain queries and invalidation on our window.
-        unsafe {
-            let _ = GetWindowRect(h.hwnd, &mut rc);
-            layout_edit(rc.right - rc.left, GetDpiForWindow(h.hwnd));
-            let _ = InvalidateRect(Some(h.hwnd), None, false);
-        }
-    }
-}
-
 /// The chip's label for what is attached.
 fn chip_label(a: &App) -> Option<String> {
     a.session.attachment().map(chip::label)
 }
 
-/// A confirm step that opened and has not been reported shown is painted now, before any more input is taken. The
-/// paint reports it ([`report_shown`]) only when its frame was drawn and composed; until then it is painted again
-/// every [`STEP_PAINT_MS`], and a step never drawn can never be chosen (03's REQ-311).
+/// A confirm step that opened and has not been reported shown is drawn with the next frame, and the window reports
+/// it once that frame is on the screen ([`gui`]'s `presented`); until then a frame is asked for again every
+/// [`STEP_PAINT_MS`], and a step never drawn can never be chosen (03's REQ-311).
 fn show_step() {
-    let Some(step) = with(|a| a.session.confirm_unshown().filter(|s| a.reported_step != Some(*s))).flatten() else { return };
-    let hwnd = handles().hwnd;
-    // SAFETY: painting our own window synchronously.
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-        let _ = UpdateWindow(hwnd);
+    if with(|a| a.session.confirm_unshown().filter(|s| a.reported_step != Some(*s))).flatten().is_none() {
+        return;
     }
-    if with(|a| a.reported_step).flatten() != Some(step) {
-        // SAFETY: a timer on our own window.
-        unsafe {
-            SetTimer(Some(hwnd), STEP_PAINT_TIMER, STEP_PAINT_MS, None);
-        }
+    gui::refresh();
+    // SAFETY: a timer on our own window.
+    unsafe {
+        SetTimer(Some(handles().hwnd), STEP_PAINT_TIMER, STEP_PAINT_MS, None);
     }
 }
 
@@ -2706,42 +2666,6 @@ fn step_to_report(drew: Option<u64>, frame_drawn: bool, composed: bool, reported
 /// the screen, each `(generation, rows)` pair once.
 fn front_to_report(drew: Option<(u64, u8)>, frame_drawn: bool, composed: bool, reported: Option<(u64, u8)>) -> Option<(u64, u8)> {
     drew.filter(|f| frame_drawn && composed && reported != Some(*f))
-}
-
-/// What one paint did: the unshown step it drew, the front rows not yet marked on the lines it drew wholly, and
-/// whether the frame succeeded.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Painted {
-    step: Option<u64>,
-    front: Option<(u64, u8)>,
-    drawn: bool,
-}
-
-/// After a paint. Each report is posted, so it is taken before input already queued, and its message time is the
-/// shown moment: input made before it was made against the old results. A post that fails is tried again by the
-/// next paint.
-fn report_shown(hwnd: HWND, painted: Painted) {
-    if !painted.drawn || (painted.step.is_none() && painted.front.is_none()) {
-        return;
-    }
-    // SAFETY: waiting for the compositor to put the frame on the screen.
-    let composed = unsafe { DwmFlush() }.is_ok();
-    if let Some(step) = step_to_report(painted.step, painted.drawn, composed, with(|a| a.reported_step).flatten()) {
-        // SAFETY: posting to our own window.
-        if unsafe { PostMessageW(Some(hwnd), WM_STEP_SHOWN, WPARAM(step as usize), LPARAM(0)) }.is_ok() {
-            with(|a| a.reported_step = Some(step));
-        } else {
-            log("confirm step drawn; its shown message could not be posted");
-        }
-    }
-    if let Some((generation, rows)) = front_to_report(painted.front, painted.drawn, composed, with(|a| a.reported_front).flatten()) {
-        // SAFETY: posting to our own window.
-        if unsafe { PostMessageW(Some(hwnd), WM_FRONT_SHOWN, WPARAM(generation as usize), LPARAM(rows as isize)) }.is_ok() {
-            with(|a| a.reported_front = Some((generation, rows)));
-        } else {
-            log("front rows drawn; their shown message could not be posted");
-        }
-    }
 }
 
 /// The window in front for this showing (03's 1.2, 02's original-window rule): from hidden or from the history, the
@@ -3005,6 +2929,7 @@ fn hide_window(how: surface::Hide<HWND>) {
                 trace(|| "hide: for a launch or a click elsewhere".into());
             }
         }
+        let _ = ShowWindow(h.input, SW_HIDE);
         let _ = ShowWindow(h.hwnd, SW_HIDE);
     }
 }
@@ -3035,32 +2960,13 @@ fn apply(effect: Effect) {
             if let Some(w) = front_of(was, fg, origin) {
                 front_at_summon(w);
             }
-            // SAFETY: showing, activating and focusing our own window; no borrow is held.
-            unsafe {
-                let _ = ShowWindow(h.hwnd, SW_SHOW);
-                let front = SetForegroundWindow(h.hwnd).as_bool();
-                let focus = SetFocus(Some(h.edit)).is_ok();
-                let n = text.encode_utf16().count();
-                SendMessageW(h.edit, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
-                trace(|| {
-                    format!(
-                        "show: visible {}, foreground taken {front}, foreground now {}, focus set {focus}",
-                        IsWindowVisible(h.hwnd).as_bool(),
-                        describe(GetForegroundWindow())
-                    )
-                });
-            }
+            gui::show();
             ask_icons();
             let user_items = user_item_paths();
             with(|a| {
                 a.indexer.send(ToIndexer::Shown(true));
                 a.indexer.send(ToIndexer::Summoned { user_items });
             });
-            // SAFETY: painting our own window now, so the first frame is complete when it appears.
-            unsafe {
-                let _ = InvalidateRect(Some(h.hwnd), None, false);
-                let _ = UpdateWindow(h.hwnd);
-            }
         }
         Effect::Hide { restore_previous } => {
             with(|a| {
@@ -3081,17 +2987,11 @@ fn apply(effect: Effect) {
                 resize(p);
             }
             ask_icons();
-            // SAFETY: invalidating our own window.
-            unsafe {
-                let _ = InvalidateRect(Some(h.hwnd), None, false);
-            }
+            gui::refresh();
         }
         Effect::Move(p) => {
             place(p);
-            // SAFETY: as above.
-            unsafe {
-                let _ = InvalidateRect(Some(h.hwnd), None, false);
-            }
+            gui::refresh();
         }
         Effect::Launch { ticket, request } => {
             let hwnd = h.hwnd.0 as isize;
@@ -3155,13 +3055,13 @@ fn apply(effect: Effect) {
         }
         Effect::AskAlias { key, name } => {
             let (dpi, font, detach) = with(|a| (a.font_dpi, a.font, a.detach_input_method)).unwrap_or((96, HFONT::default(), false));
-            if let Some(alias) = ask_alias(h.hwnd, &name, dpi, font, detach) {
+            if let Some(alias) = ask_alias(h.input, &name, dpi, font, detach) {
                 dispatch(Event::Command(Command::AddAlias { key, alias }));
             }
             after_modal();
         }
         Effect::PickPath { folder } => {
-            if let Some(path) = pick_path(h.hwnd, folder) {
+            if let Some(path) = pick_path(h.input, folder) {
                 dispatch(Event::Command(Command::AddUserItem { path, is_dir: folder }));
             }
             after_modal();
@@ -3229,7 +3129,7 @@ fn run_tool(ticket: u64, tool: Tool) {
     // C1: a command hotkey's tool acts on what was in front at its press; only an ordinary Enter uses the surface's
     // origin.
     let (press, surface_origin, showing) = with(|a| (a.press.take(), a.surface.origin(), a.showings)).unwrap_or((None, None, 0));
-    let ToolTarget { origin, front } = tool_target(press, surface_origin, h.hwnd);
+    let ToolTarget { origin, front } = tool_target(press, surface_origin, h.input);
     match tool {
         // REQ-335: the history hotkey's switch. A refusal by the summon gate is silent (02's CW-14).
         Tool::ClipboardHistory => {
@@ -3275,8 +3175,8 @@ fn run_tool(ticket: u64, tool: Tool) {
         Tool::Settings => {
             retry_unavailable("settings opened");
             let palette = with(|a| a.palette);
-            let entry = if front == h.hwnd { settings::Entry::Action { launcher: h.hwnd } } else { settings::Entry::Tray { launcher: h.hwnd } };
-            let started = match palette.and_then(|p| settings::Look::at(h.hwnd, p)) {
+            let entry = if front == h.input { settings::Entry::Action { launcher: h.input } } else { settings::Entry::Tray { launcher: h.input } };
+            let started = match palette.and_then(|p| settings::Look::at(h.input, p)) {
                 None => Started::Failed(Failure::Refused),
                 Some(look) => settings::open(
                     entry,
@@ -4051,7 +3951,7 @@ fn dispatch_saved(event: Event) {
             break;
         }
     }
-    sync_chip();
+    gui::refresh();
     show_step();
     write_test_state();
 }
@@ -4373,13 +4273,13 @@ fn open_settings_at(entry: fn(HWND) -> settings::Entry, page: Option<settings::P
     let h = handles();
     hide_from_outside();
     retry_unavailable("settings opened");
-    let entry = entry(h.hwnd);
+    let entry = entry(h.input);
     let from = match entry {
         settings::Entry::Notice { .. } => "notice",
         _ => "tray",
     };
     let palette = with(|a| a.palette);
-    let started = match palette.and_then(|p| settings::Look::at(h.hwnd, p)) {
+    let started = match palette.and_then(|p| settings::Look::at(h.input, p)) {
         None => Started::Failed(Failure::Refused),
         Some(look) => settings::open(entry, page, look, settings::Hooks { run: settings_run, current: settings_current }, || {}),
     };
@@ -4470,13 +4370,17 @@ fn apply_history(effect: clip::Effect) {
             with(|a| a.history_pressed = false);
             surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
             with(|a| a.history.start_worker(h.hwnd.0 as isize, WM_HISTORY_WORKER));
-            set_text("");
+            set_edit_text("");
             place_history(placement);
             // SAFETY: showing, activating and focusing our own window; no borrow is held.
             unsafe {
                 let _ = ShowWindow(h.hwnd, SW_SHOW);
                 let front = SetForegroundWindow(h.hwnd).as_bool();
                 let focus = SetFocus(Some(h.edit)).is_ok();
+                // The input window, when this is the other half of a switch (REQ-255).
+                if IsWindowVisible(h.input).as_bool() {
+                    let _ = ShowWindow(h.input, SW_HIDE);
+                }
                 trace(|| format!("history shown: foreground taken {front}, focus set {focus}"));
                 let _ = InvalidateRect(Some(h.hwnd), None, false);
                 let _ = UpdateWindow(h.hwnd);
@@ -4520,7 +4424,7 @@ fn apply_history(effect: clip::Effect) {
                 let _ = InvalidateRect(Some(h.hwnd), None, false);
             }
         }
-        clip::Effect::SetText(text) => set_text(&text),
+        clip::Effect::SetText(text) => set_edit_text(&text),
         clip::Effect::Redraw => {
             // SAFETY: invalidating our own window.
             unsafe {
@@ -4984,7 +4888,7 @@ fn after_modal() {
     // SAFETY: plain queries and focusing our own control.
     unsafe {
         if counts_as_ours(GetForegroundWindow()) {
-            let _ = SetFocus(Some(h.edit));
+            let _ = SetFocus(Some(if history_shown() { h.edit } else { h.input }));
         } else {
             dispatch(Event::Deactivated);
         }
@@ -5261,7 +5165,13 @@ fn menu_point() -> POINT {
     }
 }
 
+/// The launcher's text into the input box.
 fn set_text(text: &str) {
+    gui::set_text(text);
+}
+
+/// The history's text into its search box.
+fn set_edit_text(text: &str) {
     let h = handles();
     if text_of(h.edit) == text {
         return;
@@ -5287,121 +5197,13 @@ fn shown_lines(a: &App) -> usize {
 }
 
 fn place(p: ft_launcher_core::placement::Placement) {
-    let h = handles();
     let n = with(|a| shown_lines(a)).unwrap_or(1);
-    let height = window_height(&p, n);
-    POSITIONING.with(|c| c.set(true));
-    // SAFETY: moving our own windows; no borrow is held.
-    unsafe {
-        let _ = SetWindowPos(h.hwnd, Some(HWND_TOPMOST), p.x, p.y, p.width, height, SWP_NOACTIVATE);
-    }
-    POSITIONING.with(|c| c.set(false));
-    set_edit_font(p.dpi.0);
-    layout_edit(p.width, p.dpi.0);
+    gui::place_at(p.x, p.y, p.width, window_height(&p, n));
 }
 
 fn resize(p: ft_launcher_core::placement::Placement) {
-    let h = handles();
     let n = with(|a| shown_lines(a)).unwrap_or(1);
-    let mut rc = RECT::default();
-    // SAFETY: plain query and resizing our own window.
-    unsafe {
-        let _ = GetWindowRect(h.hwnd, &mut rc);
-        let height = window_height(&p, n);
-        if rc.bottom - rc.top != height {
-            let _ = SetWindowPos(h.hwnd, None, 0, 0, rc.right - rc.left, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
-}
-
-fn layout_edit(width: i32, dpi: u32) {
-    let h = handles();
-    let room = with(|a| {
-        let label = chip_label(a);
-        let room = chip_px(a, label.as_deref(), width, dpi).map_or(0, |c| c.room);
-        a.chip_laid = label;
-        room
-    })
-    .unwrap_or(0);
-    let (x, y, w, ht) = edit_rect(width, dpi, room);
-    // SAFETY: moving our own control.
-    unsafe {
-        let _ = SetWindowPos(h.edit, None, x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-}
-
-/// The brand logo's end of the input row (the owner's choice, 2026-12-18): left of the input box and the chip.
-const LOGO_SIDE: crate::logo::Side = crate::logo::Side::Left;
-
-/// The input box's narrowest width with the logo, in DIP: ten characters of the box's 20-DIP font. Where the logo's
-/// room would leave the box narrower (a work area narrower than the launcher, WIN-06), the logo is not drawn and
-/// takes no room, so the box is as wide as it was before the logo.
-const LOGO_MIN_EDIT_DIP: u32 = 10 * EDIT_FONT_DIP;
-
-/// Whether a window `width` pixels wide shows the logo: the input box keeps at least [`LOGO_MIN_EDIT_DIP`] with the
-/// logo's room taken. One decision for the input box, the chip and the drawing.
-fn logo_shown(width: i32, dpi: u32) -> bool {
-    width - 2 * px(dpi, EDIT_LEFT) - crate::logo::room_px(dpi) >= px(dpi, LOGO_MIN_EDIT_DIP)
-}
-
-/// The logo's room on the left of the input box, and on its right, in pixels; none when the logo is not shown.
-fn logo_rooms(width: i32, dpi: u32) -> (i32, i32) {
-    if !logo_shown(width, dpi) {
-        return (0, 0);
-    }
-    let room = crate::logo::room_px(dpi);
-    match LOGO_SIDE {
-        crate::logo::Side::Left => (room, 0),
-        crate::logo::Side::Right => (0, room),
-    }
-}
-
-/// The input box's rectangle in the input row: the logo's room at its end, and `room` pixels on its left for the chip.
-fn edit_rect(width: i32, dpi: u32, room: i32) -> (i32, i32, i32, i32) {
-    let (lr, rr) = logo_rooms(width, dpi);
-    (px(dpi, EDIT_LEFT) + lr + room, px(dpi, EDIT_TOP), width - 2 * px(dpi, EDIT_LEFT) - lr - rr - room, px(dpi, EDIT_HEIGHT))
-}
-
-/// The chip's widest box, in DIP (the operator's item 12).
-const CHIP_MAX_DIP: f32 = 160.0;
-/// The gap between the chip and the input box, in DIP.
-const CHIP_GAP_DIP: f32 = 8.0;
-
-/// The room the chip takes in an input row `row_dip` wide, gap included, for a label `label_dip` wide: the label
-/// and its margins, at most [`CHIP_MAX_DIP`], and never more than half the row, so the input box keeps at least the
-/// other half (REQ-329: the chip does not get in the way of typing).
-fn chip_room(label_dip: f32, row_dip: f32) -> f32 {
-    let chip = (label_dip + 2.0 * CHIP_PAD).min(CHIP_MAX_DIP).min(row_dip / 2.0 - CHIP_GAP_DIP);
-    if chip <= 2.0 * CHIP_PAD {
-        return 0.0;
-    }
-    chip + CHIP_GAP_DIP
-}
-
-/// The chip in a window `width` pixels wide: its box in DIP, and the room it takes in pixels.
-struct ChipBox {
-    chip: Chip,
-    room: i32,
-}
-
-fn chip_px(a: &App, label: Option<&str>, width: i32, dpi: u32) -> Option<ChipBox> {
-    let label = label?;
-    let scale = dpi as f32 / 96.0;
-    let (lr, rr) = logo_rooms(width, dpi);
-    let row_dip = (width - 2 * px(dpi, EDIT_LEFT) - lr - rr) as f32 / scale;
-    let label_dip = a.renderer.as_ref().map_or(label.chars().count() as f32 * 12.0, |r| r.label_width(label));
-    let room_dip = chip_room(label_dip, row_dip);
-    if room_dip <= 0.0 {
-        return None;
-    }
-    let chip = Chip {
-        label: label.to_string(),
-        left: (px(dpi, EDIT_LEFT) + lr) as f32 / scale,
-        top: EDIT_TOP as f32 + 4.0,
-        width: room_dip - CHIP_GAP_DIP,
-        height: EDIT_HEIGHT as f32 - 8.0,
-    };
-    Some(ChipBox { chip, room: (room_dip * scale).round() as i32 })
+    gui::set_height(window_height(&p, n));
 }
 
 /// The input box font for this DPI, made again only when the DPI changes.
@@ -5450,7 +5252,7 @@ fn set_edit_font(dpi: u32) {
 fn ask_icons() {
     let h = handles();
     // SAFETY: plain query.
-    let dpi = unsafe { GetDpiForWindow(h.hwnd) }.max(96);
+    let dpi = unsafe { GetDpiForWindow(h.input) }.max(96);
     let size = px(dpi, ICON_DIP) as u32;
     with(|a| {
         let v = a.session.view();
@@ -5490,12 +5292,7 @@ fn confirm_prompt(n: Named) -> &'static str {
 }
 
 fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
-    let line = |text: &str, glyph: char, selected: bool| SceneLine::Action {
-        selected,
-        name: Marked { text: text.to_string(), marks: Vec::new() },
-        second: None,
-        glyph,
-    };
+    let line = |text: &str, glyph: char, selected: bool| SceneLine::Action { selected, name: Marked::plain(text), second: None, glyph };
     vec![
         SceneLine::Status(confirm_prompt(c.action).to_string()),
         line("取消", '\u{E711}', c.choice == Choice::Cancel),
@@ -5535,20 +5332,18 @@ fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
     }
 }
 
-fn scene(a: &App, dpi: u32) -> Scene {
-    let width = {
-        let h = handles();
-        let mut rc = RECT::default();
-        // SAFETY: plain query on our window.
-        unsafe {
-            let _ = GetWindowRect(h.hwnd, &mut rc);
-        }
-        rc.right - rc.left
+/// What the input window draws now, for a client area `height_px` high at `dpi`: the chip, the lines, and what the
+/// frame is to report once it is on the screen (a confirm step not yet shown, front rows not yet marked on the lines
+/// wholly inside the window).
+fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
+    let chip = chip_label(a);
+    let shown = Shown {
+        step: a.session.confirm_unshown(),
+        front: a.session.front_unshown(lines_inside(height_px, dpi, shown_lines(a))),
+        showing: None,
     };
-    let chip = chip_px(a, chip_label(a).as_deref(), width, dpi).map(|c| c.chip);
-    let logo = logo_shown(width, dpi).then_some(LOGO_SIDE);
     if let Some(c) = a.session.confirm() {
-        return Scene { palette: a.palette, dpi, lines: confirm_scene(c), chip, logo };
+        return Scene { lines: confirm_scene(c), chip, shown };
     }
     let one_line = a.session.attachment().is_some();
     let v = a.session.view();
@@ -5603,12 +5398,11 @@ fn scene(a: &App, dpi: u32) -> Scene {
                     second,
                     flag: e.broken.then(|| "（已失效）".to_string()),
                     icon: a.icons.get(&(e.key.clone(), icon_px)).cloned().flatten(),
-                    icon_px,
                 }
             }
         });
     }
-    Scene { palette: a.palette, dpi, lines, chip, logo }
+    Scene { lines, chip, shown }
 }
 
 pub fn status_text(s: Status) -> String {
@@ -5651,113 +5445,14 @@ fn row_menu_from_keyboard() {
     }
 }
 
-/// Keys the launcher takes before the input box sees them. During composition the input method gets the
-/// keys: the system then reports them as the process key, and the composition check covers the rest.
+/// Keys the history takes before its search box sees them. The input window's keys are GPUI's (see `gui`).
 fn pre_translate(msg: &MSG) -> bool {
-    let h = handles();
-    if !history_shown() {
-        press(msg, h);
-    }
-    if msg.hwnd != h.edit {
-        return false;
-    }
-    if history_shown() {
-        return pre_translate_history(msg);
-    }
-    // K-410: a command hotkey held down (Ctrl+Alt+F4) repeats into the window its confirm step opened; a repeated
-    // Alt+F4 is no fresh close (PR 3 takes SC_CLOSE as Esc), as a held Enter is no fresh confirm (03's REQ-311). A
-    // fresh Alt+F4 still closes the step. This holds for any confirm step, an ordinary Enter's too.
-    if repeated_close(msg.message, msg.wParam.0, msg.lParam, || with(|a| a.session.confirm().is_some()).unwrap_or(false)) {
-        #[cfg(feature = "desktop-tests")]
-        REPEATS_SWALLOWED.with(|c| c.set(c.get() + 1));
-        return true;
-    }
-    let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
-    let (shift, ctrl, alt) = (key_down(VK_SHIFT.0), key_down(VK_CONTROL.0), key_down(VK_MENU.0));
-    // 03's REQ-328: a paste key with files on the clipboard attaches them; anything else is the box's, as before.
-    // During a composition the input method has the key, untouched. A paste key ends a paste read still out.
-    if paste_key(msg.message, msg.wParam.0, shift, ctrl, alt, || composing(h.edit)) {
-        if tap::offers_files() {
-            start_paste();
-            return true;
-        }
-        with(|a| a.paste.end());
-    }
-    if msg.message == WM_KEYDOWN && vk == VK_BACK {
-        // 03's REQ-330: on an empty box, a fresh Backspace removes what is attached; otherwise the box has it.
-        let attached = with(|a| a.session.attachment().is_some()).unwrap_or(false);
-        // SAFETY: a plain query on our own control.
-        let len = unsafe { GetWindowTextLengthW(h.edit) };
-        if backspace_removes(len, attached, composing(h.edit), ctrl || alt, held(msg.lParam)) {
-            dispatch(Event::KeyMade { key: Key::Backspace, composing: false, held: false, made: msg.time });
-            return true;
-        }
-        return false;
-    }
-    match msg.message {
-        WM_KEYDOWN => {
-            let key = match vk {
-                VK_UP => Some(Key::Up),
-                VK_DOWN => Some(Key::Down),
-                VK_RETURN => Some(Key::Enter),
-                VK_ESCAPE => Some(Key::Escape),
-                _ => None,
-            };
-            if let Some(key) = key {
-                let composing = composing(h.edit);
-                // A repeat of a key held down is never a fresh press; the message's time is when the key was made
-                // (03's REQ-311).
-                dispatch(Event::KeyMade { key, composing, held: held(msg.lParam), made: msg.time });
-                return !composing;
-            }
-            if vk == VK_APPS {
-                row_menu_from_keyboard();
-                return true;
-            }
-            if vk.0 == u16::from(b'M') && key_down(VK_CONTROL.0) && !key_down(VK_SHIFT.0) {
-                dispatch(Event::WindowMenu);
-                return true;
-            }
-            false
-        }
-        WM_KEYUP => vk == VK_APPS,
-        WM_SYSKEYDOWN if vk == VK_F10 && key_down(VK_SHIFT.0) => {
-            row_menu_from_keyboard();
-            true
-        }
-        WM_SYSKEYUP => vk == VK_F10,
-        _ => false,
-    }
-}
-
-/// Whether a message is a paste key in the box: Ctrl+V, as the character it becomes, or Shift+Insert. The box's
-/// menu 粘贴 and a `WM_PASTE` from elsewhere paste text only, as before (the operator's item 8).
-fn paste_key(message: u32, wparam: usize, shift: bool, ctrl: bool, alt: bool, composing: impl FnOnce() -> bool) -> bool {
-    const CTRL_V: usize = 0x16;
-    let key = match message {
-        WM_CHAR => wparam == CTRL_V,
-        WM_KEYDOWN => wparam == usize::from(VK_INSERT.0) && shift && !ctrl && !alt,
-        _ => false,
-    };
-    // During a composition the input method has the key (01's REQ-54); asked only for a paste key.
-    key && !composing()
-}
-
-/// Whether a Backspace removes what is attached instead of reaching the box: the box is empty, something is
-/// attached, no input method composes, no Ctrl or Alt is down, and the key is a fresh press (the operator's item 5).
-fn backspace_removes(len: i32, attached: bool, composing: bool, ctrl_or_alt: bool, held: bool) -> bool {
-    len == 0 && attached && !composing && !ctrl_or_alt && !held
-}
-
-/// K-410: whether a message is a repeated Alt+F4 while a confirm step shows, which is swallowed. A fresh Alt+F4 (bit
-/// 30 clear) goes on to PR 3's close; `confirm_shows` is asked only for a repeated F4.
-fn repeated_close(message: u32, wparam: usize, lp: LPARAM, confirm_shows: impl FnOnce() -> bool) -> bool {
-    message == WM_SYSKEYDOWN && wparam == usize::from(VK_F4.0) && held(lp) && confirm_shows()
+    msg.hwnd == handles().edit && history_shown() && pre_translate_history(msg)
 }
 
 #[cfg(feature = "desktop-tests")]
 thread_local! {
-    /// Test builds only: the repeated Alt+F4 messages [`repeated_close`] swallowed since start (K-410).
+    /// Test builds only: the repeated Alt+F4 presses swallowed since start while a confirm step showed (K-410).
     static REPEATS_SWALLOWED: Cell<u64> = const { Cell::new(0) };
     /// Test builds only: the command hotkey presses C3 dropped since start, counted after the log line.
     static PRESSES_DROPPED: Cell<u64> = const { Cell::new(0) };
@@ -5766,51 +5461,6 @@ thread_local! {
 /// Whether a key-down message repeats a key already down: bit 30 of its `lParam`, the key's previous state.
 fn held(lp: LPARAM) -> bool {
     lp.0 & (1 << 30) != 0
-}
-
-/// Which of our windows a left press is on, as [`press_of`] tells them apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PressedOn {
-    /// The launcher window's client area, at this point.
-    Client { x: i32, y: i32 },
-    /// Anywhere else of ours: the input row outside the input box, the input box, the notice.
-    Other,
-}
-
-/// A left press on one of our windows, and whether Windows made it a double-click. `None` for any other message.
-fn press_of(message: u32, hwnd: HWND, lp: LPARAM, h: Handles) -> Option<(PressedOn, bool)> {
-    let double = matches!(message, WM_LBUTTONDBLCLK | WM_NCLBUTTONDBLCLK);
-    match message {
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if hwnd == h.hwnd => {
-            Some((PressedOn::Client { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: client_y(lp) }, double))
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if hwnd == h.edit || hwnd == h.notice => Some((PressedOn::Other, double)),
-        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if hwnd == h.hwnd => Some((PressedOn::Other, double)),
-        _ => None,
-    }
-}
-
-/// Every left press reaches the session, which voids a confirm step on any press but a fresh one on a choice. A
-/// press on a choice takes the capture, so its release comes back here wherever it lands. The message is still
-/// delivered.
-fn press(msg: &MSG, h: Handles) {
-    let Some((on, double)) = press_of(msg.message, msg.hwnd, msg.lParam, h) else { return };
-    let spot = match on {
-        PressedOn::Client { x, y } => {
-            with(|a| a.session.confirm().and(a.session.placement().copied())).flatten().map_or(Spot::Elsewhere, |p| confirm_spot(&p, p.width, x, y))
-        }
-        PressedOn::Other => Spot::Elsewhere,
-    };
-    if matches!(spot, Spot::Choice(_)) {
-        // SAFETY: capturing the mouse for our own window.
-        unsafe {
-            let _ = SetCapture(h.hwnd);
-        }
-    }
-    // SAFETY: plain query.
-    let double_click_ms = unsafe { GetDoubleClickTime() };
-    // The message's time is when the press was made, not when it is handled.
-    dispatch(Event::Pressed { spot, double, double_click_ms, made: msg.time });
 }
 
 fn refresh_monitors() {
@@ -6057,35 +5707,20 @@ fn client_y(lp: LPARAM) -> i32 {
     ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
-/// Paints the window: the unshown confirm step the frame drew, if any, and whether the whole frame was drawn.
-fn paint(hwnd: HWND) -> Painted {
+/// Paints the history's window.
+fn paint(hwnd: HWND) {
+    if !history_shown() {
+        return;
+    }
     // SAFETY: plain query.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    if history_shown() {
-        let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return Painted::default() };
-        if let Some(mut r) = renderer {
-            if let Some(s) = &scene {
-                r.paint_history(hwnd, s);
-            }
-            with(|a| a.renderer = Some(r));
+    let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return };
+    if let Some(mut r) = renderer {
+        if let Some(s) = &scene {
+            r.paint_history(hwnd, s);
         }
-        return Painted::default();
+        with(|a| a.renderer = Some(r));
     }
-    let mut rc = RECT::default();
-    // SAFETY: plain query on our window; the renderer draws in the same client area.
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut rc);
-    }
-    let Some((scene, renderer, step, front)) = with(|a| {
-        let lines = lines_inside(rc.bottom - rc.top, dpi, shown_lines(a));
-        (scene(a, dpi), a.renderer.take(), a.session.confirm_unshown(), a.session.front_unshown(lines))
-    }) else {
-        return Painted::default();
-    };
-    let Some(mut r) = renderer else { return Painted { step, front, drawn: false } };
-    let drawn = r.paint(hwnd, &scene);
-    with(|a| a.renderer = Some(r));
-    Painted { step, front, drawn }
 }
 
 /// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`: line k
@@ -6138,13 +5773,11 @@ pub fn prune_icons<V>(icons: &mut HashMap<(EntryKey, u32), Option<V>>, asked: &m
 fn drain_icons() {
     with(|a| {
         while let Ok(r) = a.icon_rx.try_recv() {
-            a.icons.insert((r.key, r.px), r.pixels.map(Arc::new));
+            let picture = r.pixels.and_then(|p| ft_ui::picture::Picture::from_premultiplied_bgra(r.px, r.px, &p));
+            a.icons.insert((r.key, r.px), picture);
         }
     });
-    // SAFETY: invalidating our own window.
-    unsafe {
-        let _ = InvalidateRect(Some(handles().hwnd), None, false);
-    }
+    gui::refresh();
 }
 
 /// The palette for the preferences and the system as they are now, everywhere: the launcher and history window, the
@@ -6177,6 +5810,7 @@ fn refresh_palette() {
         #[cfg(feature = "desktop-tests")]
         PALETTE_CHANGES.with(|c| c.set(c.get() + 1));
         let h = handles();
+        gui::set_palette(resolved);
         // SAFETY: invalidating our own windows.
         unsafe {
             let _ = InvalidateRect(Some(h.hwnd), None, false);
@@ -6274,6 +5908,8 @@ fn invalidate_notice() {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = guarded("window message", || on_message(hwnd, msg, wp, lp)).flatten();
+    // Handled by GPUI's loop: the own loop takes over again unless a GPUI window has the keyboard.
+    gui::settle_loop();
     match handled {
         Some(r) => r,
         // SAFETY: default handling of a message for our window.
@@ -6321,7 +5957,24 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
             }
         }
+        gui::WM_OWN_LOOP => {
+            gui::enter_own_loop();
+            Some(LRESULT(0))
+        }
+        gui::WM_UI => {
+            gui::drain();
+            Some(LRESULT(0))
+        }
+        // A summon before GPUI has made the input window waits for it: the message goes to the end of the queue.
+        WM_HOTKEY | WM_SECOND_INSTANCE if !gui::is_ready() => {
+            // SAFETY: posting to our own window.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), msg, wp, lp);
+            }
+            Some(LRESULT(0))
+        }
         WM_HOTKEY => {
+            gui::message_taken();
             on_hotkey(wp, lp);
             Some(LRESULT(0))
         }
@@ -6357,14 +6010,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             update::drain();
             Some(LRESULT(0))
         }
-        // D10: Alt+F4 or a close asked of the input window as a window acts as Esc on the shown mode; the program ends
-        // through 退出 and `WM_CLOSE` alone.
+        // D10: Alt+F4 or a close asked of the history's window as a window acts as Esc; the program ends through 退出
+        // and `WM_CLOSE` alone. The input window's own is in `gui`.
         WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
-            log("input window: SC_CLOSE, taken as Esc");
+            log("history window: SC_CLOSE, taken as Esc");
             if history_shown() {
                 history_dispatch(clip::Event::Key { key: clip::Key::Escape, mods: clip::Mods::NONE, composing: false });
-            } else {
-                dispatch(Event::Key { key: Key::Escape, composing: false });
             }
             Some(LRESULT(0))
         }
@@ -6423,13 +6074,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 // Toward this program's settings window, once it is up, the hide waits until that activation has
                 // finished (04's D9); every other deactivation is handled here, as before.
                 let toward_settings = crate::settings::is_other(other);
-                if !history_shown() {
-                    if toward_settings {
-                        defer_deactivation(Mode::Launcher);
-                    } else {
-                        dispatch(Event::Deactivated);
-                    }
-                } else if !with(|a| std::mem::take(&mut a.history.hold)).unwrap_or(false) {
+                // This window shows the history only; the input window's deactivation is in `gui`.
+                if history_shown() && !with(|a| std::mem::take(&mut a.history.hold)).unwrap_or(false) {
                     if toward_settings {
                         defer_deactivation(Mode::History);
                     } else {
@@ -6445,12 +6091,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_COMMAND => {
             let code = ((wp.0 >> 16) & 0xFFFF) as u32;
-            if code == EN_CHANGE && lp.0 == h.edit.0 as isize && !SUPPRESS.with(|s| s.get()) {
-                if history_shown() {
-                    history_dispatch(clip::Event::TextChanged(text_of(h.edit)));
-                } else {
-                    dispatch(Event::TextChanged(text_of(h.edit)));
-                }
+            if code == EN_CHANGE && lp.0 == h.edit.0 as isize && !SUPPRESS.with(|s| s.get()) && history_shown() {
+                history_dispatch(clip::Event::TextChanged(text_of(h.edit)));
             }
             Some(LRESULT(0))
         }
@@ -6489,7 +6131,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     .unwrap_or(false);
                 return Some(LRESULT(if caption { HTCAPTION as isize } else { HTCLIENT as isize }));
             }
-            Some(LRESULT(if pt.y < px(dpi, INPUT_HEIGHT_DIP) { HTCAPTION as isize } else { HTCLIENT as isize }))
+            let _ = dpi;
+            Some(LRESULT(HTCLIENT as isize))
         }
         WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_CONTEXTMENU | WM_RBUTTONDOWN => Some(LRESULT(0)),
         // A right-click on a row opens its item menu (REQ-276); anywhere else in the window, the window menu.
@@ -6519,44 +6162,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
-        WM_NCRBUTTONUP => {
-            with(|a| a.menu_at_pointer = true);
-            dispatch(Event::WindowMenu);
-            Some(LRESULT(0))
-        }
         WM_LBUTTONUP if history_shown() => {
             history_click(lp);
             Some(LRESULT(0))
         }
         WM_MOUSEWHEEL if history_shown() => {
             history_wheel(wp, lp);
-            Some(LRESULT(0))
-        }
-        WM_LBUTTONUP => {
-            // SAFETY: releasing a capture a press on a choice took; harmless without one.
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            let confirm = with(|a| a.session.confirm().and(a.session.placement().copied())).flatten();
-            match confirm {
-                Some(p) => {
-                    let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
-                    dispatch(Event::Released { spot: confirm_spot(&p, p.width, x, client_y(lp)) });
-                }
-                None => match row_at(client_y(lp)) {
-                    Some(r) => dispatch(Event::RowClicked(r)),
-                    // The press this release ends opens nothing later.
-                    None => dispatch(Event::Released { spot: Spot::Elsewhere }),
-                },
-            }
-            Some(LRESULT(0))
-        }
-        WM_RBUTTONUP => {
-            with(|a| a.menu_at_pointer = true);
-            match row_at(client_y(lp)) {
-                Some(r) => dispatch(Event::RowMenu(r)),
-                None => dispatch(Event::WindowMenu),
-            }
             Some(LRESULT(0))
         }
         WM_EXITSIZEMOVE => {
@@ -6570,8 +6181,6 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let top_left = PointPx { x: rc.left, y: rc.top };
                 if history_shown() {
                     history_dispatch(clip::Event::DragEnded { top_left, monitor });
-                } else {
-                    dispatch(Event::DragEnded { top_left, monitor });
                 }
             }
             Some(LRESULT(0))
@@ -6595,8 +6204,6 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     if let Some(l) = with(|a| a.history.session.layout()).flatten() {
                         layout_history_edit(&l);
                     }
-                } else {
-                    layout_edit(rc.right - rc.left, dpi);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -6621,13 +6228,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: the paint cycle of our window.
-            let painted = unsafe {
+            unsafe {
                 BeginPaint(hwnd, &mut ps);
-                let painted = paint(hwnd);
+                paint(hwnd);
                 let _ = EndPaint(hwnd, &ps);
-                painted
-            };
-            report_shown(hwnd, painted);
+            }
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == FRONT_READ_TIMER => {
@@ -6753,20 +6358,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             with(|a| a.write_fault.fail_next_at(0));
             Some(LRESULT(1))
         }
-        WM_STEP_SHOWN => {
-            // SAFETY: plain query; the time of the message being handled.
-            let at = unsafe { GetMessageTime() } as u32;
-            dispatch(Event::StepShown { step: wp.0 as u64, at });
-            Some(LRESULT(0))
-        }
         WM_SETTLE_DEACTIVATION => {
             settle_deactivation(wp.0);
-            Some(LRESULT(0))
-        }
-        WM_FRONT_SHOWN => {
-            // SAFETY: plain query; the time of the message being handled.
-            let at = unsafe { GetMessageTime() } as u32;
-            dispatch(Event::FrontShown { front: wp.0 as u64, rows: lp.0 as u8, at });
             Some(LRESULT(0))
         }
         WM_FRONT_READ => {
@@ -7012,6 +6605,14 @@ fn on_notice(hwnd: HWND, msg: u32) -> Option<LRESULT> {
             hide_notice(hwnd);
             Some(LRESULT(0))
         }
+        // Every left press on a window of ours reaches the launcher's session while it shows: a press here voids a
+        // confirm step (03's REQ-311), as one on the input window does.
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !history_shown() => {
+            // SAFETY: plain queries; the time of the message being handled is when the press was made.
+            let (double_click_ms, made) = unsafe { (GetDoubleClickTime(), GetMessageTime() as u32) };
+            dispatch(Event::Pressed { spot: Spot::Elsewhere, double: msg == WM_LBUTTONDBLCLK, double_click_ms, made });
+            None
+        }
         WM_LBUTTONUP => {
             notice_clicked(hwnd);
             Some(LRESULT(0))
@@ -7157,10 +6758,11 @@ thread_local! {
 fn write_test_state() {
     let h = handles();
     // SAFETY: plain queries on our windows.
+    let shown = if history_shown() { h.hwnd } else { h.input };
     let (visible, rect) = unsafe {
         let mut rc = RECT::default();
-        let _ = GetWindowRect(h.hwnd, &mut rc);
-        (IsWindowVisible(h.hwnd).as_bool(), rc)
+        let _ = GetWindowRect(shown, &mut rc);
+        (IsWindowVisible(shown).as_bool(), rc)
     };
     let Some((path, text)) = with(|a| {
         let path = a.state_file.clone()?;
@@ -8067,26 +7669,6 @@ mod tests {
         assert!(!held(LPARAM(0x8000_0000_u32 as i32 as isize)), "the transition bit alone");
     }
 
-    /// K-410's two arms: a repeated Alt+F4 is swallowed while a confirm step shows; a fresh one goes on to the close,
-    /// and nothing is swallowed with no step or for another key.
-    #[test]
-    fn a_repeated_alt_f4_is_swallowed_during_a_confirm_step_and_a_fresh_one_closes() {
-        const REPEAT: LPARAM = LPARAM(0x6000_0001 | (0x3E << 16));
-        const FRESH: LPARAM = LPARAM(0x2000_0001 | (0x3E << 16));
-        let f4 = usize::from(VK_F4.0);
-        assert!(repeated_close(WM_SYSKEYDOWN, f4, REPEAT, || true), "the repeat during a step");
-        assert!(!repeated_close(WM_SYSKEYDOWN, f4, FRESH, || true), "a fresh Alt+F4 closes the step");
-        assert!(!repeated_close(WM_SYSKEYDOWN, f4, REPEAT, || false), "no step shows");
-        assert!(!repeated_close(WM_KEYDOWN, f4, REPEAT, || true), "F4 without Alt");
-        assert!(!repeated_close(WM_SYSKEYDOWN, usize::from(VK_F10.0), REPEAT, || true), "another key");
-        let mut asked = false;
-        assert!(!repeated_close(WM_SYSKEYDOWN, f4, FRESH, || {
-            asked = true;
-            true
-        }));
-        assert!(!asked, "the step is asked only for a repeat");
-    }
-
     /// C1 and C2: a command hotkey's tool takes its press's window and its no-window value; only an ordinary Enter
     /// takes the surface's origin, with the launcher in front.
     #[test]
@@ -8145,32 +7727,6 @@ mod tests {
         assert_eq!(press_dropped(true, false), Some("a confirm step shows"));
         assert_eq!(press_dropped(false, true), Some("the picker is live"));
         assert_eq!(press_dropped(true, true), Some("a confirm step shows"));
-    }
-
-    fn handles_for_test() -> Handles {
-        Handles { hwnd: HWND(0x10 as *mut _), edit: HWND(0x20 as *mut _), notice: HWND(0x30 as *mut _) }
-    }
-
-    /// Every left press on one of our windows is a press, flagged double when Windows made it a double-click; the
-    /// client area keeps its signed point; anything else is not a press.
-    #[test]
-    fn press_of_maps_every_window_and_button() {
-        let h = handles_for_test();
-        let other = HWND(0x90 as *mut _);
-        let at = LPARAM(((-3i16 as u16 as isize) << 16) | (-5i16 as u16 as isize));
-        assert_eq!(press_of(WM_LBUTTONDOWN, h.hwnd, at, h), Some((PressedOn::Client { x: -5, y: -3 }, false)));
-        assert_eq!(press_of(WM_LBUTTONDBLCLK, h.hwnd, LPARAM((70 << 16) | 20), h), Some((PressedOn::Client { x: 20, y: 70 }, true)));
-        for (message, double) in [(WM_LBUTTONDOWN, false), (WM_LBUTTONDBLCLK, true)] {
-            assert_eq!(press_of(message, h.edit, LPARAM(0), h), Some((PressedOn::Other, double)), "the input box");
-            assert_eq!(press_of(message, h.notice, LPARAM(0), h), Some((PressedOn::Other, double)), "the notice");
-            assert_eq!(press_of(message, other, LPARAM(0), h), None, "not ours");
-        }
-        assert_eq!(press_of(WM_NCLBUTTONDOWN, h.hwnd, LPARAM(0), h), Some((PressedOn::Other, false)), "the input row");
-        assert_eq!(press_of(WM_NCLBUTTONDBLCLK, h.hwnd, LPARAM(0), h), Some((PressedOn::Other, true)));
-        assert_eq!(press_of(WM_NCLBUTTONDOWN, h.edit, LPARAM(0), h), None);
-        for message in [WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, WM_MBUTTONDOWN, WM_NCRBUTTONDOWN, WM_KEYDOWN, WM_MOUSEMOVE] {
-            assert_eq!(press_of(message, h.hwnd, LPARAM(0), h), None, "{message:#x}");
-        }
     }
 
     /// A choice is exactly the rectangle its line is drawn in: one pixel outside any edge is elsewhere.
@@ -8375,101 +7931,6 @@ mod tests {
     }
 
     // ---- 03's attached content (PR 4) ------------------------------------------------------------------------
-
-    /// REQ-328: Ctrl+V (as the character it becomes) and Shift+Insert are paste keys; nothing else is.
-    #[test]
-    fn paste_keys_are_ctrl_v_and_shift_insert_only() {
-        let no = || false;
-        let ins = usize::from(VK_INSERT.0);
-        assert!(paste_key(WM_CHAR, 0x16, false, true, false, no));
-        assert!(paste_key(WM_KEYDOWN, ins, true, false, false, no));
-        assert!(!paste_key(WM_KEYDOWN, ins, false, false, false, no), "Insert alone");
-        assert!(!paste_key(WM_KEYDOWN, ins, true, true, false, no), "Ctrl+Shift+Insert");
-        assert!(!paste_key(WM_KEYDOWN, ins, true, false, true, no), "Alt+Shift+Insert");
-        assert!(!paste_key(WM_CHAR, usize::from(b'v'), false, false, false, no));
-        assert!(!paste_key(WM_KEYDOWN, usize::from(b'V'), false, true, false, no), "the key-down: its character is the paste");
-        assert!(!paste_key(WM_PASTE, 0, false, false, false, no), "a WM_PASTE pastes text only");
-    }
-
-    /// 01's REQ-54 for 03's REQ-328: a paste key while an input method composes goes to the box untouched, as on
-    /// `main`; the composition is asked only for a paste key.
-    #[test]
-    fn a_paste_key_during_a_composition_is_the_input_methods() {
-        let ins = usize::from(VK_INSERT.0);
-        assert!(!paste_key(WM_CHAR, 0x16, false, true, false, || true));
-        assert!(!paste_key(WM_KEYDOWN, ins, true, false, false, || true));
-        assert!(paste_key(WM_KEYDOWN, ins, true, false, false, || false));
-        assert!(!paste_key(WM_CHAR, usize::from(b'a'), false, false, false, || panic!("asked for a key that is no paste key")));
-    }
-
-    /// SAFE-303: the chip, cut from what is attached, prints its label's length, never the label.
-    #[test]
-    fn the_chips_debug_names_no_content() {
-        let chip = Chip { label: "s3cret label".into(), left: 1.0, top: 2.0, width: 3.0, height: 4.0 };
-        let printed = format!("{chip:?}");
-        assert!(!printed.contains("s3cret") && printed.contains("label_chars: 12"), "{printed}");
-    }
-
-    /// REQ-330 and the operator's item 5: only a fresh, plain Backspace on an empty box with something attached.
-    #[test]
-    fn backspace_removes_only_on_an_empty_box() {
-        assert!(backspace_removes(0, true, false, false, false));
-        assert!(!backspace_removes(1, true, false, false, false), "text in the box");
-        assert!(!backspace_removes(0, false, false, false, false), "nothing attached");
-        assert!(!backspace_removes(0, true, true, false, false), "an input method composes");
-        assert!(!backspace_removes(0, true, false, true, false), "Ctrl or Alt");
-        assert!(!backspace_removes(0, true, false, false, true), "held");
-    }
-
-    /// The logo and its room go together, decided at one width: at the narrowest window that keeps the box
-    /// `LOGO_MIN_EDIT_DIP` wide with the room taken, the logo shows and the box is exactly that wide; one pixel
-    /// narrower, no logo and the box as it was before the logo. At 100 % and 150 %.
-    #[test]
-    fn the_logo_gives_way_below_the_narrowest_box() {
-        for dpi in [96, 144] {
-            let room = crate::logo::room_px(dpi);
-            let edge = 2 * px(dpi, EDIT_LEFT) + room + px(dpi, LOGO_MIN_EDIT_DIP);
-            assert!(logo_shown(edge, dpi), "dpi {dpi}: at the boundary");
-            assert_eq!(logo_rooms(edge, dpi), (room, 0));
-            assert_eq!(edit_rect(edge, dpi, 0), (px(dpi, EDIT_LEFT) + room, px(dpi, EDIT_TOP), px(dpi, LOGO_MIN_EDIT_DIP), px(dpi, EDIT_HEIGHT)));
-            let narrow = edge - 1;
-            assert!(!logo_shown(narrow, dpi), "dpi {dpi}: one pixel narrower");
-            assert_eq!(logo_rooms(narrow, dpi), (0, 0));
-            assert_eq!(edit_rect(narrow, dpi, 0), (px(dpi, EDIT_LEFT), px(dpi, EDIT_TOP), narrow - 2 * px(dpi, EDIT_LEFT), px(dpi, EDIT_HEIGHT)));
-            // The review's case: a 102-pixel work area at 144 DPI keeps the box as wide as before the logo.
-            assert_eq!(edit_rect(102, 144, 0).2, 102 - 2 * px(144, EDIT_LEFT));
-        }
-    }
-
-    /// REQ-329: the chip never takes more than half the input row, nor more than its widest; a label that leaves it
-    /// no room for itself gives no chip.
-    #[test]
-    fn chip_room_leaves_the_edit_at_least_half_the_row() {
-        for row in [100.0, 300.0, 568.0, 1200.0] {
-            for label in [0.0, 20.0, 90.0, 400.0] {
-                let room = chip_room(label, row);
-                assert!(room <= row / 2.0, "row {row}, label {label}: {room}");
-                assert!(room <= CHIP_MAX_DIP + CHIP_GAP_DIP);
-            }
-        }
-        assert_eq!(chip_room(40.0, 568.0), 40.0 + 2.0 * CHIP_PAD + CHIP_GAP_DIP);
-        assert_eq!(chip_room(400.0, 568.0), CHIP_MAX_DIP + CHIP_GAP_DIP);
-        assert_eq!(chip_room(40.0, 2.0 * (2.0 * CHIP_PAD + CHIP_GAP_DIP)), 0.0, "no room for the chip itself");
-    }
-
-    /// With no chip the input box is where it was before PR 4, at every scale, less the brand logo's room on its
-    /// left (the owner's approval of 2026-12-18).
-    #[test]
-    fn without_a_chip_the_edit_rect_is_mains() {
-        for dpi in [96, 120, 144, 192] {
-            let width = 600 * dpi as i32 / 96;
-            let room = crate::logo::room_px(dpi);
-            let main = (px(dpi, EDIT_LEFT) + room, px(dpi, EDIT_TOP), width - 2 * px(dpi, EDIT_LEFT) - room, px(dpi, EDIT_HEIGHT));
-            assert_eq!(edit_rect(width, dpi, 0), main, "dpi {dpi}");
-            let (x, _, w, _) = edit_rect(width, dpi, 50);
-            assert_eq!((x, w), (main.0 + 50, main.2 - 50));
-        }
-    }
 
     /// An attached text with line breaks shows on one line, cut short; a typed target shows as typed.
     #[test]

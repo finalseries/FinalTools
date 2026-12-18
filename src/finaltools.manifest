@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Embedded by build.rs. The segment heap returns freed memory to the system, so private bytes follow what
-     the launcher holds now rather than the most it ever held (PERF-07). -->
+     the launcher holds now rather than the most it ever held (PERF-07). Version 6 of the common controls is asked
+     for because GPUI's Windows platform imports TaskDialogIndirect, which only that version exports: without it the
+     program does not load. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+    </dependentAssembly>
+  </dependency>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
