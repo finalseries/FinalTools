@@ -14,6 +14,7 @@ use ft_launcher_win::app::{STORE_TEST_FILE, WM_TEST_FORM, WM_TEST_SETTINGS};
 use ft_launcher_win::centre::general::ID_STORE;
 use ft_launcher_win::centre::plugins::ids;
 use ft_launcher_win::windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use ft_launcher_win::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use ft_launcher_win::windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
@@ -148,12 +149,15 @@ fn capture(l: &Launcher, name: &str) {
     let _ = std::fs::write(std::path::Path::new(&folder).join(format!("{n:02}-{name}.png")), png(w, h_px, &bgra));
 }
 
-/// The screen's pixels under window `h`'s rectangle, top row first, BGRA.
+/// The screen's pixels under window `h`'s visible frame (DWM's extended frame bounds, so the invisible resize border
+/// and what lies behind it are left out), top row first, BGRA.
 fn grab(h: HWND) -> Option<(u32, u32, Vec<u8>)> {
     let mut r = RECT::default();
     // SAFETY: plain queries and GDI objects made and released here, on a window of this test's own process.
     unsafe {
-        GetWindowRect(h, &mut r).ok()?;
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_err() {
+            GetWindowRect(h, &mut r).ok()?;
+        }
         let (w, ht) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
@@ -311,7 +315,12 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     click(&l, ids::CHECK_UPDATES);
     wait_store(&l, &setup, "the refresh failed", |s| s.index == "stale:1" && s.job == "idle");
     query(&l, &setup, "刷新失败 shown", |m| says(m, text::refresh_failed(&text::http(404))));
+    // Shown again with no row chosen, so the page is short and its top (the status line) is in view for the picture.
+    show_page(&l, &setup, text::INSTALLED);
+    query(&l, &setup, "刷新失败 shown on the page shown again", |m| says(m, text::refresh_failed(&text::http(404))));
     capture(&l, "refresh-failed");
+    choose(&l, ids::INSTALLED_LIST, 0);
+    query(&l, &setup, "the row chosen again", |m| says(m, "版本 0.2.0"));
     assert_eq!(server.paths().len(), 7, "the index asked for once, the signature not: {:?}", server.paths());
 
     // 移除… asks; 移除 removes the folder and the entry.
