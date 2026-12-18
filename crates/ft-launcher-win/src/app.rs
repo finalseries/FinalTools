@@ -25,7 +25,7 @@ use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
-use ft_launcher_core::placement::{slot_at, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
+use ft_launcher_core::placement::{slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
@@ -2858,8 +2858,7 @@ fn apply_surface(effect: surface::Effect<HWND>, at: Option<PlaceInput>) {
 fn bring_in_then(event: Event) {
     let summons = matches!(event, Event::Hotkey { .. } | Event::SecondInstance { .. });
     let tap = with(|a| (summons && a.session.may_bring_in()).then(|| a.tap.clone())).flatten();
-    // SAFETY: a plain query about the message this thread is handling.
-    let summon = unsafe { GetMessageTime() } as u32;
+    let summon = gui::message_time();
     if let Some(offered) = tap.and_then(|t| t.take(summon)) {
         let content = match offered.content {
             Brought::Text(t) => Attachment::text(t),
@@ -2955,7 +2954,8 @@ fn apply(effect: Effect) {
             let fg = foreground();
             surface_step(surface::Event::Shown { mode: Mode::Launcher, foreground: fg }, None);
             let origin = with(|a| a.surface.origin()).flatten();
-            set_text(&text);
+            // The caret at the end of the text and nothing selected, at every showing, as the input box always was.
+            gui::set_text_at_show(&text);
             place(placement);
             if let Some(w) = front_of(was, fg, origin) {
                 front_at_summon(w);
@@ -3153,8 +3153,8 @@ fn run_tool(ticket: u64, tool: Tool) {
         }
         // REQ-337: once up, the pick owns its ticket until it ends.
         Tool::ColorPicker => {
-            // SAFETY: plain queries: the time of the run's own input, and the system's double-click time.
-            let guard_until = unsafe { (GetMessageTime() as u32).wrapping_add(GetDoubleClickTime()) };
+            // SAFETY: a plain query: the system's double-click time, added to the time of the run's own input.
+            let guard_until = gui::message_time().wrapping_add(unsafe { GetDoubleClickTime() });
             let started = picker::start(ticket, origin, front, guard_until, picker_done, || tool_opened(showing, true));
             log(&format!("picker: {started:?}"));
             if started != Started::Up {
@@ -5155,9 +5155,9 @@ fn menu_point() -> POINT {
         (false, Some(s), Some(p)) => {
             let (_, bottom) = slot_rect(&p, s);
             let mut pt = POINT { x: px(p.dpi.0, 60), y: bottom };
-            // SAFETY: converting a point of our own window.
+            // SAFETY: converting a point of our own window, the input window: the rows are drawn in it.
             unsafe {
-                let _ = ClientToScreen(h.hwnd, &mut pt);
+                let _ = ClientToScreen(h.input, &mut pt);
             }
             pt
         }
@@ -5298,26 +5298,6 @@ fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
         line("取消", '\u{E711}', c.choice == Choice::Cancel),
         line(c.action.row().display, named_glyph(c.action), c.choice == Choice::Proceed),
     ]
-}
-
-/// Where a point of the client area falls while the confirm step shows: a choice only inside the rectangle its
-/// line is drawn in, the full width of the window (render.rs draws an action line's selection that wide). `x` and
-/// `y` are signed: with the capture held, a release can come from outside the window.
-fn confirm_spot(p: &ft_launcher_core::placement::Placement, width: i32, x: i32, y: i32) -> Spot {
-    if x < 0 || x >= width {
-        return Spot::Elsewhere;
-    }
-    let within = |slot: usize| {
-        let (top, bottom) = slot_rect(p, slot);
-        y >= top && y < bottom
-    };
-    if within(CANCEL_LINE) {
-        Spot::Choice(Choice::Cancel)
-    } else if within(PROCEED_LINE) {
-        Spot::Choice(Choice::Proceed)
-    } else {
-        Spot::Elsewhere
-    }
 }
 
 /// An action line's name, second line and glyph. The marks go where the match was: a named action found by another
@@ -5547,7 +5527,7 @@ fn command_press(b: table::Binding, pressed: Hotkey) {
     let fg = foreground();
     let Press { front: fg, origin } = press_at(fg);
     refresh_monitors();
-    let pointer = Monitors::pointer_of_message();
+    let pointer = gui::message_pointer();
     let Some((at, known, visible)) = with(|a| (a.monitors.place_input(pointer), !a.monitors.infos.is_empty(), a.surface.shown() == Some(Mode::Launcher))) else {
         return;
     };
@@ -5676,7 +5656,7 @@ fn summon_by(slot: HotkeySlot) {
     };
     trace(|| format!("hotkey: {mode:?} received, window visible {visible}, foreground {}", describe(fg)));
     // The pointer where it was when the hotkey was pressed, not where it is now (WIN-09).
-    let pointer = Monitors::pointer_of_message();
+    let pointer = gui::message_pointer();
     let Some((at, allowed, known)) = with(|a| (a.monitors.place_input(pointer), a.gate.allows_summon(), !a.monitors.infos.is_empty())) else { return };
     if !known {
         log("hotkey: no monitor is known; the window is not shown");
@@ -5687,20 +5667,6 @@ fn summon_by(slot: HotkeySlot) {
     surface_step(surface::Event::Hotkey { mode, focused, allowed }, Some(at));
     surface_step(surface::Event::StepEnded, Some(at));
     drop(ending);
-}
-
-/// The visible result line under a point of the client area.
-fn row_at(y: i32) -> Option<usize> {
-    with(|a| {
-        let p = a.session.placement()?;
-        let v = a.session.view();
-        let slot = slot_at(p, y)?;
-        if slot >= shown_lines(a) {
-            return None;
-        }
-        v.pick_at_line(v.top + slot)
-    })
-    .flatten()
 }
 
 fn client_y(lp: LPARAM) -> i32 {
@@ -5724,10 +5690,10 @@ fn paint(hwnd: HWND) {
 }
 
 /// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`: line k
-/// takes `INPUT_HEIGHT_DIP + k * LINE_HEIGHT_DIP` to the next line's top.
+/// ends where 01's placement puts the next line's top, in pixels by the placement's own rounding (`Dpi::px`, which
+/// `window_height` and `slot_rect` use), so a window sized for its lines holds every one of them at any scale.
 fn lines_inside(height_px: i32, dpi: u32, shown: usize) -> usize {
-    let height = height_px.max(0) as f32 * 96.0 / dpi.max(1) as f32;
-    (0..shown).take_while(|k| (INPUT_HEIGHT_DIP + (*k as u32 + 1) * LINE_HEIGHT_DIP) as f32 <= height).count()
+    (0..shown).take_while(|k| px(dpi.max(1), INPUT_HEIGHT_DIP + (*k as u32 + 1) * LINE_HEIGHT_DIP) <= height_px).count()
 }
 
 fn drain_indexer() {
@@ -5906,6 +5872,12 @@ fn invalidate_notice() {
     }
 }
 
+/// A menu, prompt or dialog of the launcher's has ended: its loop no longer takes the messages, so the own loop is
+/// due again unless a GPUI window has the keyboard.
+pub(crate) fn modal_ended() {
+    gui::settle_loop();
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = guarded("window message", || on_message(hwnd, msg, wp, lp)).flatten();
     // Handled by GPUI's loop: the own loop takes over again unless a GPUI window has the keyboard.
@@ -5965,12 +5937,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             gui::drain();
             Some(LRESULT(0))
         }
-        // A summon before GPUI has made the input window waits for it: the message goes to the end of the queue.
+        // A summon before GPUI has made the input window waits for it, with its own time and pointer, and is handled
+        // once, when the window is there.
         WM_HOTKEY | WM_SECOND_INSTANCE if !gui::is_ready() => {
-            // SAFETY: posting to our own window.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), msg, wp, lp);
-            }
+            gui::hold_summon(msg, wp, lp);
             Some(LRESULT(0))
         }
         WM_HOTKEY => {
@@ -7729,33 +7699,6 @@ mod tests {
         assert_eq!(press_dropped(true, true), Some("a confirm step shows"));
     }
 
-    /// A choice is exactly the rectangle its line is drawn in: one pixel outside any edge is elsewhere.
-    #[test]
-    fn a_choice_is_its_drawn_rectangle() {
-        use ft_launcher_core::placement::{Dpi, Placement, SURFACE};
-        for dpi in [96, 144] {
-            let width = Dpi(dpi).px(SURFACE.width_dip);
-            let p = Placement { surface: SURFACE, monitor: 0, dpi: Dpi(dpi), x: 0, y: 0, width, max_height: 2_000, max_lines: SURFACE.max_lines, new_remembered: None };
-            for (line, choice) in [(CANCEL_LINE, Choice::Cancel), (PROCEED_LINE, Choice::Proceed)] {
-                let (top, bottom) = slot_rect(&p, line);
-                let mid = (top + bottom) / 2;
-                let inside = Spot::Choice(choice);
-                for (x, y) in [(0, top), (width - 1, top), (0, bottom - 1), (width - 1, bottom - 1), (width / 2, mid)] {
-                    assert_eq!(confirm_spot(&p, width, x, y), inside, "{dpi} {choice:?} ({x}, {y})");
-                }
-                for (x, y) in [(-1, mid), (width, mid)] {
-                    assert_eq!(confirm_spot(&p, width, x, y), Spot::Elsewhere, "{dpi} {choice:?} ({x}, {y})");
-                }
-                let above = if line == CANCEL_LINE { Spot::Elsewhere } else { Spot::Choice(Choice::Cancel) };
-                let below = if line == PROCEED_LINE { Spot::Elsewhere } else { Spot::Choice(Choice::Proceed) };
-                assert_eq!(confirm_spot(&p, width, width / 2, top - 1), above, "{dpi} {choice:?} above");
-                assert_eq!(confirm_spot(&p, width, width / 2, bottom), below, "{dpi} {choice:?} below");
-            }
-            assert_eq!(confirm_spot(&p, width, 10, -1), Spot::Elsewhere, "above the window");
-            assert_eq!(confirm_spot(&p, width, i32::MIN, i32::MIN), Spot::Elsewhere);
-        }
-    }
-
     /// Every way a named action can fail has its own notice, naming the action.
     #[test]
     fn every_named_failure_has_a_notice() {
@@ -7984,6 +7927,14 @@ mod tests {
         assert_eq!(lines_inside(full * 2 - 1, 192, 3), 2);
         assert_eq!(lines_inside(INPUT_HEIGHT_DIP as i32, 96, 3), 0);
         assert_eq!(lines_inside(0, 96, 3), 0);
+        // A scale where a line's end is no whole pixel: the window 01's placement makes for its lines holds them all.
+        for dpi in [100, 106, 110, 115, 120, 131, 144, 168, 192, 211, 240] {
+            for lines in 1..=8usize {
+                let height = px(dpi, INPUT_HEIGHT_DIP + lines as u32 * LINE_HEIGHT_DIP);
+                assert_eq!(lines_inside(height, dpi, lines), lines, "{lines} lines at {dpi} DPI");
+                assert_eq!(lines_inside(height - 1, dpi, lines), lines - 1, "{lines} lines at {dpi} DPI, one pixel short");
+            }
+        }
     }
 
     /// Every way copy path or open in terminal can fail has its own notice, with none of the path in it.

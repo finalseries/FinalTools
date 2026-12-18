@@ -109,7 +109,9 @@ pub enum Key {
     Backspace,
 }
 
-/// What the person did. Points are physical pixels from the window's top left.
+/// What the person did. A `line` is a result line of the frame on the screen, counted from the first one drawn: the
+/// line whose drawn box holds the pointer, `None` anywhere else (the input row, a strip no line covers, outside the
+/// window). What is clickable is what was drawn (03's SAFE-301).
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     /// The committed text of the input box changed by the person's hand.
@@ -124,9 +126,9 @@ pub enum InputEvent {
     /// A paste key outside a composition; `files` is the host's own answer to [`InputHost::clipboard_offers_files`].
     /// With files the box pastes nothing; without, it pastes the clipboard's text itself.
     PasteKey { files: bool },
-    LeftDown { x: i32, y: i32, double: bool },
-    LeftUp { x: i32, y: i32 },
-    RightUp { x: i32, y: i32 },
+    LeftDown { line: Option<usize>, double: bool },
+    LeftUp { line: Option<usize> },
+    RightUp { line: Option<usize> },
     /// A click on the brand logo.
     LogoClicked,
     /// A frame that drew these was put on the screen.
@@ -164,6 +166,8 @@ pub struct InputWindow {
     logo: Option<(u32, Picture)>,
     /// Something attached is shown: what Backspace on an empty box removes.
     chip: bool,
+    /// The box each result line of the last frame was drawn in.
+    frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     _field_changes: Subscription,
 }
 
@@ -266,7 +270,7 @@ impl InputWindow {
                 this.host.event(InputEvent::TextChanged(text));
             }
         });
-        InputWindow { host, shared, field, logo: None, chip: false, _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -462,27 +466,29 @@ impl Render for InputWindow {
         let with_logo = width - 2.0 * MARGIN - (LOGO + GAP) >= LOGO_MIN_FIELD;
         let logo = if with_logo { self.logo_for(scale) } else { None };
 
+        // The lines' boxes are written as this frame is laid out; a press or release is told with the line whose
+        // box holds it, so what is clickable is what was drawn.
+        self.frames.borrow_mut().resize(scene.lines.len(), Bounds::default());
+        let frames = self.frames.clone();
+        let line_at = move |p: gpui::Point<Pixels>| frames.borrow().iter().position(|b| b.contains(&p));
         let mouse_host = self.host.clone();
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                let at = move |p: gpui::Point<Pixels>| (to_px(p.x), to_px(p.y));
-                let host = mouse_host.clone();
+                let (host, at) = (mouse_host.clone(), line_at.clone());
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
                     if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                        let (x, y) = at(e.position);
-                        host.event(InputEvent::LeftDown { x, y, double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
+                        host.event(InputEvent::LeftDown { line: at(e.position), double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
                     }
                 });
-                let host = mouse_host.clone();
+                let (host, at) = (mouse_host.clone(), line_at);
                 window.on_mouse_event(move |e: &MouseUpEvent, phase, _, _| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    let (x, y) = at(e.position);
                     match e.button {
-                        MouseButton::Left => host.event(InputEvent::LeftUp { x, y }),
-                        MouseButton::Right => host.event(InputEvent::RightUp { x, y }),
+                        MouseButton::Left => host.event(InputEvent::LeftUp { line: at(e.position) }),
+                        MouseButton::Right => host.event(InputEvent::RightUp { line: at(e.position) }),
                         _ => {}
                     }
                 });
@@ -559,14 +565,26 @@ impl Render for InputWindow {
             .flex_col()
             .overflow_hidden()
             .bg(t.background)
-            .border_1()
-            .border_color(t.border)
             .font_family(UI_FONT)
             .text_color(t.text)
             .capture_key_down(cx.listener(Self::on_key))
             .child(mouse)
             .child(input_row)
-            .children(scene.lines.iter().map(|l| line(l, &t)))
+            .children(scene.lines.iter().enumerate().map(|(k, l)| {
+                let frames = self.frames.clone();
+                let frame = canvas(
+                    move |bounds, _, _| {
+                        if let Some(f) = frames.borrow_mut().get_mut(k) {
+                            *f = bounds;
+                        }
+                    },
+                    |_, _, _, _| (),
+                );
+                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t)).child(frame.absolute().top_0().left_0().size_full())
+            }))
+            // The window's edge is drawn over the picture and takes no room: the input row and the lines are where
+            // 01's placement puts them, whole.
+            .child(div().absolute().top_0().left_0().size_full().border_1().border_color(t.border))
     }
 }
 
@@ -678,14 +696,14 @@ mod tests {
     }
 
     /// The window as the program makes it, in a test window: its host, what the host shares with it, and the view.
-    fn window(cx: &mut TestAppContext, host: &Rc<SessionHost>) -> (Rc<Shared>, Entity<InputWindow>, gpui::AnyWindowHandle) {
+    fn window(cx: &mut TestAppContext, host: Rc<dyn InputHost>) -> (Rc<Shared>, Entity<InputWindow>, gpui::AnyWindowHandle) {
         cx.update(|cx| {
             theme::install(cx);
             crate::text_field::bind_keys(cx);
         });
         let shared = Rc::new(Shared::default());
-        let (for_view, for_host) = (shared.clone(), host.clone() as Rc<dyn InputHost>);
-        let window = cx.add_window(move |window, cx| InputWindow::new(for_host, for_view, window, cx));
+        let for_view = shared.clone();
+        let window = cx.add_window(move |window, cx| InputWindow::new(host, for_view, window, cx));
         cx.run_until_parked();
         let view = window.root(cx).expect("the window's view");
         (shared, view, window.into())
@@ -704,7 +722,7 @@ mod tests {
     #[gpui::test]
     fn typing_finds_rows_and_enter_opens_the_selected_one(cx: &mut TestAppContext) {
         let host = SessionHost::summoned(&[r"C:\Tools\notes.exe", r"C:\Tools\notebook.exe", r"C:\Tools\paint.exe"]);
-        let (shared, _view, window) = window(cx, &host);
+        let (shared, _view, window) = window(cx, host.clone());
         cx.simulate_keystrokes(window, "n o t e");
         assert_eq!(*shared.text.borrow(), "note");
         assert_eq!(host.session.borrow().text(), "note", "the session has every character");
@@ -731,7 +749,7 @@ mod tests {
     #[gpui::test]
     fn escape_clears_then_hides(cx: &mut TestAppContext) {
         let host = SessionHost::summoned(&[r"C:\Tools\notes.exe"]);
-        let (shared, view, window) = window(cx, &host);
+        let (shared, view, window) = window(cx, host.clone());
         cx.simulate_keystrokes(window, "n o");
         assert_eq!(host.rows(), ["[notes.exe]"]);
         host.asked();
@@ -749,6 +767,69 @@ mod tests {
         let asked = host.asked();
         assert!(asked.iter().any(|e| matches!(e, Effect::Hide { .. })), "{asked:?}");
         assert!(!host.session.borrow().visible());
+    }
+
+    /// A host that draws a confirm step's three lines and keeps what the window tells it.
+    struct StepHost(RefCell<Vec<InputEvent>>);
+
+    impl InputHost for StepHost {
+        fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
+            let choice = |text: &str, selected: bool| Line::Action { selected, name: Marked::plain(text), second: None, glyph: '\u{E711}' };
+            Scene { lines: vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)], chip: None, shown: Shown::default() }
+        }
+
+        fn event(&self, event: InputEvent) {
+            self.0.borrow_mut().push(event);
+        }
+
+        fn clipboard_offers_files(&self) -> bool {
+            false
+        }
+
+        fn logo(&self, _: u32) -> Option<Picture> {
+            None
+        }
+    }
+
+    /// 03's SAFE-301: a press or release is on a line only inside the box that line is drawn in. The rows of pixels
+    /// either side of the edge between 取消 and the action belong to the line drawn there, and the input row and
+    /// the room below the last line are no line.
+    #[gpui::test]
+    fn a_press_is_on_the_line_drawn_under_it(cx: &mut TestAppContext) {
+        let host = Rc::new(StepHost(RefCell::new(Vec::new())));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let mut line_at = |y: f32| {
+            host.0.borrow_mut().clear();
+            let at = point(px(200.0), px(y));
+            cx.simulate_mouse_down(at, MouseButton::Left, gpui::Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::none());
+            let told = host.0.borrow().clone();
+            let [InputEvent::LeftDown { line: down, double: false }, InputEvent::LeftUp { line: up }] = told[..] else { panic!("at {y}: {told:?}") };
+            assert_eq!(down, up, "at {y}");
+            down
+        };
+        let top = |k: usize| INPUT_HEIGHT + k as f32 * LINE_HEIGHT;
+        assert_eq!(line_at(top(1)), Some(1), "取消's first row of pixels");
+        assert_eq!(line_at(top(2) - 0.5), Some(1), "取消's last row of pixels");
+        assert_eq!(line_at(top(2)), Some(2), "the action's first row of pixels");
+        assert_eq!(line_at(top(3) - 0.5), Some(2), "the action's last row of pixels");
+        assert_eq!(line_at(top(1) - 0.5), Some(0), "the question's last row of pixels");
+        assert_eq!(line_at(top(0)), Some(0), "the question's first row of pixels");
+        assert_eq!(line_at(top(0) - 0.5), None, "the input row is no line");
+        assert_eq!(line_at(top(3)), None, "below the last line is no line");
+    }
+
+    /// A press in the input box that ends over a line is told as a press on no line and a release on that line: the
+    /// host opens nothing for it.
+    #[gpui::test]
+    fn a_drag_from_the_box_onto_a_line_is_told_as_it_went(cx: &mut TestAppContext) {
+        let host = Rc::new(StepHost(RefCell::new(Vec::new())));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        cx.simulate_mouse_down(point(px(300.0), px(INPUT_HEIGHT / 2.0)), MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(point(px(300.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT)), MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: None, double: false }, InputEvent::LeftUp { line: Some(1) }]);
     }
 
     #[test]

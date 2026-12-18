@@ -28,6 +28,16 @@ pub(super) const WM_OWN_LOOP: u32 = WM_APP + 28;
 /// The class GPUI registers for its windows (`gpui_platform_windows` 0.3.0, `window.rs`).
 const GPUI_CLASS: &str = "Zed::Window";
 
+/// A summon kept for later: the message, and when and where it was made.
+#[derive(Clone, Copy)]
+struct Held {
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    time: u32,
+    at: POINT,
+}
+
 thread_local! {
     static INPUT: RefCell<Option<InputHandle>> = const { RefCell::new(None) };
     /// What the window told, with the time of the message it was told in.
@@ -50,6 +60,12 @@ thread_local! {
     /// When the message being handled was taken, if it may summon.
     static TAKEN: Cell<Option<Instant>> = const { Cell::new(None) };
     static SUMMONS: Cell<u64> = const { Cell::new(0) };
+    /// The result line the left button went down on, while it is down and no confirm step shows.
+    static PRESSED: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Summons that came before the window existed: the message, and when and where it was made.
+    static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
+    /// While a held summon is handled: its own time and pointer, in place of those of the message being handled.
+    static REPLAYED: Cell<Option<(u32, POINT)>> = const { Cell::new(None) };
 }
 
 struct Host;
@@ -137,6 +153,46 @@ fn ready(handle: InputHandle) {
     }
     INPUT.with(|i| *i.borrow_mut() = Some(handle));
     log("input window: made");
+    if HELD.with(|h| !h.borrow().is_empty()) {
+        // SAFETY: posting to our own window. The held summon is handled from that message, not from inside GPUI.
+        if unsafe { PostMessageW(Some(handles().hwnd), WM_UI, WPARAM(0), LPARAM(0)) }.is_err() {
+            log("input window: a summon is held; its message could not be posted");
+        }
+    }
+}
+
+/// A summon (the hotkey's message or a second start's) that came before the window existed: kept with the time
+/// and the pointer of its own message, and handled once the window is there (WIN-09 and 03's REQ-325 go by them).
+pub(super) fn hold_summon(msg: u32, wp: WPARAM, lp: LPARAM) {
+    // SAFETY: plain queries about the message this thread is handling.
+    let time = unsafe { GetMessageTime() } as u32;
+    let at = Monitors::pointer_of_message();
+    HELD.with(|h| h.borrow_mut().push(Held { msg, wp, lp, time, at }));
+    log("input window: a summon came before the window was made; it waits");
+}
+
+/// The held summons: the first is handled as the message it was, the rest are dropped (a second press would only
+/// hide what the first showed).
+fn replay_held() {
+    let held = HELD.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    let Some(&Held { msg, wp, lp, time, at }) = held.first() else { return };
+    if held.len() > 1 {
+        log(&format!("input window: {} more held summons dropped", held.len() - 1));
+    }
+    REPLAYED.with(|r| r.set(Some((time, at))));
+    let _ = guarded("held summon", || on_message(handles().hwnd, msg, wp, lp));
+    REPLAYED.with(|r| r.set(None));
+}
+
+/// When the summon being handled was made: its message's time, on the message clock.
+pub(super) fn message_time() -> u32 {
+    // SAFETY: a plain query about the message this thread is handling.
+    REPLAYED.with(|r| r.get()).map_or_else(|| unsafe { GetMessageTime() } as u32, |(time, _)| time)
+}
+
+/// Where the pointer was when the summon being handled was made (WIN-09).
+pub(super) fn message_pointer() -> POINT {
+    REPLAYED.with(|r| r.get()).map_or_else(Monitors::pointer_of_message, |(_, at)| at)
 }
 
 fn input() -> Option<InputHandle> {
@@ -159,6 +215,14 @@ pub(super) fn set_text(text: &str) {
         if i.text() != text {
             i.set_text(text);
         }
+    }
+}
+
+/// The text of the input box at a showing: the caret goes to its end and nothing stays selected, also when the
+/// text is the one the box already has (a kept input, REQ-06).
+pub(super) fn set_text_at_show(text: &str) {
+    if let Some(i) = input() {
+        i.set_text(text);
     }
 }
 
@@ -210,8 +274,7 @@ pub(super) fn show() {
         c.get()
     });
     let taken = TAKEN.with(|t| t.take()).unwrap_or_else(Instant::now);
-    // SAFETY: a plain query about the message this thread is handling.
-    SUMMON.with(|s| s.set(Some((n, unsafe { GetMessageTime() } as u32, taken))));
+    SUMMON.with(|s| s.set(Some((n, message_time(), taken))));
     refresh();
     // SAFETY: showing and activating our own window; no borrow is held.
     unsafe {
@@ -259,18 +322,29 @@ pub(super) fn ask_own_loop() {
     }
 }
 
+/// A menu, a prompt or a dialog of the launcher's is up, or the system runs a menu or a move loop on this thread:
+/// that loop takes the messages now, with its own steps before a dispatch (a prompt's Enter and Esc, a dialog's
+/// keys). The own loop must not start inside it: it would take those messages away from it.
+fn in_nested_loop() -> bool {
+    nested_loop_running(handles().hwnd)
+}
+
 /// After a message of one of our own windows, handled while GPUI's loop runs: the own loop is due unless a GPUI
-/// window has the focus.
+/// window has the focus. Also called when a menu, prompt or dialog of the launcher's has ended.
 pub(super) fn settle_loop() {
-    if !OWN_LOOP.with(|c| c.get()) && !holds_focus() {
+    if !OWN_LOOP.with(|c| c.get()) && !in_nested_loop() && !holds_focus() {
         ask_own_loop();
     }
 }
 
 /// [`WM_OWN_LOOP`]: the own loop, inside this one message of GPUI's loop. It returns when a GPUI window has the
-/// focus; when it took the quit message, the quit is posted again for GPUI's loop.
+/// focus; when it took the quit message, the quit is posted again for GPUI's loop. Dispatched by another loop (a
+/// prompt's, a dialog's, a menu's), it does nothing: [`settle_loop`] asks again when that one has ended.
 pub(super) fn enter_own_loop() {
     OWN_LOOP_ASKED.with(|c| c.set(false));
+    if in_nested_loop() {
+        return;
+    }
     if OWN_LOOP.with(|c| c.replace(true)) {
         return;
     }
@@ -322,8 +396,33 @@ fn own_loop() -> bool {
     }
 }
 
-/// [`WM_UI`]: what the window told since the last one, in order.
+/// The choice a line of the confirm step is (03's REQ-311): the line itself as it was drawn, nothing else.
+fn spot_of(line: Option<usize>) -> Spot {
+    match line {
+        Some(CANCEL_LINE) => Spot::Choice(Choice::Cancel),
+        Some(PROCEED_LINE) => Spot::Choice(Choice::Proceed),
+        _ => Spot::Elsewhere,
+    }
+}
+
+/// The line a press and its release clicked: both on the same line. A press in the input box or on another line
+/// that is let go over a line clicks nothing.
+fn clicked(pressed: Option<usize>, released: Option<usize>) -> Option<usize> {
+    pressed.filter(|p| released == Some(*p))
+}
+
+/// The pick drawn on the `line`-th result line of the window.
+fn pick_on(line: usize) -> Option<usize> {
+    with(|a| {
+        let v = a.session.view();
+        (line < shown_lines(a)).then(|| v.pick_at_line(v.top + line)).flatten()
+    })
+    .flatten()
+}
+
+/// [`WM_UI`]: a summon held until the window existed, then what the window told since the last one, in order.
 pub(super) fn drain() {
+    replay_held();
     while let Some((event, at)) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
         if guarded("input window event", || on_event(event, at)).is_none() {
             break;
@@ -365,27 +464,30 @@ fn on_event(event: InputEvent, at: u32) {
             with(|a| a.paste.end());
         }
         // Every left press reaches the session, which voids a confirm step on any press but a fresh one on a choice.
-        InputEvent::LeftDown { x, y, double } => {
-            let spot = with(|a| a.session.confirm().and(a.session.placement().copied())).flatten().map_or(Spot::Elsewhere, |p| confirm_spot(&p, p.width, x, y));
+        InputEvent::LeftDown { line, double } => {
+            let confirm = with(|a| a.session.confirm().is_some()).unwrap_or(false);
+            PRESSED.with(|p| p.set(if confirm { None } else { line }));
+            let spot = if confirm { spot_of(line) } else { Spot::Elsewhere };
             // SAFETY: plain query.
             let double_click_ms = unsafe { GetDoubleClickTime() };
             dispatch(Event::Pressed { spot, double, double_click_ms, made: at });
         }
-        InputEvent::LeftUp { x, y } => {
-            let confirm = with(|a| a.session.confirm().and(a.session.placement().copied())).flatten();
-            match confirm {
-                Some(p) => dispatch(Event::Released { spot: confirm_spot(&p, p.width, x, y) }),
-                None => match row_at(y) {
+        InputEvent::LeftUp { line } => {
+            let pressed = PRESSED.with(|p| p.take());
+            if with(|a| a.session.confirm().is_some()).unwrap_or(false) {
+                dispatch(Event::Released { spot: spot_of(line) });
+            } else {
+                match clicked(pressed, line).and_then(pick_on) {
                     Some(r) => dispatch(Event::RowClicked(r)),
                     // The press this release ends opens nothing later.
                     None => dispatch(Event::Released { spot: Spot::Elsewhere }),
-                },
+                }
             }
         }
         // A right-click on a row opens its item menu; anywhere else in the window, the window menu.
-        InputEvent::RightUp { y, .. } => {
+        InputEvent::RightUp { line } => {
             with(|a| a.menu_at_pointer = true);
-            match row_at(y) {
+            match line.and_then(pick_on) {
                 Some(r) => dispatch(Event::RowMenu(r)),
                 None => dispatch(Event::WindowMenu),
             }
@@ -509,5 +611,31 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(gpui_proc(hwnd, msg, wp, LPARAM(std::ptr::from_ref(&asked) as isize)))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 03's SAFE-301: a choice is the line it is drawn on, as the window tells it; every other place is elsewhere.
+    #[test]
+    fn a_choice_is_its_drawn_line() {
+        assert_eq!(spot_of(Some(CANCEL_LINE)), Spot::Choice(Choice::Cancel));
+        assert_eq!(spot_of(Some(PROCEED_LINE)), Spot::Choice(Choice::Proceed));
+        assert_eq!(spot_of(Some(0)), Spot::Elsewhere, "the question");
+        assert_eq!(spot_of(Some(3)), Spot::Elsewhere);
+        assert_eq!(spot_of(None), Spot::Elsewhere, "the input row, or outside the window");
+    }
+
+    /// A click is a press and a release on the same line: a drag out of the input box, or from one line to another,
+    /// clicks nothing.
+    #[test]
+    fn a_click_needs_its_press_on_the_same_line() {
+        assert_eq!(clicked(Some(2), Some(2)), Some(2));
+        assert_eq!(clicked(None, Some(2)), None, "pressed in the input box");
+        assert_eq!(clicked(Some(1), Some(2)), None, "pressed on another line");
+        assert_eq!(clicked(Some(1), None), None, "let go outside the lines");
+        assert_eq!(clicked(None, None), None);
     }
 }
