@@ -98,6 +98,8 @@ impl Outbox {
 /// Why a module could not be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
+    /// Larger than [`Limits::wasm_bytes`]; not compiled.
+    TooLarge(usize),
     /// Not a valid WebAssembly module for this engine, or one with a start function (a plug-in has none: nothing of
     /// it runs before `ft_api` is checked).
     Invalid(String),
@@ -153,6 +155,12 @@ impl Engine {
     /// Compiles and instantiates `wasm` under `limits` and checks its exports and its `ft_api`, which runs under
     /// `watch` like any call (the session passes the watch its `Open` runs under too).
     pub fn load(&self, wasm: &[u8], limits: &Limits, watch: &Watch) -> Result<Box<dyn Sandbox>, LoadError> {
+        // Compiling is the host's own work, which no fuel slice or time limit reaches: bound it by the module's size,
+        // and do not start it for a plug-in already stopped.
+        if wasm.len() > limits.wasm_bytes {
+            return Err(LoadError::TooLarge(wasm.len()));
+        }
+        watch.go_on().map_err(LoadError::Trap)?;
         let mut sandbox: Box<dyn Sandbox> = Box::new(self.inner.load(wasm, limits)?);
         match sandbox.api(watch) {
             Ok(api) if api == ft_plugin_core::API as i32 => Ok(sandbox),

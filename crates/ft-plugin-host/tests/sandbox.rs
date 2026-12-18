@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ft_plugin_core::manifest;
-use ft_plugin_core::protocol::{FileId, PictureId, RequestId};
+use ft_plugin_core::protocol::{FileId, PictureId};
 use ft_plugin_core::API;
 use ft_plugin_host::{Action, Dropped, Engine, Fault, LoadError, Limits, Session, Stop, Trap};
 
@@ -158,27 +158,79 @@ fn while_closing_only_close_is_heard() {
 
 // 打开所在文件夹: only a file this plug-in wrote.
 
-#[test]
-fn reveal_names_a_written_file_and_nothing_else() {
+fn click(id: &str) -> ft_plugin_core::ui::Event {
+    ft_plugin_core::ui::Event::Clicked { id: id.into() }
+}
+
+/// A session under a manifest with read and write, a dropped file (number 1) and a written one; the written file's
+/// number as the `written` answer told it.
+fn with_a_written_file() -> (Session, u32) {
     let mut all = echo_manifest();
     all.permissions.files = vec![manifest::FileAccess::Read, manifest::FileAccess::Write];
     let (mut s, _) = Session::open(&Engine::new(), manifest::check(&all).unwrap(), echo_wasm(), small()).unwrap();
     s.drop_files("drop", vec![dropped("a.png")]).unwrap();
     let actions = s.input("!write out.txt").unwrap();
     let Action::Write { request, .. } = &actions[0] else { panic!("{actions:?}") };
-    assert_eq!(*request, RequestId(1));
-    // The number comes from the `written` answer, as a plug-in has it.
-    let said = typed(&s.written(RequestId(1), Ok(PathBuf::from("C:/fake/out/out.txt"))).unwrap());
+    let said = typed(&s.written(*request, Ok(PathBuf::from("C:/fake/out/out.txt"))).unwrap());
     let file: u32 = said.rsplit_once("as file ").and_then(|(_, n)| n.parse().ok()).unwrap_or_else(|| panic!("{said:?}"));
     assert_ne!(file, 1, "not the dropped file's number");
-    let actions = s.input(&format!("!reveal {file}")).unwrap();
+    (s, file)
+}
+
+#[test]
+fn reveal_names_a_written_file_and_nothing_else() {
+    let (mut s, file) = with_a_written_file();
+    s.input(&format!("!arm {file}")).unwrap();
+    let actions = s.event(click("reveal")).unwrap();
     assert_eq!(actions[0], Action::Reveal { path: PathBuf::from("C:/fake/out/out.txt") });
     // A written file's number is for `reveal` alone: reading it back is `missing`, not the file.
     let actions = s.input(&format!("!read {file}")).unwrap();
     assert!(!actions.iter().any(|a| matches!(a, Action::Read { .. })), "{actions:?}");
-    assert_eq!(s.input("!reveal 1"), Err(Fault::Reveal(FileId(1))), "a dropped file is not the plug-in's to reveal");
-    let (mut s, _) = Session::open(&Engine::new(), manifest::check(&all).unwrap(), echo_wasm(), small()).unwrap();
-    assert_eq!(s.input("!reveal 7"), Err(Fault::Reveal(FileId(7))));
+    s.input("!arm 1").unwrap();
+    assert_eq!(s.event(click("reveal")), Err(Fault::Reveal(FileId(1))), "a dropped file is not the plug-in's to reveal");
+    let (mut s, _) = with_a_written_file();
+    s.input("!arm 7").unwrap();
+    assert_eq!(s.event(click("reveal")), Err(Fault::Reveal(FileId(7))));
+}
+
+#[test]
+fn reveal_answers_a_persons_action_once() {
+    // R1 of the second review: three typed messages made 192 reveals. Now a reveal outside an event is a fault.
+    let (mut s, file) = with_a_written_file();
+    assert_eq!(s.input(&format!("!reveal {file}")), Err(Fault::Reveal(FileId(file))), "typing is not asking for a window");
+    // One click, one reveal; each click again is one more.
+    let (mut s, file) = with_a_written_file();
+    s.input(&format!("!arm {file}")).unwrap();
+    for _ in 0..3 {
+        let actions = s.event(click("reveal")).unwrap();
+        assert_eq!(actions.iter().filter(|a| matches!(a, Action::Reveal { .. })).count(), 1);
+    }
+    // Two in answer to one click: the second is a fault.
+    let (mut s, file) = with_a_written_file();
+    s.input(&format!("!arm {file} 2")).unwrap();
+    assert_eq!(s.event(click("reveal")), Err(Fault::Reveal(FileId(file))));
+    assert_eq!(s.input("x"), Err(Fault::Stopped));
+}
+
+// R2 of the second review: compiling is bounded by the module's size and not started for a stopped plug-in.
+
+#[test]
+fn a_module_over_the_size_limit_is_not_compiled() {
+    let size = echo_wasm().len();
+    let bad = Session::open(&Engine::new(), manifest::check(&echo_manifest()).unwrap(), echo_wasm(), Limits { wasm_bytes: size - 1, ..small() }).err();
+    assert_eq!(bad, Some(Fault::Load(LoadError::TooLarge(size))));
+    assert!(Session::open(&Engine::new(), manifest::check(&echo_manifest()).unwrap(), echo_wasm(), Limits { wasm_bytes: size, ..small() }).is_ok());
+    assert_eq!(Limits::default().wasm_bytes, 32 << 20);
+}
+
+#[test]
+fn a_stopped_plug_in_is_not_compiled() {
+    // Bytes that are not WebAssembly: compiled, they would be `Invalid`; with the `Stop` used first they are never
+    // looked at.
+    let stop = Stop::new();
+    stop.stop();
+    let bad = Session::open_with(&Engine::new(), manifest::check(&echo_manifest()).unwrap(), b"not a module", small(), stop).err();
+    assert_eq!(bad, Some(Fault::Trap(Trap::Cancelled)));
 }
 
 // Long work: fuel comes in slices, so a long piece of work finishes; time and the program's `Stop` end a spin.

@@ -38,7 +38,9 @@ pub enum Action {
     Http { request: RequestId, method: Method, url: String, target: ft_plugin_core::url::Url, headers: Vec<Header>, body: Vec<u8> },
     /// A picture arrived or changed ([`Session::picture`] has its bytes).
     Picture(PictureId),
-    /// 打开所在文件夹: show the file at `path`, one this plug-in wrote, in the file manager.
+    /// 打开所在文件夹: open the folder of the file at `path`, one this plug-in wrote, with the file selected
+    /// (`SHOpenFolderAndSelectItems`); never the file itself. At most one per program call, and only in answer to an
+    /// event.
     Reveal { path: PathBuf },
     Notify { text: String, level: Level },
     /// The plug-in is done: close the panel and drop the session.
@@ -71,7 +73,8 @@ pub enum Fault {
     Request(RequestId),
     /// More than [`MAX_PICTURES`] pictures, or more bytes of them together than [`crate::Limits::picture_bytes`].
     Pictures,
-    /// A `Reveal` of a number that is not a file this plug-in wrote.
+    /// A `Reveal` of a number that is not a file this plug-in wrote, or one not in answer to an event (a person's
+    /// action), or a second one in the same program call.
     Reveal(FileId),
     /// More answers of the session's own in one program call than [`crate::Limits::replies_per_message`].
     Replies,
@@ -308,6 +311,9 @@ impl Session {
 
     fn run(&mut self, message: ToPlugin, payload: Vec<u8>, watch: &Watch) -> Result<Vec<Action>, Fault> {
         let closing = matches!(message, ToPlugin::Close);
+        // A `Reveal` opens a window on the person's screen: only in answer to something the person did (an event),
+        // and once per program call.
+        let mut reveals_left = usize::from(matches!(message, ToPlugin::Event { .. }));
         let mut queue = std::collections::VecDeque::new();
         queue.push_back((message, payload));
         let mut actions = Vec::new();
@@ -385,7 +391,8 @@ impl Session {
                         actions.push(Action::Picture(picture));
                     }
                     FromPlugin::Reveal { file } => {
-                        let path = self.written.get(&file).ok_or(Fault::Reveal(file))?;
+                        let path = self.written.get(&file).filter(|_| reveals_left > 0).ok_or(Fault::Reveal(file))?;
+                        reveals_left -= 1;
                         actions.push(Action::Reveal { path: path.clone() });
                     }
                     FromPlugin::Notify { text, level } => actions.push(Action::Notify { text, level }),

@@ -89,7 +89,7 @@ sandbox's whole surface is this list and the engine's enforcement of it.
 | `ui { tree }` | The whole interface, replacing the one before | |
 | `read { request, file }` | Read a file the person handed over | |
 | `write { request, name, beside? }` | Write the payload as a file of that name (rules below) where the person agreed (next to `beside` when the person's setting says so) | The file |
-| `reveal { file }` | 打开所在文件夹: show a file this plug-in wrote, by the number `written` gave, in the file manager. A dropped file's number, or any other, stops the plug-in. No answer | |
+| `reveal { file }` | 打开所在文件夹: open the folder of a file this plug-in wrote, by the number `written` gave, with the file selected. Only while handling an `event` (something the person did), at most one per host message; outside an event, a second one, a dropped file's number or any other stops the plug-in. No answer | |
 | `http { request, method, url, headers }` | `GET`, `POST` or `PUT` to an `https` address of a listed host (rules below) | The body (`GET`: none) |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
@@ -111,7 +111,9 @@ shell follows or what configures a folder or a program. The list is `protocol::B
 `appref-ms`, `gadget`, `jar`, `vb`, `settingcontent-ms`, `appx`, `msix`, `diagcab`, `chm`, `hlp`, `library-ms`,
 `website`, `search-ms`, `searchconnector-ms`, `xll`, and the disk images that open as a drive, `iso`, `img`, `vhd`,
 `vhdx`; compared without regard to letter case against what follows the last dot. The host chooses the folder; the plug-in
-never names one.
+never names one. A blocked list is never complete, so every file the host writes for a plug-in also carries the mark
+of the web (a `Zone.Identifier` stream with `ZoneId=3`), which puts SmartScreen and Office's protected view in front of
+it whatever its extension; the Windows side writes it (PR 2).
 
 **An address** is read by `ft_plugin_core::url::parse`, the one parser in the program (the update module sends its own
 requests through it), and must be `https://`, a host by the manifest's rules in lower case, no port written, no
@@ -283,7 +285,7 @@ program carries out and takes the program's answers back as messages, so all of 
 | `Write { request, name, bytes, beside }` | Writes where the person agreed and answers `written` |
 | `Http { request, method, url, target, headers, body }` | Sends it through the system HTTP the update module uses, to `target` (the address as `ft_plugin_core::url::parse` read it, its host already passed against the manifest's `net`), with automatic redirects off, and answers `http` |
 | `Picture(id)` | Decodes the bytes `picture(id)` holds and shows them where the tree says |
-| `Reveal { path }` | Opens the file manager on this file, one the plug-in wrote through `Write` |
+| `Reveal { path }` | Opens the file's folder with the file selected (`SHOpenFolderAndSelectItems`, or `explorer /select,`), never the file itself (no `ShellExecute` on it); the file is one the plug-in wrote through `Write`, and the session lets at most one through per program call, only in answer to an event |
 | `Notify { text, level }` | Shows the line |
 | `Close` | Closes the panel and drops the session |
 
@@ -295,7 +297,8 @@ call (a plug-in that meets each refusal with another request is stopped at the 6
 `bytes_per_message` bytes out of the plug-in per program call, summed over every `ft_handle` call the loop made.
 While the panel is closing (`close()`), only the plug-in's own `Close` is heard: a tree, a request or a picture sent
 then is dropped, not acted on. A fault (`Fault`: a trap, a frame that cannot be read, a message that fails its
-check, a request number still open used again, a `reveal` of a file the plug-in did not write, too many or too
+check, a request number still open used again, a `reveal` of a file the plug-in did not write or outside an event or
+a second in one call, too many or too
 large pictures, too many replies, too many bytes) stops the session: the call returns the fault, every later call
 returns `Stopped`, and the program drops the session and the panel. No plug-in is restarted on its own; the person
 summons it again.
@@ -321,6 +324,7 @@ without end:
 
 | | Default | Bounds |
 | --- | --- | --- |
+| `wasm_bytes` | 32 MiB | The module itself: a larger one is not compiled (`LoadError::TooLarge`). Compiling is the host's own work, which no fuel slice or time limit reaches, so it is bounded by size, and it is not started for a plug-in whose `Stop` is already used. (wasmi's `EnforcedLimits` on the module's shape are left for the store's install check, PR 3.) |
 | `memory_bytes` | 512 MB | The module's linear memory; a growth past it traps |
 | `table_elements` | 10,000 | The module's function table; a `table.grow` past it traps (a table is not memory, and each element costs the host a pointer) |
 | `fuel_per_slice` | 100,000,000 | Not a bound but a rhythm: how much a call runs (about one unit per instruction) before the host looks at its `Stop` and its time, and gives it the next slice |
@@ -350,7 +354,8 @@ review's findings as regression tests: the refusal loop stopped by the reply bud
 with a missing file, with an unlisted host, and while closing), the per-call byte budget over 64 pictures of 1 MiB
 from an 8 MiB plug-in and the same budget summed across a program call, the pictures' byte budget and count, the
 manifest checked again at `open`, only `Close` heard while closing, `reveal` of a written file and of anything else
-(and a written file's number not readable), and, with modules written byte by byte in the test (the echo plug-in
+(and a written file's number not readable), `reveal` only in answer to a click and once per click, a module over
+`wasm_bytes` and a stopped plug-in not compiled, and, with modules written byte by byte in the test (the echo plug-in
 cannot be these), a start function refused before it runs, a `table.grow` of forty million elements stopped by the
 table limit, the limit holding across calls, and a table declared past it refused at load. The checks of names,
 headers and addresses (device names, blocked extensions, blocked headers, the address forms of the review) are unit

@@ -140,7 +140,8 @@ fn permissions_the_manifest_does_not_grant_are_refused_by_the_session_itself() {
         assert_eq!(typed(&actions), "written #1: out (2).txt as file 2");
         assert!(s.file(FileId(2)).is_none(), "a written file is not a dropped one");
         let file = typed(&actions).rsplit_once("as file ").map(|(_, n)| n.to_string()).unwrap();
-        let actions = s.input(&format!("!reveal {file}")).unwrap();
+        s.input(&format!("!arm {file}")).unwrap();
+        let actions = s.event(Event::Clicked { id: "reveal".into() }).unwrap();
         assert_eq!(actions[0], Action::Reveal { path: PathBuf::from("C:/fake/out (2).txt") });
         let actions = s.input("!http https://api.example.com/x").unwrap();
         let target = ft_plugin_core::url::parse("https://api.example.com/x").unwrap();

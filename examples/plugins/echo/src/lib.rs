@@ -8,10 +8,10 @@
 //! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!busy <n>` works through `n` million rounds of
 //! a hash and says so (long, but it ends), `!trap` panics, `!flood` sends a hundred trees, `!bad` sends a tree the
 //! host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`, `!http <url>`, `!write <name>`
-//! (five bytes), `!picture` and `!reveal <file>` make those requests, `!pictures <n> <KiB>` sends `n` pictures of
-//! that size in one call, and `!greedy` makes the plug-in answer every message from then on with a read of file 1,
-//! `!greedy <url>` with a request for that address (the loop a host must bound). What came back is shown where the
-//! typed text is.
+//! (five bytes), `!picture` and `!reveal <file> [n]` (`n` times) make those requests, `!arm <file> [n]` makes each
+//! click on `reveal` send `n` reveals, `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and
+//! `!greedy` makes the plug-in answer every message from then on with a read of file 1, `!greedy <url>` with a
+//! request for that address (the loop a host must bound). What came back is shown where the typed text is.
 
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RequestId, ToPlugin, WriteOutcome};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
@@ -26,6 +26,8 @@ pub struct Echo {
     grown: Vec<Vec<u8>>,
     /// Whether a `!picture` was sent, so the tree shows it.
     picture: bool,
+    /// `!arm`: the file a click on `reveal` reveals, and how many times.
+    armed: Option<(FileId, u32)>,
     /// `!greedy`: a read of file 1 (`Some("")`) or a request for this address with every message.
     greedy: Option<String>,
 }
@@ -69,6 +71,13 @@ impl Plugin for Echo {
                     }
                 }
                 Event::Clicked { id } if id == "clear" => self.files.clear(),
+                Event::Clicked { id } if id == "reveal" => {
+                    if let Some((file, n)) = self.armed {
+                        for _ in 0..n {
+                            host.send(&FromPlugin::Reveal { file }, &[]);
+                        }
+                    }
+                }
                 Event::RowButton { button, row, .. } if button == "remove" => {
                     self.files.retain(|e| e.file.0.to_string() != row);
                 }
@@ -109,6 +118,12 @@ impl Plugin for Echo {
         }
         host.ui(self.tree());
     }
+}
+
+/// `<file> [n]`, `n` one when absent.
+fn file_and_count(arg: &str) -> (FileId, u32) {
+    let (file, n) = arg.split_once(' ').unwrap_or((arg, "1"));
+    (FileId(file.parse().unwrap_or(0)), n.parse().unwrap_or(1))
 }
 
 impl Echo {
@@ -171,7 +186,13 @@ impl Echo {
                     host.send(&FromPlugin::Picture { picture: PictureId(i) }, &bytes);
                 }
             }
-            "reveal" => host.send(&FromPlugin::Reveal { file: FileId(arg.parse().unwrap_or(0)) }, &[]),
+            "reveal" => {
+                let (file, n) = file_and_count(arg);
+                for _ in 0..n {
+                    host.send(&FromPlugin::Reveal { file }, &[]);
+                }
+            }
+            "arm" => self.armed = Some(file_and_count(arg)),
             "greedy" => self.greedy = Some(arg.to_string()),
             _ => self.typed = format!("unknown command {verb:?}"),
         }
