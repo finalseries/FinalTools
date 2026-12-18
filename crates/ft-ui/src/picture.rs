@@ -30,7 +30,7 @@ impl Picture {
             return None;
         }
         let mut straight = pixels.to_vec();
-        for p in straight.chunks_exact_mut(4) {
+        for p in straight.as_chunks_mut::<4>().0 {
             let a = u32::from(p[3]);
             if a != 0 && a != 255 {
                 for c in &mut p[..3] {

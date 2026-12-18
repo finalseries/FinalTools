@@ -1,11 +1,10 @@
-//! Drawing the result area: Direct2D on a software render target with DirectWrite text, colour fonts on. The
-//! render target is created once and kept while the window is hidden; at a hide from the history mode the target
-//! and the factory are let go ([`Renderer::release_at_history_hide`]). The input box is a child edit control and
-//! draws itself. The launcher draws a [`Scene`], the history mode a [`HistoryScene`].
+//! Drawing the clipboard history's window: Direct2D on a software render target with DirectWrite text, colour fonts
+//! on. The render target is created once and kept while the window is hidden; at a hide the target and the factory
+//! are let go ([`Renderer::release_at_history_hide`]). The input box is a child edit control and draws itself. The
+//! launcher's input window is not drawn here: `ft-ui` draws it.
 
 use std::sync::Arc;
 
-use ft_launcher_core::placement::{INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -20,8 +19,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_METRICS, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -29,18 +28,15 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::theme::{Palette, Rgb};
 
-/// The font of every text the launcher draws, and of its input box.
+/// The font of every text the Win32 windows draw, and of their input boxes.
 pub const FONT: PCWSTR = w!("Microsoft YaHei UI");
-/// The glyphs of action rows: the system's icon font on Windows 10 and 11.
-const GLYPH_FONT: PCWSTR = w!("Segoe MDL2 Assets");
-const GLYPH_DIP: f32 = 20.0;
-pub const NAME_DIP: f32 = 15.0;
+const NAME_DIP: f32 = 15.0;
 const SMALL_DIP: f32 = 12.0;
 /// The preview pane's text (S6, design.md section 8).
 const BODY_DIP: f32 = 13.0;
+/// The side of an entry's icon in the launcher's rows, in DIP: what the icon loader is asked for.
 pub const ICON_DIP: u32 = 32;
 const MARGIN: f32 = 16.0;
-const TEXT_LEFT: f32 = 60.0;
 
 /// A text and the character indices to mark in it (REQ-51).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,69 +45,6 @@ pub struct Marked {
     pub marks: Vec<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum SceneLine {
-    Header(String),
-    Row {
-        selected: bool,
-        name: Marked,
-        /// The alias the match went through (REQ-34), with its marks, and the detail that tells same-named
-        /// entries apart (REQ-24).
-        second: Option<Marked>,
-        /// Text after the name, such as the broken mark of a user item (REQ-32).
-        flag: Option<String>,
-        /// `None` draws the placeholder (REQ-25).
-        icon: Option<Arc<Vec<u8>>>,
-        icon_px: u32,
-    },
-    /// An action (03's REQ-304): a monochrome glyph where an entry has its icon, the name, and its target under it.
-    Action {
-        selected: bool,
-        name: Marked,
-        second: Option<Marked>,
-        glyph: char,
-    },
-    Status(String),
-}
-
-/// Everything one paint needs, copied out of the app state.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Scene {
-    pub palette: Palette,
-    pub dpi: u32,
-    pub lines: Vec<SceneLine>,
-    /// The chip of what is attached, in the input row left of the input box (03's REQ-329).
-    pub chip: Option<Chip>,
-    /// The brand logo at this end of the input row.
-    pub logo: Option<crate::logo::Side>,
-}
-
-/// The chip as it is drawn: its label and the room it has, in DIP from the left of the input row. `Debug` shows the
-/// label's length, never the label: it is cut from what is attached (03's SAFE-303).
-#[derive(Clone, PartialEq)]
-pub struct Chip {
-    pub label: String,
-    pub left: f32,
-    pub top: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl std::fmt::Debug for Chip {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Chip")
-            .field("label_chars", &self.label.chars().count())
-            .field("left", &self.left)
-            .field("top", &self.top)
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .finish()
-    }
-}
-
-/// The chip's inner margin left and right of its label, in DIP.
-pub const CHIP_PAD: f32 = 8.0;
-
 pub struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -119,8 +52,6 @@ pub struct Renderer {
     small: IDWriteTextFormat,
     /// The preview pane's text: wrapped, from the top.
     body: IDWriteTextFormat,
-    /// An action row's glyph, centred in the icon's place.
-    glyph: IDWriteTextFormat,
     target: Option<ID2D1HwndRenderTarget>,
 }
 
@@ -177,10 +108,7 @@ impl Renderer {
             let body = dwrite.CreateTextFormat(FONT, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, BODY_DIP, w!(""))?;
             body.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             body.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-            let glyph = dwrite.CreateTextFormat(GLYPH_FONT, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, GLYPH_DIP, w!(""))?;
-            glyph.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            glyph.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            Ok(Renderer { d2d, dwrite, name, small, body, glyph, target: None })
+            Ok(Renderer { d2d, dwrite, name, small, body, target: None })
         }
     }
 
@@ -210,12 +138,6 @@ impl Renderer {
         Ok(t)
     }
 
-    /// Paints the whole client area; whether the whole frame was drawn. A lost target is dropped and made again on
-    /// the next paint.
-    pub fn paint(&mut self, hwnd: HWND, scene: &Scene) -> bool {
-        self.frame(hwnd, scene.dpi as f32, |r, t, width, height| r.draw(t, scene, width, height))
-    }
-
     /// One frame over the whole client area at `dpi`: `draw` gets the target and the size in DIP. Whether the frame
     /// was drawn: the target was there, every drawing step succeeded, and the draw ended without error.
     fn frame(&mut self, hwnd: HWND, dpi: f32, draw: impl FnOnce(&Self, &ID2D1HwndRenderTarget, f32, f32) -> Result<()>) -> bool {
@@ -238,79 +160,6 @@ impl Renderer {
             self.target = None;
         }
         drawn.is_ok() && ended.is_ok()
-    }
-
-    fn draw(&self, t: &ID2D1HwndRenderTarget, scene: &Scene, width: f32, height: f32) -> Result<()> {
-        let p = &scene.palette;
-        // SAFETY: drawing calls inside BeginDraw / EndDraw on a target we own.
-        unsafe {
-            t.Clear(Some(&color(p.background)));
-            let brush = |c: Rgb| t.CreateSolidColorBrush(&color(c), None);
-            let border = brush(p.border)?;
-            let input = INPUT_HEIGHT_DIP as f32;
-            t.DrawLine(point(0.0, input - 0.5), point(width, input - 0.5), &border, 1.0, None);
-            if let Some(side) = scene.logo {
-                self.logo(t, side, width, scene.dpi);
-            }
-            if let Some(c) = &scene.chip {
-                let r = rect(c.left, c.top, c.left + c.width, c.top + c.height);
-                t.FillRectangle(&r, &brush(p.placeholder)?);
-                t.DrawRectangle(&rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), &border, 1.0, None);
-                let inner = rect(r.left + CHIP_PAD, r.top, (r.right - CHIP_PAD).max(r.left + CHIP_PAD), r.bottom);
-                self.text(t, &c.label, &[], &self.small, inner, p.text, p.text, DWRITE_FONT_WEIGHT_NORMAL)?;
-            }
-            for (k, line) in scene.lines.iter().enumerate() {
-                let top = input + k as f32 * LINE_HEIGHT_DIP as f32;
-                let bottom = top + LINE_HEIGHT_DIP as f32;
-                match line {
-                    SceneLine::Header(text) => {
-                        self.text(t, text, &[], &self.small, rect(MARGIN, top + 18.0, width - MARGIN, bottom), p.secondary, p.secondary, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-                    }
-                    SceneLine::Status(text) => {
-                        self.text(t, text, &[], &self.name, rect(MARGIN, top, width - MARGIN, bottom), p.secondary, p.secondary, DWRITE_FONT_WEIGHT_NORMAL)?;
-                    }
-                    SceneLine::Row { selected, name, second, flag, icon, icon_px } => {
-                        let (fg, mark) = if *selected { (p.selected_text, p.selected_text) } else { (p.text, p.mark) };
-                        if *selected {
-                            t.FillRectangle(&rect(0.0, top, width, bottom), &brush(p.selected_background)?);
-                        }
-                        let icon_rect = rect(MARGIN, top + 6.0, MARGIN + ICON_DIP as f32, top + 6.0 + ICON_DIP as f32);
-                        match icon.as_ref().and_then(|px| self.bitmap(t, px, *icon_px)) {
-                            Some(b) => t.DrawBitmap(&b, Some(&icon_rect), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
-                            None => t.FillRectangle(&icon_rect, &brush(p.placeholder)?),
-                        }
-                        let right = width - MARGIN;
-                        let name_box = if second.is_some() { rect(TEXT_LEFT, top + 3.0, right, top + 24.0) } else { rect(TEXT_LEFT, top, right, bottom) };
-                        let mut name_text = name.text.clone();
-                        if let Some(f) = flag {
-                            name_text.push_str("  ");
-                            name_text.push_str(f);
-                        }
-                        self.text(t, &name_text, &name.marks, &self.name, name_box, fg, mark, DWRITE_FONT_WEIGHT_BOLD)?;
-                        if let Some(s) = second {
-                            let sec = if *selected { p.selected_text } else { p.secondary };
-                            self.text(t, &s.text, &s.marks, &self.small, rect(TEXT_LEFT, top + 24.0, right, bottom - 3.0), sec, mark, DWRITE_FONT_WEIGHT_BOLD)?;
-                        }
-                    }
-                    SceneLine::Action { selected, name, second, glyph } => {
-                        let (fg, mark, sec) = if *selected { (p.selected_text, p.selected_text, p.selected_text) } else { (p.text, p.mark, p.secondary) };
-                        if *selected {
-                            t.FillRectangle(&rect(0.0, top, width, bottom), &brush(p.selected_background)?);
-                        }
-                        let icon_rect = rect(MARGIN, top + 6.0, MARGIN + ICON_DIP as f32, top + 6.0 + ICON_DIP as f32);
-                        self.text(t, &glyph.to_string(), &[], &self.glyph, icon_rect, sec, sec, DWRITE_FONT_WEIGHT_NORMAL)?;
-                        let right = width - MARGIN;
-                        let name_box = if second.is_some() { rect(TEXT_LEFT, top + 3.0, right, top + 24.0) } else { rect(TEXT_LEFT, top, right, bottom) };
-                        self.text(t, &name.text, &name.marks, &self.name, name_box, fg, mark, DWRITE_FONT_WEIGHT_BOLD)?;
-                        if let Some(s) = second {
-                            self.text(t, &s.text, &s.marks, &self.small, rect(TEXT_LEFT, top + 24.0, right, bottom - 3.0), sec, mark, DWRITE_FONT_WEIGHT_BOLD)?;
-                        }
-                    }
-                }
-            }
-            t.DrawRectangle(&rect(0.5, 0.5, width - 0.5, height - 0.5), &border, 1.0, None);
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -340,31 +189,6 @@ impl Renderer {
         }
         Ok(())
     }
-
-    /// The brand logo: its pre-rendered picture for the DPI in its whole-pixel box (`logo::rect_px`), so at the five
-    /// scales it is drawn one to one. Nothing is drawn when the bitmap cannot be made.
-    fn logo(&self, t: &ID2D1HwndRenderTarget, side: crate::logo::Side, width_dip: f32, dpi: u32) {
-        let scale = dpi.max(1) as f32 / 96.0;
-        let (left, top, n) = crate::logo::rect_px(side, (width_dip * scale).round() as i32, dpi);
-        let (pixels, src) = crate::logo::for_dpi(dpi);
-        let Some(b) = self.bitmap(t, pixels, src) else { return };
-        let r = rect(left as f32 / scale, top as f32 / scale, (left + n) as f32 / scale, (top + n) as f32 / scale);
-        // SAFETY: drawing inside BeginDraw / EndDraw on a target we own.
-        unsafe { t.DrawBitmap(&b, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
-    }
-
-    fn bitmap(&self, t: &ID2D1HwndRenderTarget, pixels: &[u8], px: u32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
-        if pixels.len() != px as usize * px as usize * 4 {
-            return None;
-        }
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        // SAFETY: the pixel buffer holds `px` rows of `px * 4` bytes and outlives the call.
-        unsafe { t.CreateBitmap(D2D_SIZE_U { width: px, height: px }, Some(pixels.as_ptr() as *const _), px * 4, &props) }.ok()
-    }
 }
 
 /// A picture ready for Direct2D: premultiplied BGRA rows, top row first.
@@ -379,7 +203,7 @@ impl Picture {
     /// From straight-alpha BGRA rows, as the clipboard history keeps them.
     pub fn from_straight(width: u32, height: u32, straight: &[u8]) -> Picture {
         let mut out = straight.to_vec();
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             let a = u16::from(px[3]);
             for c in &mut px[..3] {
                 *c = ((u16::from(*c) * a + 127) / 255) as u8;
@@ -477,20 +301,6 @@ impl Renderer {
     #[cfg(feature = "desktop-tests")]
     pub fn factory_identity(&self) -> usize {
         self.d2d.as_raw() as usize
-    }
-
-    /// The width, in DIP, of a chip's label on one line, as the chip draws it.
-    pub fn label_width(&self, text: &str) -> f32 {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        // SAFETY: DirectWrite calls on objects owned here.
-        unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &self.small, f32::MAX, f32::MAX) else { return text.chars().count() as f32 * SMALL_DIP };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            match layout.GetMetrics(&mut m) {
-                Ok(()) => m.widthIncludingTrailingWhitespace.max(0.0),
-                Err(_) => text.chars().count() as f32 * SMALL_DIP,
-            }
-        }
     }
 
     /// The height, in DIP, of a preview line laid out wrapped at `width` DIP.

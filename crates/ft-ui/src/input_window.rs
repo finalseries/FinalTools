@@ -471,7 +471,7 @@ impl Render for InputWindow {
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
                     if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
                         let (x, y) = at(e.position);
-                        host.event(InputEvent::LeftDown { x, y, double: e.click_count >= 2 && e.click_count % 2 == 0 });
+                        host.event(InputEvent::LeftDown { x, y, double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
                     }
                 });
                 let host = mouse_host.clone();
@@ -573,6 +573,183 @@ impl Render for InputWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use ft_launcher_core::catalog::{CatalogBuilder, LaunchTarget, ScanOutcome, SOURCES};
+    use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
+    use ft_launcher_core::session::{self, Command, Effect, Event, LaunchRequest, Session};
+    use ft_launcher_core::settings::Settings;
+    use ft_launcher_core::user::UserData;
+    use gpui::TestAppContext;
+
+    /// The host of the tests: 01's session itself, with what it asked for kept as it came. It draws rows and
+    /// status lines only, which is all these tests look at.
+    struct SessionHost {
+        session: RefCell<Session>,
+        now: Cell<u64>,
+        effects: RefCell<Vec<Effect>>,
+    }
+
+    impl SessionHost {
+        /// A session with every source scanned and these user items, summoned.
+        fn summoned(items: &[&str]) -> Rc<SessionHost> {
+            let bounds = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+            let monitors = vec![MonitorInfo { primary: true, bounds, work: RectPx { bottom: 1032, ..bounds }, dpi: Dpi(96) }];
+            let host = Rc::new(SessionHost {
+                session: RefCell::new(Session::new(Settings::default(), UserData::default(), monitors)),
+                now: Cell::new(0),
+                effects: RefCell::new(Vec::new()),
+            });
+            let mut catalog = CatalogBuilder::new();
+            for source in SOURCES {
+                catalog.apply(source, ScanOutcome::Ok(Vec::new()));
+            }
+            host.tell(Event::CatalogReady(std::sync::Arc::new(catalog.build())));
+            for path in items {
+                host.tell(Event::Command(Command::AddUserItem { path: (*path).into(), is_dir: false }));
+            }
+            host.tell(Event::Hotkey { focused: false, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+            host.effects.borrow_mut().clear();
+            host
+        }
+
+        fn tell(&self, event: Event) {
+            self.now.set(self.now.get() + 1);
+            let effects = self.session.borrow_mut().handle(self.now.get(), event);
+            self.effects.borrow_mut().extend(effects);
+        }
+
+        /// What the session asked for since the last call.
+        fn asked(&self) -> Vec<Effect> {
+            std::mem::take(&mut *self.effects.borrow_mut())
+        }
+
+        /// The names of the rows drawn, the selected one in brackets.
+        fn rows(&self) -> Vec<String> {
+            let rows = self.scene(640, 400, 1.0).lines.into_iter().filter_map(|l| match l {
+                Line::Row { selected: true, name, .. } => Some(format!("[{}]", name.text)),
+                Line::Row { name, .. } => Some(name.text),
+                _ => None,
+            });
+            rows.collect()
+        }
+    }
+
+    impl InputHost for SessionHost {
+        fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
+            let s = self.session.borrow();
+            let view = s.view();
+            let lines = view.lines.iter().enumerate().map(|(at, line)| match line {
+                session::Line::Row(i) => Line::Row {
+                    selected: view.pick_at_line(at) == view.selected,
+                    name: Marked { text: view.rows[*i].entry.name.display.to_string(), marks: view.rows[*i].highlights.clone() },
+                    second: None,
+                    flag: None,
+                    icon: None,
+                },
+                other => Line::Status(format!("{other:?}")),
+            });
+            Scene { lines: lines.collect(), chip: None, shown: Shown::default() }
+        }
+
+        fn event(&self, event: InputEvent) {
+            match event {
+                InputEvent::TextChanged(text) => self.tell(Event::TextChanged(text)),
+                InputEvent::Key { key, composing, held } => {
+                    let key = match key {
+                        Key::Up => session::Key::Up,
+                        Key::Down => session::Key::Down,
+                        Key::Enter => session::Key::Enter,
+                        Key::Escape => session::Key::Escape,
+                        Key::Backspace => session::Key::Backspace,
+                    };
+                    self.tell(Event::KeyMade { key, composing, held, made: self.now.get() as u32 });
+                }
+                _ => {}
+            }
+        }
+
+        fn clipboard_offers_files(&self) -> bool {
+            false
+        }
+
+        fn logo(&self, _: u32) -> Option<Picture> {
+            None
+        }
+    }
+
+    /// The window as the program makes it, in a test window: its host, what the host shares with it, and the view.
+    fn window(cx: &mut TestAppContext, host: &Rc<SessionHost>) -> (Rc<Shared>, Entity<InputWindow>, gpui::AnyWindowHandle) {
+        cx.update(|cx| {
+            theme::install(cx);
+            crate::text_field::bind_keys(cx);
+        });
+        let shared = Rc::new(Shared::default());
+        let (for_view, for_host) = (shared.clone(), host.clone() as Rc<dyn InputHost>);
+        let window = cx.add_window(move |window, cx| InputWindow::new(for_host, for_view, window, cx));
+        cx.run_until_parked();
+        let view = window.root(cx).expect("the window's view");
+        (shared, view, window.into())
+    }
+
+    /// What the host's `InputHandle::set_text` does, without a native window.
+    fn set_text(cx: &mut TestAppContext, shared: &Rc<Shared>, view: &Entity<InputWindow>, window: gpui::AnyWindowHandle, text: &str) {
+        *shared.text.borrow_mut() = text.to_string();
+        *shared.pending_text.borrow_mut() = Some(text.to_string());
+        cx.update_window(window, |_, window, cx| view.update(cx, |v, cx| v.apply_pending(window, cx))).expect("the window is there");
+        cx.run_until_parked();
+    }
+
+    /// Typed text reaches the session as it is typed, the rows it finds are drawn with the first selected, the down
+    /// key moves the selection, and Enter asks to open the selected entry (01's REQ-12, REQ-67, REQ-70).
+    #[gpui::test]
+    fn typing_finds_rows_and_enter_opens_the_selected_one(cx: &mut TestAppContext) {
+        let host = SessionHost::summoned(&[r"C:\Tools\notes.exe", r"C:\Tools\notebook.exe", r"C:\Tools\paint.exe"]);
+        let (shared, _view, window) = window(cx, &host);
+        cx.simulate_keystrokes(window, "n o t e");
+        assert_eq!(*shared.text.borrow(), "note");
+        assert_eq!(host.session.borrow().text(), "note", "the session has every character");
+        let rows = host.rows();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].starts_with('['), "the first row is selected: {rows:?}");
+        assert_eq!(host.asked().iter().filter(|e| matches!(e, Effect::Launch { .. })).count(), 0, "typing opens nothing");
+
+        cx.simulate_keystrokes(window, "down");
+        let moved = host.rows();
+        assert!(moved[1].starts_with('[') && !moved[0].starts_with('['), "the second row is selected: {moved:?}");
+        let second = moved[1].trim_matches(|c| c == '[' || c == ']').to_string();
+
+        cx.simulate_keystrokes(window, "enter");
+        let asked = host.asked();
+        let opened: Vec<&LaunchRequest> = asked.iter().filter_map(|e| if let Effect::Launch { request, .. } = e { Some(request) } else { None }).collect();
+        assert_eq!(opened.len(), 1, "{asked:?}");
+        let LaunchRequest::Open(LaunchTarget::ShellFile { file, .. }) = opened[0] else { panic!("{:?}", opened[0]) };
+        assert!(file.to_lowercase().contains(&second.to_lowercase()), "the selected entry is the one opened: {file} for {second}");
+        assert_eq!(*shared.text.borrow(), "note", "Enter is not typed into the box");
+    }
+
+    /// Esc with text clears the box and keeps the window; Esc on an empty box asks to hide it (01's REQ-04).
+    #[gpui::test]
+    fn escape_clears_then_hides(cx: &mut TestAppContext) {
+        let host = SessionHost::summoned(&[r"C:\Tools\notes.exe"]);
+        let (shared, view, window) = window(cx, &host);
+        cx.simulate_keystrokes(window, "n o");
+        assert_eq!(host.rows(), ["[notes.exe]"]);
+        host.asked();
+
+        cx.simulate_keystrokes(window, "escape");
+        let asked = host.asked();
+        assert!(asked.contains(&Effect::SetText(String::new())), "{asked:?}");
+        assert!(!asked.iter().any(|e| matches!(e, Effect::Hide { .. })), "the first Esc does not hide: {asked:?}");
+        set_text(cx, &shared, &view, window, "");
+        assert_eq!(view.read_with(cx, |v, cx| v.field.read(cx).text().to_string()), "");
+        assert_eq!(host.session.borrow().text(), "");
+        assert_eq!(host.asked(), [], "a text the host puts in the box is not told back to it");
+
+        cx.simulate_keystrokes(window, "escape");
+        let asked = host.asked();
+        assert!(asked.iter().any(|e| matches!(e, Effect::Hide { .. })), "{asked:?}");
+        assert!(!host.session.borrow().visible());
+    }
 
     #[test]
     fn marks_become_joined_byte_ranges() {

@@ -1,26 +1,11 @@
 //! The brand logo of the input row: the owner's in-app logo (a round silver-rimmed F), pre-rendered by the brand
 //! tool at the exact pixel sizes the row needs at 100, 125, 150, 175 and 200 percent, as premultiplied BGRA rows,
-//! top row first, the format Direct2D takes. The bytes are decoded from the committed base64 text at compile time:
-//! the program never loads or decodes a picture file for the logo.
+//! top row first. The bytes are decoded from the committed base64 text at compile time: the program never loads or
+//! decodes a picture file for the logo. Where it sits in the row is `ft-ui`'s business.
 
 use crate::base64::decode;
 
-/// The logo's side in DIP: the input box's height (32) less 4, centred in the 56-DIP input row.
-pub const LOGO_DIP: u32 = 28;
-
-/// The gap between the logo and the input box (or the chip), in DIP.
-pub const GAP_DIP: u32 = 8;
-/// The logo's distance from the window's edge, in DIP: the input box's own inset (`EDIT_LEFT` in the app).
-pub const EDGE_DIP: u32 = 16;
-
-/// Which end of the input row holds the logo.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Left,
-    Right,
-}
-
-/// The pre-rendered sides, in pixels: `LOGO_DIP` at 96, 120, 144, 168 and 192 DPI.
+/// The pre-rendered sides, in pixels: the logo's 28 DIP at 96, 120, 144, 168 and 192 DPI.
 pub const SIDES: [u32; 5] = [28, 35, 42, 49, 56];
 
 static PX28: [u8; 28 * 28 * 4] = decode(include_bytes!("../../../assets/brand/in-app-logo-28.bgra.b64"));
@@ -41,69 +26,28 @@ pub fn pixels(side: u32) -> Option<&'static [u8]> {
     })
 }
 
-/// The logo's side in pixels at `dpi`, rounded as every other length of the window (`Dpi::px`).
-pub fn side_px(dpi: u32) -> i32 {
-    ft_launcher_core::placement::Dpi(dpi.max(1)).px(LOGO_DIP)
-}
-
-/// The pre-rendered picture for `dpi` and its side: the exact one where there is one, else the smallest larger one
-/// (scaled down when drawn), else the largest.
-pub fn for_dpi(dpi: u32) -> (&'static [u8], u32) {
-    let want = side_px(dpi).max(1) as u32;
+/// The pre-rendered picture for a box `want` pixels on a side, and its own side: the exact one where there is one,
+/// else the smallest larger one (scaled down when drawn), else the largest.
+pub fn for_side(want: u32) -> (&'static [u8], u32) {
     let side = SIDES.iter().copied().find(|&s| s >= want).unwrap_or(SIDES[SIDES.len() - 1]);
     (pixels(side).unwrap_or(&PX56), side)
-}
-
-fn px(dpi: u32, dip: u32) -> i32 {
-    ft_launcher_core::placement::Dpi(dpi.max(1)).px(dip)
-}
-
-/// The room the logo takes from the input box, in pixels: its side and the gap.
-pub fn room_px(dpi: u32) -> i32 {
-    side_px(dpi) + px(dpi, GAP_DIP)
-}
-
-/// The logo's box in a window `width` pixels wide, in pixels from the window's top left: left, top, side. Whole
-/// pixels, centred in the input row, so an exact pre-rendered side is drawn one to one.
-pub fn rect_px(side: Side, width: i32, dpi: u32) -> (i32, i32, i32) {
-    let n = side_px(dpi);
-    let row = px(dpi, ft_launcher_core::placement::INPUT_HEIGHT_DIP);
-    let top = (row - n) / 2;
-    let left = match side {
-        Side::Left => px(dpi, EDGE_DIP),
-        Side::Right => width - px(dpi, EDGE_DIP) - n,
-    };
-    (left, top, n)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Each DPI bucket has its exact picture.
+    /// Each side asked for has its picture.
     #[test]
-    fn every_scale_has_its_exact_side() {
-        for (dpi, side) in [(96, 28), (120, 35), (144, 42), (168, 49), (192, 56)] {
-            assert_eq!(side_px(dpi), side as i32, "dpi {dpi}");
-            let (px, s) = for_dpi(dpi);
-            assert_eq!(s, side, "dpi {dpi}");
-            assert_eq!(px.len(), (side * side * 4) as usize, "dpi {dpi}");
+    fn every_side_has_its_picture() {
+        for side in SIDES {
+            let (px, s) = for_side(side);
+            assert_eq!(s, side);
+            assert_eq!(px.len(), (side * side * 4) as usize, "side {side}");
         }
-        assert_eq!(for_dpi(108).1, 35, "between buckets: the next larger");
-        assert_eq!(for_dpi(288).1, 56, "beyond 200 %: the largest");
-        assert_eq!(for_dpi(72).1, 28);
-    }
-
-    /// The box is whole pixels, centred in the input row, `EDGE_DIP` in from its end, at every scale; the room is the
-    /// side and the gap.
-    #[test]
-    fn the_box_sits_at_its_end_of_the_row() {
-        for (dpi, side, row, edge, gap) in [(96, 28, 56, 16, 8), (120, 35, 70, 20, 10), (144, 42, 84, 24, 12), (168, 49, 98, 28, 14), (192, 56, 112, 32, 16)] {
-            let width = 640 * dpi as i32 / 96;
-            assert_eq!(rect_px(Side::Left, width, dpi), (edge, (row - side) / 2, side), "dpi {dpi}");
-            assert_eq!(rect_px(Side::Right, width, dpi), (width - edge - side, (row - side) / 2, side), "dpi {dpi}");
-            assert_eq!(room_px(dpi), side + gap, "dpi {dpi}");
-        }
+        assert_eq!(for_side(31).1, 35, "between two: the next larger");
+        assert_eq!(for_side(84).1, 56, "beyond 200 %: the largest");
+        assert_eq!(for_side(21).1, 28);
     }
 
     /// The pictures are a round logo: premultiplied (no channel above alpha), transparent with zero colour at the
@@ -114,7 +58,7 @@ mod tests {
             let px = pixels(side).expect("pre-rendered");
             let n = side as usize;
             let at = |x: usize, y: usize| &px[(y * n + x) * 4..(y * n + x) * 4 + 4];
-            for p in px.chunks_exact(4) {
+            for p in px.as_chunks::<4>().0 {
                 assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "{side}: premultiplied");
             }
             for (x, y) in [(0, 0), (n - 1, 0), (0, n - 1), (n - 1, n - 1)] {

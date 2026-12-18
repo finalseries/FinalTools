@@ -93,8 +93,8 @@ impl InputHost for Host {
 
     fn logo(&self, side_px: u32) -> Option<Picture> {
         // The pre-rendered size at or above the box, so the picture is never stretched up.
-        let side = crate::logo::SIDES.iter().copied().find(|s| *s >= side_px).unwrap_or(crate::logo::SIDES[crate::logo::SIDES.len() - 1]);
-        Picture::from_premultiplied_bgra(side, side, crate::logo::pixels(side)?)
+        let (pixels, side) = crate::logo::for_side(side_px);
+        Picture::from_premultiplied_bgra(side, side, pixels)
     }
 }
 

@@ -87,7 +87,7 @@ fn wide(s: &str) -> Vec<u8> {
 }
 
 fn pad4(v: &mut Vec<u8>) {
-    while v.len() % 4 != 0 {
+    while !v.len().is_multiple_of(4) {
         v.push(0);
     }
 }
@@ -179,7 +179,7 @@ fn push_entry(res: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
     res.extend_from_slice(&0u32.to_le_bytes()); // Version
     res.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
     res.extend_from_slice(data);
-    while res.len() % 4 != 0 {
+    while !res.len().is_multiple_of(4) {
         res.push(0);
     }
 }
