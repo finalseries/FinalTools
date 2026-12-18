@@ -32,6 +32,8 @@ pub const HOTKEY: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: fal
 /// The history hotkey of the tests, Ctrl+Alt+Shift+F11: an unusual chord, not the default Alt+Shift+V.
 pub const HISTORY_HOTKEY: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x7A };
 pub const WAIT: Duration = Duration::from_secs(5);
+/// The class GPUI registers for its windows (`gpui_platform_windows` 0.3.0): the input window and the management centre.
+pub const GPUI_CLASS: &str = "Zed::Window";
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -1432,7 +1434,14 @@ impl Launcher {
 
     /// Whether the launcher window is shown, from the window itself.
     pub fn shown(&self) -> bool {
-        is_shown(self.hwnd)
+        self.input_window().is_some()
+    }
+
+    /// The input window drawn by GPUI, while it is shown: a visible window of GPUI's class in the launcher's process
+    /// with no title (the management centre's carries the program's name). The input window and the history window
+    /// are never both shown (02's REQ-255), and these tests never show the history.
+    pub fn input_window(&self) -> Option<HWND> {
+        windows_of_process(GPUI_CLASS, self.pid()).into_iter().find(|h| is_shown(*h) && title_of(*h).is_empty())
     }
 
     pub fn pid(&self) -> u32 {
@@ -1489,7 +1498,7 @@ launcher log:
         front_editor_if_needed();
         hotkey();
         let s = self.wait_shown("summoned", |_| true);
-        assert!(wait_until(WAIT, || foreground() == self.hwnd), "the launcher in front; {}
+        assert!(wait_until(WAIT, || self.input_window().is_some_and(|h| foreground() == h)), "the launcher in front; {}
 {}
 timeline:
 {}", person_report(), desk_report(), timeline());

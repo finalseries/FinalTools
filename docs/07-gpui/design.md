@@ -109,8 +109,7 @@ Costly and not needed for daily use; none is a known breakage of the program.
 
 - Keyboard-and-mouse desktop automation of the new windows, and with it the old desktop tests that are not rebuilt:
   the small tools, the tray through the icon, the backup flows, the preferences' notices, K-412 (full screen hands
-  the summon to the program) and K-416 (the tray summons over a listed program), and `tests/desktop/update.rs`,
-  which is ported but was not run again in the clean-up.
+  the summon to the program) and K-416 (the tray summons over a listed program).
 - The measurements: the memory baseline, PERF-01 to PERF-08, PERF-201 to PERF-208, and their harness.
 - Undo (Ctrl+Z) in the input field: the old edit control had it, `ft-ui::text_field` does not.
 - REQ-270: a row of the history shows the matched piece cut at the row's width; a match far into a short text can

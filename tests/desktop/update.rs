@@ -273,7 +273,7 @@ fn open_page(l: &Launcher, setup: &Setup, title: &str) -> HWND {
     l.summon();
     l.search("shezhi");
     l.wait("设置 selected", |s| picked(s) == Some("设置"));
-    assert!(wait_until(WAIT, || foreground() == l.hwnd), "the input window in front before Enter\n{}", desk_report());
+    assert!(wait_until(WAIT, || l.input_window().is_some_and(|h| foreground() == h)), "the input window in front before Enter\n{}", desk_report());
     press(VK_RETURN);
     let mut hwnd = HWND::default();
     assert!(
