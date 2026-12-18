@@ -337,7 +337,6 @@ fn change(edit: impl Fn(&ClipSettings) -> ClipSettings, base: ClipSettings, tidy
 /// `clipboard-hold.json`. A count that moved is not applied and the earlier stored settings are put back:
 /// [`Agreed::Recount`] gives the new one to ask again with. On [`Agreed::Applied`] the settings are stored, in force
 /// and recorded, and nothing is held.
-#[allow(dead_code)] // PR 10's.
 pub(crate) fn apply_agreed(new: ClipSettings, count: usize) -> Agreed {
     struct NoAsk {
         app: App,
@@ -392,13 +391,11 @@ pub(crate) fn apply_agreed(new: ClipSettings, count: usize) -> Agreed {
 }
 
 /// How many items `new` would remove now, for PR 10's confirm; `None` when that cannot be had.
-#[allow(dead_code)] // PR 10's.
 pub(crate) fn removal_count(new: ClipSettings) -> Option<usize> {
     App::now().count(new)
 }
 
 /// What came of [`apply_agreed`].
-#[allow(dead_code)] // PR 10's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Agreed {
     Applied,

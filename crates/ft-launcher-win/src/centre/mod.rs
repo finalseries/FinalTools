@@ -2018,34 +2018,6 @@ pub fn test_act(id: kit::Id, action: u8, row: usize, text: &str) -> bool {
     true
 }
 
-/// Test builds only: a combination recorded for a fixed row as the page's path from a result (bit 16 the history's
-/// row, bits 8 to 11 the modifiers, the low byte the key), or 恢复默认 (bit 31).
-#[cfg(feature = "desktop-tests")]
-pub fn test_record(wp: usize) -> bool {
-    if !shows_hotkeys() {
-        return false;
-    }
-    let slot = if wp & (1 << 16) != 0 { Slot::History } else { Slot::Summon };
-    if wp & (1 << 31) != 0 {
-        hotkeys_apply(HotkeysEdit::Default(slot));
-        return true;
-    }
-    let bit = |n: u32| wp & (1 << n) != 0;
-    let hk = ft_common::summon::Hotkey { ctrl: bit(8), alt: bit(9), shift: bit(10), win: bit(11), virtual_key: (wp & 0xFF) as u16 };
-    hotkeys_say(slot, None);
-    RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder: ft_prefs_core::recorder::Recorder::OFF }));
-    hotkeys_apply(HotkeysEdit::Record(slot, hk));
-    RECORDING.with(|r| {
-        let mut rec = r.get();
-        if !rec.recorder.swallowing() {
-            rec.slot = None;
-            r.set(rec);
-        }
-    });
-    dirty();
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

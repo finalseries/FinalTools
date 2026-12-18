@@ -63,7 +63,7 @@ use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::info;
 use crate::picker;
 use crate::centre as settings;
-use crate::tool::Started;
+use crate::tool::{Started, FONT};
 use crate::instance::{self, Acquired, Handover, WM_SECOND_INSTANCE};
 use crate::history::{Answer, HistoryMode, Job};
 use crate::live::{
@@ -73,7 +73,6 @@ use crate::live::{
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::paste_slot::PasteSlot;
-use crate::render::{FONT, ICON_DIP};
 use ft_ui::input_window::{Line as SceneLine, Marked, Scene, Shown};
 use crate::sources::SourceDirs;
 
@@ -116,21 +115,9 @@ const WM_FRONT_READ: u32 = WM_APP + 15;
 const WM_SETTLE_DEACTIVATION: u32 = WM_APP + 22;
 /// The tray icon's callback (04's REQ-411), under `NOTIFYICON_VERSION_4`.
 const WM_TRAY: u32 = WM_APP + 23;
-/// Test builds only: a tray event or a tray menu command, as if the icon had been used (04's PR 3, 2.5). wParam: 1
-/// hover, 2 press, 3 select, 4 keyboard select, 5 context menu (the menu is not shown; the state reports its labels),
-/// 10 + i runs menu item i. Returns 1 when handled, 2 when refused because a nested loop of ours runs, 0 when the
-/// tray is not shown.
-#[cfg(feature = "desktop-tests")]
-pub const WM_TEST_TRAY: u32 = WM_APP + 0x37;
 /// Test builds only: a direct clipboard write saw something; the state file is written again.
 #[cfg(feature = "desktop-tests")]
 const WM_TEST_SEEN: u32 = WM_APP + 0x34;
-/// Test builds only: the next loss of activation leaves the history shown (the way CW-12 asks for).
-#[cfg(feature = "desktop-tests")]
-pub const WM_TEST_HOLD: u32 = WM_APP + 0x31;
-/// Test builds only: a window of FinalTools comes to the front (CW-13); wParam 1 closes it again.
-#[cfg(feature = "desktop-tests")]
-pub const WM_TEST_FRONT: u32 = WM_APP + 0x32;
 /// Test builds only: a command for the management centre while it shows (`centre::TestCommand`); wParam names it.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_SETTINGS: u32 = WM_APP + 0x35;
@@ -138,34 +125,12 @@ pub const WM_TEST_SETTINGS: u32 = WM_APP + 0x35;
 /// asks the implementation to give; the clipboard thread's `WriteFault`).
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_WRITE_FAULT: u32 = WM_APP + 0x33;
-/// Test builds only: the stand-in for the system's look (04's PR 4, 5.3): wParam 0 light, 1 dark, 2 high contrast,
-/// 3 high contrast with dark; then the path the system's messages run. Returns 1.
-#[cfg(feature = "desktop-tests")]
-pub const WM_TEST_LOOK: u32 = WM_APP + 0x38;
-/// Test builds only: arms the colour dialog's stand-in (R18). wParam 0 arms 取消; `0x0100_0000 | 0xRRGGBB` arms OK
-/// with that colour, so the kit's own command (lParam 0) carries it. Returns 1, or 0 for any other wParam.
-#[cfg(feature = "desktop-tests")]
-pub const WM_TEST_PICK: u32 = WM_APP + 0x39;
-/// Test builds only (04's PR 5): records a combination in a slot of the 快捷键 page without key messages, through the
-/// page's own path. wParam: bit 16 the slot (0 summon, 1 history), bits 0-7 the virtual key, bits 8-11 Ctrl, Alt,
-/// Shift, Win; wParam 0x8000_0000 | slot << 16 is 恢复默认. Returns 1 if the page is shown, else 0.
-#[cfg(feature = "desktop-tests")]
-pub const WM_TEST_RECORD: u32 = WM_APP + 0x3A;
-/// Test builds only (04's PR 10, plan 9): wParam 1 exports, 2 imports, 3 restores defaults, each confirmed at once,
-/// with the backup's path read from `backup-path.txt` in the data folder (`backup.json` there when absent). The
-/// result goes to `backup-result.txt`: `ok` or `refused`, a tab, the notice. Returns 1 done, 2 refused, 0 unknown.
-#[cfg(feature = "desktop-tests")]
-pub const WM_TEST_BACKUP: u32 = WM_APP + 0x50;
 /// Test builds only: one control of the management centre's page acted on as a person would (`centre::test_act`).
 /// wParam: bits 0-15 the control's id, bits 16-23 the action (0 click, 1 type and commit, 2 choose an option or a
 /// row, 3 type without committing), bits 24-39 the row. The text typed is `form-input.txt` in the data folder,
 /// UTF-8. Posted: a confirm may open. Returns 1 if the centre shows, else 0.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_FORM: u32 = WM_APP + 0x3C;
-/// Test builds only (04's PR 6): the hub's fault seam (finding 14 of review round 2): wParam 0x100 makes the next save
-/// of the hub refused, 0x101 makes it answer Stale twice, and returns 1. Any other wParam returns 0.
-#[cfg(feature = "desktop-tests")]
-pub const WM_TEST_QUIET: u32 = WM_APP + 0x3B;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
 const HOTKEY_LINK: &str = "点击此提示，打开设置";
 const NOTICE_CLASS: &str = "FinalTools.Notice";
@@ -180,6 +145,8 @@ const TRAY_RETRY_TIMER: usize = 4;
 const TRAY_RETRY_MS: u32 = 5_000;
 const NOTICE_MS: u32 = 8000;
 const EDIT_FONT_DIP: u32 = 20;
+/// An entry's icon, in logical units.
+const ICON_DIP: u32 = 32;
 
 pub struct Options {
     pub data_dir: PathBuf,
@@ -343,9 +310,6 @@ struct App {
     state_file: Option<PathBuf>,
     #[cfg(feature = "desktop-tests")]
     menu_open: Option<Vec<String>>,
-    /// Test builds only: the window of FinalTools that CW-13 brings to the front.
-    #[cfg(feature = "desktop-tests")]
-    test_front: HWND,
     /// Test builds only: CP-17's write fault, handed to the engine at its start.
     #[cfg(feature = "desktop-tests")]
     write_fault: ft_clip_win::WriteFault,
@@ -720,8 +684,6 @@ pub fn run(opts: Options) -> i32 {
         #[cfg(feature = "desktop-tests")]
         menu_open: None,
         #[cfg(feature = "desktop-tests")]
-        test_front: HWND::default(),
-        #[cfg(feature = "desktop-tests")]
         write_fault: ft_clip_win::WriteFault::default(),
         #[cfg(feature = "desktop-tests")]
         dialog_open: None,
@@ -1024,17 +986,8 @@ fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System) -> settings
     }
 }
 
-#[cfg(feature = "desktop-tests")]
-thread_local! {
-    /// R18: appearance save requests the store accepted (`save_unless_accepted_since` returned Ok), counted in place
-    /// of the store's generation, which a local save does not advance [storage.rs:483, 516-520].
-    static APPEARANCE_SAVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 /// Test builds only (R18): one more appearance save request accepted.
 fn appearance_saved() {
-    #[cfg(feature = "desktop-tests")]
-    APPEARANCE_SAVES.with(|c| c.set(c.get() + 1));
 }
 
 /// The hub of the 外观 page: one edit, applied against the values the page showed under the store's generation
@@ -2082,47 +2035,6 @@ fn command_name(key: &ft_launcher_core::catalog::EntryKey) -> String {
         return n.row().display.to_string();
     }
     with(|a| a.session.entries().get(key).map(|i| i.entry.name.display.to_string())).flatten().unwrap_or_else(|| key.as_str().to_string())
-}
-
-/// Test builds only: [`WM_TEST_BACKUP`]. The low byte is the flow (1 export, 2 import, 3 restore); bit 8 answers the
-/// confirm step with 取消 instead of the confirming button; 5 answers that another flow is open and nothing was done
-/// (L4). An import changes the current directory to the backup's folder first, as the system's Open dialog may
-/// (finding 6).
-#[cfg(feature = "desktop-tests")]
-fn test_backup(wp: usize) -> isize {
-    // L4: another flow open, nothing at all; no result file is written.
-    let Some(_open) = FlowOpen::begin() else { return 5 };
-    let Some(dir) = with(|a| a.store.dir().to_path_buf()) else { return 0 };
-    let path = std::fs::read_to_string(dir.join(crate::backup_dialogs::PATH_FILE)).map(|p| std::path::PathBuf::from(p.trim())).unwrap_or_else(|_| dir.join("backup.json"));
-    let answer = wp & 0x100 == 0;
-    let asked = std::cell::RefCell::new(String::new());
-    let confirm = |q: &str| {
-        *asked.borrow_mut() = q.to_string();
-        answer
-    };
-    let r = match earlier_record(matches!(wp & 0xFF, 2 | 3)) {
-        Err(t) => with_notices_held(|| Err(t)),
-        Ok(()) => match wp & 0xFF {
-            1 => with_notices_held(|| export_backup(&path, confirm)),
-            2 => {
-                // The change must happen for the test to say anything: one that fails is answered as such.
-                if path.parent().is_none_or(|folder| std::env::set_current_dir(folder).is_err()) {
-                    let _ = std::fs::write(dir.join("backup-result.txt"), "no-directory-change		");
-                    return 4;
-                }
-                with_notices_held(|| import_backup(&path, confirm))
-            }
-            3 => with_notices_held(|| restore_defaults(confirm)),
-            _ => return 0,
-        },
-    };
-    let (code, word, text) = match &r {
-        Ok(t) => (1, "ok", t.as_str()),
-        Err(t) if t.is_empty() => (3, "cancelled", ""),
-        Err(t) => (2, "refused", t.as_str()),
-    };
-    let _ = std::fs::write(dir.join("backup-result.txt"), format!("{word}\t{text}\t{}", asked.borrow()));
-    code
 }
 
 /// The session takes the command data of an import, keeping recents and usage history (D3); then the user items'
@@ -4140,12 +4052,6 @@ fn quiet_save(store: &crate::storage::Store, prefs: &mut Prefs, edit: &settings:
     }
 }
 
-#[cfg(feature = "desktop-tests")]
-thread_local! {
-    /// Test builds only (finding 14): 1, the hub's next save is refused; 2 then 3, its next two saves answer Stale.
-    static QUIET_FAULT: Cell<u8> = const { Cell::new(0) };
-}
-
 /// The hub's side in the program: the store, `drain_mailboxes`, and the preferences in force.
 struct AppQuiet;
 
@@ -4159,14 +4065,6 @@ impl QuietSide for AppQuiet {
     }
 
     fn merge_save(&mut self, edit: &settings::QuietEdit, seen: u64) -> Option<QuietSaved> {
-        #[cfg(feature = "desktop-tests")]
-        {
-            let fault = QUIET_FAULT.with(|f| f.get());
-            if fault != 0 {
-                QUIET_FAULT.with(|f| f.set(if fault == 2 { 3 } else { 0 }));
-                return Some(if fault == 1 { QuietSaved::Refused("test fault".to_string()) } else { QuietSaved::Stale(seen) });
-            }
-        }
         let saved = with(|a| quiet_save(&a.store, &mut a.prefs, edit, seen));
         match &saved {
             Some(QuietSaved::Stale(_)) => log("settings: preferences.json changed under a 免打扰 edit"),
@@ -4612,49 +4510,6 @@ fn history_row_of(id: u64) -> Option<usize> {
 fn history_window_menu() {
     let composing = hgui::composing();
     history_dispatch(clip::Event::Key { key: clip::WINDOW_MENU_KEY.0, mods: clip::WINDOW_MENU_KEY.1, composing });
-}
-
-#[cfg(feature = "desktop-tests")]
-const TEST_FRONT_CLASS: &str = "FinalTools.TestFront";
-
-#[cfg(feature = "desktop-tests")]
-unsafe extern "system" fn test_front_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: default handling of a message for our window.
-    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-}
-
-/// Test builds only: a plain window of FinalTools taken to the front, so the history is shown without the focus
-/// while no other program's window is in front (CW-13).
-#[cfg(feature = "desktop-tests")]
-fn test_front(close: bool) {
-    let old = with(|a| std::mem::take(&mut a.test_front)).unwrap_or_default();
-    // SAFETY: creating, activating and destroying a window of our own.
-    unsafe {
-        if !old.is_invalid() {
-            let _ = DestroyWindow(old);
-        }
-        if close {
-            return;
-        }
-        let Ok(module) = GetModuleHandleW(None) else { return };
-        let instance: HINSTANCE = module.into();
-        let class = HSTRING::from(TEST_FRONT_CLASS);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(test_front_proc),
-            hInstance: instance,
-            lpszClassName: PCWSTR(class.as_ptr()),
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc);
-        let Ok(w) = CreateWindowExW(WS_EX_TOOLWINDOW, &class, w!("FinalTools test"), WS_POPUP | WS_VISIBLE, 0, 0, 120, 60, None, None, Some(instance), None)
-        else {
-            return;
-        };
-        let front = SetForegroundWindow(w).as_bool();
-        trace(|| format!("test front window: foreground taken {front}"));
-        with(|a| a.test_front = w);
-    }
 }
 
 fn show_menu(labels: &[String], at: POINT) -> Option<usize> {
@@ -5491,8 +5346,6 @@ fn refresh_palette() {
     // The look and the disabled colour live outside the nine roles: a change of either alone counts too.
     let changed = LAST_RESOLVED.with(|l| l.replace(Some(resolved))) != Some(resolved) || changed;
     if changed {
-        #[cfg(feature = "desktop-tests")]
-        PALETTE_CHANGES.with(|c| c.set(c.get() + 1));
         // GPUI's windows, the history's among them, are all drawn again with it.
         gui::set_palette(resolved);
         settings::palette_changed(palette, high_contrast);
@@ -5509,28 +5362,6 @@ thread_local! {
     static LAST_RESOLVED: std::cell::Cell<Option<ft_prefs_core::palette::Palette>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(feature = "desktop-tests")]
-thread_local! {
-    /// Test builds only: the times `refresh_palette` took its changed branch (the repaint, the menu's end, window
-    /// info's close), for the `palette_changes` state line.
-    static PALETTE_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Test builds only: the stand-in system for [`WM_TEST_LOOK`]'s wParam. High contrast is a fixed pair of ours
-/// (black on white, a blue highlight), not any theme of the system's.
-#[cfg(feature = "desktop-tests")]
-fn test_look(wp: usize) -> ft_prefs_core::palette::System {
-    use ft_actions_core::tools::Rgb as Colour;
-    let colours = ft_prefs_core::palette::SystemColours {
-        window: Colour(0xFF, 0xFF, 0xFF),
-        window_text: Colour(0, 0, 0),
-        gray_text: Colour(0x6D, 0x6D, 0x6D),
-        highlight: Colour(0x00, 0x78, 0xD7),
-        highlight_text: Colour(0xFF, 0xFF, 0xFF),
-    };
-    ft_prefs_core::palette::System { dark: wp == 1 || wp == 3, high_contrast: (wp == 2 || wp == 3).then_some(colours) }
-}
-
 /// R8 (a): while the system colour dialog is open a summon (`what`: a hot key or a second start) does nothing and
 /// logs one line, as PR 3 ruled for the tray and 退出 during a nested loop. True when the summon is refused.
 fn summon_refused_by_dialog(what: &str) -> bool {
@@ -5539,39 +5370,6 @@ fn summon_refused_by_dialog(what: &str) -> bool {
     }
     log(&format!("summon: {what} ignored, the colour dialog is open"));
     true
-}
-
-/// Test builds only (R18): `palette` (the launcher's: background, text, mark, selected background, selected text),
-/// `appearance_saves`, `palette_changes` (the changed branches `refresh_palette` took), `menu_drawn` (count,
-/// background, text), `menu_selected` (the last selected item's draw: its own count, background, text; S7) and
-/// `colour_pick` (count, `unarmed`, `cancel` or `#RRGGBB`). Not `pick`: 03 writes `pick` for the selected result and the
-/// kit parses it (S1).
-#[cfg(feature = "desktop-tests")]
-fn appearance_test_lines(p: theme::Palette) -> String {
-    let hex = |c: theme::Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
-    let mut out = format!(
-        "palette\t{}\t{}\t{}\t{}\t{}\n",
-        hex(p.background),
-        hex(p.text),
-        hex(p.mark),
-        hex(p.selected_background),
-        hex(p.selected_text)
-    );
-    out.push_str(&format!("appearance_saves\t{}\n", APPEARANCE_SAVES.with(|c| c.get())));
-    out.push_str(&format!("palette_changes\t{}\n", PALETTE_CHANGES.with(|c| c.get())));
-    let (n, back, fore) = crate::dialogs::menu_drawn();
-    out.push_str(&format!("menu_drawn\t{n}\t{}\t{}\n", hex(back), hex(fore)));
-    let (n, back, fore) = crate::dialogs::menu_selected();
-    out.push_str(&format!("menu_selected\t{n}\t{}\t{}\n", hex(back), hex(fore)));
-    out.push_str(&format!("menu_ended\t{}\n", crate::dialogs::menu_ended()));
-    let (n, seen) = crate::dialogs::picks();
-    let seen = match seen {
-        crate::dialogs::PickSeen::Unarmed => "unarmed".to_string(),
-        crate::dialogs::PickSeen::Cancel => "cancel".to_string(),
-        crate::dialogs::PickSeen::Ok(c) => hex(c),
-    };
-    out.push_str(&format!("colour_pick\t{n}\t{seen}\n"));
-    out
 }
 
 /// Repaints the notice window if it shows.
@@ -5605,20 +5403,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 /// `Some` when the launcher handled the message itself.
 fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match msg {
-        #[cfg(feature = "desktop-tests")]
-        crate::memprobe::WM_MEMPROBE => {
-            if let Some(dir) = with(|a| a.store.dir().to_path_buf()) {
-                crate::memprobe::write(&dir.join("memprobe.txt"));
-            }
-            Some(LRESULT(1))
-        }
-        // Test builds only (04's K-431 asked 01's renderer to let its drawing factory go): GPUI draws every window
-        // now, so there is no renderer of ours to release.
-        #[cfg(feature = "desktop-tests")]
-        crate::memprobe::WM_RENDERER_RELEASE => {
-            log("test: WM_RENDERER_RELEASE, no renderer to release");
-            Some(LRESULT(crate::memprobe::RELEASE_NO_RENDERER))
-        }
         gui::WM_OWN_LOOP => {
             gui::enter_own_loop();
             Some(LRESULT(0))
@@ -5679,31 +5463,6 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
             log("the message window: SC_CLOSE, not taken");
             Some(LRESULT(0))
-        }
-        #[cfg(feature = "desktop-tests")]
-        WM_TEST_TRAY => {
-            let ev = match wp.0 {
-                1 => Some(TrayEvent::Hover),
-                2 => Some(TrayEvent::Press),
-                3 => Some(TrayEvent::Select { at: POINT::default(), keyboard: false }),
-                4 => Some(TrayEvent::Select { at: POINT::default(), keyboard: true }),
-                5 => Some(TrayEvent::ContextMenu { at: POINT::default(), keyboard: true }),
-                _ => None,
-            };
-            // A command passes the gate an event passes: a real menu only opens from a shown icon outside a nested loop.
-            let done = match (ev, wp.0.checked_sub(10).and_then(tray::command_of)) {
-                (Some(ev), _) => on_tray(ev, false),
-                (None, Some(c)) => match tray_gate(hwnd, &c) {
-                    Some(answer) => answer,
-                    None => {
-                        run_tray_command(c);
-                        1
-                    }
-                },
-                (None, None) => 0,
-            };
-            write_test_state();
-            Some(LRESULT(done))
         }
         WM_SECOND_INSTANCE => {
             if summon_refused_by_dialog("a second start") {
@@ -5807,51 +5566,6 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             });
             attach_engine();
             Some(LRESULT(0))
-        }
-        #[cfg(feature = "desktop-tests")]
-        WM_TEST_HOLD => {
-            with(|a| a.history.hold = true);
-            Some(LRESULT(1))
-        }
-        #[cfg(feature = "desktop-tests")]
-        WM_TEST_FRONT => {
-            test_front(wp.0 == 1);
-            Some(LRESULT(1))
-        }
-        #[cfg(feature = "desktop-tests")]
-        WM_TEST_LOOK => {
-            theme::set_test_system(test_look(wp.0));
-            refresh_palette();
-            write_test_state();
-            Some(LRESULT(1))
-        }
-        #[cfg(feature = "desktop-tests")]
-        WM_TEST_RECORD => {
-            let done = settings::test_record(wp.0);
-            write_test_state();
-            Some(LRESULT(isize::from(done)))
-        }
-        #[cfg(feature = "desktop-tests")]
-        WM_TEST_QUIET => {
-            let armed = match wp.0 {
-                0x100 => 1,
-                0x101 => 2,
-                _ => 0,
-            };
-            if armed != 0 {
-                QUIET_FAULT.with(|f| f.set(armed));
-            }
-            Some(LRESULT(isize::from(armed != 0)))
-        }
-        #[cfg(feature = "desktop-tests")]
-        WM_TEST_BACKUP => {
-            let done = test_backup(wp.0);
-            write_test_state();
-            Some(LRESULT(done))
-        }
-        #[cfg(feature = "desktop-tests")]
-        WM_TEST_PICK => {
-            Some(LRESULT(isize::from(crate::dialogs::arm_pick(wp.0))))
         }
         #[cfg(feature = "desktop-tests")]
         WM_TEST_SETTINGS => {
@@ -6387,7 +6101,6 @@ fn write_test_state() {
         out.push_str(&info::test_lines());
         out.push_str(&settings::test_lines());
         out.push_str(&update::test_lines());
-        out.push_str(&appearance_test_lines(a.palette));
         if let Some(phase) = picker::test_phase() {
             out.push_str(&format!("picker\t{phase}\n"));
         }

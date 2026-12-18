@@ -64,11 +64,6 @@ pub(crate) fn data_dir_arg(args: &[String]) -> DataDirArg {
     }
 }
 
-/// Test builds only: the allocator that counts what Rust code holds, for the memory probe.
-#[cfg(feature = "desktop-tests")]
-#[global_allocator]
-static ALLOC: ft_launcher_win::memprobe::Counting = ft_launcher_win::memprobe::Counting;
-
 /// Test builds only: a summon gate that refuses while its file exists.
 #[cfg(feature = "desktop-tests")]
 struct FileGate(PathBuf);

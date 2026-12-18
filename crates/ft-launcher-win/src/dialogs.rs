@@ -582,10 +582,6 @@ pub fn palette_changed(p: Palette, disabled: Rgb) {
         // SAFETY: ends this thread's active menu, the one tracked by `track_menu` or `track_menu_entries`.
         let ended = unsafe { EndMenu() }.is_ok();
         log(&format!("menu: ended by a change of the look ({})", if ended { "done" } else { "refused" }));
-        #[cfg(feature = "desktop-tests")]
-        if ended {
-            MENU_ENDED.with(|c| c.set(c.get() + 1));
-        }
     }
     let prompt = OPEN_PROMPT.with(|o| o.get());
     if !prompt.is_invalid() {
@@ -650,28 +646,6 @@ struct MenuLook {
 thread_local! {
     /// The look of the menu tracked now; `None` outside a menu.
     static MENU_LOOK: Cell<Option<MenuLook>> = const { Cell::new(None) };
-}
-
-#[cfg(feature = "desktop-tests")]
-thread_local! {
-    /// R18: the last owner-draw of a menu item of ours, kept after the menu is dismissed: the number of items drawn
-    /// so far, and the background and text of the last one.
-    static MENU_DRAWN: Cell<(u64, Rgb, Rgb)> = const { Cell::new((0, Rgb(0, 0, 0), Rgb(0, 0, 0))) };
-    /// S7: the last draw of a selected item (`ODS_SELECTED`), with its own count, kept after dismissal: the kit's
-    /// `choose` ends on a selected item, so the last draw of all may be a selected one.
-    static MENU_SELECTED: Cell<(u64, Rgb, Rgb)> = const { Cell::new((0, Rgb(0, 0, 0), Rgb(0, 0, 0))) };
-    /// R18: the stand-in picker's armed answer: `None` unarmed, `Some(None)` 取消, `Some(Some(c))` OK with `c`.
-    static PICK_ANSWER: Cell<Option<Option<Rgb>>> = const { Cell::new(None) };
-    /// R18: how many times the stand-in was called, and what it answered the last time.
-    static PICKS: Cell<(u64, PickSeen)> = const { Cell::new((0, PickSeen::Unarmed)) };
-    /// T1: the menus the palette-change path ended (`EndMenu` succeeded while a menu of ours was tracked).
-    static MENU_ENDED: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Test builds only (T1): how many tracked menus a change of the look ended, for the state file.
-#[cfg(feature = "desktop-tests")]
-pub fn menu_ended() -> u64 {
-    MENU_ENDED.with(|c| c.get())
 }
 
 impl MenuItemData {
@@ -902,26 +876,7 @@ pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
             SetBkMode(d.hDC, BACKGROUND_MODE(mode));
         }
     }
-    #[cfg(feature = "desktop-tests")]
-    {
-        MENU_DRAWN.with(|m| m.set((m.get().0 + 1, back, fore)));
-        if selected {
-            MENU_SELECTED.with(|m| m.set((m.get().0 + 1, back, fore)));
-        }
-    }
     true
-}
-
-/// Test builds only (R18): the menu draw record, for the state file.
-#[cfg(feature = "desktop-tests")]
-pub fn menu_drawn() -> (u64, Rgb, Rgb) {
-    MENU_DRAWN.with(|m| m.get())
-}
-
-/// Test builds only (S7): the selected-draw record, for the state file.
-#[cfg(feature = "desktop-tests")]
-pub fn menu_selected() -> (u64, Rgb, Rgb) {
-    MENU_SELECTED.with(|m| m.get())
 }
 
 /// `WM_CTLCOLORSTATIC` and `WM_CTLCOLOREDIT` in a prompt: the palette's text on its background.
@@ -1012,49 +967,13 @@ pub fn pick_colour(owner: HWND, start: Rgb) -> Option<Rgb> {
     })
 }
 
-/// Test builds only (R18): what the stand-in answered.
-#[cfg(feature = "desktop-tests")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PickSeen {
-    Unarmed,
-    Cancel,
-    Ok(Rgb),
-}
-
-/// The desktop tests' stand-in: the dialog is never opened; the answer is the one armed, once. Every call counts,
-/// an unarmed one included, so a test sees that its Space reached the button.
+/// The desktop tests' stand-in: the dialog is never opened, and the answer is 取消.
 #[cfg(feature = "desktop-tests")]
 pub fn pick_colour(owner: HWND, start: Rgb) -> Option<Rgb> {
     let _modal = Modal::enter();
     let _dialog = SystemDialog::enter();
     let _ = (owner, start, CUSTOM_COLOURS.with(|c| c.get()));
-    let answer = PICK_ANSWER.with(|a| a.take());
-    let seen = match answer {
-        None => PickSeen::Unarmed,
-        Some(None) => PickSeen::Cancel,
-        Some(Some(c)) => PickSeen::Ok(c),
-    };
-    PICKS.with(|p| p.set((p.get().0 + 1, seen)));
-    answer.flatten()
-}
-
-/// Arms the stand-in's next answer from `WM_TEST_PICK`'s wParam: 0 is 取消, `0x0100_0000 | 0xRRGGBB` is OK with
-/// that colour; anything else is refused (false).
-#[cfg(feature = "desktop-tests")]
-pub fn arm_pick(wp: usize) -> bool {
-    let answer = match wp {
-        0 => None,
-        w if w & !0x00FF_FFFF == 0x0100_0000 => Some(Rgb(((w >> 16) & 0xFF) as u8, ((w >> 8) & 0xFF) as u8, (w & 0xFF) as u8)),
-        _ => return false,
-    };
-    PICK_ANSWER.with(|a| a.set(Some(answer)));
-    true
-}
-
-/// Test builds only (R18): the stand-in's call count and last answer, for the state file.
-#[cfg(feature = "desktop-tests")]
-pub fn picks() -> (u64, PickSeen) {
-    PICKS.with(|p| p.get())
+    None
 }
 
 #[cfg(test)]

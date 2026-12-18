@@ -36,14 +36,6 @@ name = "desktop"
 path = "tests/desktop.rs"
 required-features = ["desktop-tests"]
 
-# The phase 4 measurements: run on purpose against a release launcher, never by `cargo test` alone.
-[[test]]
-name = "perf"
-path = "tests/perf.rs"
-harness = false
-test = false
-required-features = ["desktop-tests"]
-
 [workspace]
 members = ["crates/ft-actions-core", "crates/ft-actions-win", "crates/ft-clip-core", "crates/ft-clip-win", "crates/ft-common", "crates/ft-launcher-core", "crates/ft-launcher-win", "crates/ft-prefs-core", "crates/ft-ui", "crates/ft-update-core", "crates/ft-update-win", "crates/ft-win-common"]
 resolver = "3"

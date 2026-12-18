@@ -3,6 +3,11 @@
 What was measured and tested for `specs/01-launcher.md`, how, and with what result. Requirements and vectors are
 named by the spec's ids. Entries of `specs/GAPS.md` are named by their position in that file.
 
+**Historical (2026-12-18).** These numbers are of the Win32 input window drawn with Direct2D. The window is drawn by
+GPUI now and the harness (`tests/perf.rs`), the memory probe (`memprobe.rs`) and the desktop suite this report ran
+are removed; the measurements are not repeated for the GPUI build (`docs/07-gpui/design.md`, section 6). The
+vectors of sections 4 to 4b, the checks of section 5 and the gap entries of section 6 stand.
+
 ## 1. Machine, system and build
 
 | Item | Value |
