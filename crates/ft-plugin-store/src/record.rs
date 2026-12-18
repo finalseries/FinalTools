@@ -91,9 +91,10 @@ pub fn check_keywords(k: &[String]) -> Result<(), KeywordsRefusal> {
     Ok(())
 }
 
-/// The keywords as typed in one field: split on white space and commas (ASCII and full-width), empties dropped.
+/// The keywords as typed in one field: split on white space, as the manifest's rule draws a keyword (white space is
+/// the one thing a keyword cannot hold, so a comma is part of the word it is in).
 pub fn parse_keywords(text: &str) -> Vec<String> {
-    text.split(|c: char| c.is_whitespace() || c == ',' || c == '，' || c == '、' || c == ';' || c == '；').filter(|s| !s.is_empty()).map(str::to_string).collect()
+    text.split_whitespace().map(str::to_string).collect()
 }
 
 /// The keywords as the field shows them.
@@ -169,8 +170,11 @@ mod tests {
     }
 
     #[test]
-    fn typed_keywords_split_on_spaces_and_commas_of_either_width() {
-        assert_eq!(parse_keywords("tr  翻译,fy，yi、x;y；z\n"), ["tr", "翻译", "fy", "yi", "x", "y", "z"]);
+    fn typed_keywords_split_on_white_space_only() {
+        assert_eq!(parse_keywords("tr  翻译\tfy\u{3000}yi\n"), ["tr", "翻译", "fy", "yi"]);
+        // A comma is a character a keyword may hold: `a,b` is one keyword, as the manifest would take it.
+        assert_eq!(parse_keywords("a,b 1，2 x;y"), ["a,b", "1，2", "x;y"]);
+        assert!(parse_keywords("a,b").iter().all(|k| is_keyword(k)));
         assert_eq!(parse_keywords("   "), Vec::<String>::new());
         assert_eq!(join_keywords(&["a".into(), "b".into()]), "a b");
     }

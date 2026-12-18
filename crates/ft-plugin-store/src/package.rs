@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use ft_plugin_core::manifest::{self, Plugin};
+use ft_plugin_core::manifest::{self, Manifest, Permissions, Plugin};
 
 use crate::index::Entry;
 use crate::zip;
@@ -19,6 +19,8 @@ pub const WASM_MAGIC: &[u8; 4] = b"\0asm";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
     pub plugin: Plugin,
+    /// The permissions as `plugin.json` wrote them, in its order.
+    pub permissions: Permissions,
     /// Every file of the archive, `plugin.json` included, in archive order.
     pub files: Vec<zip::Entry>,
 }
@@ -68,6 +70,8 @@ pub fn read(bytes: &[u8]) -> Result<Package, Refusal> {
     let text = files.iter().find(|f| f.name == manifest::FILE).ok_or(Refusal::NoManifest)?;
     let text = std::str::from_utf8(&text.data).map_err(|_| Refusal::Manifest("not UTF-8".into()))?;
     let plugin = manifest::decode(text).map_err(|r| Refusal::Manifest(r.to_string()))?;
+    // The text decoded once more as written: the permissions' order is the file's, which the check does not keep.
+    let permissions = serde_json::from_str::<Manifest>(text).map_err(|_| Refusal::Manifest(manifest::Refusal::Json.to_string()))?.permissions;
     let module = files.iter().find(|f| f.name == plugin.entry).ok_or_else(|| Refusal::NoEntry(plugin.entry.clone()))?;
     if !module.data.starts_with(WASM_MAGIC) {
         return Err(Refusal::NotWasm(plugin.entry.clone()));
@@ -77,12 +81,12 @@ pub fn read(bytes: &[u8]) -> Result<Package, Refusal> {
             return Err(Refusal::NoIcon(icon.clone()));
         }
     }
-    Ok(Package { plugin, files })
+    Ok(Package { plugin, permissions, files })
 }
 
 /// Whether the package says what the index entry said: the id, the version, the API, the name, the author, the
-/// description, the keywords and both permissions, each word for word.
-pub fn matches(p: &Plugin, e: &Entry) -> Result<(), Refusal> {
+/// description, the keywords and the permissions as written (both lists, in their order), each word for word.
+pub fn matches(p: &Plugin, permissions: &Permissions, e: &Entry) -> Result<(), Refusal> {
     if p.id != e.id {
         return Err(Refusal::Mismatch("id"));
     }
@@ -104,10 +108,10 @@ pub fn matches(p: &Plugin, e: &Entry) -> Result<(), Refusal> {
     if p.keywords != e.keywords {
         return Err(Refusal::Mismatch("keywords"));
     }
-    if p.files != e.files {
+    if permissions.files != e.permissions.files {
         return Err(Refusal::Mismatch("permissions.files"));
     }
-    if p.net != e.net {
+    if permissions.net != e.permissions.net {
         return Err(Refusal::Mismatch("permissions.net"));
     }
     Ok(())
@@ -116,7 +120,7 @@ pub fn matches(p: &Plugin, e: &Entry) -> Result<(), Refusal> {
 /// A package whose archive, manifest and index entry all agree.
 pub fn read_for(bytes: &[u8], entry: &Entry) -> Result<Package, Refusal> {
     let p = read(bytes)?;
-    matches(&p.plugin, entry)?;
+    matches(&p.plugin, &p.permissions, entry)?;
     Ok(p)
 }
 
@@ -214,5 +218,15 @@ pub(crate) mod tests {
         differing(&|m| m.keywords = vec!["echo".into(), "e".into()], "keywords");
         differing(&|m| m.permissions.files = vec![FileAccess::Read, FileAccess::Write], "permissions.files");
         differing(&|m| m.permissions.net = vec!["api.example.com".into()], "permissions.net");
+        // The same permissions in another order are not word for word.
+        let both = |files: Vec<FileAccess>, net: &[&str]| Manifest { permissions: Permissions { files, net: net.iter().map(|s| s.to_string()).collect() }, ..manifest() };
+        let listed = both(vec![FileAccess::Read, FileAccess::Write], &["a.example.com", "b.example.com"]);
+        let e = entry_of(&listed);
+        assert!(read_for(&package_of(&listed), &e).is_ok());
+        let reordered = both(vec![FileAccess::Write, FileAccess::Read], &["a.example.com", "b.example.com"]);
+        assert_eq!(read_for(&package_of(&reordered), &e), Err(Refusal::Mismatch("permissions.files")));
+        let reordered = both(vec![FileAccess::Read, FileAccess::Write], &["b.example.com", "a.example.com"]);
+        assert_eq!(read_for(&package_of(&reordered), &e), Err(Refusal::Mismatch("permissions.net")));
+        assert_eq!(read(&package_of(&reordered)).unwrap().permissions.net, ["b.example.com", "a.example.com"], "the file's order is kept");
     }
 }

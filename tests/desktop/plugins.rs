@@ -24,6 +24,7 @@ const CHOOSE: usize = 2;
 const INDEX_PATH: &str = "/releases/download/store-index/index.json";
 const SIG_PATH: &str = "/releases/download/store-index/index.json.sig";
 const PACKAGE_PATH: &str = "/releases/download/shell-v0.1.0/shell-0.1.0.zip";
+const NEWER_PATH: &str = "/releases/download/shell-v0.2.0/shell-0.2.0.zip";
 
 fn shell_manifest() -> Manifest {
     Manifest {
@@ -40,15 +41,27 @@ fn shell_manifest() -> Manifest {
     }
 }
 
-fn package() -> Vec<u8> {
-    let m = shell_manifest();
-    let text = manifest::encode(&m);
+/// Version 0.2.0 of the shell plug-in, which asks for more: it also writes files and reaches `api.example.com`.
+fn newer_manifest() -> Manifest {
+    Manifest { version: "0.2.0".into(), permissions: Permissions { files: vec![FileAccess::Read, FileAccess::Write], net: vec!["api.example.com".into()] }, ..shell_manifest() }
+}
+
+fn package_of(m: &Manifest) -> Vec<u8> {
+    let text = manifest::encode(m);
     zip::write(&[(manifest::FILE, text.as_bytes()), ("shell.wasm", b"\0asm\x01\0\0\0"), ("LICENSE", b"MIT OR Apache-2.0")], true)
+}
+
+fn package() -> Vec<u8> {
+    package_of(&shell_manifest())
 }
 
 /// The index of the shell plug-in and its signature, for a server at `releases`.
 fn signed_index(pair: &KeyPair, releases: &str, package: &[u8]) -> (String, String) {
-    let m = shell_manifest();
+    signed_index_of(pair, releases, &shell_manifest(), PACKAGE_PATH, package)
+}
+
+/// The index listing `m` with its package at `path`, and its signature.
+fn signed_index_of(pair: &KeyPair, releases: &str, m: &Manifest, path: &str, package: &[u8]) -> (String, String) {
     let entry = EntryFile {
         id: m.id.clone(),
         name: m.name.clone(),
@@ -59,7 +72,7 @@ fn signed_index(pair: &KeyPair, releases: &str, package: &[u8]) -> (String, Stri
         keywords: m.keywords.clone(),
         permissions: m.permissions.clone(),
         icon: None,
-        package: PackageFile { url: format!("{releases}{}", &PACKAGE_PATH["/releases".len()..]), size: package.len() as u64, sha256: hex::encode(&crypto::sha256(package).unwrap()) },
+        package: PackageFile { url: format!("{releases}{}", &path["/releases".len()..]), size: package.len() as u64, sha256: hex::encode(&crypto::sha256(package).unwrap()) },
     };
     let text = index::encode(&File { v: index::FORMAT, generated: 1, plugins: vec![entry] });
     let sig = pair.sign(&crypto::sha256(text.as_bytes()).unwrap()).unwrap();
@@ -124,7 +137,9 @@ fn read_record(setup: &Setup) -> Option<record::Record> {
 
 /// The store through the pages: nothing fetched at start; 商店 opened fetches the index and its signature once and
 /// lists the shell plug-in; its row shows the permissions and the sandbox note; 安装 fetches the package and puts
-/// it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 move the bit in `plugins.json`, 移除… asks, 移除 removes
+/// it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 move the bit in `plugins.json`; 检查插件更新 finds 0.2.0,
+/// which asks for more: its permissions, what it adds, the source and the sandbox note are shown, 更新 asks again
+/// and fetches nothing until 确认更新; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
 /// the folder and the entry; 允许连接插件商店 off on 常规 makes 刷新 dead and no request goes out.
 #[test]
 fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
@@ -176,6 +191,37 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     click(&l, ids::ENABLE);
     wait_store(&l, &setup, "enabled again", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "on"));
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.enabled("shell"))), "plugins.json says enabled");
+
+    // 检查插件更新: 0.2.0 is listed, with a write permission and a host the installed version does not have.
+    let newer = newer_manifest();
+    let newer_package = package_of(&newer);
+    let (index2, sig2) = signed_index_of(&pair, &server.releases(), &newer, NEWER_PATH, &newer_package);
+    server.set(vec![(INDEX_PATH, Answer::ok(index2)), (SIG_PATH, Answer::ok(sig2)), (NEWER_PATH, Answer::ok(newer_package))]);
+    click(&l, ids::CHECK_UPDATES);
+    assert!(wait_until(WAIT, || server.paths().len() == 5), "the index and its signature fetched again: {:?}", server.paths());
+    wait_store(&l, &setup, "the newer index taken", |s| s.index == "ready:1" && s.job == "idle");
+    choose(&l, ids::INSTALLED_LIST, 0);
+    let m = query(&l, &setup, "the update's permissions", |m| says(m, "新版本 0.2.0 的权限：读取你交给它的文件；在你同意的位置写出文件；连接 api.example.com"));
+    assert!(says(&m, "已安装 0.1.0，可更新到 0.2.0") && says(&m, "权限：读取你交给它的文件"), "{m:?}");
+    assert!(says(&m, "新版本新增的权限：在你同意的位置写出文件；连接 api.example.com") && says(&m, text::SOURCE) && says(&m, text::SANDBOX), "{m:?}");
+    // 更新 asks first, and nothing is fetched until 确认更新.
+    let v020 = ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 2, patch: 0 };
+    click(&l, ids::UPDATE);
+    query(&l, &setup, "the update's confirm", |m| says(m, text::confirm_update("空壳插件", &v020)));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(server.paths().len(), 5, "nothing fetched before the confirm: {:?}", server.paths());
+    click(&l, ids::CONFIRM_UPDATE);
+    let s = wait_store(&l, &setup, "updated", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[1] == "0.2.0" && p[2] == "on"));
+    assert_eq!(s.line, text::updated("空壳插件", &v020));
+    assert_eq!(server.paths().last().map(String::as_str), Some(NEWER_PATH));
+    assert!(!install::folder(&setup.data).join(install::STAGING).exists() || std::fs::read_dir(install::folder(&setup.data).join(install::STAGING)).unwrap().next().is_none(), "nothing left under staging");
+    // A 检查插件更新 that fails (the index is gone): the list stays, under 刷新失败 and the reason.
+    server.set(vec![]);
+    click(&l, ids::CHECK_UPDATES);
+    wait_store(&l, &setup, "the refresh failed", |s| s.index == "stale:1" && s.job == "idle");
+    query(&l, &setup, "刷新失败 shown", |m| says(m, text::refresh_failed(&text::http(404))));
+    assert_eq!(server.paths().len(), 7, "the index asked for once, the signature not: {:?}", server.paths());
+
     // 移除… asks; 移除 removes the folder and the entry.
     click(&l, ids::REMOVE);
     query(&l, &setup, "the confirm", |m| says(m, text::confirm_remove("空壳插件")));
@@ -195,7 +241,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     query(&l, &setup, "the page says the store is off", |m| says(m, text::STORE_OFF));
     click(&l, ids::REFRESH);
     std::thread::sleep(std::time::Duration::from_millis(800));
-    assert_eq!(server.paths().len(), 3, "no request with the switch off: {:?}", server.paths());
+    assert_eq!(server.paths().len(), 7, "no request with the switch off: {:?}", server.paths());
     close_settings(&l);
     l.quit();
 }

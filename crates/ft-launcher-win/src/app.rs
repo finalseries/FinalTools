@@ -737,7 +737,7 @@ pub fn run(opts: Options) -> i32 {
     update::start(opts.update.clone(), &opts.data_dir, opts.data_dir_given, h.hwnd);
     // Plug-ins PR 3: the store's switch on 常规, its two pages under 插件, and its state (nothing is fetched here).
     settings::general::install_store(settings::general::StoreHooks { current: plugins::store_switch_current, apply: plugins::store_switch_apply });
-    settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act });
+    settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act, leave: plugins::leave });
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();

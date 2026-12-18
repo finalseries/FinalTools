@@ -7,7 +7,10 @@
 //!
 //! When it connects: only when the store page is opened, 刷新 or 检查插件更新 is pressed, or 安装 or 更新 is pressed, and
 //! only while 允许连接插件商店 is on. A development build (03's gate, as the update module places it) and a build
-//! without the public key never connect and say so. Nothing is fetched on a clock.
+//! without the public key never connect and say so. Nothing is fetched on a clock. Leaving the 插件 pages stops an
+//! index fetch under way: no request is sent after that. Every request goes through
+//! [`http::get_guarded`]: a redirect is followed only to GitHub's hosts over `https` ([`index::may_redirect_to`]),
+//! at most [`index::MAX_REDIRECTS`] of them, each hop checked before it is requested.
 //!
 //! What is believed: an index whose signature verifies with the release key over the bytes as served, and a
 //! package whose size and SHA-256 are the index's and whose manifest says what the index said. Anything else is
@@ -20,8 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ft_plugin_core::version::Version;
 use ft_plugin_store::index::{self, Entry, Index};
-use ft_plugin_store::install::{self, Found, StdFs};
+use ft_plugin_store::install::{self, Found, Removed, StdFs};
 use ft_plugin_store::package::{self, Package};
 use ft_plugin_store::record::{self, Record};
 use ft_plugin_store::text;
@@ -52,8 +56,10 @@ pub(crate) enum FetchFailure {
     Unreachable(String),
     /// GitHub answered, but not with the file.
     Http(u32),
-    /// The index or its signature was read but not believed.
+    /// The index or its signature was read but not believed (a redirect off GitHub among it).
     Unverifiable(String),
+    /// The fetch was stopped (the pages were left, or the program is closing); nothing to say.
+    Cancelled,
 }
 
 impl FetchFailure {
@@ -62,11 +68,14 @@ impl FetchFailure {
             FetchFailure::Unreachable(_) => text::UNREACHABLE.to_string(),
             FetchFailure::Http(s) => text::http(*s),
             FetchFailure::Unverifiable(_) => text::UNVERIFIABLE.to_string(),
+            FetchFailure::Cancelled => String::new(),
         }
     }
 }
 
-/// A `GET` as the steps take it: the address and the body limit; the real one is [`http::get`].
+/// A `GET` as the steps take it: the address and the body limit; the real one is [`guarded_get`]. A step makes its
+/// requests one after another through it, so a getter that answers [`FetchError::Cancelled`] once stopped means no
+/// request is sent after the stop.
 pub(crate) type Getter<'a> = &'a dyn Fn(&str, usize) -> Result<Response, FetchError>;
 
 /// The index and its signature fetched, the signature checked over the index's bytes, the shape checked.
@@ -76,6 +85,8 @@ pub(crate) fn fetch_index(get: Getter<'_>, releases: &str, key: &[u8; 64]) -> Re
             Ok(Response { status: 200, body }) => Ok(body),
             Ok(Response { status, .. }) => Err(FetchFailure::Http(status)),
             Err(FetchError::TooLarge) => Err(FetchFailure::Unverifiable("over the size limit".into())),
+            Err(FetchError::Cancelled) => Err(FetchFailure::Cancelled),
+            Err(FetchError::Redirect(to)) => Err(FetchFailure::Unverifiable(format!("a redirect not followed: {to}"))),
             Err(e) => Err(FetchFailure::Unreachable(format!("{e:?}"))),
         }
     };
@@ -106,6 +117,23 @@ pub(crate) fn fetch_package(get: Getter<'_>, entry: &Entry) -> Result<Package, S
     package::read_for(&bytes, entry).map_err(|r| text::package_refused(&r.to_string()))
 }
 
+/// Whether a redirect to `url` may be followed: one of GitHub's hosts over `https`, or the store's own origin (a test
+/// build's loopback server; for a normal build that is `https://github.com`, already among GitHub's hosts).
+fn may_follow(url: &str, releases: &str) -> bool {
+    if index::may_redirect_to(url) {
+        return true;
+    }
+    let scheme_end = releases.find("://").map_or(0, |i| i + 3);
+    let origin_end = releases[scheme_end..].find('/').map_or(releases.len(), |i| scheme_end + i);
+    url.starts_with(&format!("{}/", &releases[..origin_end]))
+}
+
+/// One `GET` of the store through the update module's WinHTTP, redirects checked hop by hop, stopped by `stop`.
+fn guarded_get(url: &str, agent: &str, limit: usize, releases: &str, stop: &AtomicBool) -> Result<Response, FetchError> {
+    let allow = |u: &str| may_follow(u, releases);
+    http::get_guarded(url, agent, limit, &http::Redirects { allow: &allow, max: index::MAX_REDIRECTS }, stop)
+}
+
 /// What a thread brought back.
 enum Arrived {
     Index(Result<Index, FetchFailure>),
@@ -134,14 +162,16 @@ struct Live {
     /// Every folder under `plugins/` named like an id, as last scanned.
     found: Vec<Found>,
     index: Option<(Index, u64)>,
+    /// The last fetch failed; with an index in hand, the page shows that index under a 刷新失败 line.
     index_failed: Option<FetchFailure>,
-    /// The index was fetched at least once this run (or tried).
-    index_tried: bool,
     job: Option<Job>,
     line: String,
     hwnd: isize,
     mailbox: Arc<Mutex<Vec<Arrived>>>,
     worker: Option<JoinHandle<()>>,
+    /// The step under way's own stop: set when the pages are left (an index fetch) or at exit; its thread sends no
+    /// request after it is set.
+    job_stop: Arc<AtomicBool>,
     /// Set at exit: a thread's result is dropped.
     cancel: Arc<AtomicBool>,
 }
@@ -223,9 +253,12 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
     let place = policy::place(exe.as_deref(), &local_app_data, dev_build, data_dir_given);
     let Setting { releases, key } = setting(data_dir, place);
     let plugins_dir = install::folder(data_dir);
-    let gone = install::clean_staging(&StdFs, &plugins_dir);
-    if gone > 0 {
-        log(&format!("plugins: {gone} unfinished install(s) removed"));
+    let cleaned = install::clean_staging(&StdFs, &plugins_dir);
+    for id in &cleaned.restored {
+        log(&format!("plugins: {id} was found set aside by an update that did not finish; put back"));
+    }
+    if cleaned.removed > 0 || cleaned.left > 0 {
+        log(&format!("plugins: {} leftover(s) of unfinished steps removed, {} left for the next start", cleaned.removed, cleaned.left));
     }
     let record_file = data_dir.join(record::FILE);
     let record = read_record(&record_file);
@@ -253,12 +286,12 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         found,
         index: None,
         index_failed: None,
-        index_tried: false,
         job: None,
         line: String::new(),
         hwnd: hwnd.0 as isize,
         mailbox: Arc::new(Mutex::new(Vec::new())),
         worker: None,
+        job_stop: Arc::new(AtomicBool::new(false)),
         cancel: Arc::new(AtomicBool::new(false)),
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
@@ -291,18 +324,12 @@ pub(super) fn drain() {
             Arrived::Index(result) => {
                 with_live(|l| {
                     l.job = None;
-                    l.index_tried = true;
-                    match result {
-                        Ok(index) => {
-                            log(&format!("plugins: index fetched and verified: {} plug-in(s)", index.plugins.len()));
-                            l.index = Some((index, now_secs()));
-                            l.index_failed = None;
-                        }
-                        Err(why) => {
-                            log(&format!("plugins: the index was not taken: {why:?}"));
-                            l.index_failed = Some(why);
-                        }
+                    match &result {
+                        Ok(index) => log(&format!("plugins: index fetched and verified: {} plug-in(s)", index.plugins.len())),
+                        Err(FetchFailure::Cancelled) => log("plugins: the index fetch was stopped"),
+                        Err(why) => log(&format!("plugins: the index was not taken: {why:?}{}", if l.index.is_some() { "; the last list stays" } else { "" })),
                     }
+                    take_index(&mut l.index, &mut l.index_failed, result, now_secs());
                 });
             }
             Arrived::Package(id, result) => {
@@ -322,6 +349,29 @@ pub(super) fn drain() {
             }
         }
         changed();
+    }
+}
+
+/// A fetch's result into the state: a verified index replaces the one in hand and clears the failure; a failure is
+/// kept beside the index in hand (which stays shown); a stopped fetch changes nothing.
+fn take_index(index: &mut Option<(Index, u64)>, failed: &mut Option<FetchFailure>, result: Result<Index, FetchFailure>, now: u64) {
+    match result {
+        Ok(i) => {
+            *index = Some((i, now));
+            *failed = None;
+        }
+        Err(FetchFailure::Cancelled) => {}
+        Err(why) => *failed = Some(why),
+    }
+}
+
+/// The index as the pages show it.
+fn index_now(fetching: bool, index: &Option<(Index, u64)>, failed: &Option<FetchFailure>, now: u64) -> IndexNow {
+    match (fetching, index, failed) {
+        (true, _, _) => IndexNow::Fetching,
+        (_, Some((i, at)), failed) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now.saturating_sub(*at), refresh_failed: failed.as_ref().map(FetchFailure::line) },
+        (_, None, Some(f)) => IndexNow::Failed(f.line()),
+        (_, None, None) => IndexNow::NotFetched,
     }
 }
 
@@ -362,6 +412,12 @@ fn deliver(mailbox: &Mutex<Vec<Arrived>>, cancel: &AtomicBool, hwnd: isize, arri
     mailbox.lock().unwrap_or_else(|e| e.into_inner()).push(arrived);
     // SAFETY: posting a message with no pointers to the launcher window.
     let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_PLUGINS, WPARAM(0), LPARAM(0)) };
+}
+
+/// A new step's stop, kept so that leaving the pages or the exit can set it.
+fn new_stop(l: &mut Live) -> Arc<AtomicBool> {
+    l.job_stop = Arc::new(AtomicBool::new(false));
+    l.job_stop.clone()
 }
 
 /// Whether a network step may start: the switch on, an address and a key, no step under way. The line says why not.
@@ -409,52 +465,60 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 
 /// The index on a thread of its own.
 fn start_index() {
-    let Some((releases, agent, key, mailbox, cancel, hwnd)) = with_live(|l| {
+    let Some((releases, agent, key, mailbox, cancel, stop, hwnd)) = with_live(|l| {
         if !may_connect(l) {
             return None;
         }
+        let (releases, key) = (l.releases.clone()?, l.key?);
         l.job = Some(Job::Index);
         l.line.clear();
-        Some((l.releases.clone()?, l.user_agent.clone(), l.key?, l.mailbox.clone(), l.cancel.clone(), l.hwnd))
+        Some((releases, l.user_agent.clone(), key, l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
     .flatten() else {
         return;
     };
     log("plugins: fetching the index");
     spawn("ft-plugins-index", move || {
-        let get = |url: &str, limit: usize| http::get(url, &agent, limit);
+        let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
         let result = fetch_index(&get, &releases, &key);
         deliver(&mailbox, &cancel, hwnd, Arrived::Index(result));
     });
 }
 
-/// The package of the index entry `id` on a thread of its own; installed when it comes back verified.
-fn start_install(id: &str) {
-    let Some((entry, agent, mailbox, cancel, hwnd)) = with_live(|l| {
+/// The package of the index entry `id` at `version` (the one the page showed and the person agreed to) on a thread of
+/// its own; installed when it comes back verified. An index that lists another version now is not installed from.
+fn start_install(id: &str, version: Version) {
+    let Some((entry, releases, agent, mailbox, cancel, stop, hwnd)) = with_live(|l| {
         if !may_connect(l) {
             return None;
         }
         let entry = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned()?;
+        if entry.version != version {
+            l.line = text::LIST_CHANGED.to_string();
+            return None;
+        }
         if !entry.runnable() {
             l.line = text::NEEDS_NEWER.to_string();
             return None;
         }
+        let releases = l.releases.clone()?;
         l.job = Some(Job::Install { id: entry.id.clone(), name: entry.name.clone() });
         l.line.clear();
-        Some((entry, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd))
+        Some((entry, releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
     .flatten() else {
         return;
     };
     log(&format!("plugins: fetching {} {} ({} bytes)", entry.id, entry.version, entry.size));
     spawn("ft-plugins-package", move || {
-        let get = |url: &str, limit: usize| http::get(url, &agent, limit);
+        let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
         let result = fetch_package(&get, &entry).map(Box::new);
         deliver(&mailbox, &cancel, hwnd, Arrived::Package(entry.id.clone(), result));
     });
 }
 
-/// The plug-in's folder and settings gone.
+/// The plug-in taken out: its folder renamed away first (the commit: a rename that fails changes nothing and says
+/// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held.
 fn remove(id: &str) {
     let Some(result) = with_live(|l| {
         if l.job.is_some() {
@@ -469,8 +533,15 @@ fn remove(id: &str) {
     };
     let (result, name) = result;
     match result {
-        Ok(()) => {
-            log(&format!("plugins: {id} removed"));
+        Ok(how) => {
+            log(&format!(
+                "plugins: {id} removed{}",
+                match how {
+                    Removed::Absent => " (its folder was already gone)",
+                    Removed::Gone => "",
+                    Removed::Deferred => "; some of its files are held and go at the next start",
+                }
+            ));
             with_live(|l| {
                 l.record.forget(id);
                 l.line = text::removed(&name);
@@ -485,10 +556,22 @@ fn remove(id: &str) {
     rescan();
 }
 
+/// The 插件 pages were left (another page, or the window closed): an index fetch under way sends no further request
+/// and its result is dropped. A package being fetched for an install the person confirmed goes on.
+pub(super) fn leave() {
+    with_live(|l| {
+        if l.job == Some(Job::Index) {
+            l.job_stop.store(true, Ordering::SeqCst);
+            log("plugins: the pages were left; the index fetch stops");
+        }
+    });
+}
+
 /// At exit: a transfer's result is dropped and its thread given [`STOP_WITHIN`] to end.
 pub(super) fn stop() {
-    let Some((cancel, worker)) = with_live(|l| (l.cancel.clone(), l.worker.take())) else { return };
+    let Some((cancel, job_stop, worker)) = with_live(|l| (l.cancel.clone(), l.job_stop.clone(), l.worker.take())) else { return };
     cancel.store(true, Ordering::SeqCst);
+    job_stop.store(true, Ordering::SeqCst);
     if let Some(handle) = worker {
         let until = Instant::now() + STOP_WITHIN;
         while !handle.is_finished() && Instant::now() < until {
@@ -524,13 +607,13 @@ fn installed_now(l: &Live) -> Vec<InstalledNow> {
                     enabled: s.enabled,
                     files: p.files,
                     net: p.net.clone(),
-                    update: ft_plugin_store::catalog::update_for(p, index).map(|e| e.version),
+                    update: ft_plugin_store::catalog::update_for(p, index).cloned(),
                     broken: None,
                 },
                 Err(why) => InstalledNow {
                     id: f.id.clone(),
                     name: f.id.clone(),
-                    version: ft_plugin_core::version::Version { major: 0, minor: 0, patch: 0 },
+                    version: Version { major: 0, minor: 0, patch: 0 },
                     author: String::new(),
                     description: String::new(),
                     keywords: Vec::new(),
@@ -554,12 +637,7 @@ fn now_of(l: &Live) -> PluginsNow {
     } else {
         None
     };
-    let index = match (&l.job, &l.index, &l.index_failed) {
-        (Some(Job::Index), _, _) => IndexNow::Fetching,
-        (_, Some((i, at)), _) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now_secs().saturating_sub(*at) },
-        (_, None, Some(f)) => IndexNow::Failed(f.line()),
-        (_, None, None) => IndexNow::NotFetched,
-    };
+    let index = index_now(l.job == Some(Job::Index), &l.index, &l.index_failed, now_secs());
     let busy = match &l.job {
         Some(Job::Index) => Some(text::LOADING.to_string()),
         Some(Job::Install { name, .. }) => Some(text::downloading(name)),
@@ -578,7 +656,7 @@ pub(super) fn current() -> Option<PluginsNow> {
 pub(super) fn act(a: PluginsAct) -> PluginsNow {
     match a {
         PluginsAct::Refresh => start_index(),
-        PluginsAct::Install(id) => start_install(&id),
+        PluginsAct::Install { id, version } => start_install(&id, version),
         PluginsAct::Remove(id) => remove(&id),
         PluginsAct::Enable(id, on) => {
             with_live(|l| {
@@ -589,7 +667,14 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
             save_record();
         }
         PluginsAct::Keywords(id, keywords) => {
-            let ok = with_live(|l| l.record.set_keywords(&id, keywords).is_ok()).unwrap_or(false);
+            // Keywords that are the manifest's own are no choice of the person's: they stay the default, and follow
+            // the manifest when an update changes it.
+            let ok = with_live(|l| {
+                let manifest_keywords = l.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map(|p| p.keywords.clone());
+                let keywords = keywords.filter(|k| Some(k) != manifest_keywords.as_ref());
+                l.record.set_keywords(&id, keywords).is_ok()
+            })
+            .unwrap_or(false);
             if ok {
                 with_live(|l| l.line.clear());
                 log(&format!("plugins: keywords of {id} changed"));
@@ -631,7 +716,8 @@ pub(super) fn test_lines() -> String {
         let index = match &now.index {
             IndexNow::NotFetched => "none".to_string(),
             IndexNow::Fetching => "fetching".to_string(),
-            IndexNow::Ready { entries, .. } => format!("ready:{}", entries.len()),
+            IndexNow::Ready { entries, refresh_failed: None, .. } => format!("ready:{}", entries.len()),
+            IndexNow::Ready { entries, refresh_failed: Some(_), .. } => format!("stale:{}", entries.len()),
             IndexNow::Failed(_) => "failed".to_string(),
         };
         let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() { "busy" } else { "idle" }, esc(&now.line));
@@ -742,6 +828,79 @@ mod tests {
         assert_eq!(fetch_index(&status, R, &key), Err(FetchFailure::Http(503)));
         let huge = |_: &str, _: usize| Err(FetchError::TooLarge);
         assert!(matches!(fetch_index(&huge, R, &key), Err(FetchFailure::Unverifiable(_))));
+    }
+
+    #[test]
+    fn a_stop_while_the_index_is_fetched_sends_no_request_for_the_signature() {
+        let pair = KeyPair::generate().unwrap();
+        let key = pair.public().unwrap();
+        let m = manifest();
+        let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &package(&m))] });
+        let files = signed(&pair, &text);
+        let serve = server(files);
+        // The getter as the real one behaves: a stopped step's request is refused before it is sent. The pages are
+        // left while the index is coming.
+        let stop = AtomicBool::new(false);
+        let sent = std::cell::RefCell::new(Vec::<String>::new());
+        let get = |url: &str, limit: usize| {
+            if stop.load(Ordering::SeqCst) {
+                return Err(FetchError::Cancelled);
+            }
+            sent.borrow_mut().push(url.to_string());
+            stop.store(true, Ordering::SeqCst);
+            serve(url, limit)
+        };
+        assert_eq!(fetch_index(&get, R, &key), Err(FetchFailure::Cancelled));
+        assert_eq!(*sent.borrow(), [index::index_url(R)], "the signature was never asked for");
+        // A redirect off GitHub is a list not believed.
+        let off = |_: &str, _: usize| Err(FetchError::Redirect("https://evil.example/x".into()));
+        assert!(matches!(fetch_index(&off, R, &key), Err(FetchFailure::Unverifiable(_))));
+        let off = |_: &str, _: usize| Err(FetchError::Redirect("https://evil.example/x".into()));
+        assert_eq!(fetch_package(&off, &index::decode(&text, R).unwrap().plugins[0]), Err(text::DOWNLOAD_FAILED.to_string()));
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_list_in_hand_and_says_so() {
+        let pair = KeyPair::generate().unwrap();
+        let m = manifest();
+        let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &package(&m))] });
+        let got = fetch_index(&server(signed(&pair, &text)), R, &pair.public().unwrap()).unwrap();
+        let (mut index, mut failed) = (None, None);
+        assert_eq!(index_now(false, &index, &failed, 100), IndexNow::NotFetched);
+        // The first fetch fails: nothing in hand, the failure shown alone.
+        take_index(&mut index, &mut failed, Err(FetchFailure::Unreachable("down".into())), 100);
+        assert_eq!(index_now(false, &index, &failed, 100), IndexNow::Failed(text::UNREACHABLE.into()));
+        // One succeeds.
+        take_index(&mut index, &mut failed, Ok(got.clone()), 100);
+        assert_eq!(index_now(false, &index, &failed, 130), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 30, refresh_failed: None });
+        // A refresh fails: the list stays, with the failure beside it; it is not a plain Ready.
+        take_index(&mut index, &mut failed, Err(FetchFailure::Http(503)), 200);
+        assert_eq!(index_now(false, &index, &failed, 200), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        // A stopped fetch changes nothing; a fetch under way shows as such.
+        take_index(&mut index, &mut failed, Err(FetchFailure::Cancelled), 300);
+        assert_eq!(index_now(false, &index, &failed, 200), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        assert_eq!(index_now(true, &index, &failed, 200), IndexNow::Fetching);
+        // The next good fetch clears the failure.
+        take_index(&mut index, &mut failed, Ok(got.clone()), 400);
+        assert_eq!(index_now(false, &index, &failed, 400), IndexNow::Ready { entries: got.plugins, age_secs: 0, refresh_failed: None });
+    }
+
+    #[test]
+    fn a_redirect_is_followed_to_githubs_hosts_or_the_stores_own_server_only() {
+        let github = ft_plugin_store::RELEASES;
+        assert!(may_follow("https://objects.githubusercontent.com/a?b", github));
+        assert!(may_follow("https://release-assets.githubusercontent.com/a", github));
+        assert!(may_follow("https://github.com/finalseries/FinalTools-plugins/releases/download/t/f.zip", github));
+        assert!(!may_follow("https://evil.example/a", github));
+        assert!(!may_follow("http://github.com/a", github));
+        assert!(!may_follow("https://github.com.evil.example/a", github));
+        // A test build's loopback server: its own origin, and nothing else on loopback.
+        let local = "http://127.0.0.1:4567/r";
+        assert!(may_follow("http://127.0.0.1:4567/r/download/t/f.zip", local));
+        assert!(may_follow("http://127.0.0.1:4567/other", local));
+        assert!(!may_follow("http://127.0.0.1:4568/r", local));
+        assert!(!may_follow("http://127.0.0.1:45670/r", local));
+        assert!(!may_follow("https://evil.example/a", local));
     }
 
     #[test]

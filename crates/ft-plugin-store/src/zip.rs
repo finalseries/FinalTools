@@ -1,11 +1,15 @@
 //! The archive a package comes in: a zip, read from its central directory with every limit the host wants and
-//! nothing the host does not need. Entries are plain file names at the root; the methods are stored (0) and deflate
-//! (8); encryption, zip64, multi-volume archives and every other method are refused. Sizes and the CRC-32 come from
-//! the central directory alone (a data descriptor, if a writer left one, is not read), the inflated bytes must come
-//! to exactly the size announced, and the CRC-32 must match. The layout followed is PKWARE's APPNOTE as read on
-//! 2026-12-19: the end-of-central-directory record (`PK\x05\x06`) closes the file with a comment of up to 65,535
-//! bytes after it, each central-directory header (`PK\x01\x02`) names a local header (`PK\x03\x04`) whose own
-//! name and extra fields are skipped to reach the data.
+//! nothing the host does not need. Entries are plain file names at the root, none of them a name Windows keeps for a
+//! device; the methods are stored (0) and deflate (8); encryption, zip64, multi-volume archives and every other method
+//! are refused. Sizes and the CRC-32 come from the central directory (a data descriptor, if a writer left one, is not
+//! read), the inflated bytes must come to exactly the size announced, and the CRC-32 must match. The layout followed
+//! is PKWARE's APPNOTE as read on 2026-12-19: the end-of-central-directory record (`PK\x05\x06`) closes the file with
+//! a comment of up to 65,535 bytes after it, each central-directory header (`PK\x01\x02`) names a local header
+//! (`PK\x03\x04`) whose own name and extra fields are skipped to reach the data. Zip64 is refused wherever it shows: the
+//! record's `0xFFFF` and `0xFFFFFFFF` markers, a directory entry's or a local header's `0xFFFFFFFF` sizes, or the
+//! zip64 extra field (`0x0001`) in either header. The local header must say what the
+//! directory says: the same name, method and flags, and, unless the flags announce a data descriptor (bit 3, where
+//! a writer may leave the local CRC and sizes at zero), the same CRC-32 and sizes.
 
 use std::fmt;
 
@@ -35,6 +39,8 @@ pub enum Refusal {
     Zip64,
     /// A header is not where the directory says, or is not a header.
     Header,
+    /// The local header of this entry does not say what the directory says.
+    Local(String),
     TooManyEntries,
     /// Encryption, or a method other than stored and deflate.
     Method(String),
@@ -58,6 +64,7 @@ impl fmt::Display for Refusal {
             Refusal::NotZip => write!(f, "not a zip archive"),
             Refusal::Zip64 => write!(f, "zip64 or a multi-volume archive"),
             Refusal::Header => write!(f, "a header is not where the directory says"),
+            Refusal::Local(n) => write!(f, "entry {n:?}'s local header differs from the directory"),
             Refusal::TooManyEntries => write!(f, "too many entries"),
             Refusal::Method(n) => write!(f, "entry {n:?} is encrypted or uses an unsupported method"),
             Refusal::Name(n) => write!(f, "entry {n:?} is not a plain file name at the root"),
@@ -83,6 +90,8 @@ const MAX_COMMENT: usize = 65_535;
 const STORED: u16 = 0;
 const DEFLATE: u16 = 8;
 const ENCRYPTED: u16 = 1 | (1 << 6);
+/// Bit 3: the CRC-32 and sizes follow the data in a descriptor; the local header may hold zeros for them.
+const DESCRIPTOR: u16 = 1 << 3;
 /// A name's longest form.
 pub const MAX_NAME: usize = 128;
 
@@ -94,10 +103,27 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes([*b.get(at)?, *b.get(at + 1)?, *b.get(at + 2)?, *b.get(at + 3)?]))
 }
 
-/// A plain file name at the root: 1 to 128 bytes of ASCII letters, digits, `.`, `_` and `-`, not starting with `.`.
-/// Nothing with a separator, a drive, `..` or a space passes.
+/// A plain file name at the root: 1 to 128 bytes of ASCII letters, digits, `.`, `_` and `-`, not starting or ending
+/// with `.`, and not a name Windows keeps for a device ([`is_device_name`]). Nothing with a separator, a drive, `..`
+/// or a space passes.
 pub fn is_plain_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= MAX_NAME && !s.starts_with('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    !s.is_empty()
+        && s.len() <= MAX_NAME
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        && !is_device_name(s)
+}
+
+/// The names Windows keeps for devices, in any letter case and with any extension after them (`con`, `NUL.txt`,
+/// `com1.tar.gz`): CON, PRN, AUX, NUL, COM0 to COM9 and LPT0 to LPT9. The part before the first `.` is what counts.
+pub fn is_device_name(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+    match stem.as_bytes() {
+        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+        [b'C', b'O', b'M', d] | [b'L', b'P', b'T', d] => d.is_ascii_digit(),
+        _ => false,
+    }
 }
 
 /// The end-of-central-directory record: the last one in the trailing [`MAX_COMMENT`] + 22 bytes whose comment length
@@ -186,9 +212,29 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
         if local_at + LOCAL_LEN > dir_at || &bytes[local_at..local_at + 4] != LOCAL {
             return Err(Refusal::Header);
         }
+        let l_flags = u16_at(bytes, local_at + 6).ok_or(Refusal::Header)?;
+        let l_method = u16_at(bytes, local_at + 8).ok_or(Refusal::Header)?;
+        let l_crc = u32_at(bytes, local_at + 14).ok_or(Refusal::Header)?;
+        let l_compressed = u32_at(bytes, local_at + 18).ok_or(Refusal::Header)?;
+        let l_uncompressed = u32_at(bytes, local_at + 22).ok_or(Refusal::Header)?;
         let l_name = usize::from(u16_at(bytes, local_at + 26).ok_or(Refusal::Header)?);
         let l_extra = usize::from(u16_at(bytes, local_at + 28).ok_or(Refusal::Header)?);
-        let data_at = local_at + LOCAL_LEN + l_name + l_extra;
+        let l_name_at = local_at + LOCAL_LEN;
+        if l_name_at + l_name + l_extra > dir_at {
+            return Err(Refusal::Header);
+        }
+        // Zip64 in the local header alone is zip64 too: its markers in the sizes (with a descriptor or not) or its
+        // extra field.
+        if l_compressed == 0xFFFF_FFFF || l_uncompressed == 0xFFFF_FFFF || has_zip64_extra(&bytes[l_name_at + l_name..l_name_at + l_name + l_extra]) {
+            return Err(Refusal::Zip64);
+        }
+        if bytes[l_name_at..l_name_at + l_name] != *name_bytes || l_method != method || l_flags != flags {
+            return Err(Refusal::Local(name));
+        }
+        if flags & DESCRIPTOR == 0 && (l_crc != crc || l_compressed != compressed || l_uncompressed != uncompressed) {
+            return Err(Refusal::Local(name));
+        }
+        let data_at = l_name_at + l_name + l_extra;
         let data_end = data_at.checked_add(compressed as usize).ok_or(Refusal::Header)?;
         if data_end > dir_at {
             return Err(Refusal::Header);
@@ -358,13 +404,89 @@ mod tests {
 
     #[test]
     fn entry_names_are_plain_file_names_at_the_root() {
-        for bad in ["dir/a.txt", "dir\\a.txt", "../a.txt", "..", "C:a.txt", "/a.txt", ".hidden", "a b.txt", "回声.wasm", "", "a/", &"a".repeat(MAX_NAME + 1)] {
+        for bad in ["dir/a.txt", "dir\\a.txt", "../a.txt", "..", "C:a.txt", "/a.txt", ".hidden", "a b.txt", "a.txt ", "回声.wasm", "", "a/", "a.", "LICENSE.", &"a".repeat(MAX_NAME + 1)] {
             let z = write(&[(bad, b"x")], false);
             assert_eq!(read(&z, &WIDE), Err(Refusal::Name(bad.to_string())), "{bad:?}");
         }
         for ok in ["plugin.json", "echo.wasm", "LICENSE", "README.md", "a_b-c.1.png", &"a".repeat(MAX_NAME)] {
             assert!(is_plain_name(ok), "{ok:?}");
         }
+    }
+
+    #[test]
+    fn names_windows_keeps_for_devices_are_refused_in_any_case_and_with_any_extension() {
+        for bad in ["CON", "con", "Con.txt", "PRN", "aux.wasm", "NUL", "nul.tar.gz", "COM1", "com9.png", "LPT1", "lpt5.json", "COM0", "lpt0.txt"] {
+            assert!(is_device_name(bad), "{bad:?}");
+            let z = write(&[(bad, b"x")], false);
+            assert_eq!(read(&z, &WIDE), Err(Refusal::Name(bad.to_string())), "{bad:?}");
+        }
+        for ok in ["console.txt", "conx", "co.n", "nul_x.txt", "com10", "com", "lpt", "comA.txt", "aux-1.wasm", "plugin.json", "printer.png", "x.con"] {
+            assert!(!is_device_name(ok), "{ok:?}");
+            assert!(read(&write(&[(ok, b"x")], false), &WIDE).is_ok(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn a_local_header_that_differs_from_the_directory_is_refused() {
+        // The offsets of the one entry `a.txt` (name 5 bytes), stored, at the start of the file.
+        let z = write(&[("a.txt", b"hello")], false);
+        assert!(read(&z, &WIDE).is_ok());
+        let local = |at: usize, bytes: &[u8]| {
+            let mut bad = z.clone();
+            bad[at..at + bytes.len()].copy_from_slice(bytes);
+            read(&bad, &WIDE)
+        };
+        let refused = Err(Refusal::Local("a.txt".into()));
+        assert_eq!(local(LOCAL_LEN, b"b"), refused, "another name in the local header");
+        assert_eq!(local(LOCAL_LEN, b"A"), refused, "the name in another case");
+        assert_eq!(local(8, &DEFLATE.to_le_bytes()), refused, "another method");
+        assert_eq!(local(6, &(1u16 << 1).to_le_bytes()), refused, "other flags");
+        assert_eq!(local(14, &0u32.to_le_bytes()), refused, "another CRC-32 without a descriptor");
+        assert_eq!(local(18, &4u32.to_le_bytes()), refused, "another compressed size without a descriptor");
+        assert_eq!(local(22, &6u32.to_le_bytes()), refused, "another size without a descriptor");
+        // A local name of another length: the data would be read from elsewhere.
+        assert_eq!(local(26, &4u16.to_le_bytes()), refused);
+        // The descriptor flag in both headers: the local CRC-32 and sizes are zeros, the directory's are used.
+        let z = write_with(&[("a.txt", b"hello")], |_| DEFLATE, DESCRIPTOR, &[]);
+        let mut zeroed = z.clone();
+        zeroed[14..26].copy_from_slice(&[0; 12]);
+        assert_eq!(read(&zeroed, &WIDE).unwrap()[0].data, b"hello");
+        // With the descriptor flag the directory's CRC-32 still has to hold.
+        let mut bad = zeroed.clone();
+        let dir = bad.len() - EOCD_LEN - (CENTRAL_LEN + 5);
+        bad[dir + 16] ^= 1;
+        assert_eq!(read(&bad, &WIDE), Err(Refusal::Crc("a.txt".into())));
+        // Zip64 in the local header only: its extra field, or its size markers (with a descriptor too).
+        let z = write(&[("a.txt", b"hello")], false);
+        let local_only = |extra: &[u8]| {
+            // The local header rebuilt with `extra`, the directory left without it and its offset moved along.
+            let mut out = z[..LOCAL_LEN].to_vec();
+            out[28..30].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(b"a.txt");
+            out.extend_from_slice(extra);
+            out.extend_from_slice(b"hello");
+            let dir_at = out.len() as u32;
+            let tail = &z[LOCAL_LEN + 5 + 5..];
+            out.extend_from_slice(tail);
+            let len = out.len();
+            out[len - 6..len - 2].copy_from_slice(&dir_at.to_le_bytes());
+            out
+        };
+        assert_eq!(read(&local_only(&[0x55, 0x54, 1, 0, 7]), &WIDE).unwrap()[0].data, b"hello", "another extra field in the local header is fine");
+        assert_eq!(read(&local_only(&[1, 0, 16, 0, 5, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]), &WIDE), Err(Refusal::Zip64), "the zip64 extra field in the local header");
+        assert_eq!(read(&local_only(&[0x55, 0x54, 1, 0, 7, 1, 0, 0, 0]), &WIDE), Err(Refusal::Zip64), "after another field");
+        let z = write_with(&[("a.txt", b"hello")], |_| STORED, DESCRIPTOR, &[]);
+        let mut bad = z.clone();
+        bad[18..22].copy_from_slice(&[0xFF; 4]);
+        assert_eq!(read(&bad, &WIDE), Err(Refusal::Zip64), "a local compressed-size marker, with a descriptor");
+        let mut bad = z.clone();
+        bad[22..26].copy_from_slice(&[0xFF; 4]);
+        assert_eq!(read(&bad, &WIDE), Err(Refusal::Zip64), "a local size marker, with a descriptor");
+        let z = write_with(&[("a.txt", b"hello")], |_| DEFLATE, DESCRIPTOR, &[]);
+        // The flag in the directory only: the flags differ.
+        let mut bad = z.clone();
+        bad[6..8].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(read(&bad, &WIDE), Err(Refusal::Local("a.txt".into())));
     }
 
     #[test]
@@ -400,31 +522,33 @@ mod tests {
         assert!(read(&z, &WIDE).is_ok());
     }
 
+    /// `z` (one entry `a.txt`, at the start) with `bytes` written into the same field of both headers: the local
+    /// one at `local`, the directory's at `central`, so the two still agree.
+    fn both(z: &[u8], local: usize, central: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut bad = z.to_vec();
+        let dir = bad.len() - EOCD_LEN - (CENTRAL_LEN + 5);
+        bad[local..local + bytes.len()].copy_from_slice(bytes);
+        bad[dir + central..dir + central + bytes.len()].copy_from_slice(bytes);
+        bad
+    }
+
     #[test]
     fn the_announced_size_and_the_crc_must_hold() {
         let z = write(&[("a.txt", b"hello world")], true);
         let entries = read(&z, &WIDE).unwrap();
         assert_eq!(entries[0].data, b"hello world");
-        // The CRC in the directory changed.
-        let mut bad = z.clone();
-        let dir = bad.len() - EOCD_LEN - (CENTRAL_LEN + 5);
-        bad[dir + 16] ^= 1;
-        assert_eq!(read(&bad, &WIDE), Err(Refusal::Crc("a.txt".into())));
-        // The uncompressed size in the directory is one short.
-        let mut bad = z.clone();
-        let n = u32_at(&bad, dir + 24).unwrap() - 1;
-        bad[dir + 24..dir + 28].copy_from_slice(&n.to_le_bytes());
-        assert_eq!(read(&bad, &WIDE), Err(Refusal::Data("a.txt".into())));
-        // A stored entry whose data is shorter than it says.
+        let dir = z.len() - EOCD_LEN - (CENTRAL_LEN + 5);
+        // The CRC changed in both headers.
+        let crc = u32_at(&z, dir + 16).unwrap() ^ 1;
+        assert_eq!(read(&both(&z, 14, 16, &crc.to_le_bytes()), &WIDE), Err(Refusal::Crc("a.txt".into())));
+        // The uncompressed size one short in both.
+        let n = u32_at(&z, dir + 24).unwrap() - 1;
+        assert_eq!(read(&both(&z, 22, 24, &n.to_le_bytes()), &WIDE), Err(Refusal::Data("a.txt".into())));
+        // A stored entry whose data is shorter than both headers say.
         let z = write(&[("a.txt", b"hello")], false);
-        let mut bad = z.clone();
-        let dir = bad.len() - EOCD_LEN - (CENTRAL_LEN + 5);
-        bad[dir + 24..dir + 28].copy_from_slice(&6u32.to_le_bytes());
-        assert_eq!(read(&bad, &WIDE), Err(Refusal::Data("a.txt".into())));
-        // Deflated bytes that are garbage.
-        let mut bad = z.clone();
-        bad[dir + 10] = DEFLATE as u8;
-        assert_eq!(read(&bad, &WIDE), Err(Refusal::Data("a.txt".into())));
+        assert_eq!(read(&both(&z, 22, 24, &6u32.to_le_bytes()), &WIDE), Err(Refusal::Data("a.txt".into())));
+        // Stored bytes announced as deflated in both: garbage to inflate.
+        assert_eq!(read(&both(&z, 8, 10, &DEFLATE.to_le_bytes()), &WIDE), Err(Refusal::Data("a.txt".into())));
     }
 
     #[test]

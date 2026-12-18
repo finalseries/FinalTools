@@ -1,7 +1,7 @@
 //! The index and the installed plug-ins put together: what the store page lists for a search, what each row's
 //! mark says, and which installed plug-in the index has a newer version of.
 
-use ft_plugin_core::manifest::Plugin;
+use ft_plugin_core::manifest::{Files, Plugin};
 use ft_plugin_core::version::Version;
 
 use crate::index::Entry;
@@ -49,6 +49,29 @@ fn standing(entry: &Entry, installed: &[Plugin]) -> Standing {
 /// The index's plug-ins found by `query`, in the index's order, each with its standing.
 pub fn listings<'a>(index: &'a [Entry], installed: &[Plugin], query: &str) -> Vec<Listing<'a>> {
     index.iter().filter(|e| found(e, query)).map(|e| Listing { entry: e, standing: standing(e, installed) }).collect()
+}
+
+/// What a version asks for beyond what the installed one has: file access it did not have and hosts it did not list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Added {
+    pub files: Files,
+    /// In the entry's order.
+    pub net: Vec<String>,
+}
+
+impl Added {
+    pub fn is_empty(&self) -> bool {
+        !self.files.read && !self.files.write && self.net.is_empty()
+    }
+}
+
+/// The permissions `entry` asks for that the installed plug-in (with `files` and `net`) does not have; an update
+/// that adds any is shown and confirmed before it is installed.
+pub fn added_permissions(files: Files, net: &[String], entry: &Entry) -> Added {
+    Added {
+        files: Files { read: entry.files.read && !files.read, write: entry.files.write && !files.write },
+        net: entry.net.iter().filter(|h| !net.contains(h)).cloned().collect(),
+    }
 }
 
 /// The index entry that is a newer, runnable version of the installed plug-in `p`.
@@ -106,5 +129,29 @@ mod tests {
         let idx = entries(&[("echo", "0.3.0", 2)]);
         assert_eq!(update_for(&inst[0], &idx), None);
         assert_eq!(listings(&idx, &inst, "").remove(0).standing, Standing::Installed(v("0.1.0")));
+    }
+
+    #[test]
+    fn the_permissions_a_new_version_adds_are_what_the_installed_one_lacks() {
+        use ft_plugin_core::manifest::{FileAccess, Permissions};
+        let with = |files: Vec<FileAccess>, net: &[&str]| {
+            let mut e = crate::package::tests::entry_of(&crate::package::tests::manifest()).to_file();
+            e.permissions = Permissions { files, net: net.iter().map(|s| s.to_string()).collect() };
+            index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), crate::RELEASES).unwrap().plugins.remove(0)
+        };
+        let read = Files { read: true, write: false };
+        let hosts = |h: &[&str]| h.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The same: nothing added.
+        let same = added_permissions(read, &hosts(&["a.com"]), &with(vec![FileAccess::Read], &["a.com"]));
+        assert!(same.is_empty(), "{same:?}");
+        // Fewer: nothing added.
+        assert!(added_permissions(Files { read: true, write: true }, &hosts(&["a.com", "b.com"]), &with(vec![FileAccess::Read], &["b.com"])).is_empty());
+        // Writing and a host added, in the entry's order.
+        let added = added_permissions(read, &hosts(&["a.com"]), &with(vec![FileAccess::Read, FileAccess::Write], &["c.com", "a.com", "b.com"]));
+        assert_eq!(added, Added { files: Files { read: false, write: true }, net: hosts(&["c.com", "b.com"]) });
+        assert!(!added.is_empty());
+        // From nothing at all.
+        let added = added_permissions(Files::default(), &[], &with(vec![FileAccess::Read], &[]));
+        assert_eq!(added, Added { files: read, net: vec![] });
     }
 }

@@ -838,7 +838,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
         more::forget();
     }
     if !plugins::is_plugins(id) {
-        plugins::forget();
+        plugins::leave();
     }
     commands::dispose();
     PAGE.with(|p| p.set(id));
@@ -904,7 +904,7 @@ fn hide_now() {
     // The 指令 page lets go of its rows, names and pending work before any later refresh could reach it.
     commands::dispose();
     more::forget();
-    plugins::forget();
+    plugins::leave();
     // Sketch 3.2: the window's going ends a recording, on every path.
     if end_hotkeys_page() {
         log("settings: recording ended (window closed)");
@@ -2164,7 +2164,7 @@ mod tests {
 
     /// The 插件 pages as a test has them: a store that does not connect (so entering 商店 fetches nothing).
     fn plugins_hooks_for_tests() {
-        install_plugins(plugins::PluginsHooks { current: || Some(plugins::PluginsNow { store_allowed: false, ..plugins::tests::now() }), act: |_| unreachable!() });
+        install_plugins(plugins::PluginsHooks { current: || Some(plugins::PluginsNow { store_allowed: false, ..plugins::tests::now() }), act: |_| unreachable!(), leave: || {} });
     }
 
     /// The window as a test has it: shown, with no native window behind it, on `page`.

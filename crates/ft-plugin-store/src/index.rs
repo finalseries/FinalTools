@@ -51,6 +51,18 @@ pub fn is_asset(releases: &str, url: &str) -> bool {
     segment(tag) && segment(file)
 }
 
+/// The hosts a download of the store may be redirected to: GitHub itself and the two hosts its release assets are
+/// served from. Every hop of a redirect is checked against these before it is requested.
+pub const REDIRECT_HOSTS: [&str; 3] = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+/// The most redirects one download follows (GitHub uses one for a release asset).
+pub const MAX_REDIRECTS: u32 = 5;
+
+/// Whether a redirect to `url` may be followed: `https`, no user name or port, and a host that is one of
+/// [`REDIRECT_HOSTS`] exactly; anything else, `http` among it, is refused.
+pub fn may_redirect_to(url: &str) -> bool {
+    manifest::url_host(url).is_some_and(|host| REDIRECT_HOSTS.contains(&host))
+}
+
 /// The file as written.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File {
@@ -96,6 +108,8 @@ pub struct Entry {
     pub keywords: Vec<String>,
     pub files: Files,
     pub net: Vec<String>,
+    /// The permissions as the index wrote them, in its order: the package's `plugin.json` must say exactly this.
+    pub permissions: Permissions,
     pub icon: Option<String>,
     pub url: String,
     pub size: u64,
@@ -110,13 +124,6 @@ impl Entry {
 
     /// The entry as written again.
     pub fn to_file(&self) -> EntryFile {
-        let mut files = Vec::new();
-        if self.files.read {
-            files.push(manifest::FileAccess::Read);
-        }
-        if self.files.write {
-            files.push(manifest::FileAccess::Write);
-        }
         EntryFile {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -125,7 +132,7 @@ impl Entry {
             description: self.description.clone(),
             api: self.api,
             keywords: self.keywords.clone(),
-            permissions: Permissions { files, net: self.net.clone() },
+            permissions: self.permissions.clone(),
             icon: self.icon.clone(),
             package: PackageFile { url: self.url.clone(), size: self.size, sha256: hex::encode(&self.sha256) },
         }
@@ -158,7 +165,7 @@ pub enum EntryRefusal {
     /// Not a release asset of the plug-in repository.
     Url,
     Size,
-    /// Not 32 bytes of hexadecimal.
+    /// Not 64 lower-case hexadecimal digits.
     Hash,
     /// Not a `.png` release asset.
     Icon,
@@ -183,7 +190,7 @@ impl fmt::Display for EntryRefusal {
             EntryRefusal::Repeated => write!(f, "the id is listed twice"),
             EntryRefusal::Url => write!(f, "the package address is not a release asset of the plug-in repository"),
             EntryRefusal::Size => write!(f, "the package size is 0 or over {MAX_PACKAGE} bytes"),
-            EntryRefusal::Hash => write!(f, "the sha256 is not 32 bytes of hexadecimal"),
+            EntryRefusal::Hash => write!(f, "the sha256 is not 64 lower-case hexadecimal digits"),
             EntryRefusal::Icon => write!(f, "the icon is not a .png release asset of the plug-in repository"),
         }
     }
@@ -228,7 +235,7 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
     if e.package.size == 0 || e.package.size > MAX_PACKAGE {
         return Err(EntryRefusal::Size);
     }
-    let sha256: [u8; 32] = hex::decode(&e.package.sha256).and_then(|b| b.try_into().ok()).ok_or(EntryRefusal::Hash)?;
+    let sha256 = sha256_of(&e.package.sha256).ok_or(EntryRefusal::Hash)?;
     if let Some(icon) = &e.icon {
         if !is_asset(releases, icon) || !icon.ends_with(".png") {
             return Err(EntryRefusal::Icon);
@@ -244,6 +251,7 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
         keywords: p.keywords,
         files: p.files,
         net: p.net,
+        permissions: e.permissions.clone(),
         icon: e.icon.clone(),
         url: e.package.url.clone(),
         size: e.package.size,
@@ -272,12 +280,25 @@ pub fn decode(text: &str, releases: &str) -> Result<Index, Refusal> {
     Ok(Index { generated: file.generated, plugins })
 }
 
-/// The signature file's 64 bytes: one base64 line, white space around it allowed, nothing else.
+/// The 32 bytes of a package's `sha256`: exactly 64 lower-case hexadecimal digits, as the store format writes it.
+pub fn sha256_of(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    hex::decode(text).and_then(|b| b.try_into().ok())
+}
+
+/// The signature file's 64 bytes: the base64 and at most one line feed after it; any other white space, a carriage
+/// return among it, is refused.
 pub fn decode_signature(text: &str) -> Option<[u8; 64]> {
     if text.len() > MAX_SIGNATURE {
         return None;
     }
-    base64::decode(text.trim()).and_then(|b| b.try_into().ok())
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    if line.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    base64::decode(line).and_then(|b| b.try_into().ok())
 }
 
 pub fn encode_signature(signature: &[u8; 64]) -> String {
@@ -344,6 +365,35 @@ mod tests {
     }
 
     #[test]
+    fn a_redirect_is_followed_only_to_githubs_hosts_over_https() {
+        for ok in [
+            "https://github.com/finalseries/FinalTools-plugins/releases/download/t/f.zip",
+            "https://objects.githubusercontent.com/github-production-release-asset/1/2?X-Amz-Signature=a&b=c",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sig=x",
+            "https://github.com",
+        ] {
+            assert!(may_redirect_to(ok), "{ok}");
+        }
+        for bad in [
+            "http://objects.githubusercontent.com/x",
+            "http://github.com/x",
+            "https://evil.example/x",
+            "https://githubusercontent.com/x",
+            "https://raw.githubusercontent.com/x",
+            "https://objects.githubusercontent.com.evil.example/x",
+            "https://evil.example/objects.githubusercontent.com",
+            "https://user@github.com/x",
+            "https://github.com:8443/x",
+            "https://GitHub.com/x",
+            "ftp://github.com/x",
+            "/relative",
+            "",
+        ] {
+            assert!(!may_redirect_to(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_good_index_decodes_and_its_entries_write_back_the_same() {
         let f = file(vec![entry("echo", "0.1.0"), EntryFile { icon: Some(format!("{R}/download/unit-v1.2.3/icon.png")), api: 2, ..entry("unit", "1.2.3") }]);
         let text = encode(&f);
@@ -396,6 +446,11 @@ mod tests {
         assert_eq!(with(&|e| e.package.size = MAX_PACKAGE + 1), entry_err(EntryRefusal::Size));
         assert_eq!(with(&|e| e.package.sha256 = "ab".into()), entry_err(EntryRefusal::Hash));
         assert_eq!(with(&|e| e.package.sha256 = "zz".repeat(32)), entry_err(EntryRefusal::Hash));
+        assert_eq!(with(&|e| e.package.sha256 = "AB".repeat(32)), entry_err(EntryRefusal::Hash), "upper case");
+        assert_eq!(with(&|e| e.package.sha256 = format!("{}Ab", "ab".repeat(31))), entry_err(EntryRefusal::Hash), "one upper-case digit");
+        assert_eq!(with(&|e| e.package.sha256 = "ab".repeat(33)), entry_err(EntryRefusal::Hash), "33 bytes");
+        assert_eq!(with(&|e| e.package.sha256 = format!(" {}", "ab".repeat(32))), entry_err(EntryRefusal::Hash));
+        assert_eq!(with(&|e| e.package.sha256 = "0123456789abcdef".repeat(4)), Ok(()));
         assert_eq!(with(&|e| e.icon = Some(format!("{R}/download/t/icon.jpg"))), entry_err(EntryRefusal::Icon));
         assert_eq!(with(&|e| e.icon = Some("https://example.com/icon.png".into())), entry_err(EntryRefusal::Icon));
         assert_eq!(with(&|e| e.api = 0), Ok(()), "another API is listed, not refused");
@@ -414,7 +469,11 @@ mod tests {
         assert!(text.ends_with('\n') && text.len() == 89);
         assert_eq!(decode_signature(&text), Some(sig));
         assert_eq!(decode_signature(text.trim()), Some(sig));
-        assert_eq!(decode_signature(&format!("  {text}  \r\n")), Some(sig));
+        // One line feed at the end and nothing else: no other white space anywhere.
+        let bare = text.trim_end().to_string();
+        for bad in [format!("{bare}\n\n"), format!("{bare}\r\n"), format!(" {bare}"), format!("{bare} "), format!("{bare}\t"), format!("\n{bare}"), format!("{}\n{}", &bare[..40], &bare[40..])] {
+            assert_eq!(decode_signature(&bad), None, "{bad:?}");
+        }
         assert_eq!(decode_signature(&base64::encode(&[1u8; 63])), None);
         assert_eq!(decode_signature(&base64::encode(&[1u8; 65])), None);
         assert_eq!(decode_signature("*".repeat(88).as_str()), None);

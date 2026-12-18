@@ -19,6 +19,7 @@ pub const UPDATE: &str = "更新";
 pub const REMOVE: &str = "移除…";
 pub const CONFIRM_REMOVE: &str = "移除";
 pub const CANCEL: &str = "取消";
+pub const CONFIRM_UPDATE: &str = "确认更新";
 pub const ENABLE: &str = "启用";
 pub const DISABLE: &str = "停用";
 pub const KEYWORDS: &str = "触发关键字（用空格分隔）";
@@ -39,6 +40,7 @@ pub const UNVERIFIABLE: &str = "插件列表无法验证，已忽略。";
 pub const NO_KEY: &str = "此版本没有内置验证密钥，无法使用插件商店。";
 pub const DEV_BUILD: &str = "开发版本不连接插件商店。";
 pub const BUSY: &str = "请等待当前操作完成。";
+pub const LIST_CHANGED: &str = "插件列表已变化，请重新查看后再安装。";
 pub const NEEDS_NEWER: &str = "需要更新 FinalTools 才能安装此插件。";
 pub const HASH_FAILED: &str = "下载的插件包校验失败，已删除。";
 pub const DOWNLOAD_FAILED: &str = "下载插件包失败。";
@@ -120,8 +122,26 @@ pub fn keywords_line(keywords: &[String]) -> String {
     format!("触发关键字：{}", keywords.join("、"))
 }
 
-/// What the plug-in may reach, as the person reads it before installing.
-pub fn permissions_line(files: Files, net: &[String]) -> String {
+/// A refresh failed with a list in hand: the list stays on the page, under this line.
+pub fn refresh_failed(why: &str) -> String {
+    format!("刷新失败：{why}下面是上次获取的列表。")
+}
+
+/// The permissions of the version an update brings, as the installed page shows them before 更新.
+pub fn new_version_permissions(v: &Version, files: Files, net: &[String]) -> String {
+    format!("新版本 {v} 的{}", permissions_line(files, net))
+}
+
+/// What a new version asks for beyond the installed one; shown, and confirmed, before the update.
+pub fn added_permissions_line(files: Files, net: &[String]) -> String {
+    format!("新版本新增的权限：{}", permission_parts(files, net).join("；"))
+}
+
+pub fn confirm_update(name: &str, v: &Version) -> String {
+    format!("「{name}」{v} 要求比当前版本更多的权限，确定更新？")
+}
+
+fn permission_parts(files: Files, net: &[String]) -> Vec<String> {
     let mut parts = Vec::new();
     if files.read {
         parts.push("读取你交给它的文件".to_string());
@@ -132,6 +152,12 @@ pub fn permissions_line(files: Files, net: &[String]) -> String {
     if !net.is_empty() {
         parts.push(format!("连接 {}", net.join("、")));
     }
+    parts
+}
+
+/// What the plug-in may reach, as the person reads it before installing.
+pub fn permissions_line(files: Files, net: &[String]) -> String {
+    let parts = permission_parts(files, net);
     if parts.is_empty() {
         NO_PERMISSIONS.to_string()
     } else {
@@ -154,15 +180,20 @@ mod tests {
         assert_eq!(permissions_line(Files { read: true, write: false }, &[]), "权限：读取你交给它的文件");
         assert_eq!(permissions_line(Files { read: true, write: true }, &["api.tinify.com".into()]), "权限：读取你交给它的文件；在你同意的位置写出文件；连接 api.tinify.com");
         assert_eq!(permissions_line(Files::default(), &["a.com".into(), "b.org".into()]), "权限：连接 a.com、b.org");
+        let v = Version { major: 0, minor: 2, patch: 0 };
+        assert_eq!(new_version_permissions(&v, Files { read: true, write: false }, &[]), "新版本 0.2.0 的权限：读取你交给它的文件");
+        assert_eq!(new_version_permissions(&v, Files::default(), &[]), "新版本 0.2.0 的权限：无（不读取文件，不联网）");
+        assert_eq!(added_permissions_line(Files { read: false, write: true }, &["c.com".into()]), "新版本新增的权限：在你同意的位置写出文件；连接 c.com");
+        assert_eq!(refresh_failed(UNREACHABLE), "刷新失败：无法连接到 GitHub，未能获取插件列表。下面是上次获取的列表。");
     }
 
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, SANDBOX, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, PICK_ONE, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, NO_PERMISSIONS] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, CONFIRM_UPDATE, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, SANDBOX, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, PICK_ONE, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, NO_PERMISSIONS] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        for t in [http(429), fetched(0), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), version_line(&v), version_update_line(&v, &v), version_installed_newer(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x")] {
+        for t in [http(429), fetched(0), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), confirm_update("E", &v), refresh_failed("x"), new_version_permissions(&v, Files::default(), &[]), added_permissions_line(Files::default(), &["a.com".into()]), version_line(&v), version_update_line(&v, &v), version_installed_newer(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x")] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         assert_eq!(keywords_line(&["a".into(), "b".into()]), "触发关键字：a、b");
