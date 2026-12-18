@@ -16,7 +16,8 @@ supersedes them.
 | Screens | `ft-ui` | New: everything the person sees of the three windows |
 
 `ft-ui` depends on `gpui 0.3.0` and `gpui_platform_windows 0.3.0` (feature `d3d11`), both Apache-2.0 from
-crates.io. The `gpui_platform` selector and `gpui-component` are not used: they bring crates whose licences
+crates.io, and on `unicode-segmentation` (already in GPUI's tree, for the history row's cut at grapheme
+clusters). The `gpui_platform` selector and `gpui-component` are not used: they bring crates whose licences
 `deny.toml` does not allow, so the components are the crate's own.
 
 | Module of `ft-ui` | What |
@@ -134,20 +135,26 @@ Three items of section 6 as it first stood, done in one pull request:
 
 - **Undo and redo in `text_field`.** Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z redo, as in an ordinary one-line edit:
   a run of typing is one step, so is a run of Backspace or of Delete while each goes on where the last ended; a
-  paste, a cut and the deletion of a selection are a step each; the input method's composition is no step while it
-  lasts (its keys are the input method's) and one step once committed, from the text before the composition began.
-  Each step keeps the field before and after it, so redo puts the caret where the step left it. The steps go when
-  the host puts a text in the field (`set_text`): a summon, Esc clearing the box, a committed value shown again.
-  At most 200 steps are kept. Every field of the three windows has it.
+  paste, a cut and the deletion of a selection are a step each; a run ends when the caret moved or a selection is
+  replaced; the input method's composition is no step while it lasts (its keys are the input method's) and one
+  step once committed, from the text before the composition began; a composition cancelled either way (an empty
+  marked text, or the Windows platform's empty commit) and any other edit that changes nothing is no step and
+  leaves the redo as it was. Each step keeps the field before and after it, so redo puts the caret where the step
+  left it. The steps go when the host puts a text in the field (`set_text`): a summon, Esc clearing the box, a
+  committed value shown again. At most 200 steps are kept. Every field of the three windows has it.
 - **REQ-270 at the row's width.** The core's `text_row` already moves the summary to a fragment when the first mark
   lies outside the 96-unit summary; the row is narrower than that, so a match inside the summary could still fall
   behind the row's closing ellipsis. `history_window::fitted_for` measures the one-line text as the row draws it
-  (bold marks included) with the window's text system and, when the first matched run would be cut, starts the row
-  at an ellipsis a third of the row's width before the match (`fragment_start`, pure, with its own tests); a match
-  in view, a text that fits, or a match at the very start leave the row as it is. The host's `Marked` is unchanged;
-  the fitting is the window's.
+  (bold marks included) with the window's text system, by grapheme cluster, and cuts it itself: when the first
+  matched run would be cut, the row starts at an ellipsis a third of the row's width before the match
+  (`fragment_start`), and it ends where the closing ellipsis still fits (`fragment_end`), never inside a cluster
+  (`cut`; all three pure, with their own tests). A row with a match is drawn whole, without GPUI's truncation,
+  which trims punctuation before its ellipsis and could take a matched `!` with it; a row with no match keeps
+  GPUI's truncation. A text that fits, or a match at the very start, keep the row's start. The host's `Marked`
+  is unchanged; the fitting is the window's.
 - **外观's custom colour field has a length.** `Item::Field` carries `limit`, the field's length in UTF-16 units;
   the colour field's is 7 (`#RRGGBB`, the form REQ-413 names). An insertion that would take the text past it (a
-  typed character, a paste, a committed composition) is refused whole, not cut to fit, and told as `Event::Cut`,
-  which marks the typed edit as the old control's `EN_MAXTEXT` did: the commit then refuses it (S6). Deletions and
+  typed character, a paste, a committed composition, a composition the input method leaves as it stands) is
+  refused whole, not cut to fit (the field goes back to before a composition), and told as `Event::Cut`, which
+  marks the typed edit as the old control's `EN_MAXTEXT` did: the commit then refuses it (S6). Deletions and
   replacements that do not grow the text always go through.

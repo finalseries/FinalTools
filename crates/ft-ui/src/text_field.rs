@@ -73,7 +73,8 @@ pub struct TextField {
     undo: Vec<Record>,
     /// The steps undone, most recently undone last.
     redo: Vec<Record>,
-    /// The last step's kind and the caret after it: a step of the same kind that starts there joins it.
+    /// The last step's kind and the caret it left: a step of the same kind made there, with the caret still
+    /// there and nothing selected, joins it.
     last_step: Option<(Step, usize)>,
     /// The most UTF-16 units the text may hold; an insertion past it is refused whole.
     limit: Option<usize>,
@@ -206,37 +207,39 @@ impl TextField {
         }
     }
 
-    /// Before a change of `range` as step `step`: the field as it is begins one more step of the history, unless
-    /// the step goes on where the last one of its kind ended (a run of typing, of Backspace or of Delete), when
-    /// the two are one. A committed composition is one step from before the composition began. The step's end is
-    /// written by [`TextField::end_step`] once the change is made.
-    fn begin_step(&mut self, step: Step, range: &Range<usize>) {
-        let before = self.before_composition.take().filter(|_| self.marked.is_some());
-        let joins = match (step, self.last_step) {
-            (Step::Typing, Some((Step::Typing, end))) | (Step::Deleting, Some((Step::Deleting, end))) => range.start == end,
-            (Step::Backspacing, Some((Step::Backspacing, end))) => range.end == end,
-            _ => false,
-        };
-        if !joins || before.is_some() {
-            self.push_step(before.unwrap_or_else(|| self.snapshot()));
+    /// Whether a change of `range` as step `step`, made now, goes on where the last step of its kind ended: the
+    /// caret is still where that step left it, nothing is selected, and the change is at the caret (a run of
+    /// typing, of Backspace or of Delete). A selection being replaced, or a caret that moved, ends the run.
+    fn joins_last(&self, step: Step, range: &Range<usize>) -> bool {
+        let Some((last, end)) = self.last_step else { return false };
+        if last != step || self.selection != (end..end) {
+            return false;
+        }
+        match step {
+            Step::Typing | Step::Deleting => range.start == end,
+            Step::Backspacing => range.end == end,
+            Step::Other => false,
         }
     }
 
-    /// A step that begins from `before` and, for now, ends here. Any step undone can no longer be redone.
-    fn push_step(&mut self, before: Snapshot) {
-        self.undo.push(Record { before, after: self.snapshot() });
-        if self.undo.len() > UNDO_STEPS {
-            self.undo.remove(0);
+    /// A change is made: `before` is the field before it. Nothing changed (a cancelled composition, an empty
+    /// paste): no step, and what was undone can still be redone. Else one more step of kind `step`, or the last
+    /// step grown when `joins`; a step undone before it can no longer be redone.
+    fn record_step(&mut self, before: Snapshot, step: Step, joins: bool) {
+        if before.text == self.text {
+            return;
+        }
+        let after = self.snapshot();
+        match self.undo.last_mut() {
+            Some(last) if joins => last.after = after,
+            _ => {
+                self.undo.push(Record { before, after });
+                if self.undo.len() > UNDO_STEPS {
+                    self.undo.remove(0);
+                }
+            }
         }
         self.redo.clear();
-    }
-
-    /// The change of the step begun is made: the step ends here, and a next step of kind `step` may join it.
-    fn end_step(&mut self, step: Step) {
-        let after = self.snapshot();
-        if let Some(last) = self.undo.last_mut() {
-            last.after = after;
-        }
         self.last_step = Some((step, self.caret()));
     }
 
@@ -326,15 +329,18 @@ impl TextField {
             self.refuse(cx);
             return;
         }
-        // The input method committing its composition is one step of its own, whatever it commits.
-        let step = if self.marked.is_some() { Step::Other } else { step };
-        self.begin_step(step, &range);
+        // The input method committing its composition is one step of its own, whatever it commits, counted from
+        // before the composition began; an empty commit is its cancel (the Windows platform's way), and no step.
+        let composing = self.marked.is_some();
+        let step = if composing { Step::Other } else { step };
+        let before = if composing { self.before_composition.take() } else { None }.unwrap_or_else(|| self.snapshot());
+        let joins = !composing && self.joins_last(step, &range);
         self.text.replace_range(range.clone(), new);
         let at = range.start + new.len();
         self.selection = at..at;
         self.reversed = false;
         self.marked = None;
-        self.end_step(step);
+        self.record_step(before, step, joins);
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
     }
@@ -511,26 +517,22 @@ impl EntityInputHandler for TextField {
         self.marked.as_ref().map(|r| self.range16(r))
     }
 
-    /// The input method leaves its text as it stands: the composition is over, and one step when it changed anything.
+    /// The input method leaves its text as it stands: the composition is over, and one step when it changed
+    /// anything. Text past the field's length is refused whole, as a committed composition with no room is: the
+    /// field goes back to before the composition.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_some() {
-            let range = self.marked.clone().unwrap_or_default();
-            if self.limit.is_some_and(|limit| Self::units(&self.text) > limit) {
-                // What the composition left takes the text past the field's length: it goes, as a refused insertion.
-                self.text.replace_range(range.clone(), "");
-                self.selection = range.start..range.start;
-                self.reversed = false;
-                cx.emit(TextFieldEvent::Changed);
-                cx.emit(TextFieldEvent::Refused);
-            }
-            self.marked = None;
-            let composed = self.before_composition.take().filter(|b| b.text != self.text);
-            if let Some(before) = composed {
-                self.push_step(before);
-                self.last_step = Some((Step::Other, self.caret()));
-            }
-            cx.notify();
+        if self.marked.is_none() {
+            return;
         }
+        if self.limit.is_some_and(|limit| Self::units(&self.text) > limit) {
+            self.refuse(cx);
+            return;
+        }
+        self.marked = None;
+        if let Some(before) = self.before_composition.take() {
+            self.record_step(before, Step::Other, false);
+        }
+        cx.notify();
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
@@ -563,7 +565,7 @@ impl EntityInputHandler for TextField {
         self.marked = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         // The composition was cancelled: the text is as before it, and no step; when it is not (a selection the
         // composition replaced is gone), the change is a step.
-        let cancelled = if self.marked.is_none() { self.before_composition.take().filter(|b| b.text != self.text) } else { None };
+        let cancelled = if self.marked.is_none() { self.before_composition.take() } else { None };
         self.selection = match new_selected16 {
             // The selection the input method names is counted from the start of its own text.
             Some(sel) => {
@@ -575,8 +577,7 @@ impl EntityInputHandler for TextField {
         };
         self.reversed = false;
         if let Some(before) = cancelled {
-            self.push_step(before);
-            self.last_step = None;
+            self.record_step(before, Step::Other, false);
         }
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
@@ -888,6 +889,100 @@ mod tests {
         cx.simulate_keystrokes(window, "ctrl-y");
         assert_eq!(text(cx, &field), "abcd", "a new edit clears the redo");
         assert!(!field.read_with(cx, |f, _| f.can_redo()));
+    }
+
+    /// Review round, item 1: typing over a selection does not join the typing run before it, even when the
+    /// selection starts where that run ended: Ctrl+Z puts the selection back as it was, not the whole run.
+    #[gpui::test]
+    fn typing_over_a_selection_is_a_step_of_its_own(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        cx.simulate_input(window, "abc");
+        cx.simulate_keystrokes(window, "home");
+        cx.simulate_input(window, "x");
+        cx.simulate_keystrokes(window, "shift-right");
+        cx.simulate_input(window, "y");
+        assert_eq!(text(cx, &field), "xybc");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "xabc", "only the replacement of the selection is undone");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 1..2, "and the selection is back");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "abc");
+        cx.simulate_keystrokes(window, "ctrl-y ctrl-y");
+        assert_eq!(text(cx, &field), "xybc");
+        // The caret moved away and back between two typed characters: still one run, the field is as it was.
+        cx.simulate_keystrokes(window, "end");
+        cx.simulate_input(window, "d");
+        cx.simulate_keystrokes(window, "left right");
+        cx.simulate_input(window, "e");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "xybc");
+    }
+
+    /// Review round, item 2: a composition cancelled the Windows platform's way, an empty text committed over the
+    /// marked text, changes nothing: no step is recorded and what was undone can still be redone. So for an empty
+    /// paste.
+    #[gpui::test]
+    fn an_edit_that_changes_nothing_is_no_step_and_keeps_the_redo(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        cx.simulate_input(window, "abc");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "");
+        assert!(field.read_with(cx, |f, _| f.can_redo()));
+        compose(cx, window, &field, "n", false);
+        compose(cx, window, &field, "", true);
+        assert_eq!(text(cx, &field), "");
+        assert!(!field.read_with(cx, |f, _| f.composing()));
+        assert!(!field.read_with(cx, |f, _| f.can_undo()), "the cancelled composition was no step");
+        cx.simulate_keystrokes(window, "ctrl-y");
+        assert_eq!(text(cx, &field), "abc", "the redo survived the cancelled composition");
+        // The other cancel: the input method marks an empty text.
+        cx.simulate_keystrokes(window, "ctrl-z");
+        compose(cx, window, &field, "n", false);
+        compose(cx, window, &field, "", false);
+        assert!(!field.read_with(cx, |f, _| f.can_undo()));
+        cx.simulate_keystrokes(window, "ctrl-y");
+        assert_eq!(text(cx, &field), "abc");
+        // An empty paste.
+        cx.simulate_keystrokes(window, "ctrl-z");
+        field.update(cx, |f, cx| f.paste_text("", cx));
+        cx.simulate_keystrokes(window, "ctrl-y");
+        assert_eq!(text(cx, &field), "abc");
+        // A composition that commits over a selection it replaced is a step, from before the composition.
+        cx.simulate_keystrokes(window, "shift-left");
+        compose(cx, window, &field, "n", false);
+        compose(cx, window, &field, "你", true);
+        assert_eq!(text(cx, &field), "ab你");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "abc");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 2..3);
+    }
+
+    /// Review round, the suggestion: a full field, one character selected, a two-character composition over it
+    /// that the input method then leaves as it stands (`unmark_text`): refused whole, the selected character is
+    /// back, no step is recorded.
+    #[gpui::test]
+    fn a_composition_left_past_the_length_is_refused_whole(cx: &mut TestAppContext) {
+        let (field, window, events) = field(cx, Some(7));
+        cx.simulate_input(window, "#123456");
+        cx.simulate_keystrokes(window, "shift-left");
+        compose(cx, window, &field, "你好", false);
+        assert_eq!(text(cx, &field), "#12345你好");
+        events.borrow_mut().clear();
+        cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| f.unmark_text(window, cx))).expect("the window is there");
+        assert_eq!(text(cx, &field), "#123456", "the selected character is back");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 6..7);
+        assert!(events.borrow().contains(&TextFieldEvent::Refused));
+        assert!(!field.read_with(cx, |f, _| f.composing()));
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "", "the refused composition was no step: the typing run is what is undone");
+        // Within the length, the text the input method leaves is one step, from before the composition.
+        cx.simulate_keystrokes(window, "ctrl-y shift-left");
+        compose(cx, window, &field, "n", false);
+        cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| f.unmark_text(window, cx))).expect("the window is there");
+        assert_eq!(text(cx, &field), "#12345n");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(text(cx, &field), "#123456");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 6..7);
     }
 
     /// A paste, a cut, the deletion of a selection and a run of Backspace are a step each.

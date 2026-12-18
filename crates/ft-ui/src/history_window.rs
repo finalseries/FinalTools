@@ -8,6 +8,7 @@
 //! hands over.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use gpui::{
     WindowKind, WindowOptions,
 };
 use image::{Frame, RgbaImage};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub use crate::input_window::Marked;
 use crate::picture::Picture;
@@ -381,30 +383,32 @@ const ELLIPSIS: &str = "…";
 /// the match then stands in the first third, with what leads up to it before it.
 const LEAD_SHARE: f32 = 1.0 / 3.0;
 
-/// Where each character of `text` (a one-line text) begins, and where the last ends, in logical units when the
-/// row draws it: `marks` are drawn bold, as the row draws them.
-fn boundaries(window: &Window, text: &str, marks: &[u32]) -> Vec<f32> {
-    let (plain, bold) = (gpui::font(UI_FONT), gpui::Font { weight: FontWeight::BOLD, ..gpui::font(UI_FONT) });
+/// Where each grapheme cluster of `text` (a one-line text) begins, and where the last ends, in logical units when
+/// the row draws it: the clusters `bold` says are drawn bold, as the row draws its marks.
+fn boundaries(window: &Window, text: &str, graphemes: &[Range<usize>], bold: &[bool]) -> Vec<f32> {
+    let (plain, heavy) = (gpui::font(UI_FONT), gpui::Font { weight: FontWeight::BOLD, ..gpui::font(UI_FONT) });
     let run = |len: usize, font: &gpui::Font| TextRun { len, font: font.clone(), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
-    let mut runs = Vec::new();
-    let mut at = 0;
-    for range in mark_ranges(text, marks) {
-        if range.start > at {
-            runs.push(run(range.start - at, &plain));
+    let mut runs: Vec<TextRun> = Vec::new();
+    for (g, &is_bold) in graphemes.iter().zip(bold) {
+        let font = if is_bold { &heavy } else { &plain };
+        match runs.last_mut() {
+            Some(last) if last.font == *font => last.len += g.len(),
+            _ => runs.push(run(g.len(), font)),
         }
-        runs.push(run(range.end - range.start, &bold));
-        at = range.end;
-    }
-    if text.len() > at {
-        runs.push(run(text.len() - at, &plain));
     }
     let line = window.text_system().shape_line(SharedString::from(text.to_string()), px(NAME_FONT), &runs, None);
-    text.char_indices().map(|(i, _)| i).chain([text.len()]).map(|i| f32::from(line.x_for_index(i))).collect()
+    graphemes.iter().map(|g| g.start).chain([text.len()]).map(|i| f32::from(line.x_for_index(i))).collect()
 }
 
-/// REQ-270: the character a row of `width` units starts showing from, so that the first matched character is seen
-/// and not lost behind the row's closing ellipsis. `x` are the character boundaries ([`boundaries`]), `first` the
-/// first marked character and `run_end` one past the last of the marked run it begins, `ellipsis` the width of
+/// The width of the ellipsis mark, as the row draws it.
+fn ellipsis_width(window: &Window) -> f32 {
+    let whole = 0..ELLIPSIS.len();
+    boundaries(window, ELLIPSIS, std::slice::from_ref(&whole), &[false]).last().copied().unwrap_or(0.0)
+}
+
+/// REQ-270: the grapheme cluster a row of `width` units starts showing from, so that the first matched cluster is
+/// seen and not lost behind the row's closing ellipsis. `x` are the cluster boundaries ([`boundaries`]), `first`
+/// the first marked cluster and `run_end` one past the last of the marked run it begins, `ellipsis` the width of
 /// the mark that stands for what is cut. 0 leaves the row as it is: the text fits, or the match is in view already,
 /// or it begins the text.
 fn fragment_start(x: &[f32], first: usize, run_end: usize, width: f32, ellipsis: f32) -> usize {
@@ -423,29 +427,64 @@ fn fragment_start(x: &[f32], first: usize, run_end: usize, width: f32, ellipsis:
     start
 }
 
-/// `m` shown from its character `start`, an ellipsis mark in place of what is cut; marks before `start` go.
-fn fitted(m: &Marked, start: usize) -> Marked {
-    if start == 0 {
-        return m.clone();
+/// REQ-270: one past the last cluster a row of `width` units shows when it starts at cluster `start`: the rest
+/// of the text when it fits (an opening ellipsis counted when `start` is not 0), else as many clusters as leave
+/// room for the closing ellipsis, and never fewer than through the first marked cluster `first`.
+fn fragment_end(x: &[f32], start: usize, first: usize, width: f32, ellipsis: f32) -> usize {
+    let n = x.len().saturating_sub(1);
+    let lead = if start > 0 { ellipsis } else { 0.0 };
+    if n <= start || x[n] - x[start] + lead <= width {
+        return n;
     }
-    let text: String = ELLIPSIS.chars().chain(m.text.chars().skip(start)).collect();
-    let marks = m.marks.iter().filter_map(|&i| (i as usize).checked_sub(start).map(|i| i as u32 + 1)).collect();
-    Marked { text, marks }
+    let mut end = n - 1;
+    while end > start + 1 && x[end] - x[start] + lead + ellipsis > width {
+        end -= 1;
+    }
+    end.max(first + 1).min(n)
 }
 
-/// A row's text as a row `width` units wide shows it (REQ-260, REQ-270): as it is when it fits or has no match in
-/// it, else moved to its first match when that would otherwise be lost behind the closing ellipsis.
-fn fitted_for(window: &Window, m: &Marked, width: f32) -> Marked {
-    let Some(&first) = m.marks.iter().min() else { return m.clone() };
-    let text = one_line(&m.text);
-    let first = first as usize;
-    let mut run_end = first + 1;
-    while m.marks.contains(&(run_end as u32)) {
-        run_end += 1;
+/// A row's text as the row draws it (REQ-260, REQ-270): the one-line text cut to `width` units at grapheme
+/// cluster boundaries, an ellipsis mark at either end that is cut, the marks moved with the text, the first match
+/// in view. `None` for a row with no match: it is drawn as it is and closed by GPUI's own truncation. The cut is
+/// the window's own, so what is measured here is what is drawn: GPUI's truncation would trim punctuation before
+/// its ellipsis and could take a matched character with it.
+fn fitted_for(window: &Window, m: &Marked, width: f32) -> Option<Marked> {
+    if m.marks.is_empty() {
+        return None;
     }
-    let x = boundaries(window, &text, &m.marks);
-    let ellipsis = boundaries(window, ELLIPSIS, &[]).last().copied().unwrap_or(0.0);
-    fitted(m, fragment_start(&x, first, run_end, width, ellipsis))
+    let text = one_line(&m.text);
+    let byte_of_char: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let marked_bytes: HashSet<usize> = m.marks.iter().filter_map(|&i| byte_of_char.get(i as usize).copied()).collect();
+    let graphemes: Vec<Range<usize>> = text.grapheme_indices(true).map(|(i, g)| i..i + g.len()).collect();
+    let bold: Vec<bool> = graphemes.iter().map(|g| text[g.clone()].char_indices().any(|(i, _)| marked_bytes.contains(&(g.start + i)))).collect();
+    let first = bold.iter().position(|&b| b)?;
+    let run_end = (first..bold.len()).take_while(|&i| bold[i]).last().map_or(first + 1, |i| i + 1);
+    let x = boundaries(window, &text, &graphemes, &bold);
+    let ellipsis = ellipsis_width(window);
+    let start = fragment_start(&x, first, run_end, width, ellipsis);
+    let end = fragment_end(&x, start, first, width, ellipsis);
+    Some(cut(&text, &graphemes, &marked_bytes, start, end))
+}
+
+/// Clusters `start..end` of `text` as one [`Marked`]: an ellipsis mark where the text goes on before or after
+/// them, the marks (`marked_bytes`, byte offsets of marked characters) as character indices of the result.
+fn cut(text: &str, graphemes: &[Range<usize>], marked_bytes: &HashSet<usize>, start: usize, end: usize) -> Marked {
+    let n = graphemes.len();
+    let (start, end) = (start.min(n), end.clamp(start.min(n), n));
+    let from = graphemes.get(start).map_or(text.len(), |g| g.start);
+    let to = if end > start { graphemes[end - 1].end } else { from };
+    let shown = &text[from..to];
+    let lead = usize::from(start > 0);
+    let mut out = String::with_capacity(shown.len() + 6);
+    if start > 0 {
+        out.push_str(ELLIPSIS);
+    }
+    out.push_str(shown);
+    if end < n {
+        out.push_str(ELLIPSIS);
+    }
+    let marks = shown.char_indices().enumerate().filter(|(_, (i, _))| marked_bytes.contains(&(from + i))).map(|(k, _)| (k + lead) as u32).collect();
+    Marked { text: out, marks }
 }
 
 /// One paragraph of the preview's text as it is drawn: its tabs as spaces, so indentation stays (REQ-263).
@@ -497,7 +536,11 @@ fn row(r: &Row, t: &Theme, window: &Window, text_width: f32) -> AnyElement {
                 .min_w_0()
                 .h_full()
                 .overflow_hidden()
-                .child(div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).truncate().child(marked_text(&fitted_for(window, &r.text, text_width), mark)))
+                .child(match fitted_for(window, &r.text, text_width) {
+                    // The window's own cut: drawn whole, nothing for GPUI to truncate.
+                    Some(shown) => div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).whitespace_nowrap().overflow_hidden().child(marked_text(&shown, mark)),
+                    None => div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).truncate().child(marked_text(&r.text, mark)),
+                })
                 .child(small().child(SharedString::from(detail))),
         )
         .into_any_element()
@@ -892,28 +935,38 @@ mod tests {
         assert_eq!(one_line("a\r\nb\tc\u{2028}d"), "a  b c d");
     }
 
-    /// REQ-270 on a row of 100 units whose characters are 10 wide and whose ellipsis is 10: a match that would be
+    /// REQ-270 on a row of 100 units whose clusters are 10 wide and whose ellipsis is 10: a match that would be
     /// cut moves the row to it, with up to a third of the row leading up to it; a match in view, a text that fits,
-    /// or a match at the very start leave the row as it is; a long matched run gives up its lead.
+    /// or a match at the very start leave the row as it is; a long matched run gives up its lead. The end of the
+    /// row leaves room for the closing ellipsis unless the rest fits.
     #[test]
     fn req_270_a_far_match_moves_the_row_to_itself() {
         let x: Vec<f32> = (0..=30).map(|i| i as f32 * 10.0).collect();
-        // 30 characters, 300 wide; the match is characters 20 to 22.
-        assert_eq!(fragment_start(&x, 20, 23, 100.0, 10.0), 18, "18 characters cut: the ellipsis and two characters lead");
+        // 30 clusters, 300 wide; the match is clusters 20 to 22.
+        assert_eq!(fragment_start(&x, 20, 23, 100.0, 10.0), 18, "18 clusters cut: the ellipsis and two clusters lead");
         assert_eq!(fragment_start(&x, 8, 9, 100.0, 10.0), 0, "the match ends at 90, before the closing ellipsis");
         assert_eq!(fragment_start(&x, 9, 10, 100.0, 10.0), 7, "the match would end under the closing ellipsis");
         assert_eq!(fragment_start(&x, 0, 3, 100.0, 10.0), 0, "a match at the start cannot be brought nearer");
         assert_eq!(fragment_start(&x[..=8], 5, 6, 100.0, 10.0), 0, "the whole text fits");
         assert_eq!(fragment_start(&x, 20, 31, 100.0, 10.0), 20, "a run to the end: no lead, the run itself is cut");
-        assert_eq!(fragment_start(&x, 29, 30, 100.0, 10.0), 27, "the last character");
+        assert_eq!(fragment_start(&x, 29, 30, 100.0, 10.0), 27, "the last cluster");
         assert_eq!(fragment_start(&[0.0], 0, 1, 100.0, 10.0), 0, "no text");
-        let m = Marked { text: "abcdefghijklmnopqrstuvwxyz0123".into(), marks: vec![20, 21, 22, 3] };
-        assert_eq!(fitted(&m, 18), Marked { text: "…stuvwxyz0123".into(), marks: vec![3, 4, 5] }, "a mark before the cut goes; the rest move with the text");
-        assert_eq!(fitted(&m, 0), m);
+        assert_eq!(fragment_end(&x, 18, 20, 100.0, 10.0), 26, "from 18: the ellipsis, clusters 18 to 25, the ellipsis");
+        assert_eq!(fragment_end(&x, 0, 5, 100.0, 10.0), 9, "from the start: nine clusters and the ellipsis");
+        assert_eq!(fragment_end(&x, 22, 25, 100.0, 10.0), 30, "the rest fits: 80 and the opening ellipsis");
+        assert_eq!(fragment_end(&x[..=8], 0, 5, 100.0, 10.0), 8, "the whole text fits");
+        assert_eq!(fragment_end(&x, 20, 29, 100.0, 10.0), 30, "never before the first marked cluster");
+        let text = "abcdefghijklmnopqrstuvwxyz0123";
+        let graphemes: Vec<Range<usize>> = text.grapheme_indices(true).map(|(i, g)| i..i + g.len()).collect();
+        let marked: HashSet<usize> = [3usize, 20, 21, 22].into_iter().collect();
+        assert_eq!(cut(text, &graphemes, &marked, 18, 26), Marked { text: "…stuvwxyz…".into(), marks: vec![3, 4, 5] }, "a mark before the cut goes; the rest move");
+        assert_eq!(cut(text, &graphemes, &marked, 0, 30), Marked { text: text.into(), marks: vec![3, 20, 21, 22] });
+        assert_eq!(cut(text, &graphemes, &marked, 22, 30), Marked { text: "…wxyz0123".into(), marks: vec![1] });
     }
 
     /// REQ-270 with the window's own measuring: a row whose match lies far into a long text is moved so that the
-    /// match is inside the row's width, the opening ellipsis before it; a match near the start is left alone.
+    /// match is inside the row, the opening ellipsis before it; the text is cut by the window itself, so what is
+    /// measured is what is drawn; a match near the start keeps the row's start.
     #[gpui::test]
     fn req_270_the_row_drawn_shows_its_far_match(cx: &mut gpui::TestAppContext) {
         let (_host, window) = opened(&[7], cx);
@@ -921,20 +974,71 @@ mod tests {
         let width = LIST_DIP as f32 - ROW_TEXT_LEFT - MARGIN;
         let text: String = (0..120).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
         let far = Marked { text: text.clone(), marks: vec![90, 91, 92] };
-        let (shown, x) = cx.update(|window, _| {
-            let shown = fitted_for(window, &far, width);
-            let x = boundaries(window, &shown.text, &shown.marks);
-            (shown, x)
+        let (shown, drawn) = cx.update(|window, _| {
+            let shown = fitted_for(window, &far, width).expect("a marked row is fitted");
+            let drawn = width_of(window, &shown);
+            (shown, drawn)
         });
-        assert!(shown.text.starts_with(ELLIPSIS), "{}", shown.text);
+        assert!(shown.text.starts_with(ELLIPSIS) && shown.text.ends_with(ELLIPSIS), "{}", shown.text);
+        assert!(drawn <= width, "what is drawn fits the row: {drawn} of {width}");
         assert_eq!(shown.marks.len(), 3);
         let first = shown.marks[0] as usize;
         assert_eq!(shown.text.chars().nth(first), text.chars().nth(90), "the mark is on the same character");
-        assert!(x[first] < width * LEAD_SHARE, "the match stands in the first third: {} of {width}", x[first]);
-        assert!(x[first + 3] < width, "the whole run is in view: {} of {width}", x[first + 3]);
+        let lead = cx.update(|window, _| width_of(window, &Marked { text: shown.text.chars().take(first).collect(), marks: vec![] }));
+        assert!(lead < width * LEAD_SHARE, "the match stands in the first third: {lead} of {width}");
 
         let near = Marked { text, marks: vec![2, 3] };
-        assert_eq!(cx.update(|window, _| fitted_for(window, &near, width)), near, "a match in view is left where it is");
+        let shown = cx.update(|window, _| fitted_for(window, &near, width)).expect("a marked row is fitted");
+        assert!(!shown.text.starts_with(ELLIPSIS) && shown.text.ends_with(ELLIPSIS) && shown.marks == vec![2, 3], "{shown:?}");
+        assert_eq!(cx.update(|window, _| fitted_for(window, &Marked::plain("x"), width)), None, "a row with no match is left to GPUI");
+    }
+
+    /// Review round, item 4: a match followed by sixty hyphens. GPUI's own truncation trims punctuation before its
+    /// ellipsis and would take the matched `!` with it; the window's cut keeps it drawn.
+    #[gpui::test]
+    fn req_270_a_match_before_a_run_of_punctuation_stays_drawn(cx: &mut gpui::TestAppContext) {
+        let (_host, window) = opened(&[7], cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let width = LIST_DIP as f32 - ROW_TEXT_LEFT - MARGIN;
+        let text = format!("{}!{}", "W".repeat(35), "-".repeat(60));
+        let m = Marked { text, marks: vec![35] };
+        let (shown, drawn) = cx.update(|window, _| {
+            let shown = fitted_for(window, &m, width).expect("a marked row is fitted");
+            (shown.clone(), width_of(window, &shown))
+        });
+        assert!(drawn <= width, "{drawn} of {width}: {}", shown.text);
+        assert_eq!(shown.marks.len(), 1);
+        assert_eq!(shown.text.chars().nth(shown.marks[0] as usize), Some('!'), "{shown:?}");
+        assert!(shown.text.ends_with(ELLIPSIS), "the hyphens are cut by the window, after the match: {}", shown.text);
+    }
+
+    /// Review round, item 3: the cut falls on grapheme cluster boundaries. A base letter with a combining acute,
+    /// repeated, before a far match: the row never starts with a lone accent after its ellipsis, and never ends
+    /// between a base and its accent.
+    #[gpui::test]
+    fn req_270_the_cut_keeps_grapheme_clusters_whole(cx: &mut gpui::TestAppContext) {
+        let (_host, window) = opened(&[7], cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let width = LIST_DIP as f32 - ROW_TEXT_LEFT - MARGIN;
+        let text = format!("a{}X{}", "e\u{301}".repeat(40), "e\u{301}".repeat(40));
+        let m = Marked { text, marks: vec![81] };
+        let shown = cx.update(|window, _| fitted_for(window, &m, width)).expect("a marked row is fitted");
+        let chars: Vec<char> = shown.text.chars().collect();
+        assert_eq!(chars[0], '…');
+        assert_ne!(chars[1], '\u{301}', "no lone accent after the opening ellipsis: {}", shown.text);
+        assert_eq!(chars.last(), Some(&'…'));
+        assert_eq!(chars[chars.len() - 2], '\u{301}', "the last cluster is whole: {}", shown.text);
+        assert_eq!(chars[shown.marks[0] as usize], 'X');
+    }
+
+    /// The width of a row text as the row draws it, in logical units.
+    fn width_of(window: &Window, m: &Marked) -> f32 {
+        let text = one_line(&m.text);
+        let graphemes: Vec<Range<usize>> = text.grapheme_indices(true).map(|(i, g)| i..i + g.len()).collect();
+        let byte_of_char: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let marked: HashSet<usize> = m.marks.iter().filter_map(|&i| byte_of_char.get(i as usize).copied()).collect();
+        let bold: Vec<bool> = graphemes.iter().map(|g| marked.contains(&g.start)).collect();
+        boundaries(window, &text, &graphemes, &bold).last().copied().unwrap_or(0.0)
     }
 
     #[test]
