@@ -1,11 +1,11 @@
-//! The history mode of the window (02-clipboard, plan 1.6): what the app keeps while the history is shown, the
-//! search and preview worker, and the scene the renderer draws. The window calls stay in `app`; nothing here
-//! sends a message to one of our windows, so it may run while the app state is borrowed.
+//! The history mode (02-clipboard, plan 1.6): what the app keeps while the history is shown, the search and
+//! preview worker, and the scene the history window draws (`ft_ui::history_window`). The window calls stay in
+//! `app`; nothing here sends a message to one of our windows, so it may run while the app state is borrowed.
 //!
 //! The pure session (`ft_clip_core::session`) decides; this module feeds it the history from the engine and
-//! turns its view into a [`HistoryScene`]. The worker (`clip-search`) lives only while the mode is shown: it
-//! builds the fast index of plan 1.5 from the search names, answers search requests with their row texts, and
-//! reads previews, a picture scaled to the pane before it reaches the renderer (S2).
+//! turns its view into a [`Scene`]. The worker (`clip-search`) lives only while the mode is shown: it builds the
+//! fast index of plan 1.5 from the search names, answers search requests with their row texts, and reads previews,
+//! a picture scaled to the pane before it reaches the window (S2).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -25,10 +25,9 @@ use ft_clip_core::session::{Hit, ItemInfo, Request, Session, Status};
 use ft_clip_win::engine::{Engine, Preview, RowSummary};
 use ft_common::matcher::Matcher;
 use ft_common::text::Query;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use ft_ui::history_window::{Lines, Marked, Preview as PreviewScene, PreviewBody, Row, Scene};
+use ft_ui::picture::Picture;
 
-use crate::render::{HistoryLine, HistoryScene, Marked, Picture, PreviewBody, PreviewScene, Renderer, PREVIEW_MARGIN};
-use crate::theme::Palette;
 use crate::util::{guarded, log};
 
 /// Rows of a search answer that come with their row text (REQ-270); the rows after them show their summary.
@@ -37,29 +36,23 @@ pub const ROW_TEXTS: usize = 200;
 pub const PIECE_UNITS: usize = 4_096;
 /// Search names fetched from the engine per call while the index is built.
 const NAMES_PER_CALL: usize = 128;
-/// Lines of the preview handed to one paint at most, and characters.
-const PAINT_PIECES: usize = 200;
-const PAINT_CHARS: usize = 64 * 1024;
-/// One step of the mouse wheel in the preview, in DIP.
-pub const WHEEL_DIP: f32 = 54.0;
 
 /// What a row shows of an item when the search gave no row text for it.
 #[derive(Clone)]
 pub enum Summary {
     Text(RowText),
-    /// The thumbnail, ready for the renderer.
-    Image(Picture),
+    /// The thumbnail, ready for the window, and its size in pixels.
+    Image { picture: Picture, width: u32, height: u32 },
     Files { name: RowText, first: PathKind, paths: usize },
     Unavailable,
 }
 
 /// The preview pane's content (REQ-263).
 pub enum Doc {
-    /// The text, or the path list, as lines: `pieces` are byte ranges of `body`; the view starts `offset` DIP into
-    /// piece `first`.
-    Lines { info: String, body: String, pieces: Vec<Range<usize>>, first: usize, offset: f32 },
-    /// The picture scaled to the pane, in pixels.
-    Picture { info: String, picture: Picture },
+    /// The text, or the path list, as lines the window scrolls.
+    Lines { info: String, lines: Lines },
+    /// The picture scaled to the pane, and its size in pixels.
+    Picture { info: String, picture: Picture, width: u32, height: u32 },
     Waiting { info: String },
     Unavailable { info: String, text: &'static str },
 }
@@ -90,6 +83,8 @@ pub struct HistoryMode {
     pub hold: bool,
     /// REQ-298's readouts as of the last read.
     pub readouts: Readouts,
+    /// Preview texts handed to the window so far: each gets a number of its own, so the window starts it at its top.
+    texts: u64,
 }
 
 impl HistoryMode {
@@ -106,6 +101,7 @@ impl HistoryMode {
             retired: Vec::new(),
             hold: false,
             readouts: Readouts::default(),
+            texts: 0,
         }
     }
 
@@ -187,7 +183,10 @@ impl HistoryMode {
         for (id, s) in missing.iter().zip(engine.summaries(missing.clone())) {
             let s = match s {
                 RowSummary::Text(t) => Summary::Text(t),
-                RowSummary::Image(i) => Summary::Image(Picture::from_straight(i.width(), i.height(), i.pixels())),
+                RowSummary::Image(i) => match Picture::from_straight_bgra(i.width(), i.height(), i.pixels()) {
+                    Some(picture) => Summary::Image { picture, width: i.width(), height: i.height() },
+                    None => Summary::Unavailable,
+                },
                 RowSummary::Files { name, first, paths } => Summary::Files { name, first, paths },
                 RowSummary::Unavailable => Summary::Unavailable,
             };
@@ -263,9 +262,12 @@ impl HistoryMode {
             Preview::Text { text, chars } => {
                 info.push_str(&format!("  ·  {chars} 个字符"));
                 let pieces = pieces(&text);
-                Doc::Lines { info, body: text, pieces, first: 0, offset: 0.0 }
+                Doc::Lines { info, lines: self.lines(text, pieces) }
             }
-            Preview::Image { shown, .. } => Doc::Picture { info, picture: Picture::from_straight(shown.width(), shown.height(), shown.pixels()) },
+            Preview::Image { shown, .. } => match Picture::from_straight_bgra(shown.width(), shown.height(), shown.pixels()) {
+                Some(picture) => Doc::Picture { info, picture, width: shown.width(), height: shown.height() },
+                None => Doc::Unavailable { info, text: "图片不可用" },
+            },
             Preview::Files(paths) => {
                 let mut body = String::new();
                 let mut pieces = Vec::with_capacity(paths.len());
@@ -282,7 +284,7 @@ impl HistoryMode {
                     }
                     pieces.push(start..body.len());
                 }
-                Doc::Lines { info, body, pieces, first: 0, offset: 0.0 }
+                Doc::Lines { info, lines: self.lines(body, pieces) }
             }
             Preview::Unavailable => {
                 // The row read again: an image found damaged here shows 图片不可用 in its row too (REQ-243).
@@ -304,59 +306,16 @@ impl HistoryMode {
         }
     }
 
-    /// Scrolls the text or path list of the preview by `delta` DIP (down when positive), never before the first
-    /// line nor past the point where the last line ends at the bottom of the pane.
-    pub fn scroll_preview(&mut self, renderer: &Renderer, width: f32, height: f32, delta: f32) -> bool {
-        let Some((_, Doc::Lines { body, pieces, first, offset, .. })) = &mut self.preview else { return false };
-        if pieces.is_empty() {
-            return false;
-        }
-        let h = |k: usize| renderer.line_height(&body[pieces[k].clone()], width);
-        let (before_first, before_offset) = (*first, *offset);
-        *offset += delta;
-        while *offset < 0.0 && *first > 0 {
-            *first -= 1;
-            *offset += h(*first);
-        }
-        if *offset < 0.0 {
-            *offset = 0.0;
-        }
-        while *first + 1 < pieces.len() && *offset >= h(*first) {
-            *offset -= h(*first);
-            *first += 1;
-        }
-        // Not past the end: the lines from here on fill the pane, or the view backs up until they do.
-        let mut below = -*offset;
-        for k in *first..pieces.len() {
-            below += h(k);
-            if below >= height {
-                break;
-            }
-        }
-        if below < height {
-            let mut short = height - below;
-            while short > 0.0 && (*first > 0 || *offset > 0.0) {
-                if *offset >= short {
-                    *offset -= short;
-                    short = 0.0;
-                } else {
-                    short -= *offset;
-                    *offset = 0.0;
-                    if *first > 0 {
-                        *first -= 1;
-                        *offset = h(*first);
-                    }
-                }
-            }
-        }
-        (*first, *offset) != (before_first, before_offset)
+    /// A text for the window's preview pane, under a number of its own.
+    fn lines(&mut self, body: String, pieces: Vec<Range<usize>>) -> Lines {
+        self.texts += 1;
+        Lines { token: self.texts, body: body.into(), pieces: pieces.into() }
     }
 
-    /// What one paint of the history mode draws; `None` before the first summon.
-    pub fn scene(&mut self, palette: Palette, dpi: u32) -> Option<HistoryScene> {
+    /// What one frame of the history window draws; `None` before the first summon.
+    pub fn scene(&mut self) -> Option<Scene> {
         let layout = self.session.layout()?;
-        let d = |px: i32| px as f32 * 96.0 / dpi as f32;
-        let r = |r: ft_common::placement::RectPx| D2D_RECT_F { left: d(r.left), top: d(r.top), right: d(r.right), bottom: d(r.bottom) };
+        let dpi = layout.dpi.0;
         let view = self.session.view().clone();
         let on_screen: Vec<usize> = (view.top..view.rows.len()).take(layout.rows as usize).collect();
         let ids: Vec<ItemId> = on_screen.iter().map(|&k| view.rows[k].id).filter(|id| !self.summaries.contains_key(id)).collect();
@@ -368,7 +327,7 @@ impl HistoryMode {
             let Some(entry) = self.entries.get(&row.id).cloned() else { continue };
             let source = self.source_name(entry.source()).unwrap_or_else(|| "未知来源".into());
             let (text, thumb) = row_text(row.text.as_ref(), self.summaries.get(&row.id), &entry, &layout, dpi);
-            rows.push(HistoryLine {
+            rows.push(Row {
                 selected: view.selected == Some(k),
                 kind: kind_mark(row.kind),
                 text,
@@ -379,32 +338,15 @@ impl HistoryMode {
             });
         }
         let empty = view.status.map(|s| status_text(s).to_string());
-        let preview = layout.preview.map(|area| {
-            let area = r(area);
-            let (info, body) = match &self.preview {
-                None => (String::new(), PreviewBody::Waiting),
-                Some((_, doc)) => (doc.info().to_string(), paint_body(doc, dpi)),
-            };
-            PreviewScene { area, info, body }
+        let preview = layout.preview.map(|_| match &self.preview {
+            None => PreviewScene { info: String::new(), body: PreviewBody::Waiting },
+            Some((_, doc)) => PreviewScene { info: doc.info().to_string(), body: paint_body(doc, dpi) },
         });
         let pinned = self.items.iter().filter(|i| i.zone == Zone::Pinned).count();
         let status = if pinned > 0 { format!("共 {} 条，置顶 {pinned} 条", self.items.len()) } else { format!("共 {} 条", self.items.len()) };
-        let chips = Filter::ORDER.iter().zip(layout.chips).map(|(f, c)| (r(c), filter_label(*f), *f == view.filter)).collect();
-        Some(HistoryScene {
-            palette,
-            dpi,
-            input_bottom: d(layout.search_box.bottom),
-            list: r(layout.list),
-            row_height: d(layout.row(0).height()),
-            chips,
-            rows,
-            empty,
-            preview,
-            status_top: d(layout.status.top),
-            status,
-        })
+        let chips = Filter::ORDER.iter().map(|f| (filter_label(*f), *f == view.filter)).collect();
+        Some(Scene { chips, rows, empty, preview, status })
     }
-
 
     /// Test builds only: the history's lines of the state file the desktop tests read.
     #[cfg(feature = "desktop-tests")]
@@ -455,52 +397,33 @@ impl HistoryMode {
             None => out.push_str("hpreview\t-\n"),
             Some((id, doc)) => {
                 let what = match doc {
-                    Doc::Lines { body, pieces, .. } => {
-                        let lines: Vec<String> = pieces.iter().take(20).map(|r| body[r.clone()].replace('\t', " ")).collect();
-                        format!("lines\t{}\t{}", pieces.len(), lines.join(" | "))
+                    Doc::Lines { lines, .. } => {
+                        let shown: Vec<String> = lines.pieces.iter().take(20).map(|r| lines.body[r.clone()].replace('\t', " ")).collect();
+                        format!("lines\t{}\t{}", lines.pieces.len(), shown.join(" | "))
                     }
-                    Doc::Picture { picture, .. } => format!("picture\t{}\t{}", picture.width, picture.height),
+                    Doc::Picture { width, height, .. } => format!("picture\t{width}\t{height}"),
                     Doc::Waiting { .. } => "waiting".into(),
                     Doc::Unavailable { text, .. } => format!("unavailable\t{text}"),
                 };
                 out.push_str(&format!("hpreview\t{}\t{}\t{what}\n", id.0, doc.info()));
-                if let Doc::Lines { body, pieces, first, .. } = doc {
-                    // Where the view of a long preview is: its first piece, the number of pieces, and the last
-                    // piece's length in code units (CG-01 scrolls to the end).
-                    let last = pieces.last().map_or(0, |r| body[r.clone()].encode_utf16().count());
-                    out.push_str(&format!("hscroll\t{first}\t{}\t{last}\n", pieces.len()));
+                if let Doc::Lines { lines, .. } = doc {
+                    // The pieces of a long preview and the last piece's length in code units. Where the view is
+                    // scrolled to is the window's own.
+                    let last = lines.pieces.last().map_or(0, |r| lines.body[r.clone()].encode_utf16().count());
+                    out.push_str(&format!("hscroll\t0\t{}\t{last}\n", lines.pieces.len()));
                 }
             }
         }
         out
     }
-
-    /// The preview pane's text area in DIP: its width and height (for scrolling).
-    pub fn preview_text_area(layout: &Layout, dpi: u32) -> Option<(f32, f32)> {
-        let p = layout.preview?;
-        let d = |px: i32| px as f32 * 96.0 / dpi as f32;
-        Some((d(p.width()) - 2.0 * PREVIEW_MARGIN, d(p.height()) - crate::render::PREVIEW_INFO - PREVIEW_MARGIN))
-    }
 }
 
 fn paint_body(doc: &Doc, dpi: u32) -> PreviewBody {
     match doc {
-        Doc::Lines { body, pieces, first, offset, .. } => {
-            let mut out = Vec::new();
-            let mut chars = 0;
-            for p in pieces.iter().skip(*first).take(PAINT_PIECES) {
-                let s = &body[p.clone()];
-                chars += s.len();
-                out.push(s.to_string());
-                if chars >= PAINT_CHARS {
-                    break;
-                }
-            }
-            PreviewBody::Lines { pieces: out, offset: *offset }
-        }
-        Doc::Picture { picture, .. } => {
+        Doc::Lines { lines, .. } => PreviewBody::Lines(lines.clone()),
+        Doc::Picture { picture, width, height, .. } => {
             let s = 96.0 / dpi as f32;
-            PreviewBody::Picture(picture.clone(), picture.width as f32 * s, picture.height as f32 * s)
+            PreviewBody::Picture(picture.clone(), *width as f32 * s, *height as f32 * s)
         }
         Doc::Waiting { .. } => PreviewBody::Waiting,
         Doc::Unavailable { text, .. } => PreviewBody::Unavailable(text.to_string()),
@@ -521,10 +444,10 @@ fn row_text(hit: Option<&RowText>, summary: Option<&Summary>, entry: &Entry, lay
     }
     match (summary, entry.measure()) {
         (Some(Summary::Text(t)), _) => (marked(t), None),
-        (Some(Summary::Image(p)), Measure::Image { width, height }) => {
-            let (w, h) = layout.thumbnail_size(p.width, p.height);
+        (Some(Summary::Image { picture, width: pw, height: ph }), Measure::Image { width, height }) => {
+            let (w, h) = layout.thumbnail_size(*pw, *ph);
             let s = 96.0 / dpi as f32;
-            (Marked { text: format!("{width} × {height}"), marks: Vec::new() }, Some((p.clone(), w as f32 * s, h as f32 * s)))
+            (Marked { text: format!("{width} × {height}"), marks: Vec::new() }, Some((picture.clone(), w as f32 * s, h as f32 * s)))
         }
         (Some(Summary::Files { name, first, paths }), Measure::Files { files, folders, unknown }) => {
             let mut m = marked(name);
@@ -538,7 +461,7 @@ fn row_text(hit: Option<&RowText>, summary: Option<&Summary>, entry: &Entry, lay
     }
 }
 
-/// A row text as the renderer marks it: an ellipsis mark where the text is cut (REQ-260, REQ-270), the marked
+/// A row text as the window marks it: an ellipsis mark where the text is cut (REQ-260, REQ-270), the marked
 /// characters as indices.
 pub fn marked(t: &RowText) -> Marked {
     let lead = u32::from(t.cut_before);

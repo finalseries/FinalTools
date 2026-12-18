@@ -44,22 +44,17 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, 
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, ScreenToClient, UpdateWindow, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, HBRUSH, HDC, HFONT,
+    InvalidateRect, UpdateWindow, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, HFONT,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetDoubleClickTime, GetKeyState, SetFocus, VIRTUAL_KEY, VK_APPS, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT, VK_TAB,
-    VK_UP,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetDoubleClickTime, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::copy::{EngineSlot, Slot, ThisRun, EXIT_WAIT, RUN_WITHIN, SHOWINGS};
-use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, text_of, track_menu, track_menu_entries, MenuResult};
+use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, track_menu, track_menu_entries, MenuResult};
 use crate::startup::{StartupEntry, StartupError};
 use crate::tray::{self, SelectAction, TrayCommand, TrayEvent};
 use crate::front::{classify, Classified, Give, OnSummon, Reads};
@@ -70,7 +65,7 @@ use crate::picker;
 use crate::centre as settings;
 use crate::tool::Started;
 use crate::instance::{self, Acquired, Handover, WM_SECOND_INSTANCE};
-use crate::history::{Answer, HistoryMode, Job, WHEEL_DIP};
+use crate::history::{Answer, HistoryMode, Job};
 use crate::live::{
     ActionMailbox, ActionSettingsLink, ClipSettingsLink, LaunchMailbox, Links, PrefsLink, SettingsFileWatch, SettingsLink,
     WM_ACTION_SETTINGS, WM_CLIP_SETTINGS, WM_PREFS, WM_SETTINGS, WM_STORE,
@@ -78,12 +73,13 @@ use crate::live::{
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::paste_slot::PasteSlot;
-use crate::render::{Renderer, FONT, ICON_DIP};
+use crate::render::{FONT, ICON_DIP};
 use ft_ui::input_window::{Line as SceneLine, Marked, Scene, Shown};
 use crate::sources::SourceDirs;
 
 /// The input window drawn by GPUI, and the two message loops of the thread.
 mod gui;
+mod hgui;
 mod pr9;
 /// PR B: the update (the owner's decisions of 2026-12-18), its clock, threads and the pages' hooks.
 mod update;
@@ -183,10 +179,6 @@ const FRONT_READ_TIMER: usize = 3;
 const TRAY_RETRY_TIMER: usize = 4;
 const TRAY_RETRY_MS: u32 = 5_000;
 const NOTICE_MS: u32 = 8000;
-/// Where the input box sits inside the input row, in DIP.
-const EDIT_LEFT: u32 = 16;
-const EDIT_TOP: u32 = 12;
-const EDIT_HEIGHT: u32 = 32;
 const EDIT_FONT_DIP: u32 = 20;
 
 pub struct Options {
@@ -243,13 +235,13 @@ impl Options {
 
 #[derive(Clone, Copy, Default)]
 struct Handles {
-    /// The window that receives the hotkeys, the tray and the mailboxes; it shows the clipboard history.
+    /// The window that receives the hotkeys, the tray and the mailboxes; it is never shown.
     hwnd: HWND,
-    /// The history's search box.
-    edit: HWND,
     notice: HWND,
     /// The input window, drawn by GPUI; null until GPUI has made it.
     input: HWND,
+    /// The clipboard history's window, drawn by GPUI; null until GPUI has made it.
+    history: HWND,
 }
 
 struct App {
@@ -310,7 +302,6 @@ struct App {
     icon_rx: Receiver<IconReady>,
     icons: HashMap<(EntryKey, u32), Option<ft_ui::picture::Picture>>,
     icons_asked: HashSet<(EntryKey, u32)>,
-    renderer: Option<Renderer>,
     /// The confirm step whose shown report was posted: reported once, after a frame that drew it.
     reported_step: Option<u64>,
     /// The front rows whose shown report was posted, as `(generation, rows)`: each pair once.
@@ -325,7 +316,6 @@ struct App {
     #[cfg(feature = "desktop-tests")]
     direct_seen: Arc<DirectSeen>,
     palette: Palette,
-    edit_brush: HBRUSH,
     font: HFONT,
     font_dpi: u32,
     /// Which mode the window shows, and the window the focus goes back to.
@@ -382,10 +372,6 @@ thread_local! {
     /// Test builds only: the tray menu's labels after a context-menu seam call.
     #[cfg(feature = "desktop-tests")]
     static TRAY_MENU: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
-    /// Set while the launcher itself changes the input text, so the change is not reported back.
-    static SUPPRESS: Cell<bool> = const { Cell::new(false) };
-    /// Set while the launcher itself places the window, so the system's suggested DPI rectangle is ignored.
-    static POSITIONING: Cell<bool> = const { Cell::new(false) };
     /// The deactivation toward the settings window waiting to be settled (04's D9), and the last number given.
     static SETTLING: Cell<Option<Settling>> = const { Cell::new(None) };
     static SETTLE_SEQ: Cell<usize> = const { Cell::new(0) };
@@ -512,7 +498,7 @@ fn describe(hwnd: HWND) -> String {
         return "none".into();
     }
     let h = handles();
-    if hwnd == h.hwnd || hwnd == h.input {
+    if hwnd == h.hwnd || hwnd == h.input || hwnd == h.history {
         return "the launcher".into();
     }
     if hwnd == h.notice {
@@ -634,10 +620,7 @@ pub fn run(opts: Options) -> i32 {
     #[cfg(not(feature = "desktop-tests"))]
     let detach = false;
     if detach {
-        // SAFETY: detaching the input method from our own edit control.
-        unsafe {
-            windows::Win32::UI::Input::Ime::ImmAssociateContext(h.edit, windows::Win32::UI::Input::Ime::HIMC::default());
-        }
+        // The input window and the history window detach theirs when GPUI has made them (`gui`, `hgui`).
         settings::detach_input_method();
     }
     let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
@@ -711,7 +694,6 @@ pub fn run(opts: Options) -> i32 {
         icon_rx,
         icons: HashMap::new(),
         icons_asked: HashSet::new(),
-        renderer: Renderer::new().map_err(|e| log(&format!("renderer: {e}"))).ok(),
         reported_step: None,
         reported_front: None,
         reads: Reads::default(),
@@ -720,8 +702,6 @@ pub fn run(opts: Options) -> i32 {
         #[cfg(feature = "desktop-tests")]
         direct_seen: Arc::new(DirectSeen::default()),
         palette,
-        // SAFETY: a brush owned by the app and deleted when replaced.
-        edit_brush: unsafe { CreateSolidBrush(palette.background.colorref()) },
         font: HFONT::default(),
         font_dpi: 0,
         surface: Surface::new(),
@@ -926,9 +906,6 @@ impl Drop for App {
         unsafe {
             if !self.font.is_invalid() {
                 let _ = DeleteObject(self.font.into());
-            }
-            if !self.edit_brush.is_invalid() {
-                let _ = DeleteObject(self.edit_brush.into());
             }
         }
     }
@@ -2502,8 +2479,6 @@ fn create_windows() -> Option<Handles> {
         let class = HSTRING::from(instance::CLASS);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            // Double clicks for the history's rows (REQ-276); the launcher still acts on each button release.
-            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: cursor,
@@ -2545,21 +2520,6 @@ fn create_windows() -> Option<Handles> {
         )
         .ok()?;
         guard.windows.push(hwnd);
-        let edit = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("EDIT"),
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            16,
-            12,
-            608,
-            32,
-            Some(hwnd),
-            None,
-            Some(instance),
-            None,
-        )
-        .ok()?;
         let notice = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             &notice_class,
@@ -2577,7 +2537,7 @@ fn create_windows() -> Option<Handles> {
         .ok()?;
         guard.windows.push(notice);
         guard.armed = false;
-        Some(Handles { hwnd, edit, notice, input: HWND::default() })
+        Some(Handles { hwnd, notice, input: HWND::default(), history: HWND::default() })
     }
 }
 
@@ -2915,7 +2875,7 @@ fn hide_window(how: surface::Hide<HWND>) {
             }
         }
         let _ = ShowWindow(h.input, SW_HIDE);
-        let _ = ShowWindow(h.hwnd, SW_HIDE);
+        let _ = ShowWindow(h.history, SW_HIDE);
     }
 }
 
@@ -4329,7 +4289,7 @@ fn history_dispatch(event: clip::Event) {
 fn preview_pane(l: &HistoryLayout) -> Option<(u32, u32)> {
     let p = l.preview?;
     let pad = l.dpi.px(ft_clip_core::session::layout::PREVIEW_PAD_DIP);
-    let info = l.dpi.px(crate::render::PREVIEW_INFO as u32);
+    let info = l.dpi.px(ft_ui::history_window::PREVIEW_INFO as u32);
     Some(((p.width() - 2 * pad).max(1) as u32, (p.height() - info - pad).max(1) as u32))
 }
 
@@ -4356,34 +4316,15 @@ fn apply_history(effect: clip::Effect) {
             with(|a| a.history_pressed = false);
             surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
             with(|a| a.history.start_worker(h.hwnd.0 as isize, WM_HISTORY_WORKER));
-            set_edit_text("");
+            hgui::set_text("");
             place_history(placement);
-            // SAFETY: showing, activating and focusing our own window; no borrow is held.
-            unsafe {
-                let _ = ShowWindow(h.hwnd, SW_SHOW);
-                let front = SetForegroundWindow(h.hwnd).as_bool();
-                let focus = SetFocus(Some(h.edit)).is_ok();
-                // The input window, when this is the other half of a switch (REQ-255).
-                if IsWindowVisible(h.input).as_bool() {
-                    let _ = ShowWindow(h.input, SW_HIDE);
-                }
-                trace(|| format!("history shown: foreground taken {front}, focus set {focus}"));
-                let _ = InvalidateRect(Some(h.hwnd), None, false);
-                let _ = UpdateWindow(h.hwnd);
-            }
+            hgui::show();
         }
         clip::Effect::Focus => {
             // Back to the front as it is; the origin becomes the window in front now (REQ-248, REQ-287).
             surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
             with(|a| a.history.hold = false);
-            // SAFETY: activating and focusing our own window; no borrow is held.
-            unsafe {
-                let front = SetForegroundWindow(h.hwnd).as_bool();
-                let focus = SetFocus(Some(h.edit)).is_ok();
-                let n = text_of(h.edit).encode_utf16().count();
-                SendMessageW(h.edit, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
-                trace(|| format!("history focused again: foreground taken {front}, focus set {focus}"));
-            }
+            hgui::focus();
         }
         clip::Effect::Hide { restore_origin } => {
             // The surface forgets the origin as it hides; a paste that follows goes to it (REQ-280, REQ-287).
@@ -4392,31 +4333,14 @@ fn apply_history(effect: clip::Effect) {
                 a.history.release();
             });
             surface_step(surface::Event::Hidden { mode: Mode::History, restore: restore_origin }, None);
-            // Hidden, not switched: the renderer lets go of what the history's frames used (PERF-208).
+            // Hidden, not switched: an engine that started while the history was shown is taken now.
             if with(|a| a.surface.shown().is_none()).unwrap_or(false) {
-                with(|a| {
-                    if let Some(r) = a.renderer.as_mut() {
-                        r.release_at_history_hide();
-                    }
-                });
-                // An engine that started while the history was shown is taken now.
                 attach_engine();
             }
         }
-        clip::Effect::Move { placement, .. } => {
-            place_history(placement);
-            // SAFETY: invalidating our own window.
-            unsafe {
-                let _ = InvalidateRect(Some(h.hwnd), None, false);
-            }
-        }
-        clip::Effect::SetText(text) => set_edit_text(&text),
-        clip::Effect::Redraw => {
-            // SAFETY: invalidating our own window.
-            unsafe {
-                let _ = InvalidateRect(Some(h.hwnd), None, false);
-            }
-        }
+        clip::Effect::Move { placement, .. } => place_history(placement),
+        clip::Effect::SetText(text) => hgui::set_text(&text),
+        clip::Effect::Redraw => hgui::refresh(),
         clip::Effect::Search(r) => with(|a| a.history.send(Job::Search(r))).unwrap_or(()),
         clip::Effect::SaveRemembered(at) => {
             if let Some(e) = with(|a| a.history.engine.clone()).flatten() {
@@ -4477,7 +4401,7 @@ fn apply_history(effect: clip::Effect) {
                 with(|a| a.dialog_open = Some(clear_label(scope).to_string()));
                 write_test_state();
             }
-            let answer = ask_clear(h.hwnd, what, dpi, font);
+            let answer = ask_clear(h.history, what, dpi, font);
             #[cfg(feature = "desktop-tests")]
             with(|a| a.dialog_open = None);
             history_dispatch(clip::Event::ClearAnswered(answer.map(|pinned_too| Clear { kind: scope, pinned_too })));
@@ -4542,7 +4466,7 @@ fn after_history_modal() {
     // SAFETY: plain queries and focusing our own control.
     unsafe {
         if counts_as_ours(GetForegroundWindow()) {
-            let _ = SetFocus(Some(h.edit));
+            let _ = SetFocus(Some(h.history));
         } else {
             history_dispatch(clip::Event::Deactivated);
         }
@@ -4605,7 +4529,7 @@ fn history_menu_point() -> POINT {
     let mut pt = spot;
     // SAFETY: converting a point of our own window.
     unsafe {
-        let _ = ClientToScreen(h.hwnd, &mut pt);
+        let _ = ClientToScreen(h.history, &mut pt);
     }
     pt
 }
@@ -4639,36 +4563,10 @@ fn refusal_text(r: &Refusal) -> String {
     format!("FinalTools：{text}")
 }
 
-/// Moves the window to the history's placement at its full size, and the search box into the input row.
+/// Moves the history window to its placement at its full size. The font of the dialogs it owns follows its scale.
 fn place_history(p: ft_launcher_core::placement::Placement) {
-    let h = handles();
-    POSITIONING.with(|c| c.set(true));
-    // SAFETY: moving our own window; no borrow is held.
-    unsafe {
-        let _ = SetWindowPos(h.hwnd, Some(HWND_TOPMOST), p.x, p.y, p.width, p.max_height, SWP_NOACTIVATE);
-    }
-    POSITIONING.with(|c| c.set(false));
+    hgui::place_at(p.x, p.y, p.width, p.max_height);
     set_edit_font(p.dpi.0);
-    layout_history_edit(&ft_clip_core::session::layout::layout(&p));
-}
-
-/// The search box inside the history's input row, left of the filter chips.
-fn layout_history_edit(l: &HistoryLayout) {
-    let h = handles();
-    let dpi = l.dpi.0;
-    let right = l.search_box.right - px(dpi, 8);
-    // SAFETY: moving our own control.
-    unsafe {
-        let _ = SetWindowPos(
-            h.edit,
-            None,
-            px(dpi, EDIT_LEFT),
-            px(dpi, EDIT_TOP),
-            (right - px(dpi, EDIT_LEFT)).max(1),
-            px(dpi, EDIT_HEIGHT),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
 }
 
 fn history_shown() -> bool {
@@ -4698,51 +4596,12 @@ fn drain_history_worker() {
     }
     if redraw {
         write_test_state();
-        // SAFETY: invalidating our own window.
-        unsafe {
-            let _ = InvalidateRect(Some(handles().hwnd), None, false);
-        }
+        hgui::refresh();
     }
 }
 
-/// The keys the history window acts on (plan 1.6; REQ-253, REQ-269, REQ-272, REQ-274 to REQ-278). None of them
-/// is a single key that edits the search box (REQ-277). Alt is not part of a chord: Enter with Alt still held
-/// from the summon takes as Enter does (REQ-284), so the session sees it without Alt.
-fn pre_translate_history(msg: &MSG) -> bool {
-    let h = handles();
-    let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
-    let mods = clip::Mods { ctrl: key_down(VK_CONTROL.0), shift: key_down(VK_SHIFT.0), alt: false };
-    let key = match (msg.message, vk) {
-        (WM_KEYDOWN, VK_UP) => Some(clip::Key::Up),
-        (WM_KEYDOWN, VK_DOWN) => Some(clip::Key::Down),
-        (WM_KEYDOWN, VK_ESCAPE) => Some(clip::Key::Escape),
-        (WM_KEYDOWN, VK_TAB) => Some(clip::Key::Tab),
-        // A held Enter's repeat never takes, as from the launcher's entry (03); during a composition it goes on.
-        (WM_KEYDOWN | WM_SYSKEYDOWN, VK_RETURN) if held(msg.lParam) && !composing(h.edit) => return true,
-        (WM_KEYDOWN | WM_SYSKEYDOWN, VK_RETURN) => Some(clip::Key::Enter),
-        (WM_KEYDOWN, VK_APPS) => Some(clip::Key::Apps),
-        (WM_SYSKEYDOWN, VK_F10) => Some(clip::Key::F10),
-        (WM_KEYDOWN, _) if mods.ctrl && vk.0 == u16::from(b'P') => Some(clip::Key::P),
-        (WM_KEYDOWN, _) if mods.ctrl && vk.0 == u16::from(b'D') => Some(clip::Key::D),
-        (WM_KEYDOWN, _) if mods.ctrl && vk.0 == u16::from(b'M') => Some(clip::Key::M),
-        // Tab's character, and the releases that would open the system menu or a context menu.
-        (WM_CHAR, _) => return msg.wParam.0 == 0x09,
-        (WM_KEYUP, VK_APPS) | (WM_SYSKEYUP, VK_F10) => return true,
-        _ => None,
-    };
-    let Some(key) = key else { return false };
-    let composing = composing(h.edit);
-    if matches!(key, clip::Key::Apps | clip::Key::F10 | clip::Key::M) {
-        with(|a| a.menu_at_pointer = false);
-    }
-    history_dispatch(clip::Event::Key { key, mods, composing });
-    // During composition the input method keeps its keys (REQ-272).
-    !composing
-}
-
-/// A click in the history window: a filter chip, or a row (REQ-269, REQ-273).
-fn history_click(lp: LPARAM) {
-    let (x, y) = ((lp.0 & 0xFFFF) as u16 as i16 as i32, client_y(lp));
+/// A click in the history window, at a pixel of it: a filter chip, or a row (REQ-269, REQ-273).
+fn history_click(x: i32, y: i32) {
     let Some((chip, row)) = with(|a| {
         let l = a.history.session.layout()?;
         let v = a.history.session.view();
@@ -4759,9 +4618,8 @@ fn history_click(lp: LPARAM) {
     }
 }
 
-/// The row under a mouse message's point, if any.
-fn history_row_at(lp: LPARAM) -> Option<usize> {
-    let (x, y) = ((lp.0 & 0xFFFF) as u16 as i16 as i32, client_y(lp));
+/// The row under a pixel of the history window, if any.
+fn history_row_at(x: i32, y: i32) -> Option<usize> {
     with(|a| {
         let l = a.history.session.layout()?;
         let v = a.history.session.view();
@@ -4772,40 +4630,8 @@ fn history_row_at(lp: LPARAM) -> Option<usize> {
 
 /// The window menu, as Ctrl+M opens it.
 fn history_window_menu() {
-    let composing = composing(handles().edit);
+    let composing = hgui::composing();
     history_dispatch(clip::Event::Key { key: clip::WINDOW_MENU_KEY.0, mods: clip::WINDOW_MENU_KEY.1, composing });
-}
-
-/// The wheel over the preview pane scrolls its text or path list (REQ-263).
-fn history_wheel(wp: WPARAM, lp: LPARAM) {
-    let h = handles();
-    let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
-    let mut pt = POINT { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: client_y(lp) };
-    // SAFETY: plain conversion on our window.
-    unsafe {
-        let _ = ScreenToClient(h.hwnd, &mut pt);
-    }
-    let moved = with(|a| {
-        let l = a.history.session.layout()?;
-        let p = l.preview?;
-        if pt.x < p.left || pt.x >= p.right || pt.y < p.top || pt.y >= p.bottom {
-            return None;
-        }
-        let (w, height) = HistoryMode::preview_text_area(&l, l.dpi.0)?;
-        let r = a.renderer.take()?;
-        let moved = a.history.scroll_preview(&r, w, height, -delta / 120.0 * WHEEL_DIP);
-        a.renderer = Some(r);
-        Some(moved)
-    })
-    .flatten()
-    .unwrap_or(false);
-    if moved {
-        // SAFETY: invalidating our own window.
-        unsafe {
-            let _ = InvalidateRect(Some(h.hwnd), None, false);
-        }
-        write_test_state();
-    }
 }
 
 #[cfg(feature = "desktop-tests")]
@@ -4874,7 +4700,7 @@ fn after_modal() {
     // SAFETY: plain queries and focusing our own control.
     unsafe {
         if counts_as_ours(GetForegroundWindow()) {
-            let _ = SetFocus(Some(if history_shown() { h.edit } else { h.input }));
+            let _ = SetFocus(Some(if history_shown() { h.history } else { h.input }));
         } else {
             dispatch(Event::Deactivated);
         }
@@ -5156,22 +4982,6 @@ fn set_text(text: &str) {
     gui::set_text(text);
 }
 
-/// The history's text into its search box.
-fn set_edit_text(text: &str) {
-    let h = handles();
-    if text_of(h.edit) == text {
-        return;
-    }
-    SUPPRESS.with(|s| s.set(true));
-    // SAFETY: setting the text of our own control; the change notification is suppressed.
-    unsafe {
-        let _ = SetWindowTextW(h.edit, &HSTRING::from(text));
-        let n = text.encode_utf16().count();
-        SendMessageW(h.edit, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
-    }
-    SUPPRESS.with(|s| s.set(false));
-}
-
 /// Result lines shown now: from the first visible one, at most as many as the placement allows.
 fn shown_lines(a: &App) -> usize {
     if a.session.confirm().is_some() {
@@ -5192,9 +5002,8 @@ fn resize(p: ft_launcher_core::placement::Placement) {
     gui::set_height(window_height(&p, n));
 }
 
-/// The input box font for this DPI, made again only when the DPI changes.
+/// The font of our dialogs for this DPI (the input box's size), made again only when the DPI changes.
 fn set_edit_font(dpi: u32) {
-    let h = handles();
     let made = with(|a| {
         if a.font_dpi == dpi && !a.font.is_invalid() {
             return None;
@@ -5220,16 +5029,13 @@ fn set_edit_font(dpi: u32) {
         };
         let old = std::mem::replace(&mut a.font, font);
         a.font_dpi = dpi;
-        Some((font, old))
+        Some(old)
     })
     .flatten();
-    if let Some((font, old)) = made {
-        // SAFETY: handing our control the new font, then deleting the old one.
+    if let Some(old) = made.filter(|old| !old.is_invalid()) {
+        // SAFETY: deleting a font of ours that nothing uses any more.
         unsafe {
-            SendMessageW(h.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            if !old.is_invalid() {
-                let _ = DeleteObject(old.into());
-            }
+            let _ = DeleteObject(old.into());
         }
     }
 }
@@ -5380,25 +5186,6 @@ pub fn status_text(s: Status) -> String {
     }
 }
 
-/// Whether an input method holds uncommitted text in the input box (REQ-54).
-fn composing(edit: HWND) -> bool {
-    // SAFETY: the input context is released right after the query.
-    unsafe {
-        let imc = ImmGetContext(edit);
-        if imc.is_invalid() {
-            return false;
-        }
-        let n = ImmGetCompositionStringW(imc, GCS_COMPSTR, None, 0);
-        let _ = ImmReleaseContext(edit, imc);
-        n > 0
-    }
-}
-
-fn key_down(vk: u16) -> bool {
-    // SAFETY: plain query.
-    unsafe { GetKeyState(i32::from(vk)) < 0 }
-}
-
 /// The item menu of the selected row from the keyboard.
 fn row_menu_from_keyboard() {
     let selected = with(|a| {
@@ -5411,22 +5198,12 @@ fn row_menu_from_keyboard() {
     }
 }
 
-/// Keys the history takes before its search box sees them. The input window's keys are GPUI's (see `gui`).
-fn pre_translate(msg: &MSG) -> bool {
-    msg.hwnd == handles().edit && history_shown() && pre_translate_history(msg)
-}
-
 #[cfg(feature = "desktop-tests")]
 thread_local! {
     /// Test builds only: the repeated Alt+F4 presses swallowed since start while a confirm step showed (K-410).
     static REPEATS_SWALLOWED: Cell<u64> = const { Cell::new(0) };
     /// Test builds only: the command hotkey presses C3 dropped since start, counted after the log line.
     static PRESSES_DROPPED: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Whether a key-down message repeats a key already down: bit 30 of its `lParam`, the key's previous state.
-fn held(lp: LPARAM) -> bool {
-    lp.0 & (1 << 30) != 0
 }
 
 fn refresh_monitors() {
@@ -5638,7 +5415,7 @@ fn summon_by(slot: HotkeySlot) {
         Mode::Launcher => visible && counts_as_ours(fg),
         // The history: the window itself in front. Another window of FinalTools in front leaves it without the
         // focus, so its hotkey brings it back (CW-13).
-        Mode::History => shown == Some(Mode::History) && fg == handles().hwnd,
+        Mode::History => shown == Some(Mode::History) && fg == handles().history,
     };
     trace(|| format!("hotkey: {mode:?} received, window visible {visible}, foreground {}", describe(fg)));
     // The pointer where it was when the hotkey was pressed, not where it is now (WIN-09).
@@ -5653,26 +5430,6 @@ fn summon_by(slot: HotkeySlot) {
     surface_step(surface::Event::Hotkey { mode, focused, allowed }, Some(at));
     surface_step(surface::Event::StepEnded, Some(at));
     drop(ending);
-}
-
-fn client_y(lp: LPARAM) -> i32 {
-    ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32
-}
-
-/// Paints the history's window.
-fn paint(hwnd: HWND) {
-    if !history_shown() {
-        return;
-    }
-    // SAFETY: plain query.
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    let Some((scene, renderer)) = with(|a| (a.history.scene(a.palette, dpi), a.renderer.take())) else { return };
-    if let Some(mut r) = renderer {
-        if let Some(s) = &scene {
-            r.paint_history(hwnd, s);
-        }
-        with(|a| a.renderer = Some(r));
-    }
 }
 
 /// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`: line k
@@ -5748,11 +5505,6 @@ fn refresh_palette() {
             return false;
         }
         a.palette = palette;
-        // SAFETY: replacing a brush the app owns.
-        unsafe {
-            let old = std::mem::replace(&mut a.edit_brush, CreateSolidBrush(palette.background.colorref()));
-            let _ = DeleteObject(old.into());
-        }
         true
     })
     .unwrap_or(false);
@@ -5761,13 +5513,8 @@ fn refresh_palette() {
     if changed {
         #[cfg(feature = "desktop-tests")]
         PALETTE_CHANGES.with(|c| c.set(c.get() + 1));
-        let h = handles();
+        // GPUI's windows, the history's among them, are all drawn again with it.
         gui::set_palette(resolved);
-        // SAFETY: invalidating our own windows.
-        unsafe {
-            let _ = InvalidateRect(Some(h.hwnd), None, false);
-            let _ = InvalidateRect(Some(h.edit), None, true);
-        }
         settings::palette_changed(palette, high_contrast);
         // Ends a tracked menu of ours (R6) and redraws an open prompt (R15).
         crate::dialogs::palette_changed(palette, resolved.disabled.into());
@@ -5877,7 +5624,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 /// `Some` when the launcher handled the message itself.
 fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let h = handles();
     match msg {
         #[cfg(feature = "desktop-tests")]
         crate::memprobe::WM_MEMPROBE => {
@@ -5886,34 +5632,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(1))
         }
-        // Test builds only (04's K-431): the drawing factory replaced through 01's own release, as at a hide from
-        // the history mode; the next paint makes the target and the rasteriser's state again. The factory's identity
-        // before and after tells a replacement from a kept factory, which the release only logs.
+        // Test builds only (04's K-431 asked 01's renderer to let its drawing factory go): GPUI draws every window
+        // now, so there is no renderer of ours to release.
         #[cfg(feature = "desktop-tests")]
         crate::memprobe::WM_RENDERER_RELEASE => {
-            let outcome = with(|a| {
-                a.renderer.as_mut().map(|r| {
-                    let before = r.factory_identity();
-                    let started = Instant::now();
-                    r.release_at_history_hide();
-                    (started.elapsed(), r.factory_identity() != before)
-                })
-            })
-            .flatten();
-            match outcome {
-                Some((d, true)) => {
-                    log(&format!("test: WM_RENDERER_RELEASE, the drawing factory replaced in {} us", d.as_micros()));
-                    Some(LRESULT(1 + d.as_micros().min(isize::MAX as u128 - 1) as isize))
-                }
-                Some((d, false)) => {
-                    log(&format!("test: WM_RENDERER_RELEASE, the drawing factory not replaced, the old one kept ({} us)", d.as_micros()));
-                    Some(LRESULT(crate::memprobe::RELEASE_FACTORY_KEPT))
-                }
-                None => {
-                    log("test: WM_RENDERER_RELEASE, no renderer to release");
-                    Some(LRESULT(crate::memprobe::RELEASE_NO_RENDERER))
-                }
-            }
+            log("test: WM_RENDERER_RELEASE, no renderer to release");
+            Some(LRESULT(crate::memprobe::RELEASE_NO_RENDERER))
         }
         gui::WM_OWN_LOOP => {
             gui::enter_own_loop();
@@ -5923,9 +5647,13 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             gui::drain();
             Some(LRESULT(0))
         }
-        // A summon before GPUI has made the input window waits for it, with its own time and pointer, and is handled
-        // once, when the window is there.
-        WM_HOTKEY | WM_SECOND_INSTANCE if !gui::is_ready() => {
+        hgui::WM_HISTORY_UI => {
+            hgui::drain();
+            Some(LRESULT(0))
+        }
+        // A summon before GPUI has made the input window and the history window waits for them, with its own time and
+        // pointer, and is handled once, when both windows are there.
+        WM_HOTKEY | WM_SECOND_INSTANCE if !(gui::is_ready() && hgui::is_ready()) => {
             gui::hold_summon(msg, wp, lp);
             Some(LRESULT(0))
         }
@@ -5966,13 +5694,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             update::drain();
             Some(LRESULT(0))
         }
-        // D10: Alt+F4 or a close asked of the history's window as a window acts as Esc; the program ends through 退出
-        // and `WM_CLOSE` alone. The input window's own is in `gui`.
+        // D10: a close asked of this window as a window ends nothing; the program ends through 退出 and `WM_CLOSE`
+        // alone. The input window's own is in `gui`, the history window's in `hgui`.
         WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
-            log("history window: SC_CLOSE, taken as Esc");
-            if history_shown() {
-                history_dispatch(clip::Event::Key { key: clip::Key::Escape, mods: clip::Mods::NONE, composing: false });
-            }
+            log("the message window: SC_CLOSE, not taken");
             Some(LRESULT(0))
         }
         #[cfg(feature = "desktop-tests")]
@@ -6021,38 +5746,6 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             retry_unavailable("second start");
             Some(LRESULT(0))
         }
-        WM_ACTIVATE => {
-            let inactive = (wp.0 & 0xFFFF) as u32 == WA_INACTIVE;
-            let other = HWND(lp.0 as *mut _);
-            if inactive {
-                trace(|| format!("deactivated: to {}", describe(other)));
-            }
-            if inactive && !modal_open() && !counts_as_ours(other) {
-                // Toward this program's settings window, once it is up, the hide waits until that activation has
-                // finished (04's D9); every other deactivation is handled here, as before.
-                let toward_settings = crate::centre::is_other(other);
-                // This window shows the history only; the input window's deactivation is in `gui`.
-                if history_shown() && !with(|a| std::mem::take(&mut a.history.hold)).unwrap_or(false) {
-                    if toward_settings {
-                        defer_deactivation(Mode::History);
-                    } else {
-                        history_dispatch(clip::Event::Deactivated);
-                    }
-                }
-            }
-            if !inactive {
-                // The input window is active again: a deactivation waiting to be settled has nothing left to do.
-                SETTLING.with(|s| s.set(None));
-            }
-            None
-        }
-        WM_COMMAND => {
-            let code = ((wp.0 >> 16) & 0xFFFF) as u32;
-            if code == EN_CHANGE && lp.0 == h.edit.0 as isize && !SUPPRESS.with(|s| s.get()) && history_shown() {
-                history_dispatch(clip::Event::TextChanged(text_of(h.edit)));
-            }
-            Some(LRESULT(0))
-        }
         // Our owner-drawn menu items (04's PR 4, 7): the launcher window owns every menu of ours.
         WM_MEASUREITEM if wp.0 == 0 => {
             // SAFETY: the structure the system handed us for this message.
@@ -6064,105 +5757,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let d = unsafe { &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT) };
             crate::dialogs::draw_menu_item(d).then_some(LRESULT(1))
         }
-        WM_CTLCOLOREDIT => {
-            let (palette, brush) = with(|a| (a.palette, a.edit_brush))?;
-            let hdc = HDC(wp.0 as *mut _);
-            // SAFETY: colouring the device context the control hands us.
-            unsafe {
-                SetTextColor(hdc, palette.text.colorref());
-                SetBkColor(hdc, palette.background.colorref());
-            }
-            Some(LRESULT(brush.0 as isize))
-        }
-        WM_NCHITTEST => {
-            // The input row outside the input box moves the window (REQ-11).
-            let mut pt = POINT { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: client_y(lp) };
-            // SAFETY: plain conversions on our window.
-            let dpi = unsafe {
-                let _ = ScreenToClient(hwnd, &mut pt);
-                GetDpiForWindow(hwnd).max(96)
-            };
-            if history_shown() {
-                // The input row outside the search box and the chips moves the history window (REQ-257).
-                let caption = with(|a| a.history.session.layout().is_some_and(|l| pt.y < l.search_box.bottom && l.chip_at(pt.x, pt.y).is_none()))
-                    .unwrap_or(false);
-                return Some(LRESULT(if caption { HTCAPTION as isize } else { HTCLIENT as isize }));
-            }
-            let _ = dpi;
-            Some(LRESULT(HTCLIENT as isize))
-        }
-        WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_CONTEXTMENU | WM_RBUTTONDOWN => Some(LRESULT(0)),
-        // A right-click on a row opens its item menu (REQ-276); anywhere else in the window, the window menu.
-        WM_RBUTTONUP if history_shown() => {
-            with(|a| a.menu_at_pointer = true);
-            match history_row_at(lp) {
-                Some(r) => history_dispatch(clip::Event::RowMenu(r)),
-                None => history_window_menu(),
-            }
-            Some(LRESULT(0))
-        }
-        WM_NCRBUTTONUP if history_shown() => {
-            with(|a| a.menu_at_pointer = true);
-            history_window_menu();
-            Some(LRESULT(0))
-        }
-        WM_LBUTTONDOWN if history_shown() => {
-            with(|a| a.history_pressed = true);
-            None
-        }
-        // A double click on a row takes it as Enter does (REQ-276), when its first press was in the history.
-        WM_LBUTTONDBLCLK if history_shown() => {
-            if with(|a| std::mem::take(&mut a.history_pressed)).unwrap_or(false) {
-                if let Some(r) = history_row_at(lp) {
-                    history_dispatch(clip::Event::RowDoubleClicked(r));
-                }
-            }
-            Some(LRESULT(0))
-        }
-        WM_LBUTTONUP if history_shown() => {
-            history_click(lp);
-            Some(LRESULT(0))
-        }
-        WM_MOUSEWHEEL if history_shown() => {
-            history_wheel(wp, lp);
-            Some(LRESULT(0))
-        }
-        WM_EXITSIZEMOVE => {
-            let mut rc = RECT::default();
-            // SAFETY: plain query.
-            unsafe {
-                let _ = GetWindowRect(hwnd, &mut rc);
-            }
-            refresh_monitors();
-            if let Some(monitor) = with(|a| a.monitors.of_window(hwnd)) {
-                let top_left = PointPx { x: rc.left, y: rc.top };
-                if history_shown() {
-                    history_dispatch(clip::Event::DragEnded { top_left, monitor });
-                }
-            }
-            Some(LRESULT(0))
-        }
         WM_DPICHANGED => {
-            let dpi = (wp.0 & 0xFFFF) as u32;
-            if !POSITIONING.with(|c| c.get()) {
-                // Dragged onto a monitor with another scale: take the system's size until the drag ends (WIN-03).
-                // SAFETY: the system passes a rectangle valid for this message.
-                unsafe {
-                    let r = *(lp.0 as *const RECT);
-                    let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-            }
-            set_edit_font(dpi);
-            let mut rc = RECT::default();
-            // SAFETY: plain query and invalidation on our window.
+            // The scale of this window's monitor changed: it takes the system's rectangle, hidden as it is.
+            // SAFETY: the system passes a rectangle valid for this message.
             unsafe {
-                let _ = GetWindowRect(hwnd, &mut rc);
-                if history_shown() {
-                    if let Some(l) = with(|a| a.history.session.layout()).flatten() {
-                        layout_history_edit(&l);
-                    }
-                }
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             Some(LRESULT(0))
         }
@@ -6181,16 +5781,6 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             refresh_palette();
             None
-        }
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            // SAFETY: the paint cycle of our window.
-            unsafe {
-                BeginPaint(hwnd, &mut ps);
-                paint(hwnd);
-                let _ = EndPaint(hwnd, &ps);
-            }
-            Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == FRONT_READ_TIMER => {
             front_read_late();
@@ -6710,7 +6300,7 @@ thread_local! {
 fn write_test_state() {
     let h = handles();
     // SAFETY: plain queries on our windows.
-    let shown = if history_shown() { h.hwnd } else { h.input };
+    let shown = if history_shown() { h.history } else { h.input };
     let (visible, rect) = unsafe {
         let mut rc = RECT::default();
         let _ = GetWindowRect(shown, &mut rc);
@@ -7610,15 +7200,6 @@ mod tests {
             assert!(!is_showing(&surface::Event::Summon { mode }), "{mode:?} summon");
         }
         assert!(!is_showing(&surface::Event::StepEnded));
-    }
-
-    /// Bit 30 of a key-down's `lParam` is the key's previous state: set on every auto-repeat, clear on a fresh press.
-    #[test]
-    fn held_reads_the_previous_state_bit() {
-        assert!(!held(LPARAM(0x001C_0001)), "a fresh Enter");
-        assert!(held(LPARAM(0x401C_0001)), "its repeat");
-        assert!(held(LPARAM(0x4000_0000)));
-        assert!(!held(LPARAM(0x8000_0000_u32 as i32 as isize)), "the transition bit alone");
     }
 
     /// C1 and C2: a command hotkey's tool takes its press's window and its no-window value; only an ordinary Enter

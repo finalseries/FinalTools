@@ -25,12 +25,11 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 /// Sent by the measurement harness; the window writes the report and returns 1.
 pub const WM_MEMPROBE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x30;
 
-/// Sent by the measurement harness (04's K-431): the window replaces its drawing factory through 01's own
-/// `Renderer::release_at_history_hide`, so the software rasteriser's per-worker scratch goes with it
-/// (`docs/02-clipboard/design.md:211-230`). It answers 1 plus the microseconds that took when the factory is a new
-/// object afterwards, [`RELEASE_FACTORY_KEPT`] when it is the same object, and [`RELEASE_NO_RENDERER`] when the
-/// window has no renderer. This module, and the window's handling of the message, exist only in the desktop-tests
-/// build.
+/// Sent by the measurement harness (04's K-431): the window replaced the drawing factory of the Direct2D renderer
+/// that drew the clipboard history, and answered 1 plus the microseconds that took, or [`RELEASE_FACTORY_KEPT`]
+/// when the factory stayed the same object. GPUI draws every window now and that renderer is gone, so the window
+/// always answers [`RELEASE_NO_RENDERER`]. This module, and the window's handling of the message, exist only in the
+/// desktop-tests build.
 pub const WM_RENDERER_RELEASE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x36;
 /// `WM_RENDERER_RELEASE`'s answer when the window has no renderer.
 pub const RELEASE_NO_RENDERER: isize = -1;

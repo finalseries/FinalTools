@@ -960,6 +960,7 @@ name = "ft-ui"
 version = "0.0.0"
 dependencies = [
  "ft-actions-core",
+ "ft-clip-core",
  "ft-common",
  "ft-launcher-core",
  "ft-prefs-core",
