@@ -422,13 +422,107 @@ fn clicked(pressed: Option<usize>, released: Option<usize>) -> Option<usize> {
     pressed.filter(|p| released == Some(*p))
 }
 
-/// The pick drawn on the `line`-th result line of the window.
+/// The pick drawn on the `line`-th result line of the window: the session's lines come after the plug-in rows.
 fn pick_on(line: usize) -> Option<usize> {
     with(|a| {
         let v = a.session.view();
-        (line < shown_lines(a)).then(|| v.pick_at_line(v.top + line)).flatten()
+        let k = plugin_lines(a);
+        (line >= k && line < shown_lines(a)).then(|| v.pick_at_line(v.top + line - k)).flatten()
     })
     .flatten()
+}
+
+/// The plug-in row drawn on the `line`-th result line, if that line is one.
+fn plugin_row_on(line: usize) -> Option<usize> {
+    with(|a| (line < plugin_lines(a)).then_some(line)).flatten()
+}
+
+/// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in.
+fn open_plugin_row(row: usize) {
+    let text = with(|a| a.session.text().to_string()).unwrap_or_default();
+    let rest = plugins::rest_of(&text);
+    let opened = with(|a| a.plugins.open_row(row, &text)).unwrap_or(false);
+    if opened {
+        if let Some(i) = input() {
+            i.set_text(&rest);
+        }
+    }
+    plugin_resize();
+    write_test_state();
+}
+
+/// The panel closes: the plug-in is told, the box is emptied, and the session searches for nothing again.
+pub(super) fn leave_panel() {
+    with(|a| a.plugins.close());
+    set_text("");
+    dispatch(Event::TextChanged(String::new()));
+    plugin_resize();
+}
+
+/// A step of the open plug-in's: its outcome drawn, or the panel left when it closed.
+fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
+    let out = with(step).unwrap_or_default();
+    if out.closed {
+        leave_panel();
+    } else {
+        plugin_resize();
+    }
+    write_test_state();
+}
+
+/// A key the plug-ins take before the session (08-plugins): while a panel is open, Esc and Backspace close it and
+/// Enter and the arrows do nothing of the session's; while plug-in rows show, the arrows walk them with the picks as
+/// one column and Enter on a selected row opens it. `true` when the session is not to see the key.
+fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
+    let Some((open, rows, selected, picks, session_selected, confirm)) = with(|a| {
+        let v = a.session.view();
+        (a.plugins.is_open(), plugin_lines(a), a.plugins.selected(), v.pick_count(), v.selected, a.session.confirm().is_some())
+    }) else {
+        return false;
+    };
+    if open {
+        match key {
+            ui::Key::Escape | ui::Key::Backspace => {
+                if !held {
+                    leave_panel();
+                }
+            }
+            ui::Key::Enter | ui::Key::Up | ui::Key::Down => {}
+        }
+        return true;
+    }
+    if rows == 0 || confirm {
+        return false;
+    }
+    match key {
+        ui::Key::Up | ui::Key::Down => {
+            let arrow = if key == ui::Key::Up { plugins::Arrow::Up } else { plugins::Arrow::Down };
+            match plugins::move_selection(arrow, selected, rows, picks, session_selected) {
+                plugins::Move::Session => return false,
+                plugins::Move::Select(s) => {
+                    with(|a| a.plugins.set_selected(s));
+                }
+                plugins::Move::SessionThen(s) => {
+                    let k = if key == ui::Key::Up { Key::Up } else { Key::Down };
+                    dispatch(Event::KeyMade { key: k, composing, held, made: at });
+                    with(|a| a.plugins.set_selected(s));
+                }
+            }
+            gui::refresh();
+            write_test_state();
+            true
+        }
+        ui::Key::Enter => match selected {
+            Some(row) => {
+                if !held {
+                    open_plugin_row(row);
+                }
+                true
+            }
+            None => false,
+        },
+        ui::Key::Escape | ui::Key::Backspace => false,
+    }
 }
 
 /// [`WM_UI`]: a summon held until the window existed, then what the window told since the last one, in order.
@@ -442,10 +536,26 @@ pub(super) fn drain() {
 }
 
 fn on_event(event: InputEvent, at: u32) {
+    // 08-plugins: while a panel is open the menus and the paste of files are not offered.
+    let panel_open = with(|a| a.plugins.is_open()).unwrap_or(false);
+    if panel_open && matches!(event, InputEvent::RowMenuKey | InputEvent::RightUp { .. } | InputEvent::PasteKey { files: true }) {
+        return;
+    }
     // What the window tells belongs to the launcher's session; the history has its own window.
     match event {
-        InputEvent::TextChanged(text) => dispatch(Event::TextChanged(text)),
+        // 08-plugins: the box is the open plug-in's; otherwise the text may bring up plug-in rows.
+        InputEvent::TextChanged(text) => {
+            if panel_open {
+                plugin_step(|a| a.plugins.input(&text));
+            } else {
+                with(|a| a.plugins.text_changed(&text));
+                dispatch(Event::TextChanged(text));
+            }
+        }
         InputEvent::Key { key, composing, held } => {
+            if !composing && plugin_key(key, held, composing, at) {
+                return;
+            }
             let event = match key {
                 ui::Key::Up => Event::KeyMade { key: Key::Up, composing, held, made: at },
                 ui::Key::Down => Event::KeyMade { key: Key::Down, composing, held, made: at },
@@ -487,6 +597,10 @@ fn on_event(event: InputEvent, at: u32) {
             let pressed = PRESSED.with(|p| p.take());
             if with(|a| a.session.confirm().is_some()).unwrap_or(false) {
                 dispatch(Event::Released { spot: spot_of(line) });
+            } else if let Some(row) = clicked(pressed, line).and_then(plugin_row_on) {
+                // 08-plugins: a click on a plug-in row opens its panel.
+                dispatch(Event::Released { spot: Spot::Elsewhere });
+                open_plugin_row(row);
             } else {
                 match clicked(pressed, line).and_then(pick_on) {
                     Some(r) => dispatch(Event::RowClicked(r)),
@@ -505,6 +619,8 @@ fn on_event(event: InputEvent, at: u32) {
         }
         InputEvent::LogoClicked => logo_clicked(),
         InputEvent::Presented(shown) => presented(shown, at),
+        // 08-plugins: what the person did in the panel goes to the plug-in.
+        InputEvent::Panel(e) => plugin_step(|a| a.plugins.panel_event(e)),
     }
 }
 

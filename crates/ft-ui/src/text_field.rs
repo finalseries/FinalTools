@@ -158,6 +158,14 @@ impl TextField {
         self.marked.is_some()
     }
 
+    /// The text shown while the field is empty.
+    pub fn set_placeholder(&mut self, placeholder: &str, cx: &mut Context<Self>) {
+        if self.placeholder.as_ref() != placeholder {
+            self.placeholder = SharedString::from(placeholder.to_string());
+            cx.notify();
+        }
+    }
+
     /// Replaces the text, caret at its end, and forgets the undo history: what the holder puts in the field is a new
     /// beginning. No [`TextFieldEvent::Changed`] is sent.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {

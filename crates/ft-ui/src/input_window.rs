@@ -1,5 +1,6 @@
 //! The input window (01-launcher, with 03's actions, chip and confirm step): the input row with the brand logo,
-//! the chip of what is attached and the input box, then the result lines.
+//! the chip of what is attached and the input box, then the result lines; or, while a plug-in's panel is open
+//! (08-plugins), the panel in the lines' place ([`crate::plugin_panel`]).
 //!
 //! The window draws what its host says and decides nothing: each frame asks the host for the [`Scene`], and what
 //! the person does is told to the host as an [`InputEvent`]. The host owns the session, places and sizes the native
@@ -13,11 +14,12 @@ use ft_common::placement::LAUNCHER_SURFACE;
 use ft_prefs_core::palette::Palette;
 use gpui::{
     canvas, div, img, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight,
-    Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, SharedString, StyledText,
-    Subscription, Window, WindowBounds, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
+    Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, SharedString, StyledText, Subscription, Window, WindowBounds, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
 };
 
 use crate::picture::Picture;
+use crate::plugin_panel::{Panel, PanelEvent, PanelScene, Stroke, Took};
 use crate::text_field::{FieldColours, TextField, TextFieldEvent};
 use crate::theme::{self, Theme, GLYPH_FONT, UI_FONT};
 
@@ -93,9 +95,11 @@ impl Shown {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub lines: Vec<Line>,
-    /// The label of what is attached (03's REQ-329).
+    /// The label of what is attached (03's REQ-329), or the open plug-in's name.
     pub chip: Option<String>,
     pub shown: Shown,
+    /// A plug-in's panel, drawn in the lines' place; the lines are not drawn then.
+    pub panel: Option<PanelScene>,
 }
 
 /// A key the window hands to the host instead of the input box.
@@ -133,6 +137,8 @@ pub enum InputEvent {
     LogoClicked,
     /// A frame that drew these was put on the screen.
     Presented(Shown),
+    /// The person did something in the plug-in's panel.
+    Panel(PanelEvent),
 }
 
 /// The other side of the window: the session and the system services.
@@ -168,6 +174,10 @@ pub struct InputWindow {
     chip: bool,
     /// The box each result line of the last frame was drawn in.
     frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// The plug-in panel's state, kept by component id across trees; empty while no panel is open.
+    pub(crate) panel: Panel,
+    /// The tree drawn last, for the keys; `None` while no panel is open.
+    panel_tree: Option<Rc<ft_plugin_core::ui::Tree>>,
     _field_changes: Subscription,
 }
 
@@ -270,7 +280,7 @@ impl InputWindow {
                 this.host.event(InputEvent::TextChanged(text));
             }
         });
-        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -286,7 +296,7 @@ impl InputWindow {
         cx.notify();
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (composing, empty) = {
             let f = self.field.read(cx);
             (f.composing(), f.text().is_empty())
@@ -294,6 +304,44 @@ impl InputWindow {
         self.shared.composing.set(composing);
         let m = event.keystroke.modifiers;
         let held = event.is_held;
+        if let Some(tree) = self.panel_tree.clone() {
+            // The panel is open: the box or one of the panel's controls has the focus.
+            let in_box = self.field.read(cx).focus_handle(cx).is_focused(window);
+            let composing = if in_box { composing } else { self.panel.composing(window, cx) };
+            if composing {
+                // The input method's key (REQ-54).
+                return;
+            }
+            let key = event.keystroke.key.as_str();
+            match key {
+                "escape" => {
+                    self.host.event(InputEvent::Key { key: Key::Escape, composing: false, held });
+                    cx.stop_propagation();
+                    return;
+                }
+                "tab" | "up" | "down" | "left" | "right" | "enter" if !m.control && !m.alt => {
+                    let (took, to_box) = self.panel.key(Stroke { key, shift: m.shift }, &tree, in_box, &self.host, window, cx);
+                    if took == Took::Handled {
+                        if to_box {
+                            window.focus(&self.field.focus_handle(cx), cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if in_box && key == "enter" {
+                        self.host.event(InputEvent::Key { key: Key::Enter, composing: false, held });
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            if !in_box {
+                // A panel text field's own key.
+                return;
+            }
+        }
         let key = match event.keystroke.key.as_str() {
             "up" => Some(Key::Up),
             "down" => Some(Key::Down),
@@ -331,6 +379,12 @@ impl InputWindow {
         if files {
             cx.stop_propagation();
         }
+    }
+
+    /// The text of the panel's text field `id`.
+    #[cfg(test)]
+    fn panel_field_text(&self, id: &str, cx: &App) -> Option<String> {
+        self.panel.field_text(id, cx)
     }
 
     fn logo_for(&mut self, scale: f32) -> Option<Picture> {
@@ -457,6 +511,24 @@ impl Render for InputWindow {
         let to_px = move |v: Pixels| (f32::from(v) * scale).round() as i32;
         let scene = self.host.scene(to_px(client.width), to_px(client.height), scale);
         self.chip = scene.chip.is_some();
+        // The panel's state follows the tree; a control that went takes the focus back to the box, and a panel that
+        // closed leaves nothing behind.
+        match &scene.panel {
+            Some(p) => {
+                if self.panel.sync(p, &self.host, window, cx) {
+                    window.focus(&self.field.focus_handle(cx), cx);
+                }
+                self.panel_tree = Some(p.tree.clone());
+            }
+            None => {
+                if self.panel_tree.take().is_some() {
+                    self.panel.clear();
+                    window.focus(&self.field.focus_handle(cx), cx);
+                }
+            }
+        }
+        let panel = scene.panel.as_ref().map(|p| self.panel.render(p, &self.host, &t, window, cx));
+        let lines: &[Line] = if scene.panel.is_some() { &[] } else { &scene.lines };
         if scene.shown.any() {
             // The next frame starts after this one was put on the screen.
             let (host, shown) = (self.host.clone(), scene.shown);
@@ -468,7 +540,7 @@ impl Render for InputWindow {
 
         // The lines' boxes are written as this frame is laid out; a press or release is told with the line whose
         // box holds it, so what is clickable is what was drawn.
-        self.frames.borrow_mut().resize(scene.lines.len(), Bounds::default());
+        self.frames.borrow_mut().resize(lines.len(), Bounds::default());
         let frames = self.frames.clone();
         let line_at = move |p: gpui::Point<Pixels>| frames.borrow().iter().position(|b| b.contains(&p));
         let mouse_host = self.host.clone();
@@ -490,6 +562,20 @@ impl Render for InputWindow {
                         MouseButton::Left => host.event(InputEvent::LeftUp { line: at(e.position) }),
                         MouseButton::Right => host.event(InputEvent::RightUp { line: at(e.position) }),
                         _ => {}
+                    }
+                });
+                // Files dragged in from outside reach GPUI as a drag whose moves it makes up itself, and GPUI counts
+                // nothing as hovered while the last input was a key: after a typed keyword, nothing would take the
+                // drop. The drag's first made-up move is dispatched once more, after this one, as a mouse move of its
+                // own, so the pointer is the last input from then on.
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && cx.has_active_drag() && window.last_input_was_keyboard() {
+                        let again = e.clone();
+                        window.defer(cx, move |window, cx| {
+                            if cx.has_active_drag() {
+                                window.dispatch_event(PlatformInput::MouseMove(again), cx);
+                            }
+                        });
                     }
                 });
             },
@@ -570,7 +656,8 @@ impl Render for InputWindow {
             .capture_key_down(cx.listener(Self::on_key))
             .child(mouse)
             .child(input_row)
-            .children(scene.lines.iter().enumerate().map(|(k, l)| {
+            .children(panel)
+            .children(lines.iter().enumerate().map(|(k, l)| {
                 let frames = self.frames.clone();
                 let frame = canvas(
                     move |bounds, _, _| {
@@ -666,7 +753,7 @@ mod tests {
                 },
                 other => Line::Status(format!("{other:?}")),
             });
-            Scene { lines: lines.collect(), chip: None, shown: Shown::default() }
+            Scene { lines: lines.collect(), chip: None, shown: Shown::default(), panel: None }
         }
 
         fn event(&self, event: InputEvent) {
@@ -775,7 +862,7 @@ mod tests {
     impl InputHost for StepHost {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
             let choice = |text: &str, selected: bool| Line::Action { selected, name: Marked::plain(text), second: None, glyph: '\u{E711}' };
-            Scene { lines: vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)], chip: None, shown: Shown::default() }
+            Scene { lines: vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)], chip: None, shown: Shown::default(), panel: None }
         }
 
         fn event(&self, event: InputEvent) {
@@ -830,6 +917,344 @@ mod tests {
         cx.simulate_mouse_down(point(px(300.0), px(INPUT_HEIGHT / 2.0)), MouseButton::Left, gpui::Modifiers::none());
         cx.simulate_mouse_up(point(px(300.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT)), MouseButton::Left, gpui::Modifiers::none());
         assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: None, double: false }, InputEvent::LeftUp { line: Some(1) }]);
+    }
+
+    use crate::plugin_panel::{PanelEvent, PanelScene, BUTTON_HEIGHT};
+    use ft_plugin_core::protocol::PictureId;
+    use ft_plugin_core::ui::{self as pui, Kind, ListRow, Node, RowButton, TextStyle, Tree};
+    use gpui::{FileDropEvent, ExternalPaths, Modifiers};
+    use std::path::PathBuf;
+
+    /// A host with a plug-in panel open: the tree it shows, swapped by the test as a plug-in would, and what the
+    /// window told it.
+    struct PanelHost {
+        tree: RefCell<Option<Rc<Tree>>>,
+        events: RefCell<Vec<InputEvent>>,
+    }
+
+    impl PanelHost {
+        fn open(tree: Tree) -> Rc<PanelHost> {
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), events: RefCell::new(Vec::new()) })
+        }
+
+        /// The panel's events told since the last call.
+        fn told(&self) -> Vec<PanelEvent> {
+            std::mem::take(&mut *self.events.borrow_mut()).into_iter().filter_map(|e| if let InputEvent::Panel(p) = e { Some(p) } else { None }).collect()
+        }
+
+        fn keys(&self) -> Vec<Key> {
+            std::mem::take(&mut *self.events.borrow_mut()).into_iter().filter_map(|e| if let InputEvent::Key { key, .. } = e { Some(key) } else { None }).collect()
+        }
+    }
+
+    impl InputHost for PanelHost {
+        fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
+            let tree = self.tree.borrow().clone();
+            Scene {
+                lines: vec![Line::Status("no panel".into())],
+                chip: tree.as_ref().map(|_| "插件".to_string()),
+                shown: Shown::default(),
+                panel: tree.map(|tree| PanelScene { tree, pictures: Vec::new(), notice: None }),
+            }
+        }
+
+        fn event(&self, event: InputEvent) {
+            self.events.borrow_mut().push(event);
+        }
+
+        fn clipboard_offers_files(&self) -> bool {
+            false
+        }
+
+        fn logo(&self, _: u32) -> Option<Picture> {
+            None
+        }
+    }
+
+    fn node(id: &str, kind: Kind) -> Node {
+        Node { id: id.into(), kind }
+    }
+
+    fn row(id: &str, title: &str, buttons: &[&str]) -> ListRow {
+        ListRow {
+            id: id.into(),
+            icon: None,
+            title: title.into(),
+            subtitle: "sub".into(),
+            right: "1 KB".into(),
+            buttons: buttons.iter().map(|b| RowButton { id: (*b).into(), label: (*b).into() }).collect(),
+        }
+    }
+
+    /// One of every component: the panel of the tests.
+    fn every_kind(go_label: &str, field_value: &str, multiple: bool) -> Tree {
+        Tree {
+            root: node(
+                "root",
+                Kind::Column {
+                    children: vec![
+                        node("title", Kind::Text { text: "标题".into(), style: TextStyle::Title }),
+                        node(
+                            "bar",
+                            Kind::Row {
+                                children: vec![
+                                    node("name", Kind::TextField { value: field_value.into(), placeholder: "名称".into() }),
+                                    node("go", Kind::Button { label: go_label.into(), enabled: true }),
+                                    node("off", Kind::Button { label: "停用".into(), enabled: false }),
+                                ],
+                            },
+                        ),
+                        node("drop", Kind::DropZone { label: "拖图片到这里".into(), accept: vec!["png".into(), "jpg".into()], multiple }),
+                        node("files", Kind::List { rows: vec![row("f1", "a.png", &["remove", "open"]), row("f2", "b.png", &["remove"]), row("f3", "c.png", &[])] }),
+                        node("p", Kind::Progress { value: Some(0.5) }),
+                        node("busy", Kind::Progress { value: None }),
+                        node("pic", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(7) }, caption: "预览".into() }),
+                        node("sep", Kind::Divider),
+                        node("hint", Kind::Text { text: "一行\n两行".into(), style: TextStyle::Hint }),
+                    ],
+                },
+            ),
+        }
+    }
+
+    /// The window with the panel drawn once.
+    fn panel_window(cx: &mut TestAppContext, host: Rc<PanelHost>) -> (Rc<Shared>, Entity<InputWindow>, gpui::AnyWindowHandle) {
+        let (shared, view, window) = window(cx, host);
+        // A key draws the frame the panel's boxes are read from; the letter goes into the box and is taken out.
+        cx.simulate_keystrokes(window, "a backspace");
+        (shared, view, window)
+    }
+
+    /// The host swapped the tree: the window draws it.
+    fn redraw(cx: &mut TestAppContext, view: &Entity<InputWindow>, window: gpui::AnyWindowHandle) {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, _| window.refresh()).expect("the window");
+        cx.run_until_parked();
+    }
+
+    fn centre_of(cx: &mut TestAppContext, view: &Entity<InputWindow>, id: &str) -> gpui::Point<Pixels> {
+        let b = view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap_or_else(|| panic!("{id} was drawn"));
+        assert!(b.size.width > px(0.0) && b.size.height > px(0.0), "{id} has a size: {b:?}");
+        b.center()
+    }
+
+    fn focused_control(cx: &mut TestAppContext, view: &Entity<InputWindow>, window: gpui::AnyWindowHandle) -> Option<String> {
+        cx.update_window(window, |_, window, cx| view.read(cx).panel.focused(window, cx)).expect("the window")
+    }
+
+    fn box_focused(cx: &mut TestAppContext, view: &Entity<InputWindow>, window: gpui::AnyWindowHandle) -> bool {
+        cx.update_window(window, |_, window, cx| view.read(cx).field.read(cx).focus_handle(cx).is_focused(window)).expect("the window")
+    }
+
+    /// Every kind of component is drawn with a size, and a click on a button, a row or a row button is told with
+    /// the ids the plug-in gave; a disabled button tells nothing.
+    #[gpui::test]
+    fn every_component_is_drawn_and_a_click_names_its_ids(cx: &mut TestAppContext) {
+        let host = PanelHost::open(every_kind("开始", "", true));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        for id in ["title", "bar", "name", "go", "off", "drop", "files", "p", "busy", "pic", "sep", "hint", "files/f1", "files/f1/remove", "files/f1/open", "files/f2"] {
+            centre_of(cx, &view, id);
+        }
+        let title = centre_of(cx, &view, "title");
+        let go = centre_of(cx, &view, "go");
+        assert!(go.y > title.y && go.y < title.y + px(2.0 * BUTTON_HEIGHT), "the row is under the title: {title:?} {go:?}");
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        host.told();
+        cx.simulate_click(go, Modifiers::none());
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Clicked { id: "go".into() })]);
+        let off = view.read_with(cx, |v, _| v.panel.drawn("off")).unwrap().center();
+        cx.simulate_click(off, Modifiers::none());
+        assert_eq!(host.told(), [], "a disabled button");
+        let f2 = view.read_with(cx, |v, _| v.panel.drawn("files/f2")).unwrap();
+        cx.simulate_click(point(f2.origin.x + px(40.0), f2.center().y), Modifiers::none());
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "files".into(), row: "f2".into() })]);
+        let remove = view.read_with(cx, |v, _| v.panel.drawn("files/f1/remove")).unwrap().center();
+        cx.simulate_click(remove, Modifiers::none());
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: "f1".into(), button: "remove".into() })], "the button, not the row too");
+        assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("files")), Some("f1".into()), "the click selected its row");
+    }
+
+    /// Typing in a panel text field tells each change and Enter the submission, and leaves the input box alone.
+    #[gpui::test]
+    fn a_panel_field_tells_changes_and_enter_submits(cx: &mut TestAppContext) {
+        let host = PanelHost::open(every_kind("开始", "", true));
+        let (shared, view, window) = panel_window(cx, host.clone());
+        let name = centre_of(cx, &view, "name");
+        let vcx = &mut gpui::VisualTestContext::from_window(window, cx);
+        vcx.simulate_click(name, Modifiers::none());
+        host.told();
+        vcx.simulate_keystrokes("a b");
+        assert_eq!(
+            host.told(),
+            [PanelEvent::Component(pui::Event::Changed { id: "name".into(), value: "a".into() }), PanelEvent::Component(pui::Event::Changed { id: "name".into(), value: "ab".into() })]
+        );
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Submitted { id: "name".into(), value: "ab".into() })]);
+        assert_eq!(*shared.text.borrow(), "", "the input box got nothing");
+        assert!(host.keys().is_empty(), "Enter in a panel field is the field's");
+    }
+
+    /// Files dropped on a zone are told by the extensions it accepts, one when it takes one, and a drop anywhere else
+    /// tells nothing.
+    #[gpui::test]
+    fn dropped_files_are_filtered_by_the_zone(cx: &mut TestAppContext) {
+        let host = PanelHost::open(every_kind("开始", "", true));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let zone = centre_of(cx, &view, "drop");
+        let title = centre_of(cx, &view, "title");
+        let paths = || ExternalPaths([PathBuf::from(r"C:\pics\a.png"), PathBuf::from(r"C:\docs\b.txt"), PathBuf::from(r"C:\pics\c.JPG")].into_iter().collect());
+        let drop = |cx: &mut gpui::VisualTestContext, at: gpui::Point<Pixels>| {
+            cx.simulate_event(FileDropEvent::Entered { position: at, paths: paths() });
+            cx.simulate_event(FileDropEvent::Pending { position: at });
+            cx.simulate_event(FileDropEvent::Submit { position: at });
+            cx.simulate_event(FileDropEvent::Exited);
+            cx.simulate_event(FileDropEvent::Ended);
+        };
+        let vcx = &mut gpui::VisualTestContext::from_window(window, cx);
+        host.told();
+        drop(vcx, zone);
+        assert_eq!(host.told(), [PanelEvent::Dropped { id: "drop".into(), paths: vec![PathBuf::from(r"C:\pics\a.png"), PathBuf::from(r"C:\pics\c.JPG")] }]);
+        drop(vcx, title);
+        assert_eq!(host.told(), [], "no zone there");
+        *host.tree.borrow_mut() = Some(Rc::new(every_kind("开始", "", false)));
+        redraw(vcx, &view, window);
+        drop(vcx, zone);
+        assert_eq!(host.told(), [PanelEvent::Dropped { id: "drop".into(), paths: vec![PathBuf::from(r"C:\pics\a.png")] }], "one file for a zone that takes one");
+    }
+
+    /// Esc anywhere in the panel is the host's; when the host closes the panel and empties the box, the window
+    /// forgets the panel and the box has the focus again.
+    #[gpui::test]
+    fn escape_goes_to_the_host_and_a_closed_panel_gives_the_box_the_focus(cx: &mut TestAppContext) {
+        let host = PanelHost::open(every_kind("开始", "", true));
+        let (shared, view, window) = panel_window(cx, host.clone());
+        cx.simulate_keystrokes(window, "tab tab");
+        assert_eq!(focused_control(cx, &view, window), Some("go".into()));
+        host.events.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!(host.keys(), [Key::Escape]);
+        assert_eq!(focused_control(cx, &view, window), Some("go".into()), "the window itself changes nothing on Esc");
+        // The host's answer: the panel closes and the box is emptied.
+        *host.tree.borrow_mut() = None;
+        set_text(cx, &shared, &view, window, "");
+        redraw(cx, &view, window);
+        assert!(box_focused(cx, &view, window), "the box has the focus");
+        assert!(view.read_with(cx, |v, _| v.panel_tree.is_none()));
+        assert_eq!(focused_control(cx, &view, window), None, "nothing of the panel is left");
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!(host.keys(), [Key::Escape], "the next Esc is the box's, for the host to hide the window");
+    }
+
+    /// A tree that replaces the one before keeps the focused control, a list's selected row, what the person typed
+    /// in a field whose value did not change, and the panel's scroll; a field whose value changed shows the new
+    /// value, and a focused control that went gives the focus back to the box.
+    #[gpui::test]
+    fn a_new_tree_keeps_focus_selection_text_and_scroll(cx: &mut TestAppContext) {
+        let host = PanelHost::open(every_kind("开始", "", true));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let name = centre_of(cx, &view, "name");
+        let vcx = &mut gpui::VisualTestContext::from_window(window, cx);
+        vcx.simulate_click(name, Modifiers::none());
+        vcx.simulate_keystrokes("x y");
+        vcx.simulate_keystrokes("tab");
+        assert_eq!(focused_control(vcx, &view, window), Some("go".into()));
+        vcx.simulate_keystrokes("tab down");
+        assert_eq!(focused_control(vcx, &view, window), Some("files".into()));
+        assert_eq!(view.read_with(vcx, |v, _| v.panel.selected_row("files")), Some("f2".into()));
+        vcx.simulate_keystrokes("tab");
+        assert!(box_focused(vcx, &view, window), "Tab from the last control is the box");
+        vcx.simulate_keystrokes("tab");
+        assert_eq!(focused_control(vcx, &view, window), Some("name".into()), "and from the box the first control");
+        vcx.simulate_keystrokes("shift-tab");
+        assert!(box_focused(vcx, &view, window), "Shift+Tab from the first control is the box");
+        vcx.simulate_keystrokes("shift-tab");
+        assert_eq!(focused_control(vcx, &view, window), Some("files".into()), "and from the box the last");
+        vcx.simulate_keystrokes("tab tab");
+        assert_eq!(focused_control(vcx, &view, window), Some("name".into()));
+
+        // The plug-in redraws with another label and the same field value: everything stays.
+        *host.tree.borrow_mut() = Some(Rc::new(every_kind("再来", "", true)));
+        redraw(vcx, &view, window);
+        assert_eq!(focused_control(vcx, &view, window), Some("name".into()));
+        assert_eq!(view.read_with(vcx, |v, cx| v.panel_field_text("name", cx)), Some("xy".into()), "what was typed stays");
+        assert_eq!(view.read_with(vcx, |v, _| v.panel.selected_row("files")), Some("f2".into()));
+
+        // A value the plug-in changed replaces the typed text.
+        *host.tree.borrow_mut() = Some(Rc::new(every_kind("再来", "zz", true)));
+        redraw(vcx, &view, window);
+        assert_eq!(view.read_with(vcx, |v, cx| v.panel_field_text("name", cx)), Some("zz".into()));
+
+        // The focused control goes: the box has the focus.
+        vcx.simulate_keystrokes("tab");
+        assert_eq!(focused_control(vcx, &view, window), Some("go".into()));
+        let mut without_go = every_kind("再来", "zz", true);
+        if let Kind::Column { children } = &mut without_go.root.kind {
+            if let Kind::Row { children: bar } = &mut children[1].kind {
+                bar.retain(|n| n.id != "go");
+            }
+        }
+        *host.tree.borrow_mut() = Some(Rc::new(without_go));
+        redraw(vcx, &view, window);
+        assert!(box_focused(vcx, &view, window));
+        assert_eq!(focused_control(vcx, &view, window), None);
+    }
+
+    /// The panel's scroll offset survives a new tree.
+    #[gpui::test]
+    fn the_scroll_survives_a_new_tree(cx: &mut TestAppContext) {
+        let tall = |label: &str| Tree {
+            root: node("root", Kind::Column { children: (0..80).map(|i| node(&format!("t{i}"), Kind::Text { text: format!("{label} {i}"), style: TextStyle::Body })).collect() }),
+        };
+        let host = PanelHost::open(tall("行"));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        view.read_with(cx, |v, _| v.panel.set_scroll_offset(point(px(0.0), px(-200.0))));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "a backspace");
+        let before = view.read_with(cx, |v, _| v.panel.scroll_offset());
+        assert!(before.y <= px(-100.0), "scrolled down: {before:?}");
+        *host.tree.borrow_mut() = Some(Rc::new(tall("列")));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "a backspace");
+        assert_eq!(view.read_with(cx, |v, _| v.panel.scroll_offset()), before);
+    }
+
+    /// The keys work the controls: Down from the box walks the controls, moves the row in a list, Left and Right
+    /// choose a row button, Enter takes the row, the row button or presses the button.
+    #[gpui::test]
+    fn the_keyboard_works_the_controls_and_the_list(cx: &mut TestAppContext) {
+        let host = PanelHost::open(every_kind("开始", "", true));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        host.events.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "down down");
+        assert_eq!(focused_control(cx, &view, window), Some("go".into()));
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Clicked { id: "go".into() })]);
+        cx.simulate_keystrokes(window, "down");
+        assert_eq!(focused_control(cx, &view, window), Some("files".into()));
+        assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("files")), Some("f1".into()), "the first row to begin with");
+        cx.simulate_keystrokes(window, "down down down");
+        assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("files")), Some("f3".into()), "no further than the last row");
+        cx.simulate_keystrokes(window, "up up");
+        assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("files")), Some("f1".into()));
+        cx.simulate_keystrokes(window, "right enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: "f1".into(), button: "remove".into() })]);
+        cx.simulate_keystrokes(window, "right right enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: "f1".into(), button: "open".into() })], "no further than the last button");
+        cx.simulate_keystrokes(window, "left left left enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "files".into(), row: "f1".into() })]);
+        cx.simulate_keystrokes(window, "down enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "files".into(), row: "f2".into() })], "Down moves the row and the choice is the row again");
+        cx.simulate_keystrokes(window, "down down");
+        assert_eq!(focused_control(cx, &view, window), Some("files".into()), "Down in a list stays in the list");
+        assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("files")), Some("f3".into()));
+        cx.simulate_keystrokes(window, "tab");
+        assert!(box_focused(cx, &view, window), "Tab past the last control is the box");
+        cx.simulate_keystrokes(window, "up");
+        assert_eq!(focused_control(cx, &view, window), Some("files".into()), "Up from the box is the last control");
+        assert!(host.keys().is_empty(), "none of these keys reached the host as the box's");
+        cx.simulate_keystrokes(window, "tab enter");
+        assert_eq!(host.keys(), [Key::Enter], "Enter in the box with the panel open is told to the host");
     }
 
     #[test]

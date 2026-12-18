@@ -1012,6 +1012,7 @@ dependencies = [
  "ft-clip-core",
  "ft-common",
  "ft-launcher-core",
+ "ft-plugin-core",
  "ft-prefs-core",
  "gpui",
  "gpui_platform_windows",

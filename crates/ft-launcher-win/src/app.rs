@@ -230,6 +230,8 @@ struct Handles {
 
 struct App {
     session: Session,
+    /// The plug-ins: their rows in the input window and the open panel (08-plugins).
+    plugins: plugins::Plugins,
     /// The history mode (02-clipboard).
     history: HistoryMode,
     /// Each hotkey slot: what the settings store and whether the system holds it for us (REQ-415, REQ-416).
@@ -637,6 +639,7 @@ pub fn run(opts: Options) -> i32 {
     let startup = opts.startup;
     let app = App {
         session,
+        plugins: plugins::Plugins::new(plugin_runtime()),
         history,
         table,
         clip_link: links.clip.clone(),
@@ -2886,6 +2889,10 @@ fn apply(effect: Effect) {
             });
         }
         Effect::Hide { restore_previous } => {
+            // 08-plugins: the window's hide closes the open panel; the plug-in is told and the box starts empty.
+            if with(|a| a.plugins.is_open()).unwrap_or(false) {
+                gui::leave_panel();
+            }
             with(|a| {
                 // A paste key's answer that comes after the hide is dropped unread, and none waits.
                 a.paste.end();
@@ -4876,24 +4883,74 @@ fn set_text(text: &str) {
     gui::set_text(text);
 }
 
-/// Result lines shown now: from the first visible one, at most as many as the placement allows.
+/// What runs the plug-ins in this build: the mock of the test builds; nothing until the host crate is wired in.
+fn plugin_runtime() -> Box<dyn plugins::Runtime> {
+    #[cfg(feature = "desktop-tests")]
+    {
+        Box::new(plugins::mock::MockRuntime::new())
+    }
+    #[cfg(not(feature = "desktop-tests"))]
+    {
+        Box::new(plugins::NoPlugins)
+    }
+}
+
+/// The plug-in rows over the session's lines for the typed text: none in a confirm step or while a panel is open.
+fn plugin_lines(a: &App) -> usize {
+    if a.session.confirm().is_some() || a.plugins.is_open() {
+        return 0;
+    }
+    a.plugins.matches(a.session.text()).len()
+}
+
+/// Result lines shown now: the plug-in rows, then the session's from its first visible one, at most as many as the
+/// placement allows; none while a plug-in's panel takes the area.
 fn shown_lines(a: &App) -> usize {
     if a.session.confirm().is_some() {
         return CONFIRM_LINES;
     }
+    if a.plugins.is_open() {
+        return 0;
+    }
     let v = a.session.view();
     let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    v.lines.len().saturating_sub(v.top).min(max)
+    (plugin_lines(a) + v.lines.len().saturating_sub(v.top)).min(max)
+}
+
+/// Of the lines shown, the session's own: those after the plug-in rows.
+fn session_lines_shown(a: &App) -> usize {
+    shown_lines(a).saturating_sub(plugin_lines(a))
+}
+
+/// The window's height for this placement: the lines', or the open panel's wanted height under the input row,
+/// within the placement's limit and never under one line.
+fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
+    let least = window_height(p, 1);
+    match a.plugins.panel_height() {
+        Some(h) => {
+            let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32;
+            p.dpi.px(dip).min(p.max_height).max(least)
+        }
+        None => window_height(p, shown_lines(a)),
+    }
 }
 
 fn place(p: ft_launcher_core::placement::Placement) {
-    let n = with(|a| shown_lines(a)).unwrap_or(1);
-    gui::place_at(p.x, p.y, p.width, window_height(&p, n));
+    let h = with(|a| height_for(a, &p)).unwrap_or_else(|| window_height(&p, 1));
+    gui::place_at(p.x, p.y, p.width, h);
 }
 
 fn resize(p: ft_launcher_core::placement::Placement) {
-    let n = with(|a| shown_lines(a)).unwrap_or(1);
-    gui::set_height(window_height(&p, n));
+    let h = with(|a| height_for(a, &p)).unwrap_or_else(|| window_height(&p, 1));
+    gui::set_height(h);
+}
+
+/// The open panel changed: the window takes its height and draws it.
+fn plugin_resize() {
+    if let Some(p) = with(|a| a.session.placement().copied().filter(|_| a.surface.shown() != Some(Mode::History))).flatten() {
+        resize(p);
+    }
+    gui::refresh();
 }
 
 /// The font of our dialogs for this DPI (the input box's size), made again only when the DPI changes.
@@ -4942,7 +4999,7 @@ fn ask_icons() {
     let size = px(dpi, ICON_DIP) as u32;
     with(|a| {
         let v = a.session.view();
-        let n = shown_lines(a);
+        let n = session_lines_shown(a);
         for line in v.lines.iter().skip(v.top).take(n) {
             if let Line::Row(r) = line {
                 let e = &v.rows[*r].entry;
@@ -5002,24 +5059,38 @@ fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
 /// frame is to report once it is on the screen (a confirm step not yet shown, front rows not yet marked on the lines
 /// wholly inside the window).
 fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
+    // A plug-in's panel takes the whole result area; the chip names the plug-in. Until its first tree arrives the
+    // area is empty.
+    if a.plugins.is_open() {
+        let chip = a.plugins.open_plugin().map(|p| p.name.clone());
+        let shown = Shown { step: None, front: None, showing: None };
+        return match a.plugins.panel_scene() {
+            Some(panel) => Scene { lines: Vec::new(), chip, shown, panel: Some(panel) },
+            None => Scene { lines: vec![SceneLine::Status("插件正在打开……".into())], chip, shown, panel: None },
+        };
+    }
     let chip = chip_label(a);
+    let plugin_rows = plugin_lines(a);
     let shown = Shown {
         step: a.session.confirm_unshown(),
-        front: a.session.front_unshown(lines_inside(height_px, dpi, shown_lines(a))),
+        front: a.session.front_unshown(lines_inside(height_px, dpi, shown_lines(a)).saturating_sub(plugin_rows)),
         showing: None,
     };
     if let Some(c) = a.session.confirm() {
-        return Scene { lines: confirm_scene(c), chip, shown };
+        return Scene { lines: confirm_scene(c), chip, shown, panel: None };
     }
     let one_line = a.session.attachment().is_some();
     let v = a.session.view();
     let icon_px = px(dpi, ICON_DIP) as u32;
-    let n = shown_lines(a);
-    let mut lines = Vec::with_capacity(n);
+    let n = session_lines_shown(a);
+    let mut lines = Vec::with_capacity(n + plugin_rows);
+    // The plug-in rows first (08-plugins); while one of them is selected, no line of the session's is.
+    lines.extend(a.plugins.lines(a.session.text()));
+    let plugin_selected = a.plugins.selected().is_some();
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for line in v.lines.iter().skip(v.top).take(n) {
-        let selected = matches!(line, Line::Row(_) | Line::Action(_)) && v.selected == Some(pick);
+        let selected = matches!(line, Line::Row(_) | Line::Action(_)) && v.selected == Some(pick) && !plugin_selected;
         if matches!(line, Line::Row(_) | Line::Action(_)) {
             pick += 1;
         }
@@ -5068,7 +5139,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             }
         });
     }
-    Scene { lines, chip, shown }
+    Scene { lines, chip, shown, panel: None }
 }
 
 pub fn status_text(s: Status) -> String {
@@ -6090,6 +6161,11 @@ fn write_test_state() {
         out.push_str("build\tdesktop-tests\n");
         out.push_str(&format!("visible\t{}\n", u8::from(visible)));
         out.push_str(&format!("text\t{}\n", a.session.text()));
+        // 08-plugins: the open panel's plug-in, and the plug-in rows for the text with the selected one.
+        if let Some(id) = a.plugins.open_id() {
+            out.push_str(&format!("plugin_panel\t{id}\n"));
+        }
+        out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), a.plugins.selected().map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
         if let Some(p) = a.session.placement() {
             out.push_str(&format!("placement\t{}\t{}\t{}\t{}\n", p.monitor, p.x, p.y, p.width));
