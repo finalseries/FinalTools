@@ -998,7 +998,7 @@ mod tests {
                             "bar",
                             Kind::Row {
                                 children: vec![
-                                    node("name", Kind::TextField { value: field_value.into(), placeholder: "名称".into() }),
+                                    node("name", Kind::TextField { value: field_value.into(), placeholder: "名称".into(), masked: false }),
                                     node("go", Kind::Button { label: go_label.into(), enabled: true }),
                                     node("off", Kind::Button { label: "停用".into(), enabled: false }),
                                 ],
@@ -1093,6 +1093,36 @@ mod tests {
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Submitted { id: "name".into(), value: "ab".into() })]);
         assert_eq!(*shared.text.borrow(), "", "the input box got nothing");
         assert!(host.keys().is_empty(), "Enter in a panel field is the field's");
+    }
+
+    /// `every_kind` with its field `name` masked or not.
+    fn with_masked_name(mut tree: Tree, on: bool) -> Tree {
+        if let Kind::Column { children } = &mut tree.root.kind {
+            if let Kind::Row { children: bar } = &mut children[1].kind {
+                if let Some(Kind::TextField { masked, .. }) = bar.iter_mut().find(|n| n.id == "name").map(|n| &mut n.kind) {
+                    *masked = on;
+                }
+            }
+        }
+        tree
+    }
+
+    /// A masked field draws dots while the plug-in still gets what was typed; a new tree that unmasks it shows the
+    /// text, the typed text kept.
+    #[gpui::test]
+    fn a_masked_panel_field_draws_dots_and_still_tells_the_value(cx: &mut TestAppContext) {
+        let host = PanelHost::open(with_masked_name(every_kind("开始", "", true), true));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let name = centre_of(cx, &view, "name");
+        let vcx = &mut gpui::VisualTestContext::from_window(window, cx);
+        vcx.simulate_click(name, Modifiers::none());
+        host.told();
+        vcx.simulate_keystrokes("k 1");
+        assert_eq!(host.told().last(), Some(&PanelEvent::Component(pui::Event::Changed { id: "name".into(), value: "k1".into() })));
+        assert_eq!(view.read_with(vcx, |v, cx| v.panel.field_shown("name", cx)), Some("••".into()));
+        *host.tree.borrow_mut() = Some(Rc::new(with_masked_name(every_kind("开始", "", true), false)));
+        redraw(vcx, &view, window);
+        assert_eq!(view.read_with(vcx, |v, cx| v.panel.field_shown("name", cx)), Some("k1".into()));
     }
 
     /// Files dropped on a zone are told by the extensions it accepts, one when it takes one, and a drop anywhere else

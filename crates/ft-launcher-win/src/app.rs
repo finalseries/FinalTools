@@ -663,7 +663,7 @@ pub fn run(opts: Options) -> i32 {
     let startup = opts.startup;
     let app = App {
         session,
-        plugins: plugins::Plugins::new(plugin_runtime(), plugin_wake(h.hwnd.0 as isize)),
+        plugins: plugins::Plugins::new(plugin_runtime(&opts.data_dir), plugin_wake(h.hwnd.0 as isize)),
         history,
         table,
         clip_link: links.clip.clone(),
@@ -4917,15 +4917,17 @@ fn set_text(text: &str) {
     gui::set_text(text);
 }
 
-/// What runs the plug-ins in this build: the mock of the test builds; nothing until the host crate is wired in.
-fn plugin_runtime() -> Box<dyn plugins::Runtime> {
+/// The plug-ins this build runs: the ones installed in the data folder, read once at start, and in the test builds
+/// the mock after them.
+fn plugin_runtime(data_dir: &std::path::Path) -> Box<dyn plugins::Runtime> {
+    let installed = plugins::Installed::scan(data_dir, ft_plugin_host::Limits::default());
     #[cfg(feature = "desktop-tests")]
     {
-        Box::new(plugins::mock::MockRuntime::new())
+        Box::new(plugins::Chain::new(vec![Box::new(installed), Box::new(plugins::mock::MockRuntime::new())]))
     }
     #[cfg(not(feature = "desktop-tests"))]
     {
-        Box::new(plugins::NoPlugins)
+        Box::new(installed)
     }
 }
 

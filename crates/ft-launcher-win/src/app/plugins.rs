@@ -1,10 +1,10 @@
 //! Plug-ins in the input window (08-plugins, pull request 2): the plug-in rows a typed keyword brings up, the open
-//! plug-in's panel, and the messages between the panel and the plug-in.
+//! plug-in's panel, and what passes between the panel and the plug-in.
 //!
-//! What runs a plug-in is behind [`Runtime`]: the WebAssembly host once it is wired in, the mock of the test builds
-//! until then ([`mock`]), nothing in a release build before that. This module knows the protocol, not the engine:
-//! it sends [`ToPlugin`] messages, acts on the [`FromPlugin`] ones that come back (a tree to draw, a picture, a
-//! notice, a file to read, a close), hands the panel's events on, and numbers the files dropped on the panel.
+//! A plug-in runs in `ft-plugin-host`'s [`Session`], on a thread of its own ([`Running`]); this module carries out
+//! the session's [`Action`]s (a tree to draw, a picture, a notice, a file to read or write, a folder to show, a
+//! close) and hands it the person's input, the panel's events and the files dropped on the panel. The installed
+//! plug-ins come from the data folder's `plugins/<id>/` ([`Installed`]); the test builds add the mock ([`mock`]).
 //!
 //! **Rows.** While no panel is open, the first word typed is compared with every plug-in's keywords: a keyword it
 //! begins puts the plug-in's row at the top of the result area, the exact ones first; a keyword it equals selects the
@@ -14,12 +14,20 @@
 //!
 //! **Panel.** While a panel is open the input box is the plug-in's (the chip shows the plug-in's name, every change
 //! of the text is sent as `Input`), the session is left as it was, and Esc or Backspace on an empty box closes the
-//! panel; the window's hide closes it too. A plug-in whose message fails the protocol's check is stopped and its
-//! panel closed, as the design says. The panel's events are checked against the tree on screen before they are
-//! handed on ([`event_fits`]).
+//! panel; the window's hide closes it too. Closing tells the plug-in (`Close`) when it is idle and stops it
+//! ([`Stop`]) when it is at work, and a plug-in that does not finish its `Close` in [`CLOSE_GRACE`] is stopped then:
+//! the plug-in's thread always ends within a fuel slice of that. A plug-in that runs out of time
+//! (`Trap::Time`) leaves its panel up with 插件处理超时，已停止 until the person closes it; any other fault stops
+//! it and closes the panel, as the design says. The panel's events are checked against the tree on screen before
+//! they are handed on ([`event_fits`]).
 //!
-//! **Thread.** Files are read and pictures decoded on the plug-ins' own thread, within limits per panel; the window's
-//! thread takes the results when the thread wakes it ([`Plugins::poll`]).
+//! **Threads.** The plug-in's own thread runs the session; files are read, written and decoded, and folders shown, on
+//! the plug-ins' I/O thread, within limits per panel. Both wake the window's thread, which takes the results
+//! ([`Plugins::poll`]). Nothing here blocks the window's thread on a plug-in.
+//!
+//! **Writes** go next to the dropped file the plug-in names (`beside`), or into the person's Downloads folder; never
+//! over a file that is there (a name taken gets ` (1)`, ` (2)`...), and each carries the mark of the web
+//! (`Zone.Identifier`, `ZoneId=3`); a file that cannot carry it is removed and the write answered `failed`.
 //!
 //! Plug-ins PR 3: the store, wired into the app. The formats and the file steps are `ft_plugin_store`'s; this module
 //! keeps the state (the index last fetched, the installed plug-ins, `plugins.json`), runs the network steps on a
@@ -65,16 +73,16 @@ use crate::centre as settings;
 use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, PluginsAct, PluginsNow};
 use crate::util::log;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
 
-use ft_plugin_core::manifest::Plugin;
-use ft_plugin_core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, RequestId, ToPlugin, WriteOutcome};
-use ft_plugin_core::ui::{self as pui, DroppedFile, Kind, Node, Tree};
+use ft_plugin_core::manifest::{self, Plugin};
+use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, WriteOutcome};
+use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::wire::MAX_PAYLOAD;
-use ft_plugin_core::API;
+use ft_plugin_host::{Action, Dropped, Engine, Fault, Limits, LoadError, Session, Stop, Trap};
 use ft_ui::input_window::{Line as SceneLine, Marked};
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
@@ -82,48 +90,263 @@ use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 #[cfg(any(test, feature = "desktop-tests"))]
 pub mod mock;
 
-/// What runs the plug-ins. The host crate implements it over its WebAssembly engine; the mock implements it in Rust.
+/// A plug-in at work on its own thread: `ft-plugin-host`'s [`Session`], or the mock of the test builds. The calls
+/// are the session's own; each returns what the program is to do, or the fault that stopped the plug-in.
+pub trait Running: Send {
+    fn input(&mut self, text: &str) -> Result<Vec<Action>, Fault>;
+    fn event(&mut self, event: pui::Event) -> Result<Vec<Action>, Fault>;
+    fn drop_files(&mut self, zone: &str, files: Vec<Dropped>) -> Result<Vec<Action>, Fault>;
+    fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) -> Result<Vec<Action>, Fault>;
+    fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault>;
+    fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault>;
+    fn close(&mut self) -> Result<Vec<Action>, Fault>;
+    /// The bytes of a picture the plug-in sent.
+    fn picture(&self, id: PictureId) -> Option<Vec<u8>>;
+    /// A file dropped on the panel, by the number the plug-in knows it by.
+    fn file(&self, id: FileId) -> Option<Dropped>;
+}
+
+impl Running for Session {
+    fn input(&mut self, text: &str) -> Result<Vec<Action>, Fault> {
+        Session::input(self, text)
+    }
+    fn event(&mut self, event: pui::Event) -> Result<Vec<Action>, Fault> {
+        Session::event(self, event)
+    }
+    fn drop_files(&mut self, zone: &str, files: Vec<Dropped>) -> Result<Vec<Action>, Fault> {
+        Session::drop_files(self, zone, files)
+    }
+    fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        Session::file_read(self, request, outcome, bytes)
+    }
+    fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault> {
+        Session::written(self, request, outcome)
+    }
+    fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        Session::http(self, request, outcome, body)
+    }
+    fn close(&mut self) -> Result<Vec<Action>, Fault> {
+        Session::close(self)
+    }
+    fn picture(&self, id: PictureId) -> Option<Vec<u8>> {
+        Session::picture(self, id).map(<[u8]>::to_vec)
+    }
+    fn file(&self, id: FileId) -> Option<Dropped> {
+        Session::file(self, id).cloned()
+    }
+}
+
+/// What starts a plug-in, run on the plug-in's own thread (the module is read and compiled there, never on the
+/// window's): under the [`Stop`] the window keeps, it gives the running plug-in and the actions of its `Open`.
+pub type Opener = Box<dyn FnOnce(Stop) -> Result<(Box<dyn Running>, Vec<Action>), Fault> + Send>;
+
+/// The plug-ins there are to run.
 pub trait Runtime {
-    /// The installed plug-ins, in the order their rows show.
+    /// The plug-ins, in the order their rows show.
     fn plugins(&self) -> &[Plugin];
     /// The icon's encoded bytes (PNG) for the plug-in with this id, if it has one.
     fn icon(&self, id: &str) -> Option<Vec<u8>>;
-    /// A fresh instance of the plug-in with this id, or none when it cannot be loaded.
-    fn open(&mut self, id: &str) -> Option<Box<dyn Instance>>;
+    /// How to start the plug-in with this id, or none when there is no such plug-in.
+    fn opener(&self, id: &str) -> Option<Opener>;
 }
 
-/// One running plug-in.
-pub trait Instance {
-    /// Handles one message with its frame's payload, and returns the plug-in's messages in order, each with its
-    /// payload (empty where none belongs).
-    fn handle(&mut self, message: ToPlugin, payload: &[u8]) -> Vec<(FromPlugin, Vec<u8>)>;
+/// The longest a `plugin.json` may be (design.md, section 2).
+const MAX_MANIFEST: u64 = 64 << 10;
+/// The longest icon read for a row.
+const MAX_ICON: u64 = 1 << 20;
+/// The list of the plug-ins the person switched off, in the data folder's `plugins/` folder: one id a line.
+pub const DISABLED_FILE: &str = "disabled.txt";
+
+/// The plug-ins installed in the data folder: `plugins/<id>/plugin.json` beside its module, each manifest read and
+/// checked (`manifest::decode`), its id the folder's name, and not on the list of the ones switched off
+/// ([`disabled`]). Read once, when the program starts; the session checks the manifest again when it opens one.
+pub struct Installed {
+    engine: Arc<Engine>,
+    limits: Limits,
+    plugins: Vec<Plugin>,
+    folders: Vec<PathBuf>,
 }
 
-/// No plug-ins: the release build until the host crate is wired in.
-#[cfg(not(feature = "desktop-tests"))]
-pub struct NoPlugins;
+impl Installed {
+    pub fn scan(data_dir: &Path, limits: Limits) -> Installed {
+        let root = data_dir.join("plugins");
+        let off = disabled(&root);
+        let mut found: Vec<(Plugin, PathBuf)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let folder = entry.path();
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                match read_manifest(&folder.join("plugin.json")) {
+                    Ok(p) if p.id != name => log(&format!("plugins: {name}: its manifest names {}; not loaded", p.id)),
+                    Ok(p) if off.contains(&p.id) => log(&format!("plugins: {name}: switched off")),
+                    Ok(p) => found.push((p, folder)),
+                    Err(why) => log(&format!("plugins: {name}: {why}; not loaded")),
+                }
+            }
+        }
+        found.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+        let (plugins, folders) = found.into_iter().unzip();
+        Installed { engine: Arc::new(Engine::new()), limits, plugins, folders }
+    }
 
-#[cfg(not(feature = "desktop-tests"))]
-impl Runtime for NoPlugins {
+    fn folder(&self, id: &str) -> Option<(&Plugin, &PathBuf)> {
+        self.plugins.iter().zip(&self.folders).find(|(p, _)| p.id == id)
+    }
+}
+
+fn read_manifest(path: &Path) -> Result<Plugin, String> {
+    let text = read_bounded(path, MAX_MANIFEST).map_err(|e| format!("plugin.json: {e}"))?;
+    let text = String::from_utf8(text).map_err(|_| "plugin.json is not UTF-8".to_string())?;
+    manifest::decode(&text).map_err(|r| format!("plugin.json: {r}"))
+}
+
+/// The whole file, when it is a file of at most `max` bytes.
+fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a file".into());
+    }
+    if meta.len() > max {
+        return Err(format!("larger than {max} bytes"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(format!("larger than {max} bytes"));
+    }
+    Ok(bytes)
+}
+
+/// The ids of the plug-ins switched off: `plugins/disabled.txt`, one id a line (blanks around it and empty lines
+/// left out). None when the file is not there.
+pub fn disabled(plugins_dir: &Path) -> BTreeSet<String> {
+    match read_bounded(&plugins_dir.join(DISABLED_FILE), MAX_MANIFEST) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
+        Err(_) => BTreeSet::new(),
+    }
+}
+
+impl Runtime for Installed {
     fn plugins(&self) -> &[Plugin] {
-        &[]
+        &self.plugins
     }
 
-    fn icon(&self, _: &str) -> Option<Vec<u8>> {
-        None
+    fn icon(&self, id: &str) -> Option<Vec<u8>> {
+        let (p, folder) = self.folder(id)?;
+        read_bounded(&folder.join(p.icon.as_ref()?), MAX_ICON).ok()
     }
 
-    fn open(&mut self, _: &str) -> Option<Box<dyn Instance>> {
-        None
+    fn opener(&self, id: &str) -> Option<Opener> {
+        let (plugin, folder) = self.folder(id)?;
+        let (plugin, wasm, engine, limits) = (plugin.clone(), folder.join(&plugin.entry), self.engine.clone(), self.limits);
+        Some(Box::new(move |stop: Stop| {
+            if stop.is_stopped() {
+                return Err(Fault::Trap(Trap::Cancelled));
+            }
+            let bytes = read_bounded(&wasm, limits.wasm_bytes as u64).map_err(|e| match std::fs::metadata(&wasm) {
+                Ok(m) if m.len() > limits.wasm_bytes as u64 => Fault::Load(LoadError::TooLarge(m.len() as usize)),
+                _ => Fault::Load(LoadError::Invalid(format!("the module could not be read: {e}"))),
+            })?;
+            let (session, actions) = Session::open_with(&engine, plugin, &bytes, limits, stop)?;
+            Ok((Box::new(session) as Box<dyn Running>, actions))
+        }))
     }
 }
+
+/// Several runtimes' plug-ins as one list, in order (the test builds: the installed ones and the mock). A plug-in id
+/// a runtime before has is not listed again.
+#[cfg(any(test, feature = "desktop-tests"))]
+pub struct Chain {
+    plugins: Vec<Plugin>,
+    parts: Vec<Box<dyn Runtime>>,
+}
+
+#[cfg(any(test, feature = "desktop-tests"))]
+impl Chain {
+    pub fn new(parts: Vec<Box<dyn Runtime>>) -> Chain {
+        let mut plugins: Vec<Plugin> = Vec::new();
+        for part in &parts {
+            plugins.extend(part.plugins().iter().filter(|p| !plugins.iter().any(|q| q.id == p.id)).cloned().collect::<Vec<_>>());
+        }
+        Chain { plugins, parts }
+    }
+
+    fn part(&self, id: &str) -> Option<&dyn Runtime> {
+        self.parts.iter().find(|r| r.plugins().iter().any(|p| p.id == id)).map(|b| &**b)
+    }
+}
+
+#[cfg(any(test, feature = "desktop-tests"))]
+impl Runtime for Chain {
+    fn plugins(&self) -> &[Plugin] {
+        &self.plugins
+    }
+    fn icon(&self, id: &str) -> Option<Vec<u8>> {
+        self.part(id)?.icon(id)
+    }
+    fn opener(&self, id: &str) -> Option<Opener> {
+        self.part(id)?.opener(id)
+    }
+}
+
+/// What the I/O thread reaches of the system: the Downloads folder for writes, and Explorer for 打开所在文件夹.
+/// The tests put their own in.
+#[derive(Clone)]
+pub struct System {
+    pub downloads: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    pub reveal: Arc<dyn Fn(&Path) + Send + Sync>,
+}
+
+impl System {
+    pub fn real() -> System {
+        System { downloads: Arc::new(downloads_folder), reveal: Arc::new(reveal_in_folder) }
+    }
+}
+
+/// The person's Downloads folder (the known folder `FOLDERID_Downloads`).
+fn downloads_folder() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    // SAFETY: the returned string is the shell's, read once and freed with the COM allocator.
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+        let path = p.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(p.0 as *const _));
+        path
+    }
+}
+
+/// 打开所在文件夹: the file's folder in Explorer with the file selected (`SHOpenFolderAndSelectItems`); the file
+/// itself is never opened. On the I/O thread, which has a COM apartment.
+fn reveal_in_folder(path: &Path) {
+    use ft_actions_win::System as _;
+    // A test build's system shows local folders for real too.
+    #[cfg(feature = "desktop-tests")]
+    let outcome = ft_actions_win::Recorder::default().select_in_folder(path);
+    #[cfg(not(feature = "desktop-tests"))]
+    let outcome = ft_actions_win::Shell.select_in_folder(path);
+    if !matches!(outcome, ft_actions_win::Outcome::Done) {
+        log(&format!("plugins: the folder of a written file could not be shown ({outcome:?})"));
+    }
+}
+
+/// How long a plug-in told to close may take over its `Close` before it is stopped.
+pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// What the panel says when its plug-in ran past the host's time for one message.
+pub const TIMED_OUT: &str = "插件处理超时，已停止";
+/// What the panel says when its plug-in was stopped by the program while the panel stayed.
+pub const CANCELLED: &str = "插件已停止";
+/// What the panel shows while its plug-in starts and has sent no tree yet.
+const STARTING: &str = "正在打开插件…";
 
 /// A dropped picture file larger than this is not decoded for a `picture` component (it can still be read by the
 /// plug-in).
 const MAX_PICTURE_FILE: u64 = 64 << 20;
-/// Messages a plug-in may send in answer to one of ours, counting the answers to its requests, before it is stopped
-/// for never ending.
-const MAX_ROUND: usize = 256;
 /// The second line of a plug-in's row, before the keyword.
 const ROW_PREFIX: &str = "插件 · ";
 /// The most plug-in rows the result area shows above the session's lines.
@@ -285,7 +508,148 @@ fn dropped_files(tree: &Tree, zone: &str, paths: Vec<PathBuf>) -> Vec<(PathBuf, 
     out
 }
 
-/// Work for the plug-ins' own thread, so that no file is read and no picture decoded on the window's thread.
+/// What the window hands the plug-in's thread, in order.
+#[derive(Clone, Debug)]
+enum Call {
+    Input(String),
+    Event(pui::Event),
+    Drop { zone: String, files: Vec<Dropped> },
+    FileRead { request: RequestId, outcome: FileOutcome, bytes: Vec<u8> },
+    Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
+    Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8> },
+    Close,
+}
+
+/// An action of the session's as the window's thread takes it: what the session alone knows (a dropped file's path,
+/// a picture's bytes) put in on the plug-in's thread.
+enum Step {
+    /// The tree, with the dropped files its pictures name.
+    Ui { tree: Tree, files: Vec<(FileId, PathBuf, u64)> },
+    /// A file to read; `size` is what it was dropped with.
+    Read { request: RequestId, path: PathBuf, size: u64 },
+    Write { request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf> },
+    Http { request: RequestId, url: String },
+    Picture { picture: PictureId, bytes: Vec<u8> },
+    Reveal { path: PathBuf },
+    Notify { text: String, level: Level },
+    Close,
+}
+
+/// The session's actions with what the window needs put in.
+fn steps(running: &dyn Running, actions: Vec<Action>) -> Vec<Step> {
+    actions
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Ui(tree) => {
+                let mut files = Vec::new();
+                collect_pictures(&tree.root, &mut |k| {
+                    if let pui::Picture::File { file } = k {
+                        if !files.iter().any(|(f, _, _)| *f == file) {
+                            if let Some(d) = running.file(file) {
+                                files.push((file, d.path, d.size));
+                            }
+                        }
+                    }
+                });
+                Some(Step::Ui { tree, files })
+            }
+            Action::Read { request, file, path } => {
+                let size = running.file(file).map_or(0, |d| d.size);
+                Some(Step::Read { request, path, size })
+            }
+            Action::Write { request, name, bytes, beside } => Some(Step::Write { request, name, bytes, beside }),
+            Action::Http { request, url, .. } => Some(Step::Http { request, url }),
+            Action::Picture(picture) => running.picture(picture).map(|bytes| Step::Picture { picture, bytes }),
+            Action::Reveal { path } => Some(Step::Reveal { path }),
+            Action::Notify { text, level } => Some(Step::Notify { text, level }),
+            Action::Close => Some(Step::Close),
+        })
+        .collect()
+}
+
+/// What comes back to the window's thread: from the I/O thread, or from a plug-in's thread (`calls` of the window's
+/// calls answered, the first being its start).
+enum Back {
+    Io(Done),
+    Plugin { open: u64, calls: usize, result: Result<Vec<Step>, Fault> },
+}
+
+/// Counts the plug-in threads alive, for the tests' check that a stopped plug-in's thread ends.
+struct Alive(Arc<AtomicUsize>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A plug-in's own thread: starts the plug-in, then hands it the window's calls in order and sends back what each
+/// gave. A newer input replaces one still waiting. It ends after a `Close`, the plug-in's own close or a fault, or
+/// when the window drops its end; the session (the module and its memory) goes with it.
+fn run_plugin(open: u64, opener: Opener, stop: Stop, calls: mpsc::Receiver<Call>, back: mpsc::Sender<Back>, wake: Arc<dyn Fn() + Send + Sync>, _alive: Alive) {
+    let send = |b: Back| {
+        if back.send(b).is_ok() {
+            wake();
+        }
+    };
+    let mut running = match opener(stop) {
+        Ok((r, actions)) => {
+            let s = steps(&*r, actions);
+            let ends = s.iter().any(|s| matches!(s, Step::Close));
+            send(Back::Plugin { open, calls: 1, result: Ok(s) });
+            if ends {
+                return;
+            }
+            r
+        }
+        Err(fault) => {
+            send(Back::Plugin { open, calls: 1, result: Err(fault) });
+            return;
+        }
+    };
+    let mut waiting: VecDeque<Call> = VecDeque::new();
+    loop {
+        if waiting.is_empty() {
+            match calls.recv() {
+                Ok(c) => waiting.push_back(c),
+                Err(_) => return,
+            }
+        }
+        waiting.extend(calls.try_iter());
+        let Some(mut call) = waiting.pop_front() else { continue };
+        let mut n = 1;
+        while matches!(call, Call::Input(_)) && matches!(waiting.front(), Some(Call::Input(_))) {
+            call = waiting.pop_front().expect("an input waits");
+            n += 1;
+        }
+        let closing = matches!(call, Call::Close);
+        let result = match call {
+            Call::Input(text) => running.input(&text),
+            Call::Event(e) => running.event(e),
+            Call::Drop { zone, files } => running.drop_files(&zone, files),
+            Call::FileRead { request, outcome, bytes } => running.file_read(request, outcome, bytes),
+            Call::Written { request, outcome } => running.written(request, outcome),
+            Call::Http { request, outcome, body } => running.http(request, outcome, body),
+            Call::Close => running.close(),
+        };
+        match result {
+            Ok(actions) => {
+                let s = steps(&*running, actions);
+                let ends = s.iter().any(|s| matches!(s, Step::Close));
+                send(Back::Plugin { open, calls: n, result: Ok(s) });
+                if closing || ends {
+                    return;
+                }
+            }
+            Err(fault) => {
+                send(Back::Plugin { open, calls: n, result: Err(fault) });
+                return;
+            }
+        }
+    }
+}
+
+/// Work for the plug-ins' I/O thread, so that no file is read, written or decoded on the window's thread.
 enum IoJob {
     /// A file read for the plug-in; `budget` is the size it was dropped with, the most read.
     Read { open: u64, request: RequestId, path: PathBuf, budget: u64 },
@@ -293,12 +657,16 @@ enum IoJob {
     File { open: u64, file: FileId, path: PathBuf },
     /// A picture the plug-in sent, decoded.
     Sent { open: u64, picture: PictureId, bytes: Vec<u8> },
+    /// A file the plug-in wrote.
+    Write { open: u64, request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf> },
+    /// 打开所在文件夹 for a file the plug-in wrote.
+    Reveal { open: u64, path: PathBuf },
 }
 
 impl IoJob {
     fn open(&self) -> u64 {
         match self {
-            IoJob::Read { open, .. } | IoJob::File { open, .. } | IoJob::Sent { open, .. } => *open,
+            IoJob::Read { open, .. } | IoJob::File { open, .. } | IoJob::Sent { open, .. } | IoJob::Write { open, .. } | IoJob::Reveal { open, .. } => *open,
         }
     }
 }
@@ -308,41 +676,42 @@ enum Done {
     Read { open: u64, request: RequestId, outcome: FileOutcome, bytes: Vec<u8> },
     File { open: u64, file: FileId, picture: Option<Picture> },
     Sent { open: u64, picture: PictureId, decoded: Option<Picture> },
+    Written { open: u64, request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
     Skipped,
 }
 
-/// The plug-ins' thread: jobs in, results out, and a wake for the window's thread after each result. It skips the
-/// jobs of a panel that closed, and ends when the [`Plugins`] that made it goes.
+/// The plug-ins' I/O thread: jobs in, results out to the window's results, and a wake after each. It skips the jobs
+/// of a panel that closed (a write too: nothing is written for a plug-in that is gone), and ends when the
+/// [`Plugins`] that made it goes. It holds a COM apartment for Explorer.
 struct Worker {
     jobs: mpsc::Sender<IoJob>,
-    done: mpsc::Receiver<Done>,
 }
 
 impl Worker {
-    fn spawn(wake: Arc<dyn Fn() + Send + Sync>, seen: Arc<AtomicU64>) -> Option<Worker> {
+    fn spawn(wake: Arc<dyn Fn() + Send + Sync>, seen: Arc<AtomicU64>, back: mpsc::Sender<Back>, system: System) -> Option<Worker> {
         let (jobs, rx) = mpsc::channel::<IoJob>();
-        let (tx, done) = mpsc::channel::<Done>();
         let spawned = std::thread::Builder::new().name("plugin-io".into()).spawn(move || {
+            let _apartment = crate::util::Apartment::enter();
             while let Ok(job) = rx.recv() {
-                let out = if job.open() != seen.load(Ordering::Acquire) { Done::Skipped } else { work(job) };
-                if tx.send(out).is_err() {
+                let out = if job.open() != seen.load(Ordering::Acquire) { Done::Skipped } else { work(job, &system) };
+                if back.send(Back::Io(out)).is_err() {
                     return;
                 }
                 wake();
             }
         });
         match spawned {
-            Ok(_) => Some(Worker { jobs, done }),
+            Ok(_) => Some(Worker { jobs }),
             Err(e) => {
-                log(&format!("plugins: the reading thread could not start ({e})"));
+                log(&format!("plugins: the I/O thread could not start ({e})"));
                 None
             }
         }
     }
 }
 
-/// One job, on the plug-ins' thread.
-fn work(job: IoJob) -> Done {
+/// One job, on the plug-ins' I/O thread.
+fn work(job: IoJob, system: &System) -> Done {
     match job {
         IoJob::Read { open, request, path, budget } => {
             let (outcome, bytes) = read_file(&path, budget);
@@ -350,6 +719,17 @@ fn work(job: IoJob) -> Done {
         }
         IoJob::File { open, file, path } => Done::File { open, file, picture: decode_file(&path) },
         IoJob::Sent { open, picture, bytes } => Done::Sent { open, picture, decoded: Picture::from_encoded(&bytes) },
+        IoJob::Write { open, request, name, bytes, beside } => {
+            let outcome = write_out(&name, &bytes, beside.as_deref(), || (system.downloads)());
+            if let Err(e) = &outcome {
+                log(&format!("plugins: {name:?} was not written ({e:?})"));
+            }
+            Done::Written { open, request, outcome }
+        }
+        IoJob::Reveal { path, .. } => {
+            (system.reveal)(&path);
+            Done::Skipped
+        }
     }
 }
 
@@ -376,22 +756,83 @@ fn read_file(path: &Path, budget: u64) -> (FileOutcome, Vec<u8>) {
     }
 }
 
+/// The most names a write tries (`name`, `name (1)`... `name (999)`) before it is answered `failed`.
+const MAX_NAMES: u32 = 1000;
+/// The mark of the web a written file carries: Windows treats it as downloaded from the internet (SmartScreen,
+/// Office's protected view), whatever its extension.
+const ZONE_MARK: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
+
+/// Writes a plug-in's file: into the folder of `beside` (a file the person dropped) or else of `downloads`, under
+/// `name` (already checked by the protocol: a plain name, no folder, no device name, no blocked extension), or
+/// `name (1)`, `name (2)`... when that is taken: a file is only ever created, never opened over one that is there, so
+/// neither the dropped file nor any other is overwritten. The file gets the mark of the web; one that cannot carry
+/// it is removed and the write fails. The path as written, or `failed`.
+pub fn write_out(name: &str, bytes: &[u8], beside: Option<&Path>, downloads: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, WriteOutcome> {
+    use std::io::Write;
+    let folder = match beside {
+        Some(b) => b.parent().map(Path::to_path_buf),
+        None => downloads(),
+    }
+    .ok_or(WriteOutcome::Failed)?;
+    // `a (compressed).png` → `a (compressed) (1).png`; a name without an extension takes the number at its end.
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    for n in 0..MAX_NAMES {
+        let candidate = match (n, ext) {
+            (0, _) => name.to_string(),
+            (n, Some(ext)) => format!("{stem} ({n}).{ext}"),
+            (n, None) => format!("{stem} ({n})"),
+        };
+        let path = folder.join(candidate);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(WriteOutcome::Failed),
+        };
+        let wrote = file.write_all(bytes).and_then(|_| file.flush());
+        drop(file);
+        if wrote.is_err() || mark_of_the_web(&path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            return Err(WriteOutcome::Failed);
+        }
+        return Ok(path);
+    }
+    Err(WriteOutcome::Failed)
+}
+
+/// The `Zone.Identifier` stream beside the file's data.
+fn mark_of_the_web(path: &Path) -> std::io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(PathBuf::from(stream), ZONE_MARK)
+}
+
 /// The bytes a decoded picture holds.
 fn picture_bytes(p: &Picture) -> u64 {
     let (w, h) = p.size();
     u64::from(w) * u64::from(h) * 4
 }
 
-/// The open plug-in.
+/// The open plug-in, as the window's thread knows it.
 struct Open {
-    /// This panel's number: the jobs it started carry it, and a result for another panel is dropped.
+    /// This panel's number: the jobs it started and its plug-in's answers carry it, and a result for another panel
+    /// is dropped.
     seq: u64,
     index: usize,
-    instance: Box<dyn Instance>,
+    /// The plug-in's thread, while it runs; `None` once it stopped and the panel stays to say so.
+    calls: Option<mpsc::Sender<Call>>,
+    stop: Stop,
+    /// Calls handed to the plug-in's thread (its start among them) and not answered yet: while any is, the plug-in
+    /// is at work.
+    busy: usize,
     tree: Option<Rc<Tree>>,
-    /// The files dropped on the panel, by the ids they were given, with their sizes then.
-    files: Vec<(FileId, PathBuf, u64)>,
-    next_file: u32,
+    /// The dropped files the trees named as pictures, by the numbers the session gave them, with their sizes then.
+    files: HashMap<FileId, (PathBuf, u64)>,
     /// The pictures the plug-in sent, decoded; `fresh` while no tree came since it arrived (a picture may come
     /// before the tree that shows it).
     sent: HashMap<PictureId, (Picture, bool)>,
@@ -449,23 +890,48 @@ pub struct Plugins {
     /// shows.
     selected: Option<usize>,
     icons: HashMap<String, Option<Picture>>,
-    /// Told from the plug-ins' thread after each result, so the window's thread takes it ([`Plugins::poll`]).
+    /// Told from the plug-ins' threads after each result, so the window's thread takes it ([`Plugins::poll`]).
     wake: Arc<dyn Fn() + Send + Sync>,
-    /// The plug-ins' thread, started with the first job.
+    system: System,
+    /// What the threads send back, and the end they send it on.
+    results: mpsc::Receiver<Back>,
+    results_to: mpsc::Sender<Back>,
+    /// The I/O thread, started with the first job.
     worker: Option<Worker>,
-    /// The panel whose jobs are wanted (the open one's `seq`), shared with the thread.
+    /// The panel whose jobs are wanted (the open one's `seq`), shared with the I/O thread.
     current: Arc<AtomicU64>,
     seq: u64,
-    /// Jobs sent and not come back.
+    /// I/O jobs sent and not come back.
     pending: usize,
+    /// The plug-in threads alive.
+    alive: Arc<AtomicUsize>,
 }
 
 impl Plugins {
-    /// `wake` is called on the plug-ins' thread whenever a result waits for [`Plugins::poll`].
+    /// `wake` is called on the plug-ins' threads whenever a result waits for [`Plugins::poll`].
     pub fn new(runtime: Box<dyn Runtime>, wake: Arc<dyn Fn() + Send + Sync>) -> Plugins {
+        Plugins::with_system(runtime, wake, System::real())
+    }
+
+    pub fn with_system(runtime: Box<dyn Runtime>, wake: Arc<dyn Fn() + Send + Sync>, system: System) -> Plugins {
         // The rows' icons, decoded once: a plug-in's icon is a small PNG beside its manifest.
         let icons = runtime.plugins().iter().map(|p| (p.id.clone(), runtime.icon(&p.id).and_then(|bytes| Picture::from_encoded(&bytes)))).collect();
-        Plugins { runtime, open: None, selected: None, icons, wake, worker: None, current: Arc::new(AtomicU64::new(0)), seq: 0, pending: 0 }
+        let (results_to, results) = mpsc::channel();
+        Plugins {
+            runtime,
+            open: None,
+            selected: None,
+            icons,
+            wake,
+            system,
+            results,
+            results_to,
+            worker: None,
+            current: Arc::new(AtomicU64::new(0)),
+            seq: 0,
+            pending: 0,
+            alive: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -475,6 +941,10 @@ impl Plugins {
     /// The open plug-in's manifest.
     pub fn open_plugin(&self) -> Option<&Plugin> {
         self.open.as_ref().and_then(|o| self.runtime.plugins().get(o.index))
+    }
+
+    fn open_id_or_empty(&self) -> String {
+        self.open_plugin().map(|p| p.id.clone()).unwrap_or_default()
     }
 
     /// The plug-in rows for the typed text while no panel is open.
@@ -520,8 +990,9 @@ impl Plugins {
         out
     }
 
-    /// Opens the plug-in of row `row` of the rows for `text`, with what follows the keyword as its first input.
-    /// `false` when it could not be opened or closed itself at once.
+    /// Opens the plug-in of row `row` of the rows for `text`, with what follows the keyword as its first input. The
+    /// plug-in starts on its own thread; the panel shows 正在打开插件… until its first tree. `false` when there is
+    /// no such row or its thread could not start.
     pub fn open_row(&mut self, row: usize, text: &str) -> bool {
         let Some(m) = self.matches(text).into_iter().nth(row) else { return false };
         let rest = rest_of(text);
@@ -532,20 +1003,32 @@ impl Plugins {
         self.close();
         let Some(plugin) = self.runtime.plugins().get(index) else { return false };
         let id = plugin.id.clone();
-        let Some(instance) = self.runtime.open(&id) else {
+        let Some(opener) = self.runtime.opener(&id) else {
             log(&format!("plugin {id}: could not be opened"));
             return false;
         };
-        log(&format!("plugin {id}: opened"));
         self.seq += 1;
-        self.current.store(self.seq, Ordering::Release);
+        let seq = self.seq;
+        let stop = Stop::new();
+        let (calls, rx) = mpsc::channel::<Call>();
+        let (back, wake, thread_stop) = (self.results_to.clone(), self.wake.clone(), stop.clone());
+        self.alive.fetch_add(1, Ordering::AcqRel);
+        let alive = Alive(self.alive.clone());
+        let started = std::thread::Builder::new().name(format!("plugin {id}")).spawn(move || run_plugin(seq, opener, thread_stop, rx, back, wake, alive));
+        if let Err(e) = started {
+            log(&format!("plugin {id}: its thread could not start ({e})"));
+            return false;
+        }
+        log(&format!("plugin {id}: opened"));
+        self.current.store(seq, Ordering::Release);
         self.open = Some(Open {
-            seq: self.seq,
+            seq,
             index,
-            instance,
+            calls: Some(calls),
+            stop,
+            busy: 1,
             tree: None,
-            files: Vec::new(),
-            next_file: 1,
+            files: HashMap::new(),
             sent: HashMap::new(),
             sending: HashMap::new(),
             decoded: HashMap::new(),
@@ -556,16 +1039,25 @@ impl Plugins {
             notice: None,
         });
         self.selected = None;
-        let mut outcome = self.send(ToPlugin::Open { api: API }, Vec::new());
-        if !outcome.closed && !rest.is_empty() {
-            outcome = self.send(ToPlugin::Input { text: rest.to_string() }, Vec::new());
+        if !rest.is_empty() {
+            self.call(Call::Input(rest.to_string()));
         }
-        !outcome.closed
+        true
+    }
+
+    /// A call to the open plug-in's thread. Nothing once the plug-in has stopped.
+    fn call(&mut self, call: Call) {
+        let Some(open) = self.open.as_mut() else { return };
+        let Some(calls) = open.calls.as_ref() else { return };
+        if calls.send(call).is_ok() {
+            open.busy += 1;
+        }
     }
 
     /// The text of the box while the panel is open: the plug-in's input.
     pub fn input(&mut self, text: &str) -> Outcome {
-        self.send(ToPlugin::Input { text: text.to_string() }, Vec::new())
+        self.call(Call::Input(text.to_string()));
+        Outcome::default()
     }
 
     /// What the person did in the panel. Checked against the tree on screen first: an event for a component that
@@ -575,47 +1067,73 @@ impl Plugins {
         match event {
             PanelEvent::Component(e) => {
                 if !event_fits(&tree, &e) {
-                    log(&format!("plugin {}: an event no longer fits the panel; not handed on", self.open_plugin().map(|p| p.id.clone()).unwrap_or_default()));
+                    log(&format!("plugin {}: an event no longer fits the panel; not handed on", self.open_id_or_empty()));
                     return Outcome::default();
                 }
-                self.send(ToPlugin::Event { event: e }, Vec::new())
+                self.call(Call::Event(e));
             }
             PanelEvent::Dropped { id, paths } => {
-                let taken = dropped_files(&tree, &id, paths);
-                let Some(open) = self.open.as_mut() else { return Outcome::default() };
-                let mut files = Vec::new();
-                for (path, size) in taken {
-                    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-                    let file = FileId(open.next_file);
-                    open.next_file += 1;
-                    open.files.push((file, path, size));
-                    files.push(DroppedFile { file, name, size });
-                }
+                let files: Vec<Dropped> = dropped_files(&tree, &id, paths)
+                    .into_iter()
+                    .filter_map(|(path, size)| {
+                        let name = path.file_name()?.to_string_lossy().into_owned();
+                        Some(Dropped { path, name, size })
+                    })
+                    .collect();
                 if files.is_empty() {
                     return Outcome::default();
                 }
-                log(&format!("plugin {}: {} file(s) dropped on {id}", self.open_plugin().map(|p| p.id.clone()).unwrap_or_default(), files.len()));
-                self.send(ToPlugin::Event { event: pui::Event::Dropped { id, files } }, Vec::new())
+                log(&format!("plugin {}: {} file(s) dropped on {id}", self.open_id_or_empty(), files.len()));
+                self.call(Call::Drop { zone: id, files });
+            }
+        }
+        Outcome::default()
+    }
+
+    /// The person closes the panel (Esc, the window's hide, Alt+F4, a confirm step): a plug-in at work is stopped
+    /// at once; an idle one is told `Close` and stopped if it is not done in [`CLOSE_GRACE`]. Its thread ends within
+    /// a fuel slice of the stop, and the session goes with it. What the panel held (pictures, the reads and decodes
+    /// on their way) goes now. Nothing when none is open.
+    pub fn close(&mut self) {
+        let Some(open) = self.open.take() else { return };
+        // The I/O thread skips what is still queued for this panel.
+        self.current.store(0, Ordering::Release);
+        let id = self.runtime.plugins().get(open.index).map(|p| p.id.clone()).unwrap_or_default();
+        match open.calls {
+            None => log(&format!("plugin {id}: closed")),
+            Some(_) if open.busy > 0 => {
+                open.stop.stop();
+                log(&format!("plugin {id}: closed while at work; stopped"));
+            }
+            Some(calls) => {
+                if calls.send(Call::Close).is_ok() {
+                    let stop = open.stop.clone();
+                    let _ = std::thread::Builder::new().name("plugin close".into()).spawn(move || {
+                        std::thread::sleep(CLOSE_GRACE);
+                        stop.stop();
+                    });
+                }
+                log(&format!("plugin {id}: closed"));
             }
         }
     }
 
-    /// Closes the panel: the plug-in is told and dropped, and what it held (its pictures, the reads and decodes on
-    /// their way) goes with it. Nothing when none is open.
-    pub fn close(&mut self) {
-        if let Some(mut open) = self.open.take() {
-            // The thread skips what is still queued for this panel.
+    /// The panel goes without a word to the plug-in: it closed itself or stopped, and its thread has ended.
+    fn end(&mut self) {
+        if let Some(open) = self.open.take() {
             self.current.store(0, Ordering::Release);
-            let id = self.runtime.plugins().get(open.index).map(|p| p.id.clone()).unwrap_or_default();
-            let _ = open.instance.handle(ToPlugin::Close, &[]);
-            log(&format!("plugin {id}: closed"));
+            open.stop.stop();
         }
     }
 
-    /// The panel's picture for the window, while one is open and the plug-in has sent its tree.
+    /// The panel's picture for the window while one is open: the plug-in's tree, or 正在打开插件… until it comes.
     pub fn panel_scene(&self) -> Option<PanelScene> {
         let open = self.open.as_ref()?;
-        let tree = open.tree.clone()?;
+        let Some(tree) = open.tree.clone() else {
+            let text = if open.calls.is_some() { STARTING } else { "" };
+            let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
+            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone() });
+        };
         let mut pictures = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
             let found = match k {
@@ -636,51 +1154,94 @@ impl Plugins {
         self.panel_scene().map(|s| plugin_panel::wanted_height(&s))
     }
 
-    /// The results of the plug-ins' thread that came back: each read answered to the plug-in, each picture kept for
-    /// the panel. `None` when nothing came back; otherwise what the answers did to the panel.
+    /// What the plug-ins' threads sent back: the plug-in's steps carried out, each read and write answered, each
+    /// picture kept for the panel. `None` when nothing came back; otherwise what it did to the panel.
     pub fn poll(&mut self) -> Option<Outcome> {
         let mut any = false;
         let mut outcome = Outcome::default();
-        while let Some(done) = self.worker.as_ref().and_then(|w| w.done.try_recv().ok()) {
+        while let Ok(back) = self.results.try_recv() {
             any = true;
-            if self.take(done).closed {
+            if self.take(back).closed {
                 outcome.closed = true;
             }
         }
         any.then_some(outcome)
     }
 
-    /// One result of the plug-ins' thread.
-    fn take(&mut self, done: Done) -> Outcome {
+    fn take(&mut self, back: Back) -> Outcome {
+        match back {
+            Back::Io(done) => self.take_io(done),
+            Back::Plugin { open, calls, result } => {
+                let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
+                o.busy = o.busy.saturating_sub(calls);
+                match result {
+                    Ok(steps) => {
+                        for step in steps {
+                            if self.act(step).closed {
+                                return Outcome { closed: true };
+                            }
+                        }
+                        Outcome::default()
+                    }
+                    Err(fault) => self.fault(fault),
+                }
+            }
+        }
+    }
+
+    /// The plug-in stopped. Out of time, the panel stays to say so (and so does a stop the program made while the
+    /// panel stayed); any other fault closes it.
+    fn fault(&mut self, fault: Fault) -> Outcome {
+        let id = self.open_id_or_empty();
+        let text = match fault {
+            Fault::Trap(Trap::Time) => TIMED_OUT,
+            Fault::Trap(Trap::Cancelled) => CANCELLED,
+            other => {
+                log(&format!("plugin {id}: stopped; {other:?}"));
+                self.end();
+                return Outcome { closed: true };
+            }
+        };
+        log(&format!("plugin {id}: stopped; {fault:?}"));
+        if let Some(o) = self.open.as_mut() {
+            o.calls = None;
+            o.busy = 0;
+            o.notice = Some(Notice { text: text.into(), level: Level::Error });
+        }
+        Outcome::default()
+    }
+
+    /// One result of the I/O thread.
+    fn take_io(&mut self, done: Done) -> Outcome {
         self.pending = self.pending.saturating_sub(1);
         match done {
-            Done::Skipped => Outcome::default(),
+            Done::Skipped => {}
             Done::Read { open, request, outcome, bytes } => {
                 let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
                 // The read's count comes off now; the bytes go to the plug-in at once and are not kept.
                 let counted = o.reading_by.remove(&request).unwrap_or(0);
                 o.reading = o.reading.saturating_sub(counted);
-                self.send(ToPlugin::File { request, outcome }, bytes)
+                self.call(Call::FileRead { request, outcome, bytes });
+            }
+            Done::Written { open, request, outcome } => {
+                if self.open.as_ref().is_some_and(|o| o.seq == open) {
+                    self.call(Call::Written { request, outcome });
+                }
             }
             Done::File { open, file, picture } => {
                 let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
                 o.decoding.retain(|f| *f != file);
                 o.picture_bytes = o.picture_bytes.saturating_sub(DECODE_RESERVE);
-                let shown = o.tree.as_ref().is_some_and(|t| {
-                    let mut named = false;
-                    collect_pictures(&t.root, &mut |k| named |= k == pui::Picture::File { file });
-                    named
-                });
+                let shown = o.tree.as_ref().is_some_and(|t| names(t, pui::Picture::File { file }));
                 // A picture the tree stopped showing while it was decoded is let go at once.
                 if shown {
                     o.picture_bytes += picture.as_ref().map_or(0, picture_bytes);
                     o.decoded.insert(file, picture);
                 }
                 self.want_pictures();
-                Outcome::default()
             }
             Done::Sent { open, picture, decoded } => {
-                let id = self.open_plugin().map(|p| p.id.clone()).unwrap_or_default();
+                let id = self.open_id_or_empty();
                 let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
                 let held = o.sending.remove(&picture).unwrap_or(0);
                 o.picture_bytes = o.picture_bytes.saturating_sub(held);
@@ -688,11 +1249,7 @@ impl Plugins {
                     Some(p) => {
                         o.picture_bytes += picture_bytes(&p);
                         // Fresh while no tree that shows it has come: the tree on screen may already be that tree.
-                        let shown = o.tree.as_ref().is_some_and(|t| {
-                            let mut named = false;
-                            collect_pictures(&t.root, &mut |k| named |= k == pui::Picture::Sent { picture });
-                            named
-                        });
+                        let shown = o.tree.as_ref().is_some_and(|t| names(t, pui::Picture::Sent { picture }));
                         if let Some((old, _)) = o.sent.insert(picture, (p, !shown)) {
                             o.picture_bytes = o.picture_bytes.saturating_sub(picture_bytes(&old));
                         }
@@ -700,15 +1257,15 @@ impl Plugins {
                     None => log(&format!("plugin {id}: picture {} is not a picture it may send; not shown", picture.0)),
                 }
                 self.want_pictures();
-                Outcome::default()
             }
         }
+        Outcome::default()
     }
 
-    /// A job for the plug-ins' thread, which starts with the first. `false` when it could not be handed over.
+    /// A job for the plug-ins' I/O thread, which starts with the first. `false` when it could not be handed over.
     fn submit(&mut self, job: IoJob) -> bool {
         if self.worker.is_none() {
-            self.worker = Worker::spawn(self.wake.clone(), self.current.clone());
+            self.worker = Worker::spawn(self.wake.clone(), self.current.clone(), self.results_to.clone(), self.system.clone());
         }
         let Some(w) = self.worker.as_ref() else { return false };
         if w.jobs.send(job).is_err() {
@@ -737,8 +1294,8 @@ impl Plugins {
             if o.decoded.contains_key(&file) || o.decoding.contains(&file) {
                 continue;
             }
-            let Some((_, path, size)) = o.files.iter().find(|(f, _, _)| *f == file).cloned() else {
-                // Not a file of this panel's: nothing to show.
+            let Some((path, size)) = o.files.get(&file).cloned() else {
+                // Not a file dropped on this panel: nothing to show.
                 o.decoded.insert(file, None);
                 continue;
             };
@@ -762,136 +1319,90 @@ impl Plugins {
         }
     }
 
-    /// One message to the plug-in, and everything it answers with, acted on in order.
-    fn send(&mut self, message: ToPlugin, payload: Vec<u8>) -> Outcome {
-        if self.open.is_none() {
-            return Outcome::default();
-        }
-        let mut queue = vec![(message, payload)];
-        let mut handled = 0usize;
-        while let Some((message, payload)) = queue.pop() {
-            let Some(open) = self.open.as_mut() else { return Outcome { closed: true } };
-            let replies = open.instance.handle(message, &payload);
-            drop(payload);
-            for (reply, payload) in replies {
-                handled += 1;
-                if handled > MAX_ROUND {
-                    self.stop("it answered one message with more than the limit");
-                    return Outcome { closed: true };
-                }
-                if let Err(fault) = reply.check(payload.len()) {
-                    self.stop(&format!("a message failed the check: {fault:?}"));
-                    return Outcome { closed: true };
-                }
-                if let Some(next) = self.act(reply, payload) {
-                    queue.push(next);
-                }
-                if self.open.is_none() {
-                    return Outcome { closed: true };
-                }
-            }
-        }
-        Outcome { closed: false }
-    }
-
-    /// One message from the plug-in. A request answered at once comes back as the next message to send; a read and
-    /// a picture's decoding go to the plug-ins' thread and are answered from [`Plugins::poll`].
-    fn act(&mut self, reply: FromPlugin, payload: Vec<u8>) -> Option<(ToPlugin, Vec<u8>)> {
-        let plugin = self.open_plugin().cloned();
-        let id = plugin.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| "?".into());
-        match reply {
-            FromPlugin::Ui { tree } => {
+    /// One step of the plug-in's, carried out. Reads, writes, decodes and 打开所在文件夹 go to the I/O thread; a
+    /// read past the limits is answered at once.
+    fn act(&mut self, step: Step) -> Outcome {
+        let id = self.open_id_or_empty();
+        let Some(open) = self.open.as_mut() else { return Outcome { closed: true } };
+        let seq = open.seq;
+        match step {
+            Step::Ui { tree, files } => {
+                // The session checked it; checked again, as everything drawn is.
                 if let Err(fault) = tree.check() {
-                    self.stop(&format!("its tree failed the check: {fault:?}"));
-                    return None;
+                    log(&format!("plugin {id}: stopped; its tree failed the check: {fault:?}"));
+                    self.end();
+                    return Outcome { closed: true };
                 }
-                let open = self.open.as_mut()?;
+                open.files.extend(files.into_iter().map(|(f, p, s)| (f, (p, s))));
                 open.let_go(&tree);
                 open.tree = Some(Rc::new(tree));
-                // The dropped files the tree shows as pictures are decoded on the plug-ins' thread, once each.
+                // The dropped files the tree shows as pictures are decoded on the I/O thread, once each.
                 self.want_pictures();
-                None
             }
-            FromPlugin::Read { request, file } => {
-                let allowed = plugin.as_ref().is_some_and(|p| p.files.read);
-                let open = self.open.as_mut()?;
-                let seq = open.seq;
-                let found = open.files.iter().find(|(f, _, _)| *f == file).map(|(_, p, s)| (p.clone(), *s));
-                let refused = match (allowed, found) {
-                    (false, _) => FileOutcome::Refused,
-                    (true, None) => FileOutcome::Missing,
-                    (true, Some((_, size))) if size > MAX_PAYLOAD as u64 => FileOutcome::TooLarge { size },
-                    (true, Some(_)) if open.reading_by.contains_key(&request) => {
-                        log(&format!("plugin {id}: read request {} is already on its way; answered failed", request.0));
-                        FileOutcome::Failed
-                    }
-                    (true, Some((_, size))) if open.reading_by.len() >= MAX_READS || open.reading + size > MAX_READING => {
-                        log(&format!("plugin {id}: a read past the host's limit of reads on their way; answered failed"));
-                        FileOutcome::Failed
-                    }
-                    (true, Some((path, size))) => {
-                        open.reading_by.insert(request, size);
-                        open.reading += size;
-                        if self.submit(IoJob::Read { open: seq, request, path, budget: size }) {
-                            return None;
-                        }
+            Step::Read { request, path, size } => {
+                let refused = if size > MAX_PAYLOAD as u64 {
+                    Some(FileOutcome::TooLarge { size })
+                } else if open.reading_by.len() >= MAX_READS || open.reading + size > MAX_READING {
+                    log(&format!("plugin {id}: a read past the host's limit of reads on their way; answered failed"));
+                    Some(FileOutcome::Failed)
+                } else {
+                    open.reading_by.insert(request, size);
+                    open.reading += size;
+                    if self.submit(IoJob::Read { open: seq, request, path, budget: size }) {
+                        None
+                    } else {
                         if let Some(open) = self.open.as_mut() {
                             open.reading_by.remove(&request);
                             open.reading = open.reading.saturating_sub(size);
                         }
-                        FileOutcome::Failed
+                        Some(FileOutcome::Failed)
                     }
                 };
-                Some((ToPlugin::File { request, outcome: refused }, Vec::new()))
+                if let Some(outcome) = refused {
+                    self.call(Call::FileRead { request, outcome, bytes: Vec::new() });
+                }
             }
-            // Where a written file goes is the host crate's to settle with the person; until it is wired in, no
-            // place is agreed.
-            FromPlugin::Write { request, name, .. } => {
-                log(&format!("plugin {id}: asked to write {name:?}; no place is agreed in this build"));
-                Some((ToPlugin::Written { request, outcome: WriteOutcome::Declined }, Vec::new()))
+            Step::Write { request, name, bytes, beside } => {
+                if !self.submit(IoJob::Write { open: seq, request, name, bytes, beside }) {
+                    self.call(Call::Written { request, outcome: Err(WriteOutcome::Failed) });
+                }
             }
-            // The system's HTTP goes through the host crate too; nothing is sent from here.
-            FromPlugin::Http { request, url, .. } => {
+            // The system's HTTP is not wired in yet: nothing is sent from here.
+            Step::Http { request, url } => {
                 log(&format!("plugin {id}: asked for {url}; no request goes out in this build"));
-                Some((ToPlugin::Http { request, outcome: HttpOutcome::Unreachable }, Vec::new()))
+                self.call(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new() });
             }
-            FromPlugin::Picture { picture } => {
-                let open = self.open.as_mut()?;
-                let held = payload.len() as u64 + DECODE_RESERVE;
+            Step::Picture { picture, bytes } => {
+                let held = bytes.len() as u64 + DECODE_RESERVE;
                 // A picture sent again before the last of that id was decoded: the newer one counts instead.
                 let before = open.sending.remove(&picture).unwrap_or(0);
                 open.picture_bytes = open.picture_bytes.saturating_sub(before);
                 if open.picture_bytes + held > MAX_PICTURE_BYTES {
                     log(&format!("plugin {id}: picture {} is past the host's limit for pictures; not shown", picture.0));
-                    return None;
+                    return Outcome::default();
                 }
                 open.picture_bytes += held;
                 open.sending.insert(picture, held);
-                let seq = open.seq;
-                if !self.submit(IoJob::Sent { open: seq, picture, bytes: payload }) {
+                if !self.submit(IoJob::Sent { open: seq, picture, bytes }) {
                     if let Some(open) = self.open.as_mut() {
                         open.sending.remove(&picture);
                         open.picture_bytes = open.picture_bytes.saturating_sub(held);
                     }
                 }
-                None
             }
-            FromPlugin::Notify { text, level } => {
-                self.open.as_mut()?.notice = Some(Notice { text, level });
-                None
+            // The session lets one through per call, in answer to the person's action, for a file this plug-in wrote.
+            Step::Reveal { path } => {
+                log(&format!("plugin {id}: shows the folder of a file it wrote"));
+                self.submit(IoJob::Reveal { open: seq, path });
             }
-            FromPlugin::Close => {
-                self.close();
-                None
+            Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
+            Step::Close => {
+                log(&format!("plugin {id}: closed itself"));
+                self.end();
+                return Outcome { closed: true };
             }
         }
-    }
-
-    /// A plug-in at fault is stopped: told to close, dropped, its panel gone.
-    fn stop(&mut self, why: &str) {
-        let id = self.open_plugin().map(|p| p.id.clone()).unwrap_or_default();
-        log(&format!("plugin {id}: stopped; {why}"));
-        self.close();
+        Outcome::default()
     }
 
     /// Test builds: the open plug-in's id, for the state file.
@@ -900,18 +1411,32 @@ impl Plugins {
         self.open_plugin().map(|p| p.id.clone())
     }
 
-    /// Unit tests: waits for every job on its way and takes the results, as the window's thread would.
+    /// Unit tests: waits for every call and job on its way and takes the results, as the window's thread would.
     #[cfg(test)]
     fn settle(&mut self) -> Outcome {
         let mut outcome = Outcome::default();
-        while self.pending > 0 {
-            let done = self.worker.as_ref().and_then(|w| w.done.recv_timeout(std::time::Duration::from_secs(10)).ok()).expect("a result from the plug-ins' thread");
-            if self.take(done).closed {
+        while self.pending > 0 || self.open.as_ref().is_some_and(|o| o.busy > 0) {
+            let back = self.results.recv_timeout(Duration::from_secs(20)).expect("a result from the plug-ins' threads");
+            if self.take(back).closed {
                 outcome.closed = true;
             }
         }
         outcome
     }
+}
+
+impl Drop for Plugins {
+    /// The program ends: an open panel's plug-in is closed (or stopped) as on any close.
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Whether the tree names this picture.
+fn names(tree: &Tree, picture: pui::Picture) -> bool {
+    let mut named = false;
+    collect_pictures(&tree.root, &mut |k| named |= k == picture);
+    named
 }
 
 /// Every picture a tree names: the `picture` components and the list rows' icons.
@@ -924,7 +1449,7 @@ fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
     }
 }
 
-/// A dropped file as a picture, when it is one and not too large. On the plug-ins' thread.
+/// A dropped file as a picture, when it is one and not too large. On the I/O thread.
 fn decode_file(path: &Path) -> Option<Picture> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_PICTURE_FILE {
@@ -937,10 +1462,14 @@ fn decode_file(path: &Path) -> Option<Picture> {
 #[cfg(test)]
 mod panel_tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
     use ft_plugin_core::manifest::Files;
-    use ft_plugin_core::protocol::Level;
-    use ft_plugin_core::ui::TextStyle;
     use ft_plugin_core::version::Version;
+    use ft_plugin_core::API;
 
     /// No wake: the tests take the results themselves ([`Plugins::settle`]).
     fn quiet() -> Arc<dyn Fn() + Send + Sync> {
@@ -961,6 +1490,162 @@ mod panel_tests {
             net: vec![],
             icon: None,
         }
+    }
+
+    /// What a scripted plug-in got, in order.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Got {
+        Open,
+        Input(String),
+        Event(pui::Event),
+        File { request: RequestId, outcome: FileOutcome, len: usize },
+        Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
+        Http(RequestId),
+        Close,
+    }
+
+    type Seen = Arc<Mutex<Vec<Got>>>;
+    type FileMap = Arc<Mutex<BTreeMap<FileId, Dropped>>>;
+    type Pictures = Arc<Mutex<HashMap<PictureId, Vec<u8>>>>;
+
+    /// What a script sees besides the message: the files dropped so far and the plug-in's stop.
+    struct Ctx<'a> {
+        files: &'a BTreeMap<FileId, Dropped>,
+        stop: &'a Stop,
+    }
+
+    type Script = Box<dyn FnMut(&Got, &Ctx) -> Result<Vec<Action>, Fault> + Send>;
+
+    /// A plug-in run by a closure in place of the session: it numbers dropped files as the session does and tells
+    /// them as a `dropped` event; every message it gets is recorded.
+    struct Scripted {
+        script: Script,
+        seen: Seen,
+        files: FileMap,
+        next_file: u32,
+        pictures: Pictures,
+        stop: Stop,
+    }
+
+    impl Scripted {
+        fn got(&mut self, got: Got) -> Result<Vec<Action>, Fault> {
+            self.seen.lock().unwrap().push(got.clone());
+            let files = self.files.lock().unwrap().clone();
+            (self.script)(&got, &Ctx { files: &files, stop: &self.stop })
+        }
+    }
+
+    impl Running for Scripted {
+        fn input(&mut self, text: &str) -> Result<Vec<Action>, Fault> {
+            self.got(Got::Input(text.into()))
+        }
+        fn event(&mut self, event: pui::Event) -> Result<Vec<Action>, Fault> {
+            self.got(Got::Event(event))
+        }
+        fn drop_files(&mut self, zone: &str, files: Vec<Dropped>) -> Result<Vec<Action>, Fault> {
+            let mut told = Vec::new();
+            for d in files {
+                self.next_file += 1;
+                let file = FileId(self.next_file);
+                told.push(pui::DroppedFile { file, name: d.name.clone(), size: d.size });
+                self.files.lock().unwrap().insert(file, d);
+            }
+            self.got(Got::Event(pui::Event::Dropped { id: zone.into(), files: told }))
+        }
+        fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) -> Result<Vec<Action>, Fault> {
+            self.got(Got::File { request, outcome, len: bytes.len() })
+        }
+        fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault> {
+            self.got(Got::Written { request, outcome })
+        }
+        fn http(&mut self, request: RequestId, _: HttpOutcome, _: Vec<u8>) -> Result<Vec<Action>, Fault> {
+            self.got(Got::Http(request))
+        }
+        fn close(&mut self) -> Result<Vec<Action>, Fault> {
+            self.got(Got::Close)
+        }
+        fn picture(&self, id: PictureId) -> Option<Vec<u8>> {
+            self.pictures.lock().unwrap().get(&id).cloned()
+        }
+        fn file(&self, id: FileId) -> Option<Dropped> {
+            self.files.lock().unwrap().get(&id).cloned()
+        }
+    }
+
+    /// The plug-ins, the first of which opens as the scripted one (once).
+    struct Once(Vec<Plugin>, RefCell<Option<Script>>, Seen, FileMap, Pictures);
+
+    impl Runtime for Once {
+        fn plugins(&self) -> &[Plugin] {
+            &self.0
+        }
+        fn icon(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn opener(&self, _: &str) -> Option<Opener> {
+            let script = self.1.borrow_mut().take()?;
+            let (seen, files, pictures) = (self.2.clone(), self.3.clone(), self.4.clone());
+            Some(Box::new(move |stop: Stop| {
+                let mut s = Scripted { script, seen, files, next_file: 0, pictures, stop };
+                let first = s.got(Got::Open)?;
+                Ok((Box::new(s) as Box<dyn Running>, first))
+            }))
+        }
+    }
+
+    struct Harness {
+        p: Plugins,
+        seen: Seen,
+        files: FileMap,
+        pictures: Pictures,
+    }
+
+    fn scripted_among(plugins: Vec<Plugin>, script: Script) -> Harness {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let p = Plugins::new(Box::new(Once(plugins, RefCell::new(Some(script)), seen.clone(), files.clone(), pictures.clone())), quiet());
+        Harness { p, seen, files, pictures }
+    }
+
+    fn scripted(script: Script) -> Harness {
+        scripted_among(vec![plugin("p", &["p"])], script)
+    }
+
+    fn ui(root: Node) -> Action {
+        Action::Ui(Tree { root })
+    }
+
+    fn node(id: &str, kind: Kind) -> Node {
+        Node { id: id.into(), kind }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ft-plugin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Takes one result from the plug-ins' threads, as one wake of the window's thread would.
+    fn one(p: &mut Plugins) -> Outcome {
+        let back = p.results.recv_timeout(Duration::from_secs(20)).expect("a result from the plug-ins' threads");
+        p.take(back)
+    }
+
+    /// Takes results until the plug-in has answered every call, leaving the I/O thread's for later.
+    fn answered(p: &mut Plugins) {
+        while p.open.as_ref().is_some_and(|o| o.busy > 0) {
+            one(p);
+        }
+    }
+
+    /// Waits until no plug-in thread is alive; how long it took.
+    fn threads_end(p: &Plugins, within: Duration) -> Duration {
+        let t = Instant::now();
+        while p.alive.load(Ordering::Acquire) > 0 {
+            assert!(t.elapsed() < within, "a plug-in thread is still alive after {:?}", t.elapsed());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        t.elapsed()
     }
 
     #[test]
@@ -1001,8 +1686,9 @@ mod panel_tests {
         assert_eq!(move_selection(Arrow::Down, None, 0, 3, Some(0)), Move::Session);
     }
 
-    /// The mock plug-in through the whole path: opened by its keyword with a first input, its tree drawn, a dropped
-    /// file numbered and read back, a notice shown, a row button acted on, and Esc's close told.
+    /// The mock plug-in through the whole path: opened by its keyword with a first input on its own thread, its tree
+    /// drawn, a dropped file numbered and read back, a notice shown, a row button acted on, a sent picture, and its
+    /// own close.
     #[test]
     fn the_mock_opens_takes_a_drop_reads_it_and_closes() {
         let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
@@ -1013,12 +1699,12 @@ mod panel_tests {
         assert!(p.open_row(0, "mock 你好"));
         assert!(p.is_open());
         assert_eq!(p.open_plugin().map(|x| x.id.as_str()), Some(mock::ID));
+        p.settle();
         let scene = p.panel_scene().expect("a tree");
         assert!(scene.tree.find("input").is_some_and(|n| matches!(&n.kind, Kind::Text { text, .. } if text.contains("你好"))), "{:?}", scene.tree);
         assert!(p.panel_height().unwrap() > 0.0);
 
-        let dir = std::env::temp_dir().join(format!("ft-plugin-mock-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("mock");
         let png = dir.join("one.png");
         let mut bytes = Vec::new();
         image_png(&mut bytes);
@@ -1033,11 +1719,12 @@ mod panel_tests {
         assert_eq!(rows.len(), 1, "the missing file and the folder were not handed over");
         assert_eq!(rows[0].title, "one.png");
         assert_eq!(rows[0].subtitle, format!("{} 字节", bytes.len()));
-        assert_eq!(scene.notice, Some(Notice { text: format!("读到 {} 字节", bytes.len()), level: Level::Info }), "the mock read the file back through the host");
+        assert_eq!(scene.notice, Some(Notice { text: format!("读到 {} 字节", bytes.len()), level: Level::Info }), "the mock read the file back through the program");
         assert_eq!(scene.pictures.len(), 1, "the dropped picture is decoded for the preview: {:?}", scene.pictures);
 
         assert!(p.open.as_ref().unwrap().picture_bytes > 0);
         p.panel_event(PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: rows[0].id.clone(), button: "remove".into() }));
+        p.settle();
         let scene = p.panel_scene().unwrap();
         assert!(matches!(scene.tree.find("files").map(|n| &n.kind), Some(Kind::List { rows }) if rows.is_empty()));
         let o = p.open.as_ref().unwrap();
@@ -1048,143 +1735,52 @@ mod panel_tests {
         let scene = p.panel_scene().unwrap();
         assert!(scene.pictures.iter().any(|(k, _)| *k == pui::Picture::Sent { picture: PictureId(1) }), "the picture the mock sent is decoded");
 
-        let out = p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "close".into() }));
-        assert!(out.closed && !p.is_open(), "the plug-in closed itself");
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "close".into() }));
+        assert!(p.settle().closed && !p.is_open(), "the plug-in closed itself");
+        threads_end(&p, Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A plug-in whose message fails the check is stopped and its panel is gone.
+    /// A plug-in that faults (other than running out of time) is stopped and its panel is gone.
     #[test]
     fn a_fault_stops_the_plugin() {
-        struct Bad;
-        impl Instance for Bad {
-            fn handle(&mut self, message: ToPlugin, _: &[u8]) -> Vec<(FromPlugin, Vec<u8>)> {
-                match message {
-                    ToPlugin::Open { .. } => vec![(FromPlugin::Ui { tree: Tree { root: Node { id: "r".into(), kind: Kind::Divider } } }, Vec::new())],
-                    ToPlugin::Input { .. } => vec![(FromPlugin::Notify { text: "x".into(), level: Level::Info }, b"payload where none belongs".to_vec())],
-                    _ => Vec::new(),
-                }
-            }
-        }
-        struct One(Vec<Plugin>);
-        impl Runtime for One {
-            fn plugins(&self) -> &[Plugin] {
-                &self.0
-            }
-            fn icon(&self, _: &str) -> Option<Vec<u8>> {
-                None
-            }
-            fn open(&mut self, _: &str) -> Option<Box<dyn Instance>> {
-                Some(Box::new(Bad))
-            }
-        }
-        let mut p = Plugins::new(Box::new(One(vec![plugin("bad", &["bad"])])), quiet());
-        assert!(p.open_row(0, "bad"));
-        assert!(p.panel_scene().is_some());
-        assert_eq!(p.input("x"), Outcome { closed: true });
-        assert!(!p.is_open());
-        assert_eq!(p.lines("bad", MAX_ROWS).len(), 1, "the rows are back");
+        let mut h = scripted_among(
+            vec![plugin("bad", &["bad"])],
+            Box::new(|m, _| match m {
+                Got::Open => Ok(vec![ui(node("r", Kind::Divider))]),
+                Got::Input(_) => Err(Fault::Bytes),
+                _ => Ok(Vec::new()),
+            }),
+        );
+        assert!(h.p.open_row(0, "bad"));
+        h.p.settle();
+        assert!(h.p.panel_scene().is_some());
+        h.p.input("x");
+        assert_eq!(h.p.settle(), Outcome { closed: true });
+        assert!(!h.p.is_open());
+        assert_eq!(h.p.lines("bad", MAX_ROWS).len(), 1, "the rows are back");
+        threads_end(&h.p, Duration::from_secs(5));
     }
 
-    /// A read without the permission is refused, not a fault; a file the plug-in never got is missing.
+    /// Until its first tree comes, the panel says it is starting; the plug-in starts on its own thread, so the
+    /// window's thread does not wait for it.
     #[test]
-    fn reads_are_answered_by_the_permission_and_the_ids() {
-        struct Reader(Vec<(ToPlugin, usize)>);
-        impl Instance for Reader {
-            fn handle(&mut self, message: ToPlugin, payload: &[u8]) -> Vec<(FromPlugin, Vec<u8>)> {
-                let out = match &message {
-                    ToPlugin::Open { .. } => vec![
-                        (FromPlugin::Ui { tree: Tree { root: Node { id: "r".into(), kind: Kind::Divider } } }, Vec::new()),
-                        (FromPlugin::Read { request: RequestId(1), file: FileId(9) }, Vec::new()),
-                    ],
-                    _ => Vec::new(),
-                };
-                self.0.push((message, payload.len()));
-                out
+    fn the_panel_says_it_is_starting_until_the_first_tree() {
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let mut h = scripted(Box::new(move |m, _| {
+            if *m == Got::Open {
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
             }
-        }
-        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
-        struct R(Vec<Plugin>, Rc<std::cell::RefCell<Vec<(ToPlugin, usize)>>>);
-        impl Runtime for R {
-            fn plugins(&self) -> &[Plugin] {
-                &self.0
-            }
-            fn icon(&self, _: &str) -> Option<Vec<u8>> {
-                None
-            }
-            fn open(&mut self, _: &str) -> Option<Box<dyn Instance>> {
-                Some(Box::new(Recording(Reader(Vec::new()), self.1.clone())))
-            }
-        }
-        struct Recording(Reader, Rc<std::cell::RefCell<Vec<(ToPlugin, usize)>>>);
-        impl Instance for Recording {
-            fn handle(&mut self, message: ToPlugin, payload: &[u8]) -> Vec<(FromPlugin, Vec<u8>)> {
-                self.1.borrow_mut().push((message.clone(), payload.len()));
-                self.0.handle(message, payload)
-            }
-        }
-        let mut no_read = plugin("p", &["p"]);
-        no_read.files.read = false;
-        let mut p = Plugins::new(Box::new(R(vec![no_read], seen.clone())), quiet());
-        assert!(p.open_row(0, "p"));
-        assert!(seen.borrow().iter().any(|(m, _)| *m == ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Refused }), "{:?}", seen.borrow());
-        p.close();
-        seen.borrow_mut().clear();
-        let mut p = Plugins::new(Box::new(R(vec![plugin("p", &["p"])], seen.clone())), quiet());
-        assert!(p.open_row(0, "p"));
-        assert!(seen.borrow().iter().any(|(m, _)| *m == ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Missing }), "{:?}", seen.borrow());
-        assert!(matches!(seen.borrow().last(), Some((ToPlugin::File { .. }, 0))));
-        p.close();
-        assert!(matches!(seen.borrow().last(), Some((ToPlugin::Close, 0))), "the host speaks last");
-    }
-
-    type Seen = Rc<std::cell::RefCell<Vec<(ToPlugin, usize)>>>;
-    type Script = Box<dyn FnMut(&ToPlugin, &[u8]) -> Vec<(FromPlugin, Vec<u8>)>>;
-
-    /// A plug-in run by a closure, every message it gets recorded with its payload's length.
-    struct Scripted(Script, Seen);
-
-    impl Instance for Scripted {
-        fn handle(&mut self, message: ToPlugin, payload: &[u8]) -> Vec<(FromPlugin, Vec<u8>)> {
-            let out = (self.0)(&message, payload);
-            self.1.borrow_mut().push((message, payload.len()));
-            out
-        }
-    }
-
-    /// The installed plug-ins, the first of which opens as the scripted one (once).
-    struct Once(Vec<Plugin>, Option<Scripted>);
-
-    impl Runtime for Once {
-        fn plugins(&self) -> &[Plugin] {
-            &self.0
-        }
-        fn icon(&self, _: &str) -> Option<Vec<u8>> {
-            None
-        }
-        fn open(&mut self, _: &str) -> Option<Box<dyn Instance>> {
-            self.1.take().map(|s| Box::new(s) as Box<dyn Instance>)
-        }
-    }
-
-    fn scripted(script: Script) -> (Plugins, Seen) {
-        let seen: Seen = Rc::default();
-        let p = Plugins::new(Box::new(Once(vec![plugin("p", &["p"])], Some(Scripted(script, seen.clone())))), quiet());
-        (p, seen)
-    }
-
-    fn ui(root: Node) -> (FromPlugin, Vec<u8>) {
-        (FromPlugin::Ui { tree: Tree { root } }, Vec::new())
-    }
-
-    fn node(id: &str, kind: Kind) -> Node {
-        Node { id: id.into(), kind }
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ft-plugin-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+            Ok(vec![ui(node("r", Kind::Divider))])
+        }));
+        assert!(h.p.open_row(0, "p"));
+        let scene = h.p.panel_scene().expect("a panel");
+        assert!(matches!(&scene.tree.root.kind, Kind::Text { text, .. } if text == STARTING), "{:?}", scene.tree);
+        go.send(()).unwrap();
+        h.p.settle();
+        assert_eq!(h.p.panel_scene().unwrap().tree.root.id, "r");
+        h.p.close();
     }
 
     /// Fix round 1, item 3: with tinyimg and tiny installed, `tiny` puts tiny's row (the exact keyword) first and
@@ -1196,12 +1792,12 @@ mod panel_tests {
         assert_eq!(found, [1, 0], "the exact one first");
         let found: Vec<(usize, bool)> = matches(&plugins, "ti").iter().map(|m| (m.index, m.exact)).collect();
         assert_eq!(found, [(3, true), (0, false), (1, false), (2, false)], "the others keep their order");
-        let seen: Seen = Rc::default();
-        let mut p = Plugins::new(Box::new(Once(plugins.to_vec(), Some(Scripted(Box::new(|_, _| vec![ui(node("r", Kind::Divider))]), seen)))), quiet());
-        p.text_changed("tiny");
-        assert_eq!(p.selected(), Some(0));
-        assert!(p.open_row(0, "tiny"));
-        assert_eq!(p.open_plugin().map(|x| x.id.as_str()), Some("tiny"));
+        let mut h = scripted_among(plugins.to_vec(), Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))])));
+        h.p.text_changed("tiny");
+        assert_eq!(h.p.selected(), Some(0));
+        assert!(h.p.open_row(0, "tiny"));
+        assert_eq!(h.p.open_plugin().map(|x| x.id.as_str()), Some("tiny"));
+        h.p.close();
     }
 
     /// Fix round 1, item 2: at most three plug-in rows, and the session always keeps a line.
@@ -1213,8 +1809,8 @@ mod panel_tests {
         assert_eq!(rows_shown(2, 1), 0);
         assert_eq!(rows_shown(0, 8), 0);
         let many: Vec<Plugin> = (0..6).map(|i| plugin(&format!("p{i}"), &[&format!("kw{i}")])).collect();
-        let p = Plugins::new(Box::new(Once(many, None)), quiet());
-        assert_eq!(p.lines("kw", rows_shown(6, 8)).len(), MAX_ROWS);
+        let h = scripted_among(many, Box::new(|_, _| Ok(Vec::new())));
+        assert_eq!(h.p.lines("kw", rows_shown(6, 8)).len(), MAX_ROWS);
     }
 
     /// Fix round 1, item 4: the program putting a text in the box (Esc clearing it) forgets a row selected for the
@@ -1230,7 +1826,7 @@ mod panel_tests {
 
     /// Fix round 1, item 7: two events queued behind each other, the first of which changed the tree: the second is
     /// checked against the tree on screen and dropped when its button went, was disabled, its row or row button
-    /// went, its field became something else, or its drop zone went (no file is numbered then).
+    /// went, its field became something else, or its drop zone went (no file is handed over then).
     #[test]
     fn an_event_that_no_longer_fits_the_tree_is_dropped() {
         let full = || {
@@ -1239,7 +1835,7 @@ mod panel_tests {
                 Kind::Column {
                     children: vec![
                         node("go", Kind::Button { label: "go".into(), enabled: true }),
-                        node("f", Kind::TextField { value: String::new(), placeholder: String::new() }),
+                        node("f", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }),
                         node(
                             "l",
                             Kind::List {
@@ -1270,15 +1866,17 @@ mod panel_tests {
                 },
             )
         };
-        let (mut p, seen) = scripted(Box::new(move |m, _| match m {
-            ToPlugin::Open { .. } => vec![ui(full())],
-            ToPlugin::Event { event: pui::Event::Clicked { .. } } => vec![ui(bare())],
-            _ => Vec::new(),
+        let mut h = scripted(Box::new(move |m, _| match m {
+            Got::Open => Ok(vec![ui(full())]),
+            Got::Event(pui::Event::Clicked { .. }) => Ok(vec![ui(bare())]),
+            _ => Ok(Vec::new()),
         }));
-        assert!(p.open_row(0, "p"));
-        let events = |seen: &Seen| seen.borrow().iter().filter(|(m, _)| matches!(m, ToPlugin::Event { .. })).count();
-        assert!(!p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "go".into() })).closed);
-        assert_eq!(events(&seen), 1);
+        assert!(h.p.open_row(0, "p"));
+        h.p.settle();
+        let events = |seen: &Seen| seen.lock().unwrap().iter().filter(|m| matches!(m, Got::Event(_))).count();
+        h.p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "go".into() }));
+        h.p.settle();
+        assert_eq!(events(&h.seen), 1);
         let stale = [
             pui::Event::Clicked { id: "go".into() },
             pui::Event::Clicked { id: "gone".into() },
@@ -1288,19 +1886,22 @@ mod panel_tests {
             pui::Event::RowButton { list: "l".into(), row: "a".into(), button: "rm".into() },
         ];
         for e in stale {
-            p.panel_event(PanelEvent::Component(e));
+            h.p.panel_event(PanelEvent::Component(e));
         }
         let dir = temp_dir("stale");
         let png = dir.join("a.png");
         std::fs::write(&png, b"x").unwrap();
-        p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths: vec![png] });
-        assert_eq!(events(&seen), 1, "none of them reached the plug-in: {:?}", seen.borrow());
-        assert_eq!(p.open.as_ref().unwrap().next_file, 1, "no file was numbered");
+        h.p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths: vec![png] });
+        h.p.settle();
+        assert_eq!(events(&h.seen), 1, "none of them reached the plug-in: {:?}", h.seen.lock().unwrap());
+        assert!(h.files.lock().unwrap().is_empty(), "no file was handed over");
+        h.p.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The drop is checked again on the host's side: folders and gone paths out first, then the zone's extensions,
-    /// then one file for a zone that takes one, so a folder first in the drop does not take the one place.
+    /// The drop is checked again on the program's side: folders and gone paths out first, then the zone's
+    /// extensions, then one file for a zone that takes one, so a folder first in the drop does not take the one
+    /// place.
     #[test]
     fn a_drop_leaves_out_folders_before_it_takes_the_one_file() {
         let dir = temp_dir("drop");
@@ -1316,43 +1917,47 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Fix round 1, item 5: reads go to the plug-ins' thread; while their bytes are on their way, a read past the
-    /// host's limit (in bytes, or in reads) is answered `failed` at once instead of waiting with them.
+    /// Fix round 1, item 5: reads go to the I/O thread; while their bytes are on their way, a read past the
+    /// program's limit (in bytes, or in reads) is answered `failed` at once instead of waiting with them.
     #[test]
     fn reads_on_their_way_are_bounded() {
         let dir = temp_dir("reads");
         let small = dir.join("s.bin");
         std::fs::write(&small, b"12345").unwrap();
-        let (mut p, seen) = scripted(Box::new(|m, _| match m {
-            ToPlugin::Open { .. } => vec![ui(node("r", Kind::Divider))],
-            ToPlugin::Input { text } if text == "big" => vec![(FromPlugin::Read { request: RequestId(1), file: FileId(50) }, Vec::new()), (FromPlugin::Read { request: RequestId(2), file: FileId(50) }, Vec::new())],
-            ToPlugin::Input { text } if text == "many" => (10..10 + MAX_READS as u32 + 1).map(|r| (FromPlugin::Read { request: RequestId(r), file: FileId(51) }, Vec::new())).collect(),
-            _ => Vec::new(),
+        let mut h = scripted(Box::new(|m, ctx| {
+            let read = |request: u32, file: u32| Action::Read { request: RequestId(request), file: FileId(file), path: ctx.files[&FileId(file)].path.clone() };
+            Ok(match m {
+                Got::Open => vec![ui(node("r", Kind::Divider))],
+                Got::Input(text) if text == "big" => vec![read(1, 50), read(2, 50)],
+                Got::Input(text) if text == "many" => (10..10 + MAX_READS as u32 + 1).map(|r| read(r, 51)).collect(),
+                _ => Vec::new(),
+            })
         }));
-        assert!(p.open_row(0, "p"));
-        let o = p.open.as_mut().unwrap();
         // Counted by its size when dropped: a file that was as large as the limit then.
-        o.files.push((FileId(50), small.clone(), MAX_READING));
-        o.files.push((FileId(51), small.clone(), 5));
-        p.input("big");
-        assert_eq!(p.pending, 1, "the first read went to the thread");
-        let answered = |seen: &Seen| seen.borrow().iter().filter_map(|(m, n)| if let ToPlugin::File { request, outcome } = m { Some((request.0, outcome.clone(), *n)) } else { None }).collect::<Vec<_>>();
-        assert_eq!(answered(&seen), [(2, FileOutcome::Failed, 0)], "the second would go past the bytes on their way");
-        p.settle();
-        assert_eq!(answered(&seen)[1], (1, FileOutcome::Data { size: 5 }, 5));
-        assert_eq!(p.open.as_ref().unwrap().reading, 0, "nothing is counted once answered");
-        seen.borrow_mut().clear();
-        p.input("many");
-        let now = answered(&seen);
-        assert_eq!(now, [(10 + MAX_READS as u32, FileOutcome::Failed, 0)], "one more than the reads on their way");
-        p.settle();
-        assert_eq!(answered(&seen).len(), MAX_READS + 1);
+        h.files.lock().unwrap().insert(FileId(50), Dropped { path: small.clone(), name: "s.bin".into(), size: MAX_READING });
+        h.files.lock().unwrap().insert(FileId(51), Dropped { path: small.clone(), name: "s.bin".into(), size: 5 });
+        assert!(h.p.open_row(0, "p"));
+        h.p.settle();
+        let answers = |seen: &Seen| seen.lock().unwrap().iter().filter_map(|m| if let Got::File { request, outcome, len } = m { Some((request.0, outcome.clone(), *len)) } else { None }).collect::<Vec<_>>();
+        h.p.input("big");
+        answered(&mut h.p);
+        assert_eq!(h.p.pending, 1, "the first read went to the I/O thread");
+        h.p.settle();
+        assert_eq!(answers(&h.seen), [(2, FileOutcome::Failed, 0), (1, FileOutcome::Data { size: 5 }, 5)], "the second would have gone past the bytes on their way");
+        assert_eq!(h.p.open.as_ref().unwrap().reading, 0, "nothing is counted once answered");
+        h.seen.lock().unwrap().clear();
+        h.p.input("many");
+        h.p.settle();
+        let now = answers(&h.seen);
+        assert_eq!(now[0], (10 + MAX_READS as u32, FileOutcome::Failed, 0), "one more than the reads on their way, answered first");
+        assert_eq!(now.len(), MAX_READS + 1);
+        h.p.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Fix round 1, item 5: hundreds of dropped pictures are decoded on the plug-ins' thread a few at a time and
-    /// within the pictures' limit; pictures the plug-in sends past the limit are not kept; what the tree stops
-    /// showing is let go at once.
+    /// Fix round 1, item 5: hundreds of dropped pictures are decoded on the I/O thread a few at a time and within the
+    /// pictures' limit; pictures the plug-in sends past the limit are not kept; what the tree stops showing is let
+    /// go at once.
     #[test]
     fn pictures_are_decoded_off_the_thread_within_the_limit_and_let_go() {
         let dir = temp_dir("pictures");
@@ -1365,22 +1970,26 @@ mod panel_tests {
                 path
             })
             .collect();
-        let icons = Rc::new(std::cell::Cell::new(true));
-        let shown = icons.clone();
+        let mut shown = true;
         let mut dropped: Vec<FileId> = Vec::new();
-        let (mut p, _seen) = scripted(Box::new(move |m, _| {
+        let pictures: Pictures = Pictures::default();
+        let sent_pictures = pictures.clone();
+        let mut h = scripted(Box::new(move |m, _| {
             let mut out = Vec::new();
             match m {
-                ToPlugin::Event { event: pui::Event::Dropped { files, .. } } => dropped.extend(files.iter().map(|f| f.file)),
-                ToPlugin::Event { event: pui::Event::Clicked { id } } if id == "clear" => shown.set(false),
-                ToPlugin::Event { event: pui::Event::Clicked { id } } if id == "send" => {
+                Got::Event(pui::Event::Dropped { files, .. }) => dropped.extend(files.iter().map(|f| f.file)),
+                Got::Event(pui::Event::Clicked { id }) if id == "clear" => shown = false,
+                Got::Event(pui::Event::Clicked { id }) if id == "send" => {
                     let mut big = Vec::new();
                     image_png(&mut big);
-                    out.extend((1..=40).map(|i| (FromPlugin::Picture { picture: PictureId(i) }, big.clone())));
+                    for i in 1..=40 {
+                        sent_pictures.lock().unwrap().insert(PictureId(i), big.clone());
+                        out.push(Action::Picture(PictureId(i)));
+                    }
                 }
                 _ => {}
             }
-            let rows = if shown.get() {
+            let rows = if shown {
                 dropped.iter().map(|f| pui::ListRow { id: format!("f{}", f.0), icon: Some(pui::Picture::File { file: *f }), title: "x".into(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect()
             } else {
                 Vec::new()
@@ -1392,37 +2001,327 @@ mod panel_tests {
                 node("send", Kind::Button { label: "s".into(), enabled: true }),
                 node("l", Kind::List { rows }),
             ];
-            if shown.get() {
+            if shown {
                 children.extend(sent);
             }
             out.push(ui(node("root", Kind::Column { children })));
-            out
+            Ok(out)
         }));
-        assert!(p.open_row(0, "p"));
-        p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths });
-        let o = p.open.as_ref().unwrap();
-        assert_eq!(o.files.len(), 200);
-        assert!(o.decoding.len() <= MAX_DECODING && p.pending <= MAX_DECODING, "a few at a time: {} {}", o.decoding.len(), p.pending);
+        h.pictures = pictures;
+        assert!(h.p.open_row(0, "p"));
+        h.p.settle();
+        h.p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths });
+        answered(&mut h.p);
+        let o = h.p.open.as_ref().unwrap();
+        assert_eq!(o.files.len(), 200, "the tree's files, as the plug-in numbered them");
+        assert!(o.decoding.len() <= MAX_DECODING && h.p.pending <= MAX_DECODING, "a few at a time: {} {}", o.decoding.len(), h.p.pending);
         assert!(o.decoded.is_empty(), "nothing decoded on the window's thread");
         // As the results come back, more start, until every one is decoded.
-        while p.pending > 0 {
-            p.settle();
-            let o = p.open.as_ref().unwrap();
+        while h.p.pending > 0 {
+            one(&mut h.p);
+            let o = h.p.open.as_ref().unwrap();
             assert!(o.decoding.len() <= MAX_DECODING && o.picture_bytes <= MAX_PICTURE_BYTES);
         }
-        assert_eq!(p.panel_scene().unwrap().pictures.len(), 200);
-        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "send".into() }));
-        let o = p.open.as_ref().unwrap();
+        assert_eq!(h.p.panel_scene().unwrap().pictures.len(), 200);
+        h.p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "send".into() }));
+        answered(&mut h.p);
+        let o = h.p.open.as_ref().unwrap();
         assert!(o.picture_bytes <= MAX_PICTURE_BYTES, "{}", o.picture_bytes);
         assert!(o.sending.len() < 40, "the ones past the limit are not kept: {}", o.sending.len());
-        p.settle();
-        assert!(p.open.as_ref().unwrap().picture_bytes <= MAX_PICTURE_BYTES);
-        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "clear".into() }));
-        let o = p.open.as_ref().unwrap();
+        h.p.settle();
+        assert!(h.p.open.as_ref().unwrap().picture_bytes <= MAX_PICTURE_BYTES);
+        h.p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "clear".into() }));
+        answered(&mut h.p);
+        let o = h.p.open.as_ref().unwrap();
         assert!(o.decoded.is_empty() && o.sent.is_empty(), "let go with the tree that stopped showing them");
         assert_eq!(o.picture_bytes, 0);
+        h.p.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #61, Stop: closing the panel (Esc, the window's hide) while the plug-in is at work stops it at once; its
+    /// thread ends within moments, not when the work would have.
+    #[test]
+    fn closing_a_plugin_at_work_stops_it() {
+        let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
+        assert!(p.open_row(0, "mock"));
+        p.settle();
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "busy".into() }));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(p.alive.load(Ordering::Acquire), 1, "at work");
+        assert!(p.open.as_ref().unwrap().busy > 0);
+        p.close();
+        assert!(!p.is_open());
+        let took = threads_end(&p, Duration::from_secs(5));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// #61, Stop: an idle plug-in is told `Close`; one that does not finish its `Close` is stopped after the grace,
+    /// and its thread ends then.
+    #[test]
+    fn a_plugin_that_hangs_in_its_close_is_stopped_after_the_grace() {
+        let mut h = scripted(Box::new(|m, ctx| match m {
+            Got::Close => loop {
+                if ctx.stop.is_stopped() {
+                    return Err(Fault::Trap(Trap::Cancelled));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            },
+            _ => Ok(vec![ui(node("r", Kind::Divider))]),
+        }));
+        assert!(h.p.open_row(0, "p"));
+        h.p.settle();
+        h.p.close();
+        let took = threads_end(&h.p, CLOSE_GRACE + Duration::from_secs(5));
+        assert!(took >= CLOSE_GRACE - Duration::from_millis(200), "stopped only after the grace: {took:?}");
+        assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Close), "it was told");
+
+        // A plug-in that closes at once ends at once.
+        let mut h = scripted(Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))])));
+        assert!(h.p.open_row(0, "p"));
+        h.p.settle();
+        h.p.close();
+        let took = threads_end(&h.p, Duration::from_secs(5));
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Close));
+    }
+
+    /// #61, `Trap::Time`: a plug-in out of time leaves its panel up saying so; it takes nothing more, and the person
+    /// closes the panel.
+    #[test]
+    fn a_plugin_out_of_time_says_so_on_its_panel() {
+        let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
+        assert!(p.open_row(0, "mock"));
+        p.settle();
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "timeout".into() }));
+        assert!(!p.settle().closed, "the panel stays");
+        assert!(p.is_open());
+        let scene = p.panel_scene().unwrap();
+        assert_eq!(scene.notice, Some(Notice { text: TIMED_OUT.into(), level: Level::Error }));
+        assert!(scene.tree.find("busy").is_some(), "the last tree stays under it");
+        p.input("more");
+        assert_eq!(p.open.as_ref().unwrap().busy, 0, "nothing more goes to it");
+        threads_end(&p, Duration::from_secs(5));
+        p.close();
+        assert!(!p.is_open());
+    }
+
+    /// #61: a written file goes beside the dropped one or into Downloads, under its name or the next free one, never
+    /// over a file that is there, and carries the mark of the web.
+    #[test]
+    fn writes_never_overwrite_and_carry_the_mark_of_the_web() {
+        let dir = temp_dir("write");
+        let (dropped, downloads) = (dir.join("in"), dir.join("downloads"));
+        std::fs::create_dir_all(&dropped).unwrap();
+        std::fs::create_dir_all(&downloads).unwrap();
+        let original = dropped.join("a.png");
+        std::fs::write(&original, b"original").unwrap();
+        let mark = |p: &Path| {
+            let mut s = p.as_os_str().to_owned();
+            s.push(":Zone.Identifier");
+            std::fs::read_to_string(PathBuf::from(s)).ok()
+        };
+        let none = || -> Option<PathBuf> { panic!("Downloads is not asked for a write beside a file") };
+        let first = write_out("a.png", b"one", Some(&original), none).unwrap();
+        assert_eq!(first, dropped.join("a (1).png"), "the dropped file's own name is taken");
+        assert_eq!(std::fs::read(&original).unwrap(), b"original", "the dropped file is untouched");
+        let second = write_out("a.png", b"two", Some(&original), none).unwrap();
+        assert_eq!(second, dropped.join("a (2).png"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one", "nor is the one written before");
+        assert_eq!(mark(&first).as_deref(), Some(ZONE_MARK));
+        assert_eq!(mark(&second).as_deref(), Some(ZONE_MARK));
+        let other = write_out("a (compressed).png", b"c", Some(&original), none).unwrap();
+        assert_eq!(other, dropped.join("a (compressed).png"));
+
+        let out = write_out("out.txt", b"x", None, || Some(downloads.clone())).unwrap();
+        assert_eq!(out, downloads.join("out.txt"));
+        assert_eq!(mark(&out).as_deref(), Some(ZONE_MARK));
+        assert_eq!(write_out("README", b"1", None, || Some(downloads.clone())).unwrap(), downloads.join("README"));
+        assert_eq!(write_out("README", b"2", None, || Some(downloads.clone())).unwrap(), downloads.join("README (1)"));
+        // A folder of that name is not written over either.
+        std::fs::create_dir_all(downloads.join("d.txt")).unwrap();
+        assert_eq!(write_out("d.txt", b"3", None, || Some(downloads.clone())).unwrap(), downloads.join("d (1).txt"));
+        assert_eq!(write_out("x.txt", b"4", None, || None), Err(WriteOutcome::Failed), "no Downloads folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #61: the mock writes through the program (into Downloads with nothing dropped, beside the last dropped file
+    /// after a drop) and 打开所在文件夹 shows the file it wrote, on the I/O thread.
+    #[test]
+    fn a_written_file_is_answered_and_its_folder_shown() {
+        let dir = temp_dir("written");
+        let downloads = dir.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let shown: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let (dl, record) = (downloads.clone(), shown.clone());
+        let system = System { downloads: Arc::new(move || Some(dl.clone())), reveal: Arc::new(move |p: &Path| record.lock().unwrap().push(p.to_path_buf())) };
+        let mut p = Plugins::with_system(Box::new(mock::MockRuntime::new()), quiet(), system);
+        assert!(p.open_row(0, "mock"));
+        p.settle();
+        assert!(matches!(p.panel_scene().unwrap().tree.find("reveal").map(|n| &n.kind), Some(Kind::Button { enabled: false, .. })), "nothing written yet");
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "write".into() }));
+        p.settle();
+        let written = downloads.join(mock::WRITE_NAME);
+        assert!(written.is_file());
+        assert_eq!(p.panel_scene().unwrap().notice.map(|n| n.text), Some(format!("已写出 {}", mock::WRITE_NAME)));
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "reveal".into() }));
+        p.settle();
+        assert_eq!(*shown.lock().unwrap(), vec![written.clone()]);
+
+        let png = dir.join("one.png");
+        let mut bytes = Vec::new();
+        image_png(&mut bytes);
+        std::fs::write(&png, &bytes).unwrap();
+        p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths: vec![png] });
+        p.settle();
+        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "write".into() }));
+        p.settle();
+        assert!(dir.join(mock::WRITE_NAME).is_file(), "beside the dropped file");
         p.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The installed plug-ins: each folder's checked manifest, its id the folder's name, none switched off; the
+    /// others are left out.
+    #[test]
+    fn the_installed_plugins_are_read_from_the_data_folder() {
+        let data = temp_dir("installed");
+        let root = data.join("plugins");
+        let manifest = |id: &str, extra: &str| format!(r#"{{"api":1,"id":"{id}","name":"N","version":"0.1.0","author":"t","keywords":["{id}"],"entry":"p.wasm"{extra}}}"#);
+        for (folder, text) in [("ok", manifest("ok", r#","icon":"icon.png""#)), ("named", manifest("other", "")), ("off", manifest("off", "")), ("bad", "{".to_string())] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("plugin.json"), text).unwrap();
+        }
+        let mut icon = Vec::new();
+        image_png(&mut icon);
+        std::fs::write(root.join("ok").join("icon.png"), &icon).unwrap();
+        std::fs::write(root.join("stray.json"), "{}").unwrap();
+        std::fs::write(root.join(DISABLED_FILE), "  off \n\n").unwrap();
+        let installed = Installed::scan(&data, Limits::default());
+        assert_eq!(installed.plugins().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["ok"]);
+        assert_eq!(installed.icon("ok"), Some(icon));
+        assert!(installed.opener("ok").is_some() && installed.opener("off").is_none());
+        assert_eq!(disabled(&root), BTreeSet::from(["off".to_string()]));
+        assert!(Installed::scan(&data.join("none"), Limits::default()).plugins().is_empty(), "no plug-ins folder");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A plug-in module that spins in `ft_handle` from its first message, written byte by byte, installed in a data
+    /// folder of the test's.
+    fn spinning_plugin(name: &str) -> PathBuf {
+        let data = temp_dir(name);
+        let folder = data.join("plugins").join("spin");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("plugin.json"), r#"{"api":1,"id":"spin","name":"Spin","version":"0.1.0","author":"t","keywords":["spin"],"entry":"spin.wasm"}"#).unwrap();
+        std::fs::write(folder.join("spin.wasm"), wasm::spinning()).unwrap();
+        data
+    }
+
+    /// #61 through the real host: a module that spins past the time for one message is ended by the host, and the
+    /// panel says so and stays.
+    #[test]
+    fn the_host_ends_a_spinning_plugin_and_the_panel_says_it_timed_out() {
+        let data = spinning_plugin("spin-time");
+        let limits = Limits { fuel_per_slice: 100_000, time_per_message: Duration::from_millis(300), ..Limits::default() };
+        let mut p = Plugins::new(Box::new(Installed::scan(&data, limits)), quiet());
+        assert!(p.open_row(0, "spin"));
+        assert!(!p.settle().closed);
+        assert!(p.is_open());
+        assert_eq!(p.panel_scene().unwrap().notice, Some(Notice { text: TIMED_OUT.into(), level: Level::Error }));
+        threads_end(&p, Duration::from_secs(5));
+        p.close();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// #61 through the real host: closing the panel while the module spins (with the default two minutes for a
+    /// message) stops it at once.
+    #[test]
+    fn closing_stops_a_spinning_plugin_in_the_host() {
+        let data = spinning_plugin("spin-stop");
+        let mut p = Plugins::new(Box::new(Installed::scan(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() })), quiet());
+        assert!(p.open_row(0, "spin"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(p.alive.load(Ordering::Acquire), 1, "still spinning");
+        p.close();
+        let took = threads_end(&p, Duration::from_secs(10));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The test builds list the installed plug-ins and then the mock; an id listed already is not listed twice, and
+    /// each opens from its own runtime.
+    #[test]
+    fn a_chain_lists_each_runtimes_plugins_once() {
+        let data = spinning_plugin("chain");
+        let chain = Chain::new(vec![Box::new(Installed::scan(&data, Limits::default())), Box::new(mock::MockRuntime::new()), Box::new(mock::MockRuntime::new())]);
+        assert_eq!(chain.plugins().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["spin", mock::ID]);
+        assert!(chain.opener("spin").is_some() && chain.opener(mock::ID).is_some() && chain.opener("none").is_none());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Modules written byte by byte for the host tests.
+    mod wasm {
+        fn leb(mut n: u32, out: &mut Vec<u8>) {
+            loop {
+                let b = (n & 0x7f) as u8;
+                n >>= 7;
+                if n == 0 {
+                    out.push(b);
+                    return;
+                }
+                out.push(b | 0x80);
+            }
+        }
+
+        fn vec_of(bytes: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            leb(bytes.len() as u32, &mut v);
+            v.extend_from_slice(bytes);
+            v
+        }
+
+        fn section(id: u8, count: u32, body: &[u8], out: &mut Vec<u8>) {
+            let mut payload = Vec::new();
+            leb(count, &mut payload);
+            payload.extend_from_slice(body);
+            out.push(id);
+            out.extend(vec_of(&payload));
+        }
+
+        fn code(body: &[u8]) -> Vec<u8> {
+            let mut b = vec![0x00];
+            b.extend_from_slice(body);
+            b.push(0x0b);
+            vec_of(&b)
+        }
+
+        fn export(name: &str, kind: u8, index: u32, out: &mut Vec<u8>) {
+            out.extend(vec_of(name.as_bytes()));
+            out.push(kind);
+            leb(index, out);
+        }
+
+        /// The ABI's four exports: `memory`, `ft_api` answering the API, `ft_alloc` answering 1024, and `ft_handle`
+        /// spinning for ever (`loop br 0 end`).
+        pub fn spinning() -> Vec<u8> {
+            let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+            // Types: () -> i32, (i32) -> i32, (i32, i32) -> ().
+            let types = [vec![0x60, 0x00, 0x01, 0x7f], vec![0x60, 0x01, 0x7f, 0x01, 0x7f], vec![0x60, 0x02, 0x7f, 0x7f, 0x00]];
+            section(1, 3, &types.concat(), &mut out);
+            section(3, 3, &[0, 1, 2], &mut out);
+            section(5, 1, &[0x00, 0x01], &mut out);
+            let mut exports = Vec::new();
+            export("memory", 0x02, 0, &mut exports);
+            export("ft_api", 0x00, 0, &mut exports);
+            export("ft_alloc", 0x00, 1, &mut exports);
+            export("ft_handle", 0x00, 2, &mut exports);
+            section(7, 4, &exports, &mut out);
+            let mut api = vec![0x41];
+            leb(ft_plugin_core::API, &mut api);
+            let codes = [code(&api), code(&[0x41, 0x80, 0x08]), code(&[0x03, 0x40, 0x0c, 0x00, 0x0b])];
+            section(10, 3, &codes.concat(), &mut out);
+            out
+        }
     }
 
     /// A small PNG, written by hand: the signature, a header, one row of three red pixels, the end.

@@ -78,6 +78,8 @@ pub struct TextField {
     last_step: Option<(Step, usize)>,
     /// The most UTF-16 units the text may hold; an insertion past it is refused whole.
     limit: Option<usize>,
+    /// A secret: drawn as one dot a character, and never copied or cut out of the field ([`TextField::set_masked`]).
+    masked: bool,
     placeholder: SharedString,
     font_size: Pixels,
     line: Option<ShapedLine>,
@@ -108,6 +110,7 @@ impl TextField {
             redo: Vec::new(),
             last_step: None,
             limit: None,
+            masked: false,
             placeholder: placeholder.into(),
             font_size,
             line: None,
@@ -129,6 +132,48 @@ impl TextField {
     pub fn limit(mut self, units: usize) -> TextField {
         self.limit = Some(units);
         self
+    }
+
+    /// A secret such as a service key: each character is drawn as a dot, the text cannot be copied or cut out of
+    /// the field (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), and the word keys and a double click go to
+    /// the ends instead of stopping at the blanks, which would tell where they are. Typing, pasting in and the
+    /// holder's own reading of the text are as before.
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if self.masked != masked {
+            self.masked = masked;
+            cx.notify();
+        }
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    /// What the field draws for its text: the text, or a dot for each character of a masked one.
+    pub(crate) fn shown(&self) -> String {
+        if self.masked {
+            std::iter::repeat_n(MASK, self.text.chars().count()).collect()
+        } else {
+            self.text.clone()
+        }
+    }
+
+    /// The byte offset in [`TextField::shown`] of the text's byte offset `at`.
+    fn shown_at(&self, at: usize) -> usize {
+        if self.masked {
+            self.text[..at.min(self.text.len())].chars().count() * MASK.len_utf8()
+        } else {
+            at
+        }
+    }
+
+    /// The text's byte offset of the byte offset `at` in [`TextField::shown`].
+    fn text_at(&self, at: usize) -> usize {
+        if self.masked {
+            self.text.char_indices().nth(at / MASK.len_utf8()).map_or(self.text.len(), |(i, _)| i)
+        } else {
+            at.min(self.text.len())
+        }
     }
 
     /// Whether Ctrl+Z has a step to undo.
@@ -323,10 +368,16 @@ impl TextField {
     }
 
     fn previous_word(&self, at: usize) -> usize {
+        if self.masked {
+            return 0;
+        }
         word_before(&self.text, at)
     }
 
     fn next_word(&self, at: usize) -> usize {
+        if self.masked {
+            return self.text.len();
+        }
         word_after(&self.text, at)
     }
 
@@ -431,13 +482,13 @@ impl TextField {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if !self.selection.is_empty() {
+        if !self.selection.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.selection.clone()].to_string()));
         }
     }
 
     fn cut(&mut self, cx: &mut Context<Self>) {
-        if !self.selection.is_empty() {
+        if !self.selection.is_empty() && !self.masked {
             self.copy(cx);
             self.replace(self.selection.clone(), "", Step::Other, cx);
         }
@@ -454,7 +505,7 @@ impl TextField {
         if self.text.is_empty() {
             return 0;
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.scroll).min(self.text.len())
+        self.text_at(line.closest_index_for_x(position.x - bounds.left() + self.scroll))
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -595,8 +646,8 @@ impl EntityInputHandler for TextField {
         let line = self.line.as_ref()?;
         let range = self.range8(&range16);
         Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(range.start) - self.scroll, bounds.top()),
-            point(bounds.left() + line.x_for_index(range.end) - self.scroll, bounds.bottom()),
+            point(bounds.left() + line.x_for_index(self.shown_at(range.start)) - self.scroll, bounds.top()),
+            point(bounds.left() + line.x_for_index(self.shown_at(range.end)) - self.scroll, bounds.bottom()),
         ))
     }
 
@@ -605,6 +656,9 @@ impl EntityInputHandler for TextField {
         Some(self.utf16_of(index))
     }
 }
+
+/// What a masked field draws for each character.
+const MASK: char = '•';
 
 /// The start of the word before `at`: back over blanks, then over a run of non-blanks.
 fn word_before(text: &str, at: usize) -> usize {
@@ -685,9 +739,10 @@ impl Element for Line {
         let field = self.field.read(cx);
         let style = window.text_style();
         let (shown, colour): (SharedString, Hsla) =
-            if field.text.is_empty() { (field.placeholder.clone(), self.colours.placeholder) } else { (field.text.clone().into(), self.colours.text) };
+            if field.text.is_empty() { (field.placeholder.clone(), self.colours.placeholder) } else { (field.shown().into(), self.colours.text) };
         let run = TextRun { len: shown.len(), font: style.font(), color: colour, background_color: None, underline: None, strikethrough: None };
-        let runs = match field.marked.as_ref().filter(|_| !field.text.is_empty()) {
+        let marked = field.marked.as_ref().filter(|_| !field.text.is_empty()).map(|m| field.shown_at(m.start)..field.shown_at(m.end));
+        let runs = match marked.as_ref() {
             Some(marked) => [
                 TextRun { len: marked.start, ..run.clone() },
                 TextRun {
@@ -703,7 +758,7 @@ impl Element for Line {
             None => vec![run],
         };
         let line = window.text_system().shape_line(shown, field.font_size, &runs, None);
-        let caret_x = if field.text.is_empty() { px(0.0) } else { line.x_for_index(field.caret()) };
+        let caret_x = if field.text.is_empty() { px(0.0) } else { line.x_for_index(field.shown_at(field.caret())) };
         // Keep the caret inside the box: the text moves left as far as it has to, and back when there is room.
         let mut scroll = field.scroll;
         let width = bounds.size.width;
@@ -719,8 +774,8 @@ impl Element for Line {
             let caret = fill(Bounds::new(point(bounds.left() + caret_x - scroll, bounds.top()), size(px(1.5), bounds.size.height)), self.colours.caret);
             (None, Some(caret))
         } else {
-            let from = bounds.left() + line.x_for_index(field.selection.start) - scroll;
-            let to = bounds.left() + line.x_for_index(field.selection.end) - scroll;
+            let from = bounds.left() + line.x_for_index(field.shown_at(field.selection.start)) - scroll;
+            let to = bounds.left() + line.x_for_index(field.shown_at(field.selection.end)) - scroll;
             (Some(fill(Bounds::from_corners(point(from, bounds.top()), point(to, bounds.bottom())), self.colours.selection)), None)
         };
         Prepaint { line: Some(line), caret, selection, scroll }
@@ -1118,5 +1173,36 @@ mod tests {
         compose(cx, window, &field, "n", false);
         compose(cx, window, &field, "你", true);
         assert_eq!(text(cx, &field), "#abcd微你", "one unit fits");
+    }
+
+    /// A masked field draws a dot a character, and its text cannot be copied or cut out of it; typing, pasting in
+    /// and the holder's reading go on as before, and the word keys go to the ends.
+    #[gpui::test]
+    fn a_masked_field_shows_dots_and_lets_nothing_out(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        cx.update(|cx| field.update(cx, |f, cx| f.set_masked(true, cx)));
+        cx.simulate_input(window, "ab 密钥");
+        assert_eq!(text(cx, &field), "ab 密钥", "the holder reads the text itself");
+        assert_eq!(field.read_with(cx, |f, _| f.shown()), "•••••", "a dot a character, the blank too");
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
+        cx.simulate_keystrokes(window, "ctrl-a ctrl-c");
+        cx.simulate_keystrokes(window, "ctrl-insert");
+        cx.simulate_keystrokes(window, "ctrl-x");
+        cx.simulate_keystrokes(window, "shift-delete");
+        assert_eq!(cx.update(|cx| cx.read_from_clipboard().and_then(|i| i.text())).as_deref(), Some("before"), "nothing copied");
+        assert_eq!(text(cx, &field), "ab 密钥", "nothing cut");
+        // The word keys do not stop at the blank.
+        cx.simulate_keystrokes(window, "end ctrl-left");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 0..0);
+        cx.simulate_keystrokes(window, "ctrl-right");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 9..9);
+        // Pasting in still works.
+        cx.simulate_keystrokes(window, "ctrl-v");
+        assert_eq!(text(cx, &field), "ab 密钥before");
+        // Unmasked again: the text as it is, and copying works.
+        cx.update(|cx| field.update(cx, |f, cx| f.set_masked(false, cx)));
+        assert_eq!(field.read_with(cx, |f, _| f.shown()), "ab 密钥before");
+        cx.simulate_keystrokes(window, "ctrl-a ctrl-c");
+        assert_eq!(cx.update(|cx| cx.read_from_clipboard().and_then(|i| i.text())).as_deref(), Some("ab 密钥before"));
     }
 }

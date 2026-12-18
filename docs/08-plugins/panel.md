@@ -3,9 +3,9 @@
 The second pull request of the plug-in work (`design.md` is the first: the model crate). It draws a plug-in's
 interface tree as a panel under the input row, in the result lines' place, and ties the plug-ins into the input
 window: a typed keyword brings up the plug-in's row, Enter or a click opens the panel, the box becomes the plug-in's
-input, Esc closes the panel and then the window. The WebAssembly host is the first pull request's and is not here;
-until it is wired in, a plug-in written in Rust against the same protocol (the mock of the test builds) drives the
-panel, so this pull request is tested and walked on its own.
+input, Esc closes the panel and then the window. The plug-ins run in the first pull request's WebAssembly host
+(`ft-plugin-host`'s `Session`), each on a thread of its own; the test builds add a plug-in written in Rust that
+stands where a session stands (the mock), so the panel is tested and walked without a module.
 
 ## 1. Where things are
 
@@ -14,12 +14,13 @@ panel, so this pull request is tested and walked on its own.
 | `ft-ui::plugin_panel` | The panel: every component drawn with GPUI in the person's theme, the keyboard, the drops, the state kept by id across trees, the wanted height |
 | `ft-ui::input_window` | `Scene::panel` (a `PanelScene` draws the panel instead of the lines), `InputEvent::Panel`, the keys while a panel is open, the replay of a drag's first move |
 | `ft-ui::picture` | `Picture::from_encoded`: PNG, JPEG, GIF, BMP and WebP (the kinds a plug-in may send), scaled down to 1,024 pixels a side |
-| `ft-launcher-win::app::plugins` | The `Runtime` and `Instance` traits the host crate will implement, the plug-in rows and their selection against the session's picks, the open panel's state (dropped files and their ids, the pictures, the notice), the protocol's messages in both directions |
-| `ft-launcher-win::app::plugins::mock` | The mock plug-in (`desktop-tests` and the unit tests): echoes its input, lists the files dropped on it and reads the first back, shows a preview, sends a picture of its own, closes itself |
+| `ft-launcher-win::app::plugins` | The installed plug-ins (`Installed`), the plug-in rows and their selection against the session's picks, the plug-in's thread around its session (`Running`), the open panel's state (the pictures, the reads on their way, the notice), the session's actions carried out (reads, writes, pictures, 打开所在文件夹) and the person's input, events and drops handed to it |
+| `ft-launcher-win::app::plugins::mock` | The mock plug-in (`desktop-tests` and the unit tests): echoes its input, lists the files dropped on it and reads the first back, shows a preview, sends a picture of its own, has a masked field, writes a file and shows its folder, runs out of time on 超时, works until stopped on 忙, closes itself |
 | `ft-launcher-win::app::gui`, `app.rs` | The rows in the scene, the keys the plug-ins take before the session, the window's height for a panel, the close on hide, the state file's lines |
 
-`ft-ui` and `ft-launcher-win` now depend on `ft-plugin-core` (path, in the workspace). `ft-ui`'s `image` dependency
-names the five decoder features; GPUI enables every one of them already, so the lockfile does not move.
+`ft-ui` and `ft-launcher-win` now depend on `ft-plugin-core`, and `ft-launcher-win` on `ft-plugin-host` (paths, in
+the workspace; `wasmi` was in the lockfile already). `ft-ui`'s `image` dependency names the five decoder features;
+GPUI enables every one of them already. No new crate and no new `windows` feature.
 
 ## 2. Drawing
 
@@ -30,7 +31,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a text field, drop zone, list, progress bar or text stretches and a button keeps its width |
 | `text` | `body` 15 px in the text colour, `title` 17 px semibold, `hint` 12 px in the secondary colour; line breaks are kept, long lines wrap |
 | `button` | 30 units high, a hairline border, the label; the border takes the accent while it has the focus; disabled is drawn in the disabled colour and takes no click |
-| `text_field` | The crate's own `text_field` (caret, selection, clipboard, undo, the input method) in a 30 unit bordered box, the value's length limit the model's |
+| `text_field` | The crate's own `text_field` (caret, selection, clipboard, undo, the input method) in a 30 unit bordered box, the value's length limit the model's. A `masked` one (a secret such as a service key) draws a dot for each character; its text cannot be copied or cut out (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), the word keys and a double click go to the ends rather than stopping at blanks, and the plug-in still gets the value in its events. A new tree can switch it either way; the typed text stays |
 | `drop_zone` | 88 units high, a dashed border, the label centred; the border takes the accent and the box the hover tint while files are dragged over it |
 | `list` | Rows 44 units high like the result rows (an icon when any row has one, the title over the subtitle, the right-hand text, the row buttons), at most 6 rows tall and scrolling for the rest (`uniform_list`, so a thousand rows cost what six do); the selected row is filled with the accent while the list has the focus, and the chosen row button is outlined |
 | `progress` | A 6 unit track in the placeholder colour with the accent filling `value` of it; with no value a third of the track sweeps across every 1.4 s |
@@ -116,7 +117,11 @@ after keystrokes.
   (`关键字 文字`). The chip shows the plug-in's name; every change of the box is sent as `input`, whole. The session
   is left as it was (it still holds the typed line, hidden under the panel).
 - **Closing.** Esc, Backspace on the empty box (REQ-330's gesture, on the chip), the plug-in's own `close`, a fault
-  of its, and the window's hide each close the panel: the plug-in is told `close` and dropped, the box is emptied,
+  of its, and the window's hide each close the panel. A plug-in at work then (a call on its thread not answered
+  yet) is stopped at once with its session's `Stop`; an idle one is told `close`, and stopped if it has not finished
+  in two seconds (`plugins::CLOSE_GRACE`). Either way its thread ends within a fuel slice of the stop (a few
+  hundredths of a second in a release build) and the session, the module and its memory go with it; the window
+  never waits for it. The box is emptied,
   the session is told the empty text (so the next Esc hides the window, REQ-04 as before), and the window takes the
   lines' height again. Hiding (a deactivation, a launch, Esc on the empty box) closes the panel before the hide.
   Alt+F4, `SC_CLOSE` and `WM_CLOSE` act as Esc (D10), so with a panel open they close the panel the same way; a
@@ -136,31 +141,61 @@ after keystrokes.
 - While a panel is open the item and window menus and the paste of files are not offered; the paste of text is
   the focused field's.
 
-## 6. The protocol from the host's side
+## 6. The plug-in's thread and the session's actions
 
-`plugins::Plugins` sends `ToPlugin` and acts on every `FromPlugin` in order, each checked with
-`FromPlugin::check` and each tree with `Tree::check`; a message that fails either stops the plug-in and closes its
-panel, as `design.md` says, and so does a plug-in that answers one message with more than 256 of its own.
+**Installed plug-ins.** When the program starts it reads the data folder's `plugins/<id>/plugin.json` files
+(`plugins::Installed::scan`): each one at most 64 KiB, checked by `manifest::decode`, its id the folder's name; a
+plug-in whose id is on the list in `plugins/disabled.txt` (one id a line: the installed page of the store pull
+request switches plug-ins off) is left out, and so is any folder whose manifest fails, each with a line in the log.
+The rows come from that list, sorted by id; an icon the manifest names is read from the folder (at most 1 MiB). The
+`desktop-tests` build lists the mock after them.
 
-| From the plug-in | Done here |
+**A thread for each open panel.** Opening a panel starts a thread for the plug-in, which reads its module from the
+folder (at most `Limits::wasm_bytes`) and opens the session (`Session::open_with`, under a `Stop` the window keeps),
+so neither reading nor compiling a module happens on the window's thread; the panel shows 正在打开插件… until the
+first tree. The window hands the thread its calls in order (the input, each event, each drop, the answers to reads
+and writes), and a newer input replaces one still waiting. After each call the thread sends back what the session
+asked for and wakes the window (`WM_UI`), which carries it out (`Plugins::poll`); the dropped files a tree's pictures
+name and the bytes of a picture the plug-in sent, which only the session holds, are sent along. The session itself
+checks every message and tree, the permissions, the request numbers and the budgets (`design.md`, section 7); the
+window checks each tree again before it is drawn.
+
+| The session's action | Done here |
 | --- | --- |
-| `ui` | The tree replaces the last; the dropped files it shows as pictures are decoded on the plug-ins' thread, once each (files up to 64 MiB); the pictures it no longer shows are let go at once |
-| `read` | Answered from the kept path: `refused` without `files: read`, `missing` for an unknown id or a file that is gone, `too_large` over the frame's payload limit, `data` with the bytes as the payload, `failed` otherwise |
-| `write` | Answered `declined`: where a written file goes is the host crate's to settle with the person; nothing is written in this build |
-| `http` | Answered `unreachable`: the system's HTTP goes through the host crate; nothing is sent from here |
-| `picture` | Decoded on the plug-ins' thread (`Picture::from_encoded`) and kept by its id for the tree's `picture` components and row icons; not kept past the pictures' limit (below) |
-| `notify` | Shown under the tree until the next one or the close |
-| `close` | The panel closes; the host still speaks last (`close`) before the instance is dropped |
+| `Ui` | The tree replaces the last; the dropped files it shows as pictures are decoded on the I/O thread, once each (files up to 64 MiB); the pictures it no longer shows are let go at once |
+| `Read` | The file is read on the I/O thread and handed to the session (`file_read`): `data` with the bytes, `missing` for a file that went, `too_large` over the payload limit, `failed` otherwise, within the limits below |
+| `Write` | Written on the I/O thread by the rule below and answered (`written`) with the path as written, or `failed` |
+| `Reveal` | 打开所在文件夹: the file's folder in Explorer with the file selected (`SHOpenFolderAndSelectItems`, through `ft-actions-win`), on the I/O thread, which holds a COM apartment; never the file itself. The session lets one through per call, in answer to the person's action, for a file this plug-in wrote |
+| `Http` | Answered `unreachable`: the system's HTTP is not wired in yet; nothing is sent |
+| `Picture` | Decoded on the I/O thread (`Picture::from_encoded`) and kept by its id for the tree's `picture` components and row icons; not kept past the pictures' limit (below) |
+| `Notify` | Shown under the tree until the next one or the close |
+| `Close` | The panel closes; the plug-in's thread has ended with it |
 
-**Nothing heavy on the window's thread.** Reads and decodes go to one thread of the plug-ins' (`plugin-io`, started
-with the first job), which posts `WM_UI` after each result; the window's thread takes the results in that message
-(`Plugins::poll`): a read's bytes go to the plug-in at once, a decoded picture is drawn. A result for a panel that
-closed is dropped, and the thread skips the jobs of a closed panel it has not begun. The limits, per open panel:
+**Faults.** A plug-in that runs past the time for one message (`Fault::Trap(Trap::Time)`, two minutes by default)
+leaves its panel up with 插件处理超时，已停止 in the notice strip, over the last tree it drew; it takes nothing more,
+and Esc closes the panel as usual. A stop the program made while the panel stays (none does today) says 插件已停止 the
+same way. Any other fault (a bad message, a trap, a budget passed, a module that does not load) stops the plug-in
+and closes the panel, with a line in the log.
+
+**Writes.** A file the plug-in writes goes into the folder of the dropped file it names (`beside`), and when it
+names none, into the person's Downloads folder (the known folder `FOLDERID_Downloads`); there is no setting. It is
+never written over a file that is there: the name the plug-in asked for (already checked by the protocol: a plain
+name, no folder, no device name, no blocked extension) is created only if it is free, otherwise `name (1).ext`,
+`name (2).ext`... up to 999, so the dropped file itself is never overwritten. Each written file carries the mark of
+the web, a `Zone.Identifier` stream with `ZoneId=3`, so Windows treats it as downloaded (SmartScreen, Office's
+protected view) whatever its extension; a file that cannot carry the stream (a drive without streams) is removed
+again and the write is answered `failed`. The plug-in is told the name as written and a number it may reveal it by.
+
+**Nothing heavy on the window's thread.** Reads, writes, decodes and 打开所在文件夹 go to one thread of the plug-ins'
+(`plugin-io`, started with the first job), which posts `WM_UI` after each result; the window's thread takes the
+results in that message: a read's bytes go to the plug-in at once, a decoded picture is drawn. A result for a panel
+that closed is dropped, and the thread skips the jobs of a closed panel it has not begun (nothing is written for a
+plug-in that is gone). The limits, per open panel:
 
 - **Reads**: at most 16 on their way, and at most 256 MiB counted by the files' sizes when they were dropped (one
   file as large as a frame's payload). A read past either is answered `failed` at once instead of waiting; a file
   that grew past its dropped size since is `failed` too, one larger than the payload limit `too_large`. The protocol
-  has no "busy" answer; if the host crate adds one, this is where it goes.
+  has no "busy" answer; if the model adds one, this is where it goes.
 - **Pictures**: at most 64 MiB held by the pictures, decoded (their pixels, at most 1,024 a side) or being decoded
   (counted as the largest a decode gives, plus the encoded bytes a sent picture waits with). Dropped files are
   decoded four at a time, the next ones starting as results come back and only while the limit allows; a picture the
@@ -173,12 +208,8 @@ closed is dropped, and the thread skips the jobs of a closed panel it has not be
 plug-in may have replaced its tree in between. Before an event is handed on, the component it names must still be
 there, of the kind that tells it, a button enabled, a list row and row button its own; a drop must still have its
 zone, and the files are filtered again by that zone (folders and gone paths out first, then the extensions, then one
-file for a zone that takes one). An event that no longer fits is dropped, and a drop that no longer fits numbers no
-file.
-
-The `Runtime` trait (the installed plug-ins, an icon's bytes, a fresh `Instance`) and the `Instance` trait (one
-message in, the plug-in's messages out, each with its payload) are the seam the host crate takes over: a release
-build has `NoPlugins` behind it until then, a `desktop-tests` build the mock.
+file for a zone that takes one) before the session numbers them. An event that no longer fits is dropped, and a drop
+that no longer fits hands over no file.
 
 ## 7. Tests
 
@@ -189,26 +220,44 @@ build has `NoPlugins` behind it until then, a `desktop-tests` build the mock.
   and a closed panel gives the box the focus; a new tree keeps the focus, the selected row, the typed text and the
   scroll, replaces a changed value and sends the focus back to the box when the focused control went; the keys walk
   the controls and work the list; the focus scrolls into sight and Enter presses only a control in sight; the chosen
-  row button is kept by its id. And, without a window: the zone's filter (a folder does not take the one place),
+  row button is kept by its id; a masked field draws dots, still tells the value, and shows the text once a new
+  tree unmasks it. And, without a window: a masked text field lets nothing be copied or cut and its word keys go to
+  the ends; the zone's filter (a folder does not take the one place),
   the tab stops, the wanted height, the five picture kinds (a TIFF, which GPUI's decoders read, is refused) and the
   size bound.
 - `ft-launcher-win`: the keyword match and its marks, the arrow keys over rows and picks, the mock through the whole
-  path (opened with a first input, a dropped file numbered and read back, its preview decoded, a row button, the
-  sent picture, the close), a fault stopping a plug-in, reads answered by the permission and the ids, the mock's
-  manifest passing the check and its BMP decoding. Fix round 1: an exact keyword first (`tiny` before `tinyimg`), the
+  path on its own thread (opened with a first input, a dropped file numbered and read back, its preview decoded, a
+  row button, the sent picture, its own close), a fault stopping a plug-in, 正在打开插件… until the first tree, the
+  mock's manifest and tree passing their checks and its BMP decoding. The host's part: closing a plug-in at work
+  stops it and its thread ends at once; an idle one is told `close` and one that hangs in it is stopped after the
+  grace; a plug-in out of time leaves its panel up saying so and takes nothing more; and through the real host, with
+  a module written byte by byte that spins in `ft_handle`, the time limit ending it with the panel saying so, and a
+  close while it spins stopping it. Writes: beside the dropped file or in Downloads, the next free name, never over
+  the dropped file or a folder, the mark of the web on each; the mock's write answered and its folder shown. The
+  installed plug-ins read from a data folder (a folder whose manifest names another id, a broken manifest and a
+  switched-off plug-in left out, the icon read) and the test builds' list of the installed ones and the mock. Fix
+  round 1: an exact keyword first (`tiny` before `tinyimg`), the
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures
   decoded off the thread a few at a time within the limit and let go with the tree, a confirm step closing an open
   panel (`app.rs`, with the real session), a deactivation hiding the window only while no panel is open, Alt+F4 closing a panel and Shift+F10 on a plug-in row (`gui.rs`); and in
   `ft-launcher-core`, reserved lines keeping the session's selection inside the lines left.
 - The walk through the release build with `desktop-tests` (the mock): the keyword's row, the panel, a picture
-  dragged into the zone, the list and the buttons, Esc twice.
+  dragged from File Explorer into the zone, the list and the buttons, Alt+F4, Esc twice, a deactivation hiding the
+  window once the panel is closed; the masked field, the written file and 打开所在文件夹, 超时 and the panel saying
+  so, and Esc while 忙 works.
+- `ft-plugin-host`'s `a_spin_is_ended_by_the_time_limit` gives the session five seconds a message instead of half a
+  second: a debug build's `open` under a loaded machine sometimes took longer than the half second and the test
+  failed with the time limit in `open`; the spin still runs into the limit, and the test now checks it lasted that
+  long.
 
 ## 8. Set aside
 
 - Choosing files for a drop zone through a file dialog (the model allows a host to offer one): no keyboard way to
   hand a file over yet.
-- Writes and HTTP: answered `declined` and `unreachable` here; the host crate carries them out.
+- HTTP: answered `unreachable`; the system's HTTP through the update module's client is still to be wired in.
+- The installed plug-ins are read when the program starts: a plug-in the store installs, removes or switches off
+  shows in the rows after a restart (the store pull request may ask the window to read them again).
 - The plug-in's `notify` in the hotkey notice window: it is shown inside the input window.
 - A `text_field` whose value a plug-in wants to clear to what it already was (the model keeps the typed text while
   `value` is unchanged): the model crate's matter.

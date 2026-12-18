@@ -268,6 +268,12 @@ impl Panel {
         self.fields.get(id).map(|f| f.entity.read(cx).text().to_string())
     }
 
+    /// What field `id` draws for its text.
+    #[cfg(test)]
+    pub(crate) fn field_shown(&self, id: &str, cx: &App) -> Option<String> {
+        self.fields.get(id).map(|f| f.entity.read(cx).shown())
+    }
+
     /// The panel closed: everything kept by id goes, its pictures leave GPUI's atlas, and the next panel starts
     /// afresh.
     pub(crate) fn clear(&mut self, window: &mut Window) {
@@ -312,18 +318,22 @@ impl Panel {
         collect(&scene.tree.root, &mut fields, &mut lists, &mut buttons);
         // Fields: kept by id with what the person typed, unless the tree's value moved.
         self.fields.retain(|id, _| fields.contains_key(id));
-        for (id, (value, placeholder)) in fields {
+        for (id, (value, placeholder, masked)) in fields {
             match self.fields.get_mut(&id) {
                 Some(f) => {
                     if f.value != value {
                         f.value = value.clone();
                         f.entity.update(cx, |field, cx| field.set_text(&value, cx));
                     }
-                    f.entity.update(cx, |field, cx| field.set_placeholder(&placeholder, cx));
+                    f.entity.update(cx, |field, cx| {
+                        field.set_placeholder(&placeholder, cx);
+                        field.set_masked(masked, cx);
+                    });
                 }
                 None => {
                     let entity = cx.new(|cx| {
                         let mut f = TextField::new(SharedString::from(placeholder), px(BODY_FONT), cx).limit(ui::MAX_VALUE);
+                        f.set_masked(masked, cx);
                         f.set_text(&value, cx);
                         f
                     });
@@ -892,14 +902,14 @@ fn rows_of(tree: &Tree, id: &str) -> Vec<ListRow> {
     }
 }
 
-type FieldSpecs = HashMap<String, (String, String)>;
+type FieldSpecs = HashMap<String, (String, String, bool)>;
 
-/// The text fields (value and placeholder), the lists (their rows) and the enabled buttons of a tree, by id.
+/// The text fields (value, placeholder, masked), the lists (their rows) and the enabled buttons of a tree, by id.
 fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec<ListRow>>, buttons: &mut Vec<String>) {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect(c, fields, lists, buttons)),
-        Kind::TextField { value, placeholder } => {
-            fields.insert(node.id.clone(), (value.clone(), placeholder.clone()));
+        Kind::TextField { value, placeholder, masked } => {
+            fields.insert(node.id.clone(), (value.clone(), placeholder.clone(), *masked));
         }
         Kind::List { rows } => {
             lists.insert(node.id.clone(), rows.clone());
@@ -968,7 +978,7 @@ mod tests {
                     children: vec![
                         node("t", Kind::Text { text: "x".into(), style: TextStyle::Body }),
                         node("off", Kind::Button { label: "x".into(), enabled: false }),
-                        node("row", Kind::Row { children: vec![node("f", Kind::TextField { value: String::new(), placeholder: String::new() }), node("go", Kind::Button { label: "x".into(), enabled: true })] }),
+                        node("row", Kind::Row { children: vec![node("f", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }), node("go", Kind::Button { label: "x".into(), enabled: true })] }),
                         node("empty", Kind::List { rows: vec![] }),
                         node("l", Kind::List { rows: vec![ListRow { id: "a".into(), icon: None, title: "a".into(), subtitle: String::new(), right: String::new(), buttons: vec![] }] }),
                         node("zone", Kind::DropZone { label: "x".into(), accept: vec![], multiple: false }),

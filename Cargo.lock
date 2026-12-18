@@ -943,6 +943,7 @@ dependencies = [
  "ft-launcher-core",
  "ft-plugin-core",
  "ft-plugin-store",
+ "ft-plugin-host",
  "ft-prefs-core",
  "ft-ui",
  "ft-update-core",
