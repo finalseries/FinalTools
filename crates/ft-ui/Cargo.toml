@@ -1,0 +1,25 @@
+[package]
+name = "ft-ui"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "FinalTools' windows, drawn with GPUI: the theme, the text field and the input window."
+
+[dependencies]
+ft-actions-core = { path = "../ft-actions-core", version = "0.0.0" }
+ft-common = { path = "../ft-common", version = "0.0.0" }
+ft-prefs-core = { path = "../ft-prefs-core", version = "0.0.0" }
+# The Windows platform crate is named directly: the `gpui_platform` selector also names the macOS crates, whose
+# build tools carry licences `deny.toml` does not allow.
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform_windows = { version = "0.3.0", default-features = false, features = ["d3d11"] }
+# Both already in GPUI's own tree: a picture from pixels, and a window's native handle.
+image = { version = "0.25", default-features = false }
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+# The headless tests drive the window with 01's session as its host.
+ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
+gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }

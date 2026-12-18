@@ -15,6 +15,7 @@ ft-clip-win = { path = "../ft-clip-win", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
 ft-prefs-core = { path = "../ft-prefs-core", version = "0.0.0" }
+ft-ui = { path = "../ft-ui", version = "0.0.0" }
 ft-update-core = { path = "../ft-update-core", version = "0.0.0" }
 ft-update-win = { path = "../ft-update-win", version = "0.0.0" }
 ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
@@ -45,6 +46,7 @@ features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",

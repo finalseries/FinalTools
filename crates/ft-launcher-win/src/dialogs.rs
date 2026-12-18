@@ -69,7 +69,13 @@ impl Modal {
 
 impl Drop for Modal {
     fn drop(&mut self) {
-        MODAL.with(|m| m.set(m.get().saturating_sub(1)));
+        let left = MODAL.with(|m| {
+            m.set(m.get().saturating_sub(1));
+            m.get()
+        });
+        if left == 0 {
+            crate::app::modal_ended();
+        }
     }
 }
 

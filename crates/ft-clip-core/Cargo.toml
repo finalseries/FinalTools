@@ -11,3 +11,8 @@ description = "Clipboard history logic with no operating-system calls: the histo
 ft-common = { path = "../ft-common", version = "0.0.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Two lints the workspace's raised `rust-version` switched on. This crate's code predates it and is left as it is.
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+manual_is_multiple_of = "allow"
