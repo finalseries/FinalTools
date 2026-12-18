@@ -1,0 +1,11 @@
+{
+  "api": 1,
+  "id": "echo",
+  "name": "Echo",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "把拖进来的文件的名称、大小和读到的字节数列出来。测试用。",
+  "keywords": ["echo", "回声"],
+  "entry": "ft_plugin_echo.wasm",
+  "permissions": { "files": ["read"] }
+}

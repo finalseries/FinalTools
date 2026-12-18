@@ -952,6 +952,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-plugin-echo"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+]
+
+[[package]]
+name = "ft-plugin-guest"
+version = "0.0.0"
+dependencies = [
+ "ft-plugin-core",
+]
+
+[[package]]
 name = "ft-prefs-core"
 version = "0.0.0"
 dependencies = [

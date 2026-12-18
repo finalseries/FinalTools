@@ -13,8 +13,9 @@ official plug-in (PR 4) are later documents' matter.
 
 | Layer | Crate | State |
 | --- | --- | --- |
-| Pure logic | `ft-plugin-core`: `plugin.json`, the messages, the interface tree, the frame | This commit |
-| Engine | `ft-plugin-host`: the WebAssembly engine, the sandbox, the limits, the host functions | Next in this pull request |
+| Pure logic | `ft-plugin-core`: `plugin.json`, the messages, the interface tree, the frame | This pull request |
+| Plug-in side | `ft-plugin-guest`: the module's exports and import around a `Plugin` trait; `examples/plugins/echo`, the example plug-in | This pull request |
+| Engine | `ft-plugin-host`: the WebAssembly engine, the sandbox, the limits, the host functions | This pull request |
 | Screens | `ft-ui`: drawing a tree as a panel, events back | PR 2 |
 | Services | `ft-launcher-win`: the keyword in the session, file and HTTP requests through the system, the store | PR 2 and 3 |
 
@@ -133,7 +134,43 @@ tree on each change: trees are a panel's worth, and a whole tree is simpler on b
 the caret and the text a person is typing in a text field whose `value` did not change between two trees, so a
 plug-in that redraws on every keystroke does not fight the person. An icon of a list row is a `picture` source too.
 
-## 5. Still to come in this pull request
+## 5. The module ABI
+
+A plug-in is a core WebAssembly module for `wasm32-unknown-unknown`: no WASI, no component model (the engines'
+component support would bring more code than the whole of this; a core module with four exports is enough). The
+ABI is the frame of section 3 passed through the module's memory:
+
+| The module exports | |
+| --- | --- |
+| `memory` | Its linear memory |
+| `ft_api() -> i32` | The host API it was built against; must equal `API`, checked at load before anything runs |
+| `ft_alloc(len: i32) -> i32` | A place for the host's next frame of `len` bytes. Good until `ft_handle` is called; the plug-in owns it again then |
+| `ft_handle(ptr: i32, len: i32)` | Handle the frame the host wrote at `ptr` (the place `ft_alloc` gave) |
+
+| The module imports, from the module `finaltools` | |
+| --- | --- |
+| `ft_send(ptr: i32, len: i32)` | One frame for the host, at `ptr` in the plug-in's memory, read before the call returns; the plug-in may reuse the bytes after |
+
+For each message the host calls `ft_alloc`, writes the frame, calls `ft_handle`. While `ft_handle` runs the plug-in
+calls `ft_send` for each frame it answers with, in the order the host is to act on them, and returns; the host
+collects the frames during the call, checks each (`wire::from_plugin`, then `FromPlugin::check`) and acts on them
+after `ft_handle` returned. Nothing happens between calls: a plug-in has no thread, no timer, no entry but
+`ft_handle`, and the host calls it from one thread. A trap, a frame the host cannot read, a message that fails the
+check, more than the host's number of frames in one call, or `ft_api` not equal to `API`, stops the plug-in: the
+panel closes and the instance is dropped.
+
+`ft-plugin-guest` is this ABI from the plug-in's side: a plug-in implements `Plugin::handle(message, payload,
+host)` and names its type with `plugin!(Type)`, which writes the three exports around one instance kept in a
+thread-local (a module has one thread); `Host::send` is the import. On a target other than `wasm32` the same crate
+puts the sent frames in a thread-local outbox, so a plug-in's logic is tested natively with `deliver` and `sent`,
+as `examples/plugins/echo` does. The echo plug-in is built with
+
+    cargo build -p ft-plugin-echo --release --target wasm32-unknown-unknown --target-dir target/plugins
+
+which the host crate's tests run themselves (section 6), so no `.wasm` is checked in. The target is installed with
+`rustup target add wasm32-unknown-unknown` on each toolchain the gate uses.
+
+## 6. Still to come in this pull request
 
 - **The engine.** `wasmtime` against `wasmi`, both tried on the example plug-in: the release binary's growth, the
   resident memory added by loading it and handling one message, the first load's time. The choice and the numbers go
@@ -144,6 +181,5 @@ plug-in that redraws on every keystroke does not fight the person. An icon of a 
   the listed hosts through the system HTTP the update module already uses. A memory limit (512 MB to start, settable),
   a fuel or time limit per message, a trap or a fault stops that plug-in alone, and closing the panel drops the
   instance and gives its memory back.
-- **The example plug-in** `examples/plugins/echo`: a drop zone and a list; each dropped file's name and size.
 - **The memory measurement**: a release build at rest, with the echo panel open, after it closed; private bytes and
   working set.
