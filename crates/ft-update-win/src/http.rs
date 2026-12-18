@@ -226,8 +226,8 @@ fn resolve(base: &str, location: &str) -> Option<String> {
 
 /// `GET url` as [`get`] does, following redirects only as `redirects` allows: each hop's address is checked before
 /// it is requested, and a refused address, a 3xx without a usable `Location` or more than `redirects.max` hops end
-/// the request with [`FetchError::Redirect`]. `cancel` is looked at before every request and every chunk: set, the
-/// request stops with [`FetchError::Cancelled`], and no further request is sent.
+/// the request with [`FetchError::Redirect`]. `cancel` is looked at before every hop is sent, as soon as each answer
+/// comes, and before every chunk: set, the request stops with [`FetchError::Cancelled`], and no further hop is sent.
 pub fn get_guarded(url: &str, user_agent: &str, limit: usize, redirects: &Redirects<'_>, cancel: &AtomicBool) -> Result<Response, FetchError> {
     let mut url = url.to_string();
     let mut hops = 0u32;
@@ -236,6 +236,10 @@ pub fn get_guarded(url: &str, user_agent: &str, limit: usize, redirects: &Redire
             return Err(FetchError::Cancelled);
         }
         let (_session, _connect, request, status) = send_with(&url, user_agent, true)?;
+        // A stop that came while this hop was under way: nothing of its answer is followed or read.
+        if cancel.load(Ordering::SeqCst) {
+            return Err(FetchError::Cancelled);
+        }
         if REDIRECTS.contains(&status) {
             let next = location(&request).and_then(|l| resolve(&url, &l)).ok_or_else(|| FetchError::Redirect(format!("{status} without a usable Location")))?;
             if hops >= redirects.max {
@@ -396,5 +400,43 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
         // `get` keeps WinHTTP's own following.
         assert_eq!(get(&format!("{base}/a"), agent, 10).unwrap().body, b"body");
+    }
+
+    /// A stop that comes while a hop is under way (here the server sets it as it answers the first request with a
+    /// redirect, or with an empty 200): the next hop is never sent, and the answer is not taken.
+    #[test]
+    fn a_stop_during_a_hop_sends_no_further_hop() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (server_stop, log, location) = (stop.clone(), asked.clone(), format!("{base}/b"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("/").to_string();
+                log.lock().unwrap().push(path.clone());
+                server_stop.store(true, Ordering::SeqCst);
+                let out = match path.as_str() {
+                    "/a" => format!("HTTP/1.1 302 X\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    _ => "HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = stream.write_all(out.as_bytes());
+            }
+        });
+        let anywhere = |_: &str| true;
+        let follow = Redirects { allow: &anywhere, max: 5 };
+        assert_eq!(get_guarded(&format!("{base}/a"), "FinalTools/0.0.0", 10, &follow, &stop).err(), Some(FetchError::Cancelled));
+        assert_eq!(*asked.lock().unwrap(), ["/a"], "the redirect's target was never asked for");
+        // An empty answer under a stop is not taken as a result.
+        stop.store(false, Ordering::SeqCst);
+        asked.lock().unwrap().clear();
+        assert_eq!(get_guarded(&format!("{base}/empty"), "FinalTools/0.0.0", 10, &follow, &stop).err(), Some(FetchError::Cancelled));
+        assert_eq!(*asked.lock().unwrap(), ["/empty"]);
     }
 }
