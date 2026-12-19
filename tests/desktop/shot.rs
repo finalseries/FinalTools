@@ -9,10 +9,10 @@ use ft_launcher_win::{
             OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
         UI::{
-            Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN},
+            Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB},
             WindowsAndMessaging::{
-                GetSystemMetrics, PostMessageW, SM_CXSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-                WM_ENDSESSION, WM_QUERYENDSESSION,
+                GetSystemMetrics, GetWindow, PostMessageW, DC_HASDEFID, DM_GETDEFID, GW_HWNDPREV, IDCANCEL,
+                SM_CXSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_ENDSESSION, WM_QUERYENDSESSION,
             },
         },
     },
@@ -211,12 +211,59 @@ fn empty_overlay_closes_without_a_prompt() {
     assert!(app.state().dialog.is_none());
 }
 
-#[test]
-#[ignore = "needs the adjacent acceptance helper and desktop lock"]
-fn hidden_pin_defaults_to_cancel_on_disable_and_exit() {
-    let _one = serial();
+fn prompt_from_foreground(app: &Launcher, disable: bool) -> HWND {
+    // A bare test message does not give the background host the foreground
+    // rights it gets from a real settings or tray action.
+    if app.shown() {
+        hotkey();
+        assert!(wait_until(TWO, || !app.shown()));
+    }
+    hotkey();
+    assert!(wait_until(TWO, || app
+        .input_window()
+        .is_some_and(|h| foreground() == h)));
+    if disable {
+        invoke(app, DISABLE);
+    } else {
+        close(app.hwnd);
+    }
+    app.wait("confirmation", |s| s.dialog.is_some());
+    assert!(
+        wait_until(TWO, || {
+            let h = foreground();
+            pid_of(h) == app.pid() && class_of(h) == "FinalTools.Prompt" && is_shown(h)
+        }),
+        "the host confirmation is visible in the foreground"
+    );
+    let prompt = foreground();
+    assert_eq!(pid_of(prompt), app.pid());
+    assert_eq!(class_of(prompt), "FinalTools.Prompt");
+    assert_eq!(
+        send_to(prompt, DM_GETDEFID, 0) as u32,
+        (DC_HASDEFID << 16) | IDCANCEL.0 as u32
+    );
+    prompt
+}
+
+fn assert_above(prompt: HWND, mut lower: HWND) {
+    assert!(is_shown(lower));
+    // SAFETY: walk upwards from the test window, stopping at the prompt.
+    // Bound the walk even if the desktop's Z order changes concurrently.
+    for _ in 0..4096 {
+        let Ok(prev) = (unsafe { GetWindow(lower, GW_HWNDPREV) }) else {
+            break;
+        };
+        if prev == prompt {
+            return;
+        }
+        lower = prev;
+    }
+    panic!("confirmation is not above the helper window");
+}
+
+fn confirm_pin_loss(disable: bool) {
     let _desk = Desk::new();
-    let setup = isolated("shot-120");
+    let setup = isolated(if disable { "shot-120-disable" } else { "shot-120-exit" });
     let mut app = setup.start_test_build();
     let hwnd = screen(&app, OVERLAY);
     let pid = pid_of(hwnd);
@@ -225,23 +272,52 @@ fn hidden_pin_defaults_to_cancel_on_disable_and_exit() {
     let pin = windows_of_process("FinalTools.Screenshot.Pin", pid)[0];
     click_client(pin, 50, 50, true);
     assert!(wait_until(TWO, || shot(&app, HIDDEN) == 1));
-    for disable in [true, false] {
-        if disable {
-            invoke(&app, DISABLE);
-        } else {
-            close(app.hwnd);
-        }
-        app.wait("confirmation", |s| s.dialog.is_some());
-        assert!(wait_until(TWO, || pid_of(foreground()) == app.pid()));
-        press(VK_RETURN);
-        app.wait("cancelled", |s| s.dialog.is_none());
+    let prompt = prompt_from_foreground(&app, disable);
+    assert_eq!(foreground(), prompt);
+    press(VK_RETURN);
+    app.wait("cancelled", |s| s.dialog.is_none());
+    assert!(app.alive());
+    assert_eq!(shot(&app, PID) as u32, pid);
+    assert_eq!(shot(&app, PINS), 1);
+    assert_eq!(shot(&app, HIDDEN), 1);
+    assert_eq!(pid_of(pin), pid);
+    assert!(!is_shown(pin));
+
+    // Keep the hidden pin and add both kinds of visible helper window for
+    // the explicit confirmation. Check their Z order before pressing OK.
+    let second = screen(&app, OVERLAY);
+    export(&app, second);
+    assert!(wait_until(TWO, || shot(&app, PINS) == 2 && shot(&app, WINDOW) == 0));
+    let visible = windows_of_process("FinalTools.Screenshot.Pin", pid)
+        .into_iter()
+        .find(|h| is_shown(*h))
+        .unwrap();
+    let overlay = screen(&app, OVERLAY);
+    let prompt = prompt_from_foreground(&app, disable);
+    assert_above(prompt, visible);
+    assert_above(prompt, overlay);
+    press(VK_TAB);
+    assert_eq!(foreground(), prompt);
+    let start = Instant::now();
+    press(VK_RETURN);
+    assert!(wait_until(TWO.saturating_sub(start.elapsed()), || {
+        let done = if disable { shot(&app, PID) == 0 } else { !app.alive() };
+        done && [pin, visible, overlay].iter().all(|h| pid_of(*h) != pid)
+    }));
+    assert!(start.elapsed() <= TWO);
+    eprintln!("confirmed disable={disable} to closed={:?}", start.elapsed());
+    if disable {
         assert!(app.alive());
-        assert_eq!(shot(&app, PID) as u32, pid);
-        assert_eq!(shot(&app, HIDDEN), 1);
+        app.quit_clean();
     }
-    invoke(&app, END);
-    assert!(wait_until(TWO, || shot(&app, PID) == 0));
-    app.quit_clean();
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn hidden_pin_defaults_to_cancel_on_disable_and_exit() {
+    let _one = serial();
+    confirm_pin_loss(true);
+    confirm_pin_loss(false);
 }
 
 #[test]
