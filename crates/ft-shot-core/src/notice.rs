@@ -1,0 +1,106 @@
+//! SC-REQ-128. No general-purpose message, path, or error detail crosses back to the host.
+use crate::settings::{valid_component, Key};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct FileName(String);
+
+impl TryFrom<String> for FileName {
+    type Error = &'static str;
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if valid_component(&name)
+            && name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+        {
+            Ok(Self(name))
+        } else {
+            Err("invalid screenshot file name")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveError {
+    CreateFolder,
+    Permission,
+    DiskFull,
+    PathTooLong,
+    Write,
+    JpegSize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", content = "args", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Notice {
+    NoPins,
+    Copied,
+    CopyFailed,
+    Saved { file_name: FileName },
+    SaveFailed { reason: SaveError },
+    OcrNoText,
+    OcrNoLanguage,
+    OutOfMemory,
+}
+
+impl Notice {
+    pub fn text(&self) -> String {
+        match self {
+            Self::NoPins => "目前没有贴图",
+            Self::Copied => "已复制",
+            Self::CopyFailed => "复制失败，请重试",
+            Self::Saved { file_name } => return format!("已保存 {}", file_name.0),
+            Self::SaveFailed { reason } => match reason {
+                SaveError::CreateFolder => "保存失败，无法创建文件夹",
+                SaveError::Permission => "保存失败，没有写入权限",
+                SaveError::DiskFull => "保存失败，磁盘空间不足",
+                SaveError::PathTooLong => "保存失败，路径过长",
+                SaveError::Write => "保存失败，无法写入文件",
+                SaveError::JpegSize => "图片尺寸超出 JPEG 限制，请改用 PNG",
+            },
+            Self::OcrNoText => "图中找不到可识别的文字",
+            Self::OcrNoLanguage => "没有可用的识别语言，请在 Windows 设置中安装或在设置中心选择已安装的语言",
+            Self::OutOfMemory => "内存不足，无法完成截图或创建贴图",
+        }
+        .to_owned()
+    }
+}
+
+/// Only the host can issue lifecycle or configuration notifications.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostNotice {
+    Helper(Notice),
+    Invalid(Key),
+    HotkeyFailed(Key),
+    Mismatch,
+    ProtocolError,
+    StartupFailed,
+    Crashed,
+    Ended,
+    Hung,
+    Paused,
+    NotRunning,
+    ExitTimeout,
+}
+
+impl HostNotice {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Helper(n) => return n.text(),
+            Self::Invalid(key) => return format!("“{}”设置无效，已使用默认值", key.label()),
+            Self::HotkeyFailed(key) => return format!("{}注册失败", key.label()),
+            Self::Mismatch => "截图插件版本不符，请重新安装 FinalTools",
+            Self::ProtocolError => "截图插件通信错误，已请求结束插件",
+            Self::StartupFailed => "截图插件启动失败",
+            Self::Crashed => "截图插件已停止",
+            Self::Ended => "已结束截图插件",
+            Self::Hung => "截图插件没有响应，已自动结束",
+            Self::Paused => "截图插件已暂停",
+            Self::NotRunning => "截图插件未在运行",
+            Self::ExitTimeout => "等待截图插件退出超时",
+        }
+        .to_owned()
+    }
+}
