@@ -1049,6 +1049,11 @@ impl PluginLoop {
         }
         let Some(running) = self.running.as_mut() else { return self.finish() };
         let closing = matches!(call, Call::Close);
+        // Stopped before its `Close` began (the store withdrew it during the close's grace): the close is not begun.
+        if closing && self.stop.is_stopped() {
+            log(&format!("plugin {}: stopped before its close began; not told", self.id));
+            return self.finish();
+        }
         // The window let go of this generation (closed the panel, the plug-in was removed or stopped): nothing but
         // the `Close` it sent is handed to the session any more, and nothing is told back; what the call held goes.
         if !closing && self.live.load(Ordering::Acquire) != self.gen {
@@ -1498,6 +1503,9 @@ pub struct Plugins {
     /// The plug-ins the store is changing or has changed on disk ([`Plugins::withdraw`]), each with the last rescan
     /// started before: their rows are not shown and cannot be opened until a list read after that comes.
     withheld: Vec<(String, u64)>,
+    /// The plug-ins told `Close` whose grace has not run out ([`Plugins::close`]), by id, with their `Stop`: a
+    /// withdraw stops them at once.
+    closing: Vec<(String, Stop)>,
     open: Option<Open>,
     /// Among the plug-in rows shown for the typed text, the selected one; `None` while the session's own selection
     /// shows.
@@ -1551,6 +1559,7 @@ impl Plugins {
             scan: None,
             scans: 0,
             withheld: Vec::new(),
+            closing: Vec::new(),
             open: None,
             selected: None,
             icons,
@@ -1617,6 +1626,18 @@ impl Plugins {
             None => self.withheld.push((id.to_string(), at)),
         }
         self.selected = None;
+        // Closed a moment ago and still in its close's grace: stopped now, before the store changes its files, and a
+        // `Close` not yet begun is not begun.
+        self.closing.retain(|(w, stop)| {
+            if w == id {
+                if !stop.is_stopped() {
+                    log(&format!("plugin {id}: the store changes it during its close's grace; stopped at once"));
+                }
+                stop.stop();
+                return false;
+            }
+            !stop.is_stopped()
+        });
         if self.open_plugin().is_some_and(|p| p.id == id) {
             log(&format!("plugin {id}: the store changes it while its panel is open; the panel closes and it is stopped"));
             self.end();
@@ -1794,6 +1815,8 @@ impl Plugins {
             }
             Some(calls) => {
                 if calls.send(Call::Close).is_ok() {
+                    self.closing.retain(|(_, stop)| !stop.is_stopped());
+                    self.closing.push((id.clone(), open.stop.clone()));
                     let mut grace = Some(open.stop.clone());
                     let started = self.runner.run("plugin close".into(), move |block| {
                         if block {
@@ -3758,6 +3781,113 @@ mod panel_tests {
         assert_eq!(said, [("spin", true, "listed:false folder:true"), ("spin", false, "listed:false folder:true")]);
         assert!(seen[0].2 < Duration::from_secs(5), "stopped at once");
         assert!(!data.join("plugins").join("spin").exists(), "then removed");
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// #61 review, round 2: a plug-in whose panel was just closed, still in its `Close`'s grace (it spins there), is
+    /// stopped at once when the store updates it, removes it or switches it off: when the window is told, before the
+    /// change, its thread has ended (well within the grace) and the disk is still as it was.
+    #[test]
+    fn a_plugin_in_its_close_grace_is_stopped_before_the_store_changes_its_files() {
+        for step in ["update", "remove", "off"] {
+            let data = temp_dir(&format!("store-grace-{step}"));
+            store_over(&data);
+            install_package(&spinning_package("p", "0.1.0", "P"), "P");
+            let mut h = scripted(Box::new(|m, ctx| match m {
+                Got::Close => loop {
+                    if ctx.stop.is_stopped() {
+                        return Err(Fault::Trap(Trap::Cancelled));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                },
+                _ => Ok(vec![ui(node("r", Kind::Divider))]),
+            }));
+            assert!(h.p.open_row(0, "p"));
+            h.p.settle();
+            h.p.close();
+            let t = Instant::now();
+            while h.seen.lock().unwrap().last() != Some(&Got::Close) {
+                assert!(t.elapsed() < Duration::from_secs(5), "{step}: its close began");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let p = Rc::new(RefCell::new(h.p));
+            let (manifest, list) = (data.join("plugins").join("p").join("plugin.json"), data.join("plugins").join(install::DISABLED));
+            let seen = window_withdraws(&p, move || {
+                let version = if std::fs::read_to_string(&manifest).unwrap_or_default().contains("\"0.1.0\"") { "0.1.0" } else { "other" };
+                let listed = std::fs::read_to_string(&list).unwrap_or_default().lines().any(|l| l == "p");
+                format!("version:{version} listed:{listed}")
+            });
+            match step {
+                "update" => install_package(&spinning_package("p", "0.2.0", "P"), "P"),
+                "remove" => {
+                    act(PluginsAct::Remove("p".into()));
+                }
+                _ => {
+                    act(PluginsAct::Enable("p".into(), false));
+                }
+            }
+            no_withdraw();
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), 1, "{step}: told once");
+            let (id, out, ended, disk) = &seen[0];
+            assert_eq!(id, "p");
+            assert!(!out.closed, "{step}: no panel was open");
+            assert!(*ended < Duration::from_secs(1), "{step}: stopped at once, not after the grace: {ended:?}");
+            assert_eq!(disk, "version:0.1.0 listed:false", "{step}: before the change");
+            LIVE.with(|l| *l.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&data);
+        }
+    }
+
+    /// #61 review, round 2: a `Close` sent and not yet begun (the plug-in's loop not yet run) when the store withdraws
+    /// the plug-in is not begun: the plug-in is never told `Close`, and its loop ends.
+    #[test]
+    fn a_close_not_yet_begun_when_the_store_withdraws_the_plugin_is_not_begun() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let script: Script = Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))]));
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p"));
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        p.close();
+        assert_eq!(*seen.lock().unwrap(), [Got::Open], "the close waits for the plug-in's loop");
+        p.withdraw("p");
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        assert_eq!(*seen.lock().unwrap(), [Got::Open], "never told Close");
+        assert!(tasks.borrow().is_empty(), "the loop ended");
+    }
+
+    /// #61 review, round 2: a write the store refuses because it could not be read back says so on the page: 停用
+    /// that would make `disabled.txt` longer than its limit shows 设置未保存。 and leaves the list and the plug-in as
+    /// they were; settings that would make `plugins.json` longer than its limit show 插件设置未能写入文件。 and leave
+    /// the file as it was.
+    #[test]
+    fn a_write_past_its_limit_is_refused_and_the_page_says_so() {
+        let data = temp_dir("store-write-limit");
+        store_over(&data);
+        install_package(&spinning_package("p", "0.1.0", "P"), "P");
+        let list = data.join("plugins").join(install::DISABLED);
+        let full: String = (0..install::MAX_DISABLED / 64).map(|i| format!("x{i:062}\n")).collect();
+        assert_eq!(full.len(), install::MAX_DISABLED);
+        std::fs::write(&list, &full).unwrap();
+        rescan();
+        assert_eq!(act(PluginsAct::Enable("p".into(), false)).line, text::NOT_SAVED);
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), full, "the list as it was");
+        assert_eq!(current().unwrap().installed.iter().find(|q| q.id == "p").and_then(|q| q.enabled), Some(true), "still on");
+
+        let file = data.join(record::FILE);
+        let kept = std::fs::read(&file).unwrap();
+        let words: Vec<String> = (0..8).map(|k| format!("{k}{}", "w".repeat(30))).collect();
+        with_live(|l| {
+            for i in 0..5000 {
+                l.record.plugins.insert(format!("q{i:060}"), record::Settings { keywords: Some(words.clone()), install: None });
+            }
+        });
+        assert!(record::encode(&with_live(|l| l.record.clone()).unwrap()).len() > record::MAX_FILE);
+        assert!(!save_record());
+        assert!(current().unwrap().line.contains(text::RECORD_NOT_SAVED));
+        assert_eq!(std::fs::read(&file).unwrap(), kept, "plugins.json as it was");
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
     }

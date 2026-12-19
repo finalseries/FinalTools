@@ -816,6 +816,66 @@ fn a_record_past_its_limit_cannot_be_read_and_is_not_read_whole() {
     assert_eq!(read_record(&fs, &record_file()).unwrap(), Ok(Record::default()));
 }
 
+/// #61 review, round 2: a list of plug-ins turned off that would be longer than `MAX_DISABLED` once written is not
+/// written (it could not be read back): 停用 is refused with the reason and the list stays as it was; a list at the
+/// limit is written and read back.
+#[test]
+fn a_list_that_would_pass_its_limit_is_not_written() {
+    let fs = Fake::default();
+    let at: Vec<String> = (0..MAX_DISABLED / 64).map(|i| format!("p{i:062}")).collect();
+    assert_eq!(at[0].len(), 63);
+    fs.create_dir_all(&plugins()).unwrap();
+    let list = plugins().join(DISABLED);
+    let before: String = at[..at.len() - 1].iter().map(|id| format!("{id}\n")).collect();
+    fs.write(&list, before.as_bytes()).unwrap();
+    // The last one fills the list to the limit exactly.
+    assert_eq!(set_disabled(&fs, &plugins(), at.last().unwrap(), true).unwrap().len(), at.len());
+    assert_eq!(fs.files.borrow()[&list].len(), MAX_DISABLED);
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), at);
+    // One more would pass it.
+    let e = set_disabled(&fs, &plugins(), "one-more", true).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert!(e.to_string().contains("not written"), "{e}");
+    assert_eq!(fs.files.borrow()[&list].len(), MAX_DISABLED, "the list as it was");
+    assert!(!fs.has(&plugins().join(DISABLED_TEMP)), "nothing written for it");
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), at);
+}
+
+/// #61 review, round 2: a record that would be longer than `record::MAX_FILE` once written is not written (it could
+/// not be read back): the save fails with the reason, and `plugins.json` stays as it was.
+#[test]
+fn a_record_that_would_pass_its_limit_is_not_written() {
+    let fs = Fake::default();
+    fs.create_dir_all(Path::new("D:/data")).unwrap();
+    let small = Record::default();
+    write_record(&fs, &record_file(), &small).unwrap();
+    let kept = fs.files.borrow()[&record_file()].clone();
+    let words: Vec<String> = (0..8).map(|k| format!("{k}{}", "w".repeat(30))).collect();
+    let entry = |i: usize| (format!("p{i:060}"), Settings { keywords: Some(words.clone()), install: Some(i.to_string()) });
+    // The most entries within the limit, then one more.
+    let (mut within, mut n) = (Record::default(), 0);
+    while record::encode(&within).len() <= record::MAX_FILE {
+        for _ in 0..200 {
+            within.plugins.extend([entry(n)]);
+            n += 1;
+        }
+    }
+    while record::encode(&within).len() > record::MAX_FILE {
+        n -= 1;
+        within.plugins.remove(&entry(n).0);
+    }
+    let mut big = within.clone();
+    big.plugins.extend([entry(n)]);
+    let e = write_record(&fs, &record_file(), &big).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert!(e.to_string().contains("not written"), "{e}");
+    assert_eq!(fs.files.borrow()[&record_file()], kept, "plugins.json as it was");
+    assert!(!fs.has(&record_file().with_extension("json.tmp")), "nothing written for it");
+    // One entry fewer is within the limit: written and read back.
+    write_record(&fs, &record_file(), &within).unwrap();
+    assert_eq!(read_record(&fs, &record_file()).unwrap(), Ok(within));
+}
+
 /// #61 review: the real disk reads at most one byte past the limit it is given; a file within it whole; a file that
 /// is not there is `NotFound`.
 #[test]

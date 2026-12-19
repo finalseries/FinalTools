@@ -188,12 +188,16 @@ after the input window first read the folder.
 off the list, and the input window reads the list again only after: in between, the old list's manifest could go
 with the new folder's module. So before each of those steps changes the disk, the store, on the window's thread,
 withdraws the plug-in from the input window (`gui::withdraw_plugin`, `Plugins::withdraw`): its open panel closes
-there and then and the plug-in is stopped at once (`Stop`); its generation ends, so what is queued for it is dropped
+there and then and the plug-in is stopped at once (`Stop`); a panel of it closed a moment ago, whose plug-in is
+still in its `Close`'s grace, has that plug-in stopped at once too (the window keeps the `Stop` of each plug-in in
+its grace, by id), and a `Close` not yet begun is not begun; its generation ends, so what is queued for it is dropped
 and an opener not yet run is not run (one already reading the module checks the `Stop` again before it opens a
 session); and its rows are withheld from the list as it was read, neither shown nor opened, from the typed text or by
 their place, until a list read by a rescan started after the withdraw comes (a rescan already on its way may have
 read the folder before the change, and leaves them withheld). The step then goes on, and its `plugins_changed()`
-brings the list that shows the plug-in as it now is. 启用 and saved keywords change no module and withdraw nothing. Any thread may call it: it sets a flag and posts `WM_UI`, and the window's thread, in that
+brings the list that shows the plug-in as it now is. 启用 and saved keywords change no module and withdraw nothing.
+Known limit: the rescan is not tried again when it cannot be started (its thread fails to start); the rows withheld
+wait for the next rescan that comes back, at the store's next step. Any thread may call it: it sets a flag and posts `WM_UI`, and the window's thread, in that
 message, starts `Plugins::rescan`, which reads the folder and decodes the icons on a thread of its own (`plugin
 scan`), with the same scan as at the start; several calls before the window takes them are one rescan, and only the
 latest rescan's list is taken. When the list comes (`Plugins::poll`, `rows_changed`), it replaces the old one at
@@ -362,7 +366,11 @@ all of them at once); a piece past it is refused as one past its own limit is.
   place, and a list read by a rescan started before the change does not bring it back, the one after does and opens
   the new version; an opener on its way when the store changes the files is not run; 停用 and 移除 withdraw before
   `disabled.txt` lists the plug-in and while its folder is there, 启用 withdraws nothing; saved keywords that no
-  longer pass `record::check_keywords` give the manifest's. Fix
+  longer pass `record::check_keywords` give the manifest's. Round 2 of that review: a plug-in in its `Close`'s
+  grace (spinning there) stopped at once, well within the grace, when the store updates it, removes it or switches it
+  off, before the disk changes; a `Close` not yet begun when the store withdraws the plug-in not begun; 停用 that
+  would make `disabled.txt` longer than its limit, and settings that would make `plugins.json` longer than its, refused
+  with the page saying so and the files as they were. Fix
   round 1: an exact keyword first (`tiny` before `tinyimg`), the
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures

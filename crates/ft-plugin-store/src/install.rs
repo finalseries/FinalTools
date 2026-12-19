@@ -95,6 +95,11 @@ fn too_long(p: &Path, max: usize) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{} is longer than {max} bytes", p.display()))
 }
 
+/// A file that would be longer than its limit `max` once written: not written, since it could not be read back.
+fn too_long_to_write(p: &Path, max: usize) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{} would be longer than {max} bytes; not written", p.display()))
+}
+
 /// The file operations the installer makes. A query that cannot be answered is an error, never "not there": every
 /// step that needs the answer stops before it changes anything ([`Failure::Unknown`]).
 pub trait Fs {
@@ -319,11 +324,15 @@ pub fn read_disabled(fs: &dyn Fs, plugins: &Path) -> io::Result<Vec<String>> {
 }
 
 /// The list written whole, one id and a line feed each: the temporary file, then renamed over the list. A failure
-/// leaves the list as it was.
+/// leaves the list as it was; so does a list longer than [`MAX_DISABLED`], which could not be read back, and is not
+/// written at all.
 fn write_disabled(fs: &dyn Fs, plugins: &Path, ids: &[String]) -> io::Result<()> {
+    let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    if text.len() > MAX_DISABLED {
+        return Err(too_long_to_write(&plugins.join(DISABLED), MAX_DISABLED));
+    }
     fs.create_dir_all(plugins)?;
     let temp = plugins.join(DISABLED_TEMP);
-    let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
     fs.write(&temp, text.as_bytes())?;
     fs.replace(&temp, &plugins.join(DISABLED))
 }
@@ -361,10 +370,16 @@ pub fn read_record(fs: &dyn Fs, file: &Path) -> io::Result<Result<Record, record
     })
 }
 
-/// `plugins.json` written whole: `plugins.json.tmp`, then renamed over it in one step ([`Fs::replace`]).
+/// `plugins.json` written whole: `plugins.json.tmp`, then renamed over it in one step ([`Fs::replace`]). A record
+/// longer than [`record::MAX_FILE`], which could not be read back, is not written at all: the error says so and the
+/// file stays as it was.
 pub fn write_record(fs: &dyn Fs, file: &Path, r: &Record) -> io::Result<()> {
+    let text = record::encode(r);
+    if text.len() > record::MAX_FILE {
+        return Err(too_long_to_write(file, record::MAX_FILE));
+    }
     let temp = file.with_extension("json.tmp");
-    fs.write(&temp, record::encode(r).as_bytes())?;
+    fs.write(&temp, text.as_bytes())?;
     fs.replace(&temp, file)
 }
 
