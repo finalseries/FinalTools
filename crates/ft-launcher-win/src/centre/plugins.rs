@@ -73,7 +73,9 @@ pub struct InstalledNow {
     pub keywords: Vec<String>,
     /// The person chose keywords of their own.
     pub custom_keywords: bool,
-    pub enabled: bool,
+    /// Whether it is on; `None` when the list of plug-ins turned off could not be read (状态未知: shown neither on nor
+    /// off, and 启用/停用 not offered).
+    pub enabled: Option<bool>,
     pub files: Files,
     pub net: Vec<String>,
     /// The index's entry for a newer version: what an update would install, with its permissions.
@@ -464,7 +466,7 @@ fn installed_event(event: &Event) -> bool {
         }
         Event::Click(ids::ENABLE) => {
             if let Some(id) = loaded().filter(|_| free()) {
-                let on = with_live(|l| l.now.installed.iter().find(|p| p.id == id).map(|p| p.enabled)).flatten();
+                let on = with_live(|l| l.now.installed.iter().find(|p| p.id == id).and_then(|p| p.enabled)).flatten();
                 if let Some(on) = on {
                     act(PluginsAct::Enable(id, !on));
                 }
@@ -668,7 +670,9 @@ fn installed_items(l: &Live, out: &mut Vec<Item>) {
             .installed
             .iter()
             .map(|p| {
-                let mark = if !p.enabled {
+                let mark = if p.enabled.is_none() {
+                    text::STATE_UNKNOWN_MARK
+                } else if p.enabled == Some(false) {
                     text::DISABLED_MARK
                 } else if p.update.is_some() {
                     text::UPDATE_MARK
@@ -714,7 +718,7 @@ fn installed_items(l: &Live, out: &mut Vec<Item>) {
         let confirming = l.confirm_remove.as_deref() == Some(p.id.as_str());
         let updating = p.update.as_ref().filter(|e| l.confirm_update.as_ref().is_some_and(|(id, v)| id == &p.id && v == &e.version));
         out.push(kit::buttons([
-            kit::button_if(ids::ENABLE, if p.enabled { text::DISABLE } else { text::ENABLE }, free),
+            kit::button_if(ids::ENABLE, if p.enabled == Some(false) { text::ENABLE } else { text::DISABLE }, free && p.enabled.is_some()),
             kit::button_if(ids::UPDATE, text::UPDATE, p.update.is_some() && can_connect(now) && updating.is_none()),
             kit::button_if(ids::REMOVE, text::REMOVE, free && !confirming),
         ]));
@@ -813,7 +817,7 @@ pub(crate) mod tests {
             description: String::new(),
             keywords: vec![id.into()],
             custom_keywords: false,
-            enabled: true,
+            enabled: Some(true),
             files: Files { read: true, write: false },
             net: vec![],
             update: None,
@@ -856,7 +860,7 @@ pub(crate) mod tests {
             }
             PluginsAct::Enable(id, on) => {
                 if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
-                    p.enabled = on;
+                    p.enabled = Some(on);
                 }
             }
             PluginsAct::Keywords(id, k) => {
@@ -1065,6 +1069,15 @@ pub(crate) mod tests {
             let items = items_now();
             assert_eq!(button(&items, ids::ENABLE).unwrap().label, text::ENABLE);
             assert_eq!(list_rows(&items, ids::INSTALLED_LIST).0[0].1, text::DISABLED_MARK);
+            // A plug-in whose state is unknown (the list of plug-ins turned off not read): 状态未知, never shown on,
+            // and 停用/启用 not offered.
+            with_live(|l| l.now.installed[0].enabled = None);
+            let items = items_now();
+            assert_eq!(list_rows(&items, ids::INSTALLED_LIST).0[0].1, text::STATE_UNKNOWN_MARK);
+            assert!(!button(&items, ids::ENABLE).unwrap().enabled);
+            assert!(event(&Event::Click(ids::ENABLE)));
+            assert_eq!(asked(), [], "nothing to turn on or off");
+            with_live(|l| l.now.installed[0].enabled = Some(false));
             assert!(event(&Event::Click(ids::UPDATE)));
             assert_eq!(asked(), [], "no update for this row: the click does nothing");
             // Row 1: the update button is live.
@@ -1336,7 +1349,7 @@ pub(crate) mod tests {
         use ft_plugin_core::manifest::FileAccess;
         let newer = entry_with("echo", "0.2.0", vec![FileAccess::Read, FileAccess::Write], &["api.example.com"]);
         let mut n = now();
-        n.installed = vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }, InstalledNow { custom_keywords: true, ..installed_now("unit", "1.0.0") }];
+        n.installed = vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }, InstalledNow { custom_keywords: true, enabled: None, ..installed_now("unit", "1.0.0") }];
         n.broken = vec![broken_now("gone", Some(entry("gone", "1.0.0"))), broken_now("lost", None)];
         n.index = IndexNow::Ready { entries: vec![newer, entry("unit", "1.0.0"), entry("gone", "1.0.0"), entry("new", "1.0.0")], age_secs: 1, refresh_failed: None };
         fn list_of(page: PageId) -> Id {

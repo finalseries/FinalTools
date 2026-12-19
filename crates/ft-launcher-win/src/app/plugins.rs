@@ -162,13 +162,17 @@ struct Live {
     plugins_dir: PathBuf,
     record_file: PathBuf,
     record: Record,
+    /// `plugins.json` was read at the start (or was not there). When it could not be read, nothing is known of the
+    /// settings: `record` is the defaults with the store switch off, and nothing writes over the file this run.
+    record_known: bool,
     /// `plugins.json` could not be written: the line says so until a write succeeds.
     record_unsaved: bool,
     /// Every folder under `plugins/` named like an id, as last scanned.
     found: Vec<Found>,
     /// The plug-ins turned off: `plugins/disabled.txt` ([`install::DISABLED`], the file the plug-in panel reads), as
-    /// last read.
-    disabled: Vec<String>,
+    /// last read; a read that fails keeps what was read before, and `None` until one succeeds (each plug-in is shown
+    /// 状态未知, never on).
+    disabled: Option<Vec<String>>,
     index: Option<(Index, u64)>,
     /// The last fetch failed; with an index in hand, the page shows that index under a 刷新失败 line.
     index_failed: Option<FetchFailure>,
@@ -192,30 +196,32 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// `plugins/disabled.txt` as it is on disk; one that cannot be read is logged and counts as empty (a change written
-/// later reads it again, and fails with it).
-fn read_disabled(plugins_dir: &Path) -> Vec<String> {
-    install::read_disabled(&StdFs, plugins_dir).unwrap_or_else(|e| {
-        log(&format!("plugins: {} not read ({e}); every plug-in shown on", install::DISABLED));
-        Vec::new()
-    })
+/// `plugins/disabled.txt` as it is on disk; `None`, logged, when it cannot be read (never taken for an empty list).
+fn read_disabled(plugins_dir: &Path) -> Option<Vec<String>> {
+    install::read_disabled(&StdFs, plugins_dir)
+        .map_err(|e| log(&format!("plugins: {} not read ({e}); the pages keep what they last read, or show 状态未知", install::DISABLED)))
+        .ok()
 }
 
 fn nonce() -> String {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_string()
 }
 
-/// `plugins.json` as stored, or the defaults.
-fn read_record(file: &Path) -> Record {
-    match std::fs::read_to_string(file) {
-        Ok(t) => match record::decode(&t) {
-            Ok(r) => r,
-            Err(e) => {
-                log(&format!("plugins: {} not read ({e:?}); the defaults", record::FILE));
-                Record::default()
-            }
-        },
-        Err(_) => Record::default(),
+/// `plugins.json` as stored, read through the same disk as the steps ([`install::read_record`]), and whether it is
+/// known: none is the defaults; one that is not a record is logged and the defaults; one that cannot be read leaves
+/// nothing known of the settings: the defaults in memory with the store switch off (nothing connects), and `false`,
+/// so that nothing writes over it this run.
+fn read_record(file: &Path) -> (Record, bool) {
+    match install::read_record(&StdFs, file) {
+        Ok(Ok(r)) => (r, true),
+        Ok(Err(e)) => {
+            log(&format!("plugins: {} is not a record ({e:?}); the defaults", record::FILE));
+            (Record::default(), true)
+        }
+        Err(e) => {
+            log(&format!("plugins: {} could not be read ({e}); the store does not connect and no setting is written this run", record::FILE));
+            (Record { store_allowed: false, ..Record::default() }, false)
+        }
     }
 }
 
@@ -272,22 +278,25 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
     let Setting { releases, key } = setting(data_dir, place);
     let plugins_dir = install::folder(data_dir);
     let record_file = data_dir.join(record::FILE);
-    let mut record = read_record(&record_file);
-    let install::Started { cleaned, found, forgotten, enabled_again } = install::start(&StdFs, &plugins_dir, &mut record);
+    let (mut record, record_known) = read_record(&record_file);
+    let install::Started { cleaned, found, forgotten, recorded, enabled_again, unknown } = install::start(&StdFs, &plugins_dir, record_known.then_some(&mut record));
     for id in &cleaned.restored {
         log(&format!("plugins: {id} was found set aside by a step that did not finish; put back"));
     }
     for id in &cleaned.pending {
         log(&format!("plugins: {id} is set aside and could not be put back; kept, and tried again at the next start"));
     }
-    if cleaned.unlisted {
-        log("plugins: the staging folder could not be read; tried again at the next start");
+    for why in &unknown {
+        log(&format!("plugins: {why} could not be read; what needs it is left for the next start"));
     }
     if cleaned.removed > 0 || cleaned.left > 0 {
         log(&format!("plugins: {} leftover(s) of unfinished steps removed, {} left for the next start", cleaned.removed, cleaned.left));
     }
     for id in &forgotten {
-        log(&format!("plugins: the settings of {id} forgotten: its folder is gone, or is another installation"));
+        log(&format!("plugins: the settings of {id} forgotten: its folder is gone"));
+    }
+    for id in &recorded {
+        log(&format!("plugins: {id} given settings of its own installation: {} had none for it", record::FILE));
     }
     for id in &enabled_again {
         log(&format!("plugins: {id} taken off {}: its folder is gone", install::DISABLED));
@@ -312,6 +321,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         plugins_dir,
         record_file,
         record,
+        record_known,
         record_unsaved: false,
         found,
         disabled,
@@ -326,7 +336,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         cancel: Arc::new(AtomicBool::new(false)),
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
-    if !forgotten.is_empty() {
+    if !forgotten.is_empty() || !recorded.is_empty() {
         save_record();
     }
 }
@@ -335,21 +345,28 @@ fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
     LIVE.with(|l| l.borrow_mut().as_mut().map(f))
 }
 
-/// `plugins.json` written whole; a failure is kept for the pages' line.
+/// `plugins.json` written whole, through the same disk as the steps ([`install::write_record`]); never over a file
+/// that could not be read at the start. A failure is kept for the pages' line.
 fn save_record() -> bool {
-    let Some((file, text)) = with_live(|l| (l.record_file.clone(), record::encode(&l.record))) else { return false };
-    let ok = ft_win_common::files::write_replace(&file, &text).is_ok();
+    let Some((file, record, known)) = with_live(|l| (l.record_file.clone(), l.record.clone(), l.record_known)) else { return false };
+    let ok = known && install::write_record(&StdFs, &file, &record).is_ok();
     if !ok {
-        log(&format!("plugins: {} not written", record::FILE));
+        log(&format!("plugins: {} not written{}", record::FILE, if known { "" } else { ": it could not be read at the start" }));
     }
     with_live(|l| l.record_unsaved = !ok);
     ok
 }
 
+/// The plug-ins and the list of plug-ins turned off read again; what cannot be read keeps what was read before.
 fn rescan() {
     with_live(|l| {
-        l.found = install::scan(&StdFs, &l.plugins_dir);
-        l.disabled = read_disabled(&l.plugins_dir);
+        match install::scan(&StdFs, &l.plugins_dir) {
+            Ok(found) => l.found = found,
+            Err(e) => log(&format!("plugins: the plug-ins folder could not be read ({e}); the pages keep what they showed")),
+        }
+        if let Some(d) = read_disabled(&l.plugins_dir) {
+            l.disabled = Some(d);
+        }
     });
 }
 
@@ -654,7 +671,7 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     description: p.description.clone(),
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
-                    enabled: !l.disabled.contains(&f.id),
+                    enabled: l.disabled.as_ref().map(|d| !d.contains(&f.id)),
                     files: p.files,
                     net: p.net.clone(),
                     update: ft_plugin_store::catalog::update_for(p, index).cloned(),
@@ -680,7 +697,19 @@ fn now_of(l: &Live) -> PluginsNow {
         Some(Job::Install { name, .. }) => Some(text::downloading(name)),
         None => None,
     };
-    let line = if l.record_unsaved { format!("{} {}", text::RECORD_NOT_SAVED, l.line) } else { l.line.clone() };
+    let mut notes: Vec<&str> = Vec::new();
+    if !l.record_known {
+        notes.push(text::RECORD_UNKNOWN);
+    } else if l.record_unsaved {
+        notes.push(text::RECORD_NOT_SAVED);
+    }
+    if l.disabled.is_none() && l.found.iter().any(|f| f.plugin.is_ok()) {
+        notes.push(text::STATE_UNKNOWN);
+    }
+    if !l.line.is_empty() {
+        notes.push(&l.line);
+    }
+    let line = notes.join(" ");
     let (installed, broken) = installed_now(l);
     PluginsNow { store_allowed: l.record.store_allowed, offline, index, installed, broken, busy, line }
 }
@@ -762,7 +791,8 @@ pub(super) fn store_switch_apply(on: bool) -> Result<bool, String> {
 }
 
 /// Test builds only: `plugins\t<switch>\t<index>\t<job>\t<line>` and one `plugin\t<id>\t<version>\t<enabled>\t<keywords>`
-/// per installed plug-in (`plugin\t<id>\t-\tbroken\t` for a folder that does not load).
+/// per installed plug-in, `<enabled>` being `on`, `off` or `unknown` (`plugin\t<id>\t-\tbroken\t` for a folder that
+/// does not load).
 #[cfg(feature = "desktop-tests")]
 pub(super) fn test_lines() -> String {
     let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
@@ -777,7 +807,11 @@ pub(super) fn test_lines() -> String {
         };
         let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() { "busy" } else { "idle" }, esc(&now.line));
         for p in &now.installed {
-            out.push_str(&format!("plugin\t{}\t{}\t{}\t{}\n", p.id, p.version, if p.enabled { "on" } else { "off" }, esc(&p.keywords.join(" "))));
+            out.push_str(&format!("plugin\t{}\t{}\t{}\t{}\n", p.id, p.version, match p.enabled {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "unknown",
+            }, esc(&p.keywords.join(" "))));
         }
         for b in &now.broken {
             out.push_str(&format!("plugin\t{}\t-\tbroken\t\n", b.id));
@@ -975,9 +1009,10 @@ mod tests {
             plugins_dir: install::folder(dir),
             record_file: dir.join(record::FILE),
             record: Record::default(),
+            record_known: true,
             record_unsaved: false,
             found: Vec::new(),
-            disabled: Vec::new(),
+            disabled: Some(Vec::new()),
             index: Some((index, 0)),
             index_failed: None,
             job: None,
@@ -1098,7 +1133,7 @@ mod tests {
         let placed = with_live(|l| install::install_recorded(&StdFs, &l.plugins_dir, &mut l.record, &package::read(&package(&manifest())).unwrap(), "1")).unwrap();
         assert!(placed.is_ok());
         rescan();
-        let shown = || act(PluginsAct::Refresh).installed.iter().map(|p| (p.id.clone(), p.enabled)).collect::<Vec<_>>();
+        let shown = || act(PluginsAct::Refresh).installed.iter().map(|p| (p.id.clone(), p.enabled.unwrap())).collect::<Vec<_>>();
         with_live(|l| l.record.store_allowed = false);
         assert_eq!(shown(), [("echo".to_string(), true)]);
         act(PluginsAct::Enable("echo".into(), false));
@@ -1124,6 +1159,58 @@ mod tests {
         act(PluginsAct::Remove("echo".into()));
         assert_eq!(std::fs::read_to_string(&list).unwrap(), "other\n");
         assert!(shown().is_empty());
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 3: what cannot be read is unknown, never "not there". A list of plug-ins turned off that cannot
+    /// be read keeps what was read before, or shows 状态未知 (never on) and turns nothing on or off; `plugins.json`
+    /// that cannot be read is never written over, and the store stays off.
+    #[test]
+    fn a_list_or_a_record_that_cannot_be_read_is_unknown_and_never_written_over() {
+        let dir = std::env::temp_dir().join(format!("ft-plugins-unknown-{}", std::process::id()));
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
+        let plugins_dir = install::folder(&dir);
+        let list = plugins_dir.join(install::DISABLED);
+        with_live(|l| install::install_recorded(&StdFs, &l.plugins_dir, &mut l.record, &package::read(&package(&manifest())).unwrap(), "1")).unwrap().unwrap();
+        with_live(|l| l.record.store_allowed = false);
+        std::fs::write(&list, "echo\n").unwrap();
+        rescan();
+        let shown = || act(PluginsAct::Refresh).installed.iter().map(|p| p.enabled).collect::<Vec<_>>();
+        assert_eq!(shown(), [Some(false)]);
+        // The list cannot be read now (a folder in its place): what was read before stays.
+        std::fs::remove_file(&list).unwrap();
+        std::fs::create_dir_all(&list).unwrap();
+        rescan();
+        assert_eq!(shown(), [Some(false)], "the last list read");
+        // Nothing read yet: 状态未知, said on the line; 启用 writes nothing.
+        with_live(|l| l.disabled = None);
+        rescan();
+        let now = act(PluginsAct::Refresh);
+        assert_eq!(now.installed[0].enabled, None);
+        assert!(now.line.contains(text::STATE_UNKNOWN), "{:?}", now.line);
+        assert_eq!(act(PluginsAct::Enable("echo".into(), true)).line, format!("{} {}", text::STATE_UNKNOWN, text::NOT_SAVED));
+        assert!(list.is_dir());
+        std::fs::remove_dir(&list).unwrap();
+        rescan();
+        assert_eq!(shown(), [Some(true)], "no list: nothing is off");
+        // `plugins.json` that cannot be read (a folder in its place): unknown, the store off, never written over.
+        let file = dir.join(record::FILE);
+        std::fs::create_dir_all(&file).unwrap();
+        let (r, known) = read_record(&file);
+        assert!(!known && !r.store_allowed && r.plugins.is_empty());
+        with_live(|l| (l.record, l.record_known) = (r, known));
+        assert!(!save_record());
+        assert!(file.is_dir(), "nothing written over it");
+        assert_eq!(store_switch_apply(true), Err(text::NOT_SAVED.to_string()));
+        assert_eq!(store_switch_current(), Some(false));
+        assert!(act(PluginsAct::Refresh).line.starts_with(text::RECORD_UNKNOWN));
+        std::fs::remove_dir(&file).unwrap();
+        // None is the defaults, known; one that is not a record is the defaults, known.
+        assert_eq!(read_record(&file), (Record::default(), true));
+        std::fs::write(&file, "{").unwrap();
+        assert_eq!(read_record(&file), (Record::default(), true));
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }

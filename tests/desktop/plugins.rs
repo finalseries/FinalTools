@@ -232,7 +232,8 @@ fn read_record(setup: &Setup) -> Option<record::Record> {
 /// and fetches nothing until 确认更新; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
 /// the folder and the entry; a folder that does not load (found by the rescan after the removal) stands apart with
 /// the reason, no version and nothing to enable, says the list has nothing to reinstall it from, and 移除 removes it;
-/// 允许连接插件商店 off on 常规 makes 刷新 dead and no request goes out.
+/// 允许连接插件商店 off on 常规 makes 刷新 dead and no request goes out; after a restart with `plugins/disabled.txt`
+/// unreadable (a folder in its place), the installed plug-in is shown 状态未知, never on, with the line that says why.
 #[test]
 fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     let _one = serial();
@@ -370,6 +371,23 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     click(&l, ids::REFRESH);
     std::thread::sleep(std::time::Duration::from_millis(800));
     assert_eq!(server.paths().len(), 7, "no request with the switch off: {:?}", server.paths());
+    close_settings(&l);
+    l.quit();
+
+    // The list of plug-ins turned off cannot be read (a folder in its place): unknown, never "nothing is off". The
+    // shell plug-in put back under `plugins/` while the launcher is closed, then a start.
+    let p = ft_launcher_win::app::plugin_store::package::read(&package_of(&shell_manifest())).unwrap();
+    install::install(&install::StdFs, &install::folder(&setup.data), &p, "9").unwrap();
+    let _ = std::fs::remove_file(&disabled);
+    std::fs::create_dir_all(&disabled).unwrap();
+    let l = setup.start_test_build();
+    wait_store(&l, &setup, "the state unknown at start", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "unknown"));
+    open_page(&l, &setup, text::INSTALLED);
+    choose(&l, ids::INSTALLED_LIST, 0);
+    let m = query(&l, &setup, "状态未知 shown", |m| m.values().any(|v| v == text::STATE_UNKNOWN_MARK) && m.values().any(|v| v.contains(text::STATE_UNKNOWN)));
+    assert!(headed(&m, "空壳插件") && !m.values().any(|v| v == text::DISABLED_MARK), "{m:?}");
+    capture(&l, "state-unknown");
+    assert!(disabled.is_dir(), "nothing written over it");
     close_settings(&l);
     l.quit();
 }

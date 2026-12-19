@@ -103,17 +103,31 @@ retired once the step it guarded is committed) and `<id>-<nonce>.gone` (a commit
   to `.done`) before the start could take one for the plug-in.
 - (d) A backup is never deleted. Only `.new`, `.done` and `.gone` are; a rename the start cannot make (a file held)
   leaves the backup where it is for the next start.
-- (e) The settings follow the disk (below): `plugins.json` holds settings for a plug-in exactly when it is there,
-  the ones it had while it is the same installation; `plugins/disabled.txt` lists it exactly when it is there as the
-  installation the person turned off.
+- (e) The settings follow the disk (below): `plugins.json` holds an entry for a plug-in exactly when it is there,
+  naming its installation's mark, with the settings it had while it is the same installation; `plugins/disabled.txt`
+  lists it exactly when it is there as the installation the person turned off.
+
+A question the disk cannot answer is unknown, never "not there": whether a folder is there (`Fs::exists` is
+`Path::try_exists`), what a folder holds (a listing, or an entry's type, that fails is an error for the whole
+listing), a mark, `plugins.json`, `disabled.txt` (a read is "not there" only when the system says the file is not
+found). A step that needs the answer stops before it changes anything and says why (`Failure::Unknown`): an install,
+an update or a removal (each asks the disk everything it needs first: the staging listing, whether `plugins/<id>` is
+there, the mark of the plug-in as it stands), taking a leftover id off `disabled.txt` for a new installation (only
+when the disk said there is neither a folder nor a backup of the id). A start leaves the part that needs the answer
+for the next start: an unknown staging folder or folder stops the cleaning, and everything after it; an unknown
+plug-ins folder or mark leaves `plugins.json` and `disabled.txt` alone; an unknown `disabled.txt` is left alone. The
+pages go on as they are: a plug-ins folder that cannot be listed keeps the list the page showed; a `disabled.txt`
+that cannot be read keeps the one last read, or, with none read yet, shows each plug-in 状态未知 (never on) with the
+line 无法读取停用列表…, and 停用/启用 is not offered; a `plugins.json` that cannot be read leaves the settings unknown:
+the store does not connect this run, nothing is written over the file, and the page says 无法读取插件设置文件….
 
 `install::install` over an `Fs` (the real disk is `StdFs`; the tests drive a disk in memory that refuses, or cuts
 the run at, one chosen operation): the `.new` folder is made and the files written, with the mark `.install`; an
 installed folder (an update) has its older backups retired and is renamed to `.old`; `.new` is renamed to
 `plugins/<id>` (the commit); then the backups are retired and the `.done` folders removed. The mark is the plug-in's
 as it stands (its folder, or the backup that is the plug-in after `Lost`), or the install's own number for a new
-installation; a mark that is there and cannot be read refuses the update (`Failure::Mark`) rather than make it
-another installation. A failure before the
+installation; a mark that cannot be read refuses the update (`Failure::Unknown`) rather than make it another
+installation. A failure before the
 commit undoes it: a write that fails removes the `.new` (what of it cannot be removed goes at the next start) and
 leaves the installed version; a set-aside that fails does the same; a placing that fails renames the backup back (and says `Lost` if even that fails: the
 backup is the plug-in then, and the next start puts it back).
@@ -125,20 +139,37 @@ held open, changes nothing, keeps the settings and is said on the page); after i
 removed, or left for the next start if part of it cannot be removed now. Nothing is ever deleted in place under the
 plug-in's name.
 
-`install::start` at start: `clean_staging` puts the latest backup back where nothing is under its name (a rename
-that fails keeps it, and the id's settings, for the next start), retires the backups of an id that has a folder,
-and removes what is not a backup; then the settings of a plug-in that is gone are forgotten (not when the staging
-folder could not be read, nor for a backup still waiting), and so are their ids in `disabled.txt`. `scan` lists
-every folder named like an id with its
-manifest checked (the id must be the folder's, the module must be there).
+`install::start` at start, with `plugins.json` as read (or none, when it could not be read): `clean_staging` first
+asks the staging listing and, for each id with a backup, whether its folder is there, then puts the latest backup
+back where nothing is under its name (a rename that fails keeps it, and the id's settings, for the next start),
+retires the backups of an id that has a folder, and removes what is not a backup; then the plug-ins are listed with
+their marks, the settings of a plug-in that is gone are forgotten (not for a backup still waiting), a folder whose
+mark the record has no entry for (a first install whose write of `plugins.json` never happened), or only another
+installation's, is given an entry of its own (the defaults, with the folder's mark), and the ids that are gone leave
+`disabled.txt`. The app writes `plugins.json` when an entry was forgotten or made. `scan` lists every folder named
+like an id with its manifest checked (the id must be the folder's, the module must be there). `plugins.json` is
+read and written through the same `Fs` as the steps (`install::read_record`, `install::write_record`:
+`plugins.json.tmp`, then renamed over it in one step).
 
-A test drives every sequence of two steps from two starting states (nothing installed; 0.1.0 installed with settings
-of its own): install, update, remove, then nothing or another install, update or removal, then a start, then a
-second start. At every file operation and at the save of `plugins.json` it either refuses that one operation, cuts
-the run there (what is on disk stays, the process is gone, the next start runs), or refuses one and refuses or cuts
-a later one; the same for the first start. After every operation it checks (a) to (d) against what was committed,
-and after the second start the disk, the settings and `disabled.txt` against (a) to (e): 16 sequences, 52,968
-cases. (It found that a mark read that failed made an update another installation; hence `Failure::Mark`.)
+A test drives every sequence of two steps from two starting states (nothing installed; 0.1.0 installed, turned off,
+with settings of its own): install, update, remove, then nothing or another install, update or removal, then a
+start, then a second start. Every file operation is numbered: the queries (whether a folder is there, a listing, a
+read: the manifests, the marks, `disabled.txt`, `plugins.json` as the start reads it) as well as the changes (folders
+made, files written, renames, the rename over `disabled.txt` or `plugins.json`, removals). In the steps and again in
+the first start, it either refuses one operation (a query then has no answer), cuts the run there (what is on disk
+stays, the process is gone, the next start runs), or refuses one and refuses or cuts a later one. After every
+operation it checks (a) to (d) against what was committed; after a start with no fault it checks the disk, the
+entry in `plugins.json` as it is on disk (there exactly when the plug-in is, naming the folder's mark, the keywords
+of the same installation) and `disabled.txt` against (a) to (e). The starts depend only on what the steps left, so
+each distinct disk is tried with every plan of faults of the first start once: 16 sequences, 6,278 plans of faults
+in the steps leaving 343 distinct disks, 23,479 starts run on them, 343,510 cases in all, about 8 s in a debug build.
+(Round 2 found that a mark read that failed made an update another installation. Round 3 makes every query that
+fails unknown; each of the rules that follow from it, broken on purpose, fails a test.)
+
+Known limit: the proof is for at most two faults in the steps and two in the first start, then a start with none. A
+local disk that keeps failing beyond that (more faults in a row, or at every start) is not proved here; what the
+rules above give then is that every step that cannot ask the disk changes nothing, and that every start leaves what
+it could not settle for the next one.
 
 `plugins.json` in the data folder (`record`, `{ "v": 1, "data": { "store_allowed": true, "plugins": { "<id>": {
 "keywords": […]?, "install": "<mark>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
@@ -149,7 +180,8 @@ changes it. Removing a plug-in removes its entry. Each entry names the installat
 first install's number, written into the plug-in's folder as `.install` and carried over by every update. An install
 over settings that name another installation (a removal whose write of `plugins.json` never happened) starts from
 the defaults, and so does a start that finds the folder's mark is not the settings' own: a plug-in installed again
-never takes the settings of the one removed. The input window's use of the
+never takes the settings of the one removed. A start that finds a folder with a mark and no entry for it makes one
+(the defaults, with that mark). The input window's use of the
 keywords is PR 2's; this file is where it reads them.
 
 `plugins/disabled.txt` (`install::DISABLED`): the plug-ins the person turned off with 停用, one id per line, the
@@ -180,7 +212,7 @@ the page under 刷新失败 and the reason; it is never shown as freshly fetched
 商店: the source line, a search field (live, on id, name, author, description and keywords), 刷新, the status line
 (fetching, fetched n ago, why not), the list (name; version · author · description; a mark 已安装 / 可更新 / 需要更新
 FinalTools), and for the selected row its details, the keywords, the permissions as a sentence (`text::permissions_line`),
-插件在沙盒中运行，只能读取你交给它的文件, and 安装 or 更新. 已安装: 检查插件更新, the list (a mark 已停用 / 可更新; the
+插件在沙盒中运行，只能读取你交给它的文件, and 安装 or 更新. 已安装: 检查插件更新, the list (a mark 已停用 / 状态未知 / 可更新; the
 folders that do not load after the rest, marked 无法加载 with the reason),
 and for the selected row its details (with an update: the new version's permissions from the index, what it adds
 over the installed version, the source line and the sandbox note, as before a first install), the keywords field
@@ -199,7 +231,7 @@ before the switch moves.
 
 ## 7. Tests
 
-- `ft-plugin-store` (53): the zip reader's every refusal (device names, local headers that differ from the
+- `ft-plugin-store` (56): the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
   do not line up); the index's addresses, the asset rule, a good index back to its file, each entry rule and the
@@ -211,8 +243,11 @@ before the switch moves.
   `Lost`), a put-back that fails keeping the only copy, `disabled.txt` (one id a line, read as a hand writes it,
   written whole, a refused write or rename leaving it as it was; an update keeping the id, a removal taking it off,
   a leftover taken off by the next new installation or refusing it, a start taking off the ids that are gone), a removal after an update whose backup stayed not coming
-  back, the settings forgotten only for a plug-in that is gone and kept apart by the mark, the scan, the real disk
-  once in a temporary folder, and the sequences above
+  back, the settings forgotten only for a plug-in that is gone and kept apart by the mark, a query the disk cannot
+  answer changing nothing (a staging listing, whether a folder is there, a mark, `disabled.txt`; the real disk's
+  answer to a name it cannot look up is an error), an install that cannot tell a waiting backup from nothing
+  changing nothing, a start giving an entry to a plug-in whose install was never written, `plugins.json` read and
+  written through the disk, the scan, the real disk once in a temporary folder, and the sequences above
   (`every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invariants`); the redirect hosts; the
   permissions an update adds.
 - `ft-update-win`: `get_guarded` against a loopback server of the test's own (hops followed on the same server, a hop
@@ -224,14 +259,16 @@ before the switch moves.
   an oversize body) and the package only whole, hashed and matching, both over an in-memory server; a stop while the
   index comes sends no request for the signature; a failed refresh keeps the list with its failure; the redirect
   rule of a normal and a test build; 停用 and 启用 writing `disabled.txt` (a write that fails said, 移除 taking the id
-  off); the switch turned off while a package comes from a loopback server (no request
+  off); a `disabled.txt` that cannot be read keeping the last one read or showing 状态未知, and a `plugins.json` that
+  cannot be read never written over, with the store off; the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
   list does not have saying so; the two pages:
   opening 商店 fetches once, search, the details and 安装, the marks, why the page does not connect and that it offers
   nothing then, an update offered and a later host said, 已安装's enable, update, remove after its confirm, the
   keywords saved on Enter and checked first, a step under way disabling the buttons, an update that adds permissions
   asking first on either page, 刷新失败 over the old list, leaving the pages telling the app once, the keywords field
-  following an update unless typed in, a folder that does not load shown apart with 重新安装 or 移除 (and why not),
+  following an update unless typed in, a plug-in whose state is unknown marked 状态未知 with nothing to turn on or
+  off, a folder that does not load shown apart with 重新安装 or 移除 (and why not),
   every enabled button of both pages coming to something; the centre's rail and tabs.
 - Nothing connects to a network beyond loopback servers the tests start, and nothing touches the real data folder.
 

@@ -6,7 +6,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-/// A disk in memory: folders and files by path, with up to two operations told to fail.
+/// A disk in memory: folders and files by path, with up to two operations told to fail (a query among them:
+/// `exists`, `list`, `read`).
 #[derive(Default, Clone)]
 struct Fake {
     dirs: RefCell<Vec<PathBuf>>,
@@ -39,14 +40,20 @@ impl Fake {
         all
     }
 
+    /// Whether `p` is there, as the test sees it (never fails).
+    fn has(&self, p: &Path) -> bool {
+        self.dirs.borrow().contains(&p.to_path_buf()) || self.files.borrow().contains_key(p)
+    }
+
     fn under(&self, p: &Path) -> bool {
         self.dirs.borrow().iter().any(|d| d.starts_with(p)) || self.files.borrow().keys().any(|f| f.starts_with(p))
     }
 }
 
 impl Fs for Fake {
-    fn exists(&self, p: &Path) -> bool {
-        self.dirs.borrow().contains(&p.to_path_buf()) || self.files.borrow().contains_key(p)
+    fn exists(&self, p: &Path) -> io::Result<bool> {
+        self.fails("exists", p)?;
+        Ok(self.has(p))
     }
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
         self.fails("mkdir", p)?;
@@ -62,7 +69,7 @@ impl Fs for Fake {
     }
     fn write(&self, p: &Path, data: &[u8]) -> io::Result<()> {
         self.fails("write", p)?;
-        if !self.exists(p.parent().unwrap()) {
+        if !self.has(p.parent().unwrap()) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no folder"));
         }
         self.files.borrow_mut().insert(p.to_path_buf(), data.to_vec());
@@ -70,10 +77,10 @@ impl Fs for Fake {
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.fails("rename", from)?;
-        if !self.exists(from) {
+        if !self.has(from) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no source"));
         }
-        if self.exists(to) {
+        if self.has(to) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "target exists"));
         }
         let moved_dirs: Vec<PathBuf> = self.dirs.borrow().iter().filter(|d| d.starts_with(from)).cloned().collect();
@@ -97,7 +104,7 @@ impl Fs for Fake {
     }
     fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
         self.fails("rmdir", p)?;
-        if !self.exists(p) {
+        if !self.has(p) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no folder"));
         }
         self.dirs.borrow_mut().retain(|d| !d.starts_with(p));
@@ -105,9 +112,11 @@ impl Fs for Fake {
         Ok(())
     }
     fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        self.fails("read", p)?;
         self.files.borrow().get(p).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no file"))
     }
     fn dir_names(&self, p: &Path) -> io::Result<Vec<String>> {
+        self.fails("list", p)?;
         let mut names: Vec<String> = self.dirs.borrow().iter().filter(|d| d.parent() == Some(p)).filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         names.sort();
         Ok(names)
@@ -140,7 +149,7 @@ fn installed_files(fs: &Fake) -> Vec<String> {
 }
 
 fn version_of(fs: &dyn Fs) -> Option<String> {
-    scan(fs, &plugins()).first().and_then(|f| f.plugin.as_ref().ok()).map(|p| p.version.to_string())
+    scan(fs, &plugins()).unwrap().first().and_then(|f| f.plugin.as_ref().ok()).map(|p| p.version.to_string())
 }
 
 #[test]
@@ -152,7 +161,7 @@ fn a_first_install_writes_the_files_under_the_id_and_leaves_no_staging() {
     assert_eq!(installed_files(&fs), ["D:/data/plugins/echo/.install", "D:/data/plugins/echo/LICENSE", "D:/data/plugins/echo/echo.wasm", "D:/data/plugins/echo/plugin.json"]);
     assert_eq!(fs.dir_names(&staging()).unwrap(), Vec::<String>::new());
     assert_eq!(fs.read(&target.join("echo.wasm")).unwrap(), package::tests::WASM);
-    let found = scan(&fs, &plugins());
+    let found = scan(&fs, &plugins()).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "echo");
     assert_eq!(version_of(&fs), Some("0.1.0".into()));
@@ -270,7 +279,7 @@ fn a_removal_whose_rename_fails_touches_nothing_and_says_so() {
     fs.remove_dir_all(&staging()).unwrap();
     *fs.fail.borrow_mut() = Some(("mkdir", ".staging"));
     assert!(matches!(remove(&fs, &plugins(), "echo", "6"), Err(Failure::Remove(_))));
-    assert!(fs.exists(&plugins().join("echo").join("echo.wasm")));
+    assert!(fs.has(&plugins().join("echo").join("echo.wasm")));
 }
 
 #[test]
@@ -280,11 +289,11 @@ fn a_removal_whose_delete_fails_is_done_and_the_next_start_finishes_it() {
     *fs.fail.borrow_mut() = Some(("rmdir", ".gone"));
     assert_eq!(remove(&fs, &plugins(), "echo", "7"), Ok(Removed::Deferred));
     assert!(!fs.under(&plugins().join("echo")), "nothing is left under its name");
-    assert_eq!(scan(&fs, &plugins()), []);
+    assert_eq!(scan(&fs, &plugins()).unwrap(), []);
     assert!(fs.under(&staging().join("echo-7.gone")));
     // Still held at the next start: left again, counted, and never put back as a plug-in.
     assert_eq!(clean_staging(&fs, &plugins()), Cleaned { left: 1, ..Cleaned::default() });
-    assert_eq!(scan(&fs, &plugins()), []);
+    assert_eq!(scan(&fs, &plugins()).unwrap(), []);
     // Free at the start after.
     *fs.fail.borrow_mut() = None;
     assert_eq!(clean_staging(&fs, &plugins()), Cleaned { removed: 1, ..Cleaned::default() });
@@ -355,13 +364,13 @@ fn a_start_whose_put_back_fails_keeps_the_only_copy_for_the_next_start() {
     let mut record = Record::default();
     record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["mine".into()]), install: Some("1".into()) });
     set_disabled(&fs, &plugins(), "echo", true).unwrap();
-    let started = start(&fs, &plugins(), &mut record);
+    let started = start(&fs, &plugins(), Some(&mut record));
     assert_eq!(started.cleaned, Cleaned { pending: vec!["echo".into()], removed: 1, left: 1, ..Cleaned::default() });
-    assert!(fs.exists(&staging().join("echo-2.old").join("echo.wasm")), "the only copy is kept");
+    assert!(fs.has(&staging().join("echo-2.old").join("echo.wasm")), "the only copy is kept");
     assert!(started.forgotten.is_empty() && record.plugins.contains_key("echo"), "its settings wait with it");
     assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["echo"], "and it stays turned off");
     *fs.fail.borrow_mut() = None;
-    let started = start(&fs, &plugins(), &mut record);
+    let started = start(&fs, &plugins(), Some(&mut record));
     assert_eq!(started.cleaned.restored, ["echo"]);
     assert_eq!(version_of(&fs), Some("0.1.0".into()));
     assert!(record.plugins.contains_key("echo"));
@@ -376,11 +385,11 @@ fn a_removal_after_an_update_whose_backup_stayed_does_not_come_back() {
     install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
     *fs.fail.borrow_mut() = Some(("rename", "echo-2.old"));
     assert!(install(&fs, &plugins(), &pkg("0.2.0"), "2").is_ok(), "the update committed");
-    assert!(fs.exists(&staging().join("echo-2.old")), "its backup stayed");
+    assert!(fs.has(&staging().join("echo-2.old")), "its backup stayed");
     *fs.fail.borrow_mut() = None;
     assert_eq!(remove(&fs, &plugins(), "echo", "3"), Ok(Removed::Gone));
     clean_staging(&fs, &plugins());
-    assert_eq!(scan(&fs, &plugins()), [], "the removal holds after a start");
+    assert_eq!(scan(&fs, &plugins()).unwrap(), [], "the removal holds after a start");
     // With the backup still held at the removal: the removal is refused, and the new version stays.
     let fs = Fake::default();
     install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
@@ -400,45 +409,19 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     record.plugins.insert("unit".into(), mine());
     set_disabled(&fs, &plugins(), "unit", true).unwrap();
     set_disabled(&fs, &plugins(), "echo", true).unwrap();
-    let started = start(&fs, &plugins(), &mut record);
+    let started = start(&fs, &plugins(), Some(&mut record));
     assert_eq!((started.forgotten.as_slice(), started.enabled_again.as_slice()), (&["unit".to_string()][..], &["unit".to_string()][..]));
     assert!(record.plugins.contains_key("echo") && !record.plugins.contains_key("unit"));
     assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["echo"], "the list loses the plug-in that is gone");
-    // A plug-ins folder that cannot be listed forgets nothing.
-    struct Unlisted(Fake);
-    impl Fs for Unlisted {
-        fn exists(&self, p: &Path) -> bool {
-            self.0.exists(p)
-        }
-        fn create_dir_all(&self, p: &Path) -> io::Result<()> {
-            self.0.create_dir_all(p)
-        }
-        fn write(&self, p: &Path, data: &[u8]) -> io::Result<()> {
-            self.0.write(p, data)
-        }
-        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-            self.0.rename(from, to)
-        }
-        fn replace(&self, from: &Path, to: &Path) -> io::Result<()> {
-            self.0.replace(from, to)
-        }
-        fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
-            self.0.remove_dir_all(p)
-        }
-        fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
-            self.0.read(p)
-        }
-        fn dir_names(&self, p: &Path) -> io::Result<Vec<String>> {
-            if p == plugins() {
-                return Err(io::Error::other("not listed"));
-            }
-            self.0.dir_names(p)
-        }
-    }
+    // A plug-ins folder that cannot be listed forgets nothing and takes nothing off the list.
+    let fs = Fake::failing("list", "data/plugins");
+    set_disabled(&fs, &plugins(), "unit", true).unwrap();
     let mut record = Record::default();
     record.plugins.insert("unit".into(), mine());
-    assert!(start(&Unlisted(Fake::default()), &plugins(), &mut record).forgotten.is_empty());
+    let started = start(&fs, &plugins(), Some(&mut record));
+    assert!(started.forgotten.is_empty() && started.enabled_again.is_empty() && !started.unknown.is_empty());
     assert!(record.plugins.contains_key("unit"));
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["unit"]);
     // The recorded steps: an install keeps the settings an update had, a removal forgets them.
     let fs = Fake::default();
     let mut record = Record::default();
@@ -456,12 +439,16 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     let fs = Fake::default();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "4").unwrap();
     assert_eq!(record.settings("echo"), Settings { install: Some("4".into()), ..Settings::default() });
-    // A start sees it too, before any install: the folder's mark is not the settings' own.
-    record.plugins.insert("echo".into(), Settings { keywords: None, install: Some("1".into()) });
-    assert_eq!(start(&fs, &plugins(), &mut record).forgotten, ["echo"]);
+    // A start sees it too, before any install: the folder's mark is not the settings' own, so the folder's
+    // installation gets settings of its own.
+    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("1".into()) });
+    let started = start(&fs, &plugins(), Some(&mut record));
+    assert_eq!((started.forgotten.len(), started.recorded.as_slice()), (0, &["echo".to_string()][..]));
+    assert_eq!(record.plugins.get("echo"), Some(&Settings { keywords: None, install: Some("4".into()) }));
     // Settings written before the mark existed are taken over by the next install.
     record.plugins.insert("echo".into(), Settings { keywords: None, install: None });
-    assert!(start(&fs, &plugins(), &mut record).forgotten.is_empty());
+    let started = start(&fs, &plugins(), Some(&mut record));
+    assert!(started.forgotten.is_empty() && started.recorded.is_empty());
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "5").unwrap();
     assert_eq!(record.settings("echo"), Settings { keywords: None, install: Some("4".into()) });
 }
@@ -483,7 +470,7 @@ fn the_list_of_plug_ins_turned_off_is_one_id_a_line_written_whole() {
     assert_eq!(fs.read(&list).unwrap(), b"echo\nunit\n");
     set_disabled(&fs, &plugins(), "echo", false).unwrap();
     assert_eq!(fs.read(&list).unwrap(), b"unit\n");
-    assert!(!fs.exists(&plugins().join("disabled.txt.tmp")), "the temporary file became the list");
+    assert!(!fs.has(&plugins().join("disabled.txt.tmp")), "the temporary file became the list");
     // CRLF, blank lines, spaces, a repeat, a line that is not an id.
     fs.write(&list, b"\r\n echo \r\nunit\r\nNot An Id\r\nunit\r\n").unwrap();
     assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["echo", "unit"]);
@@ -518,7 +505,7 @@ fn removing_takes_the_id_off_the_list_and_a_new_installation_starts_turned_on() 
     assert_eq!(remove_recorded(&fs, &plugins(), &mut record, "echo", "5"), Ok(Removed::Gone), "the removal stands");
     assert_eq!(off(&fs), ["unit", "echo"], "the list could not be written");
     assert!(matches!(install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "6"), Err(Failure::List(_))));
-    assert!(!fs.exists(&plugins().join("echo")), "nothing placed while the leftover id stays");
+    assert!(!fs.has(&plugins().join("echo")), "nothing placed while the leftover id stays");
     *fs.fail.borrow_mut() = None;
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "7").unwrap();
     assert_eq!(off(&fs), ["unit"], "a new installation starts turned on");
@@ -529,7 +516,7 @@ fn removing_takes_the_id_off_the_list_and_a_new_installation_starts_turned_on() 
     assert_eq!(off(&fs), ["unit", "echo"], "the plug-in waiting as a backup is the one updated");
     assert_eq!(record.settings("echo").install.as_deref(), Some("7"), "the same installation");
     // A start: `unit` has no folder.
-    let started = start(&fs, &plugins(), &mut record);
+    let started = start(&fs, &plugins(), Some(&mut record));
     assert_eq!(started.enabled_again, ["unit"]);
     assert_eq!(off(&fs), ["echo"]);
 }
@@ -548,7 +535,7 @@ fn the_scan_lists_id_folders_only_and_says_what_is_wrong_with_each() {
     fs.write(&plugins().join("no-module").join(manifest::FILE), manifest::encode(&m).as_bytes()).unwrap();
     fs.create_dir_all(&plugins().join("bad-json")).unwrap();
     fs.write(&plugins().join("bad-json").join(manifest::FILE), b"{").unwrap();
-    let found = scan(&fs, &plugins());
+    let found = scan(&fs, &plugins()).unwrap();
     assert_eq!(found.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["bad-json", "echo", "empty", "no-module", "wrong-id"]);
     assert!(found[0].plugin.as_ref().is_err_and(|e| e.contains("JSON")));
     assert!(found[1].plugin.is_ok());
@@ -557,7 +544,7 @@ fn the_scan_lists_id_folders_only_and_says_what_is_wrong_with_each() {
     assert!(found[4].plugin.as_ref().is_err_and(|e| e.contains("not the folder's")));
     assert_eq!(clean_staging(&fs, &plugins()), Cleaned { removed: 1, ..Cleaned::default() });
     assert!(!fs.under(&staging().join("echo-9")));
-    assert_eq!(scan(&Fake::default(), &plugins()), []);
+    assert_eq!(scan(&Fake::default(), &plugins()).unwrap(), []);
 }
 
 /// The real disk once, in a temporary folder of the test's own: the trait's `StdFs` does what the fake does.
@@ -572,14 +559,132 @@ fn the_std_fs_installs_updates_and_removes_in_a_temporary_folder() {
     std::fs::write(target.join("stale.txt"), b"x").unwrap();
     install(&fs, &plugins, &pkg("0.2.0"), "2").unwrap();
     assert!(!target.join("stale.txt").exists());
-    assert_eq!(scan(&fs, &plugins)[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.2.0".into()));
+    assert_eq!(scan(&fs, &plugins).unwrap()[0].plugin.as_ref().map(|p| p.version.to_string()), Ok("0.2.0".into()));
     assert_eq!(fs.dir_names(&plugins).unwrap(), [STAGING, "echo"]);
     assert_eq!(fs.dir_names(&plugins.join(STAGING)).unwrap(), Vec::<String>::new());
     assert_eq!(remove(&fs, &plugins, "echo", "3"), Ok(Removed::Gone));
     assert!(!target.exists());
-    assert_eq!(scan(&fs, &plugins), []);
+    assert_eq!(scan(&fs, &plugins).unwrap(), []);
     assert_eq!(fs.dir_names(&root.join("nowhere")).unwrap(), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ------------------------------------------------------------------------------------------------ unknown
+
+/// Review round 3, item 1: a query the disk cannot answer (whether a folder is there, what staging holds) is unknown,
+/// never "not there". Every step that needs it stops before it changes anything: a removal that would miss a stale
+/// backup (which a start would then put back), an install or a start that would miss the installed folder (and drop
+/// its settings or its place on the list of plug-ins turned off).
+#[test]
+fn a_query_the_disk_cannot_answer_changes_nothing() {
+    // An update that committed with its backup left behind, the plug-in turned off, its settings of its own.
+    let setup = |op: &'static str, at: &'static str| {
+        let fs = Fake::default();
+        install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
+        *fs.fail.borrow_mut() = Some(("rename", "echo-2.old"));
+        install(&fs, &plugins(), &pkg("0.2.0"), "2").unwrap();
+        set_disabled(&fs, &plugins(), "echo", true).unwrap();
+        *fs.fail.borrow_mut() = Some((op, at));
+        fs
+    };
+    let mut record = Record::default();
+    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["mine".into()]), install: Some("1".into()) });
+    for (op, at) in [("list", "plugins/.staging"), ("exists", "plugins/echo")] {
+        let fs = setup(op, at);
+        let before = fs.paths();
+        assert!(matches!(remove(&fs, &plugins(), "echo", "3"), Err(Failure::Unknown(_))), "{op}");
+        assert!(matches!(install(&fs, &plugins(), &pkg("0.3.0"), "4"), Err(Failure::Unknown(_))), "{op}");
+        let mut r = record.clone();
+        assert!(matches!(install_recorded(&fs, &plugins(), &mut r, &pkg("0.3.0"), "5"), Err(Failure::Unknown(_))), "{op}");
+        assert!(matches!(remove_recorded(&fs, &plugins(), &mut r, "echo", "6"), Err(Failure::Unknown(_))), "{op}");
+        let cleaned = clean_staging(&fs, &plugins());
+        assert!(cleaned.unknown.is_some() && cleaned.restored.is_empty() && cleaned.removed == 0, "{op}: {cleaned:?}");
+        let started = start(&fs, &plugins(), Some(&mut r));
+        assert!(!started.unknown.is_empty() && started.forgotten.is_empty() && started.enabled_again.is_empty(), "{op}: {started:?}");
+        assert_eq!(fs.paths(), before, "{op}: nothing changed");
+        assert_eq!(r, record, "{op}: the settings kept");
+        // The disk answers again: the removal goes, stale backup first, and a start brings nothing back.
+        *fs.fail.borrow_mut() = None;
+        assert_eq!(remove_recorded(&fs, &plugins(), &mut r, "echo", "7"), Ok(Removed::Gone));
+        start(&fs, &plugins(), Some(&mut r));
+        assert_eq!((scan(&fs, &plugins()).unwrap(), fs.dir_names(&staging()).unwrap()), (vec![], vec![]), "{op}");
+    }
+    // A mark that cannot be read: an update refused rather than made another installation; a start leaves the record
+    // and the list alone.
+    let fs = setup("read", "echo/.install");
+    let before = fs.paths();
+    assert!(matches!(install(&fs, &plugins(), &pkg("0.3.0"), "4"), Err(Failure::Unknown(_))));
+    let mut r = Record::default();
+    r.plugins.insert("unit".into(), mine());
+    let started = start(&fs, &plugins(), Some(&mut r));
+    assert!(started.forgotten.is_empty() && started.recorded.is_empty() && !started.unknown.is_empty(), "{started:?}");
+    assert!(r.plugins.contains_key("unit"));
+    assert_eq!(fs.paths().into_iter().filter(|p| !p.contains(".staging")).collect::<Vec<_>>(), before.into_iter().filter(|p| !p.contains(".staging")).collect::<Vec<_>>());
+    // A list of plug-ins turned off that cannot be read: not written, not taken for empty.
+    let fs = setup("read", "plugins/disabled.txt");
+    assert!(set_disabled(&fs, &plugins(), "unit", true).is_err());
+    let started = start(&fs, &plugins(), Some(&mut Record::default()));
+    assert!(started.unknown.iter().any(|u| u.contains("disabled.txt")), "{started:?}");
+    *fs.fail.borrow_mut() = None;
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["echo"]);
+    // The real disk: a name it cannot look up is an error, not "not there".
+    let bad = std::env::temp_dir().join("ft-plugin-store-a<b");
+    assert!(StdFs.exists(&bad).is_err());
+    assert!(StdFs.dir_names(&bad).is_err());
+    assert!(read_disabled(&StdFs, &bad).is_err());
+    assert!(read_record(&StdFs, &bad.join(record::FILE)).is_err());
+    assert!(!StdFs.exists(&std::env::temp_dir().join("ft-plugin-store-nowhere")).unwrap());
+}
+
+/// Review round 3, item 2: with the plug-in only as a backup (an update that could not put it back), a staging
+/// folder that cannot be listed is not "nothing installed": an install again changes nothing, and keeps the plug-in
+/// turned off. Once it can be listed, the install is the update it is.
+#[test]
+fn an_install_that_cannot_tell_a_waiting_backup_from_nothing_changes_nothing() {
+    let fs = Fake::default();
+    let mut record = Record::default();
+    install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "1").unwrap();
+    set_disabled(&fs, &plugins(), "echo", true).unwrap();
+    *fs.fail.borrow_mut() = Some(("rename", ".staging/echo-2.new"));
+    *fs.fail_too.borrow_mut() = Some(("rename", ".staging/echo-2.old"));
+    assert!(matches!(install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "2"), Err(Failure::Lost(_))));
+    *fs.fail_too.borrow_mut() = None;
+    *fs.fail.borrow_mut() = Some(("list", "plugins/.staging"));
+    let before = fs.paths();
+    assert!(matches!(install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "3"), Err(Failure::Unknown(_))));
+    assert_eq!(fs.paths(), before, "nothing changed");
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["echo"], "still turned off");
+    *fs.fail.borrow_mut() = None;
+    assert_eq!(install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "4").unwrap().mark, "1", "the waiting plug-in updated");
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["echo"]);
+    assert_eq!(version_of(&fs), Some("0.2.0".into()));
+}
+
+/// Review round 3, item 3: a first install renamed into place whose write of `plugins.json` never happened. The next
+/// start gives it settings of its own, with the folder's mark, so the record has it.
+#[test]
+fn a_start_records_a_plug_in_whose_install_was_never_written() {
+    let fs = Fake::default();
+    let placed = install_recorded(&fs, &plugins(), &mut Record::default(), &pkg("0.1.0"), "1").unwrap();
+    let mut stored = Record::default();
+    let started = start(&fs, &plugins(), Some(&mut stored));
+    assert_eq!(started.recorded, ["echo"]);
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: None, install: Some(placed.mark.clone()) }));
+    assert_eq!(fs.read(&placed.target.join(MARK)).unwrap(), placed.mark.as_bytes());
+    // The next start has nothing to add.
+    assert!(start(&fs, &plugins(), Some(&mut stored)).recorded.is_empty());
+    // `plugins.json` that cannot be read: the start leaves the settings alone (none passed) and does the rest.
+    let started = start(&fs, &plugins(), None);
+    assert!(started.recorded.is_empty() && started.found.len() == 1);
+    // Read and written through the same disk: written whole, read back the same; none is the defaults.
+    let file = PathBuf::from("D:/data").join(record::FILE);
+    assert_eq!(read_record(&fs, &file).unwrap(), Ok(Record::default()));
+    write_record(&fs, &file, &stored).unwrap();
+    assert_eq!(read_record(&fs, &file).unwrap(), Ok(stored.clone()));
+    assert!(!fs.has(&file.with_extension("json.tmp")));
+    *fs.fail.borrow_mut() = Some(("replace", "plugins.json.tmp"));
+    assert!(write_record(&fs, &file, &Record::default()).is_err());
+    assert_eq!(read_record(&fs, &file).unwrap(), Ok(stored));
 }
 
 // ------------------------------------------------------------------------------------------------ every fault
@@ -587,10 +692,15 @@ fn the_std_fs_installs_updates_and_removes_in_a_temporary_folder() {
 /// What happens at one numbered file operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
-    /// The operation is refused; the program goes on.
+    /// The operation is refused (a query: cannot be answered); the program goes on.
     Fail,
     /// The process ends there: this operation and every one after it never happen.
     Crash,
+}
+
+/// `plugins.json`, in the data folder beside the plug-ins folder, as in the app.
+fn record_file() -> PathBuf {
+    PathBuf::from("D:/data").join(record::FILE)
 }
 
 /// The memory disk with faults at numbered operations, and an oracle that follows the commits as they happen on it
@@ -642,10 +752,6 @@ impl Faulty {
         self.crashed.set(false);
     }
 
-    fn all_fired(&self) -> bool {
-        self.fired.get() == self.plan.len()
-    }
-
     fn gate(&self) -> Gate {
         if self.crashed.get() {
             return Gate::Dead(io::Error::other("the process has ended"));
@@ -664,13 +770,23 @@ impl Faulty {
         }
     }
 
-    /// `plugins.json` written whole (the app's write replaces the file at once): one operation that a fault stops.
-    fn save(&self) -> bool {
-        matches!(self.gate(), Gate::Go)
-    }
-
     fn violation(&self, what: String) {
         self.violations.borrow_mut().push(format!("{what}; disk {:?}", self.disk.paths()));
+    }
+
+    /// `plugins.json` as it is on disk, read past the faults (the oracle's look).
+    fn stored(&self) -> Record {
+        match read_record(&self.disk, &record_file()) {
+            Ok(Ok(r)) => r,
+            other => panic!("plugins.json is not whole: {other:?}"),
+        }
+    }
+
+    /// Everything a later phase reads or the oracle knows: the disk whole, the committed version, a removal ever.
+    fn key(&self) -> String {
+        let mut dirs = self.disk.dirs.borrow().clone();
+        dirs.sort();
+        format!("{dirs:?} {:?} {:?} {}", self.disk.files.borrow(), self.committed.get(), self.removed_ever.get())
     }
 
     /// The version whose package `dir` holds exactly, every file and nothing else.
@@ -685,7 +801,7 @@ impl Faulty {
     }
 
     fn backups(&self) -> Vec<String> {
-        staged_of(&self.disk, &staging(), "echo", Kind::Backup).unwrap()
+        of_kind(&self.disk.dir_names(&staging()).unwrap(), "echo", Kind::Backup)
     }
 
     /// After every operation: the committed version is whole where a start looks for it, or, after a committed
@@ -695,13 +811,13 @@ impl Faulty {
         let backups = self.backups();
         match self.committed.get() {
             Some(v) => {
-                let whole = if self.disk.exists(&target) { self.version_in(&target) == Some(v) } else { backups.first().is_some_and(|b| self.version_in(&staging().join(b)) == Some(v)) };
+                let whole = if self.disk.has(&target) { self.version_in(&target) == Some(v) } else { backups.first().is_some_and(|b| self.version_in(&staging().join(b)) == Some(v)) };
                 if !whole {
                     self.violation(format!("(a) the committed {v} is not whole where a start looks for it"));
                 }
             }
             None => {
-                if self.disk.exists(&target) || !backups.is_empty() {
+                if self.disk.has(&target) || !backups.is_empty() {
                     self.violation("(b) something of a removed or never installed plug-in is left to come back".into());
                 }
             }
@@ -728,27 +844,35 @@ impl Faulty {
         }
     }
 
-    /// After the last start, with no fault in it: everything settled.
-    fn settled(&self, persisted: &Record, settings_before: &Settings, off_before: bool, case: &str) {
+    /// After a start with no fault in it: everything settled, `plugins.json` and the list as they are on disk.
+    fn settled(&self, settings_before: &Settings, off_before: bool, case: &str) {
         let target = plugins().join("echo");
         match self.committed.get() {
             Some(v) if self.version_in(&target) != Some(v) => self.violation(format!("{case}: (a)/(c) {v} is not what is installed")),
-            None if self.disk.exists(&target) => self.violation(format!("{case}: (b) a removed plug-in came back")),
+            None if self.disk.has(&target) => self.violation(format!("{case}: (b) a removed plug-in came back")),
             _ => {}
         }
         if !self.disk.dir_names(&staging()).unwrap().is_empty() {
             self.violation(format!("{case}: staging not settled by a start with no fault"));
         }
-        // (e) the settings follow the disk: none for a plug-in that is not there; the ones it had while it is the
-        // installation it was (its mark); the defaults for another installation (after a removal, or after an update
-        // that lost its version and a first install in its place).
+        // (e) the settings follow the disk: an entry for the plug-in exactly when it is there, naming the folder's
+        // mark; the keywords it had while it is the installation it was; none for another installation (after a
+        // removal, or after an update that lost its version and a first install in its place).
+        let stored = self.stored();
+        let entry = stored.plugins.get("echo");
         let off = read_disabled(&self.disk, &plugins()).unwrap().iter().any(|i| i == "echo");
-        if self.disk.exists(&target) {
-            let same = self.disk.read(&target.join(MARK)).ok().as_deref() == Some(b"1".as_slice());
-            let want = if same { settings_before.clone() } else { Settings::default() };
-            let got = persisted.settings("echo");
-            if got.keywords != want.keywords {
-                self.violation(format!("{case}: (e) settings {got:?}, not {want:?}"));
+        if self.disk.has(&target) {
+            let mark = self.disk.read(&target.join(MARK)).ok().and_then(|m| String::from_utf8(m).ok());
+            let same = mark.as_deref() == Some("1");
+            match entry {
+                None => self.violation(format!("{case}: (e) plugins.json has no entry for the installed plug-in")),
+                Some(s) if s.install != mark => self.violation(format!("{case}: (e) the entry names the installation {:?}, the folder {mark:?}", s.install)),
+                Some(s) => {
+                    let want = if same { settings_before.keywords.clone() } else { None };
+                    if s.keywords != want {
+                        self.violation(format!("{case}: (e) keywords {:?}, not {want:?}", s.keywords));
+                    }
+                }
             }
             if off != (same && off_before) {
                 self.violation(format!("{case}: (e) turned off {off}, not {}", same && off_before));
@@ -756,7 +880,7 @@ impl Faulty {
             if self.removed_ever.get() && same {
                 self.violation(format!("{case}: a removed installation is back"));
             }
-        } else if persisted.plugins.contains_key("echo") {
+        } else if entry.is_some() {
             self.violation(format!("{case}: (e) settings kept for a plug-in that is not there"));
         } else if off {
             self.violation(format!("{case}: (e) a plug-in that is not there is on the list of plug-ins turned off"));
@@ -765,8 +889,11 @@ impl Faulty {
 }
 
 impl Fs for Faulty {
-    fn exists(&self, p: &Path) -> bool {
-        self.disk.exists(p)
+    fn exists(&self, p: &Path) -> io::Result<bool> {
+        match self.gate() {
+            Gate::Go => Ok(self.disk.has(p)),
+            Gate::Hit(e) | Gate::Dead(e) => Err(e),
+        }
     }
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
         match self.gate() {
@@ -853,8 +980,10 @@ enum Op {
     Remove,
 }
 
-fn run_ops(fs: &Faulty, ops: &[Op], persisted: &mut Record) {
-    let mut record = persisted.clone();
+/// One run of the app after its start: the record as the start read it, each step, and `plugins.json` written
+/// through the disk after each step that succeeded (a temporary file, then renamed over it).
+fn run_ops(fs: &Faulty, ops: &[Op]) {
+    let mut record = fs.stored();
     for (i, op) in ops.iter().enumerate() {
         if fs.crashed.get() {
             break;
@@ -864,66 +993,80 @@ fn run_ops(fs: &Faulty, ops: &[Op], persisted: &mut Record) {
             Op::Install(v) => install_recorded(fs, &plugins(), &mut record, &fs.packages[*v], &nonce).is_ok(),
             Op::Remove => remove_recorded(fs, &plugins(), &mut record, "echo", &nonce).is_ok(),
         };
-        if ok && fs.save() {
-            *persisted = record.clone();
+        if ok {
+            let _ = write_record(fs, &record_file(), &record);
         }
     }
 }
 
-/// A start of the app: the record as stored, staging settled, the record written if a plug-in's settings went.
-fn restart(fs: &Faulty, persisted: &mut Record) {
-    let mut record = persisted.clone();
-    let started = start(fs, &plugins(), &mut record);
-    if !started.forgotten.is_empty() && fs.save() {
-        *persisted = record;
+/// A start of the app: `plugins.json` read through the disk (unknown when it cannot be: the start leaves the settings
+/// alone), the start, and the record written if it changed.
+fn restart(fs: &Faulty) {
+    match read_record(fs, &record_file()) {
+        Ok(Ok(mut record)) => {
+            let started = start(fs, &plugins(), Some(&mut record));
+            if !started.forgotten.is_empty() || !started.recorded.is_empty() {
+                let _ = write_record(fs, &record_file(), &record);
+            }
+        }
+        Ok(Err(e)) => fs.violation(format!("plugins.json is not whole: {e:?}")),
+        Err(_) => {
+            start(fs, &plugins(), None);
+        }
     }
 }
 
-/// The plans of faults for one phase that all fire: none, one refusal or cut at any operation, and a refusal at any
-/// operation followed by a refusal or a cut at any later one.
-fn plans(fires: impl Fn(&[(usize, Fault)]) -> bool, pairs: bool) -> Vec<Vec<(usize, Fault)>> {
+/// The plans of faults for one phase that all fire: none, one refusal or cut at any operation, and (with `pairs`) a
+/// refusal at any operation followed by a refusal or a cut at any later one. `steps` runs the phase with a plan and
+/// says how many operations it made.
+fn plans(steps: impl Fn(&[(usize, Fault)]) -> usize, pairs: bool) -> Vec<Vec<(usize, Fault)>> {
     let mut out = vec![Vec::new()];
-    let mut k = 0;
-    while fires(&[(k, Fault::Fail)]) {
+    for k in 0..steps(&[]) {
         out.push(vec![(k, Fault::Fail)]);
         out.push(vec![(k, Fault::Crash)]);
         if pairs {
-            let mut k2 = k + 1;
-            while fires(&[(k, Fault::Fail), (k2, Fault::Fail)]) {
+            for k2 in k + 1..steps(&[(k, Fault::Fail)]) {
                 out.push(vec![(k, Fault::Fail), (k2, Fault::Fail)]);
                 out.push(vec![(k, Fault::Fail), (k2, Fault::Crash)]);
-                k2 += 1;
             }
         }
-        k += 1;
     }
     out
 }
 
 /// Every sequence of one or two steps after a start with nothing or with 0.1.0 installed (its settings changed by the
-/// person): install or update, remove, then nothing, the same version again, a newer one, or a removal. In it, every
-/// file operation refused or cut, alone or after an earlier refusal; then a start with every operation of its own
-/// refused or cut, or none; then a start with no fault. The invariants are checked after every operation, and the
-/// settled state after the last start: (a) the committed version whole, never missing unless a removal committed;
-/// (b) a committed removal stays; (c) a committed update is not undone; (d) no backup or installed folder is ever
-/// removed in place; (e) `plugins.json` holds settings for the plug-in exactly when it is there, the ones it had
-/// unless it was removed in between, and the list of plug-ins turned off has it exactly when it is there as the
-/// installation the person turned off.
+/// person, turned off): install or update, remove, then nothing, the same version again, a newer one, or a removal.
+/// Every file operation is numbered, the queries among them (whether a folder is there, a folder's listing, a file
+/// read: the marks, `disabled.txt`, `plugins.json`) and the writes of `plugins.json`; in the steps, every one refused
+/// or cut, alone or after an earlier refusal; then a start with the same faults of its own, or none; then a start
+/// with no fault. A start reads `plugins.json` through the same disk. The invariants are checked after every
+/// operation, and the settled state after a start with no fault: (a) the committed version whole, never missing
+/// unless a removal committed; (b) a committed removal stays; (c) a committed update is not undone; (d) no backup or
+/// installed folder is ever removed in place; (e) `plugins.json` has an entry for the plug-in exactly when it is
+/// there, naming the folder's mark, with the keywords it had unless it was removed in between, and the list of
+/// plug-ins turned off has it exactly when it is there as the installation the person turned off.
+///
+/// What the steps leave decides the starts: each distinct disk (with what the oracle knows) is tried with every plan
+/// of the starts once, and counted for every plan of the steps that leaves it.
 #[test]
 fn every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invariants() {
+    let clock = std::time::Instant::now();
     let packages = Rc::new(vec![pkg("0.1.0"), pkg("0.2.0"), pkg("0.3.0")]);
     let changed = Settings { keywords: Some(vec!["e1".into()]), install: Some("1".into()) };
-    let (mut cases, mut sequences) = (0usize, 0usize);
+    let (mut sequences, mut step_plans, mut states, mut start_plans, mut cases) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for installed in [false, true] {
         let mut base = Faulty::new(packages.clone());
-        let mut stored = Record::default();
+        base.disk.create_dir_all(Path::new("D:/data")).unwrap();
         let before = if installed { changed.clone() } else { Settings::default() };
         if installed {
             install(&base, &plugins(), &packages[0], "1").unwrap();
             set_disabled(&base, &plugins(), "echo", true).unwrap();
+            let mut stored = Record::default();
             stored.plugins.insert("echo".into(), changed.clone());
+            write_record(&base, &record_file(), &stored).unwrap();
         }
         base.phase(Vec::new());
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for first in [Op::Install(1), Op::Remove] {
             for second in [None, Some(Op::Install(1)), Some(Op::Install(2)), Some(Op::Remove)] {
                 sequences += 1;
@@ -931,37 +1074,55 @@ fn every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invari
                 let run = |plan: &[(usize, Fault)]| {
                     let mut fs = base.clone();
                     fs.phase(plan.to_vec());
-                    let mut persisted = stored.clone();
-                    run_ops(&fs, &ops, &mut persisted);
-                    (fs, persisted)
+                    run_ops(&fs, &ops);
+                    fs
                 };
-                for plan in plans(|p| run(p).0.all_fired(), true) {
-                    let (after_ops, persisted_after_ops) = run(&plan);
-                    let start_with = |restart_plan: &[(usize, Fault)]| {
-                        let mut fs = after_ops.clone();
-                        let mut persisted = persisted_after_ops.clone();
-                        fs.phase(restart_plan.to_vec());
-                        restart(&fs, &mut persisted);
-                        (fs, persisted)
+                for plan in plans(|p| run(p).step.get(), true) {
+                    step_plans += 1;
+                    let after_steps = run(&plan);
+                    assert_eq!(after_steps.fired.get(), plan.len(), "{plan:?}");
+                    let case = format!("{} then {ops:?}, faults {plan:?}", if installed { "0.1.0 installed" } else { "nothing installed" });
+                    {
+                        let v = after_steps.violations.borrow();
+                        assert!(v.is_empty(), "{case}:\n{}", v.join("\n"));
+                    }
+                    let key = after_steps.key();
+                    if let Some(n) = seen.get(&key) {
+                        cases += n;
+                        continue;
+                    }
+                    let start_with = |start_plan: &[(usize, Fault)]| {
+                        let mut fs = after_steps.clone();
+                        fs.phase(start_plan.to_vec());
+                        restart(&fs);
+                        fs
                     };
-                    for restart_plan in plans(|p| start_with(p).0.all_fired(), false) {
-                        let (mut fs, mut persisted) = start_with(&restart_plan);
-                        let case = format!("{} then {ops:?}, faults {plan:?}, then a start with faults {restart_plan:?}", if installed { "0.1.0 installed" } else { "nothing installed" });
-                        if restart_plan.is_empty() {
-                            fs.settled(&persisted, &before, installed, &format!("{case} (the first start)"));
+                    let these = plans(|p| start_with(p).step.get(), true);
+                    for start_plan in &these {
+                        let mut fs = start_with(start_plan);
+                        assert_eq!(fs.fired.get(), start_plan.len(), "{case}, {start_plan:?}");
+                        let case = format!("{case}, then a start with faults {start_plan:?}");
+                        if start_plan.is_empty() {
+                            fs.settled(&before, installed, &format!("{case} (the first start)"));
                         }
                         fs.phase(Vec::new());
-                        restart(&fs, &mut persisted);
-                        fs.settled(&persisted, &before, installed, &case);
+                        restart(&fs);
+                        fs.settled(&before, installed, &case);
                         let v = fs.violations.borrow();
                         assert!(v.is_empty(), "{case}:\n{}", v.join("\n"));
-                        cases += 1;
                     }
+                    states += 1;
+                    start_plans += these.len();
+                    cases += these.len();
+                    seen.insert(key, these.len());
                 }
             }
         }
     }
-    eprintln!("install, update and remove: {sequences} sequences, {cases} cases of faults, every invariant held");
+    eprintln!(
+        "install, update and remove: {sequences} sequences, {step_plans} plans of faults in the steps leaving {states} distinct disks, {start_plans} starts with faults run on them, {cases} cases in all; every invariant held ({:.1} s)",
+        clock.elapsed().as_secs_f64()
+    );
     assert_eq!(sequences, 16);
-    assert!(cases > 10_000, "{cases}");
+    assert!(cases > 100_000, "{cases}");
 }
