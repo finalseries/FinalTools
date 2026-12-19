@@ -674,14 +674,26 @@ fn screenshot_page_registration_and_lifecycle() {
     let app = setup.start_test_build();
     assert!(!app.state().notice.as_deref().unwrap_or_default().contains("保存格式"));
     assert_eq!(shot(&app, 503), 1);
-    // The PR 6 probe creates a borderless monitor-sized window and requests
-    // the foreground on startup. Never force focus from another process.
+    // Let the second launch finish creating its windows before the PR 6 probe
+    // requests the foreground. Only its own process can make this request.
+    assert!(wait_until(WAIT, || app.log_text().contains("centre: made")));
     let title = format!("ft-shot-full {}", std::process::id());
+    let log = setup.root.0.join("full.log");
     let probe = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_ft-probe"))
-        .args(["fullscreen", &title]).env("FT_PROBE_LOG", setup.root.0.join("full.log")));
-    assert!(wait_until(WAIT, || find("FtFull", &title) == Some(foreground()) && shot(&app, 503) == 2));
-    drop(probe);
+        .args(["fullscreen", &title]).env("FT_PROBE_LOG", &log));
+    assert!(wait_until(WAIT, || read_to_string(&log).is_ok_and(|s| s.contains("probe: full"))));
+    let full = find("FtFull", &title).unwrap();
+    assert_eq!(pid_of(full), probe.0.id());
+    if foreground() != full {
+        send_to(full, ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::WM_APP + 1, full.0 as usize);
+    }
+    assert!(wait_until(WAIT, || foreground() == full), "probe not in front: {:?}", read_to_string(&log));
+    assert!(wait_until(WAIT, || shot(&app, 503) == 2 && foreground() == full),
+        "registration status {}, probe {:?}", shot(&app, 503), read_to_string(&log));
+    // Ask the same fixture to become a framed quarter-screen window.
+    assert_eq!(send_to(full, ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::WM_APP + 2, 0), 1);
     assert!(wait_until(WAIT, || shot(&app, 503) == 1));
+    drop(probe);
     for action in [CRASH, FREEZE] {
         let before = shot(&app, EXITS);
         invoke(&app, action);
