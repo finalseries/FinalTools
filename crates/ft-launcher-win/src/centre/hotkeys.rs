@@ -31,6 +31,10 @@ impl HotkeysNow {
         match slot {
             Slot::Summon => self.summon,
             Slot::History => self.history,
+            Slot::Plugin(i) => super::screenshot::row(i).unwrap_or(Row {
+                stored: Hotkey { ctrl: false, alt: false, shift: false, win: false, virtual_key: 0 },
+                status: Status::Unavailable(ft_prefs_core::table::Why::Taken),
+            }),
             Slot::Command(b) => command_hotkeys::row_of(b).unwrap_or(Row {
                 stored: Hotkey { ctrl: false, alt: false, shift: false, win: false, virtual_key: 0 },
                 status: Status::Unavailable(ft_prefs_core::table::Why::Taken),
@@ -41,7 +45,7 @@ impl HotkeysNow {
     /// A row holds `hk` now (T1): the recorder's `ours`, read at each key-down. Command rows count (PR 8): their
     /// combination comes as WM_HOTKEY.
     pub fn holds(&self, hk: Hotkey) -> bool {
-        self.summon.holds(hk) || self.history.holds(hk) || command_hotkeys::holds(hk)
+        self.summon.holds(hk) || self.history.holds(hk) || command_hotkeys::holds(hk) || super::screenshot::holds(hk)
     }
 }
 
@@ -110,6 +114,7 @@ pub mod text {
         match slot {
             ft_prefs_core::table::Slot::Summon => SUMMON.to_string(),
             ft_prefs_core::table::Slot::History => HISTORY.to_string(),
+            ft_prefs_core::table::Slot::Plugin(i) => super::super::screenshot::label(i).to_string(),
             ft_prefs_core::table::Slot::Command(b) => super::command_hotkeys::label_of(b),
         }
     }
@@ -138,7 +143,7 @@ pub mod text {
 pub fn default_of(slot: Slot) -> Hotkey {
     match slot {
         // A command row has no 恢复默认; the app never asks for its default.
-        Slot::Summon | Slot::Command(_) => Hotkey::DEFAULT,
+        Slot::Summon | Slot::Command(_) | Slot::Plugin(_) => Hotkey::DEFAULT,
         Slot::History => ft_clip_core::settings::ClipSettings::HOTKEY,
     }
 }
@@ -148,7 +153,7 @@ pub fn default_of(slot: Slot) -> Hotkey {
 #[cfg(feature = "desktop-tests")]
 pub fn default_of(slot: Slot) -> Hotkey {
     let key = match slot {
-        Slot::Summon | Slot::Command(_) => 0x7F, // F16
+        Slot::Summon | Slot::Command(_) | Slot::Plugin(_) => 0x7F, // F16
         Slot::History => 0x80,                   // F17
     };
     Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: key }

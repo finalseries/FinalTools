@@ -21,6 +21,7 @@ mod launcher;
 pub mod more;
 pub mod page;
 pub mod plugins;
+pub mod screenshot;
 pub mod quiet;
 
 use std::cell::{Cell, RefCell};
@@ -525,6 +526,7 @@ fn page_event(page: PageId, event: &Event) {
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => {
             let _ = more::event(event);
         }
+        PageId::Screenshot => screenshot::event(event),
         PageId::PluginStore | PageId::PluginsInstalled => {
             let _ = plugins::event(event);
         }
@@ -605,6 +607,7 @@ fn build_scene() -> Scene {
         }
         PageId::Commands => commands::items(&mut items),
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::items(&mut items),
+        PageId::Screenshot => screenshot::items(&mut items),
         PageId::PluginStore | PageId::PluginsInstalled => plugins::items(&mut items),
     }
     Scene { rail, tabs, page: VISIT.with(|v| v.get()), title: page.title().to_string(), items, focus: FOCUS.with(|f| f.get()) }
@@ -622,6 +625,7 @@ pub(super) fn focus_on(id: kit::Id) {
 fn listed(id: PageId) -> bool {
     match id {
         PageId::Launcher => true,
+        PageId::Screenshot => screenshot::installed(),
         PageId::PluginStore | PageId::PluginsInstalled => plugins::installed(),
         PageId::General => GENERAL.with(|g| g.get().is_some()),
         PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
@@ -826,6 +830,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
         PageId::Quiet => quiet.is_some(),
         PageId::Commands => commands::installed(),
         PageId::Launcher => true,
+        PageId::Screenshot => screenshot::installed(),
         PageId::PluginStore | PageId::PluginsInstalled => plugins::create(id),
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::create(id),
     };
@@ -860,6 +865,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
             }
         }
         PageId::Hotkeys => command_hotkeys::enter(),
+        PageId::Screenshot => screenshot::enter(),
         PageId::Quiet => quiet::enter(),
         PageId::Commands => commands::enter(),
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About | PageId::PluginStore | PageId::PluginsInstalled => {}
@@ -872,7 +878,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
 
 /// Shows page `id`, once the waiting changes ran with no refusal and none waits. Otherwise the page shown stays.
 fn switch_to(id: PageId) {
-    if shown_page() == Some(id) || !listed(id) {
+    if shown_page() == Some(id) || !listed(id) || (shows(PageId::Screenshot) && !screenshot::commit()) {
         return;
     }
     REFUSED.with(|r| r.borrow_mut().clear());
@@ -1108,6 +1114,7 @@ fn hotkeys_now() -> Option<HotkeysNow> {
 /// The app's publish after any change of a hotkey row (a recording, 恢复默认, a hand edit, a retry): the page shows
 /// `now`; a field being recorded keeps its prompt.
 pub fn hotkeys_changed(now: &HotkeysNow) {
+    screenshot::pull();
     // G2-1: the command rows as they stand, with every change of the fixed rows (a recovery, a retry, a reconcile, a
     // change that freed or took a value); the recorder's view of what is held is the shown rows.
     command_hotkeys_pull();
@@ -1398,6 +1405,9 @@ fn rearm(slot: Slot) {
 /// wildcard.
 fn hotkeys_apply(edit: HotkeysEdit) {
     // PR 8: the 新增 row's recording adds a row.
+    if let HotkeysEdit::Record(Slot::Plugin(i), hk) = edit {
+        return screenshot::record(i, hk);
+    }
     if let HotkeysEdit::Record(Slot::Command(Binding::NEW), hk) = edit {
         return command_add(hk);
     }
@@ -1928,6 +1938,7 @@ pub fn changed(now: &Current) {
 /// waiting keeps the window open, with the reason beside the field. A close that comes inside a hub run (a message
 /// one of its calls dispatched) is carried out by that run when it ends.
 fn close_asked() {
+    if shows(PageId::Screenshot) && !screenshot::commit() { return; }
     cancel_recording("close");
     REFUSED.with(|r| r.borrow_mut().clear());
     APPEARANCE_REFUSED.with(|r| r.set(!appearance_commit_typed()));

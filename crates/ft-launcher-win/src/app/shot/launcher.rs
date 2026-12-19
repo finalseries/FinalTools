@@ -4,12 +4,8 @@ use ft_launcher_core::{
     catalog::EntryKey,
     session::{Extension, Session},
 };
-use ft_shot_core::{
-    settings::{Context, Settings},
-    wire::Action,
-};
+use ft_shot_core::wire::Action;
 use std::{cell::Cell, io, path::Path};
-use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY};
 
 struct Row {
     id: &'static str,
@@ -111,6 +107,7 @@ pub(super) fn changed(status: Status) {
             install(&mut a.session, on);
             a.session.visible()
         });
+        super::super::shot_settings::enabled(on);
         if visible == Some(true) {
             super::super::apply(ft_launcher_core::session::Effect::Redraw);
         }
@@ -118,22 +115,14 @@ pub(super) fn changed(status: Status) {
     crate::centre::plugins_changed();
 }
 
-// P5 supplies the effective settings at this boundary.
-fn settings() -> Settings {
-    // SAFETY: the returned shell allocation is consumed once by take_co_string.
-    let pictures = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, None) }
-        .map(|p| unsafe { crate::util::take_co_string(p) })
-        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
-    Settings::defaults(&Context { pictures: &pictures, installed: &|_| false })
-}
-
 pub(crate) fn invoke(ticket: u64, key: &EntryKey, trigger_window: u64) -> bool {
     let Some(row) = ROWS.iter().find(|r| r.id == key.as_str()) else { return false };
-    let run = row.action.map(|action| ToHelper::Run {
-        action,
-        trigger_window,
-        settings: Box::new(settings()),
-    });
+    let run = if let Some(action) = row.action {
+        let Some(settings) = super::super::with(|a| a.screenshot.values.clone()) else { return false };
+        Some(ToHelper::Run { action, trigger_window, settings: Box::new(settings) })
+    } else {
+        None
+    };
     submit(Command::Launcher { ticket, run })
 }
 

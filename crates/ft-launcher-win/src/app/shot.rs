@@ -51,7 +51,6 @@ impl Options {
 
 enum Command {
     Launcher { ticket: u64, run: Option<ToHelper> },
-    #[cfg(any(test, feature = "shot-test-actions"))]
     Run(ToHelper),
     Control(Event),
     #[cfg(feature = "shot-test-actions")]
@@ -149,6 +148,7 @@ struct Supervisor<C> {
     child: Option<C>,
     input: Input,
     pending: Option<ToHelper>,
+    awaiting_state: Vec<ft_shot_core::wire::Action>,
     options: Options,
     reply: Box<dyn Fn(Reply)>,
     log: fn(&'static str),
@@ -162,6 +162,7 @@ impl<C: Child> Supervisor<C> {
             child: None,
             input: Input::default(),
             pending: None,
+            awaiting_state: Vec::new(),
             options: Options::default(),
             reply: Box::new(reply),
             log,
@@ -193,7 +194,6 @@ impl<C: Child> Supervisor<C> {
                 let accepted = self.handle(now, event, run);
                 (self.reply)(Reply::Dispatched(ticket, accepted));
             }
-            #[cfg(any(test, feature = "shot-test-actions"))]
             Some(Command::Run(run)) => { self.handle(now, Event::Invoke, Some(run)); }
             Some(Command::Control(event)) => {
                 // One snapshot for a manual close, disable or shutdown query.
@@ -242,6 +242,9 @@ impl<C: Child> Supervisor<C> {
     fn handle(&mut self, now: u64, event: Event, mut run: Option<ToHelper>) -> bool {
         let mut accepted = false;
         let exited = matches!(event, Event::Exited);
+        if matches!(event, Event::Exited | Event::Message(Ok(FromHelper::State(_)))) {
+            self.awaiting_state.clear();
+        }
         let effects = self.monitor.handle(now, event);
         if exited {
             // Retire the old PID before a deferred StartHelper can publish its replacement.
@@ -314,12 +317,22 @@ impl<C: Child> Supervisor<C> {
     }
 
     fn send(&mut self, msg: ToHelper) -> bool {
+        let action = match &msg {
+            ToHelper::Run { action, .. } if self.awaiting_state.contains(action) => return false,
+            ToHelper::Run { action, .. } => Some(*action),
+            _ => None,
+        };
         if let Some(child) = &mut self.child {
             match msg.encode() {
                 Ok(bytes) => {
                     if child.send(bytes, matches!(msg, ToHelper::Run { .. })).is_err() {
                         (self.log)("shot.write_failed");
                     } else {
+                        if let Some(action) = action {
+                            self.awaiting_state.push(action);
+                            #[cfg(feature = "shot-test-actions")]
+                            RUN_COUNT.fetch_add(1, Ordering::Relaxed);
+                        }
                         return true;
                     }
                 }
@@ -724,6 +737,10 @@ fn submit(command: Command) -> bool {
     })
 }
 
+pub(super) fn invoke(action: ft_shot_core::wire::Action, trigger_window: u64, settings: ft_shot_core::settings::Settings) {
+    submit(Command::Run(ToHelper::Run { action, trigger_window, settings: Box::new(settings) }));
+}
+
 pub(super) fn request_close() -> bool {
     submit(Command::Control(Event::Request(EventSource::HostExit)))
 }
@@ -793,6 +810,9 @@ pub(super) fn on_reply() {
 #[cfg(feature = "shot-test-actions")]
 pub const WM_TEST_SHOT: u32 = WM_APP + 0x51;
 
+#[cfg(feature = "shot-test-actions")]
+static RUN_COUNT: AtomicU32 = AtomicU32::new(0);
+
 /// Acceptance only. WPARAM 1..=5 indexes the shared wire table, 6 ends
 /// the helper, 7 toggles crash-on-start (LPARAM), 8 disables, 9 enables.
 /// 10..=13 read the latest PID, overlay, pins and hidden pins, 14 counts exits, 15 reports marks.
@@ -808,6 +828,9 @@ pub(super) fn test_action(id: usize, value: isize) -> isize {
         13 => return state.hidden_pins as isize,
         14 => return EXITS.with(std::cell::Cell::get),
         15 => return isize::from(state.unexported_marks),
+        #[cfg(feature = "desktop-tests")]
+        500..=509 => return super::shot_settings::test_command(id),
+        510 => return RUN_COUNT.load(Ordering::Relaxed) as isize,
         _ => {}
     }
     super::log("FT-SHOT-TEST-ACTIONS");
@@ -1187,6 +1210,18 @@ mod tests {
         assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Paused)));
         assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(3, false)));
         assert!(s.child.is_none());
+    }
+
+    #[test]
+    fn repeats_wait_for_state_even_after_ready() {
+        let (mut s, _replies) = host();
+        s.ready(0);
+        for i in 2..=10 {
+            s.step(i, Some(Command::Run(run(i))));
+        }
+        s.peer().say(FromHelper::State(State::default()));
+        s.step(11, Some(Command::Run(run(11))));
+        assert_eq!(s.peer().recv(), run(11));
     }
 
     #[test]

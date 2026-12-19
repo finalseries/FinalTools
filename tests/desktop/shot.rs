@@ -602,3 +602,153 @@ mod launcher {
         app.quit_clean();
     }
 }
+
+/// The test commands enter the launcher's own checked handler. No keyboard
+/// input, clipboard writes, or controls in another process are involved.
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn screenshot_page_registration_and_lifecycle() {
+    use ft_launcher_win::{
+        app::{WM_TEST_FORM, WM_TEST_SETTINGS},
+        windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_ALT, MOD_SHIFT},
+    };
+    use std::fs::{read_to_string, write};
+    let _one = serial();
+    let mut setup = isolated("shot-settings");
+    setup.settings.hotkey.virtual_key = 0x80;
+    setup.history_hotkey.virtual_key = 0x81;
+    let file = setup.data.join("screenshot.json");
+    let folder = setup.root.dir("outputs");
+    write(folder.join("existing"), "unchanged").unwrap();
+    let initial = format!(r#"{{"v":1,"data":{{"format":"bad", "future":[ 42 ],"folder":"{}"}}}}"#, folder.display().to_string().replace('\\', "/"));
+    write(&file, &initial).unwrap();
+    let app = setup.start_test_build();
+    app.wait_notice("bad format", "以下截图设置无效，已使用默认值：保存格式");
+    assert_eq!(read_to_string(&file).unwrap(), initial);
+    assert_eq!(shot(&app, 500), 1);
+    let page = || {
+        app.command(WM_TEST_SETTINGS, 5);
+        read_to_string(setup.state_file()).unwrap_or_default()
+    };
+    assert!(wait_until(WAIT, || page().contains("settings_page\t截图与贴图")));
+    assert!(page().contains("settings_hotkey_8000"));
+    assert_eq!(app.command(WM_TEST_FORM, 8010 | (2 << 16) | (1 << 24)), 1);
+    assert_eq!(read_to_string(&file).unwrap(), initial.replace("bad", "jpeg"));
+    let begin = Instant::now();
+    assert_eq!(shot(&app, 501), 1);
+    assert_eq!(shot(&app, 503), 1);
+    for _ in 0..10 {
+        assert_eq!(shot(&app, 504), 1);
+    }
+    assert!(wait_until(Duration::from_secs(1).saturating_sub(begin.elapsed()), || shot(&app, 510) == 1));
+    let elapsed = begin.elapsed();
+    eprintln!("edit through ten deliveries and first Run: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(1));
+    let saved = read_to_string(&file).unwrap();
+    assert!(saved.contains("Ctrl+Alt+Shift+F9"));
+    // SAFETY: hold an isolated test chord on this thread for the failed edit.
+    unsafe { RegisterHotKey(None, 0x3F05, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 0x7A) }.unwrap();
+    let begin = Instant::now();
+    let refused = shot(&app, 502);
+    // SAFETY: release this thread's own registration.
+    unsafe { UnregisterHotKey(None, 0x3F05) }.unwrap();
+    assert_eq!(refused, 0);
+    app.wait_for(Duration::from_secs(1).saturating_sub(begin.elapsed()), "occupied", |s| {
+        s.notice.as_deref().is_some_and(|t| t.contains("Ctrl+Alt+Shift+F11"))
+    });
+    eprintln!("occupied registration through notice: {:?}", begin.elapsed());
+    assert_eq!(shot(&app, 503), 1);
+    assert_eq!(read_to_string(&file).unwrap(), saved);
+    assert_eq!(shot(&app, 510), 1);
+    invoke(&app, DISABLE);
+    assert!(wait_until(TWO, || shot(&app, 503) == 0 && shot(&app, PID) == 0));
+    let disabled = page();
+    assert!(disabled.contains("插件已停用") && !disabled.contains("settings_hotkey_8000"));
+    assert_eq!(read_to_string(&file).unwrap(), saved);
+    invoke(&app, ENABLE);
+    assert!(wait_until(TWO, || shot(&app, 503) == 1));
+    app.quit_clean();
+
+    let app = setup.start_test_build();
+    assert!(!app.state().notice.as_deref().unwrap_or_default().contains("保存格式"));
+    assert_eq!(shot(&app, 503), 1);
+    // The PR 6 probe creates a borderless monitor-sized window and requests
+    // the foreground on startup. Never force focus from another process.
+    let title = format!("ft-shot-full {}", std::process::id());
+    let probe = ChildGuard::spawn(std::process::Command::new(env!("CARGO_BIN_EXE_ft-probe"))
+        .args(["fullscreen", &title]).env("FT_PROBE_LOG", setup.root.0.join("full.log")));
+    assert!(wait_until(WAIT, || find("FtFull", &title) == Some(foreground()) && shot(&app, 503) == 2));
+    drop(probe);
+    assert!(wait_until(WAIT, || shot(&app, 503) == 1));
+    for action in [CRASH, FREEZE] {
+        let before = shot(&app, EXITS);
+        invoke(&app, action);
+        assert!(wait_until(WAIT, || shot(&app, EXITS) > before));
+        assert_eq!(read_to_string(&file).unwrap(), saved);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(read_to_string(folder.join("existing")).unwrap(), "unchanged");
+    }
+    app.quit_clean();
+}
+
+#[test]
+#[ignore = "requires desktop lock and isolated startup seam"]
+fn screenshot_backup_is_atomic_and_restore_leaves_it_alone() {
+    use ft_launcher_win::app::WM_TEST_BACKUP;
+    use std::fs::{read_to_string, write};
+    let _one = serial();
+    let setup = isolated("shot-backup");
+    let path = setup.data.join("screenshot.json");
+    let backup = setup.root.0.join("backup.json");
+    write(setup.data.join("backup-path.txt"), backup.to_str().unwrap()).unwrap();
+    let initial = r#"{"v":1,"data":{"quality":36,"format":"invalid","extension":[ 42 ]}}"#;
+    write(&path, initial).unwrap();
+    let app = setup.start_test_build();
+    assert_eq!(app.command(WM_TEST_BACKUP, 1), 1);
+    let data = read_to_string(&backup).unwrap();
+    assert!(data.contains("\"screenshot\"") && data.contains("\"quality\": 36") && data.contains("\"format\": \"png\""));
+    assert!(!data.contains("extension"));
+    assert_eq!(app.command(WM_TEST_BACKUP, 3), 1);
+    assert_eq!(read_to_string(&path).unwrap(), initial);
+    let changed = data.replace("\"quality\": 36", "\"quality\": 67");
+    write(&backup, changed.replace("\"quality\": 67", "\"quality\": 101")).unwrap();
+    assert_eq!(app.command(WM_TEST_BACKUP, 2), 2);
+    assert_eq!(read_to_string(&path).unwrap(), initial);
+    write(&backup, &changed).unwrap();
+    assert_eq!(app.command(WM_TEST_BACKUP, 2), 1);
+    let merged = read_to_string(&path).unwrap();
+    assert!(merged.contains("\"quality\":67") && merged.contains("\"extension\":[ 42 ]"));
+    app.quit_clean();
+}
+
+#[test]
+#[ignore = "requires desktop lock and the release launcher"]
+fn screenshot_release_start_preserves_invalid_fields_and_releases_its_registration() {
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_ALT, MOD_SHIFT};
+    let _one = serial();
+    let setup = isolated("shot-release");
+    setup.write_settings();
+    let path = setup.data.join("screenshot.json");
+    let source = r#"{"v":1,"data":{"capture_key":"Ctrl+Alt+Shift+F13","format":"invalid"}}"#;
+    std::fs::write(&path, source).unwrap();
+    let free = || {
+        // SAFETY: this thread's temporary probe registration.
+        unsafe {
+            if RegisterHotKey(None, 0x3F06, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 0x7C).is_err() {
+                return false;
+            }
+            UnregisterHotKey(None, 0x3F06).unwrap();
+        }
+        true
+    };
+    assert!(free());
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_finaltools")).parent().unwrap().parent().unwrap().join("release/finaltools.exe");
+    let mut child = ChildGuard::spawn(std::process::Command::new(exe).arg("--data-dir").arg(&setup.data));
+    let title = ft_launcher_win::instance::window_title(&setup.data);
+    let launcher = || find(ft_launcher_win::instance::CLASS, &title).filter(|h| pid_of(*h) == child.0.id());
+    assert!(wait_until(WAIT, || launcher().is_some() && !free()));
+    close(launcher().unwrap());
+    assert_eq!(child.wait_for(Duration::from_secs(15)), Some(0));
+    assert!(free());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+}
