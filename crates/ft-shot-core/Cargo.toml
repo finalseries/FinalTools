@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "Messages, settings and process supervision for the built-in screenshot helper."
 
+[features]
+shot-test-actions = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

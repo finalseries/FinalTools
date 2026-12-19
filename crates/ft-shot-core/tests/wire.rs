@@ -18,6 +18,40 @@ fn settings() -> Settings {
 }
 
 #[test]
+fn test_actions_require_the_acceptance_feature() {
+    let names = [
+        "test_overlay",
+        "test_crash",
+        "test_hang_ui",
+        "test_hang_process",
+        "test_fail_allocation",
+    ];
+    #[cfg(not(feature = "shot-test-actions"))]
+    assert!(TEST_ACTIONS.is_empty());
+    #[cfg(feature = "shot-test-actions")]
+    assert_eq!(TEST_ACTIONS.len(), names.len());
+
+    for (index, name) in names.into_iter().enumerate() {
+        let mut run = serde_json::to_value(ToHelper::Run {
+            action: Action::Capture,
+            trigger_window: 0,
+            settings: Box::new(settings()),
+        })
+        .unwrap();
+        run["action"] = name.into();
+        let bytes = frame(&serde_json::to_vec(&run).unwrap());
+        match TEST_ACTIONS.get(index) {
+            Some(expected) => {
+                let decoded = ToHelper::decode(&bytes).unwrap();
+                assert!(matches!(decoded, ToHelper::Run { action, .. } if action == *expected));
+                assert_eq!(ToHelper::decode(&decoded.encode().unwrap()), Ok(decoded));
+            }
+            None => assert_eq!(ToHelper::decode(&bytes), Err(Error::InvalidMessage)),
+        }
+    }
+}
+
+#[test]
 fn length_limits_apply_in_both_directions() {
     let mut run = ToHelper::Run {
         action: Action::Capture,
