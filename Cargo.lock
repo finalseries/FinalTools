@@ -945,6 +945,7 @@ dependencies = [
  "ft-plugin-host",
  "ft-plugin-store",
  "ft-prefs-core",
+ "ft-shot-core",
  "ft-ui",
  "ft-update-core",
  "ft-update-win",
