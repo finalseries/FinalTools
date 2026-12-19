@@ -1,8 +1,9 @@
 //! PR B: the update, wired into the app (the owner's decisions 1, 5, 7, 8, 10, 11, 15 and 20 of 2026-12-18). The rules
 //! are [`ft_update_core::policy`]'s; this module keeps time for it (one timer a minute, one tick at start), runs its
 //! steps (a check or a download on a short-lived thread, the installer, `update.json`, a notice, the pages) and
-//! answers the two pages' hooks. The only code of the launcher that reaches a network, and it reaches the one address
-//! of [`ft_update_core::manifest::RELEASES`] (a test build may be pointed at a loopback server of the test's own).
+//! answers the two pages' hooks. It reaches the one address of [`ft_update_core::manifest::RELEASES`] (a test build
+//! may be pointed at a loopback server of the test's own); the launcher's only other network is a plug-in's requests
+//! (`plugins.rs`, 08-plugins), to the `https` hosts its manifest lists and never from a test build.
 //!
 //! Network (rule 2): a normal build reaches [`ft_update_core::manifest::RELEASES`] unless 03's gate says it is a
 //! development build; a test build reaches only a loopback server named in its `update-test.txt`, and without one it

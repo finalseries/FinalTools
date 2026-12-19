@@ -493,12 +493,26 @@ pub(super) fn row_menu_target(plugin_selected: Option<usize>, session_selected: 
 }
 
 /// [`WM_UI`] also announces the plug-ins' thread's results: each read is answered to the plug-in and each decoded
-/// picture drawn.
+/// picture drawn; and [`super::plugins_changed`], which starts reading the plug-ins again. When the new list comes,
+/// the rows for the text in the box are made again (their selection too) and take their lines from the session's.
 fn plugin_results() {
+    if super::take_plugins_changed() {
+        with(|a| a.plugins.rescan());
+    }
     if let Some(out) = with(|a| a.plugins.poll()).flatten() {
         if out.closed {
             leave_panel();
         } else {
+            if out.rows_changed {
+                with(|a| {
+                    if !a.plugins.is_open() {
+                        let text = a.session.text().to_string();
+                        a.plugins.text_changed(&text);
+                    }
+                    let rows = plugin_lines(a);
+                    a.session.set_reserved_lines(rows);
+                });
+            }
             plugin_resize();
         }
         write_test_state();

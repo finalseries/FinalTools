@@ -150,6 +150,18 @@ request switches plug-ins off) is left out, and so is any folder whose manifest 
 The rows come from that list, sorted by id; an icon the manifest names is read from the folder (at most 1 MiB). The
 `desktop-tests` build lists the mock after them.
 
+**Reading them again.** `app::plugins_changed()` says the installed plug-ins changed; the store calls it after it
+installed, removed, switched off or switched on a plug-in (it changed `plugins/` or `plugins/disabled.txt`), and #60
+does so when it lands. Any thread may call it: it sets a flag and posts `WM_UI`, and the window's thread, in that
+message, starts `Plugins::rescan`, which reads the folder and decodes the icons on a thread of its own (`plugin
+scan`), with the same scan as at the start; several calls before the window takes them are one rescan, and only the
+latest rescan's list is taken. When the list comes (`Plugins::poll`, `rows_changed`), it replaces the old one at
+once, no restart: the rows for the text in the box are made again, an exact keyword selecting its row as typing
+does, and take their lines from the session's. The open panel's plug-in, if it is still in the list, keeps its
+panel; if it was removed or switched off, its panel closes and it is stopped at once (`Stop`), as a close of a
+plug-in at work, and the box is emptied as on any close. A plug-in that was updated in place keeps running the
+module it opened with until its panel closes.
+
 **A thread for each open panel.** Opening a panel starts a thread for the plug-in, which reads its module from the
 folder (at most `Limits::wasm_bytes`) and opens the session (`Session::open_with`, under a `Stop` the window keeps),
 so neither reading nor compiling a module happens on the window's thread; the panel shows 正在打开插件… until the
@@ -166,7 +178,7 @@ window checks each tree again before it is drawn.
 | `Read` | The file is read on the I/O thread and handed to the session (`file_read`): `data` with the bytes, `missing` for a file that went, `too_large` over the payload limit, `failed` otherwise, within the limits below |
 | `Write` | Written on the I/O thread by the rule below and answered (`written`) with the path as written, or `failed` |
 | `Reveal` | 打开所在文件夹: the file's folder in Explorer with the file selected (`SHOpenFolderAndSelectItems`, through `ft-actions-win`), on the I/O thread, which holds a COM apartment; never the file itself. The session lets one through per call, in answer to the person's action, for a file this plug-in wrote |
-| `Http` | Answered `unreachable`: the system's HTTP is not wired in yet; nothing is sent |
+| `Http` | Sent on the plug-ins' HTTP thread through the update module's WinHTTP (`ft_update_win::http::plugin_request`, a function for plug-ins beside the update's own, which are unchanged) to the address the session checked (`https`, a host the manifest lists, `ft_plugin_core::url`'s parse), with the plug-in's method, headers and body; automatic redirects, cookies and authentication off and the automatic sign-in at its highest level, so a `3xx` comes back as it is and nothing of the person's goes with it. Answered `response` with the status, the headers and the body whatever the status, `too_large` for a body past the payload limit the host's `Limits` give a frame (not kept past it), `unreachable` for no connection, no name, a TLS failure or a timeout (WinHTTP's four, 15 seconds each, as for the update). A `desktop-tests` build sends nothing and answers `unreachable` (a test build reaches no network, the update's rule 2) |
 | `Picture` | Decoded on the I/O thread (`Picture::from_encoded`) and kept by its id for the tree's `picture` components and row icons; not kept past the pictures' limit (below) |
 | `Notify` | Shown under the tree until the next one or the close |
 | `Close` | The panel closes; the plug-in's thread has ended with it |
@@ -187,15 +199,22 @@ protected view) whatever its extension; a file that cannot carry the stream (a d
 again and the write is answered `failed`. The plug-in is told the name as written and a number it may reveal it by.
 
 **Nothing heavy on the window's thread.** Reads, writes, decodes and 打开所在文件夹 go to one thread of the plug-ins'
-(`plugin-io`, started with the first job), which posts `WM_UI` after each result; the window's thread takes the
-results in that message: a read's bytes go to the plug-in at once, a decoded picture is drawn. A result for a panel
-that closed is dropped, and the thread skips the jobs of a closed panel it has not begun (nothing is written for a
-plug-in that is gone). The limits, per open panel:
+(`plugin-io`, started with the first job), and HTTP requests to another (`plugin-http`, so a slow server holds up no
+read or write; its requests go out one after another); each posts `WM_UI` after each result, and the window's
+thread takes the results in that message: a read's bytes and an answer go to the plug-in at once, a decoded picture
+is drawn. A result for a panel that closed is dropped, and the threads skip the jobs of a closed panel they have
+not begun (nothing is written, no request is sent for a plug-in that is gone). A request on its way when its panel
+closes (or its plug-in is stopped with it) is cancelled: it is looked at before the connection, between the body's
+rounds going out and coming in and before the response is read, and ends there with its connection closed;
+one that waits on a server that sends nothing ends at WinHTTP's timeout, unanswered. The limits, per open panel:
 
 - **Reads**: at most 16 on their way, and at most 256 MiB counted by the files' sizes when they were dropped (one
   file as large as a frame's payload). A read past either is answered `failed` at once instead of waiting; a file
   that grew past its dropped size since is `failed` too, one larger than the payload limit `too_large`. The protocol
   has no "busy" answer; if the model adds one, this is where it goes.
+- **HTTP requests**: at most 8 on their way, and at most 256 MiB of their bodies together. A request past either is
+  answered `unreachable` at once instead of waiting (the protocol has no "busy" answer; `unreachable` is the one
+  that says the request did not get to a server).
 - **Pictures**: at most 64 MiB held by the pictures, decoded (their pixels, at most 1,024 a side) or being decoded
   (counted as the largest a decode gives, plus the encoded bytes a sent picture waits with). Dropped files are
   decoded four at a time, the next ones starting as results come back and only while the limit allows; a picture the
@@ -235,7 +254,19 @@ that no longer fits hands over no file.
   close while it spins stopping it. Writes: beside the dropped file or in Downloads, the next free name, never over
   the dropped file or a folder, the mark of the web on each; the mock's write answered and its folder shown. The
   installed plug-ins read from a data folder (a folder whose manifest names another id, a broken manifest and a
-  switched-off plug-in left out, the icon read) and the test builds' list of the installed ones and the mock. Fix
+  switched-off plug-in left out, the icon read) and the test builds' list of the installed ones and the mock. HTTP
+  against a server of the test's own on 127.0.0.1 (the address plain `http`, which the session never lets through
+  and the transport takes the same way): a `POST` with its headers and a body of 70,000 bytes answered with the
+  status, headers and body, a `302` come back as it is and not followed, closing the panel cancelling a request
+  whose body is on its way (the server can no longer send) with nothing answered, requests past the limit answered
+  `unreachable` at once, and the program's own system refusing an address that is not `https` without a connection;
+  in `ft-update-win`, the plug-in request alone: method, path and query, the plug-in's headers and the body as sent,
+  no cookie sent back, an error status with its body, a redirect not followed, the body's limit, a cancel before
+  the connection and on the way, and no server. Reading again: a plug-in installed after the start showing in the
+  input window's rows (its exact keyword selecting it) after a rescan, switched off and removed leaving them, a
+  fixed list not read again; an open panel of another plug-in staying through a rescan, and one whose plug-in is
+  switched off closing with the plug-in (spinning in the host) stopped at once; `plugins_changed` asking for one
+  rescan however often it is called, and the scan reading the folder each time. Fix
   round 1: an exact keyword first (`tiny` before `tinyimg`), the
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures
@@ -255,11 +286,11 @@ that no longer fits hands over no file.
 
 - Choosing files for a drop zone through a file dialog (the model allows a host to offer one): no keyboard way to
   hand a file over yet.
-- HTTP: answered `unreachable`; the system's HTTP through the update module's client is still to be wired in.
-- The installed plug-ins are read when the program starts: a plug-in the store installs, removes or switches off
-  shows in the rows after a restart (the store pull request may ask the window to read them again).
 - The plug-in's `notify` in the hotkey notice window: it is shown inside the input window.
 - A `text_field` whose value a plug-in wants to clear to what it already was (the model keeps the typed text while
   `value` is unchanged): the model crate's matter.
 - A "busy" answer to `read` and an answer to a `picture` past the host's limit: the protocol (the model crate's) has
-  neither; this pull request answers `failed` and leaves the picture out.
+  neither. A read past the limits is answered `failed` at once, so the plug-in does not wait, but it is not told it
+  was the limit; a picture past the limit is left out with no answer, as the protocol has none for `picture` (a
+  plug-in does not wait on one either: `picture` is not a request). Telling the plug-in why takes a change of the
+  model crate's types; set aside for the coordinator.

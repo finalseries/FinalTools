@@ -663,7 +663,7 @@ pub fn run(opts: Options) -> i32 {
     let startup = opts.startup;
     let app = App {
         session,
-        plugins: plugins::Plugins::new(plugin_runtime(&opts.data_dir), plugin_wake(h.hwnd.0 as isize)),
+        plugins: plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize)),
         history,
         table,
         clip_link: links.clip.clone(),
@@ -4917,22 +4917,49 @@ fn set_text(text: &str) {
     gui::set_text(text);
 }
 
-/// The plug-ins this build runs: the ones installed in the data folder, read once at start, and in the test builds
-/// the mock after them.
-fn plugin_runtime(data_dir: &std::path::Path) -> Box<dyn plugins::Runtime> {
-    let installed = plugins::Installed::scan(data_dir, ft_plugin_host::Limits::default());
-    #[cfg(feature = "desktop-tests")]
-    {
-        Box::new(plugins::Chain::new(vec![Box::new(installed), Box::new(plugins::mock::MockRuntime::new())]))
+/// How this build reads its plug-ins: the ones installed in the data folder (`plugins/`, less `disabled.txt`'s), at
+/// the start and again after [`plugins_changed`], and in the test builds the mock after them.
+fn plugin_scan(data_dir: &std::path::Path) -> plugins::Scan {
+    let data_dir = data_dir.to_path_buf();
+    Arc::new(move || {
+        let installed = plugins::Installed::scan(&data_dir, ft_plugin_host::Limits::default());
+        #[cfg(feature = "desktop-tests")]
+        {
+            Box::new(plugins::Chain::new(vec![Box::new(installed), Box::new(plugins::mock::MockRuntime::new())])) as Box<dyn plugins::Runtime>
+        }
+        #[cfg(not(feature = "desktop-tests"))]
+        {
+            Box::new(installed) as Box<dyn plugins::Runtime>
+        }
+    })
+}
+
+/// The launcher window, for [`plugins_changed`] from any thread; 0 until the app has started.
+static PLUGINS_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Set by [`plugins_changed`], taken by the window's next [`gui::WM_UI`].
+static PLUGINS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 08-plugins: the plug-ins in the data folder changed: one was installed, removed, switched off or on (the store
+/// calls this after it changed `plugins/` or `plugins/disabled.txt`). Any thread may call it. The window's thread
+/// starts reading them again in its next [`gui::WM_UI`], off its own thread ([`plugins::Plugins::rescan`]); the rows
+/// for the typed text follow without a restart, and a plug-in removed or switched off whose panel is open has its
+/// panel closed and is stopped. Several calls before the window takes them read the folder once.
+pub fn plugins_changed() {
+    PLUGINS_CHANGED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let hwnd = PLUGINS_WINDOW.load(std::sync::atomic::Ordering::SeqCst);
+    if hwnd != 0 {
+        let _ = post_to(hwnd, gui::WM_UI);
     }
-    #[cfg(not(feature = "desktop-tests"))]
-    {
-        Box::new(installed)
-    }
+}
+
+/// Whether [`plugins_changed`] was called since the last time this was asked.
+fn take_plugins_changed() -> bool {
+    PLUGINS_CHANGED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
 /// The plug-ins' thread tells the launcher window that a result waits; the window's [`gui::WM_UI`] takes it.
 fn plugin_wake(hwnd: isize) -> Arc<dyn Fn() + Send + Sync> {
+    PLUGINS_WINDOW.store(hwnd, std::sync::atomic::Ordering::SeqCst);
     Arc::new(move || {
         let _ = post_to(hwnd, gui::WM_UI);
     })
@@ -7362,6 +7389,30 @@ mod tests {
         assert!(hides_after_panel(true, false), "closed while Explorer has the activation");
         assert!(!hides_after_panel(true, true), "closed while the window is active");
         assert!(!hides_after_panel(false, false), "closed by the hide itself");
+    }
+
+    /// #61: `plugins_changed` (for the store, any thread) asks the window to read the plug-ins again: several calls
+    /// before the window takes them are one rescan, and the scan this build uses reads the data folder each time.
+    #[test]
+    fn plugins_changed_asks_for_one_rescan() {
+        let _ = take_plugins_changed();
+        plugins_changed();
+        plugins_changed();
+        assert!(take_plugins_changed());
+        assert!(!take_plugins_changed(), "taken once");
+        let data = std::env::temp_dir().join(format!("ft-plugins-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let scan = plugin_scan(&data);
+        let before = scan().plugins().len();
+        let folder = data.join("plugins").join("late");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("plugin.json"),
+            r#"{"api":1,"id":"late","name":"Late","version":"0.1.0","author":"t","keywords":["late"],"entry":"p.wasm"}"#,
+        )
+        .unwrap();
+        assert_eq!(scan().plugins().len(), before + 1, "read again, the new one is there");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// Review B4: the end-of-session drain applies the saves only. The same events handed to the session as

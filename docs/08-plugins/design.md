@@ -379,7 +379,8 @@ script will run against the program once PR 2 lands.
 ## 8. Set aside
 
 - Drawing the tree and the panel under the input row, the keyword in the session, the file actions on Windows: PR 2
-  (`panel.md`). The file dialogs and the HTTP action: still to come.
+  (`panel.md`), and the HTTP action through the update module's WinHTTP (`panel.md`, section 6). The file dialogs:
+  still to come.
 - The store, installation into the data folder, the installed page, changing a plug-in's keywords: PR 3.
 - A plug-in's settings of its own (an API key for a cloud service): the first official plug-in's pull request says
   how; the manifest has no field for it yet.
