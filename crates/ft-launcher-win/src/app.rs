@@ -5006,26 +5006,31 @@ fn shown_lines(a: &App) -> usize {
     rows + v.lines.len().saturating_sub(v.top).min(own)
 }
 
-/// The panel yields to the session's confirm step, if one shows: closed (the plug-in told). `true` when it did.
-fn yield_panel(session: &mut Session, plugins: &mut plugins::Plugins) -> bool {
-    let yields = plugins.is_open() && session.confirm().is_some();
-    if yields {
-        plugins.close();
-        session.set_reserved_lines(0);
+/// The panel yields to the session's confirm step, if one shows: closed (the plug-in told). When it did, what the box
+/// is then given: it stays empty while the step shows, as D8 has it (the session emptied it as the step opened); the
+/// session keeps its text, which the cancel's showing puts back.
+fn yield_panel(session: &mut Session, plugins: &mut plugins::Plugins) -> Option<Vec<Effect>> {
+    if !plugins.is_open() || session.confirm().is_none() {
+        return None;
     }
-    yields
+    plugins.close();
+    session.set_reserved_lines(0);
+    Some(vec![Effect::SetText(String::new())])
 }
 
 /// 08-plugins: a confirm step that opened while a panel was open (a command hotkey's, which shows over whatever the
-/// window holds) takes the window and its keys: the panel closes and the plug-in is told. The box stays empty while
-/// the step shows, as D8 has it (the session emptied it as the step opened); the session keeps its text, which the
-/// cancel's showing puts back.
+/// window holds) takes the window and its keys: the panel closes, the plug-in is told, and the box takes what
+/// [`yield_panel`] gives it.
 fn yield_to_confirm() {
-    if with(|a| yield_panel(&mut a.session, &mut a.plugins)).unwrap_or(false) {
-        log("plugins: a confirm step opened over the panel; the panel closed");
-        set_text("");
-        plugin_resize();
+    let Some(effects) = with(|a| yield_panel(&mut a.session, &mut a.plugins)).flatten() else { return };
+    log("plugins: a confirm step opened over the panel; the panel closed");
+    let panel_open = with(|a| a.plugins.is_open()).unwrap_or(false);
+    for e in &effects {
+        if let Some(text) = box_text_for(e, panel_open) {
+            set_text(text);
+        }
     }
+    plugin_resize();
 }
 
 /// The text the input box takes for a session's effect, if any: `SetText`'s, and a showing's unless a plug-in's
@@ -7397,21 +7402,21 @@ mod tests {
         boxed(&mut shown, &s.handle(3, Event::TextChanged("mock 你好".into())), false);
         let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
         assert!(p.open_row(0, s.text()));
-        assert!(!yield_panel(&mut s, &mut p), "no step: the panel stays");
+        assert!(yield_panel(&mut s, &mut p).is_none(), "no step: the panel stays");
         assert!(p.is_open());
         let hotkey = ft_launcher_core::settings::Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x75 };
         let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
         let step = s.handle(4, Event::CommandHotkey { key: ft_launcher_core::catalog::EntryKey::for_named(ft_actions_core::registry::Named::ShutDown), hotkey, at });
         boxed(&mut shown, &step, p.is_open());
         assert!(s.confirm().is_some(), "关机 asks first");
-        assert!(yield_panel(&mut s, &mut p));
-        // What `yield_to_confirm` puts in the box after the panel yielded.
-        boxed(&mut shown, &[Effect::SetText(String::new())], false);
+        // What the panel's yield gives the box, as `yield_to_confirm` applies it.
+        let yielded = yield_panel(&mut s, &mut p).expect("the panel yields");
+        boxed(&mut shown, &yielded, p.is_open());
         assert_eq!(shown, "", "the box shows empty while the step shows");
         assert!(!p.is_open(), "the panel yielded");
         assert!(s.confirm().is_some(), "the step stands");
         assert_eq!(s.text(), "mock 你好", "the session keeps its query");
-        assert!(!yield_panel(&mut s, &mut p));
+        assert!(yield_panel(&mut s, &mut p).is_none());
         let cancel = s.handle(5, Event::Key { key: Key::Escape, composing: false });
         boxed(&mut shown, &cancel, p.is_open());
         assert!(s.confirm().is_none(), "cancelled");

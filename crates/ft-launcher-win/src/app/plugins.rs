@@ -468,10 +468,10 @@ const MAX_RECEIVING: u64 = MAX_PAYLOAD as u64;
 /// Writes on their way at once, and their bytes together: a write past either is answered `failed` at once.
 const MAX_WRITES: usize = 16;
 const MAX_WRITING: u64 = MAX_PAYLOAD as u64;
-/// The most bytes the host holds for one plug-in at any time, of everything it counts ([`Open`]'s books): files read
-/// and not yet taken, requests' bodies, answers not yet taken, writes, pictures.
-#[cfg(test)]
-const MAX_HELD: u64 = MAX_READING + MAX_SENDING + MAX_RECEIVING + MAX_WRITING + MAX_PICTURE_BYTES;
+/// The most bytes the host holds for one plug-in at any time, of everything its [`Books`] count: files read and not
+/// yet taken, requests' bodies, answers not yet taken, writes, pictures. Less than the limits above together: any one
+/// of them may be used up to its own limit, not all at once. A piece past it is refused as one past its own limit is.
+const MAX_HELD: u64 = 2 * MAX_PAYLOAD as u64;
 /// A drop's paths looked at, and files handed on, at most.
 const MAX_LOOKED: usize = 4096;
 const MAX_DROPPED: usize = 256;
@@ -636,38 +636,173 @@ fn dropped_files(paths: &[PathBuf], accept: &[String], multiple: bool) -> Vec<Dr
     out
 }
 
+/// What the host holds for a plug-in, by kind ([`Books`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// A file read, from when it is asked for until the session took its bytes; counted by the file's size when it
+    /// was dropped.
+    Read,
+    /// A request's body, from when the session asked until the request is done.
+    Send,
+    /// A request's answer, from when the request is done until the session took it.
+    Receive,
+    /// A file to write, from when the session asked until it is written.
+    Write,
+    /// A picture: being decoded (its bytes and what decoding takes), or decoded and kept.
+    Picture,
+}
+
+const HOLDS: usize = 5;
+
+/// What one session's [`Books`] count: the pieces and the bytes of each kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    n: [usize; HOLDS],
+    bytes: [u64; HOLDS],
+}
+
+impl Counts {
+    fn n(&self, kind: Hold) -> usize {
+        self.n[kind as usize]
+    }
+
+    fn bytes(&self, kind: Hold) -> u64 {
+        self.bytes[kind as usize]
+    }
+
+    fn total(&self) -> u64 {
+        self.bytes.iter().sum()
+    }
+
+    /// Whether `bytes` more of `kind` stay within its limits and within [`MAX_HELD`] for the whole plug-in.
+    fn fits(&self, kind: Hold, bytes: u64) -> bool {
+        if self.total() + bytes > MAX_HELD {
+            return false;
+        }
+        let b = self.bytes(kind) + bytes;
+        match kind {
+            Hold::Read => self.n(Hold::Read) < MAX_READS && b <= MAX_READING,
+            // A request's place is held until the session took its answer.
+            Hold::Send => self.n(Hold::Send) + self.n(Hold::Receive) < MAX_REQUESTS && b <= MAX_SENDING,
+            Hold::Receive => b <= MAX_RECEIVING,
+            Hold::Write => self.n(Hold::Write) < MAX_WRITES && b <= MAX_WRITING,
+            Hold::Picture => b <= MAX_PICTURE_BYTES,
+        }
+    }
+
+    fn add(&mut self, kind: Hold, bytes: u64) {
+        self.n[kind as usize] += 1;
+        self.bytes[kind as usize] += bytes;
+    }
+
+    /// A count that would go below nothing is a fault of the books (the tests catch it); it stops at nothing.
+    fn remove(&mut self, kind: Hold, bytes: u64) {
+        let k = kind as usize;
+        debug_assert!(self.n[k] > 0 && bytes <= self.bytes[k], "a count would go below nothing: {kind:?} {} - {bytes}", self.bytes[k]);
+        self.n[k] = self.n[k].saturating_sub(1);
+        self.bytes[k] = self.bytes[k].saturating_sub(bytes);
+    }
+}
+
+/// The books of one session, shared by every thread its data passes through: the plug-in's (which counts what the
+/// session asks for before it is handed on), the window's, and the I/O and HTTP threads'. What is counted is held by
+/// the data itself ([`Held`]), so the count goes with the data from thread to thread with no moment uncounted, and is
+/// let go wherever the data goes: taken by the session, written, decoded into a picture, or dropped (a job not
+/// carried out, a result of an ended generation, a call to a plug-in that stopped).
+#[derive(Debug, Default)]
+struct Books(std::sync::Mutex<Counts>);
+
+impl Books {
+    #[cfg(test)]
+    fn counts(&self) -> Counts {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts `bytes` of `kind` if they fit; `None` when they do not.
+    fn take(self: &Arc<Books>, kind: Hold, bytes: u64) -> Option<Held> {
+        let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !c.fits(kind, bytes) {
+            return None;
+        }
+        c.add(kind, bytes);
+        Some(Held { books: Some(self.clone()), kind, bytes })
+    }
+}
+
+/// A piece of a session's [`Books`], held by the data it counts: let go when it is dropped.
+struct Held {
+    books: Option<Arc<Books>>,
+    kind: Hold,
+    bytes: u64,
+}
+
+impl Held {
+    /// A request is done: its body's count becomes its answer's, in one step of the books (never a moment with
+    /// neither). The answer's `bytes` if they fit what may wait for the session, else none: `false` then, and the
+    /// answer is told `too_large` (it still holds its request's place until the session took it).
+    fn into_answer(mut self, bytes: u64) -> (Held, bool) {
+        let books = self.books.take().expect("a held count has its books");
+        let mut c = books.0.lock().unwrap_or_else(|e| e.into_inner());
+        c.remove(self.kind, self.bytes);
+        let fits = c.fits(Hold::Receive, bytes);
+        let kept = if fits { bytes } else { 0 };
+        c.add(Hold::Receive, kept);
+        drop(c);
+        (Held { books: Some(books), kind: Hold::Receive, bytes: kept }, fits)
+    }
+
+    /// Holds `bytes` from now, no more than before: a decode's count becomes the picture it gave.
+    fn shrink(&mut self, bytes: u64) {
+        let Some(books) = self.books.as_ref() else { return };
+        let bytes = bytes.min(self.bytes);
+        let mut c = books.0.lock().unwrap_or_else(|e| e.into_inner());
+        c.bytes[self.kind as usize] -= self.bytes - bytes;
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(books) = self.books.take() {
+            books.0.lock().unwrap_or_else(|e| e.into_inner()).remove(self.kind, self.bytes);
+        }
+    }
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Held({:?}, {})", self.kind, self.bytes)
+    }
+}
+
 /// What the window hands the plug-in's thread, in order. A component's event and a drop carry the number of the tree
-/// on screen when they were made.
-#[derive(Clone, Debug)]
+/// on screen when they were made; a read's and a request's answer carry their count, let go once the session took
+/// them.
+#[derive(Debug)]
 enum Call {
     Input(String),
     Event { event: pui::Event, tree: u64 },
     Drop { zone: String, files: Vec<Dropped>, tree: u64 },
-    FileRead { request: RequestId, outcome: FileOutcome, bytes: Vec<u8> },
+    FileRead { request: RequestId, outcome: FileOutcome, bytes: Vec<u8>, held: Option<Held> },
     Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
-    Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8> },
+    Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8>, held: Option<Held> },
     Close,
 }
 
-/// An answer the plug-in's thread handed its session: the window counts a read's or a request's bytes until then.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Answered {
-    Read(RequestId),
-    Http(RequestId),
-}
-
 /// An action of the session's as the window's thread takes it: what the session alone knows (a dropped file's path,
-/// a picture's bytes) put in on the plug-in's thread.
+/// a picture's bytes) put in, and counted, on the plug-in's thread before it is handed on. One past the limits holds
+/// no data on its way: its bytes are let go there, and the window answers it at once.
 enum Step {
     /// The tree, its number, and the dropped files its pictures name.
     Ui { tree: Tree, number: u64, files: Vec<(FileId, PathBuf, u64)> },
-    /// A file to read; `size` is what it was dropped with.
-    Read { request: RequestId, path: PathBuf, size: u64 },
-    Write { request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf> },
-    Http { request: RequestId, job: HttpJob },
-    /// A picture sent, with what decoding it takes (its width × height × 4 as its header says), read before it is
-    /// decoded so the decode is counted by what it will hold.
-    Picture { picture: PictureId, bytes: Vec<u8>, decode: u64 },
+    /// A file to read with its count (`size` is what it was dropped with), or the answer it gets at once.
+    Read { request: RequestId, path: PathBuf, size: u64, held: Result<Held, FileOutcome> },
+    /// A file to write with its bytes and their count, or `None`: answered `failed` at once.
+    Write { request: RequestId, name: String, write: Option<(Vec<u8>, Held)>, beside: Option<PathBuf> },
+    /// A request with its body's count, or `None`: answered `unreachable` at once.
+    Http { request: RequestId, job: Option<(HttpJob, Held)> },
+    /// A picture sent, counted by its bytes and what its header says decoding takes (width × height × 4).
+    Picture { picture: PictureId, bytes: Vec<u8>, held: Held },
     Reveal { path: PathBuf },
     Notify { text: String, level: Level },
     Close,
@@ -680,10 +815,10 @@ struct Latest {
     tree: Option<Tree>,
 }
 
-/// The session's actions with what the window needs put in. A tree is numbered and kept as the latest; a picture
-/// sent more than once in one batch goes once, with its last bytes (the session keeps only those), so one decode is
-/// started for it, not one per copy.
-fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest) -> Vec<Step> {
+/// The session's actions with what the window needs put in, each piece of data counted in `books` before it leaves
+/// the plug-in's thread. A tree is numbered and kept as the latest; a picture sent more than once in one batch goes
+/// once, with its last bytes (the session keeps only those), so one decode is started for it, not one per copy.
+fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books: &Arc<Books>, id: &str) -> Vec<Step> {
     let mut pictures: Vec<PictureId> = Vec::new();
     actions
         .into_iter()
@@ -705,19 +840,45 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest) -> Ve
             }
             Action::Read { request, file, path } => {
                 let size = running.file(file).map_or(0, |d| d.size);
-                Some(Step::Read { request, path, size })
+                let held = if size > MAX_PAYLOAD as u64 {
+                    Err(FileOutcome::TooLarge { size })
+                } else {
+                    books.take(Hold::Read, size).ok_or_else(|| {
+                        log(&format!("plugin {id}: a read past the host's limit of reads on their way; answered failed"));
+                        FileOutcome::Failed
+                    })
+                };
+                Some(Step::Read { request, path, size, held })
             }
-            Action::Write { request, name, bytes, beside } => Some(Step::Write { request, name, bytes, beside }),
-            Action::Http { request, method, target, headers, body, .. } => Some(Step::Http { request, job: HttpJob { method, target, headers, body } }),
+            Action::Write { request, name, bytes, beside } => {
+                let write = books.take(Hold::Write, bytes.len() as u64).map(|h| (bytes, h));
+                if write.is_none() {
+                    log(&format!("plugin {id}: a write past the host's limit of writes on their way; answered failed"));
+                }
+                Some(Step::Write { request, name, write, beside })
+            }
+            Action::Http { request, method, target, headers, body, .. } => {
+                let job = books.take(Hold::Send, body.len() as u64).map(|h| (HttpJob { method, target, headers, body }, h));
+                if job.is_none() {
+                    log(&format!("plugin {id}: a request past the host's limit of requests on their way; answered unreachable"));
+                }
+                Some(Step::Http { request, job })
+            }
             Action::Picture(picture) if pictures.contains(&picture) => None,
             Action::Picture(picture) => {
                 pictures.push(picture);
                 let bytes = running.picture(picture)?;
                 // Only the header is read here; bytes that are no picture of the kinds it may send are not shown.
-                match Picture::sent_size(&bytes) {
-                    Some((w, h)) => Some(Step::Picture { picture, bytes, decode: u64::from(w) * u64::from(h) * 4 }),
+                let Some((w, h)) = Picture::sent_size(&bytes) else {
+                    log(&format!("plugin {id}: picture {} is not a picture it may send; not shown", picture.0));
+                    return None;
+                };
+                let decode = u64::from(w) * u64::from(h) * 4;
+                let held = (decode <= MAX_SENT_DECODE).then(|| books.take(Hold::Picture, bytes.len() as u64 + decode)).flatten();
+                match held {
+                    Some(held) => Some(Step::Picture { picture, bytes, held }),
                     None => {
-                        log(&format!("plugin: picture {} is not a picture it may send; not shown", picture.0));
+                        log(&format!("plugin {id}: picture {} is past the host's limit for pictures; not shown", picture.0));
                         None
                     }
                 }
@@ -732,9 +893,9 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest) -> Ve
 /// What comes back to the window's thread.
 enum Back {
     Io(Done),
-    /// From a plug-in's thread: `calls` of the window's calls answered (its start counts as one), the answers its
-    /// session took among them, and what came of it.
-    Plugin { gen: u64, calls: usize, answered: Vec<Answered>, result: Result<Vec<Step>, Fault> },
+    /// From a plug-in's thread: `calls` of the window's calls answered (its start counts as one), and what came of
+    /// it.
+    Plugin { gen: u64, calls: usize, result: Result<Vec<Step>, Fault> },
     /// The plug-ins read again by rescan number `scan`, with their rows' icons decoded.
     Scanned { scan: u64, runtime: Box<dyn Runtime>, icons: HashMap<String, Option<Picture>> },
 }
@@ -804,9 +965,13 @@ impl Runner {
 /// made: one that no longer fits (the button it names was disabled since, the row went) is dropped, so the session
 /// never gets an event of a tree it has replaced. When the loop ends (a `Close`, the plug-in's own close, a fault,
 /// the window gone), its generation stops being the live one at once, before the window hears of it, so nothing
-/// queued for the session is carried out after; the session (the module and its memory) goes with the loop.
+/// queued for the session is carried out after; the session (the module and its memory) goes with the loop, and so
+/// do the calls still waiting for it, with what they held. What the session asks for is counted in its `books` here,
+/// before it is handed on.
 struct PluginLoop {
     gen: u64,
+    id: String,
+    books: Arc<Books>,
     opener: Option<Opener>,
     stop: Stop,
     calls: mpsc::Receiver<Call>,
@@ -823,6 +988,7 @@ struct PluginLoop {
 impl PluginLoop {
     fn turn(&mut self, block: bool) -> Turn {
         if self.ended {
+            self.let_go();
             return Turn::Ended;
         }
         if let Some(opener) = self.opener.take() {
@@ -832,12 +998,12 @@ impl PluginLoop {
             }
             return match opener(self.stop.clone()) {
                 Ok((running, actions)) => {
-                    let s = steps(&*running, actions, &mut self.latest);
+                    let s = steps(&*running, actions, &mut self.latest, &self.books, &self.id);
                     let ends = s.iter().any(|s| matches!(s, Step::Close));
                     self.running = Some(running);
-                    self.answer(1, Vec::new(), Ok(s), ends)
+                    self.answer(1, Ok(s), ends)
                 }
-                Err(fault) => self.answer(1, Vec::new(), Err(fault), true),
+                Err(fault) => self.answer(1, Err(fault), true),
             };
         }
         if self.waiting.is_empty() {
@@ -865,11 +1031,12 @@ impl PluginLoop {
         let Some(running) = self.running.as_mut() else { return self.finish() };
         let closing = matches!(call, Call::Close);
         // The window let go of this generation (closed the panel, the plug-in was removed or stopped): nothing but
-        // the `Close` it sent is handed to the session any more, and nothing is told back.
+        // the `Close` it sent is handed to the session any more, and nothing is told back; what the call held goes.
         if !closing && self.live.load(Ordering::Acquire) != self.gen {
             return Turn::Did;
         }
-        let mut answered = Vec::new();
+        // An answer's count is let go once the session took it, at the end of this turn.
+        let mut _taken: Option<Held> = None;
         let result = match call {
             Call::Input(text) => running.input(&text),
             Call::Event { event, tree } => {
@@ -888,39 +1055,40 @@ impl PluginLoop {
                     Ok(Vec::new())
                 }
             }
-            Call::FileRead { request, outcome, bytes } => {
-                answered.push(Answered::Read(request));
+            Call::FileRead { request, outcome, bytes, held } => {
+                _taken = held;
                 running.file_read(request, outcome, bytes)
             }
             Call::Written { request, outcome } => running.written(request, outcome),
-            Call::Http { request, outcome, body } => {
-                answered.push(Answered::Http(request));
+            Call::Http { request, outcome, body, held } => {
+                _taken = held;
                 running.http(request, outcome, body)
             }
             Call::Close => running.close(),
         };
         match result {
             Ok(actions) => {
-                let s = steps(&**running, actions, &mut self.latest);
+                let s = steps(&**running, actions, &mut self.latest, &self.books, &self.id);
                 let ends = closing || s.iter().any(|s| matches!(s, Step::Close));
-                self.answer(n, answered, Ok(s), ends)
+                self.answer(n, Ok(s), ends)
             }
-            Err(fault) => self.answer(n, answered, Err(fault), true),
+            Err(fault) => self.answer(n, Err(fault), true),
         }
     }
 
     /// Tells the window what came of `calls` calls. When the plug-in ends with them, its generation stops being the
     /// live one first.
-    fn answer(&mut self, calls: usize, answered: Vec<Answered>, result: Result<Vec<Step>, Fault>, ends: bool) -> Turn {
+    fn answer(&mut self, calls: usize, result: Result<Vec<Step>, Fault>, ends: bool) -> Turn {
         if ends {
             self.end_generation();
         }
-        if self.back.send(Back::Plugin { gen: self.gen, calls, answered, result }).is_ok() {
+        if self.back.send(Back::Plugin { gen: self.gen, calls, result }).is_ok() {
             (self.wake)();
         }
         if ends {
             self.ended = true;
             self.running = None;
+            self.let_go();
             return Turn::Ended;
         }
         Turn::Did
@@ -931,7 +1099,14 @@ impl PluginLoop {
         self.end_generation();
         self.ended = true;
         self.running = None;
+        self.let_go();
         Turn::Ended
+    }
+
+    /// The loop ended: the calls waiting for the session go, and what they held with them.
+    fn let_go(&mut self) {
+        self.waiting.clear();
+        self.calls.try_iter().for_each(drop);
     }
 
     fn end_generation(&self) {
@@ -945,7 +1120,8 @@ fn fits_latest(latest: &Latest, event: &pui::Event) -> bool {
 }
 
 /// Work for the plug-ins' I/O and HTTP threads, so that no file is looked at, read, written or decoded, and nothing is
-/// sent, on the window's thread; with the stamp of the session and tree it was made for.
+/// sent, on the window's thread; with the stamp of the session and tree it was made for. A job holds its count in the
+/// session's books ([`Held`]) and hands it on with its result: a job not carried out lets it go.
 struct IoJob {
     stamp: Stamp,
     work: Work,
@@ -953,17 +1129,17 @@ struct IoJob {
 
 enum Work {
     /// A file read for the plug-in; `budget` is the size it was dropped with, the most read.
-    Read { request: RequestId, path: PathBuf, budget: u64 },
+    Read { request: RequestId, path: PathBuf, budget: u64, held: Held },
     /// A dropped file decoded for the tree's `picture` components and row icons.
-    File { file: FileId, path: PathBuf },
+    File { file: FileId, path: PathBuf, held: Held },
     /// A picture the plug-in sent, decoded; `job` numbers the decode, so an older one's result is told from a newer.
-    Sent { job: u64, picture: PictureId, bytes: Vec<u8> },
-    /// A file the plug-in wrote.
-    Write { request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf> },
+    Sent { job: u64, picture: PictureId, bytes: Vec<u8>, held: Held },
+    /// A file the plug-in wrote: its count goes once it is written.
+    Write { request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf>, held: Held },
     /// 打开所在文件夹 for a file the plug-in wrote.
     Reveal { path: PathBuf },
-    /// A plug-in's HTTP request, on the HTTP thread.
-    Http { request: RequestId, job: HttpJob },
+    /// A plug-in's HTTP request, on the HTTP thread, holding its body's count until the answer's takes its place.
+    Http { request: RequestId, job: HttpJob, held: Held },
     /// The paths of a drop on zone `zone`, to be looked at and filtered ([`dropped_files`]).
     Drop { zone: String, paths: Vec<PathBuf>, accept: Vec<String>, multiple: bool },
 }
@@ -976,11 +1152,12 @@ struct Done {
 }
 
 enum Out {
-    Read { request: RequestId, outcome: FileOutcome, bytes: Vec<u8> },
-    File { file: FileId, picture: Option<Picture> },
-    Sent { job: u64, picture: PictureId, decoded: Option<Picture> },
+    Read { request: RequestId, outcome: FileOutcome, bytes: Vec<u8>, held: Held },
+    /// A picture holds the count of its pixels.
+    File { file: FileId, picture: Option<(Picture, Held)> },
+    Sent { job: u64, picture: PictureId, decoded: Option<(Picture, Held)> },
     Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
-    Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8> },
+    Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8>, held: Held },
     Dropped { zone: String, files: Vec<Dropped> },
     Skipped,
 }
@@ -1021,14 +1198,20 @@ fn worker(rx: mpsc::Receiver<IoJob>, live: Arc<AtomicU64>, back: mpsc::Sender<Ba
 /// One job, on the plug-ins' I/O or HTTP thread; `cancelled` says the job's generation went.
 fn work(work: Work, system: &System, cancelled: &dyn Fn() -> bool) -> Out {
     match work {
-        Work::Read { request, path, budget } => {
+        // Counted by the size the file was dropped with, the most it reads, until the session took it.
+        Work::Read { request, path, budget, held } => {
             let (outcome, bytes) = read_file(&path, budget);
-            Out::Read { request, outcome, bytes }
+            Out::Read { request, outcome, bytes, held }
         }
-        Work::File { file, path } => Out::File { file, picture: decode_file(&path) },
-        Work::Sent { job, picture, bytes } => Out::Sent { job, picture, decoded: Picture::from_sent(&bytes) },
-        Work::Write { request, name, bytes, beside } => {
+        Work::File { file, path, held } => Out::File { file, picture: decoded(decode_file(&path), held) },
+        Work::Sent { job, picture, bytes, held } => {
+            let p = Picture::from_sent(&bytes);
+            drop(bytes);
+            Out::Sent { job, picture, decoded: decoded(p, held) }
+        }
+        Work::Write { request, name, bytes, beside, held } => {
             let outcome = write_out(&name, &bytes, beside.as_deref(), || (system.downloads)());
+            drop((bytes, held));
             if let Err(e) = &outcome {
                 log(&format!("plugins: {name:?} was not written ({e:?})"));
             }
@@ -1038,13 +1221,30 @@ fn work(work: Work, system: &System, cancelled: &dyn Fn() -> bool) -> Out {
             (system.reveal)(&path);
             Out::Skipped
         }
-        // Stopped on its way: told as unreachable, which the window drops as its generation went.
-        Work::Http { request, job } => match (system.http)(&job, cancelled) {
-            Some((outcome, body)) => Out::Http { request, outcome, body },
-            None => Out::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new() },
-        },
+        // The body's count becomes the answer's here, as the answer comes, with no moment between: an answer past
+        // what may wait for the session is told `too_large`, and its body is let go here. Stopped on its way: told
+        // as unreachable, which the window drops as its generation went.
+        Work::Http { request, job, held } => {
+            let (outcome, body) = (system.http)(&job, cancelled).unwrap_or((HttpOutcome::Unreachable, Vec::new()));
+            drop(job);
+            let (held, fits) = held.into_answer(body.len() as u64);
+            if fits {
+                Out::Http { request, outcome, body, held }
+            } else {
+                log("plugins: an answer past the host's limit of answers waiting for a plug-in; answered too_large");
+                Out::Http { request, outcome: HttpOutcome::TooLarge, body: Vec::new(), held }
+            }
+        }
         Work::Drop { zone, paths, accept, multiple } => Out::Dropped { zone, files: dropped_files(&paths, &accept, multiple) },
     }
+}
+
+/// A decoded picture with its count, which holds its pixels from now (no more than it held to decode it); nothing
+/// held for no picture.
+fn decoded(picture: Option<Picture>, mut held: Held) -> Option<(Picture, Held)> {
+    let p = picture?;
+    held.shrink(picture_bytes(&p));
+    Some((p, held))
 }
 
 /// A file read for the plug-in: no more than `budget` bytes (its size when it was dropped, which the read was
@@ -1132,13 +1332,6 @@ fn picture_bytes(p: &Picture) -> u64 {
     u64::from(w) * u64::from(h) * 4
 }
 
-/// Takes `n` off a count. A count that would go below nothing is a fault of the books (the tests catch it); it stops
-/// at nothing.
-fn release(count: &mut u64, n: u64) {
-    debug_assert!(n <= *count, "a count would go below nothing: {count} - {n}");
-    *count = count.saturating_sub(n);
-}
-
 /// The open plug-in, as the window's thread knows it.
 struct Open {
     /// This session's generation: the jobs it started and its plug-in's answers carry it, and a result of another is
@@ -1148,6 +1341,8 @@ struct Open {
     /// The plug-in's thread, while it runs; `None` once it stopped and the panel stays to say so.
     calls: Option<mpsc::Sender<Call>>,
     stop: Stop,
+    /// What the host holds for the session, shared with its plug-in's thread and the jobs it started.
+    books: Arc<Books>,
     /// Calls handed to the plug-in's thread (its start among them) and not answered yet: while any is, the plug-in
     /// is at work.
     busy: usize,
@@ -1156,132 +1351,108 @@ struct Open {
     tree_number: u64,
     /// The dropped files the trees named as pictures, by the numbers the session gave them, with their sizes then.
     files: HashMap<FileId, (PathBuf, u64)>,
-    /// The pictures the plug-in sent, decoded; `fresh` while no tree came since it arrived (a picture may come
-    /// before the tree that shows it).
-    sent: HashMap<PictureId, (Picture, bool)>,
-    /// The decodes of sent pictures on their way, by job: the picture and what the job holds until it is done.
-    sending: HashMap<u64, (PictureId, u64)>,
+    /// The pictures the plug-in sent, decoded, each holding its count; `fresh` while no tree came since it arrived (a
+    /// picture may come before the tree that shows it).
+    sent: HashMap<PictureId, (Picture, bool, Held)>,
     /// The newest decode job of each sent picture on its way: an older one's result is dropped when it comes.
     newest: HashMap<PictureId, u64>,
     next_job: u64,
-    /// The dropped files the tree shows as pictures, decoded (`None`: not a picture, or too large).
-    decoded: HashMap<FileId, Option<Picture>>,
+    /// The dropped files the tree shows as pictures, decoded, each holding its count (`None`: not a picture, or too
+    /// large).
+    decoded: HashMap<FileId, Option<(Picture, Held)>>,
     /// The dropped files being decoded.
     decoding: Vec<FileId>,
-    /// The bytes the pictures hold: decoded ones by their pixels, the ones being decoded by what they wait with.
-    picture_bytes: u64,
-    /// The reads on their way, or answered and not yet taken by the session, each with the bytes it was counted by
-    /// (its size when dropped), and their sum.
-    reading_by: HashMap<RequestId, u64>,
-    reading: u64,
-    /// The HTTP requests on their way, each counted by its body, and their sum.
-    sending_by: HashMap<RequestId, u64>,
-    sending_http: u64,
-    /// The HTTP answers handed to the plug-in's thread and not yet taken by the session, each counted by its body,
-    /// and their sum.
-    receiving_by: HashMap<RequestId, u64>,
-    receiving: u64,
-    /// The writes on their way, each with its bytes, and their sum.
-    writing_by: HashMap<RequestId, u64>,
-    writing: u64,
     notice: Option<Notice>,
 }
 
 impl Open {
-    /// The pictures the tree no longer shows are let go at once; a sent picture that came after the last tree stays
-    /// for the tree that will show it.
+    /// The pictures the tree no longer shows are let go at once, and their counts with them; a sent picture that came
+    /// after the last tree stays for the tree that will show it.
     fn let_go(&mut self, tree: &Tree) {
         let mut named = Vec::new();
         collect_pictures(&tree.root, &mut |k| named.push(k));
-        let mut freed = 0;
-        self.decoded.retain(|file, p| {
-            let keep = named.contains(&pui::Picture::File { file: *file });
-            if !keep {
-                freed += p.as_ref().map_or(0, picture_bytes);
-            }
-            keep
-        });
-        self.sent.retain(|picture, (p, fresh)| {
+        self.decoded.retain(|file, _| named.contains(&pui::Picture::File { file: *file }));
+        self.sent.retain(|picture, (_, fresh, _)| {
             let keep = *fresh || named.contains(&pui::Picture::Sent { picture: *picture });
-            if !keep {
-                freed += picture_bytes(p);
-            }
             *fresh = false;
             keep
         });
-        release(&mut self.picture_bytes, freed);
     }
 
     /// The session's generation ended with the panel staying (out of time, stopped): nothing on its way for it will
-    /// be carried out or taken, so what it held is let go now. The pictures drawn stay with the tree.
+    /// be carried out or taken. What it held goes with it: jobs not carried out, results of a generation gone and
+    /// calls to a plug-in that stopped are dropped, and their counts with them. The pictures drawn stay with the
+    /// tree.
     fn halt(&mut self) {
         self.calls = None;
         self.busy = 0;
-        self.reading_by.clear();
-        self.reading = 0;
-        self.sending_by.clear();
-        self.sending_http = 0;
-        self.receiving_by.clear();
-        self.receiving = 0;
-        self.writing_by.clear();
-        self.writing = 0;
-        let held: u64 = self.sending.drain().map(|(_, (_, held))| held).sum::<u64>() + self.decoding.len() as u64 * DECODE_RESERVE;
         self.newest.clear();
         self.decoding.clear();
-        release(&mut self.picture_bytes, held);
     }
 
-    /// The tests' look at the books: each count is the sum of what it counts, and the pictures' bytes are those of
-    /// the pictures kept and the decodes on their way.
+    /// The tests' look at the books: within every limit, and the pictures counted at least as the pictures kept.
     #[cfg(test)]
     fn books(&self) -> Result<(), String> {
-        let sum = |m: &HashMap<RequestId, u64>| m.values().sum::<u64>();
-        if sum(&self.reading_by) != self.reading {
-            return Err(format!("reads: {} counted, {} on the list", self.reading, sum(&self.reading_by)));
+        let c = self.books.counts();
+        let limits = [
+            (Hold::Read, MAX_READING),
+            (Hold::Send, MAX_SENDING),
+            (Hold::Receive, MAX_RECEIVING),
+            (Hold::Write, MAX_WRITING),
+            (Hold::Picture, MAX_PICTURE_BYTES),
+        ];
+        for (kind, max) in limits {
+            if c.bytes(kind) > max {
+                return Err(format!("{kind:?}: {} counted, past {max}", c.bytes(kind)));
+            }
         }
-        if sum(&self.sending_by) != self.sending_http {
-            return Err(format!("requests: {} counted, {} on the list", self.sending_http, sum(&self.sending_by)));
+        if c.n(Hold::Read) > MAX_READS || c.n(Hold::Send) + c.n(Hold::Receive) > MAX_REQUESTS || c.n(Hold::Write) > MAX_WRITES {
+            return Err(format!("too many on their way: {c:?}"));
         }
-        if sum(&self.receiving_by) != self.receiving {
-            return Err(format!("answers: {} counted, {} on the list", self.receiving, sum(&self.receiving_by)));
+        if c.total() > MAX_HELD {
+            return Err(format!("{} held, past {MAX_HELD}", c.total()));
         }
-        if sum(&self.writing_by) != self.writing {
-            return Err(format!("writes: {} counted, {} on the list", self.writing, sum(&self.writing_by)));
-        }
-        let pictures = self.decoded.values().flatten().map(picture_bytes).sum::<u64>()
-            + self.sent.values().map(|(p, _)| picture_bytes(p)).sum::<u64>()
-            + self.sending.values().map(|(_, held)| held).sum::<u64>()
-            + self.decoding.len() as u64 * DECODE_RESERVE;
-        if pictures != self.picture_bytes {
-            return Err(format!("pictures: {} counted, {pictures} held", self.picture_bytes));
+        if c.bytes(Hold::Picture) < self.kept() {
+            return Err(format!("pictures: {} counted, {} kept", c.bytes(Hold::Picture), self.kept()));
         }
         Ok(())
     }
 
-    /// The tests' look once nothing is on its way: no read, request, write or decode is still counted.
+    /// The bytes of the pictures kept.
+    #[cfg(test)]
+    fn kept(&self) -> u64 {
+        self.decoded.values().flatten().map(|(p, _)| picture_bytes(p)).sum::<u64>() + self.sent.values().map(|(p, _, _)| picture_bytes(p)).sum::<u64>()
+    }
+
+    /// The tests' look once nothing is on its way: no read, request, answer, write or decode is still counted, and
+    /// the pictures are counted by the pictures kept.
     #[cfg(test)]
     fn settled(&self) -> Result<(), String> {
         self.books()?;
-        if !self.reading_by.is_empty()
-            || !self.sending_by.is_empty()
-            || !self.receiving_by.is_empty()
-            || !self.writing_by.is_empty()
-            || !self.sending.is_empty()
-            || !self.decoding.is_empty()
-        {
-            return Err(format!(
-                "still counted with nothing on its way: reads {:?}, requests {:?}, answers {:?}, writes {:?}, sent decodes {:?}, file decodes {:?}",
-                self.reading_by, self.sending_by, self.receiving_by, self.writing_by, self.sending, self.decoding
-            ));
+        let c = self.books.counts();
+        let others = [Hold::Read, Hold::Send, Hold::Receive, Hold::Write];
+        if others.iter().any(|k| c.n(*k) > 0) || c.bytes(Hold::Picture) != self.kept() || !self.decoding.is_empty() {
+            return Err(format!("still counted with nothing on its way: {c:?}, {} kept, file decodes {:?}", self.kept(), self.decoding));
         }
         Ok(())
     }
 
-    /// The bytes the host holds for the plug-in: files read and not yet taken, requests' bodies on their way, answers
-    /// not yet taken, writes on their way, pictures. Never past [`MAX_HELD`].
+    /// The bytes the host holds for the plug-in. Never past [`MAX_HELD`].
     #[cfg(test)]
     fn held(&self) -> u64 {
-        self.reading + self.sending_http + self.receiving + self.writing + self.picture_bytes
+        self.books.counts().total()
+    }
+
+    /// The bytes counted of `kind`.
+    #[cfg(test)]
+    fn count(&self, kind: Hold) -> u64 {
+        self.books.counts().bytes(kind)
+    }
+
+    /// The pieces counted of `kind`.
+    #[cfg(test)]
+    fn pieces(&self, kind: Hold) -> usize {
+        self.books.counts().n(kind)
     }
 }
 
@@ -1460,9 +1631,12 @@ impl Plugins {
         let gen = self.gens;
         let stop = Stop::new();
         let (calls, rx) = mpsc::channel::<Call>();
+        let books = Arc::new(Books::default());
         self.alive.fetch_add(1, Ordering::AcqRel);
         let mut plugin_loop = PluginLoop {
             gen,
+            id: id.clone(),
+            books: books.clone(),
             opener: Some(opener),
             stop: stop.clone(),
             calls: rx,
@@ -1487,25 +1661,16 @@ impl Plugins {
             index,
             calls: Some(calls),
             stop,
+            books,
             busy: 1,
             tree: None,
             tree_number: 0,
             files: HashMap::new(),
             sent: HashMap::new(),
-            sending: HashMap::new(),
             newest: HashMap::new(),
             next_job: 1,
             decoded: HashMap::new(),
             decoding: Vec::new(),
-            picture_bytes: 0,
-            reading_by: HashMap::new(),
-            reading: 0,
-            sending_by: HashMap::new(),
-            sending_http: 0,
-            receiving_by: HashMap::new(),
-            receiving: 0,
-            writing_by: HashMap::new(),
-            writing: 0,
             notice: None,
         });
         self.selected = None;
@@ -1660,8 +1825,8 @@ impl Plugins {
         let mut pictures = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
             let found = match k {
-                pui::Picture::Sent { picture } => open.sent.get(&picture).map(|(p, _)| p.clone()),
-                pui::Picture::File { file } => open.decoded.get(&file).cloned().flatten(),
+                pui::Picture::Sent { picture } => open.sent.get(&picture).map(|(p, _, _)| p.clone()),
+                pui::Picture::File { file } => open.decoded.get(&file).and_then(|d| d.as_ref()).map(|(p, _)| p.clone()),
             };
             if let Some(p) = found {
                 if !pictures.iter().any(|(x, _)| *x == k) {
@@ -1700,24 +1865,9 @@ impl Plugins {
                 }
                 self.replace(runtime, icons)
             }
-            Back::Plugin { gen, calls, answered, result } => {
+            Back::Plugin { gen, calls, result } => {
                 let Some(o) = self.open.as_mut().filter(|o| o.gen == gen && o.calls.is_some()) else { return Outcome::default() };
                 o.busy = o.busy.saturating_sub(calls);
-                // The answers the session took: their bytes are no longer the window's to count.
-                for a in answered {
-                    match a {
-                        Answered::Read(r) => {
-                            if let Some(n) = o.reading_by.remove(&r) {
-                                release(&mut o.reading, n);
-                            }
-                        }
-                        Answered::Http(r) => {
-                            if let Some(n) = o.receiving_by.remove(&r) {
-                                release(&mut o.receiving, n);
-                            }
-                        }
-                    }
-                }
                 match result {
                     Ok(steps) => {
                         for step in steps {
@@ -1756,7 +1906,7 @@ impl Plugins {
     }
 
     /// One result of the I/O or HTTP thread. A result of a generation that is not the open session's live one is
-    /// dropped: what it held was let go when that generation ended.
+    /// dropped, and what it held with it.
     fn take_io(&mut self, done: Done) -> Outcome {
         self.pending = self.pending.saturating_sub(1);
         let Done { stamp, out } = done;
@@ -1767,62 +1917,29 @@ impl Plugins {
         let Some(o) = self.open.as_mut().filter(|o| o.gen == stamp.gen && o.calls.is_some()) else { return Outcome::default() };
         match out {
             Out::Skipped => {}
-            // The read stays counted until the session takes the answer.
-            Out::Read { request, outcome, bytes } => self.call(Call::FileRead { request, outcome, bytes }),
-            Out::Written { request, outcome } => {
-                if let Some(n) = o.writing_by.remove(&request) {
-                    release(&mut o.writing, n);
-                }
-                self.call(Call::Written { request, outcome });
-            }
-            Out::Http { request, outcome, body } => {
-                if let Some(n) = o.sending_by.remove(&request) {
-                    release(&mut o.sending_http, n);
-                }
-                // Counted from now by the answer's body, until the session takes it; an answer past what may wait for
-                // the session is told `too_large`, and its body is let go here.
-                let size = body.len() as u64;
-                let (outcome, body) = if o.receiving + size > MAX_RECEIVING {
-                    log(&format!("plugin {id}: an answer past the host's limit of answers waiting; answered too_large"));
-                    (HttpOutcome::TooLarge, Vec::new())
-                } else {
-                    (outcome, body)
-                };
-                let size = body.len() as u64;
-                o.receiving_by.insert(request, size);
-                o.receiving += size;
-                self.call(Call::Http { request, outcome, body });
-            }
+            // The answers hold their counts until the session took them.
+            Out::Read { request, outcome, bytes, held } => self.call(Call::FileRead { request, outcome, bytes, held: Some(held) }),
+            Out::Written { request, outcome } => self.call(Call::Written { request, outcome }),
+            Out::Http { request, outcome, body, held } => self.call(Call::Http { request, outcome, body, held: Some(held) }),
             Out::File { file, picture } => {
                 if o.decoding.contains(&file) {
                     o.decoding.retain(|f| *f != file);
-                    release(&mut o.picture_bytes, DECODE_RESERVE);
-                    let shown = o.tree.as_ref().is_some_and(|t| names(t, pui::Picture::File { file }));
                     // A picture the tree stopped showing while it was decoded is let go at once.
-                    if shown {
-                        o.picture_bytes += picture.as_ref().map_or(0, picture_bytes);
-                        if let Some(Some(old)) = o.decoded.insert(file, picture) {
-                            release(&mut o.picture_bytes, picture_bytes(&old));
-                        }
+                    if o.tree.as_ref().is_some_and(|t| names(t, pui::Picture::File { file })) {
+                        o.decoded.insert(file, picture);
                     }
                 }
                 self.want_pictures();
             }
             Out::Sent { job, picture, decoded } => {
-                if let Some((_, held)) = o.sending.remove(&job) {
-                    release(&mut o.picture_bytes, held);
-                }
                 // A newer decode of the same picture is on its way: this one's result is out of date.
                 if o.newest.get(&picture) == Some(&job) {
                     o.newest.remove(&picture);
                     match decoded {
-                        Some(p) => {
-                            o.picture_bytes += picture_bytes(&p);
+                        Some((p, held)) => {
                             // Fresh while no tree that shows it has come: the tree on screen may already be that tree.
                             let shown = o.tree.as_ref().is_some_and(|t| names(t, pui::Picture::Sent { picture }));
-                            if let Some((old, _)) = o.sent.insert(picture, (p, !shown)) {
-                                release(&mut o.picture_bytes, picture_bytes(&old));
-                            }
+                            o.sent.insert(picture, (p, !shown, held));
                         }
                         None => log(&format!("plugin {id}: picture {} is not a picture it may send; not shown", picture.0)),
                     }
@@ -1874,7 +1991,8 @@ impl Plugins {
     }
 
     /// The dropped files the tree shows as pictures and that are not decoded yet: as many as the limits let start
-    /// now; the rest wait for those to come back or for pictures to go. None once the plug-in stopped.
+    /// now, each counted as the largest a decode gives until it is done; the rest wait for those to come back or for
+    /// pictures to go. None once the plug-in stopped.
     fn want_pictures(&mut self) {
         let Some(o) = self.open.as_ref() else { return };
         if o.calls.is_none() {
@@ -1904,15 +2022,14 @@ impl Plugins {
                 o.decoded.insert(file, None);
                 continue;
             }
-            if o.decoding.len() >= MAX_DECODING || o.picture_bytes + DECODE_RESERVE > MAX_PICTURE_BYTES {
+            if o.decoding.len() >= MAX_DECODING {
                 return;
             }
+            let Some(held) = o.books.take(Hold::Picture, DECODE_RESERVE) else { return };
             o.decoding.push(file);
-            o.picture_bytes += DECODE_RESERVE;
-            if !self.submit(IoJob { stamp, work: Work::File { file, path } }) {
+            if !self.submit(IoJob { stamp, work: Work::File { file, path, held } }) {
                 if let Some(o) = self.open.as_mut() {
                     o.decoding.retain(|f| *f != file);
-                    release(&mut o.picture_bytes, DECODE_RESERVE);
                     o.decoded.insert(file, None);
                 }
             }
@@ -1920,8 +2037,8 @@ impl Plugins {
     }
 
     /// One step of the plug-in's, carried out. Reads, writes, decodes and 打开所在文件夹 go to the I/O thread and
-    /// requests to the HTTP thread, each stamped with the session's generation; one past the limits is answered at
-    /// once.
+    /// requests to the HTTP thread, each stamped with the session's generation and holding its count; one the
+    /// plug-in's thread found past the limits, or that cannot be handed over, is answered at once.
     fn act(&mut self, step: Step) -> Outcome {
         let id = self.open_id_or_empty();
         let Some(open) = self.open.as_mut() else { return Outcome { closed: true, ..Outcome::default() } };
@@ -1941,86 +2058,42 @@ impl Plugins {
                 // The dropped files the tree shows as pictures are decoded on the I/O thread, once each.
                 self.want_pictures();
             }
-            Step::Read { request, path, size } => {
-                let refused = if size > MAX_PAYLOAD as u64 {
-                    Some(FileOutcome::TooLarge { size })
-                } else if open.reading_by.len() >= MAX_READS || open.reading + size > MAX_READING {
-                    log(&format!("plugin {id}: a read past the host's limit of reads on their way; answered failed"));
-                    Some(FileOutcome::Failed)
-                } else {
-                    open.reading_by.insert(request, size);
-                    open.reading += size;
-                    if self.submit(IoJob { stamp, work: Work::Read { request, path, budget: size } }) {
-                        None
-                    } else {
-                        if let Some(open) = self.open.as_mut() {
-                            if let Some(n) = open.reading_by.remove(&request) {
-                                release(&mut open.reading, n);
-                            }
-                        }
-                        Some(FileOutcome::Failed)
-                    }
+            Step::Read { request, path, size, held } => {
+                let outcome = match held {
+                    Ok(held) => (!self.submit(IoJob { stamp, work: Work::Read { request, path, budget: size, held } })).then_some(FileOutcome::Failed),
+                    Err(outcome) => Some(outcome),
                 };
-                if let Some(outcome) = refused {
-                    self.call(Call::FileRead { request, outcome, bytes: Vec::new() });
+                if let Some(outcome) = outcome {
+                    self.call(Call::FileRead { request, outcome, bytes: Vec::new(), held: None });
                 }
             }
-            Step::Write { request, name, bytes, beside } => {
-                let size = bytes.len() as u64;
-                if open.writing_by.len() >= MAX_WRITES || open.writing + size > MAX_WRITING {
-                    log(&format!("plugin {id}: a write past the host's limit of writes on their way; answered failed"));
-                    self.call(Call::Written { request, outcome: Err(WriteOutcome::Failed) });
-                    return Outcome::default();
-                }
-                open.writing_by.insert(request, size);
-                open.writing += size;
-                if !self.submit(IoJob { stamp, work: Work::Write { request, name, bytes, beside } }) {
-                    if let Some(open) = self.open.as_mut() {
-                        if let Some(n) = open.writing_by.remove(&request) {
-                            release(&mut open.writing, n);
-                        }
-                    }
+            Step::Write { request, name, write, beside } => {
+                let handed = match write {
+                    Some((bytes, held)) => self.submit(IoJob { stamp, work: Work::Write { request, name, bytes, beside, held } }),
+                    None => false,
+                };
+                if !handed {
                     self.call(Call::Written { request, outcome: Err(WriteOutcome::Failed) });
                 }
             }
-            // On the HTTP thread, one after another; past the limits of requests on their way, `unreachable` at once.
+            // On the HTTP thread, one after another.
             Step::Http { request, job } => {
-                let size = job.body.len() as u64;
-                if open.sending_by.len() + open.receiving_by.len() >= MAX_REQUESTS || open.sending_http + size > MAX_SENDING {
-                    log(&format!("plugin {id}: a request past the host's limit of requests on their way; answered unreachable"));
-                    self.call(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new() });
-                    return Outcome::default();
-                }
-                open.sending_by.insert(request, size);
-                open.sending_http += size;
-                if !self.submit_http(IoJob { stamp, work: Work::Http { request, job } }) {
-                    if let Some(open) = self.open.as_mut() {
-                        if let Some(n) = open.sending_by.remove(&request) {
-                            release(&mut open.sending_http, n);
-                        }
-                    }
-                    self.call(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new() });
+                let handed = match job {
+                    Some((job, held)) => self.submit_http(IoJob { stamp, work: Work::Http { request, job, held } }),
+                    None => false,
+                };
+                if !handed {
+                    self.call(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new(), held: None });
                 }
             }
-            // Counted by the decode on its way, by its bytes and what its header says decoding takes (past
-            // [`MAX_SENT_DECODE`] it is not decoded at all), each decode by itself: an older decode of the same
-            // picture still on its way counts until it comes back (its result is then dropped for the newer).
-            Step::Picture { picture, bytes, decode } => {
-                let held = bytes.len() as u64 + decode;
-                if decode > MAX_SENT_DECODE || open.picture_bytes + held > MAX_PICTURE_BYTES {
-                    log(&format!("plugin {id}: picture {} is past the host's limit for pictures; not shown", picture.0));
-                    return Outcome::default();
-                }
+            // Each decode holds its own count: an older decode of the same picture still on its way counts until it
+            // comes back (its result is then dropped for the newer).
+            Step::Picture { picture, bytes, held } => {
                 let job = open.next_job;
                 open.next_job += 1;
-                open.picture_bytes += held;
-                open.sending.insert(job, (picture, held));
                 open.newest.insert(picture, job);
-                if !self.submit(IoJob { stamp, work: Work::Sent { job, picture, bytes } }) {
+                if !self.submit(IoJob { stamp, work: Work::Sent { job, picture, bytes, held } }) {
                     if let Some(open) = self.open.as_mut() {
-                        if let Some((_, held)) = open.sending.remove(&job) {
-                            release(&mut open.picture_bytes, held);
-                        }
                         if open.newest.get(&picture) == Some(&job) {
                             open.newest.remove(&picture);
                         }
@@ -2377,13 +2450,13 @@ mod panel_tests {
         assert_eq!(scene.notice, Some(Notice { text: format!("读到 {} 字节", bytes.len()), level: Level::Info }), "the mock read the file back through the program");
         assert_eq!(scene.pictures.len(), 1, "the dropped picture is decoded for the preview: {:?}", scene.pictures);
 
-        assert!(p.open.as_ref().unwrap().picture_bytes > 0);
+        assert!(p.open.as_ref().unwrap().count(Hold::Picture) > 0);
         p.panel_event(PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: rows[0].id.clone(), button: "remove".into() }));
         p.settle();
         let scene = p.panel_scene().unwrap();
         assert!(matches!(scene.tree.find("files").map(|n| &n.kind), Some(Kind::List { rows }) if rows.is_empty()));
         let o = p.open.as_ref().unwrap();
-        assert!(o.decoded.is_empty() && o.picture_bytes == 0, "the removed file's picture is let go at once");
+        assert!(o.decoded.is_empty() && o.count(Hold::Picture) == 0, "the removed file's picture is let go at once");
 
         p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "picture".into() }));
         p.settle();
@@ -2607,7 +2680,7 @@ mod panel_tests {
         assert_eq!(h.p.pending, 1, "the first read went to the I/O thread");
         h.p.settle();
         assert_eq!(answers(&h.seen), [(2, FileOutcome::Failed, 0), (1, FileOutcome::Data { size: 5 }, 5)], "the second would have gone past the bytes on their way");
-        assert_eq!(h.p.open.as_ref().unwrap().reading, 0, "nothing is counted once answered");
+        assert_eq!(h.p.open.as_ref().unwrap().count(Hold::Read), 0, "nothing is counted once answered");
         h.seen.lock().unwrap().clear();
         h.p.input("many");
         h.p.settle();
@@ -2682,21 +2755,21 @@ mod panel_tests {
         while h.p.pending > 0 {
             one(&mut h.p);
             let o = h.p.open.as_ref().unwrap();
-            assert!(o.decoding.len() <= MAX_DECODING && o.picture_bytes <= MAX_PICTURE_BYTES);
+            assert!(o.decoding.len() <= MAX_DECODING && o.count(Hold::Picture) <= MAX_PICTURE_BYTES);
         }
         assert_eq!(h.p.panel_scene().unwrap().pictures.len(), 200);
         h.p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "send".into() }));
         answered(&mut h.p);
         let o = h.p.open.as_ref().unwrap();
-        assert!(o.picture_bytes <= MAX_PICTURE_BYTES, "{}", o.picture_bytes);
-        assert!(o.sending.len() < 40, "the ones past the limit are not kept: {}", o.sending.len());
+        assert!(o.count(Hold::Picture) <= MAX_PICTURE_BYTES, "{}", o.count(Hold::Picture));
+        assert!(o.newest.len() < 40, "the ones past the limit are not kept: {}", o.newest.len());
         h.p.settle();
-        assert!(h.p.open.as_ref().unwrap().picture_bytes <= MAX_PICTURE_BYTES);
+        assert!(h.p.open.as_ref().unwrap().count(Hold::Picture) <= MAX_PICTURE_BYTES);
         h.p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "clear".into() }));
         answered(&mut h.p);
         let o = h.p.open.as_ref().unwrap();
         assert!(o.decoded.is_empty() && o.sent.is_empty(), "let go with the tree that stopped showing them");
-        assert_eq!(o.picture_bytes, 0);
+        assert_eq!(o.count(Hold::Picture), 0);
         h.p.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3059,7 +3132,7 @@ mod panel_tests {
         assert_eq!(seen.len(), 2, "the redirect was not followed");
         assert!(seen[0].0.starts_with("POST /shrink?k=1 HTTP/1.1") && seen[0].0.contains("X-Plugin: p"), "{}", seen[0].0);
         assert_eq!(seen[0].1.len(), 70_000);
-        assert!(p.open.as_ref().unwrap().sending_by.is_empty() && p.open.as_ref().unwrap().sending_http == 0, "the count comes off");
+        assert!(p.open.as_ref().unwrap().pieces(Hold::Send) == 0 && p.open.as_ref().unwrap().count(Hold::Send) == 0, "the count comes off");
         p.close();
     }
 
@@ -3400,8 +3473,8 @@ mod panel_tests {
             }
             let o = h.p.open.as_ref().unwrap();
             o.books().unwrap();
-            assert!(o.reading_by.len() <= MAX_READS && o.reading <= MAX_READING && o.held() <= MAX_HELD);
-            most = most.max(o.reading_by.len());
+            assert!(o.pieces(Hold::Read) <= MAX_READS && o.count(Hold::Read) <= MAX_READING && o.held() <= MAX_HELD);
+            most = most.max(o.pieces(Hold::Read));
         }
         assert_eq!(most, MAX_READS, "the plug-in did reach the limit");
         let with_data = h.seen.lock().unwrap().iter().filter(|g| matches!(g, Got::File { len, .. } if *len > 0)).count();
@@ -3411,52 +3484,140 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #61 review P1: HTTP answers waiting for the session count too: requests on their way and answers not yet
-    /// taken together are within the requests' limit, and an answer past the bytes that may wait is told
-    /// `too_large` with its body let go.
-    #[test]
-    fn http_answers_waiting_for_the_plugin_are_bounded() {
+    /// A plug-in that asks for `requests` requests on "go", each answered with `body` bytes by the system; on the
+    /// stepped runner.
+    fn asking(requests: u32, body: usize) -> (Plugins, Rc<RefCell<Vec<Task>>>, Seen) {
         let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
-        let script: Script = Box::new(|got, _| {
+        let script: Script = Box::new(move |got, _| {
             Ok(match got {
                 Got::Open => vec![ui(node("t", Kind::Divider))],
-                Got::Input(t) if t == "go" => (1..=3).map(|r| http_action(r, Method::Get, 9, "/", &[])).collect(),
+                Got::Input(t) if t == "go" => (1..=requests).map(|r| http_action(r, Method::Get, 9, "/", &[])).collect(),
                 _ => vec![],
             })
         });
         let system = System {
             downloads: Arc::new(|| None),
             reveal: Arc::new(|_: &Path| {}),
-            http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| Some((HttpOutcome::Response { status: 200, headers: vec![] }, vec![0; 10]))),
+            http: Arc::new(move |_: &HttpJob, _: &dyn Fn() -> bool| Some((HttpOutcome::Response { status: 200, headers: vec![] }, vec![0; body]))),
         };
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, system, None);
+        assert!(p.open_row(0, "p"));
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        (p, tasks, seen)
+    }
+
+    /// The HTTP answers the plug-in was handed: request, outcome, body length.
+    fn http_answers(seen: &Seen) -> Vec<(u32, HttpOutcome, usize)> {
+        seen.lock().unwrap().iter().filter_map(|g| if let Got::Http { request, outcome, len } = g { Some((request.0, outcome.clone(), *len)) } else { None }).collect()
+    }
+
+    /// #61 review P1, round 3 (Astra): an HTTP answer is counted from the moment the HTTP thread has it, before the
+    /// window takes it: three answers of 10 bytes waiting in the channel to the window, not yet polled, are 30 bytes
+    /// counted, each holding its request's place, until the session took them.
+    #[test]
+    fn http_answers_waiting_for_the_plugin_are_bounded() {
+        let (mut p, tasks, seen) = asking(3, 10);
+        p.input("go");
+        assert_eq!(turn_at(&tasks, 0), Turn::Did);
+        let o = p.open.as_ref().unwrap();
+        assert_eq!(o.pieces(Hold::Send), 3, "counted on the plug-in's thread, before the window took the requests");
+        p.poll();
+        let http = tasks.borrow().len() - 1;
+        for i in 1..=3 {
+            assert_eq!(turn_at(&tasks, http), Turn::Did);
+            let o = p.open.as_ref().unwrap();
+            assert_eq!((o.pieces(Hold::Send), o.pieces(Hold::Receive), o.count(Hold::Receive)), (3 - i, i, 10 * i as u64), "the body's count became the answer's, nothing polled");
+        }
+        p.poll();
+        let o = p.open.as_ref().unwrap();
+        assert_eq!((o.pieces(Hold::Receive), o.count(Hold::Receive)), (3, 30), "handed to the plug-in's thread, not yet taken");
+        o.books().unwrap();
+        run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
+        assert_eq!(http_answers(&seen), (1..=3).map(|r| (r, HttpOutcome::Response { status: 200, headers: vec![] }, 10)).collect::<Vec<_>>());
+        p.open.as_ref().unwrap().settled().unwrap();
+    }
+
+    /// Round 3 (Astra): the peak before the window polls. With most of what may wait already waiting, the HTTP thread
+    /// finishes request after request while the window takes nothing: the answers waiting never pass
+    /// [`MAX_RECEIVING`] (nor the host [`MAX_HELD`]), each request keeps its place from body to answer, and the
+    /// answers past it are told `too_large` on the HTTP thread, without their bodies.
+    #[test]
+    fn the_answers_waiting_before_the_window_polls_stay_within_the_limit() {
+        let (mut p, tasks, seen) = asking(MAX_REQUESTS as u32, 10);
+        let books = p.open.as_ref().unwrap().books.clone();
+        // As if most of what may wait were already waiting (it holds a request's place too).
+        let waiting = books.take(Hold::Receive, MAX_RECEIVING - 25).unwrap();
+        p.input("go");
+        assert_eq!(turn_at(&tasks, 0), Turn::Did);
+        let c = books.counts();
+        assert_eq!((c.n(Hold::Send), c.n(Hold::Receive)), (MAX_REQUESTS - 1, 1), "the last request past the requests' limit holds nothing");
+        p.poll();
+        let http = tasks.borrow().len() - 1;
+        let mut peak = 0;
+        for i in 1..MAX_REQUESTS {
+            assert_eq!(turn_at(&tasks, http), Turn::Did);
+            let c = books.counts();
+            assert!(c.bytes(Hold::Receive) <= MAX_RECEIVING && c.total() <= MAX_HELD, "{c:?}");
+            assert_eq!(c.n(Hold::Send) + c.n(Hold::Receive), MAX_REQUESTS, "each keeps its place: {c:?}");
+            assert_eq!(c.bytes(Hold::Receive), MAX_RECEIVING - 25 + 10 * i.min(2) as u64, "two fit; the others are kept without their bodies");
+            peak = peak.max(c.bytes(Hold::Receive));
+        }
+        assert_eq!(peak, MAX_RECEIVING - 5);
+        assert_eq!(p.pending, MAX_REQUESTS - 1, "the window has taken none of them");
+        drop(waiting);
+        run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
+        let got = http_answers(&seen);
+        assert_eq!(got[0], (MAX_REQUESTS as u32, HttpOutcome::Unreachable, 0), "past the requests' limit, answered at once");
+        assert_eq!(got[1..3], [(1, HttpOutcome::Response { status: 200, headers: vec![] }, 10), (2, HttpOutcome::Response { status: 200, headers: vec![] }, 10)]);
+        assert!(got[3..].iter().all(|(_, o, len)| *o == HttpOutcome::TooLarge && *len == 0), "{got:?}");
+        assert_eq!(got.len(), MAX_REQUESTS);
+        p.open.as_ref().unwrap().settled().unwrap();
+    }
+
+    /// Round 3 (Astra): what the session asks for is counted on its plug-in's thread before it is handed on: writes'
+    /// bytes and a picture's (with what decoding it takes) waiting for the window are counted before it polls, a
+    /// write past the writes' limit holds no bytes on its way, and each count goes once its data does (written,
+    /// decoded into the picture kept).
+    #[test]
+    fn writes_and_pictures_are_counted_before_the_window_takes_them() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let mut png = Vec::new();
+        image_png(&mut png);
+        let encoded = png.len() as u64;
+        pictures.lock().unwrap().insert(PictureId(1), png);
+        let script: Script = Box::new(|got, _| {
+            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new() }));
+            Ok(match got {
+                Got::Open => vec![ui(node("t", Kind::Divider))],
+                Got::Input(t) if t == "go" => {
+                    let mut out: Vec<Action> = (1..=MAX_WRITES as u32 + 1).map(|r| Action::Write { request: RequestId(r), name: format!("w{r}.txt"), bytes: vec![1; 10], beside: None }).collect();
+                    out.push(Action::Picture(PictureId(1)));
+                    out.push(shown);
+                    out
+                }
+                _ => vec![],
+            })
+        });
+        // No folder to write into: every write is answered `failed`, its bytes let go all the same.
+        let system = System { downloads: Arc::new(|| None), reveal: Arc::new(|_: &Path| {}), http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| None) };
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, system, None);
         assert!(p.open_row(0, "p"));
         run_dry(&mut p, &tasks, &mut |_, _| {});
         p.input("go");
         assert_eq!(turn_at(&tasks, 0), Turn::Did);
-        p.poll();
-        // As if most of what may wait were already waiting: the next answer past it is not kept.
-        p.open.as_mut().unwrap().receiving = MAX_RECEIVING - 15;
-        p.open.as_mut().unwrap().receiving_by.insert(RequestId(99), MAX_RECEIVING - 15);
-        let http = tasks.borrow().len() - 1;
-        for _ in 0..3 {
-            assert_eq!(turn_at(&tasks, http), Turn::Did);
-        }
-        p.poll();
+        // Not polled: the batch waits in the channel to the window.
         let o = p.open.as_ref().unwrap();
-        assert_eq!(o.sending_by.len(), 0);
-        assert_eq!(o.receiving_by.len(), 4, "the three answers wait for the session, each holding a request's place");
-        assert_eq!(o.receiving, MAX_RECEIVING - 15 + 10, "the first with its body; the second and third told too_large, without");
-        assert!(o.held() <= MAX_HELD && o.receiving <= MAX_RECEIVING);
+        assert_eq!((o.pieces(Hold::Write), o.count(Hold::Write)), (MAX_WRITES, 10 * MAX_WRITES as u64));
+        assert_eq!(o.count(Hold::Picture), encoded + 3 * 4, "the encoded bytes and what decoding 3 × 1 pixels takes");
         o.books().unwrap();
-        p.open.as_mut().unwrap().receiving_by.remove(&RequestId(99));
-        p.open.as_mut().unwrap().receiving -= MAX_RECEIVING - 15;
-        run_dry(&mut p, &tasks, &mut |_, _| {});
-        let got = seen.lock().unwrap().iter().filter_map(|g| if let Got::Http { request, outcome, len } = g { Some((request.0, outcome.clone(), *len)) } else { None }).collect::<Vec<_>>();
-        assert_eq!(got[0], (1, HttpOutcome::Response { status: 200, headers: vec![] }, 10));
-        assert_eq!(got[1..], [(2, HttpOutcome::TooLarge, 0), (3, HttpOutcome::TooLarge, 0)]);
-        p.open.as_ref().unwrap().settled().unwrap();
+        run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
+        let written = seen.lock().unwrap().iter().filter(|g| matches!(g, Got::Written { outcome: Err(WriteOutcome::Failed), .. })).count();
+        assert_eq!(written, MAX_WRITES + 1, "every write answered");
+        let o = p.open.as_ref().unwrap();
+        o.settled().unwrap();
+        assert_eq!((o.pieces(Hold::Write), o.count(Hold::Picture)), (0, 3 * 4), "the writes' bytes gone, the picture kept by its pixels");
     }
 
     /// Round 2, item 3: a picture sent again and again in one batch is decoded once, and a decode left behind by a
@@ -3489,13 +3650,13 @@ mod panel_tests {
         assert_eq!(turn_at(&tasks, 0), Turn::Did);
         p.poll();
         let o = p.open.as_ref().unwrap();
-        assert_eq!((o.sending.len(), p.pending), (2, 2));
+        assert_eq!((o.pieces(Hold::Picture), p.pending), (2, 2));
         o.books().unwrap();
         run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
         let o = p.open.as_ref().unwrap();
         o.settled().unwrap();
         assert_eq!(o.sent.len(), 1);
-        assert_eq!(o.picture_bytes, 3 * 4, "the one picture kept, 3 × 1 pixels");
+        assert_eq!(o.count(Hold::Picture), 3 * 4, "the one picture kept, 3 × 1 pixels");
         assert_eq!(p.panel_scene().unwrap().pictures.len(), 1);
     }
 
@@ -3521,7 +3682,7 @@ mod panel_tests {
         p.poll();
         assert_eq!(p.pending, 0, "no decode started");
         let o = p.open.as_ref().unwrap();
-        assert_eq!((o.picture_bytes, o.sent.len()), (0, 0));
+        assert_eq!((o.count(Hold::Picture), o.sent.len()), (0, 0));
         assert!(p.panel_scene().unwrap().pictures.is_empty());
     }
 
@@ -3553,6 +3714,10 @@ mod panel_tests {
         done: Mutex<Vec<(String, u32)>>,
         out: PathBuf,
         writes: Mutex<BTreeSet<String>>,
+        /// The test's own ledger of HTTP answers, kept apart from the program's books: by session, the answers the
+        /// system gave (pieces, bytes), and those the session was handed.
+        answers: Mutex<BTreeMap<u32, (usize, u64)>>,
+        taken: Mutex<BTreeMap<u32, (usize, u64)>>,
     }
 
     impl World {
@@ -3577,6 +3742,22 @@ mod panel_tests {
         fn carry_out(&self, what: &str, session: u32) {
             assert!(!self.stopped.lock().unwrap().contains(&session), "{what} carried out for session {session} after it stopped");
             self.done.lock().unwrap().push((what.to_string(), session));
+        }
+
+        /// Into the ledger: `bytes` more in `ledger` for `session`.
+        fn record(ledger: &Mutex<BTreeMap<u32, (usize, u64)>>, session: u32, bytes: u64) {
+            let mut l = ledger.lock().unwrap();
+            let e = l.entry(session).or_default();
+            e.0 += 1;
+            e.1 += bytes;
+        }
+
+        /// The answers the system gave `session` and the session was not yet handed, by the ledger.
+        fn waiting(&self, session: u32) -> (usize, u64) {
+            let given = self.answers.lock().unwrap().get(&session).copied().unwrap_or_default();
+            let taken = self.taken.lock().unwrap().get(&session).copied().unwrap_or_default();
+            assert!(taken.0 <= given.0 && taken.1 <= given.1, "session {session} was handed answers the system never gave: {taken:?} of {given:?}");
+            (given.0 - taken.0, given.1 - taken.1)
         }
     }
 
@@ -3749,7 +3930,11 @@ mod panel_tests {
         fn written(&mut self, _: RequestId, _: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault> {
             self.respond(Handed::Answer)
         }
-        fn http(&mut self, _: RequestId, _: HttpOutcome, _: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        fn http(&mut self, _: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault> {
+            // An answer the system gave (one refused at once, past the requests' limit, is `unreachable`).
+            if matches!(outcome, HttpOutcome::Response { .. }) {
+                World::record(&self.world.taken, self.session, body.len() as u64);
+            }
             self.respond(Handed::Answer)
         }
         fn close(&mut self) -> Result<Vec<Action>, Fault> {
@@ -3805,16 +3990,16 @@ mod panel_tests {
         }
     }
 
-    /// The books of the open panel, at any moment: each count is the sum of what it counts, none is past its limit,
-    /// and the host holds no more than [`MAX_HELD`] for the plug-in.
-    fn books_hold(p: &Plugins) {
+    /// The books of the open panel, at any moment: none past its limit, the host holding no more than [`MAX_HELD`]
+    /// for the plug-in, the pictures counted at least as those kept; and while `session`'s generation is the live
+    /// one, the answers counted are, piece by piece and byte by byte, those the test's own ledger has given and not
+    /// yet handed to it: whichever thread or channel they wait in, none uncounted.
+    fn books_hold(p: &Plugins, world: &World, session: Option<u32>) {
         let Some(o) = p.open.as_ref() else { return };
         o.books().unwrap();
-        assert!(o.reading <= MAX_READING && o.reading_by.len() <= MAX_READS, "reads {} {:?}", o.reading, o.reading_by);
-        assert!(o.sending_http <= MAX_SENDING && o.receiving <= MAX_RECEIVING && o.sending_by.len() + o.receiving_by.len() <= MAX_REQUESTS);
-        assert!(o.writing <= MAX_WRITING && o.writing_by.len() <= MAX_WRITES);
-        assert!(o.picture_bytes <= MAX_PICTURE_BYTES, "pictures {}", o.picture_bytes);
-        assert!(o.held() <= MAX_HELD);
+        let (Some(s), true) = (session, o.calls.is_some() && p.live.load(Ordering::Acquire) == o.gen) else { return };
+        let (n, bytes) = world.waiting(s);
+        assert_eq!((o.pieces(Hold::Receive), o.count(Hold::Receive)), (n, bytes), "session {s}: the answers counted are not those waiting");
     }
 
     /// Round 2: the property test. Events, drops, inputs, trees, answers, stops (the plug-in's own, a close, a
@@ -3843,7 +4028,7 @@ mod panel_tests {
             eprintln!("trial {trial}");
             let out = base.join(format!("out{trial}"));
             std::fs::create_dir_all(&out).unwrap();
-            let world = Arc::new(World { stopped: Mutex::default(), done: Mutex::default(), out: out.clone(), writes: Mutex::default() });
+            let world = Arc::new(World { stopped: Mutex::default(), done: Mutex::default(), out: out.clone(), writes: Mutex::default(), answers: Mutex::default(), taken: Mutex::default() });
             let sessions = Arc::new(AtomicU32::new(0));
             let installed = Arc::new(AtomicBool::new(true));
             let seed = 0x9E37_79B9_7F4A_7C15 ^ (trial + 1).wrapping_mul(0x1000_0000_01B3);
@@ -3860,7 +4045,9 @@ mod panel_tests {
                 downloads: Arc::new(move || Some(into.clone())),
                 reveal: Arc::new(move |path: &Path| w1.carry_out("a 打开所在文件夹", session_in(&path.to_string_lossy()))),
                 http: Arc::new(move |job: &HttpJob, _: &dyn Fn() -> bool| {
-                    w2.carry_out("an HTTP request", session_in(&job.target.path));
+                    let session = session_in(&job.target.path);
+                    w2.carry_out("an HTTP request", session);
+                    World::record(&w2.answers, session, 32);
                     Some((HttpOutcome::Response { status: 200, headers: vec![] }, vec![3; 32]))
                 }),
             };
@@ -3875,7 +4062,7 @@ mod panel_tests {
                             world.stop(s);
                         }
                     }
-                    books_hold(p);
+                    books_hold(p, &world, *current);
                 }
             };
             for _ in 0..80 {
@@ -3937,7 +4124,7 @@ mod panel_tests {
                         world.new_writes();
                     }
                 }
-                books_hold(&p);
+                books_hold(&p, &world, current);
             }
             run_dry(&mut p, &tasks, &mut |p, o| after(p, o, &mut current));
             world.new_writes();

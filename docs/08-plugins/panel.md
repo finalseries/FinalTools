@@ -236,17 +236,33 @@ queued for a session carries the generation it was made in, and an event or a dr
 made on: an event, a drop, a read, a decode, a write, a request, 打开所在文件夹. Before it is handed on or carried out
 it is checked against the latest: a job of a generation that is not the live one is not carried out (nothing is
 read, written, shown or sent for a session that stopped) and comes back skipped; a result of one is dropped; what
-the work held is let go when the generation ends; nothing but its `Close` is handed to a session whose generation
-ended. An event is checked twice: by the window against the tree on screen (the component it names still there, of
+the work held goes with it as it is skipped or dropped (and the calls still waiting for a plug-in whose thread ended
+go with that thread); nothing but its `Close` is handed to a session whose generation ended. An event is checked twice: by the window against the tree on screen (the component it names still there, of
 the kind that tells it, a button enabled, a list row and row button its own; a drop's zone still there), and by the
 plug-in's thread against the latest tree the session gave, which may be newer than the one on screen: two clicks
 on 开始 queued behind each other both pass the window's check, and the second, made on the tree the first one
 replaced (开始 disabled), is dropped there and never reaches the session. A drop is checked the same way after the
 I/O thread looked at its paths.
 
-**The limits, per open panel.** Each count holds its work from when it is asked for until the session has taken its
-answer, so answers waiting for a slow plug-in count as much as work on its way, and the host holds at most the sum
-of these for a plug-in at any time:
+**The limits, per open panel.** Each session has books of its own, shared by every thread its data passes through:
+its plug-in's thread, the window's, and the I/O and HTTP threads. What is counted is held by the data itself, a
+count that goes with it from thread to thread and is let go wherever the data goes: taken by the session, written,
+decoded into the picture kept, or dropped (a job not carried out, a result of a generation that ended, a call to a
+plug-in that stopped). So there is no moment when data the host holds is uncounted, whichever thread or channel it
+waits in, and however long the window waits to take it:
+
+- What the session asks for (a read, a write's bytes, a request's body, a picture's bytes) is counted on its
+  plug-in's thread, as its actions come, before they are handed to the window. One past the limits holds no data on
+  its way: its bytes are let go there, and the window answers it at once.
+- A request's body counts until the request is done; then, on the HTTP thread and in one step of the books, the
+  answer's body takes its place, and counts until the session has taken it. An answer past what may wait is told
+  `too_large` there, its body let go on the HTTP thread.
+- A read counts until the session has taken its answer; a write until it is written; a picture by what decoding it
+  takes until it is decoded, then by its pixels while it is kept.
+
+Answers waiting for a slow plug-in count as much as work on its way. Beside the limits of each kind, the host holds
+at most 512 MiB for one plug-in in all (twice a frame's payload: any one kind may be used up to its own limit, not
+all of them at once); a piece past it is refused as one past its own limit is.
 
 - **Reads**: at most 16 on their way or answered and not yet taken by the session, and at most 256 MiB counted by
   the files' sizes when they were dropped (one file as large as a frame's payload). A read past either is answered
@@ -261,9 +277,10 @@ of these for a plug-in at any time:
 - **Pictures**: at most 64 MiB held by the pictures, decoded (their pixels, at most 1,024 a side) or being decoded:
   a dropped file counted as the largest a decode gives, a sent picture by its encoded bytes plus what its header
   says decoding takes (width × height × 4), each decode by itself, so a picture sent again while an older decode of
-  it waits counts both until the older comes back (its result is then dropped for the newer). Dropped files are
-  decoded four at a time, the next ones starting as results come back and only while the limit allows; a picture the
-  plug-in sends past the limit is not kept (logged; the protocol has no answer to `picture`), and its component
+  it waits counts both until the older comes back (its result is then dropped for the newer). A sent picture is
+  counted when the session sends it, while the pictures a tree in the same batch stops showing still count: they go
+  only as the window draws that tree. Dropped files are decoded four at a time, the next ones starting as results
+  come back and only while the limit allows; a picture the plug-in sends past the limit is not kept (logged; the protocol has no answer to `picture`), and its component
   shows the placeholder. A file's or a sent picture's decoded copy goes as soon as a tree no longer shows it (a sent
   picture that came before the tree that shows it waits for that tree), and the panel drops it from GPUI's atlas as
   the next frame is drawn.
@@ -320,16 +337,25 @@ of these for a plug-in at any time:
   `too_large`; the same picture three times in a batch decoded once and a second batch's decode counted beside the
   first's; a small PNG that says 5,000 pixels a side not decoded; an unreadable `disabled.txt` keeping the last list;
   the box empty during a confirm step over a panel and the query back after Esc, and a summon while a panel is open
-  keeping the plug-in's input (`app.rs`, through the session's own effects). And the property test
+  keeping the plug-in's input (`app.rs`, through the session's own effects). Fix round 3: answers counted from the
+  moment the HTTP thread has them, before the window polls (three answers of 10 bytes waiting in the channel to
+  the window are 30 bytes counted); with most of what may wait already waiting, request after request finishing
+  while the window takes nothing, the answers waiting never past their limit, each request keeping its place from
+  body to answer and the ones past it told `too_large`; writes and a sent picture counted while their batch waits for
+  the window, a write past the writes' limit holding nothing; the confirm step's box taking what the panel's yield
+  gives it (`app.rs`, the same effects `yield_to_confirm` applies). And the property test
   (`no_interleaving_breaks_the_generations_or_the_books`): every loop (the plug-in's, the I/O and HTTP threads', a
   rescan, a close's grace) runs as turns a seeded generator orders, with clicks, row clicks, drops, inputs, the
   plug-in's own trees, reads, writes, requests, pictures and stops (out of time, stopped, its own close, a close,
   a removal by a rescan) in between, 300 trials of 80 steps; no request, write or 打开所在文件夹 may be carried out
   for a session that stopped, no event or drop of a replaced tree may reach the session, no count may go below
-  nothing, stop matching what it counts or pass its limit, the host may hold no more than the limits' sum, and
-  once nothing is on its way nothing may still be counted. Taking out each guard in turn (the skip of a stopped
-  generation's jobs, the plug-in thread's check of the latest tree, the release of a taken answer, the release at a
-  stop) makes it fail. In `ft-ui`: Enter on a list row only while the row itself is in sight, with a list taller than
+  nothing or pass its limit, the host may hold no more than 512 MiB, and once nothing is on its way nothing may
+  still be counted. The test keeps a ledger of its own, apart from the program's books: the answers its HTTP gave
+  each session and those the session was handed; at every step the answers the books count for the live session
+  are, piece by piece and byte by byte, those the ledger has given and not yet handed. Taking out each guard in turn
+  (the skip of a stopped generation's jobs, the plug-in thread's check of the latest tree, the release of a taken
+  answer, the release at a stop) made it fail in round 2; in round 3, an answer left uncounted on the HTTP thread
+  makes the ledger's check fail, and the two tests before the window polls with it. In `ft-ui`: Enter on a list row only while the row itself is in sight, with a list taller than
   the panel and with the list or the panel scrolled away; the sent picture's header read before decoding and its
   tighter limits. In `ft-update-win`: only `localhost` and a literal loopback address go without the proxy
   (`127.evil.com` goes through it).
