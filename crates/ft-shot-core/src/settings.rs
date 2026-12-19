@@ -1,0 +1,226 @@
+//! SC-REQ-123/124. A snapshot never doubles as the file to write back.
+use serde::{Deserialize, Serialize};
+use serde_json::{value::RawValue, Value};
+use std::collections::BTreeMap;
+
+/// The host resolves Pictures. The helper supplies the installed languages (SC-EDGE-806).
+pub struct Context<'a> {
+    pub pictures: &'a str,
+    pub installed: &'a dyn Fn(&str) -> bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Selection {
+    Toolbar,
+    Copy,
+    Save,
+    Pin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveMode {
+    Ask,
+    Automatic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    Png,
+    Jpeg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorFormat {
+    Hex,
+    Rgb,
+    Numbers,
+}
+
+// One table ties each file key to its snapshot field, default and notification label.
+macro_rules! settings {
+    ($ctx:ident; $($id:ident $key:ident: $ty:ty = $default:expr, $label:literal;)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Key { $($id,)+ }
+
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct Settings { $(pub $key: $ty,)+ }
+
+        impl Settings {
+            pub fn defaults($ctx: &Context<'_>) -> Self {
+                Self { $($key: $default,)+ }
+            }
+        }
+
+        impl Key {
+            pub const ALL: &'static [Key] = &[$(Self::$id,)+];
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$id => stringify!($key),)+ }
+            }
+            pub fn label(self) -> &'static str {
+                match self { $(Self::$id => $label,)+ }
+            }
+
+            fn apply(self, snapshot: &mut Settings, value: Value, ctx: &Context<'_>) -> Result<(), Error> {
+                if !self.in_range(&value, ctx) { return Err(Error::Invalid(self)); }
+                match self {
+                    $(Self::$id => snapshot.$key = serde_json::from_value(value).map_err(|_| Error::Invalid(self))?,)+
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+settings! {
+    ctx;
+    CaptureKey capture_key: Option<String> = None, "截图快捷键";
+    OcrKey ocr_key: Option<String> = None, "文字识别快捷键";
+    ClipboardKey clipboard_key: Option<String> = None, "从剪贴板贴图快捷键";
+    FileKey file_key: Option<String> = None, "从文件贴图快捷键";
+    ToggleKey toggle_key: Option<String> = None, "收起或叫回所有贴图快捷键";
+    CloseKey close_key: Option<String> = None, "关闭所有贴图快捷键";
+    Selection selection: Selection = Selection::Toolbar, "确认选区后的动作";
+    HidePins hide_pins: bool = false, "框选期间收起贴图";
+    SaveMode save_mode: SaveMode = SaveMode::Ask, "保存方式";
+    Folder folder: String = ctx.pictures.to_owned(), "保存文件夹";
+    Format format: Format = Format::Png, "保存格式";
+    Quality quality: u8 = 85, "JPEG 质量";
+    Topmost topmost: bool = true, "新贴图保持在最上层";
+    Loupe loupe: bool = true, "放大镜";
+    ColorFormat color_format: ColorFormat = ColorFormat::Hex, "色码格式";
+    DetectWindows detect_windows: bool = true, "窗口自动检测";
+    Language language: Option<String> = None, "文字识别语言";
+}
+
+impl Key {
+    fn in_range(self, value: &Value, ctx: &Context<'_>) -> bool {
+        match self {
+            Self::Folder => value.as_str().is_some_and(valid_folder),
+            Self::Quality => value.as_u64().is_some_and(|n| (1..=100).contains(&n)),
+            Self::Language => value.is_null() || value.as_str().is_some_and(ctx.installed),
+            Self::Selection | Self::SaveMode | Self::Format | Self::ColorFormat => value.is_string(),
+            _ => true, // Checked by the field type. Hotkey registration belongs to the host.
+        }
+    }
+
+    pub fn check(self, value: &Value, ctx: &Context<'_>) -> Result<(), Error> {
+        self.apply(&mut Settings::defaults(ctx), value.clone(), ctx)
+    }
+}
+
+/// SC-EDGE-307. Syntax only, even for disconnected drives and shares.
+/// https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
+pub fn valid_folder(path: &str) -> bool {
+    let extended = path.strip_prefix(r"\\?\");
+    let unc = match extended {
+        Some(p) => p.get(..4).filter(|s| s.eq_ignore_ascii_case(r"UNC\")).map(|_| &p[4..]),
+        None => path.strip_prefix(r"\\"),
+    };
+    if let Some(share) = unc {
+        let mut parts = share.strip_suffix('\\').unwrap_or(share).split('\\');
+        return parts.next().is_some_and(valid_component)
+            && parts.next().is_some_and(valid_component)
+            && parts.all(valid_component);
+    }
+    let drive = extended.unwrap_or(path);
+    let [letter, b':', b'\\', ..] = drive.as_bytes() else {
+        return false;
+    };
+    let tail = &drive[3..];
+    letter.is_ascii_alphabetic()
+        && (tail.is_empty() || tail.strip_suffix('\\').unwrap_or(tail).split('\\').all(valid_component))
+}
+
+pub(crate) fn valid_component(s: &str) -> bool {
+    if s.is_empty() || s.ends_with([' ', '.']) || s.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c)) {
+        return false;
+    }
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Document,
+    Invalid(Key),
+}
+
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    v: u32,
+    #[serde(borrow)]
+    data: &'a RawValue,
+}
+
+/// Borrow the original token spans, including arbitrary future fields and invalid values.
+pub struct Document<'a> {
+    source: &'a str,
+    data: &'a str,
+    fields: BTreeMap<String, &'a RawValue>,
+}
+
+impl<'a> Document<'a> {
+    pub fn read(file: Option<&'a str>) -> Result<Self, Error> {
+        let source = file.unwrap_or(r#"{"v":1,"data":{}}"#);
+        let envelope: Envelope = serde_json::from_str(source).map_err(|_| Error::Document)?;
+        if envelope.v != 1 || !source.trim_start().starts_with('{') {
+            return Err(Error::Document);
+        }
+        let data = envelope.data.get();
+        let fields = serde_json::from_str(data).map_err(|_| Error::Document)?;
+        Ok(Self { source, data, fields })
+    }
+
+    pub fn effective(&self, ctx: &Context<'_>) -> (Settings, Vec<Key>) {
+        let mut snapshot = Settings::defaults(ctx);
+        let mut invalid = Vec::new();
+        for &key in Key::ALL {
+            if let Some(raw) = self.fields.get(key.name()) {
+                let result = serde_json::from_str(raw.get())
+                    .map_err(|_| Error::Invalid(key))
+                    .and_then(|value| key.apply(&mut snapshot, value, ctx));
+                if result.is_err() {
+                    invalid.push(key);
+                }
+            }
+        }
+        (snapshot, invalid)
+    }
+
+    pub fn reset(&self, key: Key, ctx: &Context<'_>) -> Result<String, Error> {
+        let defaults = serde_json::to_value(Settings::defaults(ctx)).map_err(|_| Error::Document)?;
+        self.edit(key, &defaults[key.name()], ctx)
+    }
+
+    pub fn edit(&self, key: Key, value: &Value, ctx: &Context<'_>) -> Result<String, Error> {
+        key.check(value, ctx)?;
+        let mut out = self.source.to_owned();
+        // Both RawValues are borrowed directly from source. Offsets are UTF-8 byte offsets.
+        let offset = |s: &str| s.as_ptr() as usize - self.source.as_ptr() as usize;
+        if let Some(old) = self.fields.get(key.name()) {
+            let start = offset(old.get());
+            out.replace_range(start..start + old.get().len(), &value.to_string());
+        } else {
+            let comma = if self.fields.is_empty() { "" } else { "," };
+            out.insert_str(
+                offset(self.data) + self.data.len() - 1,
+                &format!(r#"{comma}"{}":{value}"#, key.name()),
+            );
+        }
+        Ok(out)
+    }
+}
