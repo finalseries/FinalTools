@@ -37,7 +37,7 @@ path = "tests/desktop.rs"
 required-features = ["desktop-tests"]
 
 [workspace]
-members = ["crates/ft-actions-core", "crates/ft-actions-win", "crates/ft-clip-core", "crates/ft-clip-win", "crates/ft-common", "crates/ft-launcher-core", "crates/ft-launcher-win", "crates/ft-plugin-core", "crates/ft-plugin-guest", "crates/ft-plugin-host", "crates/ft-plugin-store", "crates/ft-prefs-core", "crates/ft-shot-core", "crates/ft-ui", "crates/ft-update-core", "crates/ft-update-win", "crates/ft-win-common", "examples/plugins/echo"]
+members = ["crates/ft-actions-core", "crates/ft-actions-win", "crates/ft-clip-core", "crates/ft-clip-win", "crates/ft-common", "crates/ft-launcher-core", "crates/ft-launcher-win", "crates/ft-plugin-core", "crates/ft-plugin-guest", "crates/ft-plugin-host", "crates/ft-plugin-store", "crates/ft-prefs-core", "crates/ft-screenshot", "crates/ft-shot-core", "crates/ft-ui", "crates/ft-update-core", "crates/ft-update-win", "crates/ft-win-common", "examples/plugins/echo"]
 resolver = "3"
 
 [workspace.package]

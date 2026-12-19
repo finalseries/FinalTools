@@ -36,12 +36,31 @@ const MEMORY_FLAGS: u16 = 0x1030;
 /// holder is the one the repository's policy allows.
 const PRODUCT_NAME: &str = "FinalTools";
 const COMPANY_NAME: &str = "The FinalTools contributors";
-const ORIGINAL_FILENAME: &str = "finaltools.exe";
+const BIN: &str = env!("CARGO_PKG_NAME");
 /// Language 0x0804 (zh-CN), code page 0x04B0 (Unicode): the `StringTable` key and the `Translation` value.
 const LANGUAGE: u16 = 0x0804;
 const CODE_PAGE: u16 = 0x04B0;
 
 fn main() {
+    if BIN == "ft-screenshot" {
+        println!("cargo:rerun-if-changed=../../Cargo.toml");
+        println!("cargo:rerun-if-changed=../../build.rs");
+        println!("cargo:rerun-if-changed=src/ft-screenshot.manifest");
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets the package directory");
+            let manifest = Path::new(&dir).join("src/ft-screenshot.manifest");
+            println!("cargo:rustc-link-arg-bin={BIN}=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-bin={BIN}=/MANIFESTINPUT:{}", manifest.display());
+            // Ship the host's product version even though this internal crate stays at 0.0.0.
+            let cargo = std::fs::read_to_string("../../Cargo.toml").expect("workspace manifest");
+            let version = cargo.lines().skip_while(|line| *line != "[package]").skip(1)
+                .take_while(|line| !line.starts_with('['))
+                .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+                .expect("FinalTools package version");
+            embed_version(version);
+        }
+        return;
+    }
     println!("cargo:rerun-if-changed=src/finaltools.manifest");
     println!("cargo:rerun-if-changed=assets/brand/app-icon.ico.b64");
     println!("cargo:rerun-if-changed=crates/ft-launcher-win/src/base64.rs");
@@ -60,11 +79,16 @@ fn main() {
         std::fs::write(&out, res).expect("OUT_DIR is writable");
         println!("cargo:rustc-link-arg-bin=finaltools={}", out.display());
         let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets the package version");
-        let parts = version_parts(&version).expect("Cargo.toml's version is MAJOR.MINOR.PATCH");
-        let out = Path::new(&out_dir).join("finaltools-version.res");
-        std::fs::write(&out, version_res(&version, parts)).expect("OUT_DIR is writable");
-        println!("cargo:rustc-link-arg-bin=finaltools={}", out.display());
+        embed_version(&version);
     }
+}
+
+fn embed_version(version: &str) {
+    let parts = version_parts(version).expect("Cargo.toml's version is MAJOR.MINOR.PATCH");
+    let out_dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
+    let out = Path::new(&out_dir).join(format!("{BIN}-version.res"));
+    std::fs::write(&out, version_res(version, parts)).expect("OUT_DIR is writable");
+    println!("cargo:rustc-link-arg-bin={BIN}={}", out.display());
 }
 
 /// `MAJOR.MINOR.PATCH` as the four numbers of a binary version, the fourth 0; no pre-release or build text.
@@ -138,9 +162,9 @@ fn version_res(version: &str, parts: [u16; 4]) -> Vec<u8> {
         // would be.
         string("CompanyName", COMPANY_NAME),
         string("FileVersion", version),
-        string("InternalName", "finaltools"),
+        string("InternalName", BIN),
         string("LegalCopyright", &format!("Copyright {COMPANY_NAME}")),
-        string("OriginalFilename", ORIGINAL_FILENAME),
+        string("OriginalFilename", &format!("{BIN}.exe")),
         string("ProductName", PRODUCT_NAME),
         string("ProductVersion", version),
     ];
