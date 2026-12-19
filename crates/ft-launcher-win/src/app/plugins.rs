@@ -166,6 +166,9 @@ struct Live {
     record_unsaved: bool,
     /// Every folder under `plugins/` named like an id, as last scanned.
     found: Vec<Found>,
+    /// The plug-ins turned off: `plugins/disabled.txt` ([`install::DISABLED`], the file the plug-in panel reads), as
+    /// last read.
+    disabled: Vec<String>,
     index: Option<(Index, u64)>,
     /// The last fetch failed; with an index in hand, the page shows that index under a 刷新失败 line.
     index_failed: Option<FetchFailure>,
@@ -187,6 +190,15 @@ thread_local! {
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// `plugins/disabled.txt` as it is on disk; one that cannot be read is logged and counts as empty (a change written
+/// later reads it again, and fails with it).
+fn read_disabled(plugins_dir: &Path) -> Vec<String> {
+    install::read_disabled(&StdFs, plugins_dir).unwrap_or_else(|e| {
+        log(&format!("plugins: {} not read ({e}); every plug-in shown on", install::DISABLED));
+        Vec::new()
+    })
 }
 
 fn nonce() -> String {
@@ -261,7 +273,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
     let plugins_dir = install::folder(data_dir);
     let record_file = data_dir.join(record::FILE);
     let mut record = read_record(&record_file);
-    let install::Started { cleaned, found, forgotten } = install::start(&StdFs, &plugins_dir, &mut record);
+    let install::Started { cleaned, found, forgotten, enabled_again } = install::start(&StdFs, &plugins_dir, &mut record);
     for id in &cleaned.restored {
         log(&format!("plugins: {id} was found set aside by a step that did not finish; put back"));
     }
@@ -277,6 +289,10 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
     for id in &forgotten {
         log(&format!("plugins: the settings of {id} forgotten: its folder is gone, or is another installation"));
     }
+    for id in &enabled_again {
+        log(&format!("plugins: {id} taken off {}: its folder is gone", install::DISABLED));
+    }
+    let disabled = read_disabled(&plugins_dir);
     for f in &found {
         if let Err(why) = &f.plugin {
             log(&format!("plugins: {} does not load: {why}", f.id));
@@ -298,6 +314,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         record,
         record_unsaved: false,
         found,
+        disabled,
         index: None,
         index_failed: None,
         job: None,
@@ -330,7 +347,10 @@ fn save_record() -> bool {
 }
 
 fn rescan() {
-    with_live(|l| l.found = install::scan(&StdFs, &l.plugins_dir));
+    with_live(|l| {
+        l.found = install::scan(&StdFs, &l.plugins_dir);
+        l.disabled = read_disabled(&l.plugins_dir);
+    });
 }
 
 /// What the threads brought back, applied; [`WM_PLUGINS`]'s body, and part of every mailbox drain.
@@ -634,7 +654,7 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     description: p.description.clone(),
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
-                    enabled: s.enabled,
+                    enabled: !l.disabled.contains(&f.id),
                     files: p.files,
                     net: p.net.clone(),
                     update: ft_plugin_store::catalog::update_for(p, index).cloned(),
@@ -677,12 +697,20 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::Install { id, version } => start_install(&id, version),
         PluginsAct::Remove(id) => remove(&id),
         PluginsAct::Enable(id, on) => {
-            with_live(|l| {
-                l.record.set_enabled(&id, on);
-                l.line.clear();
-            });
-            log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
-            save_record();
+            // `plugins/disabled.txt`, written whole; a write that fails leaves the plug-in as it was and says so.
+            let result = with_live(|l| l.found.iter().any(|f| f.id == id).then(|| install::set_disabled(&StdFs, &l.plugins_dir, &id, !on))).flatten();
+            match result {
+                Some(Ok(())) => {
+                    log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
+                    with_live(|l| l.line.clear());
+                }
+                Some(Err(e)) => {
+                    log(&format!("plugins: {} not written ({e}); {id} stays as it was", install::DISABLED));
+                    with_live(|l| l.line = text::NOT_SAVED.to_string());
+                }
+                None => {}
+            }
+            rescan();
         }
         PluginsAct::Keywords(id, keywords) => {
             // Keywords that are the manifest's own are no choice of the person's: they stay the default, and follow
@@ -949,6 +977,7 @@ mod tests {
             record: Record::default(),
             record_unsaved: false,
             found: Vec::new(),
+            disabled: Vec::new(),
             index: Some((index, 0)),
             index_failed: None,
             job: None,
@@ -1054,6 +1083,48 @@ mod tests {
 
         LIVE.with(|l| *l.borrow_mut() = None);
         drop(go_tx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 停用 and 启用 are `plugins/disabled.txt`, one id a line, the file the plug-in panel reads: written whole, read
+    /// back for the pages; a write that fails says so and changes nothing; 移除 takes the id off.
+    #[test]
+    fn enabling_and_disabling_write_the_list_the_panel_reads() {
+        let dir = std::env::temp_dir().join(format!("ft-plugins-disabled-{}", std::process::id()));
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
+        let plugins_dir = install::folder(&dir);
+        let list = plugins_dir.join(install::DISABLED);
+        let placed = with_live(|l| install::install_recorded(&StdFs, &l.plugins_dir, &mut l.record, &package::read(&package(&manifest())).unwrap(), "1")).unwrap();
+        assert!(placed.is_ok());
+        rescan();
+        let shown = || act(PluginsAct::Refresh).installed.iter().map(|p| (p.id.clone(), p.enabled)).collect::<Vec<_>>();
+        with_live(|l| l.record.store_allowed = false);
+        assert_eq!(shown(), [("echo".to_string(), true)]);
+        act(PluginsAct::Enable("echo".into(), false));
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "echo\n");
+        assert_eq!(shown(), [("echo".to_string(), false)]);
+        assert!(!plugins_dir.join("disabled.txt.tmp").exists());
+        assert!(!std::fs::read_to_string(dir.join(record::FILE)).unwrap_or_default().contains("enabled"), "plugins.json holds no enabled bit");
+        act(PluginsAct::Enable("echo".into(), true));
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "");
+        assert_eq!(shown(), [("echo".to_string(), true)]);
+        // An id that is not installed: nothing written.
+        act(PluginsAct::Enable("unit".into(), false));
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "");
+        // A write that fails (the temporary file's name taken by a folder): said, and nothing changes.
+        std::fs::create_dir_all(plugins_dir.join("disabled.txt.tmp")).unwrap();
+        assert_eq!(act(PluginsAct::Enable("echo".into(), false)).line, text::NOT_SAVED);
+        assert_eq!((std::fs::read_to_string(&list).unwrap(), shown()), (String::new(), vec![("echo".to_string(), true)]));
+        std::fs::remove_dir(plugins_dir.join("disabled.txt.tmp")).unwrap();
+        // 移除 takes it off the list.
+        act(PluginsAct::Enable("echo".into(), false));
+        std::fs::write(&list, "echo\r\nother\r\n").unwrap();
+        rescan();
+        act(PluginsAct::Remove("echo".into()));
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "other\n");
+        assert!(shown().is_empty());
+        LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

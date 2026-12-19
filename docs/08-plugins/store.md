@@ -103,26 +103,33 @@ retired once the step it guarded is committed) and `<id>-<nonce>.gone` (a commit
   to `.done`) before the start could take one for the plug-in.
 - (d) A backup is never deleted. Only `.new`, `.done` and `.gone` are; a rename the start cannot make (a file held)
   leaves the backup where it is for the next start.
-- (e) The settings follow the disk (below).
+- (e) The settings follow the disk (below): `plugins.json` holds settings for a plug-in exactly when it is there,
+  the ones it had while it is the same installation; `plugins/disabled.txt` lists it exactly when it is there as the
+  installation the person turned off.
 
 `install::install` over an `Fs` (the real disk is `StdFs`; the tests drive a disk in memory that refuses, or cuts
 the run at, one chosen operation): the `.new` folder is made and the files written, with the mark `.install`; an
 installed folder (an update) has its older backups retired and is renamed to `.old`; `.new` is renamed to
-`plugins/<id>` (the commit); then the backups are retired and the `.done` folders removed. A failure before the
+`plugins/<id>` (the commit); then the backups are retired and the `.done` folders removed. The mark is the plug-in's
+as it stands (its folder, or the backup that is the plug-in after `Lost`), or the install's own number for a new
+installation; a mark that is there and cannot be read refuses the update (`Failure::Mark`) rather than make it
+another installation. A failure before the
 commit undoes it: a write that fails removes the `.new` (what of it cannot be removed goes at the next start) and
 leaves the installed version; a set-aside that fails does the same; a placing that fails renames the backup back (and says `Lost` if even that fails: the
 backup is the plug-in then, and the next start puts it back).
 
 `remove` takes the plug-in (`plugins/<id>`, or its latest backup while nothing is under the name) out: other
 backups are retired, then the plug-in is renamed to `.gone` (the commit: a rename that fails, a file of the plug-in
-held open, changes nothing, keeps the settings and is said on the page); after it its settings go, and `.gone` is
+held open, changes nothing, keeps the settings and is said on the page); after it its settings go, its id leaves
+`disabled.txt`, and `.gone` is
 removed, or left for the next start if part of it cannot be removed now. Nothing is ever deleted in place under the
 plug-in's name.
 
 `install::start` at start: `clean_staging` puts the latest backup back where nothing is under its name (a rename
 that fails keeps it, and the id's settings, for the next start), retires the backups of an id that has a folder,
 and removes what is not a backup; then the settings of a plug-in that is gone are forgotten (not when the staging
-folder could not be read, nor for a backup still waiting). `scan` lists every folder named like an id with its
+folder could not be read, nor for a backup still waiting), and so are their ids in `disabled.txt`. `scan` lists
+every folder named like an id with its
 manifest checked (the id must be the folder's, the module must be there).
 
 A test drives every sequence of two steps from two starting states (nothing installed; 0.1.0 installed with settings
@@ -130,11 +137,12 @@ of its own): install, update, remove, then nothing or another install, update or
 second start. At every file operation and at the save of `plugins.json` it either refuses that one operation, cuts
 the run there (what is on disk stays, the process is gone, the next start runs), or refuses one and refuses or cuts
 a later one; the same for the first start. After every operation it checks (a) to (d) against what was committed,
-and after the second start the disk and the settings against (a) to (e): 16 sequences, 36,336 cases.
+and after the second start the disk, the settings and `disabled.txt` against (a) to (e): 16 sequences, 52,968
+cases. (It found that a mark read that failed made an update another installation; hence `Failure::Mark`.)
 
 `plugins.json` in the data folder (`record`, `{ "v": 1, "data": { "store_allowed": true, "plugins": { "<id>": {
-"enabled": true, "keywords": […]?, "install": "<mark>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's enabled bit
-and the keywords the person chose over the manifest's (checked as the manifest checks them: 1 to 8, each 1 to 32
+"keywords": […]?, "install": "<mark>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
+keywords the person chose over the manifest's (checked as the manifest checks them: 1 to 8, each 1 to 32
 characters without white space, distinct; the field splits on white space only, so a comma is part of a keyword).
 Keywords saved that are the manifest's own are stored as no choice at all, so they follow the manifest when an update
 changes it. Removing a plug-in removes its entry. Each entry names the installation it belongs to: the mark is the
@@ -143,6 +151,14 @@ over settings that name another installation (a removal whose write of `plugins.
 the defaults, and so does a start that finds the folder's mark is not the settings' own: a plug-in installed again
 never takes the settings of the one removed. The input window's use of the
 keywords is PR 2's; this file is where it reads them.
+
+`plugins/disabled.txt` (`install::DISABLED`): the plug-ins the person turned off with 停用, one id per line, the
+file the plug-in panel (#61) reads to skip them; nothing else holds the enabled bit. It is read line by line (white
+space around an id, blank lines, a repeat and a line that is not an id are passed over) and written whole: the ids,
+each with a line feed, into `disabled.txt.tmp`, then renamed over the list in one step (`Fs::replace`), so a failure
+leaves the list as it was and the page says 设置未保存。. A removal takes the id off after its commit; a new
+installation (no folder and no backup of the id) takes a leftover id off before anything is placed, and installs
+nothing if it cannot (`Failure::List`); a start takes off the ids whose folder is gone. An update keeps the id.
 
 ## 5. When it connects
 
@@ -183,7 +199,7 @@ before the switch moves.
 
 ## 7. Tests
 
-- `ft-plugin-store` (51): the zip reader's every refusal (device names, local headers that differ from the
+- `ft-plugin-store` (53): the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
   do not line up); the index's addresses, the asset rule, a good index back to its file, each entry rule and the
@@ -192,7 +208,9 @@ before the switch moves.
   that does not load among them); the texts; the installer's first install, update, a device name or a bad name
   refused before anything is written, each failing step's rollback, removal (a refused rename touching nothing, a
   refused delete finished at the next start), a backup put back at start (after a cut between the renames, after
-  `Lost`), a put-back that fails keeping the only copy, a removal after an update whose backup stayed not coming
+  `Lost`), a put-back that fails keeping the only copy, `disabled.txt` (one id a line, read as a hand writes it,
+  written whole, a refused write or rename leaving it as it was; an update keeping the id, a removal taking it off,
+  a leftover taken off by the next new installation or refusing it, a start taking off the ids that are gone), a removal after an update whose backup stayed not coming
   back, the settings forgotten only for a plug-in that is gone and kept apart by the mark, the scan, the real disk
   once in a temporary folder, and the sequences above
   (`every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invariants`); the redirect hosts; the
@@ -205,7 +223,8 @@ before the switch moves.
   byte changed, a bad or missing signature file, 404, a signed index whose shape is off, the network down, a status,
   an oversize body) and the package only whole, hashed and matching, both over an in-memory server; a stop while the
   index comes sends no request for the signature; a failed refresh keeps the list with its failure; the redirect
-  rule of a normal and a test build; the switch turned off while a package comes from a loopback server (no request
+  rule of a normal and a test build; 停用 and 启用 writing `disabled.txt` (a write that fails said, 移除 taking the id
+  off); the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
   list does not have saying so; the two pages:
   opening 商店 fetches once, search, the details and 安装, the marks, why the page does not connect and that it offers

@@ -227,7 +227,7 @@ fn read_record(setup: &Setup) -> Option<record::Record> {
 
 /// The store through the pages: nothing fetched at start; 商店 opened fetches the index and its signature once and
 /// lists the shell plug-in; its row shows the permissions and the sandbox note; 安装 fetches the package and puts
-/// it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 move the bit in `plugins.json`; 检查插件更新 finds 0.2.0,
+/// it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查插件更新 finds 0.2.0,
 /// which asks for more: its permissions, what it adds, the source and the sandbox note are shown, 更新 asks again
 /// and fetches nothing until 确认更新; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
 /// the folder and the entry; a folder that does not load (found by the rescan after the removal) stands apart with
@@ -280,10 +280,11 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(headed(&m, "空壳插件") && says(&m, "版本 0.1.0"), "{m:?}");
     click(&l, ids::ENABLE);
     wait_store(&l, &setup, "disabled", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "off"));
-    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| !r.enabled("shell"))), "plugins.json says disabled");
+    let disabled = install::folder(&setup.data).join(install::DISABLED);
+    assert!(wait_until(WAIT, || std::fs::read_to_string(&disabled).is_ok_and(|t| t == "shell\n")), "plugins/disabled.txt lists it");
     click(&l, ids::ENABLE);
     wait_store(&l, &setup, "enabled again", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "on"));
-    assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.enabled("shell"))), "plugins.json says enabled");
+    assert!(wait_until(WAIT, || std::fs::read_to_string(&disabled).is_ok_and(|t| t.is_empty())), "plugins/disabled.txt no longer lists it");
 
     // 检查插件更新: 0.2.0 is listed, with a write permission and a host the installed version does not have.
     let newer = newer_manifest();

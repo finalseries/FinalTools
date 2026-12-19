@@ -13,6 +13,11 @@
 //! over by every update. The plug-in's settings in `plugins.json` name the mark they belong to, so settings left by
 //! a removal whose write of `plugins.json` never happened are not taken for those of a later installation.
 //!
+//! The plug-ins the person turned off are listed in `plugins/disabled.txt` ([`DISABLED`]), one id per line, the file
+//! the plug-in panel reads to skip them; it is written whole through a temporary file. A committed removal takes the
+//! id off the list, a new installation (no folder and no backup of the id) takes a leftover id off before it is
+//! placed, and a start takes off the ids whose folder is gone.
+//!
 //! What holds after every single file operation, and so after a failure or a crash anywhere (the tests try them all):
 //!
 //! 1. The id's committed version (the last update or install whose files were renamed into place, or none after a
@@ -27,7 +32,7 @@
 //! will not go; a start puts the latest backup back where `plugins/<id>` is absent, retires the rest, and removes
 //! everything that is not a backup. A plug-in's settings in `plugins.json` follow the same commits
 //! ([`install_recorded`], [`remove_recorded`]), and a start forgets the settings of an id that has neither a folder
-//! nor a backup waiting, or whose mark is not the folder's ([`start`]).
+//! nor a backup waiting, or whose mark is not the folder's ([`start`]); the list of plug-ins turned off follows them.
 //!
 //! Every file operation goes through [`Fs`], so the steps are tested without a disk ([`tests`]), and the app passes
 //! [`StdFs`].
@@ -62,9 +67,18 @@ pub const MARK: &str = ".install";
 
 /// The mark of the plug-in folder `dir`, if it holds a readable one.
 fn mark_of(fs: &dyn Fs, dir: &Path) -> Option<String> {
-    let bytes = fs.read(&dir.join(MARK)).ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    (!text.is_empty() && text.len() <= 40 && text.bytes().all(|b| b.is_ascii_digit())).then_some(text)
+    read_mark(fs, dir).ok().flatten()
+}
+
+/// The mark of the plug-in folder `dir`: `None` when it has none (a folder from before the mark) or one that is not a
+/// mark; an error when the file is there and could not be read.
+fn read_mark(fs: &dyn Fs, dir: &Path) -> io::Result<Option<String>> {
+    let file = dir.join(MARK);
+    if !fs.exists(&file) {
+        return Ok(None);
+    }
+    let text = String::from_utf8(fs.read(&file)?).unwrap_or_default();
+    Ok((!text.is_empty() && text.len() <= 40 && text.bytes().all(|b| b.is_ascii_digit())).then_some(text))
 }
 
 /// The file operations the installer makes.
@@ -72,7 +86,10 @@ pub trait Fs {
     fn exists(&self, p: &Path) -> bool;
     fn create_dir_all(&self, p: &Path) -> io::Result<()>;
     fn write(&self, p: &Path, data: &[u8]) -> io::Result<()>;
+    /// A folder renamed; `to` must not be there.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// A file renamed over the file `to` in one step, replacing it if it is there.
+    fn replace(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove_dir_all(&self, p: &Path) -> io::Result<()>;
     fn read(&self, p: &Path) -> io::Result<Vec<u8>>;
     /// The names of the folders directly under `p`; an absent `p` has none.
@@ -93,6 +110,10 @@ impl Fs for StdFs {
         std::fs::write(p, data)
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+    fn replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        // `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` on Windows: the file under `to` is replaced in one step.
         std::fs::rename(from, to)
     }
     fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
@@ -172,6 +193,10 @@ pub enum Failure {
     Lost(String),
     /// Taking out: the folder (or a stale backup of it) could not be renamed away; the plug-in is as it was.
     Remove(String),
+    /// The installed version's mark is there and could not be read; nothing was written.
+    Mark(String),
+    /// A new installation: a leftover id could not be taken off the list of plug-ins turned off; nothing was placed.
+    List(String),
 }
 
 impl fmt::Display for Failure {
@@ -184,6 +209,8 @@ impl fmt::Display for Failure {
             Failure::Place(e) => write!(f, "the new files could not be put in place ({e}); the installed version is unchanged"),
             Failure::Lost(e) => write!(f, "the new files could not be put in place and the installed version could not be put back ({e}); it is put back at the next start"),
             Failure::Remove(e) => write!(f, "the folder could not be removed ({e})"),
+            Failure::Mark(e) => write!(f, "the installed version's mark could not be read ({e})"),
+            Failure::List(e) => write!(f, "the list of plug-ins turned off could not be written ({e})"),
         }
     }
 }
@@ -195,6 +222,62 @@ fn staged_of(fs: &dyn Fs, root: &Path, id: &str, kind: Kind) -> io::Result<Vec<S
     let mut found: Vec<(u128, String)> = fs.dir_names(root)?.into_iter().filter_map(|n| staged(&n).filter(|(i, _, k)| *i == id && *k == kind).map(|(_, nonce, _)| (nonce, n.clone()))).collect();
     found.sort_by_key(|a| std::cmp::Reverse(a.0));
     Ok(found.into_iter().map(|(_, n)| n).collect())
+}
+
+/// The plug-in `id` as it stands: `target`, or, without it, its latest backup under `root`; `None` when neither is
+/// there, so an install of it is a new installation.
+fn current_of(fs: &dyn Fs, root: &Path, target: &Path, id: &str) -> Option<PathBuf> {
+    if fs.exists(target) {
+        return Some(target.to_path_buf());
+    }
+    staged_of(fs, root, id, Kind::Backup).ok()?.first().map(|b| root.join(b))
+}
+
+/// The list of the plug-ins the person turned off, under the plug-ins folder: one id per line, the file the plug-in
+/// panel reads to skip them. Written whole: a temporary file, then renamed over it ([`Fs::replace`]).
+pub const DISABLED: &str = "disabled.txt";
+const DISABLED_TEMP: &str = "disabled.txt.tmp";
+
+/// The ids in the list of plug-ins turned off, in its order, each once; lines that are not an id are passed over
+/// (white space around one is not part of it). No file is an empty list.
+pub fn read_disabled(fs: &dyn Fs, plugins: &Path) -> io::Result<Vec<String>> {
+    let file = plugins.join(DISABLED);
+    if !fs.exists(&file) {
+        return Ok(Vec::new());
+    }
+    let bytes = fs.read(&file)?;
+    let mut ids: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&bytes).lines().map(str::trim) {
+        if is_id(line) && !ids.iter().any(|i| i == line) {
+            ids.push(line.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+/// The list written whole, one id and a line feed each: the temporary file, then renamed over the list. A failure
+/// leaves the list as it was.
+fn write_disabled(fs: &dyn Fs, plugins: &Path, ids: &[String]) -> io::Result<()> {
+    fs.create_dir_all(plugins)?;
+    let temp = plugins.join(DISABLED_TEMP);
+    let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    fs.write(&temp, text.as_bytes())?;
+    fs.replace(&temp, &plugins.join(DISABLED))
+}
+
+/// `id` put on the list of plug-ins turned off (`off`) or taken off it; the list as it is on disk is read first, and
+/// written only when it changes.
+pub fn set_disabled(fs: &dyn Fs, plugins: &Path, id: &str, off: bool) -> io::Result<()> {
+    let mut ids = read_disabled(fs, plugins)?;
+    if ids.iter().any(|i| i == id) == off {
+        return Ok(());
+    }
+    if off {
+        ids.push(id.to_string());
+    } else {
+        ids.retain(|i| i != id);
+    }
+    write_disabled(fs, plugins, &ids)
 }
 
 /// A stale backup retired: renamed to its `.done` name (a leftover `.done` of that name removed first).
@@ -227,8 +310,8 @@ fn sweep_done(fs: &dyn Fs, root: &Path, id: &str) {
 /// name are checked before anything is written: an id by [`is_id`], a file by [`zip::is_plain_name`], and neither may
 /// be a name Windows keeps for a device ([`is_device_name`]), whatever the package was read with.
 ///
-/// The steps: the files into `<id>-<nonce>.new`, with the mark (the installed version's, or `nonce` for a first
-/// install); with a version installed, its stale backups retired and the version renamed to `<id>-<nonce>.old`; the
+/// The steps: the files into `<id>-<nonce>.new`, with the mark (the plug-in's as it stands, in its folder or in the
+/// backup that is the plug-in, or `nonce` for a new installation); with a version installed, its stale backups retired and the version renamed to `<id>-<nonce>.old`; the
 /// new folder renamed to `plugins/<id>`, the commit; then every backup of the id is stale and is retired and removed
 /// where it can be.
 pub fn install(fs: &dyn Fs, plugins: &Path, package: &Package, nonce: &str) -> Result<Placed, Failure> {
@@ -241,13 +324,19 @@ pub fn install(fs: &dyn Fs, plugins: &Path, package: &Package, nonce: &str) -> R
     }
     let root = plugins.join(STAGING);
     fs.create_dir_all(&root).map_err(|e| Failure::Folder(e.to_string()))?;
+    let target = plugin_dir(plugins, id);
+    // The plug-in as it stands (its folder, or the backup that is the plug-in after a `Lost`) keeps its installation;
+    // a mark that is there and cannot be read refuses the update rather than make it another installation.
+    let mark = match current_of(fs, &root, &target, id) {
+        Some(dir) => read_mark(fs, &dir).map_err(|e| Failure::Mark(e.to_string()))?,
+        None => None,
+    }
+    .unwrap_or_else(|| nonce.to_string());
     let new = root.join(staged_name(id, nonce, Kind::New));
     if fs.exists(&new) {
         fs.remove_dir_all(&new).map_err(|e| Failure::Folder(e.to_string()))?;
     }
     fs.create_dir_all(&new).map_err(|e| Failure::Folder(e.to_string()))?;
-    let target = plugin_dir(plugins, id);
-    let mark = if fs.exists(&target) { mark_of(fs, &target) } else { None }.unwrap_or_else(|| nonce.to_string());
     let files = package.files.iter().map(|f| (f.name.as_str(), f.data.as_slice())).chain([(MARK, mark.as_bytes())]);
     for (name, data) in files {
         if let Err(e) = fs.write(&new.join(name), data) {
@@ -327,8 +416,15 @@ pub fn remove(fs: &dyn Fs, plugins: &Path, id: &str, nonce: &str) -> Result<Remo
 }
 
 /// [`install`], and on success the plug-in given its settings in `record`: kept as they were for an update (the same
-/// mark, or settings that name none yet), the defaults for another installation. The app writes `record` after.
+/// mark, or settings that name none yet), the defaults for another installation. The app writes `record` after. A
+/// new installation (neither a folder nor a backup of the id) starts turned on: an id left on the list of plug-ins
+/// turned off (a removal whose write of the list failed) is taken off before anything is placed, and if that write
+/// fails too nothing is ([`Failure::List`]).
 pub fn install_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, package: &Package, nonce: &str) -> Result<Placed, Failure> {
+    let id = &package.plugin.id;
+    if is_id(id) && current_of(fs, &plugins.join(STAGING), &plugin_dir(plugins, id), id).is_none() {
+        set_disabled(fs, plugins, id, false).map_err(|e| Failure::List(e.to_string()))?;
+    }
     let placed = install(fs, plugins, package, nonce)?;
     let settings = record.plugins.entry(package.plugin.id.clone()).or_default();
     if settings.install.as_ref().is_some_and(|m| *m != placed.mark) {
@@ -338,11 +434,12 @@ pub fn install_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, packag
     Ok(placed)
 }
 
-/// [`remove`], and on success the plug-in's settings forgotten in `record`. The app writes `record` after; a start
-/// forgets them too if that write never happened ([`start`]).
+/// [`remove`], and on success the plug-in's settings forgotten in `record` and its id taken off the list of plug-ins
+/// turned off. The app writes `record` after; a start forgets them too if either write never happened ([`start`]).
 pub fn remove_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str, nonce: &str) -> Result<Removed, Failure> {
     let removed = remove(fs, plugins, id, nonce)?;
     record.forget(id);
+    let _ = set_disabled(fs, plugins, id, false);
     Ok(removed)
 }
 
@@ -415,12 +512,15 @@ pub struct Started {
     /// installation: forgotten in the record (a removal whose write of `plugins.json` never happened). The app writes
     /// the record when this is not empty.
     pub forgotten: Vec<String>,
+    /// Ids taken off the list of plug-ins turned off because their folder is gone (and no backup waits).
+    pub enabled_again: Vec<String>,
 }
 
 /// A start: staging settled ([`clean_staging`]), the plug-ins listed ([`scan`]), and forgotten in `record` the
 /// settings of ids that are neither installed nor waiting as a backup, and those that name another installation than
 /// the folder's mark. When the plug-ins folder or the staging folder cannot be listed, nothing is forgotten for want
-/// of a folder: a plug-in may be waiting there; a folder whose mark cannot be read keeps its settings.
+/// of a folder: a plug-in may be waiting there; a folder whose mark cannot be read keeps its settings. The list of
+/// plug-ins turned off loses the same ids that are gone (one that fails to be written is tried again next time).
 pub fn start(fs: &dyn Fs, plugins: &Path, record: &mut Record) -> Started {
     let cleaned = clean_staging(fs, plugins);
     let Ok(names) = fs.dir_names(plugins) else { return Started { cleaned, ..Started::default() } };
@@ -433,7 +533,16 @@ pub fn start(fs: &dyn Fs, plugins: &Path, record: &mut Record) -> Started {
     for id in &forgotten {
         record.forget(id);
     }
-    Started { cleaned, found, forgotten }
+    let mut enabled_again = Vec::new();
+    if !cleaned.unlisted {
+        if let Ok(ids) = read_disabled(fs, plugins) {
+            let (keep, gone): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| found.iter().any(|f| &f.id == id) || cleaned.pending.contains(id));
+            if !gone.is_empty() && write_disabled(fs, plugins, &keep).is_ok() {
+                enabled_again = gone;
+            }
+        }
+    }
+    Started { cleaned, found, forgotten, enabled_again }
 }
 
 /// One folder under `plugins/` named like an id.

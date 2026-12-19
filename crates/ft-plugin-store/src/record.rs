@@ -1,5 +1,6 @@
 //! `plugins.json` in the data folder: the store switch (允许连接插件商店, on by default) and each installed plug-in's
-//! settings (enabled, the keywords the person chose over the manifest's). Its own file, outside `preferences.json`
+//! settings (the keywords the person chose over the manifest's; whether it is turned off is the plug-ins folder's
+//! `disabled.txt`, [`crate::install::DISABLED`]). Its own file, outside `preferences.json`
 //! and outside the backup, in the same outer shape as the other settings files (`{ "v": 1, "data": { ... } }`), as
 //! `update.json` is. A file that cannot be read gives the defaults; the app logs it. Taking a plug-in out removes
 //! its settings with its folder.
@@ -12,10 +13,8 @@ use serde::{Deserialize, Serialize};
 pub const FILE: &str = "plugins.json";
 pub const FORMAT: u32 = 1;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
-    #[serde(default = "yes")]
-    pub enabled: bool,
     /// The keywords the person chose on the installed page; `None` means the manifest's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keywords: Option<Vec<String>>,
@@ -28,12 +27,6 @@ pub struct Settings {
 
 fn yes() -> bool {
     true
-}
-
-impl Default for Settings {
-    fn default() -> Settings {
-        Settings { enabled: true, keywords: None, install: None }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,14 +46,6 @@ impl Default for Record {
 impl Record {
     pub fn settings(&self, id: &str) -> Settings {
         self.plugins.get(id).cloned().unwrap_or_default()
-    }
-
-    pub fn enabled(&self, id: &str) -> bool {
-        self.settings(id).enabled
-    }
-
-    pub fn set_enabled(&mut self, id: &str, on: bool) {
-        self.plugins.entry(id.to_string()).or_default().enabled = on;
     }
 
     /// The person's keywords for `id`, checked; `None` puts the manifest's back.
@@ -139,7 +124,6 @@ mod tests {
     fn the_defaults_are_the_switch_on_and_no_plug_ins() {
         let r = Record::default();
         assert!(r.store_allowed && r.plugins.is_empty());
-        assert!(r.enabled("echo"), "a plug-in with no record is enabled");
         assert_eq!(r.settings("echo"), Settings::default());
         assert_eq!(decode(r#"{"v":1,"data":{}}"#), Ok(Record::default()));
         assert_eq!(decode(r#"{"v":1,"data":{"plugins":{"echo":{}}}}"#).unwrap().settings("echo"), Settings::default());
@@ -148,9 +132,8 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_a_bad_one_says_why() {
         let mut r = Record { store_allowed: false, ..Record::default() };
-        r.set_enabled("echo", false);
         r.set_keywords("echo", Some(vec!["e".into(), "回声".into()])).unwrap();
-        r.set_enabled("unit", true);
+        r.plugins.insert("unit".into(), Settings { install: Some("7".into()), ..Settings::default() });
         let text = encode(&r);
         assert!(text.starts_with("{\n  \"v\": 1,"), "{text}");
         assert_eq!(decode(&text), Ok(r.clone()));
