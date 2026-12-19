@@ -28,23 +28,85 @@ fn overlay() -> State {
 }
 
 #[test]
-fn heartbeat_starts_at_spawn_and_only_pong_extends_it() {
+fn startup_allows_slow_ready_and_ignores_early_pong() {
     let mut m = Monitor::new(true);
     m.handle(0, Started);
+    assert!(m.handle(250, Tick).is_empty());
+    assert!(m.handle(1000, msg(FromHelper::Pong {})).is_empty());
+    assert!(m.handle(4999, Tick).is_empty());
+    assert!(!m.needs_confirmation(4999));
+    assert_eq!(m.handle(4999, msg(FromHelper::Ready {})), [Effect::Ready]);
+    assert!(m.handle(5248, Tick).is_empty());
+    assert_eq!(m.handle(5249, Tick), [Send(ToHelper::Ping {})]);
+    assert_eq!(m.crashes(), 0);
+}
+
+#[test]
+fn missed_startup_deadlines_trip_the_breaker_even_if_the_host_ticks_late() {
+    let mut m = Monitor::new(true);
+    for (attempt, start) in [0, 6000, 12000].into_iter().enumerate() {
+        m.handle(start, Started);
+        assert!(m.handle(start + 4999, msg(FromHelper::Pong {})).is_empty());
+        assert!(m.handle(start + 4999, Tick).is_empty());
+        let deadline = start + if attempt == 2 { 11000 } else { 5000 };
+        assert_eq!(m.handle(deadline, Tick), [Kill]);
+        assert!(m.handle(deadline, msg(FromHelper::Ready {})).is_empty());
+        assert_eq!(usize::from(m.crashes()), attempt + 1);
+        let mut expected = vec![Notify(N::StartupFailed)];
+        if attempt == 2 {
+            expected.push(Notify(N::Paused));
+        }
+        assert_eq!(m.handle(deadline + 1, Exited), expected);
+    }
+    assert_eq!(m.status(), Status::Paused);
+    assert_eq!(N::StartupFailed.text(), "截图插件启动失败");
+}
+
+#[test]
+fn only_the_oldest_unanswered_ping_starts_the_timeout() {
+    let mut m = live();
     assert!(m.handle(249, Tick).is_empty());
     assert_eq!(m.handle(250, Tick), [Send(ToHelper::Ping {})]);
-    assert_eq!(m.handle(999, Tick), [Send(ToHelper::Ping {})]);
-    assert_eq!(m.handle(1000, Tick), [Kill]);
-    assert_eq!(m.handle(1001, Exited), [Notify(N::Crashed)]);
+    for now in [500, 750, 1000] {
+        assert_eq!(m.handle(now, Tick), [Send(ToHelper::Ping {})]);
+    }
+    assert!(m.handle(1249, Tick).is_empty());
+    assert_eq!(m.handle(1250, Tick), [Kill]);
+    assert!(m.handle(1250, msg(FromHelper::Crashing {})).is_empty());
+    assert_eq!(m.handle(1251, Exited), [Notify(N::Crashed)]);
     assert_eq!(m.crashes(), 1);
-    start(&mut m, 1100);
-    m.handle(1800, msg(FromHelper::Pong {}));
-    assert_eq!(m.handle(2799, Tick), [Send(ToHelper::Ping {})]);
-    assert_eq!(m.handle(2800, msg(FromHelper::Pong {})), [Kill]);
-    assert_eq!(m.crashes(), 2);
-    assert!(m.handle(2800, msg(FromHelper::Crashing {})).is_empty());
-    m.handle(2800, Exited);
-    assert_eq!(m.crashes(), 2);
+}
+
+#[test]
+fn responsive_helper_survives_random_host_delays_before_and_after_every_ping() {
+    let mut seed = 371_u64;
+    let mut delay = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        if seed & 4 == 0 {
+            seed % 500
+        } else {
+            seed >> 32
+        }
+    };
+    let mut m = live();
+    let mut now = 0;
+    let mut last_ping = 0;
+    for _ in 0..10_000 {
+        now += delay();
+        assert!(!m.needs_confirmation(now));
+        let out = m.handle(now, Tick);
+        if now - last_ping >= POLL {
+            assert_eq!(out, [Send(ToHelper::Ping {})]);
+            last_ping = now;
+            // The reply is already in the pipe when the host resumes.
+            now += delay();
+            assert!(m.handle(now, msg(FromHelper::Pong {})).is_empty());
+        } else {
+            assert!(out.is_empty());
+        }
+        assert_eq!(m.crashes(), 0);
+        assert_eq!(m.status(), Status::Enabled);
+    }
 }
 
 #[test]
@@ -75,11 +137,63 @@ fn timeout_notifies_once_without_releasing_the_process_slot() {
     assert_eq!(m.handle(1, EndPlugin), [Kill]);
     assert!(m.handle(1500, Tick).is_empty());
     assert_eq!(m.handle(1501, Tick), [Notify(N::ExitTimeout)]);
-    for e in [Tick, Started, Invoke, EndPlugin, msg(FromHelper::Pong {})] {
+    for e in [Tick, Started, EndPlugin, msg(FromHelper::Pong {})] {
         assert!(m.handle(2000, e).is_empty());
     }
     assert_eq!(m.handle(2001, Exited), [Notify(N::Ended)]);
     assert_eq!(m.handle(2002, Invoke), [StartHelper]);
+}
+
+#[test]
+fn invocations_during_idle_exit_or_crash_restart_exactly_once_after_exit() {
+    for crashing in [false, true] {
+        let mut m = live();
+        if crashing {
+            assert_eq!(m.handle(1, msg(FromHelper::Crashing {})), [Kill]);
+        } else {
+            assert!(m.handle(1, msg(FromHelper::IdleExit {})).is_empty());
+        }
+        assert_eq!(m.handle(2, Invoke), [Effect::DeferAction]);
+        for now in 3..12 {
+            assert!(m.handle(now, Invoke).is_empty());
+        }
+        if crashing {
+            assert_eq!(m.handle(1501, Tick), [Notify(N::ExitTimeout)]);
+            assert_eq!(m.handle(1502, Exited), [Notify(N::Crashed), StartHelper]);
+        } else {
+            assert_eq!(m.handle(12, Exited), [StartHelper]);
+        }
+        assert!(m.handle(1503, Exited).is_empty());
+        start(&mut m, 1504);
+        assert_eq!(m.handle(1505, EndPlugin), [Kill]);
+        assert_eq!(m.handle(1506, Exited), [Notify(N::Ended)]);
+    }
+}
+
+#[test]
+fn killing_never_prompts_and_exit_or_disable_cancels_a_deferred_action() {
+    for source in [EventSource::Disable, EventSource::HostExit] {
+        for hung in [false, true] {
+            let mut m = live();
+            m.handle(1, msg(FromHelper::State(overlay())));
+            let event = if hung {
+                OverlayHung { window: 7, hung: true }
+            } else {
+                msg(FromHelper::Crashing {})
+            };
+            assert_eq!(m.handle(2, event), [Kill]);
+            assert!(!m.needs_confirmation(2));
+            assert_eq!(m.handle(3, Invoke), [Effect::DeferAction]);
+            assert_eq!(m.handle(1502, Tick), [Notify(N::ExitTimeout)]);
+            assert!(!m.needs_confirmation(1502));
+            assert!(m.handle(1503, Request(source)).is_empty());
+            assert!(!m.status().actions_and_hotkeys());
+            assert_eq!(
+                m.handle(1504, Exited),
+                [Notify(if hung { N::Hung } else { N::Crashed })]
+            );
+        }
+    }
 }
 
 #[test]
@@ -118,17 +232,18 @@ fn unrequested_exits_crashes_and_timeouts_trip_the_same_breaker() {
     m.handle(21_001, Exited);
     assert_eq!(m.crashes(), 2);
     start(&mut m, 22_000);
-    assert_eq!(m.handle(23_000, Tick), [Kill]);
-    assert_eq!(m.handle(23_001, Exited), [Notify(N::Crashed), Notify(N::Paused)]);
+    assert_eq!(m.handle(22_250, Tick), [Send(ToHelper::Ping {})]);
+    assert_eq!(m.handle(23_250, Tick), [Kill]);
+    assert_eq!(m.handle(23_251, Exited), [Notify(N::Crashed), Notify(N::Paused)]);
     assert_eq!(m.status(), Status::Paused);
     assert!(m.status().actions_and_hotkeys());
-    assert_eq!(m.handle(23_002, Invoke), [Notify(N::Paused)]);
-    assert!(m.handle(23_003, Started).is_empty());
+    assert_eq!(m.handle(23_252, Invoke), [Notify(N::Paused)]);
+    assert!(m.handle(23_253, Started).is_empty());
     let restarted = Monitor::new(true);
     assert_eq!((restarted.status(), restarted.crashes()), (Status::Enabled, 0));
-    m.handle(23_004, Enable);
+    m.handle(23_254, Enable);
     assert_eq!(m.crashes(), 0);
-    assert_eq!(m.handle(23_005, Invoke), [StartHelper]);
+    assert_eq!(m.handle(23_255, Invoke), [StartHelper]);
 }
 
 #[test]
@@ -317,17 +432,19 @@ fn arbitrary_sequences_preserve_lifecycle_invariants() {
 fn lost_heartbeat_before_next_poll_also_requires_confirmation() {
     let mut m = live();
     let source = EventSource::Disable;
-    assert!(!m.needs_confirmation(999));
+    assert_eq!(m.handle(250, Tick), [Send(ToHelper::Ping {})]);
+    assert!(!m.needs_confirmation(1249));
     assert_eq!(
-        m.handle(1000, Request(source)),
+        m.handle(1250, Request(source)),
         [Confirm {
             source,
             hung: true,
             default: Choice::Cancel
         }]
     );
-    assert_eq!(m.handle(1000, Tick), [Kill]);
-    assert_eq!(m.handle(1001, Exited), [Notify(N::Crashed)]);
+    assert_eq!(m.handle(1250, Tick), [Kill]);
+    assert!(!m.needs_confirmation(1250));
+    assert_eq!(m.handle(1251, Exited), [Notify(N::Crashed)]);
 }
 
 #[test]

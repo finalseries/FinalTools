@@ -85,6 +85,10 @@ fn ranges_and_language_availability() {
 fn syntax_only_for_local_network_and_extended_paths() {
     for path in [
         r"C:\",
+        "D:/pictures/2026/",
+        r"D:\pictures/2026",
+        "//server/share/folder",
+        r"\\server/share\folder/",
         r"z:\脱机\图片\",
         r"\\server\share",
         r"\\?\X:\路径",
@@ -101,6 +105,12 @@ fn syntax_only_for_local_network_and_extended_paths() {
         r"\\",
         r"\\server",
         r"\\?\foo",
+        r"\\?\C:/folder",
+        r"\\?\C:\a/b",
+        r"\\?\UNC\server\share/dir",
+        "//?/C:/folder",
+        "C:/a/../dir",
+        "//server/share/NUL.txt",
         r"C:\.",
         r"C:\..\x",
         r"Z:\abc.\x",
@@ -119,7 +129,7 @@ fn syntax_only_for_local_network_and_extended_paths() {
     ] {
         assert!(!valid_folder(path), "{path}");
     }
-    for c in "<>:\"/|?*\0\r\n".chars() {
+    for c in "<>:\"|?*\0\r\n".chars() {
         assert!(!valid_folder(&format!(r"D:\a{c}b")));
     }
 }

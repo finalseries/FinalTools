@@ -6,6 +6,7 @@ use crate::{
 };
 
 pub const POLL: u64 = 250;
+pub const STARTUP_TIMEOUT: u64 = 5_000;
 pub const HEARTBEAT_TIMEOUT: u64 = 1_000;
 pub const QUIT_GRACE: u64 = 1_000;
 pub const EXIT_WAIT: u64 = 1_500;
@@ -95,6 +96,9 @@ pub enum Effect {
     Notify(HostNotice),
     /// Launch on demand and retain the triggering action until Ready.
     StartHelper,
+    /// Retain this invocation for StartHelper after Exited. Discard it if
+    /// the plugin is disabled or the host exits before the restart.
+    DeferAction,
     Ready,
     Allow,
     Confirm {
@@ -109,6 +113,7 @@ enum Stop {
     Normal,
     Forced,
     Crash,
+    StartupFailed,
     Hung,
     Ended,
     Protocol,
@@ -120,6 +125,7 @@ impl Stop {
         Some(match self {
             Self::Normal | Self::Forced => return None,
             Self::Crash => HostNotice::Crashed,
+            Self::StartupFailed => HostNotice::StartupFailed,
             Self::Hung => HostNotice::Hung,
             Self::Ended => HostNotice::Ended,
             Self::Protocol => HostNotice::ProtocolError,
@@ -132,11 +138,18 @@ impl Stop {
 struct Live {
     started: u64,
     ready: bool,
-    pong: u64,
-    ping: u64,
+    last_ping: u64,
+    unanswered_since: Option<u64>,
     poll: u64,
     state: State,
     hung: bool,
+}
+
+impl Live {
+    fn heartbeat_expired(&self, now: u64) -> bool {
+        self.unanswered_since
+            .is_some_and(|sent| now.saturating_sub(sent) >= HEARTBEAT_TIMEOUT)
+    }
 }
 
 #[derive(Debug)]
@@ -156,12 +169,17 @@ enum Process {
     },
 }
 
+/// Supply monotonic milliseconds excluding sleep and hibernation (for example,
+/// QueryUnbiasedInterruptTime on Windows). Drain messages already in the pipe
+/// before evaluating a tick or checking responsiveness. Send each ping when
+/// issued so its timestamp represents an actual request to the helper.
 #[derive(Debug)]
 pub struct Monitor {
     process: Process,
     status: Status,
     crashes: u8,
-    pending: Option<EventSource>,
+    confirmation: Option<EventSource>,
+    deferred_action: bool,
 }
 
 impl Monitor {
@@ -170,7 +188,8 @@ impl Monitor {
             process: Process::Absent,
             status: if enabled { Status::Enabled } else { Status::Disabled },
             crashes: 0,
-            pending: None,
+            confirmation: None,
+            deferred_action: false,
         }
     }
 
@@ -182,11 +201,7 @@ impl Monitor {
     }
 
     fn hung(&self, now: u64) -> bool {
-        match &self.process {
-            Process::Live(live) => live.hung || now.saturating_sub(live.pong) >= HEARTBEAT_TIMEOUT,
-            Process::Killing { reason, timed_out, .. } => *timed_out || matches!(reason, Stop::Hung | Stop::Crash),
-            _ => false,
-        }
+        matches!(&self.process, Process::Live(live) if live.hung || live.heartbeat_expired(now))
     }
 
     /// SC-REQ-119/120. An unresponsive helper cannot vouch for the last snapshot.
@@ -200,7 +215,7 @@ impl Monitor {
     pub fn handle(&mut self, now: u64, event: Event) -> Vec<Effect> {
         let mut out = Vec::new();
         if let Process::Live(live) = &self.process {
-            if now.saturating_sub(live.started) > EARLY_CRASH {
+            if live.ready && now.saturating_sub(live.started) > EARLY_CRASH {
                 self.crashes = 0;
             }
         }
@@ -209,8 +224,8 @@ impl Monitor {
                 self.process = Process::Live(Live {
                     started: now,
                     ready: false,
-                    pong: now,
-                    ping: now,
+                    last_ping: now,
+                    unanswered_since: None,
                     poll: now,
                     state: State::default(),
                     hung: false,
@@ -220,6 +235,10 @@ impl Monitor {
             Event::Invoke => match (&self.status, &self.process) {
                 (Status::Paused, _) => out.push(Effect::Notify(HostNotice::Paused)),
                 (Status::Enabled, Process::Absent) => out.push(Effect::StartHelper),
+                (Status::Enabled, Process::Quitting { .. } | Process::Killing { .. }) if !self.deferred_action => {
+                    self.deferred_action = true;
+                    out.push(Effect::DeferAction);
+                }
                 (Status::Enabled, Process::Live(live)) if live.ready && !live.state.overlay => {
                     out.push(Effect::Allow)
                 }
@@ -246,9 +265,9 @@ impl Monitor {
                     self.kill(now, Stop::Ended, &mut out);
                 }
             }
-            Event::Request(source) if self.pending.is_none() && self.status != Status::Exiting => {
+            Event::Request(source) if self.confirmation.is_none() && self.status != Status::Exiting => {
                 if self.needs_confirmation(now) {
-                    self.pending = Some(source);
+                    self.confirmation = Some(source);
                     out.push(Effect::Confirm {
                         source,
                         hung: self.hung(now),
@@ -259,7 +278,7 @@ impl Monitor {
                 }
             }
             Event::Answer(choice) => {
-                if let Some(source) = self.pending.take() {
+                if let Some(source) = self.confirmation.take() {
                     if choice == Choice::Confirm {
                         self.quit(now, source, &mut out);
                     }
@@ -271,7 +290,8 @@ impl Monitor {
             }
             Event::QueryShutdown if self.hung(now) => self.kill(now, Stop::Forced, &mut out),
             Event::Shutdown => {
-                self.pending = None;
+                self.confirmation = None;
+                self.deferred_action = false;
                 self.status = Status::Exiting;
                 self.kill(now, Stop::Forced, &mut out);
             }
@@ -285,6 +305,7 @@ impl Monitor {
         match msg {
             Ok(FromHelper::Ready {}) if !live.ready => {
                 live.ready = true;
+                live.last_ping = now;
                 out.push(Effect::Ready);
             }
             Ok(FromHelper::Mismatch {}) if !live.ready => {
@@ -293,13 +314,8 @@ impl Monitor {
                     reason: Stop::Mismatch,
                 };
             }
-            Ok(FromHelper::Pong {}) if live.ready => {
-                if now.saturating_sub(live.pong) >= HEARTBEAT_TIMEOUT {
-                    self.crash(now, out);
-                } else {
-                    live.pong = now;
-                }
-            }
+            // Even a delayed reply proves liveness. Before ready there is nothing to clear.
+            Ok(FromHelper::Pong {}) => live.unanswered_since = None,
             Ok(FromHelper::State(state)) if live.ready => {
                 if !live.state.overlay || live.state.overlay_window != state.overlay_window {
                     live.poll = now;
@@ -323,13 +339,21 @@ impl Monitor {
 
     fn tick(&mut self, now: u64, out: &mut Vec<Effect>) {
         match &mut self.process {
+            Process::Live(live) if !live.ready => {
+                if now.saturating_sub(live.started) >= STARTUP_TIMEOUT {
+                    // A late host tick must still count the missed startup deadline.
+                    self.record_early_crash();
+                    self.kill(now, Stop::StartupFailed, out);
+                }
+            }
             Process::Live(live) => {
-                if now.saturating_sub(live.pong) >= HEARTBEAT_TIMEOUT {
+                if live.heartbeat_expired(now) {
                     self.crash(now, out);
                     return;
                 }
-                if now.saturating_sub(live.ping) >= POLL {
-                    live.ping = now;
+                if now.saturating_sub(live.last_ping) >= POLL {
+                    live.last_ping = now;
+                    live.unanswered_since.get_or_insert(now);
                     out.push(Effect::Send(ToHelper::Ping {}));
                 }
                 if live.state.overlay && now.saturating_sub(live.poll) >= POLL {
@@ -362,6 +386,7 @@ impl Monitor {
             EventSource::HostExit => (Status::Exiting, QuitReason::HostExit),
         };
         self.status = status;
+        self.deferred_action = false;
         if matches!(self.process, Process::Live(_)) {
             out.push(Effect::Send(ToHelper::Quit { reason }));
             self.process = Process::Quitting {
@@ -384,12 +409,18 @@ impl Monitor {
 
     // Count at detection, never at the end of the asynchronous kill.
     // SC-EDGE-103, owner decision 2026-12-19. Forced stops leave the streak unchanged.
+    fn record_early_crash(&mut self) {
+        self.crashes += 1;
+        if self.crashes == 3 {
+            self.status = Status::Paused;
+        }
+    }
+
     fn count_crash(&mut self, now: u64, started: u64) {
         if now.saturating_sub(started) <= EARLY_CRASH {
-            self.crashes += 1;
-            if self.crashes == 3 {
-                self.status = Status::Paused;
-            }
+            self.record_early_crash();
+        } else {
+            self.crashes = 0;
         }
     }
 
@@ -417,6 +448,9 @@ impl Monitor {
             if self.status == Status::Paused {
                 out.push(Effect::Notify(HostNotice::Paused));
             }
+        }
+        if std::mem::take(&mut self.deferred_action) && self.status == Status::Enabled {
+            out.push(Effect::StartHelper);
         }
     }
 }
