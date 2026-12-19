@@ -1,0 +1,6 @@
+//! Host and screenshot helper logic. Callers supply time, process events and user defaults.
+#![forbid(unsafe_code)]
+pub mod notice;
+pub mod settings;
+pub mod watch;
+pub mod wire;

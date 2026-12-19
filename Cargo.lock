@@ -1006,6 +1006,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-shot-core"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ft-ui"
 version = "0.0.0"
 dependencies = [
