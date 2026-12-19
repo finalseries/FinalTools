@@ -1,4 +1,11 @@
 //! One length-prefixed JSON object per frame. No binary tail.
+//!
+//! The host starts ft-screenshot.exe with STARTUPINFOEX and STARTF_USESTDHANDLES.
+//! Of the two anonymous pipes, only the child's ends appear in the handle list:
+//! hStdInput reads ToHelper frames and hStdOutput writes FromHelper frames.
+//! hStdError is NULL. The helper obtains both pipes with GetStdHandle. Neither
+//! stream carries diagnostics. Closing the host writer signals immediate exit.
+//! In acceptance builds only, --crash-on-start triggers a crash before hello.
 use crate::{
     notice::Notice,
     settings::{valid_folder, Settings},
@@ -17,7 +24,29 @@ pub enum Action {
     PinFile,
     TogglePins,
     ClosePins,
+    #[cfg(feature = "shot-test-actions")]
+    TestOverlay,
+    #[cfg(feature = "shot-test-actions")]
+    TestCrash,
+    #[cfg(feature = "shot-test-actions")]
+    TestHangUi,
+    #[cfg(feature = "shot-test-actions")]
+    TestHangProcess,
+    #[cfg(feature = "shot-test-actions")]
+    TestFailAllocation,
 }
+
+#[cfg(feature = "shot-test-actions")]
+pub const TEST_ACTIONS: &[Action] = &[
+    Action::TestOverlay,
+    Action::TestCrash,
+    Action::TestHangUi,
+    Action::TestHangProcess,
+    Action::TestFailAllocation,
+];
+
+#[cfg(not(feature = "shot-test-actions"))]
+pub const TEST_ACTIONS: &[Action] = &[];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
