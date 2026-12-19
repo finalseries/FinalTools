@@ -1,0 +1,359 @@
+//! SC-REQ-115..122,127. Requires the acceptance ft-screenshot.exe beside
+//! this desktop-tests launcher. Run only under the desktop gate, serially.
+use crate::kit::*;
+use ft_launcher_win::{
+    app::{TEST_PIN_BUTTON, WM_TEST_SHOT},
+    windows::Win32::{
+        Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
+        System::Threading::{
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        },
+        UI::{
+            Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN},
+            WindowsAndMessaging::{
+                GetSystemMetrics, PostMessageW, SM_CXSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+                WM_ENDSESSION, WM_QUERYENDSESSION,
+            },
+        },
+    },
+};
+use std::time::{Duration, Instant};
+
+const TWO: Duration = Duration::from_secs(2);
+const OVERLAY: usize = 1;
+const CRASH: usize = 2;
+const HANG_UI: usize = 3;
+const FREEZE: usize = 4;
+const FAIL_ALLOCATION: usize = 5;
+const END: usize = 6;
+const CRASH_ON_START: usize = 7;
+const DISABLE: usize = 8;
+const ENABLE: usize = 9;
+const PID: usize = 10;
+const WINDOW: usize = 11;
+const PINS: usize = 12;
+const HIDDEN: usize = 13;
+const EXITS: usize = 14;
+
+fn isolated(name: &str) -> Setup {
+    let mut setup = Setup::new(name);
+    setup.recording_off = true;
+    setup
+}
+
+fn shot(app: &Launcher, command: usize) -> isize {
+    app.command(WM_TEST_SHOT, command)
+}
+
+fn invoke(app: &Launcher, command: usize) {
+    assert_eq!(shot(app, command), 1, "accepted command {command}");
+}
+
+fn screen(app: &Launcher, action: usize) -> HWND {
+    invoke(app, action);
+    let mut hwnd = HWND::default();
+    assert!(
+        wait_until(WAIT, || {
+            hwnd = HWND(shot(app, WINDOW) as *mut _);
+            !hwnd.is_invalid() && is_shown(hwnd)
+        }),
+        "test overlay"
+    );
+    let pid = pid_of(hwnd);
+    assert_ne!(pid, 0);
+    assert_eq!(pid, shot(app, PID) as u32);
+    let binary = image_of(app.pid()).unwrap().with_file_name("ft-screenshot.exe");
+    assert_eq!(image_of(pid).unwrap(), binary);
+    allow_process(pid);
+    hwnd
+}
+
+fn export(app: &Launcher, hwnd: HWND) {
+    // Both the test and the helper use physical coordinates. Convert the
+    // shared primary-centred rectangle into the virtual desktop client area.
+    let (left, top, right, bottom) = TEST_PIN_BUTTON;
+    // SAFETY: system metric queries only.
+    let (x, y) = unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN) / 2 - GetSystemMetrics(SM_XVIRTUALSCREEN) + (left + right) / 2,
+            GetSystemMetrics(SM_CYSCREEN) / 2 - GetSystemMetrics(SM_YVIRTUALSCREEN) + (top + bottom) / 2,
+        )
+    };
+    // A test command does not confer foreground rights. Verify the exact
+    // target of the real click even if the editor still has the keyboard.
+    // SAFETY: query the virtual desktop origin used by the helper.
+    let at = unsafe {
+        window_at(
+            x + GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y + GetSystemMetrics(SM_YVIRTUALSCREEN),
+        )
+    };
+    assert_eq!(at, hwnd);
+    assert_eq!(pid_of(hwnd), shot(app, PID) as u32);
+    click_client(hwnd, x, y, false);
+}
+
+fn ended(app: &Launcher, hwnd: HWND, start: Instant, within: Duration, notice: &str) {
+    assert!(
+        wait_until(within.saturating_sub(start.elapsed()), || {
+            !is_shown(hwnd) && shot(app, PID) == 0
+        }),
+        "helper exited within {within:?}"
+    );
+    let gone = start.elapsed();
+    assert!(gone <= within, "{gone:?}");
+    app.wait_for(
+        within.saturating_add(Duration::from_secs(1)).saturating_sub(gone),
+        notice,
+        |s| s.notice.as_deref() == Some(notice),
+    );
+    eprintln!("{notice} gone={gone:?} notice={:?}", start.elapsed());
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn allocation_failure_keeps_overlay_and_existing_pin() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = isolated("shot-127");
+    let app = setup.start_test_build();
+    let first = screen(&app, OVERLAY);
+    export(&app, first);
+    assert!(wait_until(TWO, || shot(&app, PINS) == 1 && shot(&app, WINDOW) == 0));
+    let pid = shot(&app, PID) as u32;
+    let pins = windows_of_process("FinalTools.Screenshot.Pin", pid);
+    assert_eq!(pins.len(), 1);
+    let overlay = screen(&app, FAIL_ALLOCATION);
+    export(&app, overlay);
+    app.wait_notice("allocation failure", "内存不足，无法完成截图或创建贴图");
+    assert_eq!(shot(&app, PINS), 1);
+    assert_eq!(shot(&app, WINDOW), overlay.0 as isize);
+    assert!(is_shown(overlay));
+    assert_eq!(windows_of_process("FinalTools.Screenshot.Pin", pid), pins);
+    assert!(is_shown(pins[0]));
+    invoke(&app, END);
+    assert!(wait_until(TWO, || shot(&app, PID) == 0));
+    app.quit_clean();
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn process_loss_notifies_and_next_invocation_restarts() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = isolated("shot-115");
+    let mut app = setup.start_test_build();
+    let before = std::fs::read(setup.data.join("settings.json")).unwrap();
+    let exits = shot(&app, EXITS);
+    let start = Instant::now();
+    invoke(&app, CRASH);
+    assert!(wait_until(TWO, || shot(&app, EXITS) == exits + 1));
+    assert!(start.elapsed() <= TWO);
+    app.wait_for(Duration::from_secs(3).saturating_sub(start.elapsed()), "panic", |s| {
+        s.notice.as_deref() == Some("截图插件已停止")
+    });
+    assert_eq!(shot(&app, PID), 0);
+    eprintln!("panic notice={:?}", start.elapsed());
+    assert!(app.alive());
+    // A different notice prevents the first crash from satisfying the second check.
+    invoke(&app, END);
+    app.wait_notice("no live child", "截图插件未在运行");
+    let start = Instant::now();
+    let frozen = screen(&app, FREEZE);
+    ended(&app, frozen, start, TWO, "截图插件已停止");
+    let next = screen(&app, OVERLAY);
+    for _ in 0..10 {
+        invoke(&app, OVERLAY);
+    }
+    assert_eq!(shot(&app, WINDOW), next.0 as isize);
+    assert_eq!(
+        windows_of_process("FinalTools.Screenshot.Overlay", pid_of(next)),
+        vec![next]
+    );
+    assert_eq!(std::fs::read(setup.data.join("settings.json")).unwrap(), before);
+    app.quit_clean();
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn manual_end_and_windows_hang_detection() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = isolated("shot-116-117");
+    let app = setup.start_test_build();
+    let hwnd = screen(&app, HANG_UI);
+    let start = Instant::now();
+    invoke(&app, END);
+    ended(&app, hwnd, start, TWO, "已结束截图插件");
+    let hwnd = screen(&app, HANG_UI);
+    ended(
+        &app,
+        hwnd,
+        Instant::now(),
+        Duration::from_secs(7),
+        "截图插件没有响应，已自动结束",
+    );
+    app.quit_clean();
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn empty_overlay_closes_without_a_prompt() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = isolated("shot-119");
+    let mut app = setup.start_test_build();
+    let hwnd = screen(&app, OVERLAY);
+    let start = Instant::now();
+    close(app.hwnd);
+    assert!(wait_until(TWO, || !app.alive() && !is_shown(hwnd)));
+    assert!(start.elapsed() <= TWO);
+    assert!(app.state().dialog.is_none());
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn hidden_pin_defaults_to_cancel_on_disable_and_exit() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = isolated("shot-120");
+    let mut app = setup.start_test_build();
+    let hwnd = screen(&app, OVERLAY);
+    let pid = pid_of(hwnd);
+    export(&app, hwnd);
+    assert!(wait_until(TWO, || shot(&app, PINS) == 1));
+    let pin = windows_of_process("FinalTools.Screenshot.Pin", pid)[0];
+    click_client(pin, 50, 50, true);
+    assert!(wait_until(TWO, || shot(&app, HIDDEN) == 1));
+    for disable in [true, false] {
+        if disable {
+            invoke(&app, DISABLE);
+        } else {
+            close(app.hwnd);
+        }
+        app.wait("confirmation", |s| s.dialog.is_some());
+        assert!(wait_until(TWO, || pid_of(foreground()) == app.pid()));
+        press(VK_RETURN);
+        app.wait("cancelled", |s| s.dialog.is_none());
+        assert!(app.alive());
+        assert_eq!(shot(&app, PID) as u32, pid);
+        assert_eq!(shot(&app, HIDDEN), 1);
+    }
+    invoke(&app, END);
+    assert!(wait_until(TWO, || shot(&app, PID) == 0));
+    app.quit_clean();
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn session_messages_only_to_test_host_skip_confirmation() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = isolated("shot-121");
+    let app = setup.start_test_build();
+    let hwnd = screen(&app, OVERLAY);
+    export(&app, hwnd);
+    assert!(wait_until(TWO, || shot(&app, PINS) == 1));
+    assert_eq!(app.command(WM_QUERYENDSESSION, 0), 1);
+    app.command(WM_ENDSESSION, 0);
+    assert_eq!(shot(&app, PINS), 1);
+    app.command(WM_ENDSESSION, 1);
+    assert!(wait_until(TWO, || shot(&app, PID) == 0));
+    assert!(app.state().dialog.is_none());
+    app.quit_clean();
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn killing_test_host_also_removes_helper_and_overlay() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = isolated("shot-122");
+    let app = setup.start_test_build();
+    let hwnd = screen(&app, OVERLAY);
+    // SAFETY: the launcher guard still owns this test process. Both PIDs
+    // were checked against the two windows of this isolated instance.
+    unsafe {
+        assert_eq!(pid_of(app.hwnd), app.pid());
+        let child = OpenProcess(PROCESS_SYNCHRONIZE, false, pid_of(hwnd)).unwrap();
+        let host = OpenProcess(PROCESS_TERMINATE, false, app.pid()).unwrap();
+        let start = Instant::now();
+        let killed = TerminateProcess(host, 1);
+        let result = WaitForSingleObject(child, 2000);
+        let _ = CloseHandle(host);
+        let _ = CloseHandle(child);
+        killed.unwrap();
+        assert_eq!(result, WAIT_OBJECT_0);
+        assert!(!is_shown(hwnd));
+        assert!(start.elapsed() <= TWO);
+        eprintln!("host kill to helper exit={:?}", start.elapsed());
+    }
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn three_startup_crashes_pause_until_reenabled() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = isolated("shot-edge-103");
+    let app = setup.start_test_build();
+    // SAFETY: this is our test host. FIFO posting sets the flag before Run.
+    unsafe {
+        PostMessageW(Some(app.hwnd), WM_TEST_SHOT, WPARAM(CRASH_ON_START), LPARAM(1)).unwrap();
+    }
+    for i in 1..=3 {
+        let count = shot(&app, EXITS);
+        // SAFETY: no pointers in this command to the same test host.
+        unsafe {
+            PostMessageW(Some(app.hwnd), WM_TEST_SHOT, WPARAM(OVERLAY), LPARAM(0)).unwrap();
+        }
+        assert!(
+            wait_until(WAIT, || shot(&app, EXITS) > count && shot(&app, PID) == 0),
+            "crash {i}"
+        );
+    }
+    app.wait_notice("three crashes", "截图插件已暂停");
+    invoke(&app, CRASH_ON_START);
+    invoke(&app, ENABLE);
+    screen(&app, OVERLAY);
+    app.quit_clean();
+}
+
+fn median_summon(app: &Launcher, hung: bool) -> Duration {
+    let mut samples = Vec::new();
+    for _ in 0..20 {
+        let overlay = hung.then(|| screen(app, HANG_UI));
+        let start = Instant::now();
+        hotkey();
+        assert!(wait_until(TWO, || app
+            .input_window()
+            .is_some_and(|h| foreground() == h)));
+        samples.push(start.elapsed());
+        type_text("q");
+        app.wait("input above overlay", |s| s.text == "q");
+        press(VK_ESCAPE);
+        assert!(wait_until(TWO, || !app.shown()));
+        if let Some(hwnd) = overlay {
+            invoke(app, END);
+            assert!(wait_until(TWO, || !is_shown(hwnd) && shot(app, PID) == 0));
+        }
+    }
+    samples.sort_unstable();
+    (samples[9] + samples[10]) / 2
+}
+
+#[test]
+#[ignore = "needs the adjacent acceptance helper and desktop lock"]
+fn summon_above_hung_overlay_within_median_budget() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = isolated("shot-118");
+    let app = setup.start_test_build();
+    invoke(&app, DISABLE);
+    let disabled = median_summon(&app, false);
+    invoke(&app, ENABLE);
+    let hung = median_summon(&app, true);
+    eprintln!("20 summons per condition, median disabled={disabled:?} hung={hung:?}");
+    assert!(hung <= disabled + Duration::from_millis(100));
+    app.quit_clean();
+}
