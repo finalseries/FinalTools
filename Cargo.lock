@@ -1006,6 +1006,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-screenshot"
+version = "0.0.0"
+dependencies = [
+ "ft-shot-core",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "ft-shot-core"
 version = "0.0.0"
 dependencies = [

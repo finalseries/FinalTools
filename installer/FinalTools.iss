@@ -1,6 +1,6 @@
 ; FinalTools installer, for Inno Setup 7 (https://jrsoftware.org/isinfo.php; a build-machine tool, not a dependency).
 ; Compiled by scripts\release.ps1:
-;   ISCC.exe /DAppVersion=<x.y.z> /DExePath=<release finaltools.exe> [/DSetupIcon=<.ico>] [/O<output folder>] installer\FinalTools.iss
+;   ISCC.exe /DAppVersion=<x.y.z> /DExePath=<release finaltools.exe> /DShotPath=<ft-screenshot.exe> [/DSetupIcon=<.ico>] [/O<output folder>] installer\FinalTools.iss
 ; Per-user, no elevation: the program goes to %LOCALAPPDATA%\Programs\FinalTools ({userpf}, which Inno Setup maps to
 ; {localappdata}\Programs), the uninstall entry under the current user, a Start-menu shortcut, no desktop icon.
 ; User data stays where the program keeps it today, %LOCALAPPDATA%\FinalTools\launcher, whatever copy wrote it.
@@ -22,9 +22,14 @@
   #endif
   #define MyAppId "FinalToolsTest"
   #define LauncherClass "FinalTools.LauncherTest"
+  #define ShotClass "FinalTools.ScreenshotTest"
   #define RunKey TestRunKey
 #else
+  #ifndef ShotPath
+    #error ShotPath is not defined: pass /DShotPath=<path to ft-screenshot.exe>
+  #endif
   #define MyAppId "FinalTools"
+  #define ShotClass "FinalTools.Screenshot"
   ; The launcher window's class (ft-launcher-win's instance::CLASS): one window per running FinalTools.
   #define LauncherClass "FinalTools.Launcher"
   ; Where 04's 开机启动 keeps its Run value "FinalTools" (src\autostart.rs); read here, deleted only on uninstall.
@@ -73,6 +78,9 @@ Name: "zh_cn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Files]
 Source: "{#ExePath}"; DestDir: "{app}"; DestName: "finaltools.exe"; Flags: ignoreversion
+#ifdef ShotPath
+Source: "{#ShotPath}"; DestDir: "{app}"; DestName: "ft-screenshot.exe"; Flags: ignoreversion
+#endif
 Source: "{#SourcePath}\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -120,7 +128,7 @@ end;
 { Asks every running FinalTools to close the way its 退出 does (WM_CLOSE to the launcher window, REQ-407's one close
   path, so its data is written), and waits for each process to end. True when none is left. Restart Manager only sends
   session-end messages and forces the process after 30 s; this is gentler and first. }
-function CloseRunningLaunchers: Boolean;
+function CloseRunningWindows(const WindowClass: String): Boolean;
 var
   Wnd: HWND;
   Pid: DWORD;
@@ -128,7 +136,7 @@ var
   Seen: Integer;
 begin
   Seen := 0;
-  Wnd := FindWindowByClassName('{#LauncherClass}');
+  Wnd := FindWindowByClassName(WindowClass);
   while (Wnd <> 0) and (Seen < MAX_LAUNCHERS) do
   begin
     Seen := Seen + 1;
@@ -147,7 +155,7 @@ begin
     end
     else
       Sleep(1000);
-    Wnd := FindWindowByClassName('{#LauncherClass}');
+    Wnd := FindWindowByClassName(WindowClass);
   end;
   Result := Wnd = 0;
 end;
@@ -157,12 +165,13 @@ end;
   message is suppressed in a silent run; the log says why. }
 procedure CloseLaunchersOrStop;
 begin
-  if not CloseRunningLaunchers then
-  begin
-    Log('FinalTools is still running; stopping before any file is replaced or removed');
-    SuppressibleMsgBox(CustomMessage('StillRunning'), mbCriticalError, MB_OK, IDOK);
-    Abort;
-  end;
+  { Let the host ask about outstanding work before closing any surviving helper. }
+  if CloseRunningWindows('{#LauncherClass}') then
+    if CloseRunningWindows('{#ShotClass}') then
+      Exit;
+  Log('FinalTools is still running; stopping before any file is replaced or removed');
+  SuppressibleMsgBox(CustomMessage('StillRunning'), mbCriticalError, MB_OK, IDOK);
+  Abort;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

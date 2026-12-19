@@ -9,10 +9,9 @@
 #   1. the working tree is clean; the version is read from Cargo.toml ([package] version);
 #   2. the tag v<version> points at HEAD, exists on finalseries/FinalTools, and the commit it names there (the peeled
 #      tag) is HEAD. -SkipTagCheck skips this for a local dry run; it is refused together with -Publish;
-#   3. `cargo build --release --offline --locked` (no network, the lockfile as committed); the executable is the one
-#      cargo reports for the `finaltools` bin in that build (--message-format=json), wherever the target folder is;
+#   3. build both binaries in release mode offline with the committed lockfile, using Cargo's reported artifacts;
 #   4. unless -SkipTests: the launcher binary's own tests (src\gate.rs tripwires) and the pure crates' tests, offline;
-#   5. the launcher's version resource reads back as <version>;
+#   5. both version resources, acceptance markers and the helper import table (also available via -CheckBinaries);
 #   6. Inno Setup (ISCC.exe: $env:FINALTOOLS_ISCC, then its uninstall entry's InstallLocation under HKCU and HKLM,
 #      then the default user and machine folders) compiles installer\FinalTools.iss into
 #      <OutDir>\FinalTools-<version>-Setup.exe, with the brand icon decoded from assets\brand\app-icon.ico.b64;
@@ -34,6 +33,7 @@ param(
   [switch]$SkipTests,
   [switch]$SkipTagCheck,
   [switch]$SkipSign,
+  [string]$CheckBinaries,
   [string]$OutDir = "target\installer"
 )
 $ErrorActionPreference = 'Stop'
@@ -168,6 +168,45 @@ function Assert-VersionResource([string]$file, [string]$version) {
   }
 }
 
+function Find-Dumpbin {
+  $tool = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+  if ($tool) { return $tool.Source }
+  $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) "Microsoft Visual Studio\Installer\vswhere.exe"
+  if (Test-Path $vswhere) {
+    $path = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+    if ($path -and (Test-Path -LiteralPath $path)) { return $path }
+  }
+  throw "dumpbin.exe not found. Run from the Visual Studio x64 developer shell."
+}
+
+function Assert-ReleaseBinaries([string]$launcher, [string]$helper, [string]$version) {
+  foreach ($file in $launcher, $helper) {
+    Assert-VersionResource $file $version
+    $name = Split-Path -Leaf $file
+    Write-Host "$name version $version"
+    $bytes = [IO.File]::ReadAllBytes($file)
+    if ([Text.Encoding]::ASCII.GetString($bytes).Contains('FT-SHOT-TEST-ACTIONS')) {
+      throw "$name contains FT-SHOT-TEST-ACTIONS"
+    }
+    Write-Host "$name acceptance marker absent"
+  }
+  $dumpbin = Find-Dumpbin
+  $imports = @(& $dumpbin /nologo /imports $helper)
+  if ($LASTEXITCODE -ne 0 -or -not ($imports -match '^\s*kernel32\.dll\s*$')) {
+    throw "Cannot verify ft-screenshot.exe imports"
+  }
+  $forbidden = $imports -match '\b(SendInput|keybd_event|mouse_event|SetWindowsHookEx\w*|AttachThreadInput|LockSetForegroundWindow|AllowSetForegroundWindow|WinHttp\w*|WinInet\w*|WinSock\w*|ws2_32|wsock32|mswsock|ws2help|urlmon)\b'
+  if ($forbidden) { throw "Forbidden ft-screenshot.exe imports: $($forbidden -join ', ')" }
+  Write-Host "ft-screenshot.exe imports passed"
+}
+
+if ($PSBoundParameters.ContainsKey('CheckBinaries')) {
+  if ($Publish) { throw "-CheckBinaries cannot be combined with -Publish" }
+  $folder = (Resolve-Path -LiteralPath $CheckBinaries).Path
+  Assert-ReleaseBinaries "$folder\finaltools.exe" "$folder\ft-screenshot.exe" (Get-CargoVersion)
+  return
+}
+
 # 1. Clean tree, version.
 if ($Publish -and $SkipTagCheck) { throw "-SkipTagCheck cannot be combined with -Publish" }
 if ($Publish -and $SkipSign) { throw "-SkipSign cannot be combined with -Publish" }
@@ -197,29 +236,35 @@ if ($SkipTagCheck) {
   Write-Host "tag $tag on $Repo names HEAD"
 }
 
-# 3. The release launcher: the executable cargo reports for this very build.
-Write-Host "== cargo build --release --offline --locked"
-$messages = @(& cargo build --release --offline --locked --message-format=json-render-diagnostics)
-if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)" }
-$exe = $null
-foreach ($m in $messages) {
-  if (-not ("$m".StartsWith('{'))) { continue }
-  $j = "$m" | ConvertFrom-Json
-  if ($j.reason -eq 'compiler-artifact' -and $j.target.name -eq 'finaltools' -and @($j.target.kind) -contains 'bin' -and $j.executable) {
-    $exe = $j.executable
+# 3. Keep the launcher's Windows features out of the helper build. Use only the
+# executable reported by Cargo for each invocation, even with a custom target directory.
+function Build-ReleaseBinary([string]$name) {
+  Write-Host "== cargo build --release --offline --locked -p $name --bin $name"
+  $messages = @(& cargo build --release --offline --locked -p $name --bin $name --message-format=json-render-diagnostics)
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)" }
+  foreach ($m in $messages) {
+    if (-not ("$m".StartsWith('{'))) { continue }
+    $j = "$m" | ConvertFrom-Json
+    if ($j.reason -eq 'compiler-artifact' -and $j.target.name -eq $name -and @($j.target.kind) -contains 'bin' -and $j.executable -and (Test-Path -LiteralPath $j.executable)) {
+      return $j.executable
+    }
   }
+  throw "cargo reported no $name executable for this build"
 }
-if (-not $exe -or -not (Test-Path $exe)) { throw "cargo reported no finaltools executable for this build" }
+$exe = Build-ReleaseBinary 'finaltools'
+$shot = Build-ReleaseBinary 'ft-screenshot'
 Write-Host "launcher: $exe"
+Write-Host "helper: $shot"
 
 # 4. Tests that need no desktop.
 if (-not $SkipTests) {
   Invoke-Checked "launcher binary tests" { cargo test --offline --locked -p finaltools --bin finaltools }
+  Invoke-Checked "screenshot tests" { cargo test --offline --locked -p ft-shot-core -p ft-screenshot }
   Invoke-Checked "pure crate tests" { cargo test --offline --locked -p ft-common -p ft-launcher-core -p ft-clip-core -p ft-actions-core -p ft-prefs-core -p ft-update-core }
 }
 
-# 5. The version inside the launcher.
-Assert-VersionResource $exe $version
+# 5. Check the exact files handed to the installer.
+Assert-ReleaseBinaries $exe $shot $version
 
 # 6. The installer.
 $iscc = Find-Iscc
@@ -233,7 +278,7 @@ $setupName = "FinalTools-$version-Setup.exe"
 $setup = Join-Path $out $setupName
 if (Test-Path $setup) { Remove-Item $setup -Force }
 Invoke-Checked "ISCC installer\FinalTools.iss" {
-  & $iscc "/DAppVersion=$version" "/DExePath=$exe" "/DSetupIcon=$ico" "/O$out" /Qp "$root\installer\FinalTools.iss"
+  & $iscc "/DAppVersion=$version" "/DExePath=$exe" "/DShotPath=$shot" "/DSetupIcon=$ico" "/O$out" /Qp "$root\installer\FinalTools.iss"
 }
 if (-not (Test-Path $setup)) { throw "ISCC produced no $setup" }
 

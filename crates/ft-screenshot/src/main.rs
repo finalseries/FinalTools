@@ -1,0 +1,182 @@
+#![windows_subsystem = "windows"]
+
+#[cfg(feature = "shot-test-actions")]
+mod acceptance;
+mod platform;
+mod protocol;
+mod session;
+
+use ft_shot_core::wire::{FromHelper, State, ToHelper};
+use platform::{now, report};
+use session::Session;
+use std::{fs::File, sync::mpsc};
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{ExitProcess, SetProcessShutdownParameters},
+        },
+        UI::WindowsAndMessaging::*,
+    },
+};
+
+const CONTROL: PCWSTR = w!("FinalTools.Screenshot");
+const RUN: u32 = WM_APP + 1;
+
+fn main() {
+    let Some((mut input, mut output)) = platform::install() else {
+        return;
+    };
+    // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessshutdownparameters
+    if unsafe { SetProcessShutdownParameters(0x27f, 0) }.is_err() {
+        return;
+    }
+    #[cfg(feature = "shot-test-actions")]
+    if acceptance::init().is_err() {
+        return;
+    }
+    let Ok(control) = control_window() else {
+        return;
+    };
+    if !matches!(protocol::greet(&mut input, &mut output), Ok(true)) {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    let address = control.0 as usize;
+    std::thread::spawn(move || heartbeat(input, address, tx));
+    event_loop(control, rx);
+}
+
+fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
+    while let Ok(message) = protocol::receive(&mut input) {
+        match message {
+            ToHelper::Ping {} => {
+                #[cfg(feature = "shot-test-actions")]
+                if acceptance::heartbeat_stopped() {
+                    continue;
+                }
+                report(FromHelper::Pong {});
+            }
+            ToHelper::Run { .. } => {
+                if tx.send(message).is_err()
+                    || unsafe {
+                        PostMessageW(Some(HWND(control as *mut _)), RUN, WPARAM(0), LPARAM(0))
+                    }
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            ToHelper::Quit { .. } | ToHelper::Hello { .. } => break,
+        }
+    }
+    // EOF also has to work while the overlay thread cannot pump messages.
+    unsafe { ExitProcess(0) }
+}
+
+fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
+    let mut session = Session::default();
+    session.observe(now(), State::default());
+    #[cfg(feature = "shot-test-actions")]
+    let mut screen = acceptance::Screen::default();
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        if msg.hwnd == control && msg.message == RUN {
+            if let Ok(ToHelper::Run {
+                action,
+                trigger_window,
+                ..
+            }) = rx.try_recv()
+            {
+                #[cfg(feature = "shot-test-actions")]
+                screen.run(action, trigger_window, &mut session);
+                #[cfg(not(feature = "shot-test-actions"))]
+                let _ = (action, trigger_window);
+            }
+        } else {
+            #[cfg(feature = "shot-test-actions")]
+            screen.event(&msg);
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        #[cfg(feature = "shot-test-actions")]
+        let state = screen.state();
+        #[cfg(not(feature = "shot-test-actions"))]
+        let state = State::default();
+        if let Some(message) = session.observe(now(), state) {
+            let done = matches!(message, FromHelper::IdleExit {});
+            report(message);
+            if done {
+                unsafe { ExitProcess(0) }
+            }
+        }
+    }
+}
+
+fn register(name: PCWSTR, proc: WNDPROC) -> windows::core::Result<()> {
+    unsafe {
+        let class = WNDCLASSW {
+            hInstance: GetModuleHandleW(None)?.into(),
+            lpszClassName: name,
+            lpfnWndProc: proc,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+    }
+    Ok(())
+}
+
+fn control_window() -> windows::core::Result<HWND> {
+    register(CONTROL, Some(control_proc))?;
+    unsafe {
+        // A hidden top-level window receives session broadcasts even between runs.
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            CONTROL,
+            None,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(GetModuleHandleW(None)?.into()),
+            None,
+        )?;
+        if SetTimer(Some(hwnd), 1, 250, None) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn control_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_CLOSE {
+        ExitProcess(0)
+    }
+    session_message(h, m, w, l)
+}
+
+// https://learn.microsoft.com/en-us/windows/win32/shutdown/wm-queryendsession
+// https://learn.microsoft.com/en-us/windows/win32/shutdown/wm-endsession
+unsafe fn session_message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION if w.0 != 0 => ExitProcess(0),
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
+#[cfg(all(test, not(feature = "shot-test-actions")))]
+#[test]
+fn no_acceptance_actions_in_release_protocol() {
+    assert!(ft_shot_core::wire::TEST_ACTIONS.is_empty());
+}
