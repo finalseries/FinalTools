@@ -650,6 +650,10 @@ impl Session {
     pub fn visible(&self) -> bool {
         self.visible
     }
+    /// Includes launches and actions with no window to restore focus to.
+    pub fn has_pending_actions(&self) -> bool {
+        !self.running.is_empty() || !self.pending.is_empty()
+    }
     pub fn placement(&self) -> Option<&Placement> {
         self.placement.as_ref()
     }

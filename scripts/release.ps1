@@ -22,7 +22,8 @@
 #      exactly one `op read` (each call asks the owner), imported into memory as a PKCS#8 blob, used, and cleared;
 #      it is never written to disk or printed. Before signing, the public key it derives is compared with
 #      `PUBLIC_KEY_HEX` in crates\ft-update-core\src\key.rs; the script stops on any difference. -SkipSign skips the
-#      manifest for a local dry run; it is refused together with -Publish;
+#      manifest for a local dry run; it is refused together with -Publish. Optional -MinimumVersion X.Y.Z signs
+#      the v1 line plus "minimum_version=X.Y.Z\n" separately, keeping the v1 signature for older clients;
 #   9. with -Publish: `gh release create v<version> <installer> <checksums> <manifest> -R finalseries/FinalTools
 #      --verify-tag --title --notes-file`.
 # Without -Publish the script prints that command and ends. Nothing here writes the clipboard.
@@ -34,7 +35,9 @@ param(
   [switch]$SkipTagCheck,
   [switch]$SkipSign,
   [string]$CheckBinaries,
-  [string]$OutDir = "target\installer"
+  [string]$OutDir = "target\installer",
+  [ValidatePattern('\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')]
+  [string]$MinimumVersion
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -122,7 +125,7 @@ function Find-Op {
 
 # Signs `$line` (bytes) with the key behind $KeyRef: one `op read`, the key in memory only, cleared after use. Returns
 # the 64-byte r||s signature. Stops when the key does not derive $publicHex.
-function Get-ManifestSignature([byte[]]$line, [string]$publicHex) {
+function Get-ManifestSignature([byte[]]$line, [string]$publicHex, [byte[]]$minimumLine) {
   $op = Find-Op
   Write-Host "== op read (one call; approve it in 1Password)"
   $b64 = & $op read $KeyRef
@@ -142,10 +145,15 @@ function Get-ManifestSignature([byte[]]$line, [string]$publicHex) {
     if ($derived -ne $publicHex) { throw "the key behind $KeyRef derives public key $derived, but key.rs holds $publicHex; nothing was signed" }
     $ecdsa = New-Object System.Security.Cryptography.ECDsaCng($key)
     $ecdsa.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
-    $sig = $ecdsa.SignData($line)
-    if ($sig.Length -ne 64) { throw "the signature is $($sig.Length) bytes, not the 64-byte r||s form" }
-    if (-not $ecdsa.VerifyData($line, $sig)) { throw "the signature did not verify with its own key" }
-    return $sig
+    function Sign-Line([byte[]]$bytes) {
+      $sig = $ecdsa.SignData($bytes)
+      if ($sig.Length -ne 64) { throw "the signature is $($sig.Length) bytes, not the 64-byte r||s form" }
+      if (-not $ecdsa.VerifyData($bytes, $sig)) { throw "the signature did not verify with its own key" }
+      return [Convert]::ToBase64String($sig)
+    }
+    $signatures = @{ sig = Sign-Line $line }
+    if ($minimumLine) { $signatures.minimum_sig = Sign-Line $minimumLine }
+    return $signatures
   } finally {
     if ($pkcs8) { [Array]::Clear($pkcs8, 0, $pkcs8.Length) }
     if ($ecdsa) { $ecdsa.Dispose() }
@@ -154,8 +162,13 @@ function Get-ManifestSignature([byte[]]$line, [string]$publicHex) {
 }
 
 # The manifest's text: the fields of crates\ft-update-core\src\manifest.rs, JSON, one line, UTF-8 without BOM.
-function New-ManifestText([string]$version, [string]$file, [long]$size, [string]$sha256, [string]$sigBase64) {
-  return '{"v":1,"version":"' + $version + '","file":"' + $file + '","size":' + $size + ',"sha256":"' + $sha256 + '","sig":"' + $sigBase64 + '"}'
+function New-ManifestText([string]$version, [string]$file, [long]$size, [string]$sha256, [hashtable]$signatures, [string]$minimum) {
+  $fields = [ordered]@{ v = 1; version = $version; file = $file; size = $size; sha256 = $sha256; sig = $signatures.sig }
+  if ($minimum) {
+    $fields.minimum_version = $minimum
+    $fields.minimum_sig = $signatures.minimum_sig
+  }
+  return ($fields | ConvertTo-Json -Compress)
 }
 
 function Assert-VersionResource([string]$file, [string]$version) {
@@ -214,6 +227,9 @@ $dirty = git status --porcelain
 if ($LASTEXITCODE -ne 0) { throw "git status failed" }
 if ($dirty) { throw "the working tree is not clean:`n$($dirty -join "`n")" }
 $version = Get-CargoVersion
+if ($MinimumVersion -and ([version]$MinimumVersion -gt [version]$version)) {
+  throw "-MinimumVersion cannot exceed $version"
+}
 $tag = "v$version"
 $head = git rev-parse HEAD
 Write-Host "FinalTools $version ($tag), HEAD $head"
@@ -302,9 +318,11 @@ if ($SkipSign) {
 } else {
   $publicHex = Get-PublicKeyHex
   $utf8 = New-Object System.Text.UTF8Encoding $false
-  $line = $utf8.GetBytes("v1`n$version`n$setupName`n$size`n$hash`n")
-  $sig = Get-ManifestSignature $line $publicHex
-  $text = New-ManifestText $version $setupName $size $hash ([Convert]::ToBase64String($sig))
+  $line = "v1`n$version`n$setupName`n$size`n$hash`n"
+  $minimumLine = $null
+  if ($MinimumVersion) { $minimumLine = $utf8.GetBytes("${line}minimum_version=$MinimumVersion`n") }
+  $signatures = Get-ManifestSignature $utf8.GetBytes($line) $publicHex $minimumLine
+  $text = New-ManifestText $version $setupName $size $hash $signatures $MinimumVersion
   [IO.File]::WriteAllText($manifest, $text, $utf8)
   Write-Host "manifest  : $manifest"
   Write-Host "            $text"

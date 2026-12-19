@@ -10,7 +10,7 @@
 //! reaches nothing at all. Both are [`ft_update_core::policy::Place::Development`] to the policy, which then asks
 //! for no network step; this module refuses one anyway should it get it.
 //!
-//! The install (rule 5, decision 20): the policy gives [`Step::Install`] only for 重新启动以更新, and
+//! The install (decisions 20–21): the policy gives [`Step::Install`] for 重新启动以更新 or an idle install, and
 //! [`Step::InstallAtExit`] only from [`at_exit`], which the close path calls on the person's 退出. When the Windows
 //! session ends instead, [`session_ending`] is set first and nothing is started: "the session can end any time after
 //! all applications have returned from processing this message" (Microsoft Learn, WM_ENDSESSION, 2026-12-18), and
@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ft_update_core::idle::Activity;
 use ft_update_core::installer;
 use ft_update_core::key::PUBLIC_KEY;
 use ft_update_core::manifest::{self, Manifest, Release};
@@ -35,7 +36,11 @@ use ft_update_core::record::{self, Record, Switches};
 use ft_update_core::text;
 use ft_update_core::version::Version;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
+use windows::core::{w, BOOL};
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, FindWindowW, IsWindowVisible, KillTimer, PostMessageW, SetTimer, WM_APP};
 
 use crate::centre as settings;
 use crate::centre::general::UpdateEdit;
@@ -47,6 +52,7 @@ use crate::util::log;
 pub(super) const WM_UPDATE: u32 = WM_APP + 0x3D;
 /// The policy's clock: one tick a minute.
 pub(super) const UPDATE_TIMER: usize = 5;
+pub(super) const IDLE_TIMER: usize = 6;
 const TICK_MS: u32 = 60_000;
 /// Test builds with `fast` in their test file: the clock and the waits in seconds instead of minutes and hours.
 #[cfg(feature = "desktop-tests")]
@@ -86,6 +92,7 @@ enum Arrived {
 
 struct Live {
     updater: Updater,
+    clock: Instant,
     /// The releases address; `None` for a build that reaches nothing (rule 2).
     releases: Option<String>,
     user_agent: String,
@@ -207,7 +214,7 @@ pub(super) fn start(opts: UpdateOptions, data_dir: &Path, data_dir_given: bool, 
         log(&format!("update: {gone} partial download(s) removed"));
     }
     log(&format!(
-        "update: version {current}, {}, 自动检查更新 {}, 退出时自动安装更新 {}, last check {:?}, waiting {:?}, key {}",
+        "update: version {current}, {}, 自动检查更新 {}, 自动安装更新（闲置或退出时） {}, last check {:?}, waiting {:?}, key {}",
         match place {
             Place::Installed => "an installed copy",
             Place::Elsewhere => "not an installed copy",
@@ -224,6 +231,7 @@ pub(super) fn start(opts: UpdateOptions, data_dir: &Path, data_dir_given: bool, 
     let resumed = updater.resume(verified);
     let live = Live {
         updater,
+        clock: Instant::now(),
         releases,
         user_agent: manifest::user_agent(opts.version),
         key,
@@ -374,6 +382,65 @@ fn run(steps: Vec<Step>) {
             Step::Refresh => refresh(),
         }
     }
+    arm_idle_timer();
+}
+
+/// Separate from the minute timer. Recomputing the remaining wait also handles a switch
+/// edit, a check that held the ready file, and a stale WM_TIMER after cancellation.
+fn arm_idle_timer() {
+    let Some((hwnd, wait)) = LIVE.with(|l| {
+        let mut state = l.borrow_mut();
+        let live = state.as_mut()?;
+        let wait = live.updater.idle_wait(live.clock.elapsed(), ft_update_win::crypto::random_u32);
+        Some((HWND(live.hwnd as *mut _), wait))
+    }) else { return };
+    // SAFETY: a dedicated timer on our own message window, with no callback.
+    unsafe {
+        match wait {
+            Some(d) if !SESSION_ENDING.load(Ordering::SeqCst) => {
+                if SetTimer(Some(hwnd), IDLE_TIMER, (d.as_millis() as u32).max(1), None) == 0 {
+                    log("update: could not set idle timer");
+                }
+            }
+            _ => { let _ = KillTimer(Some(hwnd), IDLE_TIMER); }
+        }
+    }
+}
+
+pub(super) fn idle_tick() {
+    if SESSION_ENDING.load(Ordering::SeqCst) {
+        return;
+    }
+    let steps = LIVE.with(|l| {
+        let mut state = l.borrow_mut();
+        let Some(live) = state.as_mut() else { return Vec::new() };
+        live.updater.idle_tick(now_secs(), live.clock.elapsed(), activity)
+    });
+    run(steps);
+}
+
+fn activity() -> Activity {
+    unsafe extern "system" fn hidden(hwnd: HWND, _: LPARAM) -> BOOL {
+        // SAFETY: a visibility query on the handle being enumerated.
+        BOOL::from(!unsafe { IsWindowVisible(hwnd) }.as_bool())
+    }
+
+    let Some((shown, action, plugin)) = super::with(|a| {
+        (a.surface.shown().is_some(), a.session.has_pending_actions() || a.pending_take.is_some(), a.plugins.busy())
+    }) else { return Activity::default() };
+    let h = super::handles();
+    let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: synchronous queries, no retained pointers. Enumerate our UI thread for menus,
+    // dialogs and tool windows too. The screenshot helper owns a hidden top-level control
+    // window for its lifetime (ft-screenshot's control_window), including between frames.
+    unsafe {
+        let window = shown || settings::open_window().is_some()
+            || [h.input, h.history, h.notice].into_iter().any(|w| IsWindowVisible(w).as_bool())
+            || !EnumThreadWindows(GetCurrentThreadId(), Some(hidden), LPARAM(0)).as_bool();
+        let screenshot = FindWindowW(w!("FinalTools.Screenshot"), None).is_ok();
+        let input = GetLastInputInfo(&mut last).as_bool().then(|| (GetTickCount(), last.dwTime));
+        Activity { input, window, action, plugin, screenshot }
+    }
 }
 
 /// The pages follow the state, and a test build writes it.
@@ -447,7 +514,7 @@ pub(super) fn session_ending() {
 }
 
 /// The person's 退出, before the windows go: a downloaded file is installed as FinalTools exits when
-/// 退出时自动安装更新 is on (decision 20), never while the Windows session is ending.
+/// 自动安装更新（闲置或退出时） is on, never while the Windows session is ending.
 pub(super) fn at_exit() {
     if SESSION_ENDING.load(Ordering::SeqCst) {
         return;
@@ -620,7 +687,7 @@ pub(super) fn switches_apply(edit: UpdateEdit) -> Result<Switches, String> {
     if write_record(&file, &text).is_err() {
         return Err(not_saved());
     }
-    log(&format!("update: 自动检查更新 {}, 退出时自动安装更新 {}", on_off(new.auto_check), on_off(new.install_on_exit)));
+    log(&format!("update: 自动检查更新 {}, 自动安装更新（闲置或退出时） {}", on_off(new.auto_check), on_off(new.install_on_exit)));
     let steps = drive(|u, _| {
         u.saved(true);
         u.set_switches(new)
@@ -670,7 +737,7 @@ pub(super) fn act(act: UpdateAct) -> UpdateNow {
     current()
 }
 
-/// Test builds only: `update\t<自动检查更新>\t<退出时自动安装更新>\t<phase>\t<check button>\t<install button>\t<page button>\t<line>`,
+/// Test builds only: `update\t<自动检查更新>\t<自动安装更新>\t<phase>\t<check button>\t<install button>\t<page button>\t<line>`,
 /// and `update_line\t<text>` for the 常规 page's line while that page is shown.
 #[cfg(feature = "desktop-tests")]
 pub(super) fn test_lines() -> String {

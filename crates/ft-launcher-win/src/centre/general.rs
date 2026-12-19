@@ -3,7 +3,7 @@
 //! back through them and is answered with the values as they stand after it.
 //!
 //! The update's two switches (the owner's decisions 5, 6 and 10 of 2026-12-18) come after them through
-//! [`UpdateHooks`] of their own: 自动检查更新, 退出时自动安装更新, a note on what a check does, and a line that says
+//! [`UpdateHooks`] of their own: 自动检查更新, 自动安装更新（闲置或退出时）, a note on what a check does, and a line that says
 //! why a click did nothing. They exist only when the app installed those hooks; the window's own tests see the page
 //! as it was. The plug-in store's switch (允许连接插件商店, plug-ins PR 3) follows them the same way, through
 //! [`StoreHooks`].

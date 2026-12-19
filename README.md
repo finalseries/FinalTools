@@ -23,9 +23,12 @@ every six hours it fetches one small signed file, `FinalTools-update.json`, from
 repository and sends nothing but its own name and version. That and the plug-in store below are the only network
 requests the program makes; with the switch off the update makes none. An installed copy downloads a new version in
 the background and verifies it against the signed manifest; a notice and 设置 → 关于 then offer 重新启动以更新, which installs it at once and starts
-the new version. Otherwise it is installed silently as FinalTools exits (设置 → 常规 → 退出时自动安装更新, on by
-default) without starting it again, or, when Windows was shutting down or signing out, at the next start before
-anything else. It is never installed while FinalTools is in use. 检查更新 and 打开下载页面 are on 关于 too; retries
+the new version. 设置 → 常规 → 自动安装更新（闲置或退出时） is on by default. After a random wait of up to
+30 minutes, FinalTools checks every five seconds for five minutes without input, all its windows hidden and
+no action, plug-in or screenshot in progress. It then installs silently and restarts. A signed minimum above
+the running version skips the random wait. Exiting installs without restarting. If Windows ends the session,
+installation waits until next start. Turn automatic installation off to wait for the button instead.
+检查更新 and 打开下载页面 are on 关于 too. Retries
 on their own are bounded (a cut download hourly, three times; the install at start twice), and 检查更新 always
 works. A copy that was not installed by the installer, a development build (`cargo run`) and a test build install
 nothing; the last two never contact GitHub. The state lives in `%LOCALAPPDATA%\FinalTools\launcher\update.json`.
