@@ -84,6 +84,7 @@ impl H {
             .picks()
             .map(|(_, p)| match p {
                 Pick::Entry(r) => r.entry.name.display.to_string(),
+                Pick::Extension(r) => r.extension.display.to_string(),
                 Pick::Action(a) => a.action.display().into_owned(),
             })
             .collect()
@@ -95,6 +96,7 @@ impl H {
             .picks()
             .map(|(_, p)| match p {
                 Pick::Entry(r) => r.section,
+                Pick::Extension(r) => r.section,
                 Pick::Action(a) => a.section,
             })
             .collect()

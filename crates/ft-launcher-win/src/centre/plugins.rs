@@ -47,6 +47,8 @@ pub mod ids {
     pub const CONFIRM_UPDATE: Id = 1621;
     pub const CANCEL_UPDATE: Id = 1622;
     pub const REINSTALL: Id = 1623;
+    pub const SHOT: Id = 1624;
+    pub const RESUME_SHOT: Id = 1625;
 }
 
 /// The index as the app holds it.
@@ -96,6 +98,7 @@ pub struct BrokenNow {
 /// What the two pages show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginsNow {
+    pub shot: ft_shot_core::watch::Status,
     pub store_allowed: bool,
     /// Why this build never connects, if it never does (a development build, no key); the store page says it.
     pub offline: Option<String>,
@@ -112,6 +115,7 @@ pub struct PluginsNow {
 /// What the person asked of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginsAct {
+    Shot(bool),
     /// Fetch the index (the store page opened, 刷新, 检查插件更新).
     Refresh,
     /// Install or update the plug-in the index lists under this id, at the version the page showed.
@@ -458,6 +462,18 @@ fn installed_event(event: &Event) -> bool {
             });
             true
         }
+        Event::Click(ids::SHOT) => {
+            if let Some(on) = with_live(|l| l.now.shot.actions_and_hotkeys()) {
+                act(PluginsAct::Shot(!on));
+            }
+            true
+        }
+        Event::Click(ids::RESUME_SHOT) => {
+            if with_live(|l| l.now.shot) == Some(ft_shot_core::watch::Status::Paused) {
+                act(PluginsAct::Shot(true));
+            }
+            true
+        }
         Event::Click(ids::CHECK_UPDATES) => {
             if with_live(|l| can_connect(&l.now)).unwrap_or(false) {
                 act(PluginsAct::Refresh);
@@ -658,6 +674,10 @@ fn store_items(l: &Live, out: &mut Vec<Item>) {
 
 fn installed_items(l: &Live, out: &mut Vec<Item>) {
     let now = &l.now;
+    out.push(kit::switch(ids::SHOT, "截图与贴图（内置）", now.shot.actions_and_hotkeys()));
+    if now.shot == ft_shot_core::watch::Status::Paused {
+        out.push(kit::buttons([kit::button_if(ids::RESUME_SHOT, now.shot.label(), true)]));
+    }
     out.push(kit::buttons([kit::button_if(ids::CHECK_UPDATES, text::CHECK_UPDATES, can_connect(now))]));
     let (status, warn) = store_status(now);
     if warn || matches!(now.index, IndexNow::Fetching) {
@@ -829,7 +849,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn now() -> PluginsNow {
-        PluginsNow { store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], busy: None, line: String::new() }
+        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], busy: None, line: String::new() }
     }
 
     fn set(now: PluginsNow) {
@@ -846,6 +866,10 @@ pub(crate) mod tests {
         ASKED.lock().unwrap().push(a.clone());
         let mut n = current().unwrap();
         match a {
+            PluginsAct::Shot(on) => {
+                use ft_shot_core::watch::Status;
+                n.shot = if on { Status::Enabled } else { Status::Disabled };
+            }
             PluginsAct::Refresh => n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")], age_secs: 0, refresh_failed: None },
             PluginsAct::Install { id, version } => {
                 n.installed.retain(|p| p.id != id);
@@ -1044,6 +1068,27 @@ pub(crate) mod tests {
             assert!(items.contains(&kit::warn(text::NEEDS_NEWER)));
             assert!(event(&Event::Click(ids::INSTALL)));
             assert_eq!(asked(), [], "a disabled button's click installs nothing");
+        });
+    }
+
+    #[test]
+    fn paused_builtin_stays_checked_and_can_resume_or_disable() {
+        use ft_shot_core::watch::Status;
+        with_fake(PluginsNow { shot: Status::Paused, ..now() }, || {
+            assert!(create(PageId::PluginsInstalled));
+            let checked = || items_now().iter().any(|i| matches!(i, Item::Switch { id: ids::SHOT, label, on: true } if label == "截图与贴图（内置）"));
+            assert!(checked());
+            let items = items_now();
+            assert_eq!(button(&items, ids::RESUME_SHOT).unwrap().label, "已暂停，点此重新启用");
+            for id in [ids::REMOVE, ids::UPDATE, ids::SAVE_KEYWORDS] {
+                assert!(button(&items, id).is_none());
+            }
+            assert!(event(&Event::Click(ids::RESUME_SHOT)));
+            assert!(checked());
+            assert!(button(&items_now(), ids::RESUME_SHOT).is_none());
+            assert!(event(&Event::Click(ids::SHOT)));
+            assert!(!checked());
+            assert_eq!(asked(), [PluginsAct::Shot(true), PluginsAct::Shot(false)]);
         });
     }
 

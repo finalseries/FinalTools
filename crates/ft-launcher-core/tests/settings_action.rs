@@ -78,6 +78,7 @@ impl H {
                     Action::Content(c) => (format!("content {}", c.kind().row().id), a.section),
                 },
                 Pick::Entry(e) => (e.entry.key.as_str().to_string(), e.section),
+                Pick::Extension(e) => (e.extension.key.as_str().to_string(), e.section),
             })
             .collect()
     }

@@ -5834,7 +5834,7 @@ fn now_of(l: &Live) -> PluginsNow {
     }
     let line = notes.join(" ");
     let (installed, broken) = installed_now(l);
-    PluginsNow { store_allowed: l.record.store_allowed, offline, index, installed, broken, busy, line }
+    PluginsNow { shot: super::shot::launcher::status(), store_allowed: l.record.store_allowed, offline, index, installed, broken, busy, line }
 }
 
 /// The pages: the values as they stand; `None` before [`start`].
@@ -5845,6 +5845,7 @@ pub(super) fn current() -> Option<PluginsNow> {
 /// The pages: one act. The answer is the values after it; a step that goes to the network reports later.
 pub(super) fn act(a: PluginsAct) -> PluginsNow {
     match a {
+        PluginsAct::Shot(on) => super::shot::launcher::switch(on),
         PluginsAct::Refresh => start_index(),
         PluginsAct::Install { id, version } => start_install(&id, version),
         PluginsAct::Remove(id) => remove(&id),
@@ -5884,7 +5885,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), busy: None, line: String::new() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), busy: None, line: String::new() })
 }
 
 /// The 常规 page: the switch as stored; `None` before [`start`].

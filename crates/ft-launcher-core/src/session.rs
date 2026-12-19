@@ -18,6 +18,7 @@ use ft_actions_core::settings::BringIn;
 
 use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
+use crate::name::IndexedName;
 use crate::placement::{dragged, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
 use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
 use crate::settings::{Hotkey, InputRetention, Settings};
@@ -69,6 +70,29 @@ pub struct Row {
     pub highlights: Vec<u32>,
 }
 
+/// Host-provided names are indexed just like built-ins. Keys stay stable across replacements.
+#[derive(Clone, Debug)]
+pub struct Extension {
+    pub key: EntryKey,
+    pub display: &'static str,
+    pub aliases: &'static [&'static str],
+    pub glyph: char,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtensionRow {
+    pub extension: Extension,
+    pub section: Section,
+    pub highlights: Vec<u32>,
+    pub matched: Option<Box<str>>,
+}
+
+#[derive(Clone, Debug)]
+enum Source {
+    Builtin(Named),
+    Extension(Extension),
+}
+
 /// An action shown in the result area (03's REQ-304). Only a named action can be pinned, recent or learned
 /// (03's REQ-305): [`EntryKey::for_named`] takes a [`Named`], and no content action converts to one.
 #[derive(Clone, Debug)]
@@ -108,6 +132,7 @@ pub enum Spot {
 pub enum Pick<'a> {
     Entry(&'a Row),
     Action(&'a ActionRow),
+    Extension(&'a ExtensionRow),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +151,7 @@ pub enum Line {
     Row(usize),
     /// An index into [`View::actions`].
     Action(usize),
+    Extension(usize),
     Status(Status),
 }
 
@@ -135,6 +161,7 @@ pub enum Line {
 pub struct View {
     pub rows: Vec<Row>,
     pub actions: Vec<ActionRow>,
+    pub extensions: Vec<ExtensionRow>,
     pub lines: Vec<Line>,
     /// The selected pick. With no action line, picks are the rows, so this is an index into `rows`.
     pub selected: Option<usize>,
@@ -143,10 +170,16 @@ pub struct View {
 }
 
 impl View {
+    fn push_extension(&mut self, extension: Extension, section: Section, highlights: Vec<u32>, matched: Option<Box<str>>) {
+        self.lines.push(Line::Extension(self.extensions.len()));
+        self.extensions.push(ExtensionRow { extension, section, highlights, matched });
+    }
+
     /// Every pick in display order, with its line.
     pub fn picks(&self) -> impl Iterator<Item = (usize, Pick<'_>)> + '_ {
         self.lines.iter().enumerate().filter_map(|(i, l)| match *l {
             Line::Row(r) => Some((i, Pick::Entry(&self.rows[r]))),
+            Line::Extension(e) => Some((i, Pick::Extension(&self.extensions[e]))),
             Line::Action(a) => Some((i, Pick::Action(&self.actions[a]))),
             Line::Header(_) | Line::Status(_) => None,
         })
@@ -157,7 +190,7 @@ impl View {
     }
 
     pub fn pick_count(&self) -> usize {
-        self.rows.len() + self.actions.len()
+        self.rows.len() + self.actions.len() + self.extensions.len()
     }
 
     /// The line that shows pick `n`.
@@ -432,6 +465,8 @@ pub enum Effect {
     Show { placement: Placement, text: String },
     /// `restore_previous`: give the focus back to the window that had it before the summon (REQ-02).
     Hide { restore_previous: bool },
+    /// Release the surface without transferring foreground permission to arbitrary processes.
+    HideForExtension,
     SetText(String),
     Redraw,
     Move(Placement),
@@ -439,6 +474,7 @@ pub enum Effect {
     /// Run an action; its outcome comes back as `ActionFinished` with this ticket. Tickets are shared with
     /// launches.
     Run { ticket: u64, action: Action },
+    RunExtension { ticket: u64, key: EntryKey },
     /// Open a tool while the launcher still shows; its outcome comes back as `ActionFinished` with this ticket.
     Tool { ticket: u64, tool: Tool },
     /// Show the item menu of this entry, at the selected row.
@@ -480,6 +516,7 @@ struct Running {
 /// What a running action keeps: the action itself, or, for one built from what was attached, only its kind and
 /// engine, so nothing of the content stays once the window hides (03's REQ-330, SAFE-303).
 enum Ran {
+    Extension(EntryKey),
     Action(Action),
     Attached { kind: ContentKind, engine: Option<Box<str>> },
 }
@@ -525,7 +562,7 @@ pub struct Session {
     /// 04-preferences' disabled entries (REQ-425): shown nowhere, kept everywhere.
     disabled: BTreeSet<EntryKey>,
     /// The named actions this build runs, with their lookup names.
-    named: Vec<Arc<NamedItem>>,
+    named: Vec<Arc<NamedItem<Source>>>,
     asking: Option<Asking>,
     /// A press cancelled the confirm step, or the step ended while a button that went down during it was down: that
     /// click's release opens nothing.
@@ -584,9 +621,12 @@ enum PickId {
 }
 
 /// The named actions a session can find, with their lookup names indexed once per process: they never change.
-fn named_items() -> &'static [Arc<NamedItem>] {
-    static ITEMS: OnceLock<Vec<Arc<NamedItem>>> = OnceLock::new();
-    ITEMS.get_or_init(|| NAMED.iter().filter(|r| route(r.action).is_some()).map(|r| Arc::new(NamedItem::new(r.action))).collect())
+fn named_items() -> &'static [Arc<NamedItem<Source>>] {
+    static ITEMS: OnceLock<Vec<Arc<NamedItem<Source>>>> = OnceLock::new();
+    ITEMS.get_or_init(|| NAMED.iter().filter(|r| route(r.action).is_some()).map(|r| {
+        let NamedItem { action, key, names } = NamedItem::new(r.action);
+        Arc::new(NamedItem { action: Source::Builtin(action), key, names })
+    }).collect())
 }
 
 impl Session {
@@ -635,6 +675,38 @@ impl Session {
             confirm_only: None,
             reserved: 0,
         }
+    }
+
+    /// Replace the host's entire source. Keep pins and history for absent keys, but
+    /// drop stale selections and menus, including a press awaiting mouse release.
+    pub fn replace_extensions(&mut self, extensions: impl IntoIterator<Item = Extension>, screenshot_name: Option<&str>) {
+        self.named = named_items().to_vec();
+        if let Some(name) = screenshot_name {
+            if let Some(item) = self.named.iter_mut().find(|i| matches!(i.action, Source::Builtin(Named::Screenshot))) {
+                Arc::make_mut(item).names.insert(0, IndexedName::new(name));
+            }
+        }
+        self.named.extend(extensions.into_iter().map(|e| {
+            let names = std::iter::once(e.display).chain(e.aliases.iter().copied()).map(IndexedName::new).collect();
+            Arc::new(NamedItem { key: e.key.clone(), action: Source::Extension(e), names })
+        }));
+        self.menu = None;
+        self.swallow_release |= self.last_press.take().is_some();
+        if self.visible {
+            self.rebuild_view();
+        }
+    }
+
+    pub fn named_display(&self, n: Named) -> &str {
+        self.named.iter().find(|i| matches!(i.action, Source::Builtin(b) if b == n))
+            .map_or(n.row().display, |i| &i.names[0].display)
+    }
+
+    fn extension(&self, key: &EntryKey) -> Option<&Extension> {
+        self.named.iter().find_map(|i| match &i.action {
+            Source::Extension(e) if &e.key == key => Some(e),
+            _ => None,
+        })
     }
 
     pub fn settings(&self) -> &Settings {
@@ -733,7 +805,7 @@ impl Session {
     /// A target's name and kind: an entry's display name, or a named action's; `None` when it names nothing now.
     pub fn target_label(&self, key: &EntryKey) -> Option<(String, TargetKind)> {
         match key.named() {
-            Some(n) => route(n).map(|_| (n.row().display.to_string(), TargetKind::Named)),
+            Some(n) => route(n).map(|_| (self.named_display(n).to_string(), TargetKind::Named)),
             None => self.set.get(key).map(|i| {
                 let kind = if i.entry.is_system() { TargetKind::System } else { TargetKind::UserItem };
                 (i.entry.name.display.to_string(), kind)
@@ -745,9 +817,9 @@ impl Session {
     /// every entry and every named action this build runs, disabled ones included, in the input window's order;
     /// never a content action. Empty text gives the named actions in their order.
     pub fn targets(&mut self, text: &str) -> Vec<EntryKey> {
-        let all: Vec<Arc<NamedItem>> = named_items().to_vec();
+        let all: Vec<_> = self.named.iter().filter(|i| matches!(i.action, Source::Builtin(_))).cloned().collect();
         let Some(q) = Query::parse(text) else {
-            return all.iter().map(|i| EntryKey::for_named(i.action)).collect();
+            return all.iter().map(|i| i.key.clone()).collect();
         };
         let hits = search(&q, &self.set, &self.user.history, true, &mut self.matcher);
         let named = search_named(&q, &all, &self.user.history, &mut self.matcher);
@@ -755,7 +827,7 @@ impl Session {
             .into_iter()
             .filter_map(|r| match r {
                 Ranked::Entry(h) => Some(h.entry.key.clone()),
-                Ranked::Named(h) => Some(EntryKey::for_named(h.item.action)),
+                Ranked::Named(h) => Some(h.item.key.clone()),
                 Ranked::Content(_) => None,
             })
             .collect()
@@ -837,6 +909,7 @@ impl Session {
 
     fn pick_id(&self, n: usize) -> Option<PickId> {
         match self.view.pick(n)? {
+            Pick::Extension(r) => Some(PickId::Entry(r.extension.key.clone(), r.section)),
             Pick::Entry(r) => Some(PickId::Entry(r.entry.key.clone(), r.section)),
             Pick::Action(a) => Some(match self.front_row(a) {
                 Some(b) => PickId::Front(b, a.section),
@@ -981,8 +1054,12 @@ impl Session {
                 // unpin and removal from the recent area only (03's REQ-304).
                 let shown = match (self.visible, self.view.pick(n)) {
                     (true, Some(Pick::Entry(row))) => Some((row.entry.key.clone(), self.menu_items(row), self.row_query(row.section))),
-                    (true, Some(Pick::Action(ActionRow { action: Action::Named(a), section, .. }))) => {
-                        let key = EntryKey::for_named(*a);
+                    (true, Some(pick)) => {
+                        let (key, section) = match pick {
+                            Pick::Action(ActionRow { action: Action::Named(a), section, .. }) => (EntryKey::for_named(*a), section),
+                            Pick::Extension(r) => (r.extension.key.clone(), &r.section),
+                            _ => return out,
+                        };
                         let mut items = vec![if self.user.pinned.contains(&key) { MenuItem::Unpin } else { MenuItem::Pin }];
                         if *section == Section::Recent {
                             items.push(MenuItem::RemoveFromRecents);
@@ -1087,6 +1164,12 @@ impl Session {
                 // failure records nothing (03's REQ-307), and neither does a cancelled tool.
                 if let Some(r) = self.running.remove(&ticket) {
                     match (r.ran, outcome) {
+                        (Ran::Extension(key), ActionOutcome::Done) if self.extension(&key).is_some() => {
+                            self.user.record_open(r.query.as_deref(), &key);
+                            out.push(Effect::SaveUserData);
+                            self.refresh(&mut out);
+                        }
+                        (Ran::Extension(_), _) => {}
                         (Ran::Action(Action::Named(n)), ActionOutcome::Done) => {
                             self.user.record_open(r.query.as_deref(), &EntryKey::for_named(n));
                             out.push(Effect::SaveUserData);
@@ -1304,6 +1387,11 @@ impl Session {
     }
 
     fn hide(&mut self, now: u64, restore_previous: bool, out: &mut Vec<Effect>) {
+        self.finish_hide(now);
+        out.push(Effect::Hide { restore_previous });
+    }
+
+    fn finish_hide(&mut self, now: u64) {
         self.visible = false;
         self.menu = None;
         // Hiding cancels the confirm step (03's REQ-311, SAFE-301).
@@ -1320,7 +1408,6 @@ impl Session {
         if self.attached.take().is_some() || had_front {
             self.rebuild_view();
         }
-        out.push(Effect::Hide { restore_previous });
     }
 
     fn key(&mut self, now: u64, key: Key, out: &mut Vec<Effect>) {
@@ -1375,6 +1462,16 @@ impl Session {
     /// Opens pick `n`: an entry launches, an action runs.
     fn open(&mut self, now: u64, n: usize, out: &mut Vec<Effect>) {
         match self.view.pick(n) {
+            Some(Pick::Extension(row)) => {
+                let key = row.extension.key.clone();
+                let query = self.row_query(row.section);
+                let ticket = self.next_ticket;
+                self.next_ticket += 1;
+                self.running.insert(ticket, Running { ran: Ran::Extension(key.clone()), query });
+                self.finish_hide(now);
+                out.push(Effect::HideForExtension);
+                out.push(Effect::RunExtension { ticket, key });
+            }
             Some(Pick::Entry(row)) => {
                 if self.disabled.contains(&row.entry.key) {
                     return;
@@ -1615,7 +1712,8 @@ impl Session {
         if menu.key != key || !menu.items.contains(&item) {
             return;
         }
-        let entry = match self.resolve(&key) {
+        let target = if self.extension(&key).is_some() { Some(Target::Named) } else { self.resolve(&key) };
+        let entry = match target {
             Some(Target::Entry(entry)) => entry,
             Some(Target::Named) => {
                 match item {
@@ -1693,7 +1791,7 @@ impl Session {
             }
             Command::ClearHistory => self.user.clear_history(),
             Command::Pin(key) => {
-                if self.resolve(&key).is_none() {
+                if self.resolve(&key).is_none() && self.extension(&key).is_none() {
                     return;
                 }
                 self.user.pin(&key);
@@ -1755,7 +1853,10 @@ impl Session {
                 // 04-preferences' REQ-425: a disabled entry is in no result.
                 hits.retain(|h| !self.disabled.contains(&h.entry.key));
                 // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
-                let on: Vec<Arc<NamedItem>> = self.named.iter().filter(|i| self.actions.enabled(i.action)).cloned().collect();
+                let on: Vec<_> = self.named.iter().filter(|i| match i.action {
+                    Source::Builtin(n) => self.actions.enabled(n),
+                    Source::Extension(_) => true,
+                }).cloned().collect();
                 let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
                 // 03's REQ-302, REQ-303: the actions on what is attached, or else on the window in front, join the
                 // name search; with something attached nothing searches or recognizes the typed text.
@@ -1771,9 +1872,16 @@ impl Session {
                             view.rows.push(Row { entry: h.entry, section: Section::Results, alias: h.alias, matched: h.matched, highlights: h.m.highlights });
                         }
                         Ranked::Named(h) => {
+                            let action = match &h.item.action {
+                                Source::Builtin(n) => Action::Named(*n),
+                                Source::Extension(e) => {
+                                    view.push_extension(e.clone(), Section::Results, h.m.highlights, h.matched);
+                                    continue;
+                                }
+                            };
                             view.lines.push(Line::Action(view.actions.len()));
                             view.actions.push(ActionRow {
-                                action: Action::Named(h.item.action),
+                                action,
                                 section: Section::Results,
                                 highlights: h.m.highlights,
                                 matched: h.matched,
@@ -1814,7 +1922,7 @@ impl Session {
                 }
             }
             None => {
-                let (pinned, recent) = empty_areas_without(&self.set, &self.user, &self.settings, &self.actions, &self.disabled);
+                let (pinned, recent) = areas(&self.set, &self.user, &self.settings, &self.actions, &self.disabled, |k| self.extension(k).cloned());
                 for (section, list) in [(Section::Pinned, pinned), (Section::Recent, recent)] {
                     if list.is_empty() {
                         continue;
@@ -1822,6 +1930,7 @@ impl Session {
                     view.lines.push(Line::Header(section));
                     for z in list {
                         match z {
+                            Zoned::Extension(e) => view.push_extension(e, section, Vec::new(), None),
                             Zoned::Entry(entry) => {
                                 view.lines.push(Line::Row(view.rows.len()));
                                 view.rows.push(Row { entry, section, alias: None, matched: None, highlights: Vec::new() });
@@ -1861,6 +1970,7 @@ fn section_of(c: &ContentAction) -> Section {
 /// What a pinned or recent key shows as.
 #[derive(Clone, Debug)]
 pub enum Zoned {
+    Extension(Extension),
     Entry(Arc<Entry>),
     Named(Named),
 }
@@ -1881,13 +1991,25 @@ pub fn empty_areas_without(
     actions: &ActionSettings,
     disabled: &BTreeSet<EntryKey>,
 ) -> (Vec<Zoned>, Vec<Zoned>) {
+    areas(set, user, settings, actions, disabled, |_| None)
+}
+
+fn areas(
+    set: &SearchSet,
+    user: &UserData,
+    settings: &Settings,
+    actions: &ActionSettings,
+    disabled: &BTreeSet<EntryKey>,
+    extension: impl Fn(&EntryKey) -> Option<Extension>,
+) -> (Vec<Zoned>, Vec<Zoned>) {
     // While "search local apps" is off, entries from the REQ-20 sources are not shown in either area; their
     // pins and recents stay recorded, so turning the setting on shows them again in the same order (the
     // code owner's answer of 2026-12-04). The display limits apply to what is shown.
     let resolve = |k: &EntryKey| match k.named() {
         Some(n) => (route(n).is_some() && actions.enabled(n)).then_some(Zoned::Named(n)),
         None if disabled.contains(k) => None,
-        None => set.get(k).map(|i| i.entry.clone()).filter(|e| settings.search_local_apps || !e.is_system()).map(Zoned::Entry),
+        None => set.get(k).map(|i| i.entry.clone()).filter(|e| settings.search_local_apps || !e.is_system()).map(Zoned::Entry)
+            .or_else(|| extension(k).map(Zoned::Extension)),
     };
     let pinned: Vec<Zoned> = user.pinned.iter().filter_map(resolve).take(settings.pinned_limit as usize).collect();
     let recent: Vec<Zoned> = if settings.show_recents {

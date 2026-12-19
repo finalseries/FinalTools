@@ -552,6 +552,7 @@ pub fn run(opts: Options) -> i32 {
     if !opts.data_dir_given {
         return 5;
     }
+    let fresh = shot::launcher::fresh(&opts.data_dir);
     let Ok(store) = Store::open(&opts.data_dir) else {
         refuse(&format!("无法使用数据文件夹 {}。", opts.data_dir.display()));
         return 2;
@@ -620,6 +621,7 @@ pub fn run(opts: Options) -> i32 {
     let tap = Arc::new(Tap::default());
     tap.want(action_settings.bring_in.limit());
     let mut session = Session::with_actions(settings.clone(), user, monitors.infos.clone(), action_settings);
+    shot::launcher::init(&mut session, &opts.data_dir, fresh);
     // 04's 停用的条目 (REQ-425): the session leaves them out from its first showing.
     let _ = session.handle(0, Event::DisabledEntries(disabled_set(&prefs)));
     // Both registered here, before the window is named (S-01); what came of it is announced once the app exists.
@@ -2754,6 +2756,10 @@ fn front_read_late() {
 /// One event through the surface, then its effects, in order. `at` is where a summon it hands to a session
 /// places the window; only `Hotkey` and `Summon` hand one on.
 fn surface_step(event: surface::Event<HWND>, at: Option<PlaceInput>) {
+    surface_step_for(event, at, false);
+}
+
+fn surface_step_for(event: surface::Event<HWND>, at: Option<PlaceInput>, extension: bool) {
     let effects = with(|a| {
         if is_showing(&event) {
             a.showings += 1;
@@ -2763,11 +2769,11 @@ fn surface_step(event: surface::Event<HWND>, at: Option<PlaceInput>) {
     })
     .unwrap_or_default();
     for e in effects {
-        apply_surface(e, at);
+        apply_surface(e, at, extension);
     }
 }
 
-fn apply_surface(effect: surface::Effect<HWND>, at: Option<PlaceInput>) {
+fn apply_surface(effect: surface::Effect<HWND>, at: Option<PlaceInput>, extension: bool) {
     match effect {
         surface::Effect::Deliver { mode: Mode::Launcher, input } => {
             let event = match (input, at) {
@@ -2807,7 +2813,7 @@ fn apply_surface(effect: surface::Effect<HWND>, at: Option<PlaceInput>) {
             history_dispatch(event);
         }
         surface::Effect::Refused { .. } => log("hotkey: the summon gate refused"),
-        surface::Effect::Hide(how) => hide_window(how),
+        surface::Effect::Hide(how) => hide_window(how, extension),
     }
 }
 
@@ -2872,7 +2878,7 @@ fn pasted() {
 }
 
 /// Hands the foreground on as the surface says, then hides the window.
-fn hide_window(how: surface::Hide<HWND>) {
+fn hide_window(how: surface::Hide<HWND>, extension: bool) {
     let h = handles();
     // SAFETY: handing the foreground on and hiding our own window; no borrow is held.
     unsafe {
@@ -2881,6 +2887,8 @@ fn hide_window(how: surface::Hide<HWND>) {
                 let back = origin.is_some_and(|w| IsWindow(Some(w)).as_bool() && SetForegroundWindow(w).as_bool());
                 trace(|| format!("hide: previous window {} given the foreground {back}", describe(origin.unwrap_or_default())));
             }
+            // The supervisor grants permission only to its own child before sending Run.
+            surface::Hide::Release if extension => {}
             surface::Hide::Release => {
                 // The entry about to be opened may take the foreground (REQ-77).
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -2936,7 +2944,9 @@ fn apply(effect: Effect) {
                 a.indexer.send(ToIndexer::Summoned { user_items });
             });
         }
-        Effect::Hide { restore_previous } => {
+        Effect::Hide { .. } | Effect::HideForExtension => {
+            let restore = matches!(effect, Effect::Hide { restore_previous: true });
+            let extension = matches!(effect, Effect::HideForExtension);
             // 08-plugins: the window's hide closes the open panel; the plug-in is told and the box starts empty.
             if with(|a| a.plugins.is_open()).unwrap_or(false) {
                 gui::leave_panel();
@@ -2950,7 +2960,7 @@ fn apply(effect: Effect) {
                 // The hide forgets the origin; an action run right after keeps it (REQ-306).
                 a.hidden_origin = a.surface.origin();
             });
-            surface_step(surface::Event::Hidden { mode: Mode::Launcher, restore: restore_previous }, None);
+            surface_step_for(surface::Event::Hidden { mode: Mode::Launcher, restore }, None, extension);
         }
         Effect::SetText(text) => set_text(&text),
         Effect::Redraw => {
@@ -2978,6 +2988,13 @@ fn apply(effect: Effect) {
             });
             if spawned.is_err() {
                 dispatch(Event::LaunchFinished { ticket, outcome: LaunchOutcome::Failed });
+            }
+        }
+        Effect::RunExtension { ticket, key } => {
+            // Hide has already detached the launcher without restoring the origin.
+            let origin = with(|a| a.hidden_origin.take()).flatten().map_or(0, |w| w.0 as u64);
+            if !shot::launcher::invoke(ticket, &key, origin) {
+                action_finished(ticket, ActionOutcome::Cancelled);
             }
         }
         Effect::Run { ticket, action } => {
@@ -5181,11 +5198,24 @@ fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
     ]
 }
 
+/// An action line as the session shows it: a renamed built-in shows its new name, marked where the match falls in it.
+fn displayed_action(session: &Session, row: &ActionRow) -> (Marked, Marked, char) {
+    let name = match row.action {
+        Action::Named(n) => session.named_display(n).to_owned(),
+        _ => row.action.display().into_owned(),
+    };
+    labelled_action_text(row, name)
+}
+
+#[cfg(test)]
+fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
+    labelled_action_text(row, row.action.display().into_owned())
+}
+
 /// Preserve the branded label when the winning lookup name is part of it.
 /// Otherwise show the alternate name itself so highlights always have a home.
-fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
+fn labelled_action_text(row: &ActionRow, name: String) -> (Marked, Marked, char) {
     let (target, glyph) = action_face(&row.action);
-    let name = row.action.display().into_owned();
     let marked = |text: String, byte: usize| {
         let shift = text[..byte].chars().count() as u32;
         let marks = row.highlights.iter().map(|i| i + shift).collect();
@@ -5240,8 +5270,8 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for line in v.lines.iter().skip(v.top).take(n) {
-        let selected = matches!(line, Line::Row(_) | Line::Action(_)) && v.selected == Some(pick) && !plugin_selected;
-        if matches!(line, Line::Row(_) | Line::Action(_)) {
+        let selected = matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_)) && v.selected == Some(pick) && !plugin_selected;
+        if matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_)) {
             pick += 1;
         }
         lines.push(match line {
@@ -5249,9 +5279,20 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             Line::Header(Section::Recent) => SceneLine::Header("最近".into()),
             Line::Header(Section::Results | Section::Recognized | Section::WebSearch | Section::Front) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
+            Line::Extension(j) => {
+                let row = &v.extensions[*j];
+                let mut name = Marked::plain(row.extension.display);
+                let second = if let Some(alias) = &row.matched {
+                    Marked { text: alias.to_string(), marks: row.highlights.clone() }
+                } else {
+                    name.marks.clone_from(&row.highlights);
+                    Marked::plain("截图与贴图")
+                };
+                SceneLine::Action { selected, name, second: Some(second), glyph: row.extension.glyph }
+            }
             Line::Action(j) => {
                 let row = &v.actions[*j];
-                let (name, mut second, glyph) = action_text(row);
+                let (name, mut second, glyph) = displayed_action(&a.session, row);
                 // A target from what was attached, or a folder, may hold line breaks and run long: one line, cut short.
                 if row.matched.is_none() {
                     let file = matches!(row.action, Action::Content(ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_)));
@@ -6390,6 +6431,10 @@ fn write_test_state() {
                         row.entry.key.as_str()
                     ));
                 }
+                Line::Extension(j) => {
+                    let row = &v.extensions[*j];
+                    out.push_str(&format!("action\t{:?}\t{}\t{}\t截图与贴图\n", row.section, row.extension.display, row.extension.key.as_str()));
+                }
                 // 03: one line per action, the second line it shows as its target.
                 Line::Action(j) => {
                     let row = &v.actions[*j];
@@ -6399,14 +6444,17 @@ fn write_test_state() {
                     };
                     let (target, _) = action_face(&row.action);
                     let target = shown_target(target, a.session.attachment().is_some());
-                    out.push_str(&format!("action\t{:?}\t{}\t{id}\t{target}\n", row.section, row.action.display()));
+                    out.push_str(&format!("action\t{:?}\t{}\t{id}\t{target}\n", row.section, displayed_action(&a.session, row).0.text));
                 }
             }
         }
         // The selected pick: which list, and its index there.
         out.push_str(&match v.selected.and_then(|n| v.line_of_pick(n)).map(|l| v.lines[l]) {
             Some(Line::Row(r)) => format!("pick\trow\t{r}\n"),
-            Some(Line::Action(j)) => format!("pick\taction\t{j}\n"),
+            Some(Line::Extension(_) | Line::Action(_)) => {
+                let j = v.picks().take(v.selected.unwrap_or(0)).filter(|(i, _)| !matches!(v.lines[*i], Line::Row(_))).count();
+                format!("pick\taction\t{j}\n")
+            }
             _ => "pick\t-\n".to_string(),
         });
         for handed in a.recorder.handed() {
@@ -7396,6 +7444,20 @@ mod tests {
                 assert!(l.marks.iter().all(|&i| (i as usize) < l.text.chars().count()));
             }
         }
+    }
+
+    /// A renamed built-in found by its original name: the marks sit on that name inside the shown label.
+    #[test]
+    fn a_renamed_action_marks_the_matched_name_in_its_shown_label() {
+        let (mut s, _) = shown_session();
+        s.replace_extensions([], Some("系统截图工具"));
+        let original = Named::Screenshot.row().display;
+        let count = original.chars().count() as u32;
+        let row = ActionRow { action: Action::Named(Named::Screenshot), section: Section::Results, matched: Some(original.into()), highlights: (0..count).collect() };
+        let (name, _, _) = displayed_action(&s, &row);
+        assert_eq!(name.text, "系统截图工具");
+        let marked: String = name.marks.iter().map(|&i| name.text.chars().nth(i as usize).unwrap()).collect();
+        assert!(name.marks.is_empty() || marked == original, "marks {:?} spell {marked:?} in {:?}", name.marks, name.text);
     }
 
     /// A configured engine's name is the user's text too: the failure notice clips it as it clips an address.

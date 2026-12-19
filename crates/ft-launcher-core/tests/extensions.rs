@@ -1,0 +1,85 @@
+//! The host may swap its action source while the launcher is already visible.
+use ft_actions_core::registry::Named;
+use ft_launcher_core::{
+    catalog::EntryKey,
+    placement::{Dpi, MonitorInfo, PlaceInput, RectPx},
+    session::{Action, ActionOutcome, Effect, Event, Extension, Key, MenuItem, Section, Session},
+};
+
+fn summon(s: &mut Session) {
+    let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+    s.handle(1, Event::Hotkey { focused: false, at });
+    s.handle(2, Event::TextChanged(String::new()));
+}
+
+fn session() -> Session {
+    let bounds = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let screen = MonitorInfo { primary: true, bounds, work: bounds, dpi: Dpi(96) };
+    let mut s = Session::with_actions(Default::default(), Default::default(), vec![screen], Default::default());
+    summon(&mut s);
+    s
+}
+
+fn capture() -> Extension {
+    Extension { key: EntryKey::new("shot|capture"), display: "截图", aliases: &["畫面", "Screenshot"], glyph: 'x' }
+}
+
+#[test]
+fn replacing_results_retains_builtin_identity_and_aliases() {
+    let mut s = session();
+    let key = EntryKey::for_named(Named::Screenshot);
+    s.handle(3, Event::TextChanged("截图".into()));
+    s.replace_extensions([capture()], Some("系统截图工具"));
+    assert_eq!(s.named_display(Named::Screenshot), "系统截图工具");
+    assert_eq!(s.target_label(&key).unwrap().0, "系统截图工具");
+    assert_eq!(s.view().extensions[0].extension.display, "截图");
+    let builtin = |s: &Session| s.view().actions.iter().any(|a| a.action == Action::Named(Named::Screenshot));
+    assert!(builtin(&s));
+    for query in ["系统截图工具", "截图", "截屏", "截圖", "螢幕截圖", "Screenshot"] {
+        s.handle(4, Event::TextChanged(query.into()));
+        assert!(builtin(&s), "{query}");
+    }
+    s.handle(5, Event::TextChanged("jietu".into()));
+    assert_eq!(s.view().extensions.len(), 1);
+    s.handle(6, Event::TextChanged("畫面".into()));
+    assert_eq!(s.view().extensions[0].matched.as_deref(), Some("畫面"));
+    s.replace_extensions([Extension { key: EntryKey::new("other"), display: "画面", aliases: &[], glyph: 'y' }], None);
+    assert!(s.view().extensions.is_empty());
+    s.handle(7, Event::TextChanged("画面".into()));
+    assert_eq!(s.view().extensions[0].extension.key.as_str(), "other");
+    s.replace_extensions([], None);
+    assert!(s.view().extensions.is_empty());
+    assert_eq!(s.named_display(Named::Screenshot), "截图");
+    s.handle(8, Event::TextChanged("截图".into()));
+    assert!(builtin(&s));
+    assert!(s.view().extensions.is_empty());
+}
+
+#[test]
+fn extension_hides_first_learns_on_dispatch_and_keeps_pins_while_disabled() {
+    let mut s = session();
+    s.replace_extensions([capture()], None);
+    s.handle(3, Event::TextChanged("畫面".into()));
+    let effects = s.handle(4, Event::Key { key: Key::Enter, composing: false });
+    let [Effect::HideForExtension, Effect::RunExtension { ticket, key }] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*key, capture().key);
+    assert!(s.user().recents.is_empty());
+    s.handle(5, Event::ActionFinished { ticket: *ticket, outcome: ActionOutcome::Done });
+    assert_eq!(s.user().history.total(key), 1);
+    summon(&mut s);
+    assert_eq!(s.view().extensions[0].section, Section::Recent);
+    let menu = s.handle(6, Event::RowMenu(0));
+    assert!(matches!(menu.last(), Some(Effect::ShowMenu { items, .. }) if items == &[MenuItem::Pin, MenuItem::RemoveFromRecents]));
+    s.handle(7, Event::MenuChosen { key: key.clone(), item: MenuItem::Pin });
+    assert_eq!(s.view().extensions[0].section, Section::Pinned);
+    s.replace_extensions([], None);
+    assert!(s.view().extensions.is_empty());
+    assert!(s.user().pinned.contains(key));
+    s.replace_extensions([capture()], None);
+    assert_eq!(s.view().extensions[0].section, Section::Pinned);
+    s.handle(8, Event::RowMenu(0));
+    s.handle(9, Event::MenuChosen { key: key.clone(), item: MenuItem::Unpin });
+    assert_eq!(s.view().extensions[0].section, Section::Recent);
+}
