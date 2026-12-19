@@ -408,6 +408,8 @@ fn median_summon(app: &Launcher, hung: bool) -> Duration {
         type_text("q");
         app.wait("input above overlay", |s| s.text == "q");
         press(VK_ESCAPE);
+        app.wait_shown("first Escape clears the query", |s| s.text.is_empty());
+        press(VK_ESCAPE);
         assert!(wait_until(TWO, || !app.shown()));
         if let Some(hwnd) = overlay {
             invoke(app, END);
@@ -427,9 +429,10 @@ fn summon_above_hung_overlay_within_median_budget() {
     let app = setup.start_test_build();
     invoke(&app, DISABLE);
     let disabled = median_summon(&app, false);
+    eprintln!("20 summons, median disabled={disabled:?}");
     invoke(&app, ENABLE);
     let hung = median_summon(&app, true);
-    eprintln!("20 summons per condition, median disabled={disabled:?} hung={hung:?}");
+    eprintln!("20 summons, median hung={hung:?}");
     assert!(hung <= disabled + Duration::from_millis(100));
     app.quit_clean();
 }
