@@ -48,6 +48,11 @@ pub const TEST_ACTIONS: &[Action] = &[
 #[cfg(not(feature = "shot-test-actions"))]
 pub const TEST_ACTIONS: &[Action] = &[];
 
+/// Acceptance overlay's 输出为贴图 button. These (left, top, right, bottom)
+/// offsets from the primary monitor's center are physical pixels at every DPI.
+#[cfg(feature = "shot-test-actions")]
+pub const TEST_PIN_BUTTON: (i32, i32, i32, i32) = (-100, 0, 100, 48);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuitReason {
