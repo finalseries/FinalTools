@@ -118,8 +118,10 @@ for the next start: an unknown staging folder or folder stops the cleaning, and 
 plug-ins folder or mark leaves `plugins.json` and `disabled.txt` alone; an unknown `disabled.txt` is left alone. The
 pages go on as they are: a plug-ins folder that cannot be listed keeps the list the page showed; a `disabled.txt`
 that cannot be read keeps the one last read, or, with none read yet, shows each plug-in 状态未知 (never on) with the
-line 无法读取停用列表…, and 停用/启用 is not offered; a `plugins.json` that cannot be read leaves the settings unknown:
-the store does not connect this run, nothing is written over the file, and the page says 无法读取插件设置文件….
+line 无法读取停用列表…, and 停用/启用 is not offered (what 停用 or 启用 just wrote is shown, whatever a read after it
+gives); a `plugins.json` that cannot be read, or that is there and cannot be understood (not JSON, not a record, a
+format this build does not know), leaves the settings unknown: the file is kept byte for byte, the start makes no
+settings, the store does not connect this run, no save writes over it, and the page says 无法读取插件设置文件….
 
 `install::install` over an `Fs` (the real disk is `StdFs`; the tests drive a disk in memory that refuses, or cuts
 the run at, one chosen operation): the `.new` folder is made and the files written, with the mark `.install`; an
@@ -145,8 +147,8 @@ back where nothing is under its name (a rename that fails keeps it, and the id's
 retires the backups of an id that has a folder, and removes what is not a backup; then the plug-ins are listed with
 their marks, the settings of a plug-in that is gone are forgotten (not for a backup still waiting), a folder whose
 mark the record has no entry for (a first install whose write of `plugins.json` never happened), or only another
-installation's, is given an entry of its own (the defaults, with the folder's mark), and the ids that are gone leave
-`disabled.txt`. The app writes `plugins.json` when an entry was forgotten or made. `scan` lists every folder named
+installation's, is given an entry of its own (the defaults, with the folder's mark), an entry that names no
+installation is given the folder's mark (its keywords kept), and the ids that are gone leave `disabled.txt`. The app writes `plugins.json` when an entry was forgotten or made. `scan` lists every folder named
 like an id with its manifest checked (the id must be the folder's, the module must be there). `plugins.json` is
 read and written through the same `Fs` as the steps (`install::read_record`, `install::write_record`:
 `plugins.json.tmp`, then renamed over it in one step).
@@ -181,7 +183,10 @@ first install's number, written into the plug-in's folder as `.install` and carr
 over settings that name another installation (a removal whose write of `plugins.json` never happened) starts from
 the defaults, and so does a start that finds the folder's mark is not the settings' own: a plug-in installed again
 never takes the settings of the one removed. A start that finds a folder with a mark and no entry for it makes one
-(the defaults, with that mark). The input window's use of the
+(the defaults, with that mark). Keywords the person saves are bound to the installation on disk
+(`install::set_keywords`: the mark of the plug-in as it stands): while staging, the folder or the mark cannot be
+read nothing is set and the page says 暂时无法读取插件文件夹，关键字未保存，请稍后再试。, so an entry is never written
+without the installation it belongs to; an entry of another installation is not carried over by the edit. The input window's use of the
 keywords is PR 2's; this file is where it reads them.
 
 `plugins/disabled.txt` (`install::DISABLED`): the plug-ins the person turned off with 停用, one id per line, the
@@ -231,7 +236,7 @@ before the switch moves.
 
 ## 7. Tests
 
-- `ft-plugin-store` (56): the zip reader's every refusal (device names, local headers that differ from the
+- `ft-plugin-store` (57): the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
   do not line up); the index's addresses, the asset rule, a good index back to its file, each entry rule and the
@@ -246,7 +251,9 @@ before the switch moves.
   back, the settings forgotten only for a plug-in that is gone and kept apart by the mark, a query the disk cannot
   answer changing nothing (a staging listing, whether a folder is there, a mark, `disabled.txt`; the real disk's
   answer to a name it cannot look up is an error), an install that cannot tell a waiting backup from nothing
-  changing nothing, a start giving an entry to a plug-in whose install was never written, `plugins.json` read and
+  changing nothing, a start giving an entry to a plug-in whose install was never written, keywords edited between
+  two starts bound to the folder's mark (none set while it cannot be read; an entry that names no installation
+  given the mark by the healthy start), `plugins.json` read and
   written through the disk, the scan, the real disk once in a temporary folder, and the sequences above
   (`every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invariants`); the redirect hosts; the
   permissions an update adds.
@@ -260,7 +267,9 @@ before the switch moves.
   index comes sends no request for the signature; a failed refresh keeps the list with its failure; the redirect
   rule of a normal and a test build; 停用 and 启用 writing `disabled.txt` (a write that fails said, 移除 taking the id
   off); a `disabled.txt` that cannot be read keeping the last one read or showing 状态未知, and a `plugins.json` that
-  cannot be read never written over, with the store off; the switch turned off while a package comes from a loopback server (no request
+  cannot be read, or cannot be understood (not JSON, an unknown format), kept byte for byte through a start over a
+  plug-in it would record and through every save, with the store off; keywords saved bound to the mark, refused
+  with 请稍后再试 while it cannot be read; the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
   list does not have saying so; the two pages:
   opening 商店 fetches once, search, the details and 安装, the marks, why the page does not connect and that it offers

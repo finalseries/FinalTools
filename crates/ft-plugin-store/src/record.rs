@@ -48,12 +48,19 @@ impl Record {
         self.plugins.get(id).cloned().unwrap_or_default()
     }
 
-    /// The person's keywords for `id`, checked; `None` puts the manifest's back.
-    pub fn set_keywords(&mut self, id: &str, keywords: Option<Vec<String>>) -> Result<(), KeywordsRefusal> {
+    /// The person's keywords for `id`, checked; `None` puts the manifest's back. The settings are bound to `install`,
+    /// the mark of the installation on disk (none for a folder that has no mark): settings that name another
+    /// installation are not carried over, and settings that name none take this one's.
+    pub fn set_keywords(&mut self, id: &str, keywords: Option<Vec<String>>, install: Option<&str>) -> Result<(), KeywordsRefusal> {
         if let Some(k) = &keywords {
             check_keywords(k)?;
         }
-        self.plugins.entry(id.to_string()).or_default().keywords = keywords;
+        let s = self.plugins.entry(id.to_string()).or_default();
+        if s.install.is_some() && s.install.as_deref() != install {
+            *s = Settings::default();
+        }
+        s.install = install.map(str::to_string);
+        s.keywords = keywords;
         Ok(())
     }
 
@@ -132,7 +139,7 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_a_bad_one_says_why() {
         let mut r = Record { store_allowed: false, ..Record::default() };
-        r.set_keywords("echo", Some(vec!["e".into(), "回声".into()])).unwrap();
+        r.set_keywords("echo", Some(vec!["e".into(), "回声".into()]), Some("1")).unwrap();
         r.plugins.insert("unit".into(), Settings { install: Some("7".into()), ..Settings::default() });
         let text = encode(&r);
         assert!(text.starts_with("{\n  \"v\": 1,"), "{text}");
@@ -146,14 +153,14 @@ mod tests {
     #[test]
     fn keywords_are_checked_as_the_manifest_checks_them() {
         let mut r = Record::default();
-        assert_eq!(r.set_keywords("e", Some(vec![])), Err(KeywordsRefusal::Count));
-        assert_eq!(r.set_keywords("e", Some((0..=MAX_KEYWORDS).map(|i| i.to_string()).collect())), Err(KeywordsRefusal::Count));
-        assert_eq!(r.set_keywords("e", Some(vec!["a".into(), "a".into()])), Err(KeywordsRefusal::Count));
-        assert_eq!(r.set_keywords("e", Some(vec!["a b".into()])), Err(KeywordsRefusal::Word));
-        assert_eq!(r.set_keywords("e", Some(vec!["k".repeat(33)])), Err(KeywordsRefusal::Word));
-        assert_eq!(r.set_keywords("e", Some(vec!["tr".into(), "翻译".into()])), Ok(()));
+        assert_eq!(r.set_keywords("e", Some(vec![]), None), Err(KeywordsRefusal::Count));
+        assert_eq!(r.set_keywords("e", Some((0..=MAX_KEYWORDS).map(|i| i.to_string()).collect()), None), Err(KeywordsRefusal::Count));
+        assert_eq!(r.set_keywords("e", Some(vec!["a".into(), "a".into()]), None), Err(KeywordsRefusal::Count));
+        assert_eq!(r.set_keywords("e", Some(vec!["a b".into()]), None), Err(KeywordsRefusal::Word));
+        assert_eq!(r.set_keywords("e", Some(vec!["k".repeat(33)]), None), Err(KeywordsRefusal::Word));
+        assert_eq!(r.set_keywords("e", Some(vec!["tr".into(), "翻译".into()]), None), Ok(()));
         assert_eq!(r.settings("e").keywords.as_deref(), Some(&["tr".to_string(), "翻译".to_string()][..]));
-        assert_eq!(r.set_keywords("e", None), Ok(()));
+        assert_eq!(r.set_keywords("e", None, None), Ok(()));
         assert_eq!(r.settings("e").keywords, None);
     }
 

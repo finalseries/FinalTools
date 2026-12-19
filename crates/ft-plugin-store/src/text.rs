@@ -46,6 +46,8 @@ pub const HASH_FAILED: &str = "下载的插件包校验失败，已删除。";
 pub const DOWNLOAD_FAILED: &str = "下载插件包失败。";
 pub const NOT_SAVED: &str = "设置未保存。";
 pub const RECORD_NOT_SAVED: &str = "插件设置未能写入文件。";
+/// The plug-in's installation could not be read when its keywords were saved: nothing saved.
+pub const KEYWORDS_LATER: &str = "暂时无法读取插件文件夹，关键字未保存，请稍后再试。";
 pub const KEYWORDS_REFUSED: &str = "关键字须为 1 到 8 个，每个不超过 32 个字符，不含空格，互不重复。";
 pub const INSTALLED_MARK: &str = "已安装";
 pub const UPDATE_MARK: &str = "可更新";
@@ -206,7 +208,7 @@ mod tests {
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, CONFIRM_UPDATE, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, SANDBOX, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, PICK_ONE, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, NO_PERMISSIONS, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, CONFIRM_UPDATE, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, SANDBOX, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, PICK_ONE, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, NO_PERMISSIONS, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         for t in [http(429), fetched(0), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), confirm_update("E", &v), refresh_failed("x"), new_version_permissions(&v, Files::default(), &[]), added_permissions_line(Files::default(), &["a.com".into()]), version_line(&v), version_update_line(&v, &v), version_installed_newer(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x"), reinstall_line(&v)] {

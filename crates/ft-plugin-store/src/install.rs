@@ -309,18 +309,20 @@ fn write_disabled(fs: &dyn Fs, plugins: &Path, ids: &[String]) -> io::Result<()>
 }
 
 /// `id` put on the list of plug-ins turned off (`off`) or taken off it; the list as it is on disk is read first (a
-/// list that cannot be read is not written), and written only when it changes.
-pub fn set_disabled(fs: &dyn Fs, plugins: &Path, id: &str, off: bool) -> io::Result<()> {
+/// list that cannot be read is not written), and written only when it changes. The answer is the list as it now is
+/// on disk.
+pub fn set_disabled(fs: &dyn Fs, plugins: &Path, id: &str, off: bool) -> io::Result<Vec<String>> {
     let mut ids = read_disabled(fs, plugins)?;
     if ids.iter().any(|i| i == id) == off {
-        return Ok(());
+        return Ok(ids);
     }
     if off {
         ids.push(id.to_string());
     } else {
         ids.retain(|i| i != id);
     }
-    write_disabled(fs, plugins, &ids)
+    write_disabled(fs, plugins, &ids)?;
+    Ok(ids)
 }
 
 /// `plugins.json` (the record) as it is on disk: the defaults when there is none, the decoding's refusal when it is
@@ -578,6 +580,35 @@ pub fn clean_staging(fs: &dyn Fs, plugins: &Path) -> Cleaned {
     cleaned
 }
 
+/// Why the person's keywords were not set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeywordsFailure {
+    /// Not keywords the rules allow.
+    Refused(record::KeywordsRefusal),
+    /// The installation the settings would belong to could not be told (staging, the plug-in's folder or its mark
+    /// could not be read): nothing was set; the person tries again later.
+    Unknown(String),
+    /// The plug-in is not installed (neither its folder nor a backup of it).
+    Absent,
+}
+
+/// The person's keywords for `id` (`None` puts the manifest's back) set in `record`, bound to the installation on
+/// disk: the mark of the plug-in as it stands ([`Record::set_keywords`]). A mark the disk cannot give sets nothing
+/// ([`KeywordsFailure::Unknown`]), so settings are never written without the installation they belong to. The app
+/// writes `record` after.
+pub fn set_keywords(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str, keywords: Option<Vec<String>>) -> Result<(), KeywordsFailure> {
+    if let Some(k) = &keywords {
+        record::check_keywords(k).map_err(KeywordsFailure::Refused)?;
+    }
+    if !is_id(id) {
+        return Err(KeywordsFailure::Absent);
+    }
+    let s = Standing::of(fs, plugins, id).map_err(|f| KeywordsFailure::Unknown(f.to_string()))?;
+    let dir = s.current().ok_or(KeywordsFailure::Absent)?;
+    let mark = read_mark(fs, &dir).map_err(|e| KeywordsFailure::Unknown(format!("{}: {e}", dir.display())))?;
+    record.set_keywords(id, keywords, mark.as_deref()).map_err(KeywordsFailure::Refused)
+}
+
 /// What a start settled and found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Started {
@@ -589,7 +620,8 @@ pub struct Started {
     pub forgotten: Vec<String>,
     /// Ids whose folder holds a mark the record had no settings for (an install whose write of `plugins.json` never
     /// happened), or settings of another installation: given settings of their own, the defaults with the folder's
-    /// mark. The app writes the record when this or `forgotten` is not empty.
+    /// mark; or settings that named no installation: given the folder's mark, their keywords kept. The app writes the
+    /// record when this or `forgotten` is not empty.
     pub recorded: Vec<String>,
     /// Ids taken off the list of plug-ins turned off because their folder is gone (and no backup waits).
     pub enabled_again: Vec<String>,
@@ -600,9 +632,9 @@ pub struct Started {
 }
 
 /// A start. Staging settled ([`clean_staging`]); the plug-ins listed with their marks ([`scan`]); `record` brought in
-/// line with them: the settings of ids that are neither installed nor waiting as a backup forgotten, and an
-/// installed folder with a mark given settings of its own when the record has none for it, or only another
-/// installation's; the list of plug-ins turned off cleared of the ids that are gone. `record` is `None` when
+/// line with them: the settings of ids that are neither installed nor waiting as a backup forgotten, an installed
+/// folder with a mark given settings of its own when the record has none for it, or only another installation's,
+/// and settings that name no installation given the folder's mark; the list of plug-ins turned off cleared of the ids that are gone. `record` is `None` when
 /// `plugins.json` could not be read: nothing is known of the settings, and they are left alone.
 ///
 /// Whatever the disk cannot answer is unknown, never "not there": the part of the start that needs the answer is left
@@ -641,11 +673,15 @@ pub fn start(fs: &dyn Fs, plugins: &Path, record: Option<&mut Record>) -> Starte
             }
             for f in &found {
                 let Some(mark) = &f.mark else { continue };
-                let theirs = record.plugins.get(&f.id).map(|s| s.install.as_ref());
-                if matches!(theirs, None | Some(Some(_))) && theirs != Some(Some(mark)) {
-                    record.plugins.insert(f.id.clone(), record::Settings { install: Some(mark.clone()), ..record::Settings::default() });
-                    started.recorded.push(f.id.clone());
+                match record.plugins.get_mut(&f.id) {
+                    Some(s) if s.install.as_ref() == Some(mark) => continue,
+                    // Settings that name no installation (written before the mark existed): this one's, kept.
+                    Some(s) if s.install.is_none() => s.install = Some(mark.clone()),
+                    _ => {
+                        record.plugins.insert(f.id.clone(), record::Settings { install: Some(mark.clone()), ..record::Settings::default() });
+                    }
                 }
+                started.recorded.push(f.id.clone());
             }
         }
         match read_disabled(fs, plugins) {

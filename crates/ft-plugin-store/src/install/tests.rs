@@ -427,7 +427,7 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     let mut record = Record::default();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "1").unwrap();
     assert_eq!(record.settings("echo"), Settings { install: Some("1".into()), ..Settings::default() });
-    record.set_keywords("echo", Some(vec!["mine".into()])).unwrap();
+    set_keywords(&fs, &plugins(), &mut record, "echo", Some(vec!["mine".into()])).unwrap();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "2").unwrap();
     assert!(record.settings("echo").keywords.is_some(), "an update keeps the settings");
     remove_recorded(&fs, &plugins(), &mut record, "echo", "3").unwrap();
@@ -445,12 +445,13 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     let started = start(&fs, &plugins(), Some(&mut record));
     assert_eq!((started.forgotten.len(), started.recorded.as_slice()), (0, &["echo".to_string()][..]));
     assert_eq!(record.plugins.get("echo"), Some(&Settings { keywords: None, install: Some("4".into()) }));
-    // Settings written before the mark existed are taken over by the next install.
-    record.plugins.insert("echo".into(), Settings { keywords: None, install: None });
+    // Settings written before the mark existed are taken over by the next start, their keywords kept.
+    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["kept".into()]), install: None });
     let started = start(&fs, &plugins(), Some(&mut record));
-    assert!(started.forgotten.is_empty() && started.recorded.is_empty());
+    assert!(started.forgotten.is_empty() && started.recorded == ["echo"]);
+    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()) });
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "5").unwrap();
-    assert_eq!(record.settings("echo"), Settings { keywords: None, install: Some("4".into()) });
+    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()) });
 }
 
 /// Settings of the person's own: keywords chosen.
@@ -685,6 +686,45 @@ fn a_start_records_a_plug_in_whose_install_was_never_written() {
     *fs.fail.borrow_mut() = Some(("replace", "plugins.json.tmp"));
     assert!(write_record(&fs, &file, &Record::default()).is_err());
     assert_eq!(read_record(&fs, &file).unwrap(), Ok(stored));
+}
+
+/// Review round 4, item 2: a first install whose write of `plugins.json` never happened, a first start that cannot
+/// list staging (so it gives the plug-in no settings, while the page shows it), the keywords edited between the two
+/// starts, then a start with no fault. The keywords are written bound to the folder's mark, never to no
+/// installation; while the mark cannot be read they are not set at all; settings that name no installation are given
+/// the folder's mark by the healthy start.
+#[test]
+fn keywords_edited_between_two_starts_are_bound_to_the_installation_on_disk() {
+    let fs = Fake::default();
+    let placed = install_recorded(&fs, &plugins(), &mut Record::default(), &pkg("0.1.0"), "1").unwrap();
+    let mut stored = Record::default();
+    *fs.fail.borrow_mut() = Some(("list", "plugins/.staging"));
+    let started = start(&fs, &plugins(), Some(&mut stored));
+    assert_eq!((started.found.len(), started.recorded.len()), (1, 0), "shown, no settings made: {started:?}");
+    // While staging still cannot be listed, or the mark cannot be read: nothing set.
+    assert!(matches!(set_keywords(&fs, &plugins(), &mut stored, "echo", Some(vec!["mine".into()])), Err(KeywordsFailure::Unknown(_))));
+    *fs.fail.borrow_mut() = Some(("read", "echo/.install"));
+    assert!(matches!(set_keywords(&fs, &plugins(), &mut stored, "echo", Some(vec!["mine".into()])), Err(KeywordsFailure::Unknown(_))));
+    assert_eq!(stored, Record::default(), "nothing set while the installation is unknown");
+    // The disk answers: bound to the folder's mark.
+    *fs.fail.borrow_mut() = None;
+    set_keywords(&fs, &plugins(), &mut stored, "echo", Some(vec!["mine".into()])).unwrap();
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: Some(vec!["mine".into()]), install: Some(placed.mark.clone()) }));
+    let started = start(&fs, &plugins(), Some(&mut stored));
+    assert!(started.recorded.is_empty() && started.forgotten.is_empty(), "{started:?}");
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: Some(vec!["mine".into()]), install: Some(placed.mark.clone()) }));
+    // Keywords that are not allowed, or for a plug-in that is not there: refused, nothing set.
+    assert_eq!(set_keywords(&fs, &plugins(), &mut stored, "echo", Some(vec![])), Err(KeywordsFailure::Refused(record::KeywordsRefusal::Count)));
+    assert_eq!(set_keywords(&fs, &plugins(), &mut stored, "unit", Some(vec!["u".into()])), Err(KeywordsFailure::Absent));
+    // Settings that name no installation (left by the step before this fix): the healthy start gives them the mark.
+    stored.plugins.insert("echo".into(), Settings { keywords: Some(vec!["mine".into()]), install: None });
+    let started = start(&fs, &plugins(), Some(&mut stored));
+    assert_eq!(started.recorded, ["echo"]);
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: Some(vec!["mine".into()]), install: Some(placed.mark) }));
+    // Settings of another installation are not carried over by an edit.
+    stored.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("99".into()) });
+    set_keywords(&fs, &plugins(), &mut stored, "echo", None).unwrap();
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: None, install: Some("1".into()) }));
 }
 
 // ------------------------------------------------------------------------------------------------ every fault

@@ -208,21 +208,18 @@ fn nonce() -> String {
 }
 
 /// `plugins.json` as stored, read through the same disk as the steps ([`install::read_record`]), and whether it is
-/// known: none is the defaults; one that is not a record is logged and the defaults; one that cannot be read leaves
-/// nothing known of the settings: the defaults in memory with the store switch off (nothing connects), and `false`,
-/// so that nothing writes over it this run.
+/// known: none is the defaults. One that cannot be read, or that is there and cannot be understood (not JSON, not a
+/// record, a format this build does not know), leaves nothing known of the settings: the defaults in memory with the
+/// store switch off (nothing connects), and `false`, so that nothing writes over the file this run (the start makes
+/// no settings, and no save happens).
 fn read_record(file: &Path) -> (Record, bool) {
-    match install::read_record(&StdFs, file) {
-        Ok(Ok(r)) => (r, true),
-        Ok(Err(e)) => {
-            log(&format!("plugins: {} is not a record ({e:?}); the defaults", record::FILE));
-            (Record::default(), true)
-        }
-        Err(e) => {
-            log(&format!("plugins: {} could not be read ({e}); the store does not connect and no setting is written this run", record::FILE));
-            (Record { store_allowed: false, ..Record::default() }, false)
-        }
-    }
+    let why = match install::read_record(&StdFs, file) {
+        Ok(Ok(r)) => return (r, true),
+        Ok(Err(e)) => format!("is not a record this build understands ({e:?})"),
+        Err(e) => format!("could not be read ({e})"),
+    };
+    log(&format!("plugins: {} {why}; kept as it is: the store does not connect and no setting is written this run", record::FILE));
+    (Record { store_allowed: false, ..Record::default() }, false)
 }
 
 /// What the store runs with: the one setting of a normal build, or a test build's overrides.
@@ -729,9 +726,13 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
             // `plugins/disabled.txt`, written whole; a write that fails leaves the plug-in as it was and says so.
             let result = with_live(|l| l.found.iter().any(|f| f.id == id).then(|| install::set_disabled(&StdFs, &l.plugins_dir, &id, !on))).flatten();
             match result {
-                Some(Ok(())) => {
+                Some(Ok(list)) => {
                     log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
-                    with_live(|l| l.line.clear());
+                    // The list as written is what the pages show, even if the reread after it fails.
+                    with_live(|l| {
+                        l.disabled = Some(list);
+                        l.line.clear();
+                    });
                 }
                 Some(Err(e)) => {
                     log(&format!("plugins: {} not written ({e}); {id} stays as it was", install::DISABLED));
@@ -744,18 +745,33 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::Keywords(id, keywords) => {
             // Keywords that are the manifest's own are no choice of the person's: they stay the default, and follow
             // the manifest when an update changes it.
-            let ok = with_live(|l| {
+            // Bound to the installation on disk: a mark that cannot be read sets nothing, and says to try again. With
+            // `plugins.json` unknown nothing is set either, since nothing can be written.
+            let result = with_live(|l| {
+                if !l.record_known {
+                    return Err(text::NOT_SAVED.to_string());
+                }
                 let manifest_keywords = l.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map(|p| p.keywords.clone());
                 let keywords = keywords.filter(|k| Some(k) != manifest_keywords.as_ref());
-                l.record.set_keywords(&id, keywords).is_ok()
+                install::set_keywords(&StdFs, &l.plugins_dir, &mut l.record, &id, keywords).map_err(|e| {
+                    log(&format!("plugins: keywords of {id} not set: {e:?}"));
+                    match e {
+                        install::KeywordsFailure::Refused(_) => text::KEYWORDS_REFUSED.to_string(),
+                        install::KeywordsFailure::Unknown(_) => text::KEYWORDS_LATER.to_string(),
+                        install::KeywordsFailure::Absent => text::NOT_SAVED.to_string(),
+                    }
+                })
             })
-            .unwrap_or(false);
-            if ok {
-                with_live(|l| l.line.clear());
-                log(&format!("plugins: keywords of {id} changed"));
-                save_record();
-            } else {
-                with_live(|l| l.line = text::KEYWORDS_REFUSED.to_string());
+            .unwrap_or_else(|| Err(text::NOT_SAVED.to_string()));
+            match result {
+                Ok(()) => {
+                    with_live(|l| l.line.clear());
+                    log(&format!("plugins: keywords of {id} changed"));
+                    save_record();
+                }
+                Err(line) => {
+                    with_live(|l| l.line = line);
+                }
             }
         }
     }
@@ -1207,10 +1223,70 @@ mod tests {
         assert_eq!(store_switch_current(), Some(false));
         assert!(act(PluginsAct::Refresh).line.starts_with(text::RECORD_UNKNOWN));
         std::fs::remove_dir(&file).unwrap();
-        // None is the defaults, known; one that is not a record is the defaults, known.
+        // None is the defaults, known.
         assert_eq!(read_record(&file), (Record::default(), true));
-        std::fs::write(&file, "{").unwrap();
-        assert_eq!(read_record(&file), (Record::default(), true));
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 4, item 1: a `plugins.json` that is there and cannot be understood (not JSON, a format this build
+    /// does not know) is unknown, as one that cannot be read: a start over a plug-in whose settings it would make
+    /// leaves the file byte for byte, the store stays off, no save writes over it, and the page says so.
+    #[test]
+    fn a_record_that_cannot_be_understood_is_kept_byte_for_byte() {
+        for (n, bad) in ["{", "{\"v\":99,\"data\":{\"store_allowed\":false,\"plugins\":{}}}", "[1, 2]"].into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("ft-plugins-bad-record-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let plugins_dir = install::folder(&dir);
+            // A plug-in whose install was never written to `plugins.json`: a healthy start would record it.
+            install::install(&StdFs, &plugins_dir, &package::read(&package(&manifest())).unwrap(), "1").unwrap();
+            let file = dir.join(record::FILE);
+            std::fs::write(&file, bad).unwrap();
+            start("0.0.0", true, &dir, true, HWND::default());
+            assert_eq!(std::fs::read(&file).unwrap(), bad.as_bytes(), "{bad}: byte for byte after the start");
+            assert_eq!(store_switch_current(), Some(false), "{bad}: the store stays off");
+            let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
+            assert!(now.line.starts_with(text::RECORD_UNKNOWN), "{bad}: {:?}", now.line);
+            assert_eq!(now.installed[0].keywords, manifest().keywords, "{bad}: nothing set");
+            assert_eq!(store_switch_apply(true), Err(text::NOT_SAVED.to_string()));
+            assert_eq!(std::fs::read(&file).unwrap(), bad.as_bytes(), "{bad}: byte for byte after the saves");
+            LIVE.with(|l| *l.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Review round 4, item 2, in the app: keywords are saved bound to the installation on disk; while its mark
+    /// cannot be read nothing is set and the page says to try again. The suggestion: what 停用 wrote is what the page
+    /// shows, even when the list cannot be read again right after.
+    #[test]
+    fn keywords_are_bound_to_the_mark_and_a_written_list_is_shown() {
+        let dir = std::env::temp_dir().join(format!("ft-plugins-keywords-{}", std::process::id()));
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
+        let plugins_dir = install::folder(&dir);
+        let placed = install::install(&StdFs, &plugins_dir, &package::read(&package(&manifest())).unwrap(), "1").unwrap();
+        rescan();
+        with_live(|l| l.record.store_allowed = false);
+        // The mark cannot be read (a folder in its place): nothing set, try again later.
+        std::fs::remove_file(placed.target.join(install::MARK)).unwrap();
+        std::fs::create_dir_all(placed.target.join(install::MARK)).unwrap();
+        let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
+        assert_eq!(now.line, text::KEYWORDS_LATER);
+        assert!(with_live(|l| l.record.plugins.is_empty()).unwrap());
+        std::fs::remove_dir(placed.target.join(install::MARK)).unwrap();
+        std::fs::write(placed.target.join(install::MARK), "1").unwrap();
+        let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
+        assert_eq!((now.line.as_str(), now.installed[0].keywords.clone()), ("", vec!["mine".to_string()]));
+        let stored = record::decode(&std::fs::read_to_string(dir.join(record::FILE)).unwrap()).unwrap();
+        assert_eq!(stored.plugins.get("echo").and_then(|s| s.install.as_deref()), Some("1"), "bound to the folder's mark");
+        // 停用 written, then the list cannot be read again (a folder in its place): the page shows what was written.
+        let list = plugins_dir.join(install::DISABLED);
+        let now = act(PluginsAct::Enable("echo".into(), false));
+        assert_eq!(now.installed[0].enabled, Some(false));
+        std::fs::remove_file(&list).unwrap();
+        std::fs::create_dir_all(&list).unwrap();
+        rescan();
+        assert_eq!(current().unwrap().installed[0].enabled, Some(false));
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }
