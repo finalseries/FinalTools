@@ -69,10 +69,10 @@ pub fn plugin_dir(plugins: &Path, id: &str) -> PathBuf {
 /// there. A package file never starts with a dot ([`zip::is_plain_name`]), so it cannot be one of the plug-in's own.
 pub const MARK: &str = ".install";
 
-/// `p` read whole; `None` when the disk answers that it is not there. Any other failure is an error: never taken for
-/// "not there".
-fn read_if_there(fs: &dyn Fs, p: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs.read(p) {
+/// `p` read, at most its first `max + 1` bytes ([`Fs::read`]); `None` when the disk answers that it is not there. Any
+/// other failure is an error: never taken for "not there".
+fn read_if_there(fs: &dyn Fs, p: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
+    match fs.read(p, max) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -82,9 +82,17 @@ fn read_if_there(fs: &dyn Fs, p: &Path) -> io::Result<Option<Vec<u8>>> {
 /// The mark of the plug-in folder `dir`: `None` when it has none (a folder from before the mark, or one not made by
 /// the installer) or one that is not a mark; an error when it could not be read.
 fn read_mark(fs: &dyn Fs, dir: &Path) -> io::Result<Option<String>> {
-    let Some(bytes) = read_if_there(fs, &dir.join(MARK))? else { return Ok(None) };
+    let Some(bytes) = read_if_there(fs, &dir.join(MARK), MAX_MARK)? else { return Ok(None) };
     let text = String::from_utf8(bytes).unwrap_or_default();
-    Ok((!text.is_empty() && text.len() <= 40 && text.bytes().all(|b| b.is_ascii_digit())).then_some(text))
+    Ok((!text.is_empty() && text.len() <= MAX_MARK && text.bytes().all(|b| b.is_ascii_digit())).then_some(text))
+}
+
+/// The longest mark.
+const MAX_MARK: usize = 40;
+
+/// A file longer than its limit `max`: as one that could not be read.
+fn too_long(p: &Path, max: usize) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{} is longer than {max} bytes", p.display()))
 }
 
 /// The file operations the installer makes. A query that cannot be answered is an error, never "not there": every
@@ -99,8 +107,9 @@ pub trait Fs {
     /// A file renamed over the file `to` in one step, replacing it if it is there.
     fn replace(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove_dir_all(&self, p: &Path) -> io::Result<()>;
-    /// The file whole; [`io::ErrorKind::NotFound`] when it is not there.
-    fn read(&self, p: &Path) -> io::Result<Vec<u8>>;
+    /// The file's bytes, at most its first `max + 1`: a file longer than `max` is told by its length, and never read
+    /// whole. [`io::ErrorKind::NotFound`] when it is not there.
+    fn read(&self, p: &Path, max: usize) -> io::Result<Vec<u8>>;
     /// The names of the folders directly under `p`; an absent `p` has none. An entry that cannot be read, or whose
     /// type cannot be told, makes the whole listing an error.
     fn dir_names(&self, p: &Path) -> io::Result<Vec<String>>;
@@ -130,8 +139,11 @@ impl Fs for StdFs {
     fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
         std::fs::remove_dir_all(p)
     }
-    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
-        std::fs::read(p)
+    fn read(&self, p: &Path, max: usize) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(p)?.take((max as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
     fn dir_names(&self, p: &Path) -> io::Result<Vec<String>> {
         let entries = match std::fs::read_dir(p) {
@@ -284,11 +296,19 @@ impl Standing {
 /// panel reads to skip them. Written whole: a temporary file, then renamed over it ([`Fs::replace`]).
 pub const DISABLED: &str = "disabled.txt";
 const DISABLED_TEMP: &str = "disabled.txt.tmp";
+/// The longest list of plug-ins turned off: as long as a manifest may be (design.md, section 2). A longer one is
+/// read as one that cannot be read.
+pub const MAX_DISABLED: usize = manifest::MAX_MANIFEST;
 
 /// The ids in the list of plug-ins turned off, in its order, each once; lines that are not an id are passed over
-/// (white space around one is not part of it). No file is an empty list; a file that cannot be read is an error.
+/// (white space around one is not part of it). No file is an empty list; a file that cannot be read, or is longer
+/// than [`MAX_DISABLED`], is an error.
 pub fn read_disabled(fs: &dyn Fs, plugins: &Path) -> io::Result<Vec<String>> {
-    let Some(bytes) = read_if_there(fs, &plugins.join(DISABLED))? else { return Ok(Vec::new()) };
+    let path = plugins.join(DISABLED);
+    let Some(bytes) = read_if_there(fs, &path, MAX_DISABLED)? else { return Ok(Vec::new()) };
+    if bytes.len() > MAX_DISABLED {
+        return Err(too_long(&path, MAX_DISABLED));
+    }
     let mut ids: Vec<String> = Vec::new();
     for line in String::from_utf8_lossy(&bytes).lines().map(str::trim) {
         if is_id(line) && !ids.iter().any(|i| i == line) {
@@ -327,10 +347,12 @@ pub fn set_disabled(fs: &dyn Fs, plugins: &Path, id: &str, off: bool) -> io::Res
 
 /// `plugins.json` (the record) as it is on disk: the defaults when there is none; the decoding's refusal when it is
 /// there and not a record this build understands, bytes that are not UTF-8 among them (decoded strictly: a byte
-/// replaced would make another record of it); an error when it could not be read. In both of the last two nothing is
-/// known of the settings, and the app writes nothing over them.
+/// replaced would make another record of it); an error when it could not be read or is longer than
+/// [`record::MAX_FILE`]. In both of the last two nothing is known of the settings, and the app writes nothing over
+/// them.
 pub fn read_record(fs: &dyn Fs, file: &Path) -> io::Result<Result<Record, record::DecodeError>> {
-    Ok(match read_if_there(fs, file)? {
+    Ok(match read_if_there(fs, file, record::MAX_FILE)? {
+        Some(bytes) if bytes.len() > record::MAX_FILE => return Err(too_long(file, record::MAX_FILE)),
         None => Ok(Record::default()),
         Some(bytes) => match String::from_utf8(bytes) {
             Ok(text) => record::decode(&text),
@@ -728,7 +750,7 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
         .map(|id| {
             let dir = plugin_dir(plugins, &id);
             let plugin = (|| {
-                let bytes = fs.read(&dir.join(manifest::FILE)).map_err(|e| format!("{} not read ({e})", manifest::FILE))?;
+                let bytes = fs.read(&dir.join(manifest::FILE), manifest::MAX_MANIFEST).map_err(|e| format!("{} not read ({e})", manifest::FILE))?;
                 if bytes.len() > manifest::MAX_MANIFEST {
                     return Err(manifest::Refusal::TooLong.to_string());
                 }

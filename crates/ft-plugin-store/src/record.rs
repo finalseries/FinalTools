@@ -11,6 +11,9 @@ use ft_plugin_core::manifest::{is_keyword, MAX_KEYWORDS};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "plugins.json";
+/// The longest `plugins.json` read: as long as the index may be ([`crate::index::MAX_INDEX`]), far more than the
+/// settings of every plug-in it can list. A longer one is read as one that cannot be read.
+pub const MAX_FILE: usize = crate::index::MAX_INDEX;
 pub const FORMAT: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

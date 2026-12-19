@@ -225,10 +225,11 @@ impl Installed {
 }
 
 /// The keywords the person chose for plug-in `id` on the 已安装 page, when its settings belong to the installation
-/// on disk (they name its mark, `install`); none when they are the manifest's or another installation's.
+/// on disk (they name its mark, `install`) and pass the store's check of keywords again; none when they are the
+/// manifest's or another installation's, or do not pass.
 fn chosen_keywords(record: &Record, id: &str, mark: Option<&str>) -> Option<Vec<String>> {
     let s = record.settings(id);
-    (s.install.is_some() && s.install.as_deref() == mark).then_some(s.keywords).flatten()
+    (s.install.is_some() && s.install.as_deref() == mark).then_some(s.keywords).flatten().filter(|k| record::check_keywords(k).is_ok())
 }
 
 /// The whole file, when it is a file of at most `max` bytes.
@@ -302,6 +303,10 @@ impl Runtime for Installed {
                 Ok(m) if m.len() > limits.wasm_bytes as u64 => Fault::Load(LoadError::TooLarge(m.len() as usize)),
                 _ => Fault::Load(LoadError::Invalid(format!("the module could not be read: {e}"))),
             })?;
+            // Stopped while the module was read (the store withdrew the plug-in to change its files): nothing opens.
+            if stop.is_stopped() {
+                return Err(Fault::Trap(Trap::Cancelled));
+            }
             let (session, actions) = Session::open_with(&engine, plugin, &bytes, limits, stop)?;
             Ok((Box::new(session) as Box<dyn Running>, actions))
         }))
@@ -1490,6 +1495,9 @@ pub struct Plugins {
     scan: Option<Scan>,
     /// Rescans started; a rescan's result is taken only if no later one was started.
     scans: u64,
+    /// The plug-ins the store is changing or has changed on disk ([`Plugins::withdraw`]), each with the last rescan
+    /// started before: their rows are not shown and cannot be opened until a list read after that comes.
+    withheld: Vec<(String, u64)>,
     open: Option<Open>,
     /// Among the plug-in rows shown for the typed text, the selected one; `None` while the session's own selection
     /// shows.
@@ -1542,6 +1550,7 @@ impl Plugins {
             runtime,
             scan: None,
             scans: 0,
+            withheld: Vec::new(),
             open: None,
             selected: None,
             icons,
@@ -1582,12 +1591,38 @@ impl Plugins {
         self.open_plugin().map(|p| p.id.clone()).unwrap_or_default()
     }
 
-    /// The plug-in rows for the typed text while no panel is open.
+    /// The plug-in rows for the typed text while no panel is open, less the plug-ins withheld.
     pub fn matches(&self, text: &str) -> Vec<Match> {
         if self.open.is_some() {
             return Vec::new();
         }
-        matches(self.runtime.plugins(), text)
+        let plugins = self.runtime.plugins();
+        matches(plugins, text).into_iter().filter(|m| plugins.get(m.index).is_some_and(|p| !self.is_withheld(&p.id))).collect()
+    }
+
+    fn is_withheld(&self, id: &str) -> bool {
+        self.withheld.iter().any(|(w, _)| w == id)
+    }
+
+    /// The store is about to change plug-in `id` on disk (install or update it, remove it, switch it off); called on
+    /// the window's thread before the change. Its open panel, if it has one, goes now and the plug-in is stopped at
+    /// once (`Stop`): its generation ends, so what is queued for it and an opener still on its way are dropped, and
+    /// the old module does not run on while its files are replaced. Its rows are withheld from the list as it was
+    /// read (not shown, not opened) until a list read after this comes ([`Plugins::rescan`], which the store asks for
+    /// once its step is done): the manifest of the old list never goes with a module of the new.
+    pub fn withdraw(&mut self, id: &str) -> Outcome {
+        let at = self.scans;
+        match self.withheld.iter_mut().find(|(w, _)| w == id) {
+            Some(w) => w.1 = at,
+            None => self.withheld.push((id.to_string(), at)),
+        }
+        self.selected = None;
+        if self.open_plugin().is_some_and(|p| p.id == id) {
+            log(&format!("plugin {id}: the store changes it while its panel is open; the panel closes and it is stopped"));
+            self.end();
+            return Outcome { closed: true, rows_changed: true };
+        }
+        Outcome { closed: false, rows_changed: true }
     }
 
     /// The selected plug-in row.
@@ -1638,6 +1673,10 @@ impl Plugins {
         self.close();
         let Some(plugin) = self.runtime.plugins().get(index) else { return false };
         let id = plugin.id.clone();
+        if self.is_withheld(&id) {
+            log(&format!("plugin {id}: being changed by the store; not opened until the plug-ins are read again"));
+            return false;
+        }
         let Some(opener) = self.runtime.opener(&id) else {
             log(&format!("plugin {id}: could not be opened"));
             return false;
@@ -1886,6 +1925,8 @@ impl Plugins {
                 if scan != self.scans {
                     return Outcome::default();
                 }
+                // A list read after the store's change: what it withheld before is shown as this list has it.
+                self.withheld.retain(|(_, at)| *at >= scan);
                 self.replace(runtime, icons)
             }
             Back::Plugin { gen, calls, result } => {
@@ -3551,6 +3592,195 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    // #61 review on #60: the store withdraws a plug-in from the input window before it changes the plug-in's files,
+    // on the window's thread; the rows come back only with a list read after the change.
+
+    /// Each withdraw the window was told of: the id, its outcome, how long the plug-in's threads took to end, and what
+    /// was on disk then.
+    type Withdrawals = Rc<RefCell<Vec<(String, Outcome, Duration, String)>>>;
+
+    /// The input window's part in the store's steps, as the window does it: `withdraw` on `p`, the plug-in's threads
+    /// waited for when they run on threads (they end at once, or the test fails), and what was on disk at that
+    /// moment, by `on_disk`.
+    fn window_withdraws(p: &Rc<RefCell<Plugins>>, on_disk: impl Fn() -> String + 'static) -> Withdrawals {
+        let seen: Withdrawals = Rc::default();
+        let (p, into) = (p.clone(), seen.clone());
+        WITHDRAW.with(|w| {
+            *w.borrow_mut() = Some(Box::new(move |id: &str| {
+                let out = p.borrow_mut().withdraw(id);
+                let threads = matches!(p.borrow().runner, Runner::Threads);
+                let ended = if threads { threads_end(&p.borrow(), Duration::from_secs(10)) } else { Duration::ZERO };
+                into.borrow_mut().push((id.to_string(), out, ended, on_disk()));
+            }))
+        });
+        seen
+    }
+
+    fn no_withdraw() {
+        WITHDRAW.with(|w| *w.borrow_mut() = None);
+    }
+
+    /// #61 review, item 1: 更新 of the plug-in whose panel is open stops it before the files are replaced: when the
+    /// window is told, the panel closes, the plug-in (spinning in the host) has stopped, and the files on disk are
+    /// still the old version's.
+    #[test]
+    fn the_store_stops_an_open_panel_before_it_replaces_the_files() {
+        let data = temp_dir("store-before");
+        store_over(&data);
+        install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
+        let p = Rc::new(RefCell::new(Plugins::scanned_with(app_scan(&data), quiet(), loopback_system())));
+        assert!(p.borrow_mut().open_row(0, "spin"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(p.borrow().alive.load(Ordering::Acquire), 1, "spinning");
+        let manifest = data.join("plugins").join("spin").join("plugin.json");
+        let seen = window_withdraws(&p, move || std::fs::read_to_string(&manifest).unwrap_or_default());
+        install_package(&spinning_package("spin", "0.2.0", "Spin 2"), "Spin 2");
+        no_withdraw();
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1, "told once");
+        let (id, out, ended, on_disk) = &seen[0];
+        assert_eq!(id, "spin");
+        assert!(out.closed && out.rows_changed, "{out:?}");
+        assert!(*ended < Duration::from_secs(5), "stopped at once");
+        assert!(on_disk.contains("\"0.1.0\"") && !on_disk.contains("\"0.2.0\""), "the files were still the old version's: {on_disk}");
+        assert!(!p.borrow().is_open());
+        assert!(std::fs::read_to_string(data.join("plugins").join("spin").join("plugin.json")).unwrap().contains("\"0.2.0\""), "then replaced");
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// #61 review, item 1: between the store's change and the list read after it, the plug-in's row is not shown and
+    /// does not open, neither from the typed text (Enter) nor by its place in the list as it was read; a list read by
+    /// a rescan started before the change does not bring it back; the list read after it does, and opens the new
+    /// version with its own manifest.
+    #[test]
+    fn between_the_change_and_the_new_list_the_old_row_does_not_open() {
+        let data = temp_dir("store-between");
+        store_over(&data);
+        install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
+        let p = Rc::new(RefCell::new(Plugins::scanned_with(app_scan(&data), quiet(), loopback_system())));
+        assert_eq!(row_names(&p.borrow(), "spin"), ["Spin 1"]);
+        // A rescan already on its way when the store starts.
+        assert!(p.borrow_mut().rescan());
+        let _seen = window_withdraws(&p, String::new);
+        let before = told();
+        install_package(&spinning_package("spin", "0.2.0", "Spin 2"), "Spin 2");
+        no_withdraw();
+        assert_eq!(row_names(&p.borrow(), "spin"), Vec::<String>::new(), "withheld");
+        assert!(!p.borrow_mut().open_row(0, "spin"), "Enter opens nothing");
+        assert!(!p.borrow_mut().open_index(0, ""), "nor does its place in the list as it was read");
+        assert!(!p.borrow().is_open());
+        // The rescan started before the change: its list does not end the withholding.
+        rescanned(&mut p.borrow_mut());
+        assert_eq!(row_names(&p.borrow(), "spin"), Vec::<String>::new(), "a list read before the change");
+        // The window follows the store: the list read after the change.
+        window_follows(&mut p.borrow_mut(), before);
+        assert_eq!(row_names(&p.borrow(), "spin"), ["Spin 2"]);
+        assert!(p.borrow_mut().open_row(0, "spin"));
+        assert_eq!(p.borrow().open_plugin().map(|q| q.version.to_string()), Some("0.2.0".to_string()));
+        p.borrow_mut().close();
+        threads_end(&p.borrow(), Duration::from_secs(10));
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A runtime that tells how each opener it gave out ended.
+    struct Watched(Box<dyn Runtime>, Arc<Mutex<Vec<&'static str>>>);
+
+    impl Runtime for Watched {
+        fn plugins(&self) -> &[Plugin] {
+            self.0.plugins()
+        }
+        fn icon(&self, id: &str) -> Option<Vec<u8>> {
+            self.0.icon(id)
+        }
+        fn opener(&self, id: &str) -> Option<Opener> {
+            let inner = self.0.opener(id)?;
+            let seen = self.1.clone();
+            Some(Box::new(move |stop: Stop| {
+                let r = inner(stop);
+                seen.lock().unwrap().push(match &r {
+                    Ok(_) => "opened",
+                    Err(Fault::Trap(Trap::Cancelled)) => "cancelled",
+                    Err(_) => "failed",
+                });
+                r
+            }))
+        }
+    }
+
+    /// #61 review, item 1: an opener on its way (the plug-in's loop not yet run) when the store changes the files
+    /// opens nothing afterwards: the withdraw ended its generation before the change, so the loop does not run it at
+    /// all and ends, and the old manifest never meets the new module.
+    #[test]
+    fn an_opener_on_its_way_when_the_store_changes_the_files_opens_nothing() {
+        let data = temp_dir("store-opener");
+        store_over(&data);
+        install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
+        let seen: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let installed = Installed::scan_with(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() }, &Disabled::default());
+        let (p, tasks) = Plugins::stepped(Box::new(Watched(Box::new(installed), seen.clone())), System::real(), None);
+        let p = Rc::new(RefCell::new(p));
+        assert!(p.borrow_mut().open_row(0, "spin"));
+        assert!(seen.lock().unwrap().is_empty(), "the opener has not run");
+        let told_window = window_withdraws(&p, String::new);
+        install_package(&spinning_package("spin", "0.2.0", "Spin 2"), "Spin 2");
+        no_withdraw();
+        assert!(told_window.borrow()[0].1.closed);
+        assert!(!p.borrow().is_open());
+        run_dry(&mut p.borrow_mut(), &tasks, &mut |_, _| {});
+        assert_eq!(*seen.lock().unwrap(), Vec::<&str>::new(), "the opener was not run after the change");
+        assert!(tasks.borrow().is_empty(), "the plug-in's loop ended");
+        assert!(!p.borrow().is_open());
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// #61 review, item 1: 停用 and 移除 withdraw the plug-in before they change anything on disk (停用 with its
+    /// panel open: stopped at once, while `disabled.txt` does not list it yet; 移除: while its folder is still
+    /// there); 启用 changes nothing that runs, and withdraws nothing.
+    #[test]
+    fn switching_off_and_removing_withdraw_before_they_change_the_disk() {
+        let data = temp_dir("store-off-first");
+        store_over(&data);
+        install_package(&spinning_package("spin", "0.1.0", "Spin"), "Spin");
+        let p = Rc::new(RefCell::new(Plugins::scanned_with(app_scan(&data), quiet(), loopback_system())));
+        assert!(p.borrow_mut().open_row(0, "spin"));
+        std::thread::sleep(Duration::from_millis(300));
+        let (list, folder) = (data.join("plugins").join(install::DISABLED), data.join("plugins").join("spin"));
+        let seen = window_withdraws(&p, move || format!("listed:{} folder:{}", std::fs::read_to_string(&list).unwrap_or_default().lines().any(|l| l == "spin"), folder.is_dir()));
+        act(PluginsAct::Enable("spin".into(), false));
+        act(PluginsAct::Enable("spin".into(), true));
+        act(PluginsAct::Remove("spin".into()));
+        no_withdraw();
+        let seen = seen.borrow();
+        let said: Vec<(&str, bool, &str)> = seen.iter().map(|(id, out, _, disk)| (id.as_str(), out.closed, disk.as_str())).collect();
+        assert_eq!(said, [("spin", true, "listed:false folder:true"), ("spin", false, "listed:false folder:true")]);
+        assert!(seen[0].2 < Duration::from_secs(5), "stopped at once");
+        assert!(!data.join("plugins").join("spin").exists(), "then removed");
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// #61 review (suggestion): keywords in `plugins.json` bound to the installation that do not pass the store's
+    /// check (written by hand, or by another build) are not the row's keywords; the manifest's are.
+    #[test]
+    fn saved_keywords_that_do_not_pass_the_check_give_the_manifests() {
+        let data = temp_dir("store-bad-keywords");
+        store_over(&data);
+        install_package(&spinning_package("kw", "0.1.0", "Kw"), "Kw");
+        let mark = std::fs::read_to_string(data.join("plugins").join("kw").join(ft_plugin_store::install::MARK)).unwrap();
+        for bad in [vec!["has space".to_string()], vec!["a".to_string(), "a".to_string()], Vec::new()] {
+            let mut r = Record::default();
+            r.plugins.insert("kw".into(), record::Settings { keywords: Some(bad.clone()), install: Some(mark.clone()) });
+            std::fs::write(data.join(record::FILE), record::encode(&r)).unwrap();
+            let p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
+            assert_eq!(row_names(&p, "kw"), ["Kw"], "{bad:?}: the manifest's keyword");
+        }
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     // Round 2: the session's generation, and the property test of the interleavings.
 
     /// Gives one turn to the stepped loop at `i`; an ended loop is taken off the list.
@@ -4963,6 +5193,9 @@ fn rescan_with(fs: &dyn Fs) {
 /// 停用 (`on` false) or 启用 of an installed plug-in: `plugins/disabled.txt` written whole; a write that fails leaves
 /// the plug-in as it was and says so. The list as written is what the pages show, even if the reread after it fails.
 fn set_enabled(fs: &dyn Fs, id: &str, on: bool) {
+    if !on {
+        withdraw(id);
+    }
     let result = with_live(|l| l.found.iter().any(|f| f.id == id).then(|| install::set_disabled(fs, &l.plugins_dir, id, !on))).flatten();
     match result {
         Some(Ok(list)) => {
@@ -5056,6 +5289,7 @@ fn index_now(fetching: bool, index: &Option<(Index, u64)>, failed: &Option<Fetch
 /// told.
 fn install_package(package: &Package, name: &str) {
     let had = with_live(|l| l.found.iter().any(|f| f.id == package.plugin.id && f.plugin.is_ok())).unwrap_or(false);
+    withdraw(&package.plugin.id);
     let result = with_live(|l| install::install_recorded(&StdFs, &l.plugins_dir, &mut l.record, package, &nonce())).unwrap_or_else(|| Err(install::Failure::Folder("no state".into())));
     match result {
         Ok(_) => {
@@ -5087,6 +5321,26 @@ fn installed_changed() {
 thread_local! {
     /// The unit tests' count of [`installed_changed`] on this thread.
     static INSTALLED_CHANGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The unit tests' stand-in for the input window in [`withdraw`].
+    static WITHDRAW: std::cell::RefCell<Option<WithdrawHook>> = std::cell::RefCell::new(None);
+}
+
+/// The unit tests' stand-in for the input window's withdraw.
+#[cfg(test)]
+type WithdrawHook = Box<dyn FnMut(&str)>;
+
+/// A step of the store's is about to change plug-in `id` on disk (install or update, removal, 停用): before it
+/// does, on the window's thread, the input window stops the plug-in's open panel and withholds its rows until the
+/// plug-ins are read again ([`Plugins::withdraw`]). The unit tests call their stand-in instead.
+fn withdraw(id: &str) {
+    #[cfg(not(test))]
+    super::gui::withdraw_plugin(id);
+    #[cfg(test)]
+    WITHDRAW.with(|w| {
+        if let Some(f) = w.borrow_mut().as_mut() {
+            f(id);
+        }
+    });
 }
 
 /// The pages follow the state, and a test build writes it.
@@ -5216,6 +5470,9 @@ fn start_install(id: &str, version: Version) {
 /// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held
 /// ([`install::remove_recorded`]).
 fn remove(id: &str) {
+    if with_live(|l| l.job.is_none()).unwrap_or(false) {
+        withdraw(id);
+    }
     let Some(result) = with_live(|l| {
         if l.job.is_some() {
             l.line = text::BUSY.to_string();
@@ -5938,11 +6195,11 @@ mod tests {
         fn remove_dir_all(&self, p: &Path) -> std::io::Result<()> {
             StdFs.remove_dir_all(p)
         }
-        fn read(&self, p: &Path) -> std::io::Result<Vec<u8>> {
+        fn read(&self, p: &Path, max: usize) -> std::io::Result<Vec<u8>> {
             if self.0.get() && p.file_name().is_some_and(|n| n == install::DISABLED) {
                 return Err(std::io::Error::other("refused"));
             }
-            StdFs.read(p)
+            StdFs.read(p, max)
         }
         fn dir_names(&self, p: &Path) -> std::io::Result<Vec<String>> {
             StdFs.dir_names(p)
@@ -5961,7 +6218,7 @@ mod tests {
         assert_eq!(current().unwrap().installed[0].enabled, Some(true));
         let fs = ListUnreadableAfterWrite(std::cell::Cell::new(false));
         set_enabled(&fs, "echo", false);
-        assert!(fs.0.get() && fs.read(&install::folder(&dir).join(install::DISABLED)).is_err(), "written, and the reread refused");
+        assert!(fs.0.get() && fs.read(&install::folder(&dir).join(install::DISABLED), usize::MAX).is_err(), "written, and the reread refused");
         assert_eq!(current().unwrap().installed[0].enabled, Some(false), "off, as written");
         assert_eq!(std::fs::read_to_string(install::folder(&dir).join(install::DISABLED)).unwrap(), "echo\n");
         LIVE.with(|l| *l.borrow_mut() = None);

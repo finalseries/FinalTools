@@ -506,22 +506,38 @@ fn plugin_results() {
         with(|a| a.plugins.rescan());
     }
     if let Some(out) = with(|a| a.plugins.poll()).flatten() {
-        if out.closed {
-            leave_panel();
-        } else {
-            if out.rows_changed {
-                with(|a| {
-                    if !a.plugins.is_open() {
-                        let text = a.session.text().to_string();
-                        a.plugins.text_changed(&text);
-                    }
-                    let rows = plugin_lines(a);
-                    a.session.set_reserved_lines(rows);
-                });
-            }
-            plugin_resize();
+        plugin_outcome(out);
+    }
+}
+
+/// What a change of the plug-ins did to the panel, drawn: the panel left when it closed, otherwise the rows for the
+/// text in the box made again (their selection too) when they changed.
+fn plugin_outcome(out: plugins::Outcome) {
+    if out.closed {
+        leave_panel();
+    } else {
+        if out.rows_changed {
+            with(|a| {
+                if !a.plugins.is_open() {
+                    let text = a.session.text().to_string();
+                    a.plugins.text_changed(&text);
+                }
+                let rows = plugin_lines(a);
+                a.session.set_reserved_lines(rows);
+            });
         }
-        write_test_state();
+        plugin_resize();
+    }
+    write_test_state();
+}
+
+/// #60's store is about to change plug-in `id` on disk: before it does, its open panel closes with the plug-in
+/// stopped, and its rows go until the plug-ins are read again ([`plugins::Plugins::withdraw`]). On the window's
+/// thread, from the store's step (the unit tests stand in for it).
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn withdraw_plugin(id: &str) {
+    if let Some(out) = with(|a| a.plugins.withdraw(id)) {
+        plugin_outcome(out);
     }
 }
 

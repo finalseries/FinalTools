@@ -159,13 +159,15 @@ after keystrokes.
 
 **Installed plug-ins.** When the program starts it reads the data folder's `plugins/<id>/` folders
 (`plugins::Installed::scan`) through the store's own scan (`ft_plugin_store::install::scan`): each folder named like
-an id, its `plugin.json` within the manifest's limit and checked by `manifest::decode`, its id the folder's name,
-its module there. A folder that fails any of these is one the 已安装 page shows as not loading (`BrokenNow`), and it
+an id, its `plugin.json` within the manifest's limit (64 KiB, read at most one byte past it, never whole) and checked
+by `manifest::decode`, its id the folder's name, its module there. A folder that fails any of these is one the 已安装 page shows as not loading (`BrokenNow`), and it
 has no row. A plug-in whose id is on the list in `plugins/disabled.txt` (one id a line, which the 已安装 page's
 停用 writes) is left out too, each with a line in the log. The keywords the person saved on the 已安装 page
 (`plugins.json`, written by the store) are the row's keywords in place of the manifest's, when they belong to this
-installation (the settings name the folder's mark, `.install`); otherwise, or when `plugins.json` cannot be read,
-the manifest's.
+installation (the settings name the folder's mark, `.install`) and pass the store's check of keywords again
+(`record::check_keywords`); otherwise, or when `plugins.json` cannot be read (or is longer than 1 MiB), the
+manifest's. Known limit: a plug-in put into `plugins/` by hand has no mark, so keywords saved for it on the 已安装 page
+are not used by the input window.
 A `disabled.txt` that is there but cannot be read, or is longer than 64 KiB, leaves the last list read in force
 (`plugins::Disabled`), with the reason in the log, rather than switching every plug-in on; before any list was read
 that is none switched off, and a file that is not there is none switched off.
@@ -180,7 +182,18 @@ end of each step that changes them, whether the step succeeded or not (`plugins:
 - keywords saved on the 已安装 page.
 
 It is also called once after the store's start, which may have put back or cleared what an unfinished step left
-after the input window first read the folder. Any thread may call it: it sets a flag and posts `WM_UI`, and the window's thread, in that
+after the input window first read the folder.
+
+**Before the store changes a plug-in.** An install or update, a removal and 停用 change the plug-in's files or take it
+off the list, and the input window reads the list again only after: in between, the old list's manifest could go
+with the new folder's module. So before each of those steps changes the disk, the store, on the window's thread,
+withdraws the plug-in from the input window (`gui::withdraw_plugin`, `Plugins::withdraw`): its open panel closes
+there and then and the plug-in is stopped at once (`Stop`); its generation ends, so what is queued for it is dropped
+and an opener not yet run is not run (one already reading the module checks the `Stop` again before it opens a
+session); and its rows are withheld from the list as it was read, neither shown nor opened, from the typed text or by
+their place, until a list read by a rescan started after the withdraw comes (a rescan already on its way may have
+read the folder before the change, and leaves them withheld). The step then goes on, and its `plugins_changed()`
+brings the list that shows the plug-in as it now is. 启用 and saved keywords change no module and withdraw nothing. Any thread may call it: it sets a flag and posts `WM_UI`, and the window's thread, in that
 message, starts `Plugins::rescan`, which reads the folder and decodes the icons on a thread of its own (`plugin
 scan`), with the same scan as at the start; several calls before the window takes them are one rescan, and only the
 latest rescan's list is taken. When the list comes (`Plugins::poll`, `rows_changed`), it replaces the old one at
@@ -343,7 +356,13 @@ all of them at once); a piece past it is refused as one past its own limit is.
   bringing it back, 移除 while its panel is open doing the same as 停用; an update closing the open panel with the
   old one stopped, the row and the next open the new version's; a folder the 已安装 page shows as not loading (its
   module missing) having no row; keywords saved on the 已安装 page being the row's keywords with the open panel
-  staying, and 恢复默认关键字 bringing the manifest's back. Fix
+  staying, and 恢复默认关键字 bringing the manifest's back. Before the store's change (review of #61 on #60): an update
+  of the plug-in whose panel is open has the panel closed and the plug-in stopped while the files on disk are still
+  the old version's; between the change and the new list the row is neither shown nor opened, by Enter or by its
+  place, and a list read by a rescan started before the change does not bring it back, the one after does and opens
+  the new version; an opener on its way when the store changes the files is not run; 停用 and 移除 withdraw before
+  `disabled.txt` lists the plug-in and while its folder is there, 启用 withdraws nothing; saved keywords that no
+  longer pass `record::check_keywords` give the manifest's. Fix
   round 1: an exact keyword first (`tiny` before `tinyimg`), the
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures
