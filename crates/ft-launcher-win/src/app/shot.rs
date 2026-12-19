@@ -23,6 +23,7 @@ use windows::Win32::{
 };
 
 pub use ft_shot_core::wire::TEST_ACTIONS;
+pub(super) mod launcher;
 
 #[derive(Default)]
 struct Options {
@@ -49,6 +50,7 @@ impl Options {
 }
 
 enum Command {
+    Launcher { ticket: u64, run: Option<ToHelper> },
     #[cfg(any(test, feature = "shot-test-actions"))]
     Run(ToHelper),
     Control(Event),
@@ -58,6 +60,8 @@ enum Command {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Reply {
+    Status(Status),
+    Dispatched(u64, bool),
     Notice(HostNotice),
     Confirm(EventSource, bool),
     Close,
@@ -184,8 +188,13 @@ impl<C: Child> Supervisor<C> {
             self.handle(now, Event::Exited, None);
         }
         match command {
+            Some(Command::Launcher { ticket, run }) => {
+                let event = if run.is_some() { Event::Invoke } else { Event::EndPlugin };
+                let accepted = self.handle(now, event, run);
+                (self.reply)(Reply::Dispatched(ticket, accepted));
+            }
             #[cfg(any(test, feature = "shot-test-actions"))]
-            Some(Command::Run(run)) => self.handle(now, Event::Invoke, Some(run)),
+            Some(Command::Run(run)) => { self.handle(now, Event::Invoke, Some(run)); }
             Some(Command::Control(event)) => {
                 // One snapshot for a manual close, disable or shutdown query.
                 // Never enumerate on a timer or in the UI's window procedure.
@@ -230,7 +239,8 @@ impl<C: Child> Supervisor<C> {
         }
     }
 
-    fn handle(&mut self, now: u64, event: Event, mut run: Option<ToHelper>) {
+    fn handle(&mut self, now: u64, event: Event, mut run: Option<ToHelper>) -> bool {
+        let mut accepted = false;
         let exited = matches!(event, Event::Exited);
         let effects = self.monitor.handle(now, event);
         if exited {
@@ -243,11 +253,15 @@ impl<C: Child> Supervisor<C> {
         }
         for effect in effects {
             match effect {
-                Effect::DeferAction => self.pending = run.take(),
+                Effect::DeferAction => {
+                    self.pending = run.take();
+                    accepted = true;
+                }
                 Effect::StartHelper => {
                     self.pending = run.take().or_else(|| self.pending.take());
                     match C::launch(&self.options) {
                         Ok(child) => {
+                            accepted = true;
                             self.child = Some(child);
                             #[cfg(feature = "shot-test-actions")]
                             self.snapshot(Default::default());
@@ -260,7 +274,7 @@ impl<C: Child> Supervisor<C> {
                         }
                     }
                 }
-                Effect::Send(msg) => self.send(msg),
+                Effect::Send(msg) => { self.send(msg); }
                 Effect::Ready => {
                     if let Some(msg) = self.pending.take() {
                         self.send(msg);
@@ -268,7 +282,7 @@ impl<C: Child> Supervisor<C> {
                 }
                 Effect::Allow => {
                     if let Some(msg) = run.take() {
-                        self.send(msg);
+                        accepted = self.send(msg);
                     }
                 }
                 Effect::PollHung(window) => {
@@ -279,6 +293,7 @@ impl<C: Child> Supervisor<C> {
                 }
                 Effect::Kill => {
                     if let Some(child) = &mut self.child {
+                        accepted = true;
                         child.kill();
                     }
                 }
@@ -295,19 +310,23 @@ impl<C: Child> Supervisor<C> {
                 }
             }
         }
+        accepted
     }
 
-    fn send(&mut self, msg: ToHelper) {
+    fn send(&mut self, msg: ToHelper) -> bool {
         if let Some(child) = &mut self.child {
             match msg.encode() {
                 Ok(bytes) => {
                     if child.send(bytes, matches!(msg, ToHelper::Run { .. })).is_err() {
                         (self.log)("shot.write_failed");
+                    } else {
+                        return true;
                     }
                 }
                 Err(_) => (self.log)("shot.invalid_outbound"),
             }
         }
+        false
     }
 }
 
@@ -652,6 +671,7 @@ thread_local! {
 fn start_worker<C: Child>(hwnd: HWND, clock: fn() -> u64) {
     let (commands, rx) = channel();
     let (tx, replies) = channel();
+    let enabled = launcher::status().actions_and_hotkeys();
     let target = hwnd.0 as usize;
     let started = std::thread::Builder::new().name("shot-monitor".into()).spawn(move || {
         let post = move |reply| {
@@ -664,6 +684,7 @@ fn start_worker<C: Child>(hwnd: HWND, clock: fn() -> u64) {
             }
         };
         let mut s = Supervisor::<C>::new(post, super::log);
+        s.monitor = Monitor::new(enabled);
         loop {
             let command = if s.child.is_none() {
                 match rx.recv() {
@@ -677,7 +698,11 @@ fn start_worker<C: Child>(hwnd: HWND, clock: fn() -> u64) {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             };
+            let status = s.monitor.status();
             s.step(clock(), command);
+            if s.monitor.status() != status {
+                (s.reply)(Reply::Status(s.monitor.status()));
+            }
         }
     });
     if started.is_ok() {
@@ -715,6 +740,11 @@ pub(super) fn on_reply() {
     // Do not hold the mailbox borrow across the nested confirmation loop.
     while let Some(reply) = MAIL.with(|m| m.borrow().as_ref()?.replies.try_recv().ok()) {
         match reply {
+            Reply::Status(status) => launcher::changed(status),
+            Reply::Dispatched(ticket, accepted) => {
+                use ft_launcher_core::session::ActionOutcome;
+                super::action_finished(ticket, if accepted { ActionOutcome::Done } else { ActionOutcome::Cancelled });
+            }
             #[cfg(feature = "shot-test-actions")]
             Reply::Snapshot(pid, state) => {
                 SNAPSHOT.with(|s| s.set((pid, state)));
@@ -765,7 +795,7 @@ pub const WM_TEST_SHOT: u32 = WM_APP + 0x51;
 
 /// Acceptance only. WPARAM 1..=5 indexes the shared wire table, 6 ends
 /// the helper, 7 toggles crash-on-start (LPARAM), 8 disables, 9 enables.
-/// 10..=13 read the last snapshot delivered on this UI thread, 14 counts exits.
+/// 10..=13 read the latest PID, overlay, pins and hidden pins, 14 counts exits, 15 reports marks.
 #[cfg(feature = "shot-test-actions")]
 pub(super) fn test_action(id: usize, value: isize) -> isize {
     use ft_shot_core::settings::{Context, Settings};
@@ -777,6 +807,7 @@ pub(super) fn test_action(id: usize, value: isize) -> isize {
         12 => return state.pins as isize,
         13 => return state.hidden_pins as isize,
         14 => return EXITS.with(std::cell::Cell::get),
+        15 => return isize::from(state.unexported_marks),
         _ => {}
     }
     super::log("FT-SHOT-TEST-ACTIONS");
@@ -1124,6 +1155,38 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn launcher_end_reports_absence_or_kills_and_paused_run_does_not_start() {
+        let (mut s, replies) = host();
+        let end = || Some(Command::Launcher { ticket: 2, run: None });
+        s.step(0, end());
+        assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::NotRunning)));
+        assert_eq!(HostNotice::NotRunning.text(), "截图插件未在运行");
+        assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(2, false)));
+        s.step(1, Some(Command::Launcher { ticket: 1, run: Some(run(37)) }));
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.peer().say(FromHelper::Ready {});
+        s.step(2, None);
+        assert_eq!(s.peer().recv(), run(37));
+        assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(1, true)));
+        s.step(3, end());
+        assert!(s.peer().killed);
+        assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(2, true)));
+        s.finish(4);
+        assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Ended)));
+        assert_eq!(HostNotice::Ended.text(), "已结束截图插件");
+        for now in 5..8 {
+            s.ready(now);
+            s.finish(now);
+            assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Crashed)));
+        }
+        assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Paused)));
+        s.step(8, Some(Command::Launcher { ticket: 3, run: Some(run(42)) }));
+        assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Paused)));
+        assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(3, false)));
+        assert!(s.child.is_none());
     }
 
     #[test]

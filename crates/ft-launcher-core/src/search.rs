@@ -164,8 +164,8 @@ impl Hit {
 
 /// A named action as the name search sees it (03's REQ-308): its key and every lookup name, the display name first.
 #[derive(Clone, Debug)]
-pub struct NamedItem {
-    pub action: Named,
+pub struct NamedItem<T = Named> {
+    pub action: T,
     pub key: EntryKey,
     pub names: Vec<IndexedName>,
 }
@@ -177,8 +177,8 @@ impl NamedItem {
 }
 
 #[derive(Clone, Debug)]
-pub struct NamedHit {
-    pub item: Arc<NamedItem>,
+pub struct NamedHit<T = Named> {
+    pub item: Arc<NamedItem<T>>,
     /// The lookup name the best match went through when it is not the display name.
     pub matched: Option<Box<str>>,
     /// Highlights index the characters of `matched` when it is set, else of the display name.
@@ -188,15 +188,15 @@ pub struct NamedHit {
     pub total: u32,
 }
 
-impl NamedHit {
+impl<T> NamedHit<T> {
     fn rank(&self) -> Rank<'_> {
         rank(&self.m, self.class, self.learned, self.total, &self.item.names[0], Tie::Key(&self.item.key))
     }
 }
 
 /// The named actions among `items` that match `q`, in the order of [`compare`].
-pub fn search_named(q: &Query, items: &[Arc<NamedItem>], history: &History, matcher: &mut Matcher) -> Vec<NamedHit> {
-    let mut hits: Vec<NamedHit> = items
+pub fn search_named<T>(q: &Query, items: &[Arc<NamedItem<T>>], history: &History, matcher: &mut Matcher) -> Vec<NamedHit<T>> {
+    let mut hits: Vec<NamedHit<T>> = items
         .iter()
         .filter_map(|item| {
             let (w, m) = winner(q, item.names.iter(), matcher)?;
@@ -268,13 +268,13 @@ pub fn search_content(q: &Query, items: Vec<ContentItem>, matcher: &mut Matcher)
 /// One line of 03's REQ-301 first section, or of REQ-302's name search: an entry, a named action, or a content
 /// action offered for what is attached.
 #[derive(Clone, Debug)]
-pub enum Ranked {
+pub enum Ranked<T = Named> {
     Entry(Hit),
-    Named(NamedHit),
+    Named(NamedHit<T>),
     Content(ContentHit),
 }
 
-impl Ranked {
+impl<T> Ranked<T> {
     fn rank(&self) -> Rank<'_> {
         match self {
             Ranked::Entry(h) => h.rank(),
@@ -286,8 +286,8 @@ impl Ranked {
 
 /// Entries, named actions and content actions in one order, the order of [`compare`] (03's 1.3 ③). Each list comes
 /// sorted.
-pub fn ranked(entries: Vec<Hit>, named: Vec<NamedHit>, content: Vec<ContentHit>) -> Vec<Ranked> {
-    let lists: [Vec<Ranked>; 3] = [
+pub fn ranked<T>(entries: Vec<Hit>, named: Vec<NamedHit<T>>, content: Vec<ContentHit>) -> Vec<Ranked<T>> {
+    let lists: [Vec<Ranked<T>>; 3] = [
         entries.into_iter().map(Ranked::Entry).collect(),
         named.into_iter().map(Ranked::Named).collect(),
         content.into_iter().map(Ranked::Content).collect(),

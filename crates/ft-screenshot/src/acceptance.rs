@@ -44,6 +44,7 @@ pub fn init() -> windows::core::Result<()> {
 pub struct Screen {
     overlay: Option<(HWND, HWND)>,
     fail_allocation: bool,
+    unexported_marks: bool,
     pins: Vec<(HWND, bool)>,
 }
 
@@ -51,6 +52,7 @@ impl Screen {
     pub fn state(&self) -> State {
         State {
             overlay: self.overlay.is_some(),
+            unexported_marks: self.unexported_marks,
             overlay_window: self.overlay.map(|(h, _)| h.0 as u64),
             pins: self.pins.len() as u32,
             hidden_pins: self.pins.iter().filter(|(_, hidden)| *hidden).count() as u32,
@@ -92,6 +94,11 @@ impl Screen {
     }
 
     pub fn event(&mut self, msg: &MSG) {
+        // In the synthetic overlay a right click stands for one unsaved annotation (SC-REQ-120 A).
+        if msg.message == WM_RBUTTONUP && self.overlay.is_some_and(|(h, _)| h == msg.hwnd) {
+            self.unexported_marks = true;
+            return;
+        }
         if !matches!(msg.message, CANCEL | EXPORT | HIDE) {
             return;
         }
@@ -117,6 +124,7 @@ impl Screen {
                 let _ = DestroyWindow(window);
             }
             self.overlay = None;
+            self.unexported_marks = false;
         } else if let Some(i) = self.pins.iter().position(|(h, _)| *h == msg.hwnd) {
             if msg.message == HIDE {
                 self.pins[i].1 = true;

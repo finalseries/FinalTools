@@ -1,0 +1,181 @@
+//! Runtime launcher registrations and the per-data-folder switch.
+use super::{submit, Command, Event, EventSource, Status, ToHelper};
+use ft_launcher_core::{
+    catalog::EntryKey,
+    session::{Extension, Session},
+};
+use ft_shot_core::{
+    settings::{Context, Settings},
+    wire::Action,
+};
+use std::{cell::Cell, io, path::Path};
+use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY};
+
+struct Row {
+    id: &'static str,
+    display: &'static str,
+    aliases: &'static [&'static str],
+    glyph: char,
+    action: Option<Action>,
+}
+
+const ROWS: &[Row] = &[
+    Row { id: "shot|capture", display: "截图", aliases: &["截屏", "Screenshot", "截圖", "螢幕截圖"], glyph: '\u{E722}', action: Some(Action::Capture) },
+    Row { id: "shot|ocr", display: "文字识别", aliases: &["识别文字", "OCR", "文字辨識", "辨識文字"], glyph: '\u{E8D2}', action: Some(Action::Ocr) },
+    Row { id: "shot|clipboard", display: "从剪贴板贴图", aliases: &["贴图", "Pin from Clipboard", "從剪貼簿貼圖"], glyph: '\u{E77F}', action: Some(Action::PinClipboard) },
+    Row { id: "shot|file", display: "从文件贴图", aliases: &["打开图片贴图", "Pin from File", "從檔案貼圖"], glyph: '\u{E8E5}', action: Some(Action::PinFile) },
+    Row { id: "shot|toggle", display: "收起或显示所有贴图", aliases: &["隐藏贴图", "显示贴图", "Toggle Pins", "收起貼圖"], glyph: '\u{E7B3}', action: Some(Action::TogglePins) },
+    Row { id: "shot|close", display: "关闭所有贴图", aliases: &["清除贴图", "Close All Pins", "關閉所有貼圖"], glyph: '\u{E894}', action: Some(Action::ClosePins) },
+    Row { id: "shot|end", display: "结束截图插件", aliases: &["强制结束截图", "Kill Screenshot Plug-in", "結束截圖插件"], glyph: '\u{E71A}', action: None },
+    #[cfg(feature = "shot-test-actions")]
+    Row { id: "shot|overlay", display: "测试：画面", aliases: &[], glyph: '\u{E722}', action: Some(Action::TestOverlay) },
+    #[cfg(feature = "shot-test-actions")]
+    Row { id: "shot|hang", display: "测试：卡住", aliases: &[], glyph: '\u{E722}', action: Some(Action::TestHangUi) },
+    #[cfg(feature = "shot-test-actions")]
+    Row { id: "shot|crash", display: "测试：崩溃", aliases: &[], glyph: '\u{E722}', action: Some(Action::TestCrash) },
+];
+
+thread_local! {
+    static STATUS: Cell<Status> = const { Cell::new(Status::Disabled) };
+}
+
+pub(crate) fn status() -> Status {
+    STATUS.get()
+}
+
+pub(crate) fn switch(on: bool) {
+    let event = if on { Event::Enable } else { Event::Request(EventSource::Disable) };
+    submit(Command::Control(event));
+}
+
+fn install(session: &mut Session, on: bool) {
+    let rows = ROWS.iter().filter(|_| on).map(|r| Extension {
+        key: EntryKey::new(r.id),
+        display: r.display,
+        aliases: r.aliases,
+        glyph: r.glyph,
+    });
+    session.replace_extensions(rows, on.then_some("系统截图工具"));
+}
+
+const MARKER: &str = "screenshot-enabled";
+
+// Sample before Store::open and the log thread create evidence of this launch.
+pub(crate) fn fresh(dir: &Path) -> bool {
+    ["launcher.log", "launcher.log.1", "settings.json", "clipboard.json", "actions.json", "preferences.json", "userdata.json"]
+        .iter()
+        .all(|file| matches!(dir.join(file).try_exists(), Ok(false)))
+}
+
+fn save(dir: &Path, on: bool) {
+    if ft_win_common::files::write_replace(&dir.join(MARKER), if on { "1" } else { "0" }).is_err() {
+        super::super::log("shot.switch_write_failed");
+    }
+}
+
+fn initial(dir: &Path, fresh: bool) -> bool {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(2);
+    let read = std::fs::File::open(dir.join(MARKER))
+        .and_then(|file| file.take(2).read_to_end(&mut bytes));
+    match read {
+        Ok(1) if bytes[0] == b'1' => true,
+        Ok(1) if bytes[0] == b'0' => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            save(dir, fresh);
+            fresh
+        }
+        _ => {
+            super::super::log("shot.switch_unreadable");
+            false
+        }
+    }
+}
+
+pub(crate) fn init(session: &mut Session, dir: &Path, fresh: bool) {
+    let on = initial(dir, fresh);
+    STATUS.set(if on { Status::Enabled } else { Status::Disabled });
+    install(session, on);
+}
+
+// Only the monitor decides whether a requested disable took effect. A cancelled
+// confirmation never reaches this function. Pausing is scoped to this process.
+pub(super) fn changed(status: Status) {
+    if status == Status::Exiting {
+        return;
+    }
+    let on = status.actions_and_hotkeys();
+    if STATUS.replace(status).actions_and_hotkeys() != on {
+        let visible = super::super::with(|a| {
+            save(a.store.dir(), on);
+            install(&mut a.session, on);
+            a.session.visible()
+        });
+        if visible == Some(true) {
+            super::super::apply(ft_launcher_core::session::Effect::Redraw);
+        }
+    }
+    crate::centre::plugins_changed();
+}
+
+// P5 supplies the effective settings at this boundary.
+fn settings() -> Settings {
+    // SAFETY: the returned shell allocation is consumed once by take_co_string.
+    let pictures = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, None) }
+        .map(|p| unsafe { crate::util::take_co_string(p) })
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+    Settings::defaults(&Context { pictures: &pictures, installed: &|_| false })
+}
+
+pub(crate) fn invoke(ticket: u64, key: &EntryKey, trigger_window: u64) -> bool {
+    let Some(row) = ROWS.iter().find(|r| r.id == key.as_str()) else { return false };
+    let run = row.action.map(|action| ToHelper::Run {
+        action,
+        trigger_window,
+        settings: Box::new(settings()),
+    });
+    submit(Command::Launcher { ticket, run })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn first_install_upgrade_and_explicit_choice_are_distinct() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ft-shot-switch-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        assert!(fresh(&dir));
+        assert!(initial(&dir, fresh(&dir)));
+        fs::write(dir.join("launcher.log"), "").unwrap();
+        assert!(!fresh(&dir));
+        assert!(initial(&dir, fresh(&dir)));
+        fs::remove_file(dir.join(MARKER)).unwrap();
+        assert!(!initial(&dir, fresh(&dir)));
+        fs::remove_file(dir.join("launcher.log")).unwrap();
+        assert!(!initial(&dir, fresh(&dir)));
+        fs::remove_file(dir.join(MARKER)).unwrap();
+        fs::write(dir.join("preferences.json"), "{}").unwrap();
+        assert!(!initial(&dir, fresh(&dir)));
+        save(&dir, true);
+        assert!(initial(&dir, false));
+        fs::write(dir.join(MARKER), "invalid").unwrap();
+        assert!(!initial(&dir, true));
+        assert_eq!(fs::read(dir.join(MARKER)).unwrap(), b"invalid");
+        fs::remove_file(dir.join(MARKER)).unwrap();
+        fs::create_dir(dir.join(MARKER)).unwrap();
+        assert!(!initial(&dir, true));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn registrations_cover_every_official_run_and_end() {
+        use Action::*;
+        let actions: Vec<_> = ROWS.iter().take(7).map(|r| r.action).collect();
+        assert_eq!(actions, [Some(Capture), Some(Ocr), Some(PinClipboard), Some(PinFile), Some(TogglePins), Some(ClosePins), None]);
+        #[cfg(not(feature = "shot-test-actions"))]
+        assert_eq!(ROWS.len(), 7);
+    }
+}

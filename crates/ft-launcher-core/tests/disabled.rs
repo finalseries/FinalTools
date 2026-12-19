@@ -70,6 +70,7 @@ impl H {
                     Action::Content(c) => (format!("content {}", c.kind().row().id), a.section),
                 },
                 Pick::Entry(e) => (e.entry.name.display.to_string(), e.section),
+                Pick::Extension(e) => (e.extension.display.to_string(), e.section),
             })
             .collect()
     }

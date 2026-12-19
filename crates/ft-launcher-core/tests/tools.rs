@@ -73,6 +73,7 @@ impl H {
                     Action::Content(_) => None,
                 },
                 Pick::Entry(_) => None,
+                Pick::Extension(_) => None,
             })
             .collect()
     }
