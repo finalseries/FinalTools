@@ -81,6 +81,13 @@ mod gui;
 mod hgui;
 mod plugins;
 mod pr9;
+mod shot;
+pub(crate) use shot::is_shot_process;
+pub use shot::TEST_ACTIONS as SHOT_TEST_ACTIONS;
+#[cfg(feature = "shot-test-actions")]
+pub use shot::WM_TEST_SHOT;
+#[cfg(feature = "shot-test-actions")]
+pub use ft_shot_core::wire::TEST_PIN_BUTTON;
 /// PR B: the update (the owner's decisions of 2026-12-18), its clock, threads and the pages' hooks.
 mod update;
 pub use update::UpdateOptions;
@@ -766,6 +773,7 @@ pub fn run(opts: Options) -> i32 {
     settings::general::install_store(settings::general::StoreHooks { current: plugins::store_switch_current, apply: plugins::store_switch_apply });
     settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act, leave: plugins::leave });
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
+    shot::start(h.hwnd);
     // The input window's plug-ins were read before the store's start put back or cleared what an unfinished step left:
     // read again once it has.
     plugins_changed();
@@ -5894,10 +5902,17 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             write_test_state();
             Some(LRESULT(0))
         }
+        shot::WM_SHOT => {
+            shot::on_reply();
+            Some(LRESULT(0))
+        }
+        #[cfg(feature = "shot-test-actions")]
+        WM_TEST_SHOT => Some(LRESULT(shot::test_action(wp.0, lp.0))),
         // The Windows session may end: FinalTools never holds it up ("Applications should respect the user's
         // intentions and return TRUE", Microsoft Learn, WM_QUERYENDSESSION, 2026-12-18). PR B: from here on no
         // installer is started; a downloaded update waits for the next start.
         WM_QUERYENDSESSION => {
+            shot::session(false);
             update::session_ending();
             Some(LRESULT(1))
         }
@@ -5905,6 +5920,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         // (Microsoft Learn, WM_ENDSESSION, 2026-12-18), so what waits is written now and nothing new is started.
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                shot::session(true);
                 update::session_ending();
                 // One wait in all: the data, then the log, within the one limit; nothing before them waits.
                 let until = Instant::now() + FLUSH_WITHIN;
@@ -5917,10 +5933,13 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_CLOSE => {
-            close_all();
+            if !shot::request_close() {
+                close_all();
+            }
             Some(LRESULT(0))
         }
         WM_DESTROY => {
+            shot::stop();
             crate::guard::close();
             update::stop();
             plugins::stop();

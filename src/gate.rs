@@ -208,6 +208,12 @@ mod tests {
 
     use super::{may_power, signed, Look, Refusal, Seen};
 
+    #[cfg(not(feature = "desktop-tests"))]
+    #[test]
+    fn screenshot_test_actions_are_absent_from_regular_builds() {
+        assert!(ft_launcher_win::app::SHOT_TEST_ACTIONS.is_empty());
+    }
+
     /// A disk: real folders, real files, signed cache tags, and paths that cannot be looked at. Anything else is not
     /// there, or is there as something else (a file named like a folder, an unsigned tag).
     #[derive(Default)]
