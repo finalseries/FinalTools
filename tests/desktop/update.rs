@@ -40,13 +40,13 @@ const INSTALLER_PATH: &str = "/releases/download/v9.9.9/FinalTools-9.9.9-Setup.e
 
 /// One canned answer: a status and a body.
 #[derive(Clone)]
-struct Answer {
+pub struct Answer {
     status: u32,
     body: Vec<u8>,
 }
 
 impl Answer {
-    fn ok(body: impl Into<Vec<u8>>) -> Answer {
+    pub fn ok(body: impl Into<Vec<u8>>) -> Answer {
         Answer { status: 200, body: body.into() }
     }
     fn missing() -> Answer {
@@ -55,14 +55,14 @@ impl Answer {
 }
 
 /// A server on a loopback port whose answers the test swaps between steps, keeping every request's head.
-struct Server {
+pub struct Server {
     port: u16,
     routes: Arc<Mutex<Vec<(String, Answer)>>>,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl Server {
-    fn start(routes: Vec<(&str, Answer)>) -> Server {
+    pub fn start(routes: Vec<(&str, Answer)>) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
         let port = listener.local_addr().unwrap().port();
         let routes = Arc::new(Mutex::new(routes.into_iter().map(|(p, a)| (p.to_string(), a)).collect::<Vec<_>>()));
@@ -79,11 +79,11 @@ impl Server {
     }
 
     /// The releases address the launcher is pointed at.
-    fn releases(&self) -> String {
+    pub fn releases(&self) -> String {
         format!("http://127.0.0.1:{}/releases", self.port)
     }
 
-    fn set(&self, routes: Vec<(&str, Answer)>) {
+    pub fn set(&self, routes: Vec<(&str, Answer)>) {
         *self.routes.lock().unwrap() = routes.into_iter().map(|(p, a)| (p.to_string(), a)).collect();
     }
 
@@ -92,7 +92,7 @@ impl Server {
     }
 
     /// The paths asked for, in order.
-    fn paths(&self) -> Vec<String> {
+    pub fn paths(&self) -> Vec<String> {
         self.requests().iter().map(|h| h.split_whitespace().nth(1).unwrap_or("").to_string()).collect()
     }
 }
@@ -243,7 +243,7 @@ fn lines_of(setup: &Setup) -> Option<BTreeMap<String, String>> {
     Some(text.lines().filter_map(|l| l.strip_prefix("settings_")).filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_string(), unescape(v))).collect())
 }
 
-fn query(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
+pub fn query(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<String, String>) -> bool) -> BTreeMap<String, String> {
     let mut last = None;
     let ok = wait_until(WAIT, || {
         assert_eq!(l.command(WM_TEST_SETTINGS, QUERY), 1, "the launcher answered the query");
@@ -259,7 +259,7 @@ fn line<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
 }
 
 /// Whether a line of the page shown says `text` (`settings_text_<n>` in the state).
-fn says(m: &BTreeMap<String, String>, text: impl AsRef<str>) -> bool {
+pub fn says(m: &BTreeMap<String, String>, text: impl AsRef<str>) -> bool {
     m.iter().any(|(k, v)| k.starts_with("text_") && v == text.as_ref())
 }
 
@@ -272,7 +272,7 @@ fn picked(s: &State) -> Option<&str> {
 }
 
 /// Runs 设置 from a summon, then shows the page titled `title`.
-fn open_page(l: &Launcher, setup: &Setup, title: &str) -> HWND {
+pub fn open_page(l: &Launcher, setup: &Setup, title: &str) -> HWND {
     l.summon();
     l.search("shezhi");
     l.wait("设置 selected", |s| picked(s) == Some("设置"));
@@ -291,7 +291,7 @@ fn open_page(l: &Launcher, setup: &Setup, title: &str) -> HWND {
     hwnd
 }
 
-fn show_page(l: &Launcher, setup: &Setup, title: &str) -> BTreeMap<String, String> {
+pub fn show_page(l: &Launcher, setup: &Setup, title: &str) -> BTreeMap<String, String> {
     let m = query(l, setup, "the page list", |m| m.contains_key("pages"));
     let row = line(&m, "pages").split(',').position(|t| t == title).unwrap_or_else(|| panic!("{title} is not listed: {}", line(&m, "pages")));
     assert_eq!(l.command(WM_TEST_SETTINGS, 6 | (row << 16)), 1);
@@ -299,14 +299,14 @@ fn show_page(l: &Launcher, setup: &Setup, title: &str) -> BTreeMap<String, Strin
 }
 
 /// Posts a click on control `id` (a form button of 关于, or an update switch of 常规).
-fn click(l: &Launcher, id: u32) {
+pub fn click(l: &Launcher, id: u32) {
     assert_eq!(pid_of(l.hwnd), l.pid(), "this test's launcher");
     let wp = id as usize | (CLICK << 16);
     // SAFETY: posting a message with no pointers to this test's own launcher window.
     unsafe { PostMessageW(Some(l.hwnd), WM_TEST_FORM, WPARAM(wp), LPARAM(0)) }.expect("the post");
 }
 
-fn close_settings(l: &Launcher) {
+pub fn close_settings(l: &Launcher) {
     assert_eq!(l.command(WM_TEST_SETTINGS, CLOSE), 1);
     assert!(wait_until(WAIT, || windows_of_process(CLASS, l.pid()).into_iter().all(|h| !is_shown(h))), "the settings window closed");
 }

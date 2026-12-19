@@ -1,0 +1,16 @@
+[package]
+name = "ft-plugin-store"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The plug-in store with no operating-system call and no network: the signed index, the package (a zip), installing into the plug-ins folder and taking out again, plugins.json, and what the store and installed pages show."
+
+[dependencies]
+ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
+ft-update-core = { path = "../ft-update-core", version = "0.0.0" }
+# Inflating a package's entries, with a size limit; the same version GPUI's own tree already carries.
+miniz_oxide = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

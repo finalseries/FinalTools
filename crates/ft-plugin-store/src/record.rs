@@ -1,0 +1,176 @@
+//! `plugins.json` in the data folder: the store switch (允许连接插件商店, on by default) and each installed plug-in's
+//! settings (the keywords the person chose over the manifest's; whether it is turned off is the plug-ins folder's
+//! `disabled.txt`, [`crate::install::DISABLED`]). Its own file, outside `preferences.json`
+//! and outside the backup, in the same outer shape as the other settings files (`{ "v": 1, "data": { ... } }`), as
+//! `update.json` is. A file that cannot be read gives the defaults; the app logs it. Taking a plug-in out removes
+//! its settings with its folder.
+
+use std::collections::BTreeMap;
+
+use ft_plugin_core::manifest::{is_keyword, MAX_KEYWORDS};
+use serde::{Deserialize, Serialize};
+
+pub const FILE: &str = "plugins.json";
+pub const FORMAT: u32 = 1;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// The keywords the person chose on the installed page; `None` means the manifest's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<Vec<String>>,
+    /// The installation these settings belong to (the mark in the plug-in's folder, [`crate::install::MARK`]); a
+    /// folder with another mark is another installation, and these settings are not its own. `None` in a file written
+    /// before the mark existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    #[serde(default = "yes")]
+    pub store_allowed: bool,
+    #[serde(default)]
+    pub plugins: BTreeMap<String, Settings>,
+}
+
+impl Default for Record {
+    fn default() -> Record {
+        Record { store_allowed: true, plugins: BTreeMap::new() }
+    }
+}
+
+impl Record {
+    pub fn settings(&self, id: &str) -> Settings {
+        self.plugins.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The person's keywords for `id`, checked; `None` puts the manifest's back. The settings are bound to `install`,
+    /// the mark of the installation on disk (none for a folder that has no mark): settings that name another
+    /// installation are not carried over, and settings that name none take this one's.
+    pub fn set_keywords(&mut self, id: &str, keywords: Option<Vec<String>>, install: Option<&str>) -> Result<(), KeywordsRefusal> {
+        if let Some(k) = &keywords {
+            check_keywords(k)?;
+        }
+        let s = self.plugins.entry(id.to_string()).or_default();
+        if s.install.is_some() && s.install.as_deref() != install {
+            *s = Settings::default();
+        }
+        s.install = install.map(str::to_string);
+        s.keywords = keywords;
+        Ok(())
+    }
+
+    /// The plug-in's settings go with it.
+    pub fn forget(&mut self, id: &str) {
+        self.plugins.remove(id);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeywordsRefusal {
+    /// None, more than eight, or a repeat.
+    Count,
+    /// One is longer than 32 characters or holds white space or a control character.
+    Word,
+}
+
+pub fn check_keywords(k: &[String]) -> Result<(), KeywordsRefusal> {
+    if k.is_empty() || k.len() > MAX_KEYWORDS || k.iter().enumerate().any(|(i, w)| k[..i].contains(w)) {
+        return Err(KeywordsRefusal::Count);
+    }
+    if k.iter().any(|w| !is_keyword(w)) {
+        return Err(KeywordsRefusal::Word);
+    }
+    Ok(())
+}
+
+/// The keywords as typed in one field: split on white space, as the manifest's rule draws a keyword (white space is
+/// the one thing a keyword cannot hold, so a comma is part of the word it is in).
+pub fn parse_keywords(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_string).collect()
+}
+
+/// The keywords as the field shows them.
+pub fn join_keywords(k: &[String]) -> String {
+    k.join(" ")
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    v: u32,
+    data: Record,
+}
+
+pub fn encode(r: &Record) -> String {
+    serde_json::to_string_pretty(&File { v: FORMAT, data: r.clone() }).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    Json(String),
+    Format(u32),
+}
+
+pub fn decode(text: &str) -> Result<Record, DecodeError> {
+    let f: File = serde_json::from_str(text).map_err(|e| DecodeError::Json(e.to_string()))?;
+    if f.v != FORMAT {
+        return Err(DecodeError::Format(f.v));
+    }
+    Ok(f.data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_defaults_are_the_switch_on_and_no_plug_ins() {
+        let r = Record::default();
+        assert!(r.store_allowed && r.plugins.is_empty());
+        assert_eq!(r.settings("echo"), Settings::default());
+        assert_eq!(decode(r#"{"v":1,"data":{}}"#), Ok(Record::default()));
+        assert_eq!(decode(r#"{"v":1,"data":{"plugins":{"echo":{}}}}"#).unwrap().settings("echo"), Settings::default());
+    }
+
+    #[test]
+    fn the_file_round_trips_and_a_bad_one_says_why() {
+        let mut r = Record { store_allowed: false, ..Record::default() };
+        r.set_keywords("echo", Some(vec!["e".into(), "回声".into()]), Some("1")).unwrap();
+        r.plugins.insert("unit".into(), Settings { install: Some("7".into()), ..Settings::default() });
+        let text = encode(&r);
+        assert!(text.starts_with("{\n  \"v\": 1,"), "{text}");
+        assert_eq!(decode(&text), Ok(r.clone()));
+        assert!(matches!(decode("nope"), Err(DecodeError::Json(_))));
+        assert_eq!(decode(r#"{"v":2,"data":{}}"#), Err(DecodeError::Format(2)));
+        r.forget("echo");
+        assert!(!r.plugins.contains_key("echo") && r.plugins.contains_key("unit"));
+    }
+
+    #[test]
+    fn keywords_are_checked_as_the_manifest_checks_them() {
+        let mut r = Record::default();
+        assert_eq!(r.set_keywords("e", Some(vec![]), None), Err(KeywordsRefusal::Count));
+        assert_eq!(r.set_keywords("e", Some((0..=MAX_KEYWORDS).map(|i| i.to_string()).collect()), None), Err(KeywordsRefusal::Count));
+        assert_eq!(r.set_keywords("e", Some(vec!["a".into(), "a".into()]), None), Err(KeywordsRefusal::Count));
+        assert_eq!(r.set_keywords("e", Some(vec!["a b".into()]), None), Err(KeywordsRefusal::Word));
+        assert_eq!(r.set_keywords("e", Some(vec!["k".repeat(33)]), None), Err(KeywordsRefusal::Word));
+        assert_eq!(r.set_keywords("e", Some(vec!["tr".into(), "翻译".into()]), None), Ok(()));
+        assert_eq!(r.settings("e").keywords.as_deref(), Some(&["tr".to_string(), "翻译".to_string()][..]));
+        assert_eq!(r.set_keywords("e", None, None), Ok(()));
+        assert_eq!(r.settings("e").keywords, None);
+    }
+
+    #[test]
+    fn typed_keywords_split_on_white_space_only() {
+        assert_eq!(parse_keywords("tr  翻译\tfy\u{3000}yi\n"), ["tr", "翻译", "fy", "yi"]);
+        // A comma is a character a keyword may hold: `a,b` is one keyword, as the manifest would take it.
+        assert_eq!(parse_keywords("a,b 1，2 x;y"), ["a,b", "1，2", "x;y"]);
+        assert!(parse_keywords("a,b").iter().all(|k| is_keyword(k)));
+        assert_eq!(parse_keywords("   "), Vec::<String>::new());
+        assert_eq!(join_keywords(&["a".into(), "b".into()]), "a b");
+    }
+}

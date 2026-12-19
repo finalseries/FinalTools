@@ -1,0 +1,27 @@
+//! The plug-in store (the owner's ruling of 2026-12-18, recorded outside the repository: the store is a public GitHub
+//! repository whose index the owner signs), with no operating-system call and no network. The network and the
+//! signature check are the update module's Windows adapters; this crate fixes what travels through them and what is
+//! done with it.
+//!
+//! - [`index`]: `index.json`, the list of plug-ins the store offers, and `index.sig`, the owner's signature over it.
+//! - [`zip`]: the one archive format a package comes in, read with every limit the host wants.
+//! - [`package`]: a package's contents checked against `plugin.json` and against the index entry it was fetched for.
+//! - [`install`]: a package written into the plug-ins folder whole or not at all; a plug-in taken out again.
+//! - [`record`]: `plugins.json` in the data folder: the store switch and each installed plug-in's settings.
+//! - [`catalog`]: the index and the installed plug-ins put together as the store page lists them.
+//! - [`text`]: every text the store shows, in Simplified Chinese.
+//!
+//! `docs/08-plugins/store.md` says why each is shaped as it is.
+
+#![forbid(unsafe_code)]
+
+pub mod catalog;
+pub mod index;
+pub mod install;
+pub mod package;
+pub mod record;
+pub mod text;
+pub mod zip;
+
+/// The plug-in repository's releases on GitHub; the index and every package hang off it.
+pub const RELEASES: &str = "https://github.com/finalseries/FinalTools-plugins/releases";

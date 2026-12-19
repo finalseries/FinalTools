@@ -941,6 +941,8 @@ dependencies = [
  "ft-clip-win",
  "ft-common",
  "ft-launcher-core",
+ "ft-plugin-core",
+ "ft-plugin-store",
  "ft-prefs-core",
  "ft-ui",
  "ft-update-core",
@@ -977,6 +979,17 @@ version = "0.0.0"
 dependencies = [
  "ft-plugin-core",
  "wasmi",
+]
+
+[[package]]
+name = "ft-plugin-store"
+version = "0.0.0"
+dependencies = [
+ "ft-plugin-core",
+ "ft-update-core",
+ "miniz_oxide 0.8.9",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

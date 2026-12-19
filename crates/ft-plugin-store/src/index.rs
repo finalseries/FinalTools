@@ -1,0 +1,497 @@
+//! `index.json`, the list of plug-ins the store offers, and `index.json.sig`, the owner's signature over it. Both are
+//! assets of the fixed `store-index` release of the plug-in repository (a release per plug-in moves `latest`, so
+//! the index is not under it), replaced whenever the index changes. The signature is ECDSA P-256 over the SHA-256
+//! of the index file's bytes as served, byte for byte, with the key that signs `FinalTools-update.json`
+//! (`ft_update_core::key`); the platform does the hashing and the check, this module fixes what is hashed and what
+//! the signature file holds.
+//!
+//! An entry names a plug-in with the same fields and the same rules as its `plugin.json`
+//! (`ft_plugin_core::manifest::check` is the one rule set), plus where its package is, how large it is and its
+//! SHA-256. The package's manifest must say the same as the entry word for word before anything is installed
+//! ([`crate::package::matches`]), so what the store page showed is what gets installed.
+
+use std::fmt;
+
+use ft_plugin_core::manifest::{self, Files, Manifest, Permissions, Plugin};
+use ft_plugin_core::url;
+use ft_plugin_core::version::Version;
+use ft_update_core::{base64, hex};
+use serde::{Deserialize, Serialize};
+
+pub const FORMAT: u32 = 1;
+pub const INDEX_NAME: &str = "index.json";
+pub const SIGNATURE_NAME: &str = "index.json.sig";
+/// The release whose assets the index and its signature are.
+pub const INDEX_TAG: &str = "store-index";
+/// The index is a few hundred bytes per plug-in; anything over this is refused unread.
+pub const MAX_INDEX: usize = 1 << 20;
+/// A signature file is 88 bytes of base64 and a line break.
+pub const MAX_SIGNATURE: usize = 1024;
+pub const MAX_ENTRIES: usize = 500;
+/// A package's largest size.
+pub const MAX_PACKAGE: u64 = 64 << 20;
+pub const MAX_ICON: u64 = 1 << 20;
+/// Each of the two path segments of an asset address.
+pub const MAX_SEGMENT: usize = 128;
+
+pub fn index_url(releases: &str) -> String {
+    format!("{releases}/download/{INDEX_TAG}/{INDEX_NAME}")
+}
+
+pub fn signature_url(releases: &str) -> String {
+    format!("{releases}/download/{INDEX_TAG}/{SIGNATURE_NAME}")
+}
+
+/// Whether `url` is a release asset of the plug-in repository: `<releases>/download/<tag>/<file>`, exactly two
+/// segments of 1 to 128 bytes of ASCII letters, digits, `.`, `_` and `-`, neither starting with `.`, nothing after.
+/// Both addresses are read by [`url::parse`], the parser requests go out with; the scheme, the host and the port as
+/// written must be `releases`' own.
+pub fn is_asset(releases: &str, url: &str) -> bool {
+    let (Some(u), Some(r)) = (url::parse(url), url::parse(releases)) else { return false };
+    if (u.secure, &u.host, u.port) != (r.secure, &r.host, r.port) {
+        return false;
+    }
+    let Some(rest) = u.path.strip_prefix(r.path.as_str()).and_then(|p| p.strip_prefix("/download/")) else { return false };
+    let mut parts = rest.split('/');
+    let (Some(tag), Some(file), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let segment = |s: &str| !s.is_empty() && s.len() <= MAX_SEGMENT && !s.starts_with('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+    segment(tag) && segment(file)
+}
+
+/// The hosts a download of the store may be redirected to: GitHub itself and the two hosts its release assets are
+/// served from. Every hop of a redirect is checked against these before it is requested.
+pub const REDIRECT_HOSTS: [&str; 3] = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+/// The most redirects one download follows (GitHub uses one for a release asset).
+pub const MAX_REDIRECTS: u32 = 5;
+
+/// Whether a redirect to `url` may be followed: an address [`manifest::plugin_url`] takes (`https`, no user name, no
+/// port, a lower-case host) whose host is one of [`REDIRECT_HOSTS`] exactly; anything else, `http` among it, is
+/// refused.
+pub fn may_redirect_to(url: &str) -> bool {
+    manifest::plugin_url(url).is_some_and(|u| REDIRECT_HOSTS.contains(&u.host.as_str()))
+}
+
+/// The file as written.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct File {
+    pub v: u32,
+    #[serde(default)]
+    pub generated: u64,
+    pub plugins: Vec<EntryFile>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryFile {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+    pub api: u32,
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub permissions: Permissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub package: PackageFile,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageFile {
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// An entry that passed: what the store page shows and what the installer checks the package against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: String,
+    pub name: String,
+    pub version: Version,
+    pub author: String,
+    pub description: String,
+    pub api: u32,
+    pub keywords: Vec<String>,
+    pub files: Files,
+    pub net: Vec<String>,
+    /// The permissions as the index wrote them, in its order: the package's `plugin.json` must say exactly this.
+    pub permissions: Permissions,
+    pub icon: Option<String>,
+    pub url: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+impl Entry {
+    /// Whether this build can run the plug-in: its host API is this one's.
+    pub fn runnable(&self) -> bool {
+        self.api == ft_plugin_core::API
+    }
+
+    /// The entry as written again.
+    pub fn to_file(&self) -> EntryFile {
+        EntryFile {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            version: self.version.to_string(),
+            author: self.author.clone(),
+            description: self.description.clone(),
+            api: self.api,
+            keywords: self.keywords.clone(),
+            permissions: self.permissions.clone(),
+            icon: self.icon.clone(),
+            package: PackageFile { url: self.url.clone(), size: self.size, sha256: hex::encode(&self.sha256) },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Index {
+    pub generated: u64,
+    pub plugins: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    TooLong,
+    /// Not the JSON object of an index.
+    Json,
+    Format(u32),
+    TooMany,
+    /// An entry is off its shape: the manifest rule it broke, by the plug-in's position and id.
+    Entry { at: usize, id: String, why: EntryRefusal },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryRefusal {
+    /// One of the manifest's rules, as `plugin.json` would be refused.
+    Manifest(manifest::Refusal),
+    /// The id is another entry's too.
+    Repeated,
+    /// Not a release asset of the plug-in repository.
+    Url,
+    Size,
+    /// Not 64 lower-case hexadecimal digits.
+    Hash,
+    /// Not a `.png` release asset.
+    Icon,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::TooLong => write!(f, "the index is longer than {MAX_INDEX} bytes"),
+            Refusal::Json => write!(f, "the index is not the JSON object of an index"),
+            Refusal::Format(v) => write!(f, "the index has format {v}; this build reads {FORMAT}"),
+            Refusal::TooMany => write!(f, "the index lists more than {MAX_ENTRIES} plug-ins"),
+            Refusal::Entry { at, id, why } => write!(f, "entry {at} ({id:?}): {why}"),
+        }
+    }
+}
+
+impl fmt::Display for EntryRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EntryRefusal::Manifest(r) => write!(f, "{r}"),
+            EntryRefusal::Repeated => write!(f, "the id is listed twice"),
+            EntryRefusal::Url => write!(f, "the package address is not a release asset of the plug-in repository"),
+            EntryRefusal::Size => write!(f, "the package size is 0 or over {MAX_PACKAGE} bytes"),
+            EntryRefusal::Hash => write!(f, "the sha256 is not 64 lower-case hexadecimal digits"),
+            EntryRefusal::Icon => write!(f, "the icon is not a .png release asset of the plug-in repository"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+pub fn encode(file: &File) -> String {
+    serde_json::to_string_pretty(file).unwrap_or_default()
+}
+
+/// A stand-in for the two fields the index does not carry, so the manifest's check can run on an entry.
+const ENTRY_STAND_IN: &str = "plugin.wasm";
+
+/// The manifest rules over an entry's fields; the entry and the icon are not the index's to say.
+fn as_manifest(e: &EntryFile) -> Manifest {
+    Manifest {
+        api: e.api,
+        id: e.id.clone(),
+        name: e.name.clone(),
+        version: e.version.clone(),
+        author: e.author.clone(),
+        description: e.description.clone(),
+        keywords: e.keywords.clone(),
+        entry: ENTRY_STAND_IN.into(),
+        permissions: e.permissions.clone(),
+        icon: None,
+    }
+}
+
+/// The manifest's checks over an entry, with the API left to the entry: a plug-in for a later host is listed, not
+/// refused, and [`Entry::runnable`] says it cannot be installed here.
+fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, EntryRefusal> {
+    let m = Manifest { api: ft_plugin_core::API, ..as_manifest(e) };
+    let p: Plugin = manifest::check(&m).map_err(EntryRefusal::Manifest)?;
+    if seen.iter().any(|s| s.id == p.id) {
+        return Err(EntryRefusal::Repeated);
+    }
+    if !is_asset(releases, &e.package.url) {
+        return Err(EntryRefusal::Url);
+    }
+    if e.package.size == 0 || e.package.size > MAX_PACKAGE {
+        return Err(EntryRefusal::Size);
+    }
+    let sha256 = sha256_of(&e.package.sha256).ok_or(EntryRefusal::Hash)?;
+    if let Some(icon) = &e.icon {
+        if !is_asset(releases, icon) || !icon.ends_with(".png") {
+            return Err(EntryRefusal::Icon);
+        }
+    }
+    Ok(Entry {
+        id: p.id,
+        name: p.name,
+        version: p.version,
+        author: p.author,
+        description: p.description,
+        api: e.api,
+        keywords: p.keywords,
+        files: p.files,
+        net: p.net,
+        permissions: e.permissions.clone(),
+        icon: e.icon.clone(),
+        url: e.package.url.clone(),
+        size: e.package.size,
+        sha256,
+    })
+}
+
+/// The whole check of an index whose signature the caller has verified (or is about to: the shape check does not
+/// depend on it). `releases` is the repository's releases address the package addresses must hang off.
+pub fn decode(text: &str, releases: &str) -> Result<Index, Refusal> {
+    if text.len() > MAX_INDEX {
+        return Err(Refusal::TooLong);
+    }
+    let file: File = serde_json::from_str(text).map_err(|_| Refusal::Json)?;
+    if file.v != FORMAT {
+        return Err(Refusal::Format(file.v));
+    }
+    if file.plugins.len() > MAX_ENTRIES {
+        return Err(Refusal::TooMany);
+    }
+    let mut plugins: Vec<Entry> = Vec::with_capacity(file.plugins.len());
+    for (at, e) in file.plugins.iter().enumerate() {
+        let entry = check_entry(e, releases, &plugins).map_err(|why| Refusal::Entry { at, id: e.id.clone(), why })?;
+        plugins.push(entry);
+    }
+    Ok(Index { generated: file.generated, plugins })
+}
+
+/// The 32 bytes of a package's `sha256`: exactly 64 lower-case hexadecimal digits, as the store format writes it.
+pub fn sha256_of(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    hex::decode(text).and_then(|b| b.try_into().ok())
+}
+
+/// The signature file's 64 bytes: the base64 and at most one line feed after it; any other white space, a carriage
+/// return among it, is refused.
+pub fn decode_signature(text: &str) -> Option<[u8; 64]> {
+    if text.len() > MAX_SIGNATURE {
+        return None;
+    }
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    if line.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    base64::decode(line).and_then(|b| b.try_into().ok())
+}
+
+pub fn encode_signature(signature: &[u8; 64]) -> String {
+    format!("{}\n", base64::encode(signature))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_plugin_core::manifest::FileAccess;
+
+    const R: &str = crate::RELEASES;
+
+    pub(crate) fn entry(id: &str, version: &str) -> EntryFile {
+        EntryFile {
+            id: id.into(),
+            name: id.to_ascii_uppercase(),
+            version: version.into(),
+            author: "FinalTools".into(),
+            description: "A test plug-in.".into(),
+            api: ft_plugin_core::API,
+            keywords: vec![id.into()],
+            permissions: Permissions { files: vec![FileAccess::Read], net: vec![] },
+            icon: None,
+            package: PackageFile { url: format!("{R}/download/{id}-v{version}/{id}-{version}.zip"), size: 1234, sha256: "ab".repeat(32) },
+        }
+    }
+
+    fn file(plugins: Vec<EntryFile>) -> File {
+        File { v: FORMAT, generated: 1_766_100_000, plugins }
+    }
+
+    #[test]
+    fn the_addresses_hang_off_the_store_index_release() {
+        assert_eq!(index_url(R), "https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/index.json");
+        assert_eq!(signature_url(R), "https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/index.json.sig");
+        assert_eq!(index_url("http://127.0.0.1:9/r"), "http://127.0.0.1:9/r/download/store-index/index.json");
+    }
+
+    #[test]
+    fn an_asset_is_two_plain_segments_under_download() {
+        assert!(is_asset(R, &format!("{R}/download/echo-v0.1.0/echo-0.1.0.zip")));
+        assert!(is_asset(R, &format!("{R}/download/store-index/index.json")));
+        assert!(is_asset("http://127.0.0.1:9/r", "http://127.0.0.1:9/r/download/t/f.zip"));
+        assert!(!is_asset("http://127.0.0.1:9/r", "http://127.0.0.1:19/r/download/t/f.zip"), "another port");
+        assert!(!is_asset("http://127.0.0.1:9/r", "https://127.0.0.1:9/r/download/t/f.zip"), "another scheme");
+        for bad in [
+            format!("{R}/download/echo-v0.1.0/echo-0.1.0.zip?x=1"),
+            format!("{R}/download/echo-v0.1.0/echo-0.1.0.zip#f"),
+            format!("{R}/download/echo-v0.1.0/"),
+            format!("{R}/download/echo-v0.1.0"),
+            format!("{R}/download/a/b/c.zip"),
+            format!("{R}/download/../x/f.zip"),
+            format!("{R}/download/.hidden/f.zip"),
+            format!("{R}/download/t/.f.zip"),
+            format!("{R}/download/t/f zip"),
+            format!("{R}/download/t/{}", "f".repeat(MAX_SEGMENT + 1)),
+            format!("{R}/latest/download/f.zip"),
+            "https://github.com/finalseries/FinalTools/releases/download/v0.1.0/f.zip".to_string(),
+            "https://evil.example/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
+            "http://github.com/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
+            "https://github.com:443/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
+            "https://user@github.com/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
+            "https://GitHub.com/finalseries/FinalTools-plugins/releases/download/t/f.zip".to_string(),
+            "https://github.com/finalseries/FinalTools-plugins/releases/download/t/f%2Ezip".to_string(),
+            String::new(),
+        ] {
+            assert!(!is_asset(R, &bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_is_followed_only_to_githubs_hosts_over_https() {
+        for ok in [
+            "https://github.com/finalseries/FinalTools-plugins/releases/download/t/f.zip",
+            "https://objects.githubusercontent.com/github-production-release-asset/1/2?X-Amz-Signature=a&b=c",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sig=x",
+            "https://github.com",
+        ] {
+            assert!(may_redirect_to(ok), "{ok}");
+        }
+        for bad in [
+            "http://objects.githubusercontent.com/x",
+            "http://github.com/x",
+            "https://evil.example/x",
+            "https://githubusercontent.com/x",
+            "https://raw.githubusercontent.com/x",
+            "https://objects.githubusercontent.com.evil.example/x",
+            "https://evil.example/objects.githubusercontent.com",
+            "https://user@github.com/x",
+            "https://github.com:8443/x",
+            "https://GitHub.com/x",
+            "ftp://github.com/x",
+            "/relative",
+            "",
+        ] {
+            assert!(!may_redirect_to(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_good_index_decodes_and_its_entries_write_back_the_same() {
+        let f = file(vec![entry("echo", "0.1.0"), EntryFile { icon: Some(format!("{R}/download/unit-v1.2.3/icon.png")), api: 2, ..entry("unit", "1.2.3") }]);
+        let text = encode(&f);
+        let index = decode(&text, R).unwrap();
+        assert_eq!(index.generated, 1_766_100_000);
+        assert_eq!(index.plugins.len(), 2);
+        let e = &index.plugins[0];
+        assert_eq!((e.id.as_str(), e.version.to_string().as_str(), e.files, e.size), ("echo", "0.1.0", Files { read: true, write: false }, 1234));
+        assert_eq!(e.sha256, [0xab; 32]);
+        assert!(e.runnable());
+        assert!(!index.plugins[1].runnable(), "a plug-in for a later host is listed, not installable");
+        assert_eq!(index.plugins.iter().map(Entry::to_file).collect::<Vec<_>>(), f.plugins);
+        // Unknown fields and any spacing are taken.
+        let spaced = text.replace("\"v\": 1,", "\"v\": 1, \"note\": \"x\",");
+        assert_eq!(decode(&spaced, R).unwrap(), index);
+        // An empty index is an index.
+        assert_eq!(decode(&encode(&file(vec![])), R).unwrap().plugins, []);
+    }
+
+    #[test]
+    fn the_shape_is_refused_where_it_is_off() {
+        assert_eq!(decode("nope", R), Err(Refusal::Json));
+        assert_eq!(decode("[]", R), Err(Refusal::Json));
+        assert_eq!(decode(r#"{"v":1}"#, R), Err(Refusal::Json), "plugins is required");
+        assert_eq!(decode(r#"{"v":2,"plugins":[]}"#, R), Err(Refusal::Format(2)));
+        assert_eq!(decode(&" ".repeat(MAX_INDEX + 1), R), Err(Refusal::TooLong));
+        let many: Vec<EntryFile> = (0..=MAX_ENTRIES).map(|i| entry(&format!("p{i}"), "0.1.0")).collect();
+        assert_eq!(decode(&encode(&file(many)), R), Err(Refusal::TooMany));
+    }
+
+    #[test]
+    fn each_entry_is_held_to_the_manifest_rules_and_its_own() {
+        let with = |f: &dyn Fn(&mut EntryFile)| {
+            let mut e = entry("echo", "0.1.0");
+            f(&mut e);
+            decode(&encode(&file(vec![e])), R).map(|_| ())
+        };
+        let entry_err = |why: EntryRefusal| Err(Refusal::Entry { at: 0, id: "echo".into(), why });
+        let rule = |r: manifest::Refusal| entry_err(EntryRefusal::Manifest(r));
+        assert_eq!(with(&|e| e.name = String::new()), rule(manifest::Refusal::Name));
+        assert_eq!(with(&|e| e.version = "1.0".into()), rule(manifest::Refusal::Version));
+        assert_eq!(with(&|e| e.author = " x".into()), rule(manifest::Refusal::Author));
+        assert_eq!(with(&|e| e.description = "a\nb".into()), rule(manifest::Refusal::Description));
+        assert_eq!(with(&|e| e.keywords = vec![]), rule(manifest::Refusal::Keywords));
+        assert_eq!(with(&|e| e.keywords = vec!["a b".into()]), rule(manifest::Refusal::Keyword("a b".into())));
+        assert_eq!(with(&|e| e.permissions.net = vec!["Bad.Host".into()]), rule(manifest::Refusal::Domain("Bad.Host".into())));
+        assert_eq!(with(&|e| e.permissions.files = vec![FileAccess::Read, FileAccess::Read]), rule(manifest::Refusal::Files));
+        assert_eq!(with(&|e| e.package.url = "https://example.com/f.zip".into()), entry_err(EntryRefusal::Url));
+        assert_eq!(with(&|e| e.package.size = 0), entry_err(EntryRefusal::Size));
+        assert_eq!(with(&|e| e.package.size = MAX_PACKAGE + 1), entry_err(EntryRefusal::Size));
+        assert_eq!(with(&|e| e.package.sha256 = "ab".into()), entry_err(EntryRefusal::Hash));
+        assert_eq!(with(&|e| e.package.sha256 = "zz".repeat(32)), entry_err(EntryRefusal::Hash));
+        assert_eq!(with(&|e| e.package.sha256 = "AB".repeat(32)), entry_err(EntryRefusal::Hash), "upper case");
+        assert_eq!(with(&|e| e.package.sha256 = format!("{}Ab", "ab".repeat(31))), entry_err(EntryRefusal::Hash), "one upper-case digit");
+        assert_eq!(with(&|e| e.package.sha256 = "ab".repeat(33)), entry_err(EntryRefusal::Hash), "33 bytes");
+        assert_eq!(with(&|e| e.package.sha256 = format!(" {}", "ab".repeat(32))), entry_err(EntryRefusal::Hash));
+        assert_eq!(with(&|e| e.package.sha256 = "0123456789abcdef".repeat(4)), Ok(()));
+        assert_eq!(with(&|e| e.icon = Some(format!("{R}/download/t/icon.jpg"))), entry_err(EntryRefusal::Icon));
+        assert_eq!(with(&|e| e.icon = Some("https://example.com/icon.png".into())), entry_err(EntryRefusal::Icon));
+        assert_eq!(with(&|e| e.api = 0), Ok(()), "another API is listed, not refused");
+        // A bad id is told by position; a repeated id is the second entry's refusal.
+        let mut bad = entry("Echo", "0.1.0");
+        bad.id = "Echo".into();
+        assert_eq!(decode(&encode(&file(vec![bad])), R), Err(Refusal::Entry { at: 0, id: "Echo".into(), why: EntryRefusal::Manifest(manifest::Refusal::Id) }));
+        let twice = file(vec![entry("echo", "0.1.0"), entry("echo", "0.2.0")]);
+        assert_eq!(decode(&encode(&twice), R), Err(Refusal::Entry { at: 1, id: "echo".into(), why: EntryRefusal::Repeated }));
+    }
+
+    #[test]
+    fn the_signature_file_is_one_base64_line() {
+        let sig = [7u8; 64];
+        let text = encode_signature(&sig);
+        assert!(text.ends_with('\n') && text.len() == 89);
+        assert_eq!(decode_signature(&text), Some(sig));
+        assert_eq!(decode_signature(text.trim()), Some(sig));
+        // One line feed at the end and nothing else: no other white space anywhere.
+        let bare = text.trim_end().to_string();
+        for bad in [format!("{bare}\n\n"), format!("{bare}\r\n"), format!(" {bare}"), format!("{bare} "), format!("{bare}\t"), format!("\n{bare}"), format!("{}\n{}", &bare[..40], &bare[40..])] {
+            assert_eq!(decode_signature(&bad), None, "{bad:?}");
+        }
+        assert_eq!(decode_signature(&base64::encode(&[1u8; 63])), None);
+        assert_eq!(decode_signature(&base64::encode(&[1u8; 65])), None);
+        assert_eq!(decode_signature("*".repeat(88).as_str()), None);
+        assert_eq!(decode_signature(&" ".repeat(MAX_SIGNATURE + 1)), None);
+        assert_eq!(decode_signature(""), None);
+    }
+}
