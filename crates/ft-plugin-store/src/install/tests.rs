@@ -727,6 +727,20 @@ fn keywords_edited_between_two_starts_are_bound_to_the_installation_on_disk() {
     assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: None, install: Some("1".into()) }));
 }
 
+/// Review round 5: `plugins.json` with a byte that is not UTF-8 inside a keyword is not a record: decoded with the
+/// byte replaced it would be one (a known record whose entry names no installation, which a start would then
+/// complete and write over the file), so it is decoded strictly and refused.
+#[test]
+fn a_record_with_a_byte_that_is_not_utf8_is_refused() {
+    let bytes: &[u8] = b"{\"v\":1,\"data\":{\"store_allowed\":false,\"plugins\":{\"echo\":{\"keywords\":[\"a\xffb\"]}}}}";
+    assert!(record::decode(&String::from_utf8_lossy(bytes)).is_ok(), "replaced, it would decode");
+    let fs = Fake::default();
+    let file = PathBuf::from("D:/data").join(record::FILE);
+    fs.create_dir_all(Path::new("D:/data")).unwrap();
+    fs.write(&file, bytes).unwrap();
+    assert!(matches!(read_record(&fs, &file), Ok(Err(record::DecodeError::Json(_)))));
+}
+
 // ------------------------------------------------------------------------------------------------ every fault
 
 /// What happens at one numbered file operation.

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_plugin_store::index::{self, Entry, Index};
-use ft_plugin_store::install::{self, Found, Removed, StdFs};
+use ft_plugin_store::install::{self, Found, Fs, Removed, StdFs};
 use ft_plugin_store::package::{self, Package};
 use ft_plugin_store::record::{self, Record};
 use ft_plugin_store::text;
@@ -197,8 +197,8 @@ fn now_secs() -> u64 {
 }
 
 /// `plugins/disabled.txt` as it is on disk; `None`, logged, when it cannot be read (never taken for an empty list).
-fn read_disabled(plugins_dir: &Path) -> Option<Vec<String>> {
-    install::read_disabled(&StdFs, plugins_dir)
+fn read_disabled(fs: &dyn Fs, plugins_dir: &Path) -> Option<Vec<String>> {
+    install::read_disabled(fs, plugins_dir)
         .map_err(|e| log(&format!("plugins: {} not read ({e}); the pages keep what they last read, or show 状态未知", install::DISABLED)))
         .ok()
 }
@@ -298,7 +298,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
     for id in &enabled_again {
         log(&format!("plugins: {id} taken off {}: its folder is gone", install::DISABLED));
     }
-    let disabled = read_disabled(&plugins_dir);
+    let disabled = read_disabled(&StdFs, &plugins_dir);
     for f in &found {
         if let Err(why) = &f.plugin {
             log(&format!("plugins: {} does not load: {why}", f.id));
@@ -356,15 +356,40 @@ fn save_record() -> bool {
 
 /// The plug-ins and the list of plug-ins turned off read again; what cannot be read keeps what was read before.
 fn rescan() {
+    rescan_with(&StdFs);
+}
+
+fn rescan_with(fs: &dyn Fs) {
     with_live(|l| {
-        match install::scan(&StdFs, &l.plugins_dir) {
+        match install::scan(fs, &l.plugins_dir) {
             Ok(found) => l.found = found,
             Err(e) => log(&format!("plugins: the plug-ins folder could not be read ({e}); the pages keep what they showed")),
         }
-        if let Some(d) = read_disabled(&l.plugins_dir) {
+        if let Some(d) = read_disabled(fs, &l.plugins_dir) {
             l.disabled = Some(d);
         }
     });
+}
+
+/// 停用 (`on` false) or 启用 of an installed plug-in: `plugins/disabled.txt` written whole; a write that fails leaves
+/// the plug-in as it was and says so. The list as written is what the pages show, even if the reread after it fails.
+fn set_enabled(fs: &dyn Fs, id: &str, on: bool) {
+    let result = with_live(|l| l.found.iter().any(|f| f.id == id).then(|| install::set_disabled(fs, &l.plugins_dir, id, !on))).flatten();
+    match result {
+        Some(Ok(list)) => {
+            log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
+            with_live(|l| {
+                l.disabled = Some(list);
+                l.line.clear();
+            });
+        }
+        Some(Err(e)) => {
+            log(&format!("plugins: {} not written ({e}); {id} stays as it was", install::DISABLED));
+            with_live(|l| l.line = text::NOT_SAVED.to_string());
+        }
+        None => {}
+    }
+    rescan_with(fs);
 }
 
 /// What the threads brought back, applied; [`WM_PLUGINS`]'s body, and part of every mailbox drain.
@@ -722,26 +747,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::Refresh => start_index(),
         PluginsAct::Install { id, version } => start_install(&id, version),
         PluginsAct::Remove(id) => remove(&id),
-        PluginsAct::Enable(id, on) => {
-            // `plugins/disabled.txt`, written whole; a write that fails leaves the plug-in as it was and says so.
-            let result = with_live(|l| l.found.iter().any(|f| f.id == id).then(|| install::set_disabled(&StdFs, &l.plugins_dir, &id, !on))).flatten();
-            match result {
-                Some(Ok(list)) => {
-                    log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
-                    // The list as written is what the pages show, even if the reread after it fails.
-                    with_live(|l| {
-                        l.disabled = Some(list);
-                        l.line.clear();
-                    });
-                }
-                Some(Err(e)) => {
-                    log(&format!("plugins: {} not written ({e}); {id} stays as it was", install::DISABLED));
-                    with_live(|l| l.line = text::NOT_SAVED.to_string());
-                }
-                None => {}
-            }
-            rescan();
-        }
+        PluginsAct::Enable(id, on) => set_enabled(&StdFs, &id, on),
         PluginsAct::Keywords(id, keywords) => {
             // Keywords that are the manifest's own are no choice of the person's: they stay the default, and follow
             // the manifest when an update changes it.
@@ -1234,7 +1240,12 @@ mod tests {
     /// leaves the file byte for byte, the store stays off, no save writes over it, and the page says so.
     #[test]
     fn a_record_that_cannot_be_understood_is_kept_byte_for_byte() {
-        for (n, bad) in ["{", "{\"v\":99,\"data\":{\"store_allowed\":false,\"plugins\":{}}}", "[1, 2]"].into_iter().enumerate() {
+        // Round 5: a byte that is not UTF-8 inside a keyword of an entry that names no installation; decoded with the
+        // byte replaced it would be a known record, and the start would complete the entry and write over the file.
+        let not_utf8: &[u8] = b"{\"v\":1,\"data\":{\"store_allowed\":false,\"plugins\":{\"echo\":{\"keywords\":[\"a\xffb\"]}}}}";
+        let cases: [&[u8]; 4] = [b"{", b"{\"v\":99,\"data\":{\"store_allowed\":false,\"plugins\":{}}}", b"[1, 2]", not_utf8];
+        for (n, bad) in cases.into_iter().enumerate() {
+            let shown = String::from_utf8_lossy(bad);
             let dir = std::env::temp_dir().join(format!("ft-plugins-bad-record-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let plugins_dir = install::folder(&dir);
@@ -1243,13 +1254,14 @@ mod tests {
             let file = dir.join(record::FILE);
             std::fs::write(&file, bad).unwrap();
             start("0.0.0", true, &dir, true, HWND::default());
-            assert_eq!(std::fs::read(&file).unwrap(), bad.as_bytes(), "{bad}: byte for byte after the start");
-            assert_eq!(store_switch_current(), Some(false), "{bad}: the store stays off");
+            assert_eq!(std::fs::read(&file).unwrap(), bad, "{shown}: byte for byte after the start");
+            assert_eq!(store_switch_current(), Some(false), "{shown}: the store stays off");
             let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
-            assert!(now.line.starts_with(text::RECORD_UNKNOWN), "{bad}: {:?}", now.line);
-            assert_eq!(now.installed[0].keywords, manifest().keywords, "{bad}: nothing set");
+            assert!(now.line.starts_with(text::RECORD_UNKNOWN), "{shown}: {:?}", now.line);
+            assert_eq!(now.installed[0].keywords, manifest().keywords, "{shown}: nothing set");
             assert_eq!(store_switch_apply(true), Err(text::NOT_SAVED.to_string()));
-            assert_eq!(std::fs::read(&file).unwrap(), bad.as_bytes(), "{bad}: byte for byte after the saves");
+            act(PluginsAct::Enable("echo".into(), false));
+            assert_eq!(std::fs::read(&file).unwrap(), bad, "{shown}: byte for byte after the saves");
             LIVE.with(|l| *l.borrow_mut() = None);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1287,6 +1299,62 @@ mod tests {
         std::fs::create_dir_all(&list).unwrap();
         rescan();
         assert_eq!(current().unwrap().installed[0].enabled, Some(false));
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real disk, except that `plugins/disabled.txt` cannot be read once it has been written over.
+    struct ListUnreadableAfterWrite(std::cell::Cell<bool>);
+
+    impl Fs for ListUnreadableAfterWrite {
+        fn exists(&self, p: &Path) -> std::io::Result<bool> {
+            StdFs.exists(p)
+        }
+        fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+            StdFs.create_dir_all(p)
+        }
+        fn write(&self, p: &Path, data: &[u8]) -> std::io::Result<()> {
+            StdFs.write(p, data)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            StdFs.rename(from, to)
+        }
+        fn replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            let r = StdFs.replace(from, to);
+            if r.is_ok() && to.file_name().is_some_and(|n| n == install::DISABLED) {
+                self.0.set(true);
+            }
+            r
+        }
+        fn remove_dir_all(&self, p: &Path) -> std::io::Result<()> {
+            StdFs.remove_dir_all(p)
+        }
+        fn read(&self, p: &Path) -> std::io::Result<Vec<u8>> {
+            if self.0.get() && p.file_name().is_some_and(|n| n == install::DISABLED) {
+                return Err(std::io::Error::other("refused"));
+            }
+            StdFs.read(p)
+        }
+        fn dir_names(&self, p: &Path) -> std::io::Result<Vec<String>> {
+            StdFs.dir_names(p)
+        }
+    }
+
+    /// The suggestion of round 5: 停用 written, and the very first read of the list after it fails. The page shows
+    /// the plug-in off, from the list as written, not on from the list read before.
+    #[test]
+    fn a_list_written_shows_even_when_the_first_read_after_it_fails() {
+        let dir = std::env::temp_dir().join(format!("ft-plugins-first-reread-{}", std::process::id()));
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
+        install::install(&StdFs, &install::folder(&dir), &package::read(&package(&manifest())).unwrap(), "1").unwrap();
+        rescan();
+        assert_eq!(current().unwrap().installed[0].enabled, Some(true));
+        let fs = ListUnreadableAfterWrite(std::cell::Cell::new(false));
+        set_enabled(&fs, "echo", false);
+        assert!(fs.0.get() && fs.read(&install::folder(&dir).join(install::DISABLED)).is_err(), "written, and the reread refused");
+        assert_eq!(current().unwrap().installed[0].enabled, Some(false), "off, as written");
+        assert_eq!(std::fs::read_to_string(install::folder(&dir).join(install::DISABLED)).unwrap(), "echo\n");
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -325,13 +325,17 @@ pub fn set_disabled(fs: &dyn Fs, plugins: &Path, id: &str, off: bool) -> io::Res
     Ok(ids)
 }
 
-/// `plugins.json` (the record) as it is on disk: the defaults when there is none, the decoding's refusal when it is
-/// there and not a record (the app logs it and goes on with the defaults), an error when it could not be read: then
-/// nothing is known of the settings, and nothing may be written over them.
+/// `plugins.json` (the record) as it is on disk: the defaults when there is none; the decoding's refusal when it is
+/// there and not a record this build understands, bytes that are not UTF-8 among them (decoded strictly: a byte
+/// replaced would make another record of it); an error when it could not be read. In both of the last two nothing is
+/// known of the settings, and the app writes nothing over them.
 pub fn read_record(fs: &dyn Fs, file: &Path) -> io::Result<Result<Record, record::DecodeError>> {
     Ok(match read_if_there(fs, file)? {
         None => Ok(Record::default()),
-        Some(bytes) => record::decode(&String::from_utf8_lossy(&bytes)),
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => record::decode(&text),
+            Err(e) => Err(record::DecodeError::Json(format!("not UTF-8 ({e})"))),
+        },
     })
 }
 

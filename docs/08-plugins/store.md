@@ -118,9 +118,9 @@ for the next start: an unknown staging folder or folder stops the cleaning, and 
 plug-ins folder or mark leaves `plugins.json` and `disabled.txt` alone; an unknown `disabled.txt` is left alone. The
 pages go on as they are: a plug-ins folder that cannot be listed keeps the list the page showed; a `disabled.txt`
 that cannot be read keeps the one last read, or, with none read yet, shows each plug-in 状态未知 (never on) with the
-line 无法读取停用列表…, and 停用/启用 is not offered (what 停用 or 启用 just wrote is shown, whatever a read after it
-gives); a `plugins.json` that cannot be read, or that is there and cannot be understood (not JSON, not a record, a
-format this build does not know), leaves the settings unknown: the file is kept byte for byte, the start makes no
+line 无法读取停用列表…, and 停用/启用 is not offered (what 停用 or 启用 just wrote is shown, even when the first read
+after it fails); a `plugins.json` that cannot be read, or that is there and cannot be understood (bytes that are not UTF-8, decoded
+strictly; not JSON; not a record; a format this build does not know), leaves the settings unknown: the file is kept byte for byte, the start makes no
 settings, the store does not connect this run, no save writes over it, and the page says 无法读取插件设置文件….
 
 `install::install` over an `Fs` (the real disk is `StdFs`; the tests drive a disk in memory that refuses, or cuts
@@ -236,7 +236,7 @@ before the switch moves.
 
 ## 7. Tests
 
-- `ft-plugin-store` (57): the zip reader's every refusal (device names, local headers that differ from the
+- `ft-plugin-store` (58): the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
   do not line up); the index's addresses, the asset rule, a good index back to its file, each entry rule and the
@@ -267,7 +267,7 @@ before the switch moves.
   index comes sends no request for the signature; a failed refresh keeps the list with its failure; the redirect
   rule of a normal and a test build; 停用 and 启用 writing `disabled.txt` (a write that fails said, 移除 taking the id
   off); a `disabled.txt` that cannot be read keeping the last one read or showing 状态未知, and a `plugins.json` that
-  cannot be read, or cannot be understood (not JSON, an unknown format), kept byte for byte through a start over a
+  cannot be read, or cannot be understood (not JSON, an unknown format, a byte that is not UTF-8 in a keyword), kept byte for byte through a start over a
   plug-in it would record and through every save, with the store off; keywords saved bound to the mark, refused
   with 请稍后再试 while it cannot be read; the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
