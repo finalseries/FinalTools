@@ -465,6 +465,18 @@ impl Store {
         replace(&self.dir, &self.files, &self.shared, r, set_autostart)
     }
 
+    pub fn replace_with_shot(&self, r: Replacement<'_>, text: String, set_autostart: &mut dyn FnMut(Intent) -> bool) -> Result<Committed, ReplaceError> {
+        replace_files(&self.dir, &self.files, &self.shared, r, Some(text), set_autostart)
+    }
+
+    pub fn save_shot(&self, text: &str) -> io::Result<()> {
+        let mut files = lock(&self.files);
+        if ensure(&self.dir, &mut files, &self.shared) == Journal::Pending || self.shared.pending.lock().is_ok_and(|p| p.frozen) {
+            return Err(io::Error::other("import pending"));
+        }
+        write_replace(&self.dir.join("screenshot.json"), text)
+    }
+
     fn write(&self, name: &'static str, snapshot: Snapshot) {
         if let Ok(mut p) = self.shared.pending.lock() {
             if p.frozen {
@@ -685,6 +697,10 @@ fn close_journal_on_disk(dir: &Path, files: &Mutex<Files>, shared: &Arc<Shared>,
 }
 
 fn replace(dir: &Path, files_lock: &Mutex<Files>, shared: &Shared, r: Replacement<'_>, set_autostart: &mut dyn FnMut(Intent) -> bool) -> Result<Committed, ReplaceError> {
+    replace_files(dir, files_lock, shared, r, None, set_autostart)
+}
+
+fn replace_files(dir: &Path, files_lock: &Mutex<Files>, shared: &Shared, r: Replacement<'_>, shot: Option<String>, set_autostart: &mut dyn FnMut(Intent) -> bool) -> Result<Committed, ReplaceError> {
     let mut f = lock(files_lock);
     if ensure(dir, &mut f, shared) == Journal::Pending {
         // A refused manifest stays as it is: the operation names it rather than promising a later start.
@@ -736,6 +752,9 @@ fn replace(dir: &Path, files_lock: &Mutex<Files>, shared: &Shared, r: Replacemen
             unread.push(USER_DATA_FILE.to_string());
         }
         files.push(Entry { name: USER_DATA_FILE.to_string(), text: encode_user_data(u), keep: protected.then(|| keep_name(dir, USER_DATA_FILE)) });
+    }
+    if let Some(text) = shot {
+        files.push(Entry { name: "screenshot.json".into(), text, keep: None });
     }
     let committed = journal::run(&mut FolderDisk::new(dir), &Plan { files, autostart: r.autostart }, set_autostart).map_err(|e| {
         log(&format!("import not written: {e:?}; nothing changed"));

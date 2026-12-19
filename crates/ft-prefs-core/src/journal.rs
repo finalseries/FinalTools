@@ -7,7 +7,7 @@
 //! - **J2, committed means finished first.** A committed manifest is rolled forward before anything is loaded; a
 //!   roll-forward that cannot finish leaves the journal in place (the store then writes no group file in this run).
 //! - **J3, one owner.** The journal runs only in the process that owns the data folder (the store's first load).
-//! - **J4, only its own files.** Every pass acts only on [`FILES`], their temporary names, their keep names, the
+//! - **J4, only its own files.** Every pass acts only on [`IMPORT_FILES`], their temporary names, their keep names, the
 //!   manifest and the staging record. A manifest or staging record naming anything else, or not of the form this
 //!   build writes, is refused and left in place; nothing is deleted on its account. Temporary files are created
 //!   exclusively, and only those a staging record names are ever removed.
@@ -35,6 +35,9 @@ use serde_json::Value;
 
 /// The files a run may replace: the four group files and `userdata.json`.
 pub const FILES: [&str; 5] = ["settings.json", "clipboard.json", "actions.json", "preferences.json", "userdata.json"];
+/// Old backups still replace only FILES. A screenshot section adds one
+/// entry to the same commit, never to a restore-defaults transaction.
+pub const IMPORT_FILES: [&str; 6] = [FILES[0], FILES[1], FILES[2], FILES[3], FILES[4], "screenshot.json"];
 /// The manifest, in the data folder.
 pub const MANIFEST: &str = "import.pending";
 /// The manifest's own temporary name.
@@ -66,7 +69,7 @@ pub trait Disk {
 /// One file a run replaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// One of [`FILES`].
+    /// One of [`IMPORT_FILES`].
     pub name: String,
     pub text: String,
     /// The file is moved to this name after the commit, before its replacement (a file that could not be used or read
@@ -111,7 +114,7 @@ struct Staging {
     temps: Vec<String>,
 }
 
-/// The temporary name of one of [`FILES`].
+/// The temporary name of one of [`IMPORT_FILES`].
 pub fn tmp(name: &str) -> String {
     format!("{name}{TMP_SUFFIX}")
 }
@@ -135,9 +138,9 @@ fn is_keep_name(name: &str, keep: &str) -> bool {
 }
 
 /// The temporary files a run over `names` creates, in the order its staging record lists them: the files' in the
-/// order of [`FILES`], then the manifest's.
+/// order of [`IMPORT_FILES`], then the manifest's.
 fn temps_for(names: &BTreeSet<&str>) -> Vec<String> {
-    FILES.iter().filter(|n| names.contains(*n)).map(|n| tmp(n)).chain([MANIFEST_TMP.to_string()]).collect()
+    IMPORT_FILES.iter().filter(|n| names.contains(*n)).map(|n| tmp(n)).chain([MANIFEST_TMP.to_string()]).collect()
 }
 
 fn check_files(files: &[ManifestFile]) -> Result<(), String> {
@@ -146,7 +149,7 @@ fn check_files(files: &[ManifestFile]) -> Result<(), String> {
     }
     let mut seen = BTreeSet::new();
     for f in files {
-        if !FILES.contains(&f.name.as_str()) {
+        if !IMPORT_FILES.contains(&f.name.as_str()) {
             return Err(format!("names {:?}, not a file of the journal's", f.name));
         }
         if !seen.insert(f.name.as_str()) {
@@ -210,14 +213,14 @@ struct StagingRefused {
     why: String,
 }
 
-/// The files of [`FILES`] whose bits are set in `set`.
+/// The files of [`IMPORT_FILES`] whose bits are set in `set`.
 fn files_of(set: u32) -> BTreeSet<&'static str> {
-    FILES.iter().enumerate().filter(|(i, _)| set & (1 << i) != 0).map(|(_, n)| *n).collect()
+    IMPORT_FILES.iter().enumerate().filter(|(i, _)| set & (1 << i) != 0).map(|(_, n)| *n).collect()
 }
 
 /// `bytes` is a strict beginning of a staging record this build writes, for some set of files.
 fn torn_staging(bytes: &[u8]) -> bool {
-    (1u32..1 << FILES.len()).any(|set| {
+    (1u32..1 << IMPORT_FILES.len()).any(|set| {
         let whole = json(&Staging { v: VERSION, temps: temps_for(&files_of(set)) });
         bytes.len() < whole.len() && whole.starts_with(bytes)
     })
@@ -238,7 +241,7 @@ fn parse_staging(bytes: &[u8]) -> Result<Staging, StagingRefused> {
     }
     // Complete as the writer makes it: the temporary files of a nonempty set of the journal's files, in its order,
     // then the manifest's.
-    if !(1u32..1 << FILES.len()).any(|set| s.temps == temps_for(&files_of(set))) {
+    if !(1u32..1 << IMPORT_FILES.len()).any(|set| s.temps == temps_for(&files_of(set))) {
         return Err(refused(format!("names {:?}, not the temporary files of a run of this build's", s.temps)));
     }
     Ok(s)
@@ -1285,6 +1288,22 @@ pub(crate) mod tests {
         restart(&mut disk, &mut entry, case, "after an unfinished run");
         assert!(!entry.state && entry.warnings == 1, "J5c: finished, told, not applied");
         assert!(run(&mut disk, &other.plan(), &mut |_| panic!()).unwrap().finished);
+    }
+
+    #[test]
+    fn screenshot_and_host_settings_recover_together_at_every_failure() {
+        let before: BTreeMap<_, _> = IMPORT_FILES.iter().map(|s| (s.to_string(), b"old".to_vec())).collect();
+        let after: BTreeMap<_, _> = IMPORT_FILES.iter().map(|s| (s.to_string(), b"new".to_vec())).collect();
+        let plan = Plan { files: IMPORT_FILES.iter().map(|s| Entry { name: s.to_string(), text: "new".into(), keep: None }).collect(), autostart: None };
+        let mut working = MemDisk::working(before.clone());
+        assert!(run(&mut working, &plan, &mut |_| unreachable!()).unwrap().finished);
+        for fault in faults((working.taken.get(), working.reads.get())) {
+            let mut disk = MemDisk::new(before.clone(), fault);
+            let committed = run(&mut disk, &plan, &mut |_| unreachable!()).is_ok();
+            let mut restarted = MemDisk::working(disk.files);
+            recover(&mut restarted, &mut |_| {}).unwrap();
+            assert_eq!(&restarted.files, if committed { &after } else { &before }, "{fault:?}");
+        }
     }
 
     /// J4: unrelated files, a temporary name that exists already, and manifests or staging records this build does
