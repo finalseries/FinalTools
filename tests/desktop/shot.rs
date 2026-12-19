@@ -625,6 +625,8 @@ fn screenshot_page_registration_and_lifecycle() {
     let app = setup.start_test_build();
     app.wait_notice("bad format", "以下截图设置无效，已使用默认值：保存格式");
     assert_eq!(read_to_string(&file).unwrap(), initial);
+    // The catalogue can finish before GPUI has built the management centre.
+    assert!(wait_until(WAIT, || app.log_text().contains("centre: made")), "management centre ready");
     assert_eq!(shot(&app, 500), 1);
     let page = || {
         app.command(WM_TEST_SETTINGS, 5);
