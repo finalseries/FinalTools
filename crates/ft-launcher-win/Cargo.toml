@@ -14,8 +14,11 @@ ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-clip-win = { path = "../ft-clip-win", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
+# The plug-in protocol the input window's panel speaks (08-plugins).
 ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
 ft-plugin-store = { path = "../ft-plugin-store", version = "0.0.0" }
+# Runs the plug-ins: the WebAssembly engine and the session around each (08-plugins).
+ft-plugin-host = { path = "../ft-plugin-host", version = "0.0.0" }
 ft-prefs-core = { path = "../ft-prefs-core", version = "0.0.0" }
 ft-ui = { path = "../ft-ui", version = "0.0.0" }
 ft-update-core = { path = "../ft-update-core", version = "0.0.0" }

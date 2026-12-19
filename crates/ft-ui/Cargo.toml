@@ -11,13 +11,16 @@ description = "FinalTools' windows, drawn with GPUI: the theme, the text field, 
 ft-actions-core = { path = "../ft-actions-core", version = "0.0.0" }
 ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
+# The plug-in's interface tree, drawn as the input window's panel (08-plugins).
+ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
 ft-prefs-core = { path = "../ft-prefs-core", version = "0.0.0" }
 # The Windows platform crate is named directly: the `gpui_platform` selector also names the macOS crates, whose
 # build tools carry licences `deny.toml` does not allow.
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform_windows = { version = "0.3.0", default-features = false, features = ["d3d11"] }
-# Both already in GPUI's own tree: a picture from pixels, and a window's native handle.
-image = { version = "0.25", default-features = false }
+# Both already in GPUI's own tree: a picture from pixels, and a window's native handle. The decoders are the ones a
+# plug-in may send a picture in (08-plugins, `FromPlugin::Picture`); GPUI enables each of them already.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 raw-window-handle = "0.6"
 # Grapheme cluster boundaries for the history row's cut (REQ-270); already in GPUI's own tree at this version.
 unicode-segmentation = "1.14"

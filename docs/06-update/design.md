@@ -17,7 +17,7 @@ publishes. `specs/` is unchanged.
 | Piece | Where | Notes |
 |---|---|---|
 | Versions, manifest, record, texts, the policy | `crates/ft-update-core` | Pure Rust, `#![forbid(unsafe_code)]`, no I/O but the file formats. `policy::Updater` is the one state machine: fed seconds and answered with `Step`s. |
-| The one request, SHA-256, the signature, the installer start | `crates/ft-update-win` | WinHTTP (`Win32_Networking_WinHttp`) and CNG (`Win32_Security_Cryptography`), the two features decision 13 approved (`Win32_Foundation` was dropped on 2026-12-18: nothing in the crate named it). The only code of FinalTools that reaches a network. |
+| The one request, SHA-256, the signature, the installer start | `crates/ft-update-win` | WinHTTP (`Win32_Networking_WinHttp`) and CNG (`Win32_Security_Cryptography`), the two features decision 13 approved (`Win32_Foundation` was dropped on 2026-12-18: nothing in the crate named it). The only code of FinalTools that reaches a network: the update's requests, and since 08-plugins a plug-in's (`http::plugin_request`, a function of its own; the update's are unchanged) to the `https` hosts its manifest lists. |
 | The clock, the threads, the steps, the exit, the start, the pages' hooks | `crates/ft-launcher-win/src/app/update.rs` | A timer a minute (`UPDATE_TIMER`) and one tick at start, `WM_UPDATE` from the worker threads, `update.json` in the data folder, `at_exit`, `session_ending`, `pending_at_start`. |
 | The switches | `crates/ft-launcher-win/src/centre/general.rs` (the 常规 page of the management centre, GPUI since 2026-12-18) | 自动检查更新, 退出时自动安装更新, a note on what a check does, a line for a refused click; through `UpdateHooks` of their own, so `GeneralNow` and the window's own tests are untouched. |
 | The status and buttons | `crates/ft-launcher-win/src/centre/more.rs` (the 关于 page) | The 关于 line "本程序不联网…" is now `text::ABOUT_NOTE`; under it the status line, 检查更新, 重新启动以更新 and 打开下载页面, each shown as the policy's `Status` says. |
@@ -74,7 +74,9 @@ publishes. `specs/` is unchanged.
 3. Every tick the policy gets the time and the uptime. A check is due with 自动检查更新 on at start and then when
    the last check is 6 hours old or there was none. Off means no step that reaches the network, ever.
 4. A check is one `GET` of the manifest on a thread of its own (`WinHttpOpen` with `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`;
-   a loopback host, which only tests use, gets `WINHTTP_ACCESS_TYPE_NO_PROXY`), with `User-Agent: FinalTools/<version>`
+   a loopback host, which only tests use, gets `WINHTTP_ACCESS_TYPE_NO_PROXY`: `localhost` or a literal loopback
+   address, `127.0.0.0/8` or `::1`, compared as an address, so a name such as `127.example.com` goes through the
+   proxy), with `User-Agent: FinalTools/<version>`
    and nothing else of the person. 15 s timeouts, 64 KiB body limit. The status decides first: `404` is "no
    release"; another status than `200` is said with its number and its body is never read; only a `200`'s body is
    read, and one that does not decode or does not verify is 更新信息无法验证 and the version it names is held back; a

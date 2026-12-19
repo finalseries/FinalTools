@@ -9,6 +9,7 @@ pub mod history_window;
 pub mod input_window;
 mod native;
 pub mod picture;
+pub mod plugin_panel;
 pub mod text_field;
 pub mod theme;
 

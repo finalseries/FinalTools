@@ -128,6 +128,36 @@ fn selection_scrolls_into_view() {
     assert_eq!(h.s.view().top, 0);
 }
 
+/// 08-plugins: lines the window reserves above the session's (the plug-in rows) leave the session fewer, and its
+/// selection stays inside those; a reservation of every line still leaves the session one.
+#[test]
+fn reserved_lines_keep_the_selection_inside_the_rest() {
+    let short = RectPx { left: 0, top: 0, right: 1920, bottom: 300 };
+    let monitors = vec![MonitorInfo { primary: true, bounds: short, work: short, dpi: Dpi(96) }];
+    let rows = cat_a();
+    let mut h = Harness::new(rows.clone(), snapshot(raw_items(&rows)), Settings::default(), UserData::default(), monitors);
+    h.search("e");
+    let all = h.s.placement().unwrap().max_lines as usize;
+    let n = h.s.view().rows.len();
+    assert!(n > all && all > 3, "{n} rows, {all} lines");
+    h.s.set_reserved_lines(3);
+    let lines = all - 3;
+    assert_eq!(h.s.session_lines(), lines);
+    for _ in 0..n - 1 {
+        h.key(Key::Down);
+        let v = h.s.view();
+        let l = v.lines.iter().position(|x| *x == ft_launcher_core::session::Line::Row(v.selected.unwrap())).unwrap();
+        assert!(v.top <= l && l < v.top + lines, "line {l} outside {}..{}", v.top, v.top + lines);
+    }
+    // The last pick is selected; a larger reservation scrolls it into the fewer lines at once.
+    h.s.set_reserved_lines(all - 1);
+    let v = h.s.view();
+    let l = v.lines.iter().position(|x| *x == ft_launcher_core::session::Line::Row(v.selected.unwrap())).unwrap();
+    assert_eq!(v.top, l, "one line left, and it shows the selection");
+    h.s.set_reserved_lines(all + 5);
+    assert_eq!(h.s.session_lines(), 1, "the session always keeps a line");
+}
+
 #[test]
 fn retention_keeps_text_up_to_the_limit() {
     let mut h = Harness::cat_a();

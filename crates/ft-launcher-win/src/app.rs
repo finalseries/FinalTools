@@ -230,6 +230,8 @@ struct Handles {
 
 struct App {
     session: Session,
+    /// The plug-ins: their rows in the input window and the open panel (08-plugins).
+    plugins: plugins::Plugins,
     /// The history mode (02-clipboard).
     history: HistoryMode,
     /// Each hotkey slot: what the settings store and whether the system holds it for us (REQ-415, REQ-416).
@@ -442,9 +444,33 @@ fn settle_deactivation(arrived: usize) {
 /// Tells the session of `mode` it was deactivated.
 fn deactivated(mode: Mode) {
     match mode {
-        Mode::Launcher => dispatch(Event::Deactivated),
+        Mode::Launcher => launcher_deactivated(),
         Mode::History => history_dispatch(clip::Event::Deactivated),
     }
+}
+
+/// Whether the launcher's window hides when it loses the activation to another program's window (01's rule): not
+/// while a plug-in's panel is open (08-plugins: the person drags files into the panel from File Explorer, whose
+/// press takes the activation). Esc, the hotkey, a launch, the tray and the panel's close hide or close as before.
+fn deactivation_hides(panel_open: bool) -> bool {
+    !panel_open
+}
+
+/// The launcher's window lost the activation to another program's window: the session hides it, unless a plug-in's
+/// panel is open.
+fn launcher_deactivated() {
+    let open = with(|a| a.plugins.is_open()).unwrap_or(false);
+    if deactivation_hides(open) {
+        dispatch(Event::Deactivated);
+    } else {
+        trace(|| "deactivated with a plug-in's panel open: the window stays".to_string());
+    }
+}
+
+/// When a panel closes, whether the window then hides: it is shown and another program's window has the activation
+/// (it stayed for the panel only), so it does what that deactivation would have done.
+fn hides_after_panel(visible: bool, ours_in_front: bool) -> bool {
+    visible && !ours_in_front
 }
 
 /// Runs `f` on the app state. The borrow ends when `f` returns; `f` must not call anything that can send a
@@ -637,6 +663,7 @@ pub fn run(opts: Options) -> i32 {
     let startup = opts.startup;
     let app = App {
         session,
+        plugins: plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize)),
         history,
         table,
         clip_link: links.clip.clone(),
@@ -739,6 +766,9 @@ pub fn run(opts: Options) -> i32 {
     settings::general::install_store(settings::general::StoreHooks { current: plugins::store_switch_current, apply: plugins::store_switch_apply });
     settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act, leave: plugins::leave });
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
+    // The input window's plug-ins were read before the store's start put back or cleared what an unfinished step left:
+    // read again once it has.
+    plugins_changed();
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     // PR 6: after the start notices, as PR 5 registered; then the first evaluation places the hooks.
@@ -2533,6 +2563,9 @@ fn dispatch(event: Event) {
         let effects = guarded("session event", || a.session.handle(now, event));
         // In the same step as the change: nothing runs between the session's change and the revision's advance.
         advance_revision(marks, effects.as_deref());
+        // 08-plugins: the plug-in rows for the text as it is now take their lines from the session's.
+        let rows = plugin_lines(a);
+        a.session.set_reserved_lines(rows);
         effects
     })
     .flatten()
@@ -2542,6 +2575,7 @@ fn dispatch(event: Event) {
             break;
         }
     }
+    yield_to_confirm();
     gui::refresh();
     show_step();
     // A target that went or came back (a scan, a removed user item, a disabled entry): the marks on 快捷键 (REQ-419).
@@ -2865,14 +2899,23 @@ fn foreground() -> Foreground<HWND> {
 
 fn apply(effect: Effect) {
     let h = handles();
+    let panel_open = matches!(effect, Effect::Show { .. }) && with(|a| a.plugins.is_open()).unwrap_or(false);
+    let boxed = box_text_for(&effect, panel_open).map(str::to_string);
     match effect {
-        Effect::Show { placement, text } => {
+        Effect::Show { placement, .. } => {
+            // 08-plugins: the rows' selection follows the text the window shows with; with a panel open the box keeps
+            // the plug-in's input.
+            if let Some(text) = &boxed {
+                with(|a| a.plugins.text_changed(text));
+            }
             let was = with(|a| a.surface.shown()).flatten();
             let fg = foreground();
             surface_step(surface::Event::Shown { mode: Mode::Launcher, foreground: fg }, None);
             let origin = with(|a| a.surface.origin()).flatten();
             // The caret at the end of the text and nothing selected, at every showing, as the input box always was.
-            gui::set_text_at_show(&text);
+            if let Some(text) = &boxed {
+                gui::set_text_at_show(text);
+            }
             place(placement);
             if let Some(w) = front_of(was, fg, origin) {
                 front_at_summon(w);
@@ -2886,6 +2929,10 @@ fn apply(effect: Effect) {
             });
         }
         Effect::Hide { restore_previous } => {
+            // 08-plugins: the window's hide closes the open panel; the plug-in is told and the box starts empty.
+            if with(|a| a.plugins.is_open()).unwrap_or(false) {
+                gui::leave_panel();
+            }
             with(|a| {
                 // A paste key's answer that comes after the hide is dropped unread, and none waits.
                 a.paste.end();
@@ -4595,8 +4642,10 @@ fn after_modal() {
     unsafe {
         if counts_as_ours(GetForegroundWindow()) {
             let _ = SetFocus(Some(if history_shown() { h.history } else { h.input }));
-        } else {
+        } else if history_shown() {
             dispatch(Event::Deactivated);
+        } else {
+            launcher_deactivated();
         }
     }
 }
@@ -4871,29 +4920,167 @@ fn menu_point() -> POINT {
     }
 }
 
-/// The launcher's text into the input box.
+/// The launcher's text into the input box. The box tells no change for a text the program puts there, so the
+/// plug-in rows' selection follows it here (08-plugins: Esc clearing `mock` leaves no row selected).
 fn set_text(text: &str) {
+    with(|a| a.plugins.text_changed(text));
     gui::set_text(text);
 }
 
-/// Result lines shown now: from the first visible one, at most as many as the placement allows.
+/// How this build reads its plug-ins: the ones installed in the data folder (`plugins/`, less `disabled.txt`'s), at
+/// the start and again after [`plugins_changed`], and in the test builds the mock after them.
+fn plugin_scan(data_dir: &std::path::Path) -> plugins::Scan {
+    let data_dir = data_dir.to_path_buf();
+    // The list of the plug-ins switched off as last read, kept from one read to the next.
+    let off = plugins::Disabled::default();
+    Arc::new(move || {
+        let installed = plugins::Installed::scan_with(&data_dir, ft_plugin_host::Limits::default(), &off);
+        #[cfg(feature = "desktop-tests")]
+        {
+            Box::new(plugins::Chain::new(vec![Box::new(installed), Box::new(plugins::mock::MockRuntime::new())])) as Box<dyn plugins::Runtime>
+        }
+        #[cfg(not(feature = "desktop-tests"))]
+        {
+            Box::new(installed) as Box<dyn plugins::Runtime>
+        }
+    })
+}
+
+/// The launcher window, for [`plugins_changed`] from any thread; 0 until the app has started.
+static PLUGINS_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Set by [`plugins_changed`], taken by the window's next [`gui::WM_UI`].
+static PLUGINS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 08-plugins: the plug-ins in the data folder changed: one was installed, removed, switched off or on (the store
+/// calls this after it changed `plugins/` or `plugins/disabled.txt`). Any thread may call it. The window's thread
+/// starts reading them again in its next [`gui::WM_UI`], off its own thread ([`plugins::Plugins::rescan`]); the rows
+/// for the typed text follow without a restart, and a plug-in removed or switched off whose panel is open has its
+/// panel closed and is stopped. Several calls before the window takes them read the folder once.
+pub fn plugins_changed() {
+    PLUGINS_CHANGED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let hwnd = PLUGINS_WINDOW.load(std::sync::atomic::Ordering::SeqCst);
+    if hwnd != 0 {
+        let _ = post_to(hwnd, gui::WM_UI);
+    }
+}
+
+/// Whether [`plugins_changed`] was called since the last time this was asked.
+fn take_plugins_changed() -> bool {
+    PLUGINS_CHANGED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The plug-ins' thread tells the launcher window that a result waits; the window's [`gui::WM_UI`] takes it.
+fn plugin_wake(hwnd: isize) -> Arc<dyn Fn() + Send + Sync> {
+    PLUGINS_WINDOW.store(hwnd, std::sync::atomic::Ordering::SeqCst);
+    Arc::new(move || {
+        let _ = post_to(hwnd, gui::WM_UI);
+    })
+}
+
+/// The plug-in rows over the session's lines for the typed text: at most [`plugins::MAX_ROWS`], a line always left
+/// for the session's own (the session keeps its selection inside the rest, [`Session::set_reserved_lines`]); none
+/// in a confirm step or while a panel is open.
+fn plugin_lines(a: &App) -> usize {
+    if a.session.confirm().is_some() || a.plugins.is_open() {
+        return 0;
+    }
+    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
+    plugins::rows_shown(a.plugins.matches(a.session.text()).len(), max)
+}
+
+/// The selected plug-in row, if it is one of the rows shown.
+fn plugin_selected(a: &App) -> Option<usize> {
+    a.plugins.selected().filter(|s| *s < plugin_lines(a))
+}
+
+/// Result lines shown now: the plug-in rows, then the session's from its first visible one, as many as the
+/// session's own lines (the placement's, less the rows); none while a plug-in's panel takes the area.
 fn shown_lines(a: &App) -> usize {
     if a.session.confirm().is_some() {
         return CONFIRM_LINES;
     }
+    if a.plugins.is_open() {
+        return 0;
+    }
     let v = a.session.view();
+    let rows = plugin_lines(a);
     let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    v.lines.len().saturating_sub(v.top).min(max)
+    let own = a.session.session_lines().min(max.saturating_sub(rows));
+    rows + v.lines.len().saturating_sub(v.top).min(own)
+}
+
+/// The panel yields to the session's confirm step, if one shows: closed (the plug-in told). When it did, what the box
+/// is then given: it stays empty while the step shows, as D8 has it (the session emptied it as the step opened); the
+/// session keeps its text, which the cancel's showing puts back.
+fn yield_panel(session: &mut Session, plugins: &mut plugins::Plugins) -> Option<Vec<Effect>> {
+    if !plugins.is_open() || session.confirm().is_none() {
+        return None;
+    }
+    plugins.close();
+    session.set_reserved_lines(0);
+    Some(vec![Effect::SetText(String::new())])
+}
+
+/// 08-plugins: a confirm step that opened while a panel was open (a command hotkey's, which shows over whatever the
+/// window holds) takes the window and its keys: the panel closes, the plug-in is told, and the box takes what
+/// [`yield_panel`] gives it.
+fn yield_to_confirm() {
+    let Some(effects) = with(|a| yield_panel(&mut a.session, &mut a.plugins)).flatten() else { return };
+    log("plugins: a confirm step opened over the panel; the panel closed");
+    let panel_open = with(|a| a.plugins.is_open()).unwrap_or(false);
+    for e in &effects {
+        if let Some(text) = box_text_for(e, panel_open) {
+            set_text(text);
+        }
+    }
+    plugin_resize();
+}
+
+/// The text the input box takes for a session's effect, if any: `SetText`'s, and a showing's unless a plug-in's
+/// panel is open: the box then holds the plug-in's input, which a summon while the panel is open keeps (the session's
+/// text is the query the panel opened with, not what the box holds now).
+fn box_text_for(effect: &Effect, panel_open: bool) -> Option<&str> {
+    match effect {
+        Effect::SetText(text) => Some(text),
+        Effect::Show { text, .. } if !panel_open => Some(text),
+        _ => None,
+    }
+}
+
+/// Of the lines shown, the session's own: those after the plug-in rows.
+fn session_lines_shown(a: &App) -> usize {
+    shown_lines(a).saturating_sub(plugin_lines(a))
+}
+
+/// The window's height for this placement: the lines', or the open panel's wanted height under the input row,
+/// within the placement's limit and never under one line.
+fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
+    let least = window_height(p, 1);
+    match a.plugins.panel_height() {
+        Some(h) => {
+            let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32;
+            p.dpi.px(dip).min(p.max_height).max(least)
+        }
+        None => window_height(p, shown_lines(a)),
+    }
 }
 
 fn place(p: ft_launcher_core::placement::Placement) {
-    let n = with(|a| shown_lines(a)).unwrap_or(1);
-    gui::place_at(p.x, p.y, p.width, window_height(&p, n));
+    let h = with(|a| height_for(a, &p)).unwrap_or_else(|| window_height(&p, 1));
+    gui::place_at(p.x, p.y, p.width, h);
 }
 
 fn resize(p: ft_launcher_core::placement::Placement) {
-    let n = with(|a| shown_lines(a)).unwrap_or(1);
-    gui::set_height(window_height(&p, n));
+    let h = with(|a| height_for(a, &p)).unwrap_or_else(|| window_height(&p, 1));
+    gui::set_height(h);
+}
+
+/// The open panel changed: the window takes its height and draws it.
+fn plugin_resize() {
+    if let Some(p) = with(|a| a.session.placement().copied().filter(|_| a.surface.shown() != Some(Mode::History))).flatten() {
+        resize(p);
+    }
+    gui::refresh();
 }
 
 /// The font of our dialogs for this DPI (the input box's size), made again only when the DPI changes.
@@ -4942,7 +5129,7 @@ fn ask_icons() {
     let size = px(dpi, ICON_DIP) as u32;
     with(|a| {
         let v = a.session.view();
-        let n = shown_lines(a);
+        let n = session_lines_shown(a);
         for line in v.lines.iter().skip(v.top).take(n) {
             if let Line::Row(r) = line {
                 let e = &v.rows[*r].entry;
@@ -5002,24 +5189,38 @@ fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
 /// frame is to report once it is on the screen (a confirm step not yet shown, front rows not yet marked on the lines
 /// wholly inside the window).
 fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
+    // A plug-in's panel takes the whole result area; the chip names the plug-in. Until its first tree arrives the
+    // area is empty. A confirm step comes first (it closes the panel as soon as it opens, `yield_to_confirm`).
+    if a.plugins.is_open() && a.session.confirm().is_none() {
+        let chip = a.plugins.open_plugin().map(|p| p.name.clone());
+        let shown = Shown { step: None, front: None, showing: None };
+        return match a.plugins.panel_scene() {
+            Some(panel) => Scene { lines: Vec::new(), chip, shown, panel: Some(panel) },
+            None => Scene { lines: vec![SceneLine::Status("插件正在打开……".into())], chip, shown, panel: None },
+        };
+    }
     let chip = chip_label(a);
+    let plugin_rows = plugin_lines(a);
     let shown = Shown {
         step: a.session.confirm_unshown(),
-        front: a.session.front_unshown(lines_inside(height_px, dpi, shown_lines(a))),
+        front: a.session.front_unshown(lines_inside(height_px, dpi, shown_lines(a)).saturating_sub(plugin_rows)),
         showing: None,
     };
     if let Some(c) = a.session.confirm() {
-        return Scene { lines: confirm_scene(c), chip, shown };
+        return Scene { lines: confirm_scene(c), chip, shown, panel: None };
     }
     let one_line = a.session.attachment().is_some();
     let v = a.session.view();
     let icon_px = px(dpi, ICON_DIP) as u32;
-    let n = shown_lines(a);
-    let mut lines = Vec::with_capacity(n);
+    let n = session_lines_shown(a);
+    let mut lines = Vec::with_capacity(n + plugin_rows);
+    // The plug-in rows first (08-plugins); while one of them is selected, no line of the session's is.
+    lines.extend(a.plugins.lines(a.session.text(), plugin_rows));
+    let plugin_selected = plugin_selected(a).is_some();
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for line in v.lines.iter().skip(v.top).take(n) {
-        let selected = matches!(line, Line::Row(_) | Line::Action(_)) && v.selected == Some(pick);
+        let selected = matches!(line, Line::Row(_) | Line::Action(_)) && v.selected == Some(pick) && !plugin_selected;
         if matches!(line, Line::Row(_) | Line::Action(_)) {
             pick += 1;
         }
@@ -5068,7 +5269,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             }
         });
     }
-    Scene { lines, chip, shown }
+    Scene { lines, chip, shown, panel: None }
 }
 
 pub fn status_text(s: Status) -> String {
@@ -5082,9 +5283,10 @@ pub fn status_text(s: Status) -> String {
 
 /// The item menu of the selected row from the keyboard.
 fn row_menu_from_keyboard() {
+    // 08-plugins: a selected plug-in row has no item menu; the session's pick under it is not the one shown.
     let selected = with(|a| {
         a.menu_at_pointer = false;
-        a.session.view().selected
+        gui::row_menu_target(plugin_selected(a), a.session.view().selected)
     })
     .flatten();
     if let Some(r) = selected {
@@ -6082,6 +6284,7 @@ fn write_test_state() {
         let _ = GetWindowRect(shown, &mut rc);
         (IsWindowVisible(shown).as_bool(), rc)
     };
+    let in_box = gui::box_text();
     let Some((path, text)) = with(|a| {
         let path = a.state_file.clone()?;
         let v = a.session.view();
@@ -6090,6 +6293,16 @@ fn write_test_state() {
         out.push_str("build\tdesktop-tests\n");
         out.push_str(&format!("visible\t{}\n", u8::from(visible)));
         out.push_str(&format!("text\t{}\n", a.session.text()));
+        // 08-plugins: what the input box shows (the plug-in's input while a panel is open).
+        out.push_str(&format!("box\t{in_box}\n"));
+        // 08-plugins: the open panel's plug-in, and the plug-in rows for the text with the selected one.
+        if let Some(id) = a.plugins.open_id() {
+            out.push_str(&format!("plugin_panel\t{id}\n"));
+        }
+        if let Some(text) = a.plugins.notice() {
+            out.push_str(&format!("plugin_notice\t{text}\n"));
+        }
+        out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), plugin_selected(a).map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
         if let Some(p) = a.session.placement() {
             out.push_str(&format!("placement\t{}\t{}\t{}\t{}\n", p.monitor, p.x, p.y, p.width));
@@ -7170,6 +7383,108 @@ mod tests {
         };
         let events = vec![changed(3, !s.settings().show_recents), changed(4, s.settings().show_recents)];
         (s, events)
+    }
+
+    /// The input box as the effects leave it: each effect's text for the box ([`box_text_for`]), in order.
+    fn boxed(shown: &mut String, effects: &[Effect], panel_open: bool) {
+        for e in effects {
+            if let Some(text) = box_text_for(e, panel_open) {
+                *shown = text.to_string();
+            }
+        }
+    }
+
+    /// Fix round 1, item 1, and round 2, item 5: a command hotkey whose action asks first, pressed while a plug-in's
+    /// panel is open: the session goes into its confirm step and the panel yields to it (closed, the plug-in told),
+    /// so the step is what the window draws and what takes the keys. The box shows empty while the step shows (D8),
+    /// not the query; Esc cancels the step and the query comes back into the box.
+    #[test]
+    fn a_confirm_step_over_an_open_panel_closes_the_panel() {
+        let (mut s, _) = shown_session();
+        let mut shown = "mock 你好".to_string();
+        boxed(&mut shown, &s.handle(3, Event::TextChanged("mock 你好".into())), false);
+        let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
+        assert!(p.open_row(0, s.text()));
+        assert!(yield_panel(&mut s, &mut p).is_none(), "no step: the panel stays");
+        assert!(p.is_open());
+        let hotkey = ft_launcher_core::settings::Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x75 };
+        let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+        let step = s.handle(4, Event::CommandHotkey { key: ft_launcher_core::catalog::EntryKey::for_named(ft_actions_core::registry::Named::ShutDown), hotkey, at });
+        boxed(&mut shown, &step, p.is_open());
+        assert!(s.confirm().is_some(), "关机 asks first");
+        // What the panel's yield gives the box, as `yield_to_confirm` applies it.
+        let yielded = yield_panel(&mut s, &mut p).expect("the panel yields");
+        boxed(&mut shown, &yielded, p.is_open());
+        assert_eq!(shown, "", "the box shows empty while the step shows");
+        assert!(!p.is_open(), "the panel yielded");
+        assert!(s.confirm().is_some(), "the step stands");
+        assert_eq!(s.text(), "mock 你好", "the session keeps its query");
+        assert!(yield_panel(&mut s, &mut p).is_none());
+        let cancel = s.handle(5, Event::Key { key: Key::Escape, composing: false });
+        boxed(&mut shown, &cancel, p.is_open());
+        assert!(s.confirm().is_none(), "cancelled");
+        assert_eq!(shown, "mock 你好", "the query back in the box");
+    }
+
+    /// Round 2, item 6: a summon while a panel is open (the window shown, another program in front) shows the
+    /// window with the session's text, the query the panel opened with; the box keeps what it holds, the plug-in's
+    /// input, which the plug-in has too.
+    #[test]
+    fn a_summon_while_a_panel_is_open_keeps_the_box() {
+        let (mut s, _) = shown_session();
+        let mut shown = "mock abc".to_string();
+        boxed(&mut shown, &s.handle(3, Event::TextChanged("mock abc".into())), false);
+        let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
+        assert!(p.open_row(0, s.text()));
+        // Typed in the panel: the plug-in's input, not the session's.
+        shown = "xyz".to_string();
+        p.input(&shown);
+        let summon = s.handle(10, Event::Hotkey { focused: false, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+        assert!(summon.iter().any(|e| matches!(e, Effect::Show { text, .. } if text == "mock abc")), "the session shows with its query: {summon:?}");
+        boxed(&mut shown, &summon, p.is_open());
+        assert_eq!(shown, "xyz", "the box keeps the plug-in's input");
+        p.close();
+    }
+
+    /// Fix round 1 (the coordinator's ruling A): with a panel open, losing the activation to another program's
+    /// window (File Explorer, for a drag) does not hide the window; once the panel is closed it hides again, and a
+    /// panel that closes while another window has the activation hides it then.
+    #[test]
+    fn a_panel_keeps_the_window_through_a_deactivation() {
+        let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
+        assert!(deactivation_hides(p.is_open()), "no panel: the window hides as before");
+        assert!(p.open_row(0, "mock"));
+        assert!(!deactivation_hides(p.is_open()), "a panel open: it stays");
+        p.close();
+        assert!(deactivation_hides(p.is_open()), "the panel closed: it hides again");
+        assert!(hides_after_panel(true, false), "closed while Explorer has the activation");
+        assert!(!hides_after_panel(true, true), "closed while the window is active");
+        assert!(!hides_after_panel(false, false), "closed by the hide itself");
+    }
+
+    /// #61: `plugins_changed` (for the store, any thread) asks the window to read the plug-ins again: several calls
+    /// before the window takes them are one rescan, and the scan this build uses reads the data folder each time.
+    #[test]
+    fn plugins_changed_asks_for_one_rescan() {
+        let _ = take_plugins_changed();
+        plugins_changed();
+        plugins_changed();
+        assert!(take_plugins_changed());
+        assert!(!take_plugins_changed(), "taken once");
+        let data = std::env::temp_dir().join(format!("ft-plugins-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let scan = plugin_scan(&data);
+        let before = scan().plugins().len();
+        let folder = data.join("plugins").join("late");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("plugin.json"),
+            r#"{"api":1,"id":"late","name":"Late","version":"0.1.0","author":"t","keywords":["late"],"entry":"p.wasm"}"#,
+        )
+        .unwrap();
+        std::fs::write(folder.join("p.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        assert_eq!(scan().plugins().len(), before + 1, "read again, the new one is there");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// Review B4: the end-of-session drain applies the saves only. The same events handed to the session as

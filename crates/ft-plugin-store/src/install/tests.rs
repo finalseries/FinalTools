@@ -16,6 +16,8 @@ struct Fake {
     fail: RefCell<Option<(&'static str, &'static str)>>,
     /// A second one.
     fail_too: RefCell<Option<(&'static str, &'static str)>>,
+    /// The bytes `read` handed out, all files together.
+    taken: Cell<usize>,
 }
 
 impl Fake {
@@ -111,9 +113,13 @@ impl Fs for Fake {
         self.files.borrow_mut().retain(|f, _| !f.starts_with(p));
         Ok(())
     }
-    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+    fn read(&self, p: &Path, max: usize) -> io::Result<Vec<u8>> {
         self.fails("read", p)?;
-        self.files.borrow().get(p).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no file"))
+        let files = self.files.borrow();
+        let whole = files.get(p).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no file"))?;
+        let bytes = whole[..whole.len().min(max.saturating_add(1))].to_vec();
+        self.taken.set(self.taken.get() + bytes.len());
+        Ok(bytes)
     }
     fn dir_names(&self, p: &Path) -> io::Result<Vec<String>> {
         self.fails("list", p)?;
@@ -160,7 +166,7 @@ fn a_first_install_writes_the_files_under_the_id_and_leaves_no_staging() {
     assert_eq!((target.clone(), placed.mark.as_str()), (plugins().join("echo"), "1"), "a first install's mark is its own number");
     assert_eq!(installed_files(&fs), ["D:/data/plugins/echo/.install", "D:/data/plugins/echo/LICENSE", "D:/data/plugins/echo/echo.wasm", "D:/data/plugins/echo/plugin.json"]);
     assert_eq!(fs.dir_names(&staging()).unwrap(), Vec::<String>::new());
-    assert_eq!(fs.read(&target.join("echo.wasm")).unwrap(), package::tests::WASM);
+    assert_eq!(fs.read(&target.join("echo.wasm"), usize::MAX).unwrap(), package::tests::WASM);
     let found = scan(&fs, &plugins()).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "echo");
@@ -468,9 +474,9 @@ fn the_list_of_plug_ins_turned_off_is_one_id_a_line_written_whole() {
     set_disabled(&fs, &plugins(), "echo", true).unwrap();
     set_disabled(&fs, &plugins(), "unit", true).unwrap();
     set_disabled(&fs, &plugins(), "echo", true).unwrap();
-    assert_eq!(fs.read(&list).unwrap(), b"echo\nunit\n");
+    assert_eq!(fs.read(&list, usize::MAX).unwrap(), b"echo\nunit\n");
     set_disabled(&fs, &plugins(), "echo", false).unwrap();
-    assert_eq!(fs.read(&list).unwrap(), b"unit\n");
+    assert_eq!(fs.read(&list, usize::MAX).unwrap(), b"unit\n");
     assert!(!fs.has(&plugins().join("disabled.txt.tmp")), "the temporary file became the list");
     // CRLF, blank lines, spaces, a repeat, a line that is not an id.
     fs.write(&list, b"\r\n echo \r\nunit\r\nNot An Id\r\nunit\r\n").unwrap();
@@ -481,7 +487,7 @@ fn the_list_of_plug_ins_turned_off_is_one_id_a_line_written_whole() {
         fs.create_dir_all(&plugins()).unwrap();
         fs.write(&list, b"echo\n").unwrap();
         assert!(set_disabled(&fs, &plugins(), "unit", true).is_err(), "{op}");
-        assert_eq!(fs.read(&list).unwrap(), b"echo\n", "{op}");
+        assert_eq!(fs.read(&list, usize::MAX).unwrap(), b"echo\n", "{op}");
     }
 }
 
@@ -671,7 +677,7 @@ fn a_start_records_a_plug_in_whose_install_was_never_written() {
     let started = start(&fs, &plugins(), Some(&mut stored));
     assert_eq!(started.recorded, ["echo"]);
     assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: None, install: Some(placed.mark.clone()) }));
-    assert_eq!(fs.read(&placed.target.join(MARK)).unwrap(), placed.mark.as_bytes());
+    assert_eq!(fs.read(&placed.target.join(MARK), usize::MAX).unwrap(), placed.mark.as_bytes());
     // The next start has nothing to add.
     assert!(start(&fs, &plugins(), Some(&mut stored)).recorded.is_empty());
     // `plugins.json` that cannot be read: the start leaves the settings alone (none passed) and does the rest.
@@ -739,6 +745,150 @@ fn a_record_with_a_byte_that_is_not_utf8_is_refused() {
     fs.create_dir_all(Path::new("D:/data")).unwrap();
     fs.write(&file, bytes).unwrap();
     assert!(matches!(read_record(&fs, &file), Ok(Err(record::DecodeError::Json(_)))));
+}
+
+// ------------------------------------------------------------------------------------------------ bounded reads
+
+/// #61 review: a file the scan reads is read up to one byte past its limit, never whole. A `plugin.json` past
+/// `MAX_MANIFEST` is a folder that does not load, as before; one at the limit is read; a mark past its limit is no
+/// mark. However large the files, the scan takes no more than the limits allow.
+#[test]
+fn a_manifest_past_its_limit_is_not_listed_and_not_read_whole() {
+    let fs = Fake::default();
+    install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
+    let big = plugins().join("big");
+    put(&fs, &big, "0.1.0");
+    let text = manifest::encode(&ft_plugin_core::manifest::Manifest { id: "big".into(), ..package::tests::manifest() });
+    let mut huge = text.clone().into_bytes();
+    huge.resize(8 << 20, b' ');
+    fs.write(&big.join(manifest::FILE), &huge).unwrap();
+    fs.write(&big.join(MARK), &vec![b'7'; 4 << 20]).unwrap();
+    let at = plugins().join("at");
+    put(&fs, &at, "0.1.0");
+    let mut exact = manifest::encode(&ft_plugin_core::manifest::Manifest { id: "at".into(), ..package::tests::manifest() }).into_bytes();
+    exact.resize(manifest::MAX_MANIFEST, b' ');
+    fs.write(&at.join(manifest::FILE), &exact).unwrap();
+    fs.taken.set(0);
+    let found = scan(&fs, &plugins()).unwrap();
+    assert_eq!(found.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["at", "big", "echo"]);
+    assert!(found[0].plugin.is_ok(), "at the limit: {:?}", found[0].plugin);
+    assert_eq!(found[1].plugin, Err(manifest::Refusal::TooLong.to_string()));
+    assert_eq!(found[1].mark, None, "a mark past its limit is no mark");
+    assert!(found[2].plugin.is_ok());
+    let most = 3 * (manifest::MAX_MANIFEST + 1) + 3 * (MAX_MARK + 1);
+    assert!(fs.taken.get() <= most, "read {} bytes, at most {most}", fs.taken.get());
+}
+
+/// #61 review: `disabled.txt` past `MAX_DISABLED` cannot be read (an error, as an unreadable list: nothing is written
+/// over it), and only one byte past the limit is read of it; a list at the limit is read.
+#[test]
+fn a_list_of_plug_ins_turned_off_past_its_limit_cannot_be_read_and_is_not_read_whole() {
+    let fs = Fake::default();
+    fs.create_dir_all(&plugins()).unwrap();
+    let list = plugins().join(DISABLED);
+    let mut at = b"echo\n".repeat(MAX_DISABLED / 5);
+    at.resize(MAX_DISABLED, b'\n');
+    fs.write(&list, &at).unwrap();
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["echo"]);
+    fs.write(&list, &b"echo\n".repeat(1 << 20)).unwrap();
+    fs.taken.set(0);
+    assert_eq!(read_disabled(&fs, &plugins()).map_err(|e| e.kind()), Err(io::ErrorKind::InvalidData));
+    assert_eq!(fs.taken.get(), MAX_DISABLED + 1);
+    assert_eq!(set_disabled(&fs, &plugins(), "unit", true).map_err(|e| e.kind()), Err(io::ErrorKind::InvalidData));
+    assert_eq!(fs.files.borrow()[&list].len(), 5 << 20, "nothing written over it");
+}
+
+/// #61 review: `plugins.json` past `record::MAX_FILE` cannot be read (an error, so nothing is known of the settings
+/// and nothing is written over them), and only one byte past the limit is read of it.
+#[test]
+fn a_record_past_its_limit_cannot_be_read_and_is_not_read_whole() {
+    let fs = Fake::default();
+    fs.create_dir_all(Path::new("D:/data")).unwrap();
+    let mut big = record::encode(&Record::default()).into_bytes();
+    big.resize(16 << 20, b' ');
+    fs.write(&record_file(), &big).unwrap();
+    fs.taken.set(0);
+    assert_eq!(read_record(&fs, &record_file()).map(|_| ()).map_err(|e| e.kind()), Err(io::ErrorKind::InvalidData));
+    assert_eq!(fs.taken.get(), record::MAX_FILE + 1);
+    let mut at = record::encode(&Record::default()).into_bytes();
+    at.resize(record::MAX_FILE, b' ');
+    fs.write(&record_file(), &at).unwrap();
+    assert_eq!(read_record(&fs, &record_file()).unwrap(), Ok(Record::default()));
+}
+
+/// #61 review, round 2: a list of plug-ins turned off that would be longer than `MAX_DISABLED` once written is not
+/// written (it could not be read back): 停用 is refused with the reason and the list stays as it was; a list at the
+/// limit is written and read back.
+#[test]
+fn a_list_that_would_pass_its_limit_is_not_written() {
+    let fs = Fake::default();
+    let at: Vec<String> = (0..MAX_DISABLED / 64).map(|i| format!("p{i:062}")).collect();
+    assert_eq!(at[0].len(), 63);
+    fs.create_dir_all(&plugins()).unwrap();
+    let list = plugins().join(DISABLED);
+    let before: String = at[..at.len() - 1].iter().map(|id| format!("{id}\n")).collect();
+    fs.write(&list, before.as_bytes()).unwrap();
+    // The last one fills the list to the limit exactly.
+    assert_eq!(set_disabled(&fs, &plugins(), at.last().unwrap(), true).unwrap().len(), at.len());
+    assert_eq!(fs.files.borrow()[&list].len(), MAX_DISABLED);
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), at);
+    // One more would pass it.
+    let e = set_disabled(&fs, &plugins(), "one-more", true).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert!(e.to_string().contains("not written"), "{e}");
+    assert_eq!(fs.files.borrow()[&list].len(), MAX_DISABLED, "the list as it was");
+    assert!(!fs.has(&plugins().join(DISABLED_TEMP)), "nothing written for it");
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), at);
+}
+
+/// #61 review, round 2: a record that would be longer than `record::MAX_FILE` once written is not written (it could
+/// not be read back): the save fails with the reason, and `plugins.json` stays as it was.
+#[test]
+fn a_record_that_would_pass_its_limit_is_not_written() {
+    let fs = Fake::default();
+    fs.create_dir_all(Path::new("D:/data")).unwrap();
+    let small = Record::default();
+    write_record(&fs, &record_file(), &small).unwrap();
+    let kept = fs.files.borrow()[&record_file()].clone();
+    let words: Vec<String> = (0..8).map(|k| format!("{k}{}", "w".repeat(30))).collect();
+    let entry = |i: usize| (format!("p{i:060}"), Settings { keywords: Some(words.clone()), install: Some(i.to_string()) });
+    // The most entries within the limit, then one more.
+    let (mut within, mut n) = (Record::default(), 0);
+    while record::encode(&within).len() <= record::MAX_FILE {
+        for _ in 0..200 {
+            within.plugins.extend([entry(n)]);
+            n += 1;
+        }
+    }
+    while record::encode(&within).len() > record::MAX_FILE {
+        n -= 1;
+        within.plugins.remove(&entry(n).0);
+    }
+    let mut big = within.clone();
+    big.plugins.extend([entry(n)]);
+    let e = write_record(&fs, &record_file(), &big).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert!(e.to_string().contains("not written"), "{e}");
+    assert_eq!(fs.files.borrow()[&record_file()], kept, "plugins.json as it was");
+    assert!(!fs.has(&record_file().with_extension("json.tmp")), "nothing written for it");
+    // One entry fewer is within the limit: written and read back.
+    write_record(&fs, &record_file(), &within).unwrap();
+    assert_eq!(read_record(&fs, &record_file()).unwrap(), Ok(within));
+}
+
+/// #61 review: the real disk reads at most one byte past the limit it is given; a file within it whole; a file that
+/// is not there is `NotFound`.
+#[test]
+fn the_std_fs_reads_at_most_one_byte_past_the_limit() {
+    let root = std::env::temp_dir().join(format!("ft-plugin-store-read-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join(manifest::FILE);
+    std::fs::write(&file, vec![b'x'; 4 << 20]).unwrap();
+    assert_eq!(StdFs.read(&file, manifest::MAX_MANIFEST).unwrap().len(), manifest::MAX_MANIFEST + 1);
+    std::fs::write(&file, b"{}").unwrap();
+    assert_eq!(StdFs.read(&file, manifest::MAX_MANIFEST).unwrap(), b"{}");
+    assert_eq!(StdFs.read(&root.join("none"), 10).map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 // ------------------------------------------------------------------------------------------------ every fault
@@ -916,7 +1066,7 @@ impl Faulty {
         let entry = stored.plugins.get("echo");
         let off = read_disabled(&self.disk, &plugins()).unwrap().iter().any(|i| i == "echo");
         if self.disk.has(&target) {
-            let mark = self.disk.read(&target.join(MARK)).ok().and_then(|m| String::from_utf8(m).ok());
+            let mark = self.disk.read(&target.join(MARK), usize::MAX).ok().and_then(|m| String::from_utf8(m).ok());
             let same = mark.as_deref() == Some("1");
             match entry {
                 None => self.violation(format!("{case}: (e) plugins.json has no entry for the installed plug-in")),
@@ -1011,9 +1161,9 @@ impl Fs for Faulty {
             Gate::Dead(e) => Err(e),
         }
     }
-    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+    fn read(&self, p: &Path, max: usize) -> io::Result<Vec<u8>> {
         match self.gate() {
-            Gate::Go => self.disk.read(p),
+            Gate::Go => self.disk.read(p, max),
             Gate::Hit(e) | Gate::Dead(e) => Err(e),
         }
     }

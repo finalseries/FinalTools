@@ -255,11 +255,17 @@ fn work_longer_than_a_slice_of_fuel_finishes() {
 
 #[test]
 fn a_spin_is_ended_by_the_time_limit() {
-    let limits = Limits { fuel_per_slice: 1_000_000, time_per_message: std::time::Duration::from_millis(500), ..small() };
+    // The limit holds for `open` too, which a debug build under a loaded machine (the gate runs tests in parallel)
+    // sometimes took more than half a second over: so it is long enough for `open` to fit, and the spin still runs
+    // into it. The spin lasts at least the limit (the time is counted from the start of the call) and ends within a
+    // slice or so after it.
+    let limit = std::time::Duration::from_secs(5);
+    let limits = Limits { fuel_per_slice: 1_000_000, time_per_message: limit, ..small() };
     let mut s = open(limits);
     let t = std::time::Instant::now();
     assert_eq!(s.input("!spin"), Err(Fault::Trap(Trap::Time)));
-    assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(t.elapsed() >= limit, "ended by the limit, not before: {:?}", t.elapsed());
+    assert!(t.elapsed() < limit + std::time::Duration::from_secs(20), "{:?}", t.elapsed());
     assert_eq!(s.input("x"), Err(Fault::Stopped));
 }
 

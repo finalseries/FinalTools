@@ -1,0 +1,1068 @@
+//! A plug-in's panel (08-plugins): the interface tree a plug-in describes, drawn under the input row in place of
+//! the result lines with this crate's own components in the person's theme. The plug-in says what is there and
+//! what it says; everything about size, colour and font is decided here.
+//!
+//! The panel is a part of the input window. The host puts the tree in the window's [`crate::input_window::Scene`]
+//! as a [`PanelScene`]; what the person does to a component comes back as [`PanelEvent`] inside
+//! [`crate::input_window::InputEvent::Panel`], naming the component by the id the plug-in gave it.
+//!
+//! **Keyboard.** The focus is GPUI's own: the input box, or one of the panel's controls (an enabled button, a text
+//! field, a list with rows), each with a focus handle kept by its id. Tab and Shift+Tab move through the box and
+//! the controls in the tree's order; Up and Down do the same from the box and from a button or a text field, and
+//! move the row inside a list; Left and Right choose between a list row and its buttons; Enter presses a button,
+//! submits a text field or takes the chosen row or row button; Esc is the window's and closes the panel. A list's
+//! selected row and chosen button, a text field's text and caret, and the panel's scroll offset live in state kept by
+//! id, so a tree that replaces the one before keeps all of them wherever the ids are still there.
+//!
+//! **Drops.** A drop zone takes files dragged in from outside (File Explorer): the paths whose extension the zone
+//! accepts are told as [`PanelEvent::Dropped`], the first one alone when the zone takes one file. The host gives them
+//! their ids and sizes; nothing about a file is read here.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use ft_plugin_core::protocol::Level;
+use ft_plugin_core::ui::{self, Kind, ListRow, Node, TextStyle, Tree};
+use gpui::{
+    canvas, div, img, prelude::*, px, relative, uniform_list, AnyElement, App, Bounds, Context, ElementId, Entity, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, Hsla, ImageSource, ObjectFit, Pixels, RenderImage, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, Window,
+};
+
+use crate::input_window::{InputEvent, InputHost, InputWindow};
+use crate::picture::Picture;
+use crate::text_field::{FieldColours, TextField, TextFieldEvent};
+use crate::theme::Theme;
+
+/// The panel's inner margin and the gap between a column's children.
+pub const PAD: f32 = 12.0;
+pub const GAP: f32 = 8.0;
+/// Heights of the components, in logical units: what [`wanted_height`] adds up and what the drawing uses.
+pub const BUTTON_HEIGHT: f32 = 30.0;
+pub const FIELD_HEIGHT: f32 = 30.0;
+pub const ZONE_HEIGHT: f32 = 88.0;
+pub const ROW_HEIGHT: f32 = 44.0;
+/// A list shows at most this many rows at once and scrolls for the rest.
+pub const LIST_ROWS: usize = 6;
+/// The list's frame line, outside its rows, so the rows it shows are shown whole.
+pub const LIST_BORDER: f32 = 1.0;
+pub const PROGRESS_HEIGHT: f32 = 6.0;
+pub const PICTURE_HEIGHT: f32 = 160.0;
+pub const DIVIDER_HEIGHT: f32 = 1.0;
+/// The notice strip under the tree, when the plug-in sent one.
+pub const NOTICE_HEIGHT: f32 = 24.0;
+const BODY_FONT: f32 = 15.0;
+const BODY_LINE: f32 = 21.0;
+const TITLE_FONT: f32 = 17.0;
+const TITLE_LINE: f32 = 24.0;
+const SMALL_FONT: f32 = 12.0;
+const SMALL_LINE: f32 = 17.0;
+const ICON: f32 = 32.0;
+const ROW_BUTTON_HEIGHT: f32 = 24.0;
+/// One sweep of a progress bar that only moves, in milliseconds.
+const SWEEP_MS: f32 = 1_400.0;
+
+/// What the host puts in the scene while a plug-in's panel is open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelScene {
+    /// The plug-in's tree, as it passed [`Tree::check`].
+    pub tree: Rc<Tree>,
+    /// The pictures the tree names, as far as the host has them: a plug-in's picture once it arrived, a dropped
+    /// file once it was decoded. A picture not here is drawn as a placeholder.
+    pub pictures: Vec<(ui::Picture, Picture)>,
+    /// The plug-in's last notice, shown under the tree.
+    pub notice: Option<Notice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub level: Level,
+}
+
+/// What the person did in the panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelEvent {
+    /// A component's event as the protocol names it.
+    Component(ui::Event),
+    /// Files dropped on drop zone `id`, every path as the drop gave it: the window's thread looks at none of them.
+    /// The host leaves out folders and paths that are gone, then the ones the zone's `accept` does not take, then
+    /// keeps the first when the zone takes one file, off the window's thread, and gives each its id and size.
+    Dropped { id: String, paths: Vec<PathBuf> },
+}
+
+/// The height the tree asks for under the input row, in logical units, without knowing how any text wraps: the
+/// host sizes the window by it (up to the placement's limit) and the panel scrolls for the rest.
+pub fn wanted_height(scene: &PanelScene) -> f32 {
+    let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
+    2.0 * PAD + node_height(&scene.tree.root) + notice
+}
+
+fn node_height(node: &Node) -> f32 {
+    match &node.kind {
+        Kind::Column { children } => {
+            let gaps = children.len().saturating_sub(1) as f32 * GAP;
+            children.iter().map(node_height).sum::<f32>() + gaps
+        }
+        Kind::Row { children } => children.iter().map(node_height).fold(0.0, f32::max),
+        Kind::Text { text, style } => {
+            let lines = text.split('\n').count() as f32;
+            lines
+                * match style {
+                    TextStyle::Body => BODY_LINE,
+                    TextStyle::Title => TITLE_LINE,
+                    TextStyle::Hint => SMALL_LINE,
+                }
+        }
+        Kind::Button { .. } => BUTTON_HEIGHT,
+        Kind::TextField { .. } => FIELD_HEIGHT,
+        Kind::DropZone { .. } => ZONE_HEIGHT,
+        Kind::List { rows } => rows.len().clamp(1, LIST_ROWS) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
+        Kind::Progress { .. } => PROGRESS_HEIGHT,
+        Kind::Picture { caption, .. } => PICTURE_HEIGHT + if caption.is_empty() { 0.0 } else { SMALL_LINE },
+        Kind::Divider => DIVIDER_HEIGHT,
+    }
+}
+
+/// Whether a zone with these accepted extensions takes the file at `path`, by its name alone: every file when
+/// `accept` is empty, else one whose extension (after the last dot, compared without regard to letter case) is
+/// listed. It looks at nothing on disk: whether the path is a file is the host's to find out, off the window's thread.
+pub fn takes(accept: &[String], path: &Path) -> bool {
+    if accept.is_empty() {
+        return true;
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => accept.iter().any(|a| a.eq_ignore_ascii_case(ext)),
+        None => false,
+    }
+}
+
+/// The ids the Tab key stops at, in the tree's order: enabled buttons, text fields and lists with rows.
+pub fn focusable(tree: &Tree) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_focusable(&tree.root, &mut out);
+    out
+}
+
+fn collect_focusable(node: &Node, out: &mut Vec<String>) {
+    match &node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect_focusable(c, out)),
+        Kind::Button { enabled: true, .. } | Kind::TextField { .. } => out.push(node.id.clone()),
+        Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
+        _ => {}
+    }
+}
+
+/// A text field of the panel: the field, and the value the tree last gave it (a tree whose value is the same leaves
+/// what the person typed alone).
+struct Field {
+    entity: Entity<TextField>,
+    value: String,
+    _changes: Subscription,
+}
+
+/// A list's keyboard state: the selected row by its id, and what Enter takes there: the row (`None`) or one of its
+/// buttons, by the button's id (a tree that reorders the buttons keeps the same one chosen).
+struct ListState {
+    row: Option<String>,
+    target: Option<String>,
+    scroll: UniformListScrollHandle,
+    /// The row index last brought into view, so a selection that stayed leaves the list where it was scrolled.
+    shown: Option<usize>,
+}
+
+/// What a key did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Took {
+    /// The panel handled the key.
+    Handled,
+    /// Not the panel's: the window goes on with it.
+    No,
+}
+
+/// Which way the focus moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Next,
+    Prev,
+}
+
+/// A key as the window got it: its name and whether Shift was down.
+#[derive(Clone, Copy)]
+pub(crate) struct Stroke<'a> {
+    pub key: &'a str,
+    pub shift: bool,
+}
+
+/// The panel's state across frames, owned by the input window.
+pub(crate) struct Panel {
+    fields: HashMap<String, Field>,
+    /// Focus handles of the buttons and the lists.
+    handles: HashMap<String, FocusHandle>,
+    lists: HashMap<String, ListState>,
+    scroll: ScrollHandle,
+    /// Where each component was drawn in the last frame, by id.
+    drawn: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// The tree the state was last brought in line with.
+    tree: Option<Rc<Tree>>,
+    /// The pictures the last frame drew: one the scene no longer has is dropped from GPUI's atlas at once.
+    images: Vec<Arc<RenderImage>>,
+    started: Instant,
+}
+
+impl Panel {
+    pub(crate) fn new() -> Panel {
+        Panel {
+            fields: HashMap::new(),
+            handles: HashMap::new(),
+            lists: HashMap::new(),
+            scroll: ScrollHandle::new(),
+            drawn: Rc::default(),
+            tree: None,
+            images: Vec::new(),
+            started: Instant::now(),
+        }
+    }
+
+    /// Where component `id` was drawn in the last frame; a list's row as `list/row`, a row's button as
+    /// `list/row/button`.
+    #[cfg(test)]
+    pub(crate) fn drawn(&self, id: &str) -> Option<Bounds<Pixels>> {
+        self.drawn.borrow().get(id).copied()
+    }
+
+    /// The panel's scroll offset, as GPUI keeps it (negative downwards).
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> gpui::Point<Pixels> {
+        self.scroll.offset()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_scroll_offset(&self, offset: gpui::Point<Pixels>) {
+        self.scroll.set_offset(offset);
+    }
+
+    /// Where the panel's scrolling area was drawn in the last frame.
+    #[cfg(test)]
+    pub(crate) fn view_bounds(&self) -> Bounds<Pixels> {
+        self.scroll.bounds()
+    }
+
+    /// List `id` scrolled as the wheel would.
+    #[cfg(test)]
+    pub(crate) fn set_list_offset(&self, id: &str, offset: gpui::Point<Pixels>) {
+        if let Some(state) = self.lists.get(id) {
+            state.scroll.0.borrow().base_handle.set_offset(offset);
+        }
+    }
+
+    /// Whether row `i` of list `id` is wholly in sight.
+    #[cfg(test)]
+    pub(crate) fn row_seen(&self, id: &str, i: usize) -> bool {
+        self.row_in_sight(id, i)
+    }
+
+    /// The selected row of list `id`, as its id.
+    #[cfg(test)]
+    pub(crate) fn selected_row(&self, id: &str) -> Option<String> {
+        self.lists.get(id).and_then(|l| l.row.clone())
+    }
+
+    /// The text of field `id`.
+    #[cfg(test)]
+    pub(crate) fn field_text(&self, id: &str, cx: &App) -> Option<String> {
+        self.fields.get(id).map(|f| f.entity.read(cx).text().to_string())
+    }
+
+    /// What field `id` draws for its text.
+    #[cfg(test)]
+    pub(crate) fn field_shown(&self, id: &str, cx: &App) -> Option<String> {
+        self.fields.get(id).map(|f| f.entity.read(cx).shown())
+    }
+
+    /// The panel closed: everything kept by id goes, its pictures leave GPUI's atlas, and the next panel starts
+    /// afresh.
+    pub(crate) fn clear(&mut self, window: &mut Window) {
+        for image in self.images.drain(..) {
+            let _ = window.drop_image(image);
+        }
+        self.fields.clear();
+        self.handles.clear();
+        self.lists.clear();
+        self.scroll = ScrollHandle::new();
+        self.drawn.borrow_mut().clear();
+        self.tree = None;
+    }
+
+    /// The id of the panel's control that has the focus, if the focus is in the panel.
+    pub(crate) fn focused(&self, window: &Window, cx: &App) -> Option<String> {
+        if let Some((id, _)) = self.handles.iter().find(|(_, h)| h.is_focused(window)) {
+            return Some(id.clone());
+        }
+        self.fields.iter().find(|(_, f)| f.entity.read(cx).focus_handle(cx).is_focused(window)).map(|(id, _)| id.clone())
+    }
+
+    /// Whether the focused panel text field holds an input method's uncommitted text.
+    pub(crate) fn composing(&self, window: &Window, cx: &App) -> bool {
+        self.fields.values().any(|f| {
+            let field = f.entity.read(cx);
+            field.focus_handle(cx).is_focused(window) && field.composing()
+        })
+    }
+
+    /// Brings the state in line with the scene's tree: fields made or given their new value, lists given their
+    /// first row when the selected one went, and the state of ids no longer there dropped. `true` when the control
+    /// that had the focus is gone, so the focus must go back to the input box.
+    pub(crate) fn sync(&mut self, scene: &PanelScene, host: &Rc<dyn InputHost>, window: &Window, cx: &mut Context<InputWindow>) -> bool {
+        if self.tree.as_ref().is_some_and(|t| Rc::ptr_eq(t, &scene.tree) || **t == *scene.tree) {
+            return false;
+        }
+        let focused = self.focused(window, cx);
+        let mut fields = HashMap::new();
+        let mut lists = HashMap::new();
+        let mut buttons = Vec::new();
+        collect(&scene.tree.root, &mut fields, &mut lists, &mut buttons);
+        // Fields: kept by id with what the person typed, unless the tree's value moved.
+        self.fields.retain(|id, _| fields.contains_key(id));
+        for (id, (value, placeholder, masked)) in fields {
+            match self.fields.get_mut(&id) {
+                Some(f) => {
+                    if f.value != value {
+                        f.value = value.clone();
+                        f.entity.update(cx, |field, cx| field.set_text(&value, cx));
+                    }
+                    f.entity.update(cx, |field, cx| {
+                        field.set_placeholder(&placeholder, cx);
+                        field.set_masked(masked, cx);
+                    });
+                }
+                None => {
+                    let entity = cx.new(|cx| {
+                        let mut f = TextField::new(SharedString::from(placeholder), px(BODY_FONT), cx).limit(ui::MAX_VALUE);
+                        f.set_masked(masked, cx);
+                        f.set_text(&value, cx);
+                        f
+                    });
+                    let (host, for_id) = (host.clone(), id.clone());
+                    let changes = cx.subscribe(&entity, move |_: &mut InputWindow, field, event: &TextFieldEvent, cx| {
+                        if *event == TextFieldEvent::Changed {
+                            let value = field.read(cx).committed();
+                            host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Changed { id: for_id.clone(), value })));
+                        }
+                    });
+                    self.fields.insert(id, Field { entity, value, _changes: changes });
+                }
+            }
+        }
+        // Lists: the selected row stays while it is there; otherwise the first row.
+        self.lists.retain(|id, _| lists.contains_key(id));
+        for (id, rows) in lists {
+            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, scroll: UniformListScrollHandle::new(), shown: None });
+            let row = match &state.row {
+                Some(r) if rows.iter().any(|x| &x.id == r) => Some(r.clone()),
+                _ => rows.first().map(|r| r.id.clone()),
+            };
+            state.row = row;
+            let kept = state.target.as_ref().is_some_and(|b| state.row.as_ref().and_then(|r| rows.iter().find(|x| &x.id == r)).is_some_and(|r| r.buttons.iter().any(|x| &x.id == b)));
+            if !kept {
+                state.target = None;
+            }
+        }
+        // Buttons and lists share the handles.
+        let handled: Vec<String> = buttons.into_iter().chain(self.lists.keys().cloned()).collect();
+        self.handles.retain(|id, _| handled.contains(id));
+        for id in handled {
+            self.handles.entry(id).or_insert_with(|| cx.focus_handle());
+        }
+        self.tree = Some(scene.tree.clone());
+        focused.is_some_and(|id| !self.handles.contains_key(&id) && !self.fields.contains_key(&id))
+    }
+
+    /// Gives the focus to control `id` of the tree (a button, a text field or a list), if it is one.
+    pub(crate) fn focus(&mut self, id: &str, window: &mut Window, cx: &mut App) -> bool {
+        if let Some(h) = self.handles.get(id) {
+            window.focus(h, cx);
+            return true;
+        }
+        if let Some(f) = self.fields.get(id) {
+            let h = f.entity.read(cx).focus_handle(cx);
+            window.focus(&h, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Moves the focus one stop from `from` (`None`: the input box). The order is the box, then the controls in
+    /// the tree's order, round and round. `None` says the box is next.
+    fn step(&mut self, tree: &Tree, from: Option<&str>, step: Step, window: &mut Window, cx: &mut App) -> Option<String> {
+        let stops = focusable(tree);
+        if stops.is_empty() {
+            return None;
+        }
+        let at = from.and_then(|id| stops.iter().position(|s| s == id));
+        let to = match (step, at) {
+            (Step::Next, None) => Some(0),
+            (Step::Next, Some(i)) if i + 1 < stops.len() => Some(i + 1),
+            (Step::Next, Some(_)) => None,
+            (Step::Prev, None) => Some(stops.len() - 1),
+            (Step::Prev, Some(0)) => None,
+            (Step::Prev, Some(i)) => Some(i - 1),
+        };
+        match to {
+            Some(i) => {
+                let id = stops[i].clone();
+                self.focus(&id, window, cx);
+                self.reveal(&id);
+                Some(id)
+            }
+            None => None,
+        }
+    }
+
+    /// Scrolls the panel the least that brings control `id` wholly into sight (its top, when it is taller than the
+    /// panel), by where the last frame drew it: a control the keyboard moved to is always one the person sees.
+    pub(crate) fn reveal(&self, id: &str) {
+        let Some(b) = self.drawn.borrow().get(id).copied() else { return };
+        self.reveal_bounds(b);
+    }
+
+    /// Scrolls the panel the least that brings `b` (in the window, as drawn) wholly into sight, or its top when it is
+    /// taller than the panel.
+    fn reveal_bounds(&self, b: Bounds<Pixels>) {
+        let view = self.scroll.bounds();
+        if view.size.height <= px(0.0) {
+            return;
+        }
+        let mut offset = self.scroll.offset();
+        if b.top() < view.top() || b.size.height > view.size.height {
+            offset.y += view.top() - b.top();
+        } else if b.bottom() > view.bottom() {
+            offset.y -= b.bottom() - view.bottom();
+        } else {
+            return;
+        }
+        let max = self.scroll.max_offset();
+        offset.y = offset.y.min(px(0.0)).max(-max.y);
+        self.scroll.set_offset(offset);
+    }
+
+    /// Where row `i` of list `id` is now, in the window, by the list's own scroll (every row is [`ROW_HEIGHT`] tall),
+    /// with the list's own visible area; `None` before the list was drawn.
+    fn row_place(&self, id: &str, i: usize) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        let state = self.lists.get(id)?;
+        let handle = state.scroll.0.borrow();
+        let list = handle.base_handle.bounds();
+        if list.size.height <= px(0.0) {
+            return None;
+        }
+        let top = list.top() + px(i as f32 * ROW_HEIGHT) + handle.base_handle.offset().y;
+        Some((Bounds { origin: gpui::point(list.origin.x, top), size: gpui::size(list.size.width, px(ROW_HEIGHT)) }, list))
+    }
+
+    /// Whether row `i` of list `id` is wholly in sight: inside the list's own scrolling area and inside the panel's
+    /// (`true` before the list was drawn).
+    fn row_in_sight(&self, id: &str, i: usize) -> bool {
+        let Some((row, list)) = self.row_place(id, i) else { return true };
+        let inside = |b: Bounds<Pixels>, v: Bounds<Pixels>| b.top() >= v.top() - px(0.5) && b.bottom() <= v.bottom() + px(0.5);
+        let panel = self.scroll.bounds();
+        inside(row, list) && (panel.size.height <= px(0.0) || inside(row, panel))
+    }
+
+    /// Brings row `i` of list `id` wholly into sight: the list scrolls the least that puts the row inside it, then
+    /// the panel scrolls the least that shows the row where it then is.
+    fn reveal_row(&self, id: &str, i: usize) {
+        let Some(state) = self.lists.get(id) else { return };
+        let Some((row, list)) = self.row_place(id, i) else { return };
+        let shift = if row.top() < list.top() {
+            list.top() - row.top()
+        } else if row.bottom() > list.bottom() {
+            list.bottom() - row.bottom()
+        } else {
+            px(0.0)
+        };
+        let moved = {
+            let handle = state.scroll.0.borrow();
+            let mut offset = handle.base_handle.offset();
+            let before = offset.y;
+            let max = handle.base_handle.max_offset();
+            offset.y = (offset.y + shift).min(px(0.0)).max(-max.y);
+            handle.base_handle.set_offset(offset);
+            offset.y - before
+        };
+        self.reveal_bounds(Bounds { origin: gpui::point(row.origin.x, row.top() + moved), size: row.size });
+    }
+
+    /// Whether control `id` is wholly in sight in the last frame drawn, as far as the panel knows (`true` when it
+    /// was not recorded).
+    fn in_sight(&self, id: &str) -> bool {
+        let Some(b) = self.drawn.borrow().get(id).copied() else { return true };
+        let view = self.scroll.bounds();
+        view.size.height <= px(0.0) || (b.top() >= view.top() - px(0.5) && b.bottom() <= view.bottom() + px(0.5))
+    }
+
+    /// A key while the panel is open, from the window's capture of it. `in_box` says the input box has the focus;
+    /// the window has already taken Esc, so what comes here is the rest. `None` from [`Took::Handled`] with a
+    /// focus move to the box is told by the return of `moved_to_box`.
+    pub(crate) fn key(&mut self, stroke: Stroke<'_>, tree: &Tree, in_box: bool, host: &Rc<dyn InputHost>, window: &mut Window, cx: &mut App) -> (Took, bool) {
+        let Stroke { key, shift } = stroke;
+        let focused = if in_box { None } else { self.focused(window, cx) };
+        if !in_box && focused.is_none() {
+            // The focus is somewhere that is neither the box nor a control of ours: not this panel's key.
+            return (Took::No, false);
+        }
+        let mut to_box = false;
+        let mut go = |this: &mut Panel, step: Step, window: &mut Window, cx: &mut App| {
+            if this.step(tree, focused.as_deref(), step, window, cx).is_none() {
+                to_box = true;
+            }
+        };
+        match key {
+            "tab" => go(self, if shift { Step::Prev } else { Step::Next }, window, cx),
+            "down" | "up" => {
+                let list = focused.as_deref().filter(|id| self.lists.contains_key(*id)).map(str::to_string);
+                match list {
+                    Some(id) => {
+                        let rows = rows_of(tree, &id);
+                        let Some(state) = self.lists.get_mut(&id) else { return (Took::No, false) };
+                        let at = state.row.as_ref().and_then(|r| rows.iter().position(|x| &x.id == r)).unwrap_or(0);
+                        let to = if key == "down" { (at + 1).min(rows.len().saturating_sub(1)) } else { at.saturating_sub(1) };
+                        if let Some(row) = rows.get(to) {
+                            if state.row.as_ref() != Some(&row.id) {
+                                // Another row: the choice is the row again.
+                                state.target = None;
+                            }
+                            state.row = Some(row.id.clone());
+                        }
+                        // The row the keys moved to is the one brought into sight, not the list's top.
+                        self.reveal_row(&id, to);
+                    }
+                    None => go(self, if key == "down" { Step::Next } else { Step::Prev }, window, cx),
+                }
+            }
+            "left" | "right" => {
+                let Some(id) = focused.as_deref().filter(|id| self.lists.contains_key(*id)).map(str::to_string) else { return (Took::No, false) };
+                let rows = rows_of(tree, &id);
+                let Some(state) = self.lists.get_mut(&id) else { return (Took::No, false) };
+                let buttons: Vec<String> = state.row.as_ref().and_then(|r| rows.iter().find(|x| &x.id == r)).map(|r| r.buttons.iter().map(|b| b.id.clone()).collect()).unwrap_or_default();
+                // 0 is the row, 1 on its buttons.
+                let at = state.target.as_ref().and_then(|t| buttons.iter().position(|b| b == t)).map_or(0, |i| i + 1);
+                let to = if key == "right" { (at + 1).min(buttons.len()) } else { at.saturating_sub(1) };
+                state.target = to.checked_sub(1).map(|b| buttons[b].clone());
+            }
+            "enter" => {
+                let Some(id) = focused else { return (Took::No, false) };
+                if self.lists.contains_key(&id) {
+                    let rows = rows_of(tree, &id);
+                    let Some(at) = self.lists.get(&id).and_then(|s| s.row.as_ref()).and_then(|r| rows.iter().position(|x| &x.id == r)) else {
+                        return (Took::Handled, false);
+                    };
+                    if !self.row_in_sight(&id, at) {
+                        // The selected row itself, not the list around it, must be seen: a list taller than the panel
+                        // or a row scrolled away with the wheel is brought into sight first, and Enter takes nothing
+                        // the person cannot see.
+                        self.reveal_row(&id, at);
+                        return (Took::Handled, false);
+                    }
+                    let row = &rows[at];
+                    let target = self.lists.get(&id).and_then(|s| s.target.clone());
+                    let event = match target.as_ref().and_then(|t| row.buttons.iter().find(|b| &b.id == t)) {
+                        Some(b) => ui::Event::RowButton { list: id, row: row.id.clone(), button: b.id.clone() },
+                        None => ui::Event::RowClicked { list: id, row: row.id.clone() },
+                    };
+                    host.event(InputEvent::Panel(PanelEvent::Component(event)));
+                    return (Took::Handled, false);
+                }
+                if !self.in_sight(&id) {
+                    // Scrolled out of sight since it took the focus: Enter brings it back first, and does nothing
+                    // the person cannot see.
+                    self.reveal(&id);
+                    return (Took::Handled, false);
+                }
+                if let Some(f) = self.fields.get(&id) {
+                    let value = f.entity.read(cx).committed();
+                    host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Submitted { id, value })));
+                } else if matches!(tree.find(&id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })) {
+                    host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id })));
+                }
+            }
+            _ => return (Took::No, false),
+        }
+        (Took::Handled, to_box)
+    }
+
+    /// The panel as an element: the tree inside a scrolling box, then the notice strip.
+    pub(crate) fn render(&mut self, scene: &PanelScene, host: &Rc<dyn InputHost>, t: &Theme, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
+        // A picture the host let go (its file removed, its tree gone) leaves GPUI's atlas too.
+        let now: Vec<Arc<RenderImage>> = scene.pictures.iter().map(|(_, p)| p.0.clone()).collect();
+        for image in std::mem::take(&mut self.images) {
+            if !now.iter().any(|n| n.id == image.id) {
+                let _ = window.drop_image(image);
+            }
+        }
+        self.images = now;
+        let look = Look::of(t);
+        let mut animate = false;
+        let body = self.node(&scene.tree.root, scene, host, &look, window, cx, &mut animate);
+        if animate {
+            window.request_animation_frame();
+        }
+        let notice = scene.notice.as_ref().map(|n| {
+            let colour: Hsla = match n.level {
+                Level::Info => t.secondary.into(),
+                Level::Warning | Level::Error => t.warning.into(),
+            };
+            div()
+                .w_full()
+                .h(px(NOTICE_HEIGHT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .px(px(PAD))
+                .border_t_1()
+                .border_color(t.border)
+                .text_size(px(SMALL_FONT))
+                .text_color(colour)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(SharedString::from(n.text.clone()))
+        });
+        div()
+            .id("ft-plugin-panel")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("ft-plugin-tree")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .p(px(PAD))
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            )
+            .children(notice)
+            .into_any_element()
+    }
+
+    /// One component, with a frame recorder over it.
+    #[allow(clippy::too_many_arguments)]
+    fn node(&mut self, node: &Node, scene: &PanelScene, host: &Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> AnyElement {
+        let t = &look.t;
+        let frame = recorder(self.drawn.clone(), node.id.clone());
+        let inner: AnyElement = match &node.kind {
+            Kind::Column { children } => {
+                let kids: Vec<AnyElement> = children.iter().map(|c| self.node(c, scene, host, look, window, cx, animate)).collect();
+                div().w_full().flex().flex_col().gap(px(GAP)).children(kids).into_any_element()
+            }
+            Kind::Row { children } => {
+                let kids: Vec<AnyElement> = children
+                    .iter()
+                    .map(|c| {
+                        let stretches = matches!(c.kind, Kind::TextField { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Text { .. });
+                        let el = self.node(c, scene, host, look, window, cx, animate);
+                        if stretches {
+                            div().flex_1().min_w_0().child(el).into_any_element()
+                        } else {
+                            div().flex_none().child(el).into_any_element()
+                        }
+                    })
+                    .collect();
+                div().w_full().flex().flex_row().items_center().gap(px(GAP)).children(kids).into_any_element()
+            }
+            Kind::Text { text, style } => {
+                let (size, line, colour, weight) = match style {
+                    TextStyle::Body => (BODY_FONT, BODY_LINE, Hsla::from(t.text), FontWeight::NORMAL),
+                    TextStyle::Title => (TITLE_FONT, TITLE_LINE, Hsla::from(t.text), FontWeight::SEMIBOLD),
+                    TextStyle::Hint => (SMALL_FONT, SMALL_LINE, Hsla::from(t.secondary), FontWeight::NORMAL),
+                };
+                div().w_full().text_size(px(size)).line_height(px(line)).text_color(colour).font_weight(weight).child(SharedString::from(text.clone())).into_any_element()
+            }
+            Kind::Button { label, enabled } => {
+                let handle = self.handles.get(&node.id).cloned();
+                let (host, id) = (host.clone(), node.id.clone());
+                let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
+                let enabled = *enabled;
+                let mut b = div()
+                    .id(ElementId::Name(SharedString::from(format!("ft-plugin-button-{}", node.id))))
+                    .h(px(BUTTON_HEIGHT))
+                    .px(px(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(if focused { look.accent } else { t.border.into() })
+                    .text_size(px(BODY_FONT))
+                    .whitespace_nowrap()
+                    .child(SharedString::from(label.clone()));
+                if let Some(h) = &handle {
+                    b = b.track_focus(h);
+                }
+                b = if enabled {
+                    b.cursor_pointer().text_color(t.text).hover(|s| s.bg(look.hover)).on_click(cx.listener(move |this, _, window, cx| {
+                        this.panel.focus(&id, window, cx);
+                        host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id: id.clone() })));
+                        cx.notify();
+                    }))
+                } else {
+                    b.text_color(t.disabled)
+                };
+                b.into_any_element()
+            }
+            Kind::TextField { .. } => match self.fields.get(&node.id) {
+                Some(f) => {
+                    let focused = f.entity.read(cx).focus_handle(cx).is_focused(window);
+                    let colours = FieldColours { text: t.text.into(), placeholder: t.placeholder.into(), selection: Hsla::from(t.selected_background).opacity(0.45), caret: t.text.into() };
+                    div()
+                        .w_full()
+                        .h(px(FIELD_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .border_1()
+                        .border_color(if focused { look.accent } else { t.border.into() })
+                        .text_size(px(BODY_FONT))
+                        .line_height(px(FIELD_HEIGHT - 6.0))
+                        .child(TextField::element(&f.entity, colours, cx))
+                        .into_any_element()
+                }
+                None => div().into_any_element(),
+            },
+            Kind::DropZone { label, .. } => {
+                let (host, id) = (host.clone(), node.id.clone());
+                let accent = look.accent;
+                let hover = look.hover;
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("ft-plugin-zone-{}", node.id))))
+                    .w_full()
+                    .h(px(ZONE_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(PAD))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(t.border)
+                    .text_size(px(BODY_FONT))
+                    .text_color(t.secondary)
+                    .text_center()
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(accent).bg(hover))
+                    // Only the paths are taken here: a look at each (a network drive, thousands of files) would hold the
+                    // window up, so the host does that off this thread.
+                    .on_drop(move |paths: &ExternalPaths, _, _| {
+                        if !paths.paths().is_empty() {
+                            host.event(InputEvent::Panel(PanelEvent::Dropped { id: id.clone(), paths: paths.paths().to_vec() }));
+                        }
+                    })
+                    .child(SharedString::from(label.clone()))
+                    .into_any_element()
+            }
+            Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
+            Kind::Progress { value } => {
+                let track = div().w_full().h(px(PROGRESS_HEIGHT)).relative().overflow_hidden().bg(t.placeholder);
+                match value {
+                    Some(v) => track.child(div().absolute().left_0().top_0().h_full().w(relative(v.clamp(0.0, 1.0))).bg(look.accent)).into_any_element(),
+                    None => {
+                        *animate = true;
+                        let phase = (self.started.elapsed().as_millis() as f32 % SWEEP_MS) / SWEEP_MS;
+                        let width = 0.3;
+                        let left = phase * (1.0 + width) - width;
+                        track.child(div().absolute().top_0().h_full().left(relative(left)).w(relative(width)).bg(look.accent)).into_any_element()
+                    }
+                }
+            }
+            Kind::Picture { picture, caption } => {
+                let found = scene.pictures.iter().find(|(k, _)| k == picture).map(|(_, p)| p.clone());
+                let image = match found {
+                    Some(p) => img(ImageSource::Render(p.0.clone())).w_full().h(px(PICTURE_HEIGHT)).object_fit(ObjectFit::ScaleDown).into_any_element(),
+                    None => div()
+                        .w_full()
+                        .h(px(PICTURE_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(look.panel)
+                        .text_size(px(SMALL_FONT))
+                        .text_color(t.secondary)
+                        .child(SharedString::from("图片"))
+                        .into_any_element(),
+                };
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(image)
+                    .children((!caption.is_empty()).then(|| {
+                        div().w_full().text_size(px(SMALL_FONT)).line_height(px(SMALL_LINE)).text_color(t.secondary).text_center().whitespace_nowrap().overflow_hidden().child(SharedString::from(caption.clone()))
+                    }))
+                    .into_any_element()
+            }
+            Kind::Divider => div().w_full().h(px(DIVIDER_HEIGHT)).bg(t.border).into_any_element(),
+        };
+        div().relative().w_full().flex_none().child(inner).child(frame).into_any_element()
+    }
+
+    /// A list: up to [`LIST_ROWS`] rows tall, the rest by scrolling; the selected row marked while the list has the
+    /// focus, and the chosen row button outlined.
+    #[allow(clippy::too_many_arguments)]
+    fn list(&mut self, id: &str, rows: &[ListRow], scene: &PanelScene, host: &Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
+        let handle = self.handles.get(id).cloned();
+        let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
+        let Some(state) = self.lists.get_mut(id) else { return div().into_any_element() };
+        let selected = state.row.as_ref().and_then(|r| rows.iter().position(|x| &x.id == r));
+        if state.shown != selected {
+            state.shown = selected;
+            if let Some(i) = selected {
+                state.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            }
+        }
+        let target = state.target.clone();
+        let scroll = state.scroll.clone();
+        let with_icons = rows.iter().any(|r| r.icon.is_some());
+        let rows: Rc<Vec<ListRow>> = Rc::new(rows.to_vec());
+        let pictures: Rc<Vec<(ui::Picture, Picture)>> = Rc::new(scene.pictures.clone());
+        let look = *look;
+        let t = look.t;
+        let view = cx.entity();
+        let (list_id, host) = (id.to_string(), host.clone());
+        let drawn = self.drawn.clone();
+        let name = SharedString::from(format!("ft-plugin-list-{id}"));
+        let count = rows.len();
+        let shown = count.clamp(1, LIST_ROWS);
+        let body = uniform_list(ElementId::Name(name.clone()), count, move |range, _, _| {
+            range
+                .filter_map(|r| {
+                    let row = rows.get(r)?;
+                    let chosen = focused && selected == Some(r);
+                    let (fg, sec): (Hsla, Hsla) = if chosen { (t.selected_text.into(), t.selected_text.into()) } else { (t.text.into(), t.secondary.into()) };
+                    let icon: Option<AnyElement> = with_icons.then(|| match row.icon.and_then(|k| pictures.iter().find(|(x, _)| *x == k).map(|(_, p)| p.clone())) {
+                        Some(p) => img(ImageSource::Render(p.0.clone())).size(px(ICON)).flex_none().into_any_element(),
+                        None => div().size(px(ICON)).flex_none().bg(t.placeholder).into_any_element(),
+                    });
+                    let line = |text: &str, colour: Hsla, size: f32, line: f32| {
+                        div().text_size(px(size)).line_height(px(line)).text_color(colour).whitespace_nowrap().overflow_hidden().text_ellipsis().child(SharedString::from(text.to_string()))
+                    };
+                    let buttons: Vec<AnyElement> = row
+                        .buttons
+                        .iter()
+                        .enumerate()
+                        .map(|(b, button)| {
+                            let (view, host, list_id, row_id, button_id) = (view.clone(), host.clone(), list_id.clone(), row.id.clone(), button.id.clone());
+                            let outlined = chosen && target.as_deref() == Some(button.id.as_str());
+                            let (drawn, key) = (drawn.clone(), format!("{list_id}/{}/{}", row.id, button.id));
+                            div()
+                                .id(ElementId::NamedInteger(SharedString::from(format!("ft-plugin-row-button-{list_id}-{}", row.id)), b as u64))
+                                .relative()
+                                .child(recorder(drawn, key))
+                                .flex_none()
+                                .h(px(ROW_BUTTON_HEIGHT))
+                                .px(px(8.0))
+                                .flex()
+                                .items_center()
+                                .border_1()
+                                .border_color(if outlined { if chosen { t.selected_text.into() } else { look.accent } } else if chosen { Hsla::from(t.selected_text).opacity(0.5) } else { t.border.into() })
+                                .text_size(px(SMALL_FONT))
+                                .text_color(fg)
+                                .cursor_pointer()
+                                .when(!chosen, |d| d.hover(|s| s.bg(look.hover)))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    let (list, row, button) = (list_id.clone(), row_id.clone(), button_id.clone());
+                                    view.update(cx, |this, cx| {
+                                        this.panel.choose_row(&list, &row, Some(button.clone()), window, cx);
+                                        cx.notify();
+                                    });
+                                    host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowButton { list, row, button })));
+                                })
+                                .child(SharedString::from(button.label.clone()))
+                                .into_any_element()
+                        })
+                        .collect();
+                    let (view, host, list_id, row_id) = (view.clone(), host.clone(), list_id.clone(), row.id.clone());
+                    let (drawn, key) = (drawn.clone(), format!("{list_id}/{}", row.id));
+                    Some(
+                        div()
+                            .id(ElementId::NamedInteger(name.clone(), r as u64))
+                            .relative()
+                            .child(recorder(drawn, key))
+                            .w_full()
+                            .h(px(ROW_HEIGHT))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(GAP))
+                            .px(px(8.0))
+                            .cursor_pointer()
+                            .when(chosen, |d| d.bg(look.accent))
+                            .when(!chosen, |d| d.hover(|s| s.bg(look.hover)))
+                            .on_click(move |_, window, cx| {
+                                let (list, row) = (list_id.clone(), row_id.clone());
+                                view.update(cx, |this, cx| {
+                                    this.panel.choose_row(&list, &row, None, window, cx);
+                                    cx.notify();
+                                });
+                                host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowClicked { list, row })));
+                            })
+                            .children(icon)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .child(line(&row.title, fg, BODY_FONT, BODY_LINE))
+                                    .children((!row.subtitle.is_empty()).then(|| line(&row.subtitle, sec, SMALL_FONT, SMALL_LINE))),
+                            )
+                            .children((!row.right.is_empty()).then(|| div().flex_none().text_size(px(SMALL_FONT)).text_color(sec).whitespace_nowrap().child(SharedString::from(row.right.clone()))))
+                            .children(buttons),
+                    )
+                })
+                .collect()
+        })
+        .track_scroll(&scroll)
+        .w_full()
+        .h(px(shown as f32 * ROW_HEIGHT));
+        let mut frame = div()
+            .id(ElementId::Name(SharedString::from(format!("ft-plugin-list-frame-{id}"))))
+            .w_full()
+            .h(px(shown as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER))
+            .border_1()
+            .border_color(if focused { look.accent } else { t.border.into() })
+            .overflow_hidden();
+        if let Some(h) = &handle {
+            frame = frame.track_focus(h);
+        }
+        frame.child(body).into_any_element()
+    }
+
+    /// A row or a row button was clicked: the list takes the focus, the row the selection, `target` the choice.
+    fn choose_row(&mut self, list: &str, row: &str, target: Option<String>, window: &mut Window, cx: &mut App) {
+        if let Some(state) = self.lists.get_mut(list) {
+            state.row = Some(row.to_string());
+            state.target = target;
+        }
+        self.focus(list, window, cx);
+    }
+}
+
+/// An invisible element over its parent that writes the parent's box under `key` as the frame is laid out.
+fn recorder(drawn: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, key: String) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| {
+            drawn.borrow_mut().insert(key, bounds);
+        },
+        |_, _, _, _| (),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// The rows of list `id` in the tree, or none.
+fn rows_of(tree: &Tree, id: &str) -> Vec<ListRow> {
+    match tree.find(id).map(|n| &n.kind) {
+        Some(Kind::List { rows }) => rows.clone(),
+        _ => Vec::new(),
+    }
+}
+
+type FieldSpecs = HashMap<String, (String, String, bool)>;
+
+/// The text fields (value, placeholder, masked), the lists (their rows) and the enabled buttons of a tree, by id.
+fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec<ListRow>>, buttons: &mut Vec<String>) {
+    match &node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect(c, fields, lists, buttons)),
+        Kind::TextField { value, placeholder, masked } => {
+            fields.insert(node.id.clone(), (value.clone(), placeholder.clone(), *masked));
+        }
+        Kind::List { rows } => {
+            lists.insert(node.id.clone(), rows.clone());
+        }
+        Kind::Button { enabled: true, .. } => buttons.push(node.id.clone()),
+        _ => {}
+    }
+}
+
+/// The theme's colours as the panel uses them.
+#[derive(Clone, Copy)]
+struct Look {
+    t: Theme,
+    accent: Hsla,
+    hover: Hsla,
+    panel: Hsla,
+}
+
+impl Look {
+    fn of(t: &Theme) -> Look {
+        Look { t: *t, accent: t.selected_background.into(), hover: Hsla::from(t.text).opacity(0.08), panel: Hsla::from(t.text).opacity(0.04) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, kind: Kind) -> Node {
+        Node { id: id.into(), kind }
+    }
+
+    /// A zone takes a file by its name's extension, in any letter case, and every file when it lists none; nothing
+    /// on disk is looked at (the paths here do not exist).
+    #[test]
+    fn a_zone_takes_the_listed_extensions_by_name() {
+        let pictures: Vec<String> = vec!["png".into(), "jpg".into()];
+        assert!(takes(&[], Path::new("C:\\a\\noext")), "no list takes every file");
+        assert!(takes(&pictures, Path::new("C:\\a\\one.PNG")) && takes(&pictures, Path::new("C:\\a\\three.jpg")));
+        assert!(!takes(&pictures, Path::new("C:\\a\\two.txt")) && !takes(&pictures, Path::new("C:\\a\\noext")));
+        assert!(!takes(&["gif".into()], Path::new("C:\\a\\x.png")));
+    }
+
+    #[test]
+    fn the_tab_stops_are_the_enabled_buttons_fields_and_lists_with_rows_in_order() {
+        let tree = Tree {
+            root: node(
+                "root",
+                Kind::Column {
+                    children: vec![
+                        node("t", Kind::Text { text: "x".into(), style: TextStyle::Body }),
+                        node("off", Kind::Button { label: "x".into(), enabled: false }),
+                        node("row", Kind::Row { children: vec![node("f", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }), node("go", Kind::Button { label: "x".into(), enabled: true })] }),
+                        node("empty", Kind::List { rows: vec![] }),
+                        node("l", Kind::List { rows: vec![ListRow { id: "a".into(), icon: None, title: "a".into(), subtitle: String::new(), right: String::new(), buttons: vec![] }] }),
+                        node("zone", Kind::DropZone { label: "x".into(), accept: vec![], multiple: false }),
+                    ],
+                },
+            ),
+        };
+        assert_eq!(focusable(&tree), ["f", "go", "l"]);
+    }
+
+    #[test]
+    fn the_wanted_height_adds_the_column_and_takes_the_tallest_of_a_row() {
+        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None };
+        let one = scene(node("b", Kind::Button { label: "x".into(), enabled: true }));
+        assert_eq!(wanted_height(&one), 2.0 * PAD + BUTTON_HEIGHT);
+        let column = scene(node("c", Kind::Column { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true }), node("d", Kind::Divider)] }));
+        assert_eq!(wanted_height(&column), 2.0 * PAD + BUTTON_HEIGHT + GAP + DIVIDER_HEIGHT);
+        let row = scene(node("r", Kind::Row { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true }), node("z", Kind::DropZone { label: "x".into(), accept: vec![], multiple: false })] }));
+        assert_eq!(wanted_height(&row), 2.0 * PAD + ZONE_HEIGHT);
+        let rows: Vec<ListRow> = (0..40).map(|i| ListRow { id: format!("r{i}"), icon: None, title: String::new(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
+        let list = scene(node("l", Kind::List { rows }));
+        assert_eq!(wanted_height(&list), 2.0 * PAD + LIST_ROWS as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER, "a long list scrolls");
+        let mut with_notice = scene(node("t", Kind::Text { text: "a\nb".into(), style: TextStyle::Hint }));
+        with_notice.notice = Some(Notice { text: "x".into(), level: Level::Info });
+        assert_eq!(wanted_height(&with_notice), 2.0 * PAD + 2.0 * SMALL_LINE + NOTICE_HEIGHT);
+    }
+}

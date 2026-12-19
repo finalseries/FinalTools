@@ -1,9 +1,30 @@
-//! Pictures from pixels the host already holds (an entry's icon, the brand logo).
+//! Pictures from pixels the host already holds (an entry's icon, the brand logo), and from encoded bytes a plug-in
+//! sent or a dropped file holds (08-plugins).
 
+use std::io::Cursor;
 use std::sync::Arc;
 
 use gpui::RenderImage;
-use image::{Frame, RgbaImage};
+use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits, RgbaImage};
+
+/// The most pixels a decoded picture keeps on either side: a larger one is scaled down to fit, so a plug-in's
+/// picture or a dropped photograph costs at most this square of pixels whatever its file says.
+pub const MAX_SIDE: u32 = 1_024;
+/// The widest or tallest picture the decoder opens at all; the memory a decode may take is bounded with it.
+const DECODE_SIDE: u32 = 16_384;
+const DECODE_BYTES: u64 = 512 * 1024 * 1024;
+/// The widest or tallest picture a plug-in sends (or an installed plug-in's icon) that is decoded at all, and the
+/// most its decode may take: a few compressed kilobytes can say a picture of hundreds of megabytes, so a plug-in's
+/// pictures get these tighter bounds; a dropped photograph keeps the wider ones above.
+pub const SENT_SIDE: u32 = 4_096;
+pub const SENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The five kinds a plug-in may send, named here: GPUI switches on more of the decoder's formats (TIFF and others),
+/// which a plug-in's bytes must not reach.
+fn reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
+    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif | ImageFormat::Bmp)).then_some(reader)
+}
 
 /// A square or rectangular picture GPUI can draw. Cheap to clone.
 #[derive(Clone)]
@@ -41,6 +62,55 @@ impl Picture {
         let buffer = RgbaImage::from_raw(width, height, straight)?;
         Some(Picture(Arc::new(RenderImage::new(vec![Frame::new(buffer)]))))
     }
+
+    /// From an encoded image (PNG, JPEG, GIF, BMP or WebP, told apart by its bytes, not by a name), as a dropped
+    /// file holds it. The first frame of an animation. Scaled down to [`MAX_SIDE`] when larger. `None` for bytes
+    /// that are no picture of those kinds, or one the decoder's limits refuse.
+    pub fn from_encoded(bytes: &[u8]) -> Option<Picture> {
+        Picture::decode(bytes, DECODE_SIDE, DECODE_BYTES)
+    }
+
+    /// From an encoded image a plug-in sent, or an installed plug-in's icon: as [`Picture::from_encoded`], within
+    /// [`SENT_SIDE`] and [`SENT_BYTES`].
+    pub fn from_sent(bytes: &[u8]) -> Option<Picture> {
+        Picture::decode(bytes, SENT_SIDE, SENT_BYTES)
+    }
+
+    /// The width and height an encoded image's header says, read without decoding it: what decoding it would hold is
+    /// width × height × 4 bytes. `None` for bytes that are no picture of the kinds a plug-in may send.
+    pub fn sent_size(bytes: &[u8]) -> Option<(u32, u32)> {
+        reader(bytes)?.into_dimensions().ok()
+    }
+
+    fn decode(bytes: &[u8], side: u32, alloc: u64) -> Option<Picture> {
+        let mut reader = reader(bytes)?;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(side);
+        limits.max_image_height = Some(side);
+        limits.max_alloc = Some(alloc);
+        reader.limits(limits);
+        let decoded = reader.decode().ok()?;
+        let fitted = if decoded.width() > MAX_SIDE || decoded.height() > MAX_SIDE { decoded.thumbnail(MAX_SIDE, MAX_SIDE) } else { decoded };
+        let rgba = match fitted {
+            DynamicImage::ImageRgba8(b) => b,
+            other => other.into_rgba8(),
+        };
+        if rgba.width() == 0 || rgba.height() == 0 {
+            return None;
+        }
+        // GPUI draws BGRA: the channels are swapped as `img` expects of a `RenderImage`.
+        let mut buffer = rgba;
+        for p in (*buffer).as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+        Some(Picture(Arc::new(RenderImage::new(vec![Frame::new(buffer)]))))
+    }
+
+    /// The picture's size in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        let s = self.0.size(0);
+        (s.width.0 as u32, s.height.0 as u32)
+    }
 }
 
 #[cfg(test)]
@@ -52,5 +122,57 @@ mod tests {
         assert!(Picture::from_premultiplied_bgra(2, 2, &[0; 16]).is_some());
         assert!(Picture::from_premultiplied_bgra(2, 2, &[0; 15]).is_none());
         assert!(Picture::from_premultiplied_bgra(0, 2, &[]).is_none());
+    }
+
+    /// A PNG, a JPEG, a GIF, a BMP and a WebP decode; text and an empty file do not; a picture wider than the limit
+    /// comes out scaled to it.
+    #[test]
+    fn encoded_pictures_decode_and_are_bounded() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([255, 0, 0, 255])).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert_eq!(Picture::from_encoded(&png).unwrap().size(), (3, 2));
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([0, 255, 0])).write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(Picture::from_encoded(&jpeg).unwrap().size(), (4, 4));
+        let mut gif = Vec::new();
+        image::RgbaImage::from_pixel(2, 3, image::Rgba([0, 0, 255, 255])).write_to(&mut Cursor::new(&mut gif), image::ImageFormat::Gif).unwrap();
+        assert_eq!(Picture::from_encoded(&gif).unwrap().size(), (2, 3));
+        let mut bmp = Vec::new();
+        image::RgbaImage::from_pixel(5, 1, image::Rgba([0, 0, 0, 255])).write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+        assert_eq!(Picture::from_encoded(&bmp).unwrap().size(), (5, 1));
+        let mut webp = Vec::new();
+        image::RgbaImage::from_pixel(6, 2, image::Rgba([9, 9, 9, 255])).write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP).unwrap();
+        assert_eq!(Picture::from_encoded(&webp).unwrap().size(), (6, 2));
+        assert!(Picture::from_encoded(b"not a picture").is_none());
+        // A kind GPUI's decoders know but a plug-in may not send.
+        let mut tiff = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])).write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+        assert!(image::load_from_memory(&tiff).is_ok(), "the decoder itself reads it");
+        assert!(Picture::from_encoded(&tiff).is_none());
+        assert!(Picture::from_encoded(b"").is_none());
+        let mut wide = Vec::new();
+        image::RgbaImage::from_pixel(MAX_SIDE * 2, 10, image::Rgba([1, 2, 3, 255])).write_to(&mut Cursor::new(&mut wide), image::ImageFormat::Png).unwrap();
+        assert_eq!(Picture::from_encoded(&wide).unwrap().size(), (MAX_SIDE, 5));
+    }
+
+    /// A plug-in's picture is sized by its header before it is decoded, and one past the tighter bounds is not
+    /// decoded: a small PNG that says 5000 × 5000 pixels (100 MB decoded) is refused as sent, and opens as a dropped
+    /// photograph.
+    #[test]
+    fn a_sent_picture_is_sized_first_and_bounded_tighter() {
+        let mut big = Vec::new();
+        image::GrayImage::new(5_000, 5_000).write_to(&mut Cursor::new(&mut big), image::ImageFormat::Png).unwrap();
+        assert!(big.len() < 1 << 20, "a few compressed bytes: {}", big.len());
+        assert_eq!(Picture::sent_size(&big), Some((5_000, 5_000)));
+        assert!(Picture::from_sent(&big).is_none(), "past the side a plug-in's picture may have");
+        assert_eq!(Picture::from_encoded(&big).unwrap().size(), (MAX_SIDE, MAX_SIDE));
+        let mut fits = Vec::new();
+        image::RgbaImage::new(2_000, 1_000).write_to(&mut Cursor::new(&mut fits), image::ImageFormat::Png).unwrap();
+        assert_eq!(Picture::sent_size(&fits), Some((2_000, 1_000)));
+        assert_eq!(Picture::from_sent(&fits).unwrap().size(), (MAX_SIDE, 512));
+        assert_eq!(Picture::sent_size(b"not a picture"), None);
+        let mut tiff = Vec::new();
+        image::RgbaImage::new(2, 2).write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+        assert_eq!(Picture::sent_size(&tiff), None, "a kind a plug-in may not send");
     }
 }

@@ -88,7 +88,7 @@ sandbox's whole surface is this list and the engine's enforcement of it.
 | --- | --- | --- |
 | `ui { tree }` | The whole interface, replacing the one before | |
 | `read { request, file }` | Read a file the person handed over | |
-| `write { request, name, beside? }` | Write the payload as a file of that name (rules below) where the person agreed (next to `beside` when the person's setting says so) | The file |
+| `write { request, name, beside? }` | Write the payload as a file of that name (rules below), next to the dropped file `beside` names, or in the person's Downloads folder | The file |
 | `reveal { file }` | 打开所在文件夹: open the folder of a file this plug-in wrote, by the number `written` gave, with the file selected. Only while handling an `event` (something the person did), at most one per host message; outside an event, a second one, a dropped file's number or any other stops the plug-in. No answer | |
 | `http { request, method, url, headers }` | `GET`, `POST` or `PUT` to an `https` address of a listed host (rules below) | The body (`GET`: none) |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
@@ -111,7 +111,10 @@ shell follows or what configures a folder or a program. The list is `protocol::B
 `appref-ms`, `gadget`, `jar`, `vb`, `settingcontent-ms`, `appx`, `msix`, `diagcab`, `chm`, `hlp`, `library-ms`,
 `website`, `search-ms`, `searchconnector-ms`, `xll`, and the disk images that open as a drive, `iso`, `img`, `vhd`,
 `vhdx`; compared without regard to letter case against what follows the last dot. The host chooses the folder; the plug-in
-never names one. A blocked list is never complete, so every file the host writes for a plug-in also carries the mark
+never names one. **Where a written file goes** (PR 2, the coordinator's ruling of 2026-12-19): into the folder of
+the dropped file the plug-in names as `beside`, and when it names none, into the person's Downloads folder (the known
+folder `FOLDERID_Downloads`); there is no setting. Nothing is ever written over: the name is created only if it is
+free, otherwise `name (1).ext`, `name (2).ext`..., so the dropped file itself is never overwritten. A blocked list is never complete, so every file the host writes for a plug-in also carries the mark
 of the web (a `Zone.Identifier` stream with `ZoneId=3`), which puts SmartScreen and Office's protected view in front of
 it whatever its extension; the Windows side writes it (PR 2).
 
@@ -282,7 +285,7 @@ program carries out and takes the program's answers back as messages, so all of 
 | --- | --- |
 | `Ui(tree)` | Draws it |
 | `Read { request, file, path }` | Reads the file and answers `file_read` |
-| `Write { request, name, bytes, beside }` | Writes where the person agreed and answers `written` |
+| `Write { request, name, bytes, beside }` | Writes next to `beside` or in Downloads, never over a file (section 3), with the mark of the web, and answers `written` |
 | `Http { request, method, url, target, headers, body }` | Sends it through the system HTTP the update module uses, to `target` (the address as `ft_plugin_core::url::parse` read it, its host already passed against the manifest's `net`), with automatic redirects off, and answers `http` |
 | `Picture(id)` | Decodes the bytes `picture(id)` holds and shows them where the tree says |
 | `Reveal { path }` | Opens the file's folder with the file selected (`SHOpenFolderAndSelectItems`, or `explorer /select,`), never the file itself (no `ShellExecute` on it); the file is one the plug-in wrote through `Write`, and the session lets at most one through per program call, only in answer to an event |
@@ -375,8 +378,9 @@ script will run against the program once PR 2 lands.
 
 ## 8. Set aside
 
-- Drawing the tree and the panel under the input row, the keyword in the session, the file dialogs, the HTTP and
-  file actions on Windows: PR 2.
+- Drawing the tree and the panel under the input row, the keyword in the session, the file actions on Windows: PR 2
+  (`panel.md`), and the HTTP action through the update module's WinHTTP (`panel.md`, section 6). The file dialogs:
+  still to come.
 - The store, installation into the data folder, the installed page, changing a plug-in's keywords: PR 3.
 - A plug-in's settings of its own (an API key for a cloud service): the first official plug-in's pull request says
   how; the manifest has no field for it yet.

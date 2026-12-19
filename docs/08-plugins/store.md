@@ -110,7 +110,14 @@ retired once the step it guarded is committed) and `<id>-<nonce>.gone` (a commit
 A question the disk cannot answer is unknown, never "not there": whether a folder is there (`Fs::exists` is
 `Path::try_exists`), what a folder holds (a listing, or an entry's type, that fails is an error for the whole
 listing), a mark, `plugins.json`, `disabled.txt` (a read is "not there" only when the system says the file is not
-found). A step that needs the answer stops before it changes anything and says why (`Failure::Unknown`): an install,
+found). Each file is read at most one byte past its limit (`Fs::read` takes the limit), never whole: `plugin.json`
+64 KiB (`manifest::MAX_MANIFEST`; longer, the folder does not load), a mark 40 bytes (longer, no mark),
+`disabled.txt` 64 KiB (`install::MAX_DISABLED`, as long as a manifest) and `plugins.json` 1 MiB (`record::MAX_FILE`,
+as long as the index); a longer `disabled.txt` or `plugins.json` is one that cannot be read. So neither is written
+longer than its limit: a write that would pass it is refused before anything is written (it could not be read
+back), the file stays as it was, and the page says the change was not saved (设置未保存。, 插件设置未能写入文件。). A
+step that needs the
+answer stops before it changes anything and says why (`Failure::Unknown`): an install,
 an update or a removal (each asks the disk everything it needs first: the staging listing, whether `plugins/<id>` is
 there, the mark of the plug-in as it stands), taking a leftover id off `disabled.txt` for a new installation (only
 when the disk said there is neither a folder nor a backup of the id). A start leaves the part that needs the answer
