@@ -11,7 +11,10 @@ use std::{
     fs::File,
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+    },
     time::Duration,
 };
 use windows::Win32::{
@@ -178,8 +181,6 @@ impl<C: Child> Supervisor<C> {
             if self.child.as_ref().is_some_and(|child| child.pid() != 0) {
                 (self.reply)(Reply::Snapshot(0, Default::default()));
             }
-            self.child = None;
-            self.input = Input::default();
             self.handle(now, Event::Exited, None);
         }
         match command {
@@ -230,7 +231,13 @@ impl<C: Child> Supervisor<C> {
     }
 
     fn handle(&mut self, now: u64, event: Event, mut run: Option<ToHelper>) {
+        let exited = matches!(event, Event::Exited);
         let effects = self.monitor.handle(now, event);
+        if exited {
+            // Retire the old PID before a deferred StartHelper can publish its replacement.
+            self.child = None;
+            self.input = Input::default();
+        }
         if self.monitor.status() != Status::Enabled {
             self.pending = None;
         }
@@ -304,6 +311,13 @@ impl<C: Child> Supervisor<C> {
     }
 }
 
+// The UI guard needs only the PID. The monitor owns the sole live process slot.
+static SHOT_PID: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn is_shot_process(pid: u32) -> bool {
+    pid != 0 && SHOT_PID.load(Ordering::SeqCst) == pid
+}
+
 /// The pair returned by CreateProcessW. Never reopen a PID or look up the
 /// helper by name. Keep the handle until the exit has been observed.
 struct Process {
@@ -311,7 +325,19 @@ struct Process {
     id: u32,
 }
 
+impl Drop for Process {
+    fn drop(&mut self) {
+        // Clear before Rust drops the handle, including on monitor shutdown.
+        SHOT_PID.store(0, Ordering::SeqCst);
+    }
+}
+
 impl Process {
+    fn new(handle: OwnedHandle, id: u32) -> Self {
+        SHOT_PID.store(id, Ordering::SeqCst);
+        Self { handle, id }
+    }
+
     fn exited(&self) -> bool {
         use windows::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
         // SAFETY: the process handle is owned throughout this zero-time wait.
@@ -550,10 +576,10 @@ impl Child for Helper {
                     &mut info,
                 )?;
                 let _thread = OwnedHandle::from_raw_handle(info.hThread.0);
-                Ok(Process {
-                    handle: OwnedHandle::from_raw_handle(info.hProcess.0),
-                    id: info.dwProcessId,
-                })
+                Ok(Process::new(
+                    OwnedHandle::from_raw_handle(info.hProcess.0),
+                    info.dwProcessId,
+                ))
             }
         })?;
         Ok(Self {
@@ -792,6 +818,53 @@ mod tests {
     use std::io::{Read, Write};
     use std::sync::mpsc::{channel, Receiver};
     use std::time::Duration;
+
+    #[test]
+    fn fullscreen_helper_is_ours_only_while_its_process_is_held() {
+        use crate::guard::{Desk, RULE};
+        use ft_prefs_core::dnd::{block, Front, Geometry, Platform, Quiet, Rect, Seen};
+
+        // Exercise Desk's real PID check without opening a window. For Other,
+        // supply the full-screen geometry a headless HWND cannot provide.
+        let fullscreen = |pid| {
+            let mut front = Desk.front(Seen { window: 0, pid });
+            if let Front::Other { geometry, .. } = &mut front {
+                let monitor = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                };
+                *geometry = Some(Geometry {
+                    client: monitor,
+                    frame: monitor,
+                    monitor,
+                    caption: false,
+                    sizing_border: false,
+                    maximized: false,
+                    minimized: false,
+                    cloaked: false,
+                });
+            }
+            front
+        };
+        let quiet = Quiet {
+            dnd: true,
+            list: &Default::default(),
+        };
+        let helper = u32::MAX;
+        let other = helper - 1;
+        // Only ownership and Drop are exercised, so a pipe stands in for the handle.
+        let process = Process::new(pipe().unwrap().0.into(), helper);
+        assert_eq!(fullscreen(helper), Front::Ours);
+        assert!(matches!(fullscreen(other), Front::Other { .. }));
+        assert!(block(&fullscreen(other), &quiet, RULE).fullscreen);
+        drop(process);
+        assert!(!is_shot_process(0));
+        assert!(matches!(fullscreen(helper), Front::Other { .. }));
+        assert!(block(&fullscreen(helper), &quiet, RULE).fullscreen);
+        assert!(block(&fullscreen(other), &quiet, RULE).fullscreen);
+    }
 
     // The peer reads real frames on a separate thread. The test controls when
     // its replies, pipe fragments and process signal become visible.

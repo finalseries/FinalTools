@@ -371,7 +371,7 @@ impl Platform for Desk {
     fn front(&mut self, seen: Seen) -> Front {
         let hwnd = hwnd_of(seen.window);
         // SAFETY: plain query.
-        if seen.pid == unsafe { GetCurrentProcessId() } {
+        if seen.pid == unsafe { GetCurrentProcessId() } || crate::app::is_shot_process(seen.pid) {
             return Front::Ours;
         }
         let shell = shell(hwnd);

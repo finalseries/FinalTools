@@ -82,6 +82,7 @@ mod hgui;
 mod plugins;
 mod pr9;
 mod shot;
+pub(crate) use shot::is_shot_process;
 pub use shot::TEST_ACTIONS as SHOT_TEST_ACTIONS;
 #[cfg(feature = "shot-test-actions")]
 pub use shot::WM_TEST_SHOT;
