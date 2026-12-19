@@ -117,6 +117,14 @@ impl Key {
 /// https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
 pub fn valid_folder(path: &str) -> bool {
     let extended = path.strip_prefix(r"\\?\");
+    // Only ordinary Win32 paths have their forward slashes normalized.
+    let normalized;
+    let path = if extended.is_none() && path.contains('/') {
+        normalized = path.replace('/', r"\");
+        normalized.as_str()
+    } else {
+        path
+    };
     let unc = match extended {
         Some(p) => p.get(..4).filter(|s| s.eq_ignore_ascii_case(r"UNC\")).map(|_| &p[4..]),
         None => path.strip_prefix(r"\\"),
@@ -174,6 +182,9 @@ pub struct Document<'a> {
 }
 
 impl<'a> Document<'a> {
+    /// Pass None only for a missing file. If reading fails or returns Error::Document,
+    /// tell the user first. A single-setting edit must never overwrite an unreadable
+    /// file with a fresh document of defaults.
     pub fn read(file: Option<&'a str>) -> Result<Self, Error> {
         let source = file.unwrap_or(r#"{"v":1,"data":{}}"#);
         let envelope: Envelope = serde_json::from_str(source).map_err(|_| Error::Document)?;
