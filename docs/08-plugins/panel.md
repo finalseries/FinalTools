@@ -157,27 +157,39 @@ after keystrokes.
 
 ## 6. The plug-in's thread and the session's actions
 
-**Installed plug-ins.** When the program starts it reads the data folder's `plugins/<id>/plugin.json` files
-(`plugins::Installed::scan`): each one at most 64 KiB, checked by `manifest::decode`, its id the folder's name; a
-plug-in whose id is on the list in `plugins/disabled.txt` (one id a line: the installed page of the store pull
-request switches plug-ins off) is left out, and so is any folder whose manifest fails, each with a line in the log.
+**Installed plug-ins.** When the program starts it reads the data folder's `plugins/<id>/` folders
+(`plugins::Installed::scan`) through the store's own scan (`ft_plugin_store::install::scan`): each folder named like
+an id, its `plugin.json` within the manifest's limit and checked by `manifest::decode`, its id the folder's name,
+its module there. A folder that fails any of these is one the 已安装 page shows as not loading (`BrokenNow`), and it
+has no row. A plug-in whose id is on the list in `plugins/disabled.txt` (one id a line, which the 已安装 page's
+停用 writes) is left out too, each with a line in the log. The keywords the person saved on the 已安装 page
+(`plugins.json`, written by the store) are the row's keywords in place of the manifest's, when they belong to this
+installation (the settings name the folder's mark, `.install`); otherwise, or when `plugins.json` cannot be read,
+the manifest's.
 A `disabled.txt` that is there but cannot be read, or is longer than 64 KiB, leaves the last list read in force
 (`plugins::Disabled`), with the reason in the log, rather than switching every plug-in on; before any list was read
 that is none switched off, and a file that is not there is none switched off.
 The rows come from that list, sorted by id; an icon the manifest names is read from the folder (at most 1 MiB). The
 `desktop-tests` build lists the mock after them.
 
-**Reading them again.** `app::plugins_changed()` says the installed plug-ins changed; the store calls it after it
-installed, removed, switched off or switched on a plug-in (it changed `plugins/` or `plugins/disabled.txt`), and #60
-does so when it lands. Any thread may call it: it sets a flag and posts `WM_UI`, and the window's thread, in that
+**Reading them again.** `app::plugins_changed()` says the installed plug-ins changed. The store (#60) calls it at the
+end of each step that changes them, whether the step succeeded or not (`plugins::installed_changed`):
+- a package installed or updated (`install_package`);
+- a plug-in removed (`remove`);
+- 停用 or 启用 (`set_enabled`);
+- keywords saved on the 已安装 page.
+
+It is also called once after the store's start, which may have put back or cleared what an unfinished step left
+after the input window first read the folder. Any thread may call it: it sets a flag and posts `WM_UI`, and the window's thread, in that
 message, starts `Plugins::rescan`, which reads the folder and decodes the icons on a thread of its own (`plugin
 scan`), with the same scan as at the start; several calls before the window takes them are one rescan, and only the
 latest rescan's list is taken. When the list comes (`Plugins::poll`, `rows_changed`), it replaces the old one at
 once, no restart: the rows for the text in the box are made again, an exact keyword selecting its row as typing
-does, and take their lines from the session's. The open panel's plug-in, if it is still in the list, keeps its
-panel; if it was removed or switched off, its panel closes and it is stopped at once (`Stop`), as a close of a
-plug-in at work, and the box is emptied as on any close. A plug-in that was updated in place keeps running the
-module it opened with until its panel closes.
+does, and take their lines from the session's. The open panel's plug-in, if it is still in the list as it was (the
+same manifest, whatever keywords the person gave it since), keeps its panel. If it was removed, switched off or
+updated (its manifest is another, a new version among it), its panel closes and it is stopped at once (`Stop`), as
+a close of a plug-in at work, and the box is emptied as on any close: the old module does not run on, and the next
+open starts the new one.
 
 **A thread for each open panel.** Opening a panel starts a thread for the plug-in, which reads its module from the
 folder (at most `Limits::wasm_bytes`) and opens the session (`Session::open_with`, under a `Stop` the window keeps),
@@ -230,8 +242,8 @@ unanswered.
 plug-in's thread and the I/O and HTTP threads share the live one. It ends (no generation is live) when the panel
 closes (Esc, the hide, a confirm step, the plug-in's own close, a fault that closes it), when the plug-in runs out of
 time or is stopped while the panel stays (`Time`, `Cancelled`; the plug-in's thread ends it itself, before the window
-hears of the fault), and when a rescan finds the plug-in removed or switched off. A rescan that finds it still
-installed keeps the generation: its session goes on, and the answers it waits for are its own. Every piece of work
+hears of the fault), and when a rescan finds the plug-in removed, switched off or updated. A rescan that finds it
+still installed as it was keeps the generation: its session goes on, and the answers it waits for are its own. Every piece of work
 queued for a session carries the generation it was made in, and an event or a drop the number of the tree it was
 made on: an event, a drop, a read, a decode, a write, a request, 打开所在文件夹. Before it is handed on or carried out
 it is checked against the latest: a job of a generation that is not the live one is not carried out (nothing is
@@ -325,7 +337,13 @@ all of them at once); a piece past it is refused as one past its own limit is.
   input window's rows (its exact keyword selecting it) after a rescan, switched off and removed leaving them, a
   fixed list not read again; an open panel of another plug-in staying through a rescan, and one whose plug-in is
   switched off closing with the plug-in (spinning in the host) stopped at once; `plugins_changed` asking for one
-  rescan however often it is called, and the scan reading the folder each time. Fix
+  rescan however often it is called, and the scan reading the folder each time. Through the store's own steps (#60,
+  the store's state over a temporary data folder, its completion points counted): a package installed getting its
+  row; 停用 closing the plug-in's open panel with it stopped at once (it spins in the host) and taking its row, 启用
+  bringing it back, 移除 while its panel is open doing the same as 停用; an update closing the open panel with the
+  old one stopped, the row and the next open the new version's; a folder the 已安装 page shows as not loading (its
+  module missing) having no row; keywords saved on the 已安装 page being the row's keywords with the open panel
+  staying, and 恢复默认关键字 bringing the manifest's back. Fix
   round 1: an exact keyword first (`tiny` before `tinyimg`), the
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures

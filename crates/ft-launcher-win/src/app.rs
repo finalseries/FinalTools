@@ -766,6 +766,9 @@ pub fn run(opts: Options) -> i32 {
     settings::general::install_store(settings::general::StoreHooks { current: plugins::store_switch_current, apply: plugins::store_switch_apply });
     settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act, leave: plugins::leave });
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
+    // The input window's plug-ins were read before the store's start put back or cleared what an unfinished step left:
+    // read again once it has.
+    plugins_changed();
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
     // PR 6: after the start notices, as PR 5 registered; then the first evaluation places the hooks.
@@ -7479,6 +7482,7 @@ mod tests {
             r#"{"api":1,"id":"late","name":"Late","version":"0.1.0","author":"t","keywords":["late"],"entry":"p.wasm"}"#,
         )
         .unwrap();
+        std::fs::write(folder.join("p.wasm"), b"\0asm\x01\0\0\0").unwrap();
         assert_eq!(scan().plugins().len(), before + 1, "read again, the new one is there");
         let _ = std::fs::remove_dir_all(&data);
     }

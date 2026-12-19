@@ -83,7 +83,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
 
-use ft_plugin_core::manifest::{self, Plugin};
+use ft_plugin_core::manifest::Plugin;
 use ft_plugin_core::protocol::{FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, WriteOutcome};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::url::Url;
@@ -156,16 +156,18 @@ pub trait Runtime: Send {
     fn opener(&self, id: &str) -> Option<Opener>;
 }
 
-/// The longest a `plugin.json` may be (design.md, section 2).
+/// The longest the list of the plug-ins switched off may be: as long as a `plugin.json` may be (design.md, section 2).
 const MAX_MANIFEST: u64 = 64 << 10;
 /// The longest icon read for a row.
 const MAX_ICON: u64 = 1 << 20;
 /// The list of the plug-ins the person switched off, in the data folder's `plugins/` folder: one id a line.
 pub const DISABLED_FILE: &str = "disabled.txt";
 
-/// The plug-ins installed in the data folder: `plugins/<id>/plugin.json` beside its module, each manifest read and
-/// checked (`manifest::decode`), its id the folder's name, and not on the list of the ones switched off
-/// ([`Disabled`]). Read at the start and on each rescan; the session checks the manifest again when it opens one.
+/// The plug-ins installed in the data folder, as the store finds them (`ft_plugin_store::install::scan`, so a folder
+/// the 插件 pages show as one that does not load is no row here): `plugins/<id>/plugin.json` beside its module, each
+/// manifest read and checked, its id the folder's name, its module there; not on the list of the ones switched off
+/// ([`Disabled`]); with the keywords the person chose on the 已安装 page (`plugins.json`) when they belong to this
+/// installation. Read at the start and on each rescan; the session checks the manifest again when it opens one.
 pub struct Installed {
     engine: Arc<Engine>,
     limits: Limits,
@@ -183,21 +185,32 @@ impl Installed {
     /// The plug-ins in the data folder, the list of the ones switched off read again through `off`, which keeps the
     /// last list read when this read fails.
     pub fn scan_with(data_dir: &Path, limits: Limits, off: &Disabled) -> Installed {
-        let root = data_dir.join("plugins");
+        let root = install::folder(data_dir);
         let off = off.read(&root);
-        let mut found: Vec<(Plugin, PathBuf)> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let folder = entry.path();
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
+        // The person's keywords: `plugins.json` as the store wrote it; none when it cannot be read.
+        let record = match install::read_record(&StdFs, &data_dir.join(record::FILE)) {
+            Ok(Ok(r)) => Some(r),
+            _ => None,
+        };
+        let listed = match install::scan(&StdFs, &root) {
+            Ok(listed) => listed,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log(&format!("plugins: {} could not be read ({e}); no plug-in loaded", root.display()));
                 }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                match read_manifest(&folder.join("plugin.json")) {
-                    Ok(p) if p.id != name => log(&format!("plugins: {name}: its manifest names {}; not loaded", p.id)),
-                    Ok(p) if off.contains(&p.id) => log(&format!("plugins: {name}: switched off")),
-                    Ok(p) => found.push((p, folder)),
-                    Err(why) => log(&format!("plugins: {name}: {why}; not loaded")),
+                Vec::new()
+            }
+        };
+        let mut found: Vec<(Plugin, PathBuf)> = Vec::new();
+        for f in listed {
+            match f.plugin {
+                Err(why) => log(&format!("plugins: {}: {why}; not loaded", f.id)),
+                Ok(p) if off.contains(&p.id) => log(&format!("plugins: {}: switched off", f.id)),
+                Ok(mut p) => {
+                    if let Some(k) = record.as_ref().and_then(|r| chosen_keywords(r, &f.id, f.mark.as_deref())) {
+                        p.keywords = k;
+                    }
+                    found.push((p, install::plugin_dir(&root, &f.id)));
                 }
             }
         }
@@ -211,10 +224,11 @@ impl Installed {
     }
 }
 
-fn read_manifest(path: &Path) -> Result<Plugin, String> {
-    let text = read_bounded(path, MAX_MANIFEST).map_err(|e| format!("plugin.json: {e}"))?;
-    let text = String::from_utf8(text).map_err(|_| "plugin.json is not UTF-8".to_string())?;
-    manifest::decode(&text).map_err(|r| format!("plugin.json: {r}"))
+/// The keywords the person chose for plug-in `id` on the 已安装 page, when its settings belong to the installation
+/// on disk (they name its mark, `install`); none when they are the manifest's or another installation's.
+fn chosen_keywords(record: &Record, id: &str, mark: Option<&str>) -> Option<Vec<String>> {
+    let s = record.settings(id);
+    (s.install.is_some() && s.install.as_deref() == mark).then_some(s.keywords).flatten()
 }
 
 /// The whole file, when it is a file of at most `max` bytes.
@@ -1790,17 +1804,25 @@ impl Plugins {
         })
     }
 
-    /// The plug-ins read again take the old ones' place. The open panel's plug-in, if it is still among them, keeps
-    /// its panel and its session's generation (its requests on their way are its session's, which goes on); if it
-    /// was removed or switched off, the panel goes, the generation ends and the plug-in is stopped at once.
+    /// The plug-ins read again take the old ones' place. The open panel's plug-in, if it is still among them as it
+    /// was, keeps its panel and its session's generation (its requests on their way are its session's, which goes
+    /// on), whatever keywords the person gave it since; if it was removed, switched off or updated (its manifest is
+    /// another), the panel goes, the generation ends and the plug-in is stopped at once: the old module does not run
+    /// on, and the next open starts the new one.
     fn replace(&mut self, runtime: Box<dyn Runtime>, icons: HashMap<String, Option<Picture>>) -> Outcome {
-        let open_id = self.open_plugin().map(|p| p.id.clone());
+        let was = self.open_plugin().cloned();
+        let open_id = was.as_ref().map(|p| p.id.clone());
         self.runtime = runtime;
         self.icons = icons;
         self.selected = None;
         log(&format!("plugins: read again; {} installed", self.runtime.plugins().len()));
         let Some(id) = open_id else { return Outcome { closed: false, rows_changed: true } };
         match self.runtime.plugins().iter().position(|p| p.id == id) {
+            Some(index) if was.as_ref().is_some_and(|w| !same_installation(w, &self.runtime.plugins()[index])) => {
+                log(&format!("plugin {id}: updated while its panel was open; the panel closes and the old one is stopped"));
+                self.end();
+                Outcome { closed: true, rows_changed: true }
+            }
             Some(index) => {
                 if let Some(o) = self.open.as_mut() {
                     o.index = index;
@@ -2151,6 +2173,12 @@ impl Drop for Plugins {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Whether `now` is the plug-in `was` read again, not another version of it: the same manifest, whatever its keywords
+/// (the person's choice on the 已安装 page changes them, not the plug-in).
+fn same_installation(was: &Plugin, now: &Plugin) -> bool {
+    Plugin { keywords: now.keywords.clone(), ..was.clone() } == *now
 }
 
 /// Whether the tree shows `picture` anywhere.
@@ -2929,8 +2957,8 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The installed plug-ins: each folder's checked manifest, its id the folder's name, none switched off; the
-    /// others are left out.
+    /// The installed plug-ins: each folder's checked manifest, its id the folder's name, its module there, none
+    /// switched off; the others are left out (one whose module is missing among them, as the store shows it).
     #[test]
     fn the_installed_plugins_are_read_from_the_data_folder() {
         let data = temp_dir("installed");
@@ -2943,6 +2971,12 @@ mod panel_tests {
         let mut icon = Vec::new();
         image_png(&mut icon);
         std::fs::write(root.join("ok").join("icon.png"), &icon).unwrap();
+        for folder in ["ok", "named", "off"] {
+            std::fs::write(root.join(folder).join("p.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        }
+        let gone = root.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("plugin.json"), manifest("gone", "")).unwrap();
         std::fs::write(root.join("stray.json"), "{}").unwrap();
         std::fs::write(root.join(DISABLED_FILE), "  off \n\n").unwrap();
         let installed = Installed::scan(&data, Limits::default());
@@ -3322,6 +3356,198 @@ mod panel_tests {
         assert!(!p.is_open());
         let took = threads_end(&p, Duration::from_secs(10));
         assert!(took < Duration::from_secs(5), "stopped at once: {took:?}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    // The store's steps (#60) and the input window: each step that changes the installed plug-ins tells the window,
+    // which reads them again; no restart.
+
+    /// The store's state over the data folder `data`, as its start leaves it (no network, nothing fetched).
+    fn store_over(data: &Path) {
+        let live = Live {
+            releases: None,
+            user_agent: "FinalTools/0.0.0".into(),
+            key: None,
+            plugins_dir: ft_plugin_store::install::folder(data),
+            record_file: data.join(record::FILE),
+            record: Record::default(),
+            record_known: true,
+            record_unsaved: false,
+            found: Vec::new(),
+            disabled: Some(Vec::new()),
+            index: None,
+            index_failed: None,
+            job: None,
+            line: String::new(),
+            hwnd: 0,
+            mailbox: Arc::new(Mutex::new(Vec::new())),
+            worker: None,
+            job_stop: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        LIVE.with(|l| *l.borrow_mut() = Some(live));
+        rescan();
+    }
+
+    /// A verified package of plug-in `id` at `version`, named `name`, whose module spins in `ft_handle`.
+    fn spinning_package(id: &str, version: &str, name: &str) -> Package {
+        let text = format!(r#"{{"api":1,"id":"{id}","name":"{name}","version":"{version}","author":"t","keywords":["{id}"],"entry":"spin.wasm"}}"#);
+        let bytes = ft_plugin_store::zip::write(&[("plugin.json", text.as_bytes()), ("spin.wasm", &wasm::spinning())], true);
+        package::read(&bytes).unwrap()
+    }
+
+    /// How often the store told the input window on this thread.
+    fn told() -> usize {
+        INSTALLED_CHANGED.with(|c| c.get())
+    }
+
+    /// The window's part once the store told it (it must have, since `before`): the plug-ins read again, as the
+    /// window does on `plugins_changed`; the outcome of taking the new list.
+    fn window_follows(p: &mut Plugins, before: usize) -> Outcome {
+        assert!(told() > before, "the store told the input window");
+        assert!(p.rescan());
+        rescanned(p)
+    }
+
+    /// The names on the input window's plug-in rows for `text`.
+    fn row_names(p: &Plugins, text: &str) -> Vec<String> {
+        p.lines(text, MAX_ROWS).into_iter().filter_map(|l| if let SceneLine::Row { name, .. } = l { Some(name.text) } else { None }).collect()
+    }
+
+    /// The plug-ins as the app reads them (the list of the ones switched off kept between reads), with a small fuel
+    /// slice so a spinning plug-in is stopped at once.
+    fn app_scan(data: &Path) -> Scan {
+        let (data, off) = (data.to_path_buf(), Arc::new(Disabled::default()));
+        Arc::new(move || Box::new(Installed::scan_with(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() }, &off)) as Box<dyn Runtime>)
+    }
+
+    /// #60 wiring: a plug-in the store installed shows in the input window's rows, with no restart.
+    #[test]
+    fn a_plugin_the_store_installs_gets_its_row_without_a_restart() {
+        let data = temp_dir("store-install");
+        store_over(&data);
+        let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
+        assert_eq!(row_names(&p, "echo"), Vec::<String>::new());
+        let before = told();
+        install_package(&spinning_package("echo", "0.1.0", "Echo"), "Echo");
+        assert!(data.join("plugins").join("echo").join("plugin.json").exists());
+        let out = window_follows(&mut p, before);
+        assert!(out.rows_changed && !out.closed);
+        assert_eq!(row_names(&p, "ech"), ["Echo"]);
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// #60 wiring: 停用 on the 已安装 page takes the row away and, the plug-in's panel being open, closes it with the
+    /// plug-in (spinning in the host) stopped at once; 启用 brings the row back; 移除 while its panel is open does the
+    /// same as 停用, and the row stays gone.
+    #[test]
+    fn a_plugin_the_store_switches_off_or_removes_loses_its_row_and_its_open_panel() {
+        let data = temp_dir("store-off");
+        store_over(&data);
+        install_package(&spinning_package("spin", "0.1.0", "Spin"), "Spin");
+        let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
+        assert_eq!(row_names(&p, "spin"), ["Spin"]);
+
+        assert!(p.open_row(0, "spin"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(p.alive.load(Ordering::Acquire), 1, "spinning");
+        let before = told();
+        act(PluginsAct::Enable("spin".into(), false));
+        let out = window_follows(&mut p, before);
+        assert!(out.closed && out.rows_changed, "{out:?}");
+        assert!(!p.is_open());
+        assert!(threads_end(&p, Duration::from_secs(10)) < Duration::from_secs(5), "stopped at once");
+        assert_eq!(row_names(&p, "spin"), Vec::<String>::new(), "switched off");
+
+        let before = told();
+        act(PluginsAct::Enable("spin".into(), true));
+        window_follows(&mut p, before);
+        assert_eq!(row_names(&p, "spin"), ["Spin"], "switched on again");
+
+        assert!(p.open_row(0, "spin"));
+        std::thread::sleep(Duration::from_millis(300));
+        let before = told();
+        act(PluginsAct::Remove("spin".into()));
+        let out = window_follows(&mut p, before);
+        assert!(out.closed && out.rows_changed, "{out:?}");
+        assert!(threads_end(&p, Duration::from_secs(10)) < Duration::from_secs(5), "stopped at once");
+        assert_eq!(row_names(&p, "spin"), Vec::<String>::new(), "removed");
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// #60 wiring: 更新 of the plug-in whose panel is open stops it and closes the panel (the old module does not run
+    /// on); the row is the new version's, and the next open starts the new one.
+    #[test]
+    fn a_plugin_the_store_updates_stops_its_open_panel_and_its_row_is_the_new_version() {
+        let data = temp_dir("store-update");
+        store_over(&data);
+        install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
+        let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
+        assert!(p.open_row(0, "spin"));
+        std::thread::sleep(Duration::from_millis(300));
+        let before = told();
+        install_package(&spinning_package("spin", "0.2.0", "Spin 2"), "Spin 2");
+        let out = window_follows(&mut p, before);
+        assert!(out.closed && out.rows_changed, "{out:?}");
+        assert!(threads_end(&p, Duration::from_secs(10)) < Duration::from_secs(5), "the old one stopped at once");
+        assert_eq!(row_names(&p, "spin"), ["Spin 2"]);
+        assert_eq!(p.runtime.plugins().iter().find(|q| q.id == "spin").map(|q| q.version.to_string()), Some("0.2.0".to_string()));
+        assert!(p.open_row(0, "spin"), "the new version opens");
+        assert_eq!(p.open_plugin().map(|q| q.name.clone()), Some("Spin 2".to_string()));
+        p.close();
+        threads_end(&p, Duration::from_secs(10));
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// #60 wiring: a folder the 已安装 page shows as one that does not load (`BrokenNow`: here its module is missing)
+    /// has no row; the others do.
+    #[test]
+    fn a_folder_the_store_shows_as_broken_has_no_row() {
+        let data = temp_dir("store-broken");
+        store_over(&data);
+        install_package(&spinning_package("fine", "0.1.0", "Fine"), "Fine");
+        let broken = data.join("plugins").join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("plugin.json"), r#"{"api":1,"id":"broken","name":"Broken","version":"0.1.0","author":"t","keywords":["broken"],"entry":"gone.wasm"}"#).unwrap();
+        rescan();
+        let shown_broken: Vec<String> = with_live(|l| installed_now(l).1.into_iter().map(|b| b.id).collect()).unwrap();
+        assert_eq!(shown_broken, ["broken"], "the page shows it as one that does not load");
+        let p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
+        assert_eq!(row_names(&p, "broken"), Vec::<String>::new());
+        assert_eq!(row_names(&p, "fine"), ["Fine"]);
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// #60 wiring: keywords saved on the 已安装 page are the row's keywords; the plug-in's open panel stays through
+    /// the change (it is the same plug-in); 恢复默认关键字 brings the manifest's back.
+    #[test]
+    fn keywords_saved_on_the_installed_page_are_the_rows_keywords() {
+        let data = temp_dir("store-keywords");
+        store_over(&data);
+        install_package(&spinning_package("kw", "0.1.0", "Kw"), "Kw");
+        let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
+        assert!(p.open_row(0, "kw"));
+        let before = told();
+        act(PluginsAct::Keywords("kw".into(), Some(vec!["zz".into(), "图".into()])));
+        let out = window_follows(&mut p, before);
+        assert!(out.rows_changed && !out.closed, "the same plug-in: its panel stays");
+        assert_eq!(p.open_plugin().map(|q| q.id.as_str()), Some("kw"));
+        p.close();
+        threads_end(&p, Duration::from_secs(10));
+        assert_eq!(row_names(&p, "zz"), ["Kw"]);
+        assert_eq!(row_names(&p, "图"), ["Kw"]);
+        assert_eq!(row_names(&p, "kw"), Vec::<String>::new(), "the manifest's keyword no longer");
+
+        let before = told();
+        act(PluginsAct::Keywords("kw".into(), None));
+        window_follows(&mut p, before);
+        assert_eq!(row_names(&p, "kw"), ["Kw"]);
+        assert_eq!(row_names(&p, "zz"), Vec::<String>::new());
+        LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -4753,6 +4979,7 @@ fn set_enabled(fs: &dyn Fs, id: &str, on: bool) {
         None => {}
     }
     rescan_with(fs);
+    installed_changed();
 }
 
 /// What the threads brought back, applied; [`WM_PLUGINS`]'s body, and part of every mailbox drain.
@@ -4843,6 +5070,23 @@ fn install_package(package: &Package, name: &str) {
         }
     }
     rescan();
+    installed_changed();
+}
+
+/// A step of the store's changed the installed plug-ins (installed, updated, removed, switched off or on, keywords
+/// saved): the input window reads them again ([`super::plugins_changed`]), so its rows and an open panel follow with
+/// no restart. The unit tests count the calls instead (the flag it sets is the whole process's).
+fn installed_changed() {
+    #[cfg(not(test))]
+    super::plugins_changed();
+    #[cfg(test)]
+    INSTALLED_CHANGED.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The unit tests' count of [`installed_changed`] on this thread.
+    static INSTALLED_CHANGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The pages follow the state, and a test build writes it.
@@ -5003,6 +5247,7 @@ fn remove(id: &str) {
         }
     }
     rescan();
+    installed_changed();
 }
 
 /// The 插件 pages were left (another page, or the window closed): an index fetch under way sends no further request
@@ -5137,6 +5382,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
                     with_live(|l| l.line.clear());
                     log(&format!("plugins: keywords of {id} changed"));
                     save_record();
+                    installed_changed();
                 }
                 Err(line) => {
                     with_live(|l| l.line = line);

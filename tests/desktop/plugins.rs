@@ -19,6 +19,7 @@ use ft_launcher_win::windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
+use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
 
 use crate::desktop::update::{click, close_settings, open_page, query, says, show_page, Answer, Server};
@@ -391,4 +392,183 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(disabled.is_dir(), "nothing written over it");
     close_settings(&l);
     l.quit();
+}
+
+// ------------------------------------------------------------------------------------------------ #61 on the store
+
+/// The input window's plug-in lines from the state file: the plug-in rows shown, the open panel's plug-in.
+#[derive(Debug, Default, PartialEq)]
+struct PanelLines {
+    rows: usize,
+    panel: Option<String>,
+}
+
+fn panel_lines(setup: &Setup) -> Option<PanelLines> {
+    let text = std::fs::read_to_string(setup.state_file()).ok()?;
+    let mut out = PanelLines::default();
+    let mut seen = false;
+    for l in text.lines() {
+        if let Some(rest) = l.strip_prefix("plugin_rows\t") {
+            out.rows = rest.split('\t').next()?.parse().ok()?;
+            seen = true;
+        } else if let Some(rest) = l.strip_prefix("plugin_panel\t") {
+            out.panel = Some(rest.to_string());
+        }
+    }
+    seen.then_some(out)
+}
+
+fn wait_panel(setup: &Setup, what: &str, pred: impl Fn(&PanelLines) -> bool) -> PanelLines {
+    let mut last = None;
+    let ok = wait_until(WAIT, || {
+        last = panel_lines(setup);
+        last.as_ref().is_some_and(&pred)
+    });
+    assert!(ok, "{what}: not reached; last {last:?}\n{}", desk_report());
+    last.unwrap()
+}
+
+/// The input window summoned with `text` typed into an empty box.
+fn typed(l: &Launcher, text: &str) {
+    l.summon();
+    send_keys(&[key_input(VK_CONTROL, false), key_input(VK_A, false), key_input(VK_A, true), key_input(VK_CONTROL, true)]);
+    press(VK_BACK);
+    l.wait("the box empty", |s| s.text.is_empty());
+    l.search(text);
+}
+
+/// The input window hidden (Esc until it is).
+fn hidden(l: &Launcher) {
+    for _ in 0..4 {
+        if !l.shown() {
+            return;
+        }
+        press(VK_ESCAPE);
+        wait_until(std::time::Duration::from_millis(800), || !l.shown());
+    }
+    assert!(!l.shown(), "the input window hidden\n{}", desk_report());
+}
+
+/// As [`capture`], of the input window.
+fn capture_input(l: &Launcher, name: &str) {
+    let Ok(folder) = std::env::var("FT_WALK_CAPTURES") else { return };
+    let Some(h) = l.input_window() else { return };
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let Some((w, h_px, bgra)) = grab(h) else { return };
+    let n = std::fs::read_dir(&folder).map(|d| d.count()).unwrap_or(0) + 1;
+    let _ = std::fs::create_dir_all(&folder);
+    let _ = std::fs::write(std::path::Path::new(&folder).join(format!("{n:02}-{name}.png")), png(w, h_px, &bgra));
+}
+
+/// #61 on #60: what the store does to the installed plug-ins shows in the input window at once, with no restart.
+/// 安装 brings the shell plug-in's row for `shell`; 停用 takes it away and 启用 brings it back; 移除 takes it away.
+/// With `FT_WALK_PLUGIN` naming a folder that holds a working plug-in (its `plugin.json` and module; the walk uses
+/// TinyImg, built from the plug-ins repository), that plug-in is placed under `plugins/` before the start, its panel
+/// opened from the input window, and 停用 on the 已安装 page while the panel is open closes the panel; without it
+/// that part is left out (said on stderr).
+#[test]
+fn p02_the_input_window_follows_the_store_without_a_restart() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let pair = KeyPair::generate().unwrap();
+    let package = package();
+    let server = Server::start(vec![]);
+    let (index_text, sig_text) = signed_index(&pair, &server.releases(), &package);
+    server.set(vec![(INDEX_PATH, Answer::ok(index_text)), (SIG_PATH, Answer::ok(sig_text)), (PACKAGE_PATH, Answer::ok(package))]);
+    let setup = Setup::new("plugins-p02");
+    std::fs::write(setup.data.join(STORE_TEST_FILE), format!("url\t{}\nkey\t{}\n", server.releases(), hex::encode(&pair.public().unwrap()))).unwrap();
+    let working = std::env::var("FT_WALK_PLUGIN").ok().map(std::path::PathBuf::from);
+    let working_id = working.as_ref().map(|from| {
+        let text = std::fs::read_to_string(from.join(manifest::FILE)).expect("the working plug-in's manifest");
+        let m = manifest::decode(&text).expect("a manifest that passes");
+        let to = install::folder(&setup.data).join(&m.id);
+        std::fs::create_dir_all(&to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+        (m.id.clone(), m.keywords[0].clone(), m.name.clone())
+    });
+    let l = setup.start_test_build();
+    wait_store(&l, &setup, "the store's state at start", |s| s.switch == "on");
+
+    // Not installed: no row for `shell`.
+    typed(&l, "shell");
+    let p = wait_panel(&setup, "no row yet", |p| p.rows == 0);
+    assert_eq!(p.panel, None);
+    capture_input(&l, "shell-not-installed");
+    hidden(&l);
+
+    // 安装 on 商店.
+    open_page(&l, &setup, text::STORE);
+    wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:1" && s.job == "idle");
+    choose(&l, ids::STORE_LIST, 0);
+    query(&l, &setup, "the details", |m| says(m, text::SANDBOX));
+    click(&l, ids::INSTALL);
+    wait_store(&l, &setup, "installed", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "on"));
+    capture(&l, "shell-installed");
+    // The input window, no restart: the row.
+    typed(&l, "shell");
+    wait_panel(&setup, "the installed plug-in's row", |p| p.rows == 1);
+    capture_input(&l, "shell-row-after-install");
+    hidden(&l);
+
+    // 停用 on 已安装: the row goes; 启用: it comes back.
+    show_page(&l, &setup, text::INSTALLED);
+    let shell_row = store_lines(&setup).unwrap().plugins.iter().position(|p| p[0] == "shell").unwrap();
+    choose(&l, ids::INSTALLED_LIST, shell_row);
+    query(&l, &setup, "the shell plug-in's details", |m| headed(m, "空壳插件"));
+    click(&l, ids::ENABLE);
+    wait_store(&l, &setup, "disabled", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "off"));
+    capture(&l, "shell-disabled");
+    typed(&l, "shell");
+    wait_panel(&setup, "no row once disabled", |p| p.rows == 0);
+    capture_input(&l, "shell-no-row-after-disable");
+    hidden(&l);
+    show_page(&l, &setup, text::INSTALLED);
+    choose(&l, ids::INSTALLED_LIST, shell_row);
+    query(&l, &setup, "the shell plug-in's details again", |m| headed(m, "空壳插件"));
+    click(&l, ids::ENABLE);
+    wait_store(&l, &setup, "enabled again", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "on"));
+    typed(&l, "shell");
+    wait_panel(&setup, "the row back once enabled", |p| p.rows == 1);
+    hidden(&l);
+
+    // 移除: the row goes.
+    show_page(&l, &setup, text::INSTALLED);
+    choose(&l, ids::INSTALLED_LIST, shell_row);
+    query(&l, &setup, "the shell plug-in's details for 移除", |m| headed(m, "空壳插件"));
+    click(&l, ids::REMOVE);
+    query(&l, &setup, "the confirm", |m| says(m, text::confirm_remove("空壳插件")));
+    click(&l, ids::CONFIRM_REMOVE);
+    wait_store(&l, &setup, "removed", |s| !s.plugins.iter().any(|p| p[0] == "shell"));
+    typed(&l, "shell");
+    wait_panel(&setup, "no row once removed", |p| p.rows == 0);
+    capture_input(&l, "shell-no-row-after-remove");
+    hidden(&l);
+
+    // 停用 while the working plug-in's panel is open: the panel closes.
+    match working_id {
+        None => eprintln!("p02: FT_WALK_PLUGIN not set; the open panel's part left out"),
+        Some((id, keyword, name)) => {
+            show_page(&l, &setup, text::INSTALLED);
+            let row = store_lines(&setup).unwrap().plugins.iter().position(|p| p[0] == id).expect("the working plug-in listed");
+            choose(&l, ids::INSTALLED_LIST, row);
+            query(&l, &setup, "the working plug-in's details", |m| headed(m, &name));
+            typed(&l, &keyword);
+            wait_panel(&setup, "its row", |p| p.rows >= 1);
+            press(VK_RETURN);
+            wait_panel(&setup, "its panel open", |p| p.panel.as_deref() == Some(id.as_str()));
+            capture_input(&l, "panel-open");
+            // The centre stays where it is, behind; the click goes to it by its test command.
+            click(&l, ids::ENABLE);
+            wait_store(&l, &setup, "the working plug-in disabled", |s| s.plugins.iter().any(|p| p[0] == id && p[2] == "off"));
+            let p = wait_panel(&setup, "its panel closed", |p| p.panel.is_none());
+            assert_eq!(p.rows, 0);
+            capture_input(&l, "panel-closed-after-disable");
+            assert!(wait_until(WAIT, || std::fs::read_to_string(install::folder(&setup.data).join(install::DISABLED)).is_ok_and(|t| t.lines().any(|l| l == id))));
+        }
+    }
+    hidden(&l);
+    close_settings(&l);
+    l.quit_clean();
 }
