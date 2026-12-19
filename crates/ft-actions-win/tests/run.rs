@@ -276,7 +276,7 @@ fn open_url_and_web_search_hand_over_their_address() {
         fake.calls(),
         [
             Call::Address("https://github.com/rust-lang".into()),
-            Call::Address("https://www.bing.com/search?q=a%26b%20%231%20%E4%B8%AD%E6%96%87".into()),
+            Call::Address("https://www.google.com/search?q=a%26b%20%231%20%E4%B8%AD%E6%96%87".into()),
         ]
     );
 }
