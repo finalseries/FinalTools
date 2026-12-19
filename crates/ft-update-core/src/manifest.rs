@@ -50,7 +50,7 @@ pub fn release_page(releases: &str, version: Option<&Version>) -> String {
     }
 }
 
-/// The file as written: the release script writes it, the tests write it too.
+/// The v1 installer fields. Older readers ignore the optional scheduling fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub v: u32,
@@ -80,11 +80,33 @@ pub struct Release {
     pub signature: [u8; 64],
     /// The signed line, to hash and check against `signature`.
     pub signed: Vec<u8>,
+    /// Signed separately so older clients can still verify the v1 bytes.
+    pub minimum: Option<Box<Minimum>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Minimum {
+    pub version: Version,
+    pub signature: [u8; 64],
+}
+
+#[derive(Deserialize)]
+struct WireManifest {
+    #[serde(flatten)]
+    installer: Manifest,
+    minimum_version: Option<String>,
+    minimum_sig: Option<String>,
 }
 
 impl Release {
-    /// The manifest this release decodes from again, for `update.json` (a downloaded installer waiting to be
-    /// installed); `decode(&encode(&r.to_manifest()))` gives `r` back.
+    /// Bind the minimum to the exact same installer and version as the v1 signature.
+    pub fn minimum_line(&self, minimum: Version) -> Vec<u8> {
+        let mut line = self.signed.clone();
+        line.extend_from_slice(format!("minimum_version={minimum}\n").as_bytes());
+        line
+    }
+
+    /// The v1 installer metadata for `update.json`.
     pub fn to_manifest(&self) -> Manifest {
         Manifest { v: FORMAT, version: self.version.to_string(), file: self.file.clone(), size: self.size, sha256: hex::encode(&self.sha256), sig: base64::encode(&self.signature) }
     }
@@ -107,7 +129,7 @@ pub enum Refusal {
 
 /// The shape check: every field as it must be. The signature itself is checked by the caller with the platform.
 pub fn decode(text: &str) -> Result<Release, Refusal> {
-    let m: Manifest = serde_json::from_str(text).map_err(|_| Refusal::Json)?;
+    let WireManifest { installer: m, minimum_version, minimum_sig } = serde_json::from_str(text).map_err(|_| Refusal::Json)?;
     if m.v != FORMAT {
         return Err(Refusal::Format(m.v));
     }
@@ -120,7 +142,16 @@ pub fn decode(text: &str) -> Result<Release, Refusal> {
     }
     let sha256: [u8; 32] = hex::decode(&m.sha256).and_then(|b| b.try_into().ok()).ok_or(Refusal::Hash)?;
     let signature: [u8; 64] = base64::decode(&m.sig).and_then(|b| b.try_into().ok()).ok_or(Refusal::Signature)?;
-    Ok(Release { version, file: m.file.clone(), size: m.size, sha256, signature, signed: signing_line(&m.version, &m.file, m.size, &m.sha256) })
+    let minimum = match (minimum_version, minimum_sig) {
+        (None, None) => None,
+        (Some(value), Some(sig)) => {
+            let version = Version::parse(&value).filter(|v| *v <= version).ok_or(Refusal::Version)?;
+            let signature = base64::decode(&sig).and_then(|b| b.try_into().ok()).ok_or(Refusal::Signature)?;
+            Some(Box::new(Minimum { version, signature }))
+        }
+        _ => return Err(Refusal::Signature),
+    };
+    Ok(Release { version, file: m.file.clone(), size: m.size, sha256, signature, signed: signing_line(&m.version, &m.file, m.size, &m.sha256), minimum })
 }
 
 #[cfg(test)]
@@ -136,6 +167,25 @@ mod tests {
             sha256: "4567053c6deaee80f8cccbaa8ba256a5930051654f80afa84c5c375138ecea20".into(),
             sig: base64::encode(&[7u8; 64]),
         }
+    }
+
+    #[test]
+    fn minimum_is_optional_paired_and_ignored_by_v1() {
+        let old = sample();
+        let mut value = serde_json::to_value(&old).unwrap();
+        value["minimum_version"] = "0.1.0".into();
+        assert_eq!(decode(&value.to_string()), Err(Refusal::Signature));
+        value["minimum_sig"] = old.sig.clone().into();
+        assert_eq!(serde_json::from_value::<Manifest>(value.clone()).unwrap(), old);
+        let r = decode(&value.to_string()).unwrap();
+        assert_eq!(r.signed, decode(&encode(&old)).unwrap().signed);
+        assert_eq!(r.minimum.unwrap().version, Version::parse("0.1.0").unwrap());
+        for bad in ["0.2.0", "foo", "0.01.0"] {
+            value["minimum_version"] = bad.into();
+            assert_eq!(decode(&value.to_string()), Err(Refusal::Version));
+        }
+        value.as_object_mut().unwrap().remove("minimum_version");
+        assert_eq!(decode(&value.to_string()), Err(Refusal::Signature));
     }
 
     #[test]

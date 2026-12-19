@@ -1591,6 +1591,12 @@ impl Plugins {
         self.open.is_some()
     }
 
+    /// Closing a panel may leave its thread or I/O running beyond the last visible frame.
+    pub(super) fn busy(&self) -> bool {
+        self.is_open() || self.pending != 0 || self.alive.load(Ordering::Acquire) != 0
+            || LIVE.with(|live| live.try_borrow().map_or(true, |state| state.as_ref().is_some_and(|s| s.job.is_some())))
+    }
+
     /// The open plug-in's manifest.
     pub fn open_plugin(&self) -> Option<&Plugin> {
         self.open.as_ref().and_then(|o| self.runtime.plugins().get(o.index))

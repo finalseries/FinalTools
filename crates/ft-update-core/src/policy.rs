@@ -5,7 +5,7 @@
 //! The behaviour (the owner's decisions 5, 15 and 20 of 2026-12-18): with 自动检查更新 on, a check at start-up and
 //! then every [`CHECK_EVERY_SECS`]; a newer verified release is downloaded and verified in the background by an
 //! installed copy; 关于 and a notice offer 重新启动以更新, which installs at once (the installer closes FinalTools and
-//! starts the new version); otherwise the update is installed as FinalTools exits, when 退出时自动安装更新 is on, or
+//! starts the new version); automatic installation runs when idle (decision 21), at exit, or
 //! at the next start when the session ended instead. A copy that is not installed is told and offered the page.
 //!
 //! The rules (the review of PR B):
@@ -24,14 +24,16 @@
 //!    times per version and run, then the version is held back until 检查更新; a start begins by installing a waiting
 //!    file at most [`MAX_START_INSTALLS`] times; a manifest naming a version no newer than the running one is "up to
 //!    date"; one that did not verify is remembered and not downloaded again on its own.
-//! 5. No install while FinalTools runs unless the person pressed the button. [`Step::Install`] answers 重新启动以更新
-//!    alone; [`Step::InstallAtExit`] comes from [`Updater::at_exit`] alone, and the app asks for it only on the
+//! 5. [`Step::Install`] answers 重新启动以更新 or an eligible idle poll.
+//!    [`Step::InstallAtExit`] comes from [`Updater::at_exit`] alone, and the app asks for it only on the
 //!    person's 退出, never while the Windows session is ending.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ft_common::pathkey::PathKey;
 
+use crate::idle::{Activity, Schedule};
 use crate::manifest::{self, Manifest, Release};
 use crate::record::{LastResult, Record, Switches};
 use crate::text;
@@ -133,7 +135,7 @@ pub enum Phase {
     Found(Release),
     /// `manual`: the person pressed the button on a found release, so the file is installed as soon as it is here.
     Downloading { release: Release, manual: bool },
-    /// The installer is in `file`, its hash checked: it waits for the button or the exit.
+    /// The installer is in `file`, its hash checked: it waits for the button, idle or exit.
     Ready { release: Release, file: PathBuf },
     /// The installer was started at `since`; it closes FinalTools.
     Installing { release: Release, file: PathBuf, since: u64 },
@@ -199,6 +201,7 @@ pub struct Updater {
     record: Record,
     place: Place,
     phase: Phase,
+    idle: Option<Schedule>,
     trouble: Option<Trouble>,
     /// No download of the found release before this time (a cut download).
     retry_download_at: Option<u64>,
@@ -229,9 +232,10 @@ impl Updater {
         }
         if !record.pending.as_ref().is_some_and(|m| newer(&m.version)) {
             record.pending = None;
+            record.pending_minimum = None;
             record.pending_starts = 0;
         }
-        Updater { current, record, place, phase: Phase::Idle, trouble: None, retry_download_at: None, tries: None, unsaved: false, timing }
+        Updater { current, record, place, phase: Phase::Idle, idle: None, trouble: None, retry_download_at: None, tries: None, unsaved: false, timing }
     }
 
     pub fn timing(&self) -> Timing {
@@ -264,7 +268,7 @@ impl Updater {
     /// version, not begun too often (rule 4). The app checks the file against it, then calls
     /// [`Updater::pending_start_begun`] and starts the installer, which starts the new version.
     pub fn pending_to_install(&self) -> Option<&Manifest> {
-        if self.place != Place::Installed || self.record.pending_starts >= MAX_START_INSTALLS {
+        if self.place != Place::Installed || !self.record.switches.install_on_exit || self.record.pending_starts >= MAX_START_INSTALLS {
             return None;
         }
         self.record.pending.as_ref()
@@ -288,6 +292,7 @@ impl Updater {
             }
             _ => {
                 self.record.pending = None;
+                self.record.pending_minimum = None;
                 self.record.pending_starts = 0;
                 vec![Step::Save, Step::Refresh]
             }
@@ -440,8 +445,33 @@ impl Updater {
         }
     }
 
-    /// The person's 退出 (never a session ending): the downloaded file is installed as FinalTools exits when
-    /// 退出时自动安装更新 is on. Nothing comes back; the process ends.
+    /// Keep the same deadline across rechecks and switch edits. A failed installer waits for
+    /// explicit intervention or exit instead of restarting every five seconds.
+    pub fn idle_wait(&mut self, elapsed: Duration, draw: impl FnMut() -> Option<u32>) -> Option<Duration> {
+        let Phase::Ready { release, .. } = &self.phase else { return None };
+        if self.place != Place::Installed || self.trouble == Some(Trouble::Install) {
+            return None;
+        }
+        if self.idle.is_none() {
+            let urgent = self.record.pending_minimum.as_deref().and_then(Version::parse)
+                .is_some_and(|minimum| self.current < minimum && minimum <= release.version);
+            self.idle = Schedule::start(elapsed, urgent, draw);
+        }
+        self.record.switches.install_on_exit.then_some(self.idle?.wait(elapsed))
+    }
+
+    /// A stale timer must never install a different release, start a download or override a switch.
+    pub fn idle_tick(&mut self, now: u64, elapsed: Duration, sample: impl FnOnce() -> Activity) -> Vec<Step> {
+        if self.place == Place::Installed && self.record.switches.install_on_exit
+            && matches!(self.phase, Phase::Ready { .. }) && self.trouble != Some(Trouble::Install)
+            && self.idle.as_mut().is_some_and(|s| s.poll(elapsed, sample))
+        {
+            return self.install_asked(now);
+        }
+        Vec::new()
+    }
+
+    /// The person's 退出 (never a session ending) with automatic installation enabled.
     pub fn at_exit(&self) -> Vec<Step> {
         match &self.phase {
             Phase::Ready { release, file } if self.record.switches.install_on_exit && self.place == Place::Installed => vec![Step::InstallAtExit(release.clone(), file.clone())],
@@ -464,6 +494,15 @@ impl Updater {
             }
             CheckOutcome::Found(r) => {
                 self.record.last_result = Some(LastResult::Found { version: r.version.to_string() });
+                // A signed minimum can also arrive on a recheck of the very same installer.
+                if let Some((held, _)) = back.as_mut().filter(|(held, _)| held.signed == r.signed) {
+                    held.minimum.clone_from(&r.minimum);
+                    let minimum = r.minimum.as_ref().map(|m| m.version.to_string());
+                    if minimum != self.record.pending_minimum {
+                        self.record.pending_minimum = minimum;
+                        self.idle = None;
+                    }
+                }
                 if back.as_ref().is_none_or(|(held, _)| r.version > held.version) {
                     // A verified newer release (newer than a file that waits, too): an older failure no longer
                     // matters.
@@ -502,8 +541,10 @@ impl Updater {
         let Phase::Downloading { release, manual } = self.phase.clone() else { return Vec::new() };
         match result {
             Ok(file) => {
+                self.idle = None;
                 self.trouble = None;
                 self.record.pending = Some(release.to_manifest());
+                self.record.pending_minimum = release.minimum.as_ref().map(|m| m.version.to_string());
                 self.record.pending_starts = 0;
                 if manual {
                     self.phase = Phase::Installing { release: release.clone(), file: file.clone(), since: now };
@@ -906,15 +947,72 @@ mod tests {
     }
 
     #[test]
-    fn rule_5_no_install_while_running_unless_the_button() {
+    fn idle_requires_ready_and_the_saved_switch_and_reuses_the_button() {
+        let mut u = ready_waiting();
+        let t = Duration::from_secs;
+        assert_eq!(u.idle_wait(t(1), || Some(10)), Some(t(10)));
+        u.check_asked();
+        assert!(u.idle_tick(T0, t(11), || panic!()).is_empty());
+        u.checked(T0, CheckOutcome::Unreachable);
+        u.set_switches(on(false, false));
+        assert_eq!(u.idle_wait(t(11), || panic!()), None);
+        assert!(u.idle_tick(T0, t(11), || panic!()).is_empty());
+        assert!(u.at_exit().is_empty());
+        assert!(Updater::new(u.current, u.record.clone(), Place::Installed).pending_to_install().is_none());
+        u.set_switches(on(false, true));
+        assert_eq!(u.idle_wait(t(11), || panic!()), Some(t(0)));
+        let idle = || Activity { input: Some((300_000, 0)), ..Activity::default() };
+        assert_eq!(u.idle_tick(T0, t(11), idle), vec![Step::Install(release("0.1.1"), file()), Step::Refresh]);
+        assert!(u.idle_tick(T0, t(20), idle).is_empty());
+        u.install_started(T0, false);
+        assert_eq!(u.idle_wait(t(21), || panic!()), None);
+        assert!(u.idle_tick(T0, t(22), idle).is_empty());
+    }
+
+    #[test]
+    fn recheck_applies_a_new_minimum_only_to_the_same_installer() {
+        let mut u = ready_waiting();
+        let t = Duration::from_secs;
+        assert_eq!(u.idle_wait(t(0), || Some(600)), Some(t(600)));
+        let mut r = release("0.1.1");
+        r.minimum = Some(Box::new(manifest::Minimum { version: r.version, signature: [0; 64] }));
+        let mut different = r.clone();
+        different.signed.push(0);
+        u.check_asked();
+        u.checked(T0, CheckOutcome::Found(different));
+        assert_eq!(u.idle_wait(t(1), || panic!()), Some(t(599)));
+        u.check_asked();
+        u.checked(T0, CheckOutcome::Found(r));
+        assert_eq!(u.idle_wait(t(2), || panic!()), Some(t(0)));
+    }
+
+    #[test]
+    fn only_below_minimum_skips_delay_and_still_needs_idle() {
+        for (minimum, delay) in [("0.0.9", 42), ("0.1.0", 42), ("0.1.1", 0)] {
+            let mut u = fresh(Place::Installed);
+            let mut r = release("0.1.1");
+            r.minimum = Some(Box::new(manifest::Minimum { version: v(minimum), signature: [0; 64] }));
+            u.tick(T0, 0);
+            u.checked(T0, CheckOutcome::Found(r));
+            u.downloaded(T0, Ok(file()));
+            assert_eq!(u.idle_wait(Duration::ZERO, || Some(42)), Some(Duration::from_secs(delay)));
+            assert!(u.idle_tick(T0, Duration::ZERO, Activity::default).is_empty());
+            let mut resumed = Updater::new(u.current, u.record.clone(), Place::Installed);
+            resumed.resume(Some(file()));
+            assert_eq!(resumed.idle_wait(Duration::ZERO, || Some(42)), Some(Duration::from_secs(delay)));
+        }
+    }
+
+    #[test]
+    fn rule_5_without_an_idle_signal_only_the_button_or_exit_installs() {
         let mut u = ready_waiting();
         // Hours pass: the file waits; nothing starts on its own.
         assert!(run(&mut u, 60, SIX_HOURS - 60).is_empty());
         let s = u.status(T0 + 100);
-        assert_eq!(s.line, "0.1.1 已下载。点击「重新启动以更新」立即安装，或在退出 FinalTools 时自动安装。");
+        assert_eq!(s.line, "0.1.1 已下载。等待闲置或退出时自动安装。点击「重新启动以更新」立即安装。");
         assert!(s.can_check && s.can_install);
         assert_eq!(s.page, Some(Some(v("0.1.1"))));
-        // The exit installs it, told not to start the new version; with 退出时自动安装更新 off it does not.
+        // The exit installs it, told not to start the new version; with automatic installation off it does not.
         assert_eq!(u.at_exit(), vec![Step::InstallAtExit(release("0.1.1"), file())]);
         u.set_switches(on(true, false));
         assert_eq!(u.status(T0 + 100).line, "0.1.1 已下载。点击「重新启动以更新」安装。");

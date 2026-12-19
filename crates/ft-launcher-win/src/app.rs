@@ -5715,6 +5715,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             update::tick();
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == update::IDLE_TIMER => {
+            update::idle_tick();
+            Some(LRESULT(0))
+        }
         update::WM_UPDATE => {
             update::drain();
             Some(LRESULT(0))

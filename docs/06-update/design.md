@@ -6,8 +6,8 @@ manifest and the release script's signing step. The owner's decisions of 2026-12
 repository): specs/04's REQ-436 and SAFE-407 ("no update check") are overridden for the update module alone, which
 goes online only to `github.com/finalseries/FinalTools`; 自动检查更新 is on by default; decision 20 (which replaced
 decision 6): an installed copy downloads and verifies a found release in the background, 重新启动以更新 on 关于
-installs it at once, otherwise it is installed as FinalTools exits (退出时自动安装更新, on by default) or at the next
-start, never while FinalTools is in use; the startup entry is never re-pointed and no Run or RunOnce value is written
+installs it at once. Decision 21 (2026-12-19) adds idle installation to the same default-on switch as exit and
+next-start installation. The startup entry is never re-pointed and no Run or RunOnce value is written
 anywhere; the channel is a signed manifest; the signing key is ECDSA P-256 whose private half lives in the owner's
 1Password; the update's state lives in `update.json`, outside the preferences and the backup; the owner alone
 publishes. `specs/` is unchanged.
@@ -19,7 +19,7 @@ publishes. `specs/` is unchanged.
 | Versions, manifest, record, texts, the policy | `crates/ft-update-core` | Pure Rust, `#![forbid(unsafe_code)]`, no I/O but the file formats. `policy::Updater` is the one state machine: fed seconds and answered with `Step`s. |
 | The one request, SHA-256, the signature, the installer start | `crates/ft-update-win` | WinHTTP (`Win32_Networking_WinHttp`) and CNG (`Win32_Security_Cryptography`), the two features decision 13 approved (`Win32_Foundation` was dropped on 2026-12-18: nothing in the crate named it). The only code of FinalTools that reaches a network: the update's requests, and since 08-plugins a plug-in's (`http::plugin_request`, a function of its own; the update's are unchanged) to the `https` hosts its manifest lists. |
 | The clock, the threads, the steps, the exit, the start, the pages' hooks | `crates/ft-launcher-win/src/app/update.rs` | A timer a minute (`UPDATE_TIMER`) and one tick at start, `WM_UPDATE` from the worker threads, `update.json` in the data folder, `at_exit`, `session_ending`, `pending_at_start`. |
-| The switches | `crates/ft-launcher-win/src/centre/general.rs` (the 常规 page of the management centre, GPUI since 2026-12-18) | 自动检查更新, 退出时自动安装更新, a note on what a check does, a line for a refused click; through `UpdateHooks` of their own, so `GeneralNow` and the window's own tests are untouched. |
+| The switches | `crates/ft-launcher-win/src/centre/general.rs` (常规) | 自动检查更新 and 自动安装更新（闲置或退出时） retain their defaults and saved keys, including `install_on_exit`. |
 | The status and buttons | `crates/ft-launcher-win/src/centre/more.rs` (the 关于 page) | The 关于 line "本程序不联网…" is now `text::ABOUT_NOTE`; under it the status line, 检查更新, 重新启动以更新 and 打开下载页面, each shown as the policy's `Status` says. |
 | The version | `src/main.rs` → `Options.update.version` | The program's `CARGO_PKG_VERSION`. 关于 and the diagnostics used to read the library's own (`0.0.0`); they now read the handed-over one. |
 | The public key | `crates/ft-update-core/src/key.rs` | `PUBLIC_KEY` (64 bytes, X‖Y) and `PUBLIC_KEY_HEX`, the same key; a test checks they agree. |
@@ -32,7 +32,7 @@ publishes. `specs/` is unchanged.
 1. **No request without consent.** A step that reaches the network (a check, a download) is given only while
    自动检查更新 is on, or as the direct answer to 检查更新 or 重新启动以更新 in this run. With the switch off nothing
    follows on its own: no check, no download, no retry; a result that still comes back is recorded and shown. The
-   background download needs 自动检查更新 and an installed copy; the install at exit needs 退出时自动安装更新 as well.
+   background download needs 自动检查更新 and an installed copy. Automatic installs require 自动安装更新（闲置或退出时）.
    Tests: `rule_1_with_the_switch_off_no_step_reaches_the_network`,
    `rule_1_a_manual_check_with_the_switch_off_downloads_nothing_on_its_own`.
 2. **Never the real server outside a release.** A development build (03's gate, so every `cargo run`) and a test build
@@ -49,21 +49,23 @@ publishes. `specs/` is unchanged.
    newer stored result is shown as "上次检查发现新版本 …，点击「检查更新」确认" with the page, never with a button that
    is not there. Retries on their own are bounded: a cut download is tried again after an hour, at most 3 times per
    version and run, then the version is held back until 检查更新 (关于 says 多次下载更新失败); a start begins by
-   installing the waiting file at most 2 times, then the file waits for the button or the exit; an installer that
+   installing the waiting file at most 2 times, then the file returns to Ready. An installer that
    did not close FinalTools is said and not started again on its own. A manifest naming a version no newer than the
    running one is "up to date"; one that did not verify is remembered and not downloaded again on its own. Tests:
    `rule_4_after_an_upgrade_the_stored_result_is_dropped_at_start`,
    `rule_4_ready_allows_a_recheck_and_a_cached_result_offers_the_check_and_the_page`,
    `rule_4_automatic_retries_are_bounded`, `a_waiting_file_is_installed_at_the_next_start_or_resumed`.
-5. **No install while FinalTools runs unless the person pressed the button.** `Step::Install` answers
-   重新启动以更新 alone; `Step::InstallAtExit` comes from `Updater::at_exit` alone, which the close path calls on the
-   person's 退出 (the tray's 退出, `WM_CLOSE`), never while the Windows session is ending. Test:
-   `rule_5_no_install_while_running_unless_the_button`.
+5. **Install while idle or on request.** In Ready, `idle::Schedule` draws a uniform delay of 0–1800 seconds
+   using rejection sampling. The separate `IDLE_TIMER` checks at the deadline and every five seconds after.
+   A failed input query blocks installation. Elapsed input time uses wrapping subtraction of Windows ticks.
+   Installation needs five minutes without session input, no visible window, no pending action or plug-in work
+   and no screenshot helper control window. It uses the button's `Step::Install` and the verified file.
+   The user's 退出 uses `Step::InstallAtExit` instead. Neither runs while Windows ends the session.
 
 ## The flow
 
 1. Start, before any window (`pending_at_start`): when `update.json` names a waiting installer (`pending`), this is
-   an installed copy and fewer than 2 starts have begun with it, the file in `updates` is checked against the
+   an installed copy, automatic installation is on and fewer than 2 starts have begun with it, the file in `updates` is checked against the
    manifest's size and SHA-256; when whole, the start count is written, the installer is started with the silent
    command line (below) and this process ends; the installer starts the new version. Otherwise the start goes on.
 2. Start: `update.json` is read (a file that does not decode logs and takes the defaults; what is not newer than this
@@ -89,13 +91,13 @@ publishes. `specs/` is unchanged.
    manifest, then renamed. A wrong hash deletes the file and holds that version back; a cut download is tried again
    an hour later, three times at most (rule 4). A file already there with the right size and hash is taken as it is.
    A verified file is written to `update.json` as `pending` with its manifest, the person is told once
-   (新版本 … 已下载) and 关于 says 点击「重新启动以更新」立即安装，或在退出 FinalTools 时自动安装 (or 点击「重新启动以更新」安装 with
-   the exit switch off). At exit a transfer under way is stopped (a flag the thread reads before every chunk, two
+   (新版本 … 已下载) and 关于 says 等待闲置或退出时自动安装。点击「重新启动以更新」立即安装。 With automatic installation off,
+   only the button installs. At exit a transfer under way is stopped (a flag the thread reads before every chunk, two
    seconds' grace) and the partial file removed.
 7. The install. 重新启动以更新: the installer starts with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
    /LOG=<data>\updates\install.log`; it closes FinalTools itself (its `[Code]` posts `WM_CLOSE`) and starts the new
    version at its end (decision 15). An installer that has not closed the program within 3 minutes counts as failed,
-   关于 says so, and the file waits. 退出 (the tray) with 退出时自动安装更新 on: the same command line plus
+   关于 says so, and the file waits. 退出 (the tray) with automatic installation on uses the same command line plus
    `/NOSTART=1`, started as FinalTools exits, so the install happens behind the exit and the new version is not
    started. A success clears the text of an earlier failure.
 8. The session ending. On `WM_QUERYENDSESSION` FinalTools returns `TRUE` ("Applications should respect the user's
@@ -109,6 +111,13 @@ publishes. `specs/` is unchanged.
 9. Every change of the record is written to `update.json` whole (a temporary file renamed over it).
 
 ## The signature
+
+`scripts/release.ps1 -MinimumVersion X.Y.Z` optionally adds `minimum_version` and `minimum_sig`.
+The latter signs the original v1 bytes followed by `minimum_version=X.Y.Z\n`, using the same key.
+Existing clients ignore unknown JSON fields and still verify the unchanged v1 line with `sig`.
+New clients require both fields together and verify both signatures. Running below that minimum skips only
+the random delay. The idle checks and automatic installation switch still apply. The verified minimum
+is cached next to the pending installer in `update.json`, so a resumed file retains the exemption.
 
 ECDSA P-256 over SHA-256 of the signing line. The app imports the public key as a `BCRYPT_ECCPUBLIC_BLOB` (magic
 `BCRYPT_ECDSA_PUBLIC_P256_MAGIC`, `cbKey` 32, then X and Y, "unsigned integers encoded in big-endian format", the

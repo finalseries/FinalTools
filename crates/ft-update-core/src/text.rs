@@ -4,7 +4,7 @@ use crate::version::Version;
 
 /// The two switches of the 常规 page and the line under them.
 pub const AUTO_CHECK: &str = "自动检查更新";
-pub const INSTALL_ON_EXIT: &str = "退出时自动安装更新";
+pub const INSTALL_ON_EXIT: &str = "自动安装更新（闲置或退出时）";
 pub const SWITCHES_NOTE: &str = "检查更新时只连接 GitHub 获取版本信息，不上报任何使用情况；发现新版本会在后台下载并校验。关闭「自动检查更新」后不会发出任何网络请求。";
 
 /// The 关于 page: the line that replaces 本程序不联网, the buttons and the status.
@@ -24,7 +24,7 @@ pub const INSTALL_FAILED: &str = "更新安装失败，请查看日志或手动�
 pub const NOT_INSTALLED: &str = "此副本不是用安装程序安装的，不会自动安装更新。";
 pub const AUTO_SOON: &str = "将在后台自动下载。";
 pub const CLICK_TO_INSTALL: &str = "点击「重新启动以更新」下载并安装。";
-pub const RESTART_OR_EXIT: &str = "点击「重新启动以更新」立即安装，或在退出 FinalTools 时自动安装。";
+pub const RESTART_OR_EXIT: &str = "等待闲置或退出时自动安装。点击「重新启动以更新」立即安装。";
 pub const RESTART_ONLY: &str = "点击「重新启动以更新」安装。";
 /// A development build: nothing of the update reaches a network.
 pub const DEV_BUILD: &str = "开发版本不检查更新。正式版本见下载页面。";
@@ -54,7 +54,7 @@ pub fn downloading(v: &Version) -> String {
     format!("正在下载 {v}…")
 }
 
-/// A downloaded and verified installer: what the person can do, with 退出时自动安装更新 on or off.
+/// A downloaded and verified installer, with automatic installation on or off.
 pub fn ready(v: &Version, on_exit: bool) -> String {
     format!("{v} 已下载。{}", if on_exit { RESTART_OR_EXIT } else { RESTART_ONLY })
 }
