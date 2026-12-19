@@ -48,6 +48,8 @@ pub const ZONE_HEIGHT: f32 = 88.0;
 pub const ROW_HEIGHT: f32 = 44.0;
 /// A list shows at most this many rows at once and scrolls for the rest.
 pub const LIST_ROWS: usize = 6;
+/// The list's frame line, outside its rows, so the rows it shows are shown whole.
+pub const LIST_BORDER: f32 = 1.0;
 pub const PROGRESS_HEIGHT: f32 = 6.0;
 pub const PICTURE_HEIGHT: f32 = 160.0;
 pub const DIVIDER_HEIGHT: f32 = 1.0;
@@ -87,8 +89,9 @@ pub struct Notice {
 pub enum PanelEvent {
     /// A component's event as the protocol names it.
     Component(ui::Event),
-    /// Files dropped on drop zone `id`, the ones its `accept` takes (all of them when it names none), one when the
-    /// zone takes one file. The host gives each its id and size.
+    /// Files dropped on drop zone `id`, every path as the drop gave it: the window's thread looks at none of them.
+    /// The host leaves out folders and paths that are gone, then the ones the zone's `accept` does not take, then
+    /// keeps the first when the zone takes one file, off the window's thread, and gives each its id and size.
     Dropped { id: String, paths: Vec<PathBuf> },
 }
 
@@ -118,31 +121,24 @@ fn node_height(node: &Node) -> f32 {
         Kind::Button { .. } => BUTTON_HEIGHT,
         Kind::TextField { .. } => FIELD_HEIGHT,
         Kind::DropZone { .. } => ZONE_HEIGHT,
-        Kind::List { rows } => rows.len().clamp(1, LIST_ROWS) as f32 * ROW_HEIGHT,
+        Kind::List { rows } => rows.len().clamp(1, LIST_ROWS) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
         Kind::Progress { .. } => PROGRESS_HEIGHT,
         Kind::Picture { caption, .. } => PICTURE_HEIGHT + if caption.is_empty() { 0.0 } else { SMALL_LINE },
         Kind::Divider => DIVIDER_HEIGHT,
     }
 }
 
-/// The files of `paths` a zone with these accepted extensions takes, in order: folders left out first, then every
-/// path when `accept` is empty, else those whose extension (after the last dot, compared in lower case) is listed.
-/// One at most when `multiple` is off, so a folder dropped first does not take the one place.
-pub fn accepted(paths: &[PathBuf], accept: &[String], multiple: bool) -> Vec<PathBuf> {
-    let takes = |p: &Path| {
-        if accept.is_empty() {
-            return true;
-        }
-        match p.extension().and_then(|e| e.to_str()) {
-            Some(ext) => accept.iter().any(|a| a.eq_ignore_ascii_case(ext)),
-            None => false,
-        }
-    };
-    let mut out: Vec<PathBuf> = paths.iter().filter(|p| !p.is_dir() && takes(p)).cloned().collect();
-    if !multiple {
-        out.truncate(1);
+/// Whether a zone with these accepted extensions takes the file at `path`, by its name alone: every file when
+/// `accept` is empty, else one whose extension (after the last dot, compared without regard to letter case) is
+/// listed. It looks at nothing on disk: whether the path is a file is the host's to find out, off the window's thread.
+pub fn takes(accept: &[String], path: &Path) -> bool {
+    if accept.is_empty() {
+        return true;
     }
-    out
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => accept.iter().any(|a| a.eq_ignore_ascii_case(ext)),
+        None => false,
+    }
 }
 
 /// The ids the Tab key stops at, in the tree's order: enabled buttons, text fields and lists with rows.
@@ -254,6 +250,20 @@ impl Panel {
     #[cfg(test)]
     pub(crate) fn view_bounds(&self) -> Bounds<Pixels> {
         self.scroll.bounds()
+    }
+
+    /// List `id` scrolled as the wheel would.
+    #[cfg(test)]
+    pub(crate) fn set_list_offset(&self, id: &str, offset: gpui::Point<Pixels>) {
+        if let Some(state) = self.lists.get(id) {
+            state.scroll.0.borrow().base_handle.set_offset(offset);
+        }
+    }
+
+    /// Whether row `i` of list `id` is wholly in sight.
+    #[cfg(test)]
+    pub(crate) fn row_seen(&self, id: &str, i: usize) -> bool {
+        self.row_in_sight(id, i)
     }
 
     /// The selected row of list `id`, as its id.
@@ -417,6 +427,12 @@ impl Panel {
     /// panel), by where the last frame drew it: a control the keyboard moved to is always one the person sees.
     pub(crate) fn reveal(&self, id: &str) {
         let Some(b) = self.drawn.borrow().get(id).copied() else { return };
+        self.reveal_bounds(b);
+    }
+
+    /// Scrolls the panel the least that brings `b` (in the window, as drawn) wholly into sight, or its top when it is
+    /// taller than the panel.
+    fn reveal_bounds(&self, b: Bounds<Pixels>) {
         let view = self.scroll.bounds();
         if view.size.height <= px(0.0) {
             return;
@@ -432,6 +448,52 @@ impl Panel {
         let max = self.scroll.max_offset();
         offset.y = offset.y.min(px(0.0)).max(-max.y);
         self.scroll.set_offset(offset);
+    }
+
+    /// Where row `i` of list `id` is now, in the window, by the list's own scroll (every row is [`ROW_HEIGHT`] tall),
+    /// with the list's own visible area; `None` before the list was drawn.
+    fn row_place(&self, id: &str, i: usize) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        let state = self.lists.get(id)?;
+        let handle = state.scroll.0.borrow();
+        let list = handle.base_handle.bounds();
+        if list.size.height <= px(0.0) {
+            return None;
+        }
+        let top = list.top() + px(i as f32 * ROW_HEIGHT) + handle.base_handle.offset().y;
+        Some((Bounds { origin: gpui::point(list.origin.x, top), size: gpui::size(list.size.width, px(ROW_HEIGHT)) }, list))
+    }
+
+    /// Whether row `i` of list `id` is wholly in sight: inside the list's own scrolling area and inside the panel's
+    /// (`true` before the list was drawn).
+    fn row_in_sight(&self, id: &str, i: usize) -> bool {
+        let Some((row, list)) = self.row_place(id, i) else { return true };
+        let inside = |b: Bounds<Pixels>, v: Bounds<Pixels>| b.top() >= v.top() - px(0.5) && b.bottom() <= v.bottom() + px(0.5);
+        let panel = self.scroll.bounds();
+        inside(row, list) && (panel.size.height <= px(0.0) || inside(row, panel))
+    }
+
+    /// Brings row `i` of list `id` wholly into sight: the list scrolls the least that puts the row inside it, then
+    /// the panel scrolls the least that shows the row where it then is.
+    fn reveal_row(&self, id: &str, i: usize) {
+        let Some(state) = self.lists.get(id) else { return };
+        let Some((row, list)) = self.row_place(id, i) else { return };
+        let shift = if row.top() < list.top() {
+            list.top() - row.top()
+        } else if row.bottom() > list.bottom() {
+            list.bottom() - row.bottom()
+        } else {
+            px(0.0)
+        };
+        let moved = {
+            let handle = state.scroll.0.borrow();
+            let mut offset = handle.base_handle.offset();
+            let before = offset.y;
+            let max = handle.base_handle.max_offset();
+            offset.y = (offset.y + shift).min(px(0.0)).max(-max.y);
+            handle.base_handle.set_offset(offset);
+            offset.y - before
+        };
+        self.reveal_bounds(Bounds { origin: gpui::point(row.origin.x, row.top() + moved), size: row.size });
     }
 
     /// Whether control `id` is wholly in sight in the last frame drawn, as far as the panel knows (`true` when it
@@ -475,7 +537,8 @@ impl Panel {
                             }
                             state.row = Some(row.id.clone());
                         }
-                        self.reveal(&id);
+                        // The row the keys moved to is the one brought into sight, not the list's top.
+                        self.reveal_row(&id, to);
                     }
                     None => go(self, if key == "down" { Step::Next } else { Step::Prev }, window, cx),
                 }
@@ -492,6 +555,27 @@ impl Panel {
             }
             "enter" => {
                 let Some(id) = focused else { return (Took::No, false) };
+                if self.lists.contains_key(&id) {
+                    let rows = rows_of(tree, &id);
+                    let Some(at) = self.lists.get(&id).and_then(|s| s.row.as_ref()).and_then(|r| rows.iter().position(|x| &x.id == r)) else {
+                        return (Took::Handled, false);
+                    };
+                    if !self.row_in_sight(&id, at) {
+                        // The selected row itself, not the list around it, must be seen: a list taller than the panel
+                        // or a row scrolled away with the wheel is brought into sight first, and Enter takes nothing
+                        // the person cannot see.
+                        self.reveal_row(&id, at);
+                        return (Took::Handled, false);
+                    }
+                    let row = &rows[at];
+                    let target = self.lists.get(&id).and_then(|s| s.target.clone());
+                    let event = match target.as_ref().and_then(|t| row.buttons.iter().find(|b| &b.id == t)) {
+                        Some(b) => ui::Event::RowButton { list: id, row: row.id.clone(), button: b.id.clone() },
+                        None => ui::Event::RowClicked { list: id, row: row.id.clone() },
+                    };
+                    host.event(InputEvent::Panel(PanelEvent::Component(event)));
+                    return (Took::Handled, false);
+                }
                 if !self.in_sight(&id) {
                     // Scrolled out of sight since it took the focus: Enter brings it back first, and does nothing
                     // the person cannot see.
@@ -501,15 +585,6 @@ impl Panel {
                 if let Some(f) = self.fields.get(&id) {
                     let value = f.entity.read(cx).committed();
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Submitted { id, value })));
-                } else if let Some(state) = self.lists.get(&id) {
-                    let rows = rows_of(tree, &id);
-                    if let Some(row) = state.row.as_ref().and_then(|r| rows.iter().find(|x| &x.id == r)) {
-                        let event = match state.target.as_ref().and_then(|t| row.buttons.iter().find(|b| &b.id == t)) {
-                            Some(b) => ui::Event::RowButton { list: id, row: row.id.clone(), button: b.id.clone() },
-                            None => ui::Event::RowClicked { list: id, row: row.id.clone() },
-                        };
-                        host.event(InputEvent::Panel(PanelEvent::Component(event)));
-                    }
                 } else if matches!(tree.find(&id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })) {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id })));
                 }
@@ -662,8 +737,8 @@ impl Panel {
                 }
                 None => div().into_any_element(),
             },
-            Kind::DropZone { label, accept, multiple } => {
-                let (host, id, accept, multiple) = (host.clone(), node.id.clone(), accept.clone(), *multiple);
+            Kind::DropZone { label, .. } => {
+                let (host, id) = (host.clone(), node.id.clone());
                 let accent = look.accent;
                 let hover = look.hover;
                 div()
@@ -681,10 +756,11 @@ impl Panel {
                     .text_color(t.secondary)
                     .text_center()
                     .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(accent).bg(hover))
+                    // Only the paths are taken here: a look at each (a network drive, thousands of files) would hold the
+                    // window up, so the host does that off this thread.
                     .on_drop(move |paths: &ExternalPaths, _, _| {
-                        let taken = accepted(paths.paths(), &accept, multiple);
-                        if !taken.is_empty() {
-                            host.event(InputEvent::Panel(PanelEvent::Dropped { id: id.clone(), paths: taken }));
+                        if !paths.paths().is_empty() {
+                            host.event(InputEvent::Panel(PanelEvent::Dropped { id: id.clone(), paths: paths.paths().to_vec() }));
                         }
                     })
                     .child(SharedString::from(label.clone()))
@@ -860,7 +936,7 @@ impl Panel {
         let mut frame = div()
             .id(ElementId::Name(SharedString::from(format!("ft-plugin-list-frame-{id}"))))
             .w_full()
-            .h(px(shown as f32 * ROW_HEIGHT))
+            .h(px(shown as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER))
             .border_1()
             .border_color(if focused { look.accent } else { t.border.into() })
             .overflow_hidden();
@@ -942,31 +1018,15 @@ mod tests {
         Node { id: id.into(), kind }
     }
 
+    /// A zone takes a file by its name's extension, in any letter case, and every file when it lists none; nothing
+    /// on disk is looked at (the paths here do not exist).
     #[test]
-    fn a_zone_takes_the_listed_extensions_and_one_file_when_it_takes_one() {
-        let paths: Vec<PathBuf> = ["C:\\a\\one.PNG", "C:\\a\\two.txt", "C:\\a\\three.jpg", "C:\\a\\noext", "C:\\a\\four.png"].iter().map(PathBuf::from).collect();
-        let any = accepted(&paths, &[], true);
-        assert_eq!(any, paths, "no list takes every file");
-        let pictures = accepted(&paths, &["png".into(), "jpg".into()], true);
-        assert_eq!(pictures, [PathBuf::from("C:\\a\\one.PNG"), PathBuf::from("C:\\a\\three.jpg"), PathBuf::from("C:\\a\\four.png")]);
-        assert_eq!(accepted(&paths, &["png".into()], false), [PathBuf::from("C:\\a\\one.PNG")], "the first accepted one");
-        assert_eq!(accepted(&paths, &["gif".into()], true), Vec::<PathBuf>::new());
-        assert_eq!(accepted(&paths, &[], false), [PathBuf::from("C:\\a\\one.PNG")]);
-    }
-
-    /// A folder is left out before a zone that takes one file takes the first: a folder first in the drop (named
-    /// like a picture or not) does not take the one place.
-    #[test]
-    fn a_folder_does_not_take_the_one_place() {
-        let dir = std::env::temp_dir().join(format!("ft-panel-accept-{}", std::process::id()));
-        let folder = dir.join("album.png");
-        std::fs::create_dir_all(&folder).unwrap();
-        let file = dir.join("one.png");
-        std::fs::write(&file, b"x").unwrap();
-        assert_eq!(accepted(&[folder.clone(), file.clone()], &["png".into()], false), vec![file.clone()]);
-        assert_eq!(accepted(&[folder.clone(), file.clone()], &[], false), vec![file.clone()]);
-        assert_eq!(accepted(&[folder], &[], true), Vec::<PathBuf>::new());
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_zone_takes_the_listed_extensions_by_name() {
+        let pictures: Vec<String> = vec!["png".into(), "jpg".into()];
+        assert!(takes(&[], Path::new("C:\\a\\noext")), "no list takes every file");
+        assert!(takes(&pictures, Path::new("C:\\a\\one.PNG")) && takes(&pictures, Path::new("C:\\a\\three.jpg")));
+        assert!(!takes(&pictures, Path::new("C:\\a\\two.txt")) && !takes(&pictures, Path::new("C:\\a\\noext")));
+        assert!(!takes(&["gif".into()], Path::new("C:\\a\\x.png")));
     }
 
     #[test]
@@ -1000,7 +1060,7 @@ mod tests {
         assert_eq!(wanted_height(&row), 2.0 * PAD + ZONE_HEIGHT);
         let rows: Vec<ListRow> = (0..40).map(|i| ListRow { id: format!("r{i}"), icon: None, title: String::new(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
         let list = scene(node("l", Kind::List { rows }));
-        assert_eq!(wanted_height(&list), 2.0 * PAD + LIST_ROWS as f32 * ROW_HEIGHT, "a long list scrolls");
+        assert_eq!(wanted_height(&list), 2.0 * PAD + LIST_ROWS as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER, "a long list scrolls");
         let mut with_notice = scene(node("t", Kind::Text { text: "a\nb".into(), style: TextStyle::Hint }));
         with_notice.notice = Some(Notice { text: "x".into(), level: Level::Info });
         assert_eq!(wanted_height(&with_notice), 2.0 * PAD + 2.0 * SMALL_LINE + NOTICE_HEIGHT);

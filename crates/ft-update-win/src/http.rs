@@ -81,8 +81,12 @@ pub struct Response {
 
 use ft_plugin_core::url::parse;
 
+/// Whether `host` (as the address parser gave it) is this computer, so the request goes without the proxy: only
+/// `localhost` and a literal loopback address (`127.0.0.0/8`, `::1`), compared as an address, never by how the name
+/// begins (`127.example.com` is a name like any other, and goes through the proxy).
 fn loopback(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host.starts_with("127.")
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// A WinHTTP handle, closed when dropped.
@@ -460,7 +464,11 @@ mod tests {
 
     #[test]
     fn loopback_is_localhost_or_127() {
-        assert!(loopback("127.0.0.1") && loopback("LocalHost") && !loopback("github.com"));
+        assert!(loopback("127.0.0.1") && loopback("127.8.9.10") && loopback("LocalHost") && !loopback("github.com"));
+        assert!(loopback("::1") && loopback("[::1]"));
+        // A name that begins like a loopback address is not one: it goes through the proxy.
+        assert!(!loopback("127.evil.com") && !loopback("127.0.0.1.example.com") && !loopback("localhost.example.com"));
+        assert!(!loopback("128.0.0.1") && !loopback("[::2]") && !loopback("127.0.0.256"));
     }
 
     #[test]

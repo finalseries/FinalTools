@@ -225,6 +225,12 @@ pub(super) fn set_text(text: &str) {
     }
 }
 
+/// Test builds: what the input box shows, for the state file.
+#[cfg(feature = "desktop-tests")]
+pub(super) fn box_text() -> String {
+    input().map(|i| i.text()).unwrap_or_default()
+}
+
 /// The text of the input box at a showing: the caret goes to its end and nothing stays selected, also when the
 /// text is the one the box already has (a kept input, REQ-06).
 pub(super) fn set_text_at_show(text: &str) {

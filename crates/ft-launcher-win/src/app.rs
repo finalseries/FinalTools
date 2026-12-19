@@ -2896,16 +2896,23 @@ fn foreground() -> Foreground<HWND> {
 
 fn apply(effect: Effect) {
     let h = handles();
+    let panel_open = matches!(effect, Effect::Show { .. }) && with(|a| a.plugins.is_open()).unwrap_or(false);
+    let boxed = box_text_for(&effect, panel_open).map(str::to_string);
     match effect {
-        Effect::Show { placement, text } => {
-            // 08-plugins: the rows' selection follows the text the window shows with.
-            with(|a| a.plugins.text_changed(&text));
+        Effect::Show { placement, .. } => {
+            // 08-plugins: the rows' selection follows the text the window shows with; with a panel open the box keeps
+            // the plug-in's input.
+            if let Some(text) = &boxed {
+                with(|a| a.plugins.text_changed(text));
+            }
             let was = with(|a| a.surface.shown()).flatten();
             let fg = foreground();
             surface_step(surface::Event::Shown { mode: Mode::Launcher, foreground: fg }, None);
             let origin = with(|a| a.surface.origin()).flatten();
             // The caret at the end of the text and nothing selected, at every showing, as the input box always was.
-            gui::set_text_at_show(&text);
+            if let Some(text) = &boxed {
+                gui::set_text_at_show(text);
+            }
             place(placement);
             if let Some(w) = front_of(was, fg, origin) {
                 front_at_summon(w);
@@ -4921,8 +4928,10 @@ fn set_text(text: &str) {
 /// the start and again after [`plugins_changed`], and in the test builds the mock after them.
 fn plugin_scan(data_dir: &std::path::Path) -> plugins::Scan {
     let data_dir = data_dir.to_path_buf();
+    // The list of the plug-ins switched off as last read, kept from one read to the next.
+    let off = plugins::Disabled::default();
     Arc::new(move || {
-        let installed = plugins::Installed::scan(&data_dir, ft_plugin_host::Limits::default());
+        let installed = plugins::Installed::scan_with(&data_dir, ft_plugin_host::Limits::default(), &off);
         #[cfg(feature = "desktop-tests")]
         {
             Box::new(plugins::Chain::new(vec![Box::new(installed), Box::new(plugins::mock::MockRuntime::new())])) as Box<dyn plugins::Runtime>
@@ -4997,25 +5006,36 @@ fn shown_lines(a: &App) -> usize {
     rows + v.lines.len().saturating_sub(v.top).min(own)
 }
 
-/// The panel yields to the session's confirm step, if one shows: closed (the plug-in told), and the session's text
-/// for the box.
-fn yield_panel(session: &mut Session, plugins: &mut plugins::Plugins) -> Option<String> {
-    (plugins.is_open() && session.confirm().is_some()).then(|| {
+/// The panel yields to the session's confirm step, if one shows: closed (the plug-in told). `true` when it did.
+fn yield_panel(session: &mut Session, plugins: &mut plugins::Plugins) -> bool {
+    let yields = plugins.is_open() && session.confirm().is_some();
+    if yields {
         plugins.close();
         session.set_reserved_lines(0);
-        session.text().to_string()
-    })
+    }
+    yields
 }
 
 /// 08-plugins: a confirm step that opened while a panel was open (a command hotkey's, which shows over whatever the
-/// window holds) takes the window and its keys: the panel closes, the plug-in is told, and the box shows the
-/// session's text again, which the step keeps.
+/// window holds) takes the window and its keys: the panel closes and the plug-in is told. The box stays empty while
+/// the step shows, as D8 has it (the session emptied it as the step opened); the session keeps its text, which the
+/// cancel's showing puts back.
 fn yield_to_confirm() {
-    let text = with(|a| yield_panel(&mut a.session, &mut a.plugins)).flatten();
-    if let Some(text) = text {
+    if with(|a| yield_panel(&mut a.session, &mut a.plugins)).unwrap_or(false) {
         log("plugins: a confirm step opened over the panel; the panel closed");
-        gui::set_text(&text);
+        set_text("");
         plugin_resize();
+    }
+}
+
+/// The text the input box takes for a session's effect, if any: `SetText`'s, and a showing's unless a plug-in's
+/// panel is open: the box then holds the plug-in's input, which a summon while the panel is open keeps (the session's
+/// text is the query the panel opened with, not what the box holds now).
+fn box_text_for(effect: &Effect, panel_open: bool) -> Option<&str> {
+    match effect {
+        Effect::SetText(text) => Some(text),
+        Effect::Show { text, .. } if !panel_open => Some(text),
+        _ => None,
     }
 }
 
@@ -6256,6 +6276,7 @@ fn write_test_state() {
         let _ = GetWindowRect(shown, &mut rc);
         (IsWindowVisible(shown).as_bool(), rc)
     };
+    let in_box = gui::box_text();
     let Some((path, text)) = with(|a| {
         let path = a.state_file.clone()?;
         let v = a.session.view();
@@ -6264,6 +6285,8 @@ fn write_test_state() {
         out.push_str("build\tdesktop-tests\n");
         out.push_str(&format!("visible\t{}\n", u8::from(visible)));
         out.push_str(&format!("text\t{}\n", a.session.text()));
+        // 08-plugins: what the input box shows (the plug-in's input while a panel is open).
+        out.push_str(&format!("box\t{in_box}\n"));
         // 08-plugins: the open panel's plug-in, and the plug-in rows for the text with the selected one.
         if let Some(id) = a.plugins.open_id() {
             out.push_str(&format!("plugin_panel\t{id}\n"));
@@ -7354,25 +7377,65 @@ mod tests {
         (s, events)
     }
 
-    /// Fix round 1, item 1: a command hotkey whose action asks first, pressed while a plug-in's panel is open: the
-    /// session goes into its confirm step and the panel yields to it (closed, the plug-in told, the session's text
-    /// for the box), so the step is what the window draws and what takes the keys.
+    /// The input box as the effects leave it: each effect's text for the box ([`box_text_for`]), in order.
+    fn boxed(shown: &mut String, effects: &[Effect], panel_open: bool) {
+        for e in effects {
+            if let Some(text) = box_text_for(e, panel_open) {
+                *shown = text.to_string();
+            }
+        }
+    }
+
+    /// Fix round 1, item 1, and round 2, item 5: a command hotkey whose action asks first, pressed while a plug-in's
+    /// panel is open: the session goes into its confirm step and the panel yields to it (closed, the plug-in told),
+    /// so the step is what the window draws and what takes the keys. The box shows empty while the step shows (D8),
+    /// not the query; Esc cancels the step and the query comes back into the box.
     #[test]
     fn a_confirm_step_over_an_open_panel_closes_the_panel() {
         let (mut s, _) = shown_session();
-        s.handle(3, Event::TextChanged("mock 你好".into()));
+        let mut shown = "mock 你好".to_string();
+        boxed(&mut shown, &s.handle(3, Event::TextChanged("mock 你好".into())), false);
         let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
         assert!(p.open_row(0, s.text()));
-        assert_eq!(yield_panel(&mut s, &mut p), None, "no step: the panel stays");
+        assert!(!yield_panel(&mut s, &mut p), "no step: the panel stays");
         assert!(p.is_open());
         let hotkey = ft_launcher_core::settings::Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x75 };
         let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
-        s.handle(4, Event::CommandHotkey { key: ft_launcher_core::catalog::EntryKey::for_named(ft_actions_core::registry::Named::ShutDown), hotkey, at });
+        let step = s.handle(4, Event::CommandHotkey { key: ft_launcher_core::catalog::EntryKey::for_named(ft_actions_core::registry::Named::ShutDown), hotkey, at });
+        boxed(&mut shown, &step, p.is_open());
         assert!(s.confirm().is_some(), "关机 asks first");
-        assert_eq!(yield_panel(&mut s, &mut p), Some("mock 你好".to_string()));
+        assert!(yield_panel(&mut s, &mut p));
+        // What `yield_to_confirm` puts in the box after the panel yielded.
+        boxed(&mut shown, &[Effect::SetText(String::new())], false);
+        assert_eq!(shown, "", "the box shows empty while the step shows");
         assert!(!p.is_open(), "the panel yielded");
         assert!(s.confirm().is_some(), "the step stands");
-        assert_eq!(yield_panel(&mut s, &mut p), None);
+        assert_eq!(s.text(), "mock 你好", "the session keeps its query");
+        assert!(!yield_panel(&mut s, &mut p));
+        let cancel = s.handle(5, Event::Key { key: Key::Escape, composing: false });
+        boxed(&mut shown, &cancel, p.is_open());
+        assert!(s.confirm().is_none(), "cancelled");
+        assert_eq!(shown, "mock 你好", "the query back in the box");
+    }
+
+    /// Round 2, item 6: a summon while a panel is open (the window shown, another program in front) shows the
+    /// window with the session's text, the query the panel opened with; the box keeps what it holds, the plug-in's
+    /// input, which the plug-in has too.
+    #[test]
+    fn a_summon_while_a_panel_is_open_keeps_the_box() {
+        let (mut s, _) = shown_session();
+        let mut shown = "mock abc".to_string();
+        boxed(&mut shown, &s.handle(3, Event::TextChanged("mock abc".into())), false);
+        let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
+        assert!(p.open_row(0, s.text()));
+        // Typed in the panel: the plug-in's input, not the session's.
+        shown = "xyz".to_string();
+        p.input(&shown);
+        let summon = s.handle(10, Event::Hotkey { focused: false, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+        assert!(summon.iter().any(|e| matches!(e, Effect::Show { text, .. } if text == "mock abc")), "the session shows with its query: {summon:?}");
+        boxed(&mut shown, &summon, p.is_open());
+        assert_eq!(shown, "xyz", "the box keeps the plug-in's input");
+        p.close();
     }
 
     /// Fix round 1 (the coordinator's ruling A): with a panel open, losing the activation to another program's

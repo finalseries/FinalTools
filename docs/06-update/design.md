@@ -74,7 +74,9 @@ publishes. `specs/` is unchanged.
 3. Every tick the policy gets the time and the uptime. A check is due with 自动检查更新 on at start and then when
    the last check is 6 hours old or there was none. Off means no step that reaches the network, ever.
 4. A check is one `GET` of the manifest on a thread of its own (`WinHttpOpen` with `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`;
-   a loopback host, which only tests use, gets `WINHTTP_ACCESS_TYPE_NO_PROXY`), with `User-Agent: FinalTools/<version>`
+   a loopback host, which only tests use, gets `WINHTTP_ACCESS_TYPE_NO_PROXY`: `localhost` or a literal loopback
+   address, `127.0.0.0/8` or `::1`, compared as an address, so a name such as `127.example.com` goes through the
+   proxy), with `User-Agent: FinalTools/<version>`
    and nothing else of the person. 15 s timeouts, 64 KiB body limit. The status decides first: `404` is "no
    release"; another status than `200` is said with its number and its body is never read; only a `200`'s body is
    read, and one that does not decode or does not verify is 更新信息无法验证 and the version it names is held back; a

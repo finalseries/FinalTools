@@ -165,7 +165,7 @@ pub const DISABLED_FILE: &str = "disabled.txt";
 
 /// The plug-ins installed in the data folder: `plugins/<id>/plugin.json` beside its module, each manifest read and
 /// checked (`manifest::decode`), its id the folder's name, and not on the list of the ones switched off
-/// ([`disabled`]). Read at the start and on each rescan; the session checks the manifest again when it opens one.
+/// ([`Disabled`]). Read at the start and on each rescan; the session checks the manifest again when it opens one.
 pub struct Installed {
     engine: Arc<Engine>,
     limits: Limits,
@@ -174,9 +174,17 @@ pub struct Installed {
 }
 
 impl Installed {
+    /// The plug-ins in the data folder, the list of the ones switched off read for the first time (the tests).
+    #[cfg(test)]
     pub fn scan(data_dir: &Path, limits: Limits) -> Installed {
+        Installed::scan_with(data_dir, limits, &Disabled::default())
+    }
+
+    /// The plug-ins in the data folder, the list of the ones switched off read again through `off`, which keeps the
+    /// last list read when this read fails.
+    pub fn scan_with(data_dir: &Path, limits: Limits, off: &Disabled) -> Installed {
         let root = data_dir.join("plugins");
-        let off = disabled(&root);
+        let off = off.read(&root);
         let mut found: Vec<(Plugin, PathBuf)> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&root) {
             for entry in entries.flatten() {
@@ -229,11 +237,33 @@ fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 }
 
 /// The ids of the plug-ins switched off: `plugins/disabled.txt`, one id a line (blanks around it and empty lines
-/// left out). None when the file is not there.
-pub fn disabled(plugins_dir: &Path) -> BTreeSet<String> {
-    match read_bounded(&plugins_dir.join(DISABLED_FILE), MAX_MANIFEST) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
-        Err(_) => BTreeSet::new(),
+/// left out); none when the file is not there. Why not, when it is there and cannot be read or is longer than a
+/// manifest may be.
+pub fn read_switched_off(plugins_dir: &Path) -> Result<BTreeSet<String>, String> {
+    let path = plugins_dir.join(DISABLED_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
+    let bytes = read_bounded(&path, MAX_MANIFEST)?;
+    Ok(String::from_utf8_lossy(&bytes).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+/// The list of the plug-ins switched off as last read. A read that fails (the file locked while the store writes
+/// it, or past its limit) keeps the last list read, with the reason in the log, rather than switching every
+/// plug-in on; before any list was read, that is no plug-in switched off.
+#[derive(Default)]
+pub struct Disabled(std::sync::Mutex<BTreeSet<String>>);
+
+impl Disabled {
+    pub fn read(&self, plugins_dir: &Path) -> BTreeSet<String> {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match read_switched_off(plugins_dir) {
+            Ok(off) => *last = off,
+            Err(why) => log(&format!("plugins: {DISABLED_FILE} could not be read ({why}); the last list read stays")),
+        }
+        last.clone()
     }
 }
 
@@ -429,6 +459,22 @@ const MAX_PICTURE_BYTES: u64 = 64 << 20;
 const MAX_DECODING: usize = 4;
 /// What a picture being decoded counts for until it is done: the largest a decode gives.
 const DECODE_RESERVE: u64 = (ft_ui::picture::MAX_SIDE as u64) * (ft_ui::picture::MAX_SIDE as u64) * 4;
+/// The most a picture the plug-in sends may take to decode (its width × height × 4, as its header says): one past it
+/// is not decoded at all.
+const MAX_SENT_DECODE: u64 = ft_ui::picture::SENT_BYTES;
+/// HTTP answers handed to the plug-in's thread and not yet taken by its session, their bodies together: an answer
+/// past it is told `too_large` and its body let go.
+const MAX_RECEIVING: u64 = MAX_PAYLOAD as u64;
+/// Writes on their way at once, and their bytes together: a write past either is answered `failed` at once.
+const MAX_WRITES: usize = 16;
+const MAX_WRITING: u64 = MAX_PAYLOAD as u64;
+/// The most bytes the host holds for one plug-in at any time, of everything it counts ([`Open`]'s books): files read
+/// and not yet taken, requests' bodies, answers not yet taken, writes, pictures.
+#[cfg(test)]
+const MAX_HELD: u64 = MAX_READING + MAX_SENDING + MAX_RECEIVING + MAX_WRITING + MAX_PICTURE_BYTES;
+/// A drop's paths looked at, and files handed on, at most.
+const MAX_LOOKED: usize = 4096;
+const MAX_DROPPED: usize = 256;
 
 /// A plug-in's row for the typed text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,55 +599,92 @@ fn list_row<'a>(tree: &'a Tree, list: &str, row: &str) -> Option<&'a pui::ListRo
     }
 }
 
-/// The files of a drop a zone of the tree on screen takes, each with its size: the zone must still be there; folders
-/// and paths that are gone are left out first, then the zone's `accept` and `multiple` are applied again (the tree
-/// may have changed since the window filtered them).
-fn dropped_files(tree: &Tree, zone: &str, paths: Vec<PathBuf>) -> Vec<(PathBuf, u64)> {
-    let Some(Kind::DropZone { accept, multiple, .. }) = tree.find(zone).map(|n| &n.kind) else { return Vec::new() };
-    let files: Vec<(PathBuf, u64)> = paths
-        .into_iter()
-        .filter_map(|p| match std::fs::metadata(&p) {
-            Ok(m) if m.is_file() => Some((p, m.len())),
-            _ => None,
-        })
-        .collect();
-    let taken = plugin_panel::accepted(&files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), accept, true);
-    let mut out: Vec<(PathBuf, u64)> = files.into_iter().filter(|(p, _)| taken.contains(p)).collect();
-    if !*multiple {
-        out.truncate(1);
+/// What a queued piece of work belongs to: the session's generation when it was made, and the number of the tree it
+/// was made against (the plug-in's thread numbers the session's trees from 1; 0 before the first). Every event, drop,
+/// read, decode, write, request and 打开所在文件夹 carries one; before it is handed on or carried out it is checked
+/// against the latest generation (and an event against the latest tree), and dropped, with what it held let go, when
+/// it no longer belongs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    gen: u64,
+    tree: u64,
+}
+
+/// Told from the plug-ins' threads after each result, so the window's thread takes it ([`Plugins::poll`]).
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// The files of a drop, looked at on the plug-ins' I/O thread, never the window's (a network drive or thousands of
+/// files would hold it up): the paths the zone's `accept` does not take by name, those that are gone and folders are
+/// left out first, and only then, when the zone takes one file, the first of the rest is kept; at most
+/// [`MAX_DROPPED`] files, from the first [`MAX_LOOKED`] paths. Each with its name and size.
+fn dropped_files(paths: &[PathBuf], accept: &[String], multiple: bool) -> Vec<Dropped> {
+    let mut out = Vec::new();
+    for path in paths.iter().take(MAX_LOOKED) {
+        if !plugin_panel::takes(accept, path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(path) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        out.push(Dropped { path: path.clone(), name, size: meta.len() });
+        if !multiple || out.len() >= MAX_DROPPED {
+            break;
+        }
     }
     out
 }
 
-/// What the window hands the plug-in's thread, in order.
+/// What the window hands the plug-in's thread, in order. A component's event and a drop carry the number of the tree
+/// on screen when they were made.
 #[derive(Clone, Debug)]
 enum Call {
     Input(String),
-    Event(pui::Event),
-    Drop { zone: String, files: Vec<Dropped> },
+    Event { event: pui::Event, tree: u64 },
+    Drop { zone: String, files: Vec<Dropped>, tree: u64 },
     FileRead { request: RequestId, outcome: FileOutcome, bytes: Vec<u8> },
     Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
     Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8> },
     Close,
 }
 
+/// An answer the plug-in's thread handed its session: the window counts a read's or a request's bytes until then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answered {
+    Read(RequestId),
+    Http(RequestId),
+}
+
 /// An action of the session's as the window's thread takes it: what the session alone knows (a dropped file's path,
 /// a picture's bytes) put in on the plug-in's thread.
 enum Step {
-    /// The tree, with the dropped files its pictures name.
-    Ui { tree: Tree, files: Vec<(FileId, PathBuf, u64)> },
+    /// The tree, its number, and the dropped files its pictures name.
+    Ui { tree: Tree, number: u64, files: Vec<(FileId, PathBuf, u64)> },
     /// A file to read; `size` is what it was dropped with.
     Read { request: RequestId, path: PathBuf, size: u64 },
     Write { request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf> },
     Http { request: RequestId, job: HttpJob },
-    Picture { picture: PictureId, bytes: Vec<u8> },
+    /// A picture sent, with what decoding it takes (its width × height × 4 as its header says), read before it is
+    /// decoded so the decode is counted by what it will hold.
+    Picture { picture: PictureId, bytes: Vec<u8>, decode: u64 },
     Reveal { path: PathBuf },
     Notify { text: String, level: Level },
     Close,
 }
 
-/// The session's actions with what the window needs put in.
-fn steps(running: &dyn Running, actions: Vec<Action>) -> Vec<Step> {
+/// The latest tree the session gave, and its number.
+#[derive(Default)]
+struct Latest {
+    number: u64,
+    tree: Option<Tree>,
+}
+
+/// The session's actions with what the window needs put in. A tree is numbered and kept as the latest; a picture
+/// sent more than once in one batch goes once, with its last bytes (the session keeps only those), so one decode is
+/// started for it, not one per copy.
+fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest) -> Vec<Step> {
+    let mut pictures: Vec<PictureId> = Vec::new();
     actions
         .into_iter()
         .filter_map(|a| match a {
@@ -616,7 +699,9 @@ fn steps(running: &dyn Running, actions: Vec<Action>) -> Vec<Step> {
                         }
                     }
                 });
-                Some(Step::Ui { tree, files })
+                latest.number += 1;
+                latest.tree = Some(tree.clone());
+                Some(Step::Ui { tree, number: latest.number, files })
             }
             Action::Read { request, file, path } => {
                 let size = running.file(file).map_or(0, |d| d.size);
@@ -624,7 +709,19 @@ fn steps(running: &dyn Running, actions: Vec<Action>) -> Vec<Step> {
             }
             Action::Write { request, name, bytes, beside } => Some(Step::Write { request, name, bytes, beside }),
             Action::Http { request, method, target, headers, body, .. } => Some(Step::Http { request, job: HttpJob { method, target, headers, body } }),
-            Action::Picture(picture) => running.picture(picture).map(|bytes| Step::Picture { picture, bytes }),
+            Action::Picture(picture) if pictures.contains(&picture) => None,
+            Action::Picture(picture) => {
+                pictures.push(picture);
+                let bytes = running.picture(picture)?;
+                // Only the header is read here; bytes that are no picture of the kinds it may send are not shown.
+                match Picture::sent_size(&bytes) {
+                    Some((w, h)) => Some(Step::Picture { picture, bytes, decode: u64::from(w) * u64::from(h) * 4 }),
+                    None => {
+                        log(&format!("plugin: picture {} is not a picture it may send; not shown", picture.0));
+                        None
+                    }
+                }
+            }
             Action::Reveal { path } => Some(Step::Reveal { path }),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             Action::Close => Some(Step::Close),
@@ -632,18 +729,19 @@ fn steps(running: &dyn Running, actions: Vec<Action>) -> Vec<Step> {
         .collect()
 }
 
-/// What comes back to the window's thread: from the I/O thread, or from a plug-in's thread (`calls` of the window's
-/// calls answered, the first being its start).
+/// What comes back to the window's thread.
 enum Back {
     Io(Done),
-    Plugin { open: u64, calls: usize, result: Result<Vec<Step>, Fault> },
+    /// From a plug-in's thread: `calls` of the window's calls answered (its start counts as one), the answers its
+    /// session took among them, and what came of it.
+    Plugin { gen: u64, calls: usize, answered: Vec<Answered>, result: Result<Vec<Step>, Fault> },
     /// The plug-ins read again by rescan number `scan`, with their rows' icons decoded.
     Scanned { scan: u64, runtime: Box<dyn Runtime>, icons: HashMap<String, Option<Picture>> },
 }
 
 /// The rows' icons, decoded once: a plug-in's icon is a small PNG beside its manifest.
 fn icons_of(runtime: &dyn Runtime) -> HashMap<String, Option<Picture>> {
-    runtime.plugins().iter().map(|p| (p.id.clone(), runtime.icon(&p.id).and_then(|bytes| Picture::from_encoded(&bytes)))).collect()
+    runtime.plugins().iter().map(|p| (p.id.clone(), runtime.icon(&p.id).and_then(|bytes| Picture::from_sent(&bytes)))).collect()
 }
 
 /// Counts the plug-in threads alive, for the tests' check that a stopped plug-in's thread ends.
@@ -655,164 +753,297 @@ impl Drop for Alive {
     }
 }
 
-/// A plug-in's own thread: starts the plug-in, then hands it the window's calls in order and sends back what each
-/// gave. A newer input replaces one still waiting. It ends after a `Close`, the plug-in's own close or a fault, or
-/// when the window drops its end; the session (the module and its memory) goes with it.
-fn run_plugin(open: u64, opener: Opener, stop: Stop, calls: mpsc::Receiver<Call>, back: mpsc::Sender<Back>, wake: Arc<dyn Fn() + Send + Sync>, _alive: Alive) {
-    let send = |b: Back| {
-        if back.send(b).is_ok() {
-            wake();
-        }
-    };
-    let mut running = match opener(stop) {
-        Ok((r, actions)) => {
-            let s = steps(&*r, actions);
-            let ends = s.iter().any(|s| matches!(s, Step::Close));
-            send(Back::Plugin { open, calls: 1, result: Ok(s) });
-            if ends {
-                return;
+/// What a loop of the plug-ins' did with one turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Did,
+    /// Nothing waits for it (only when it does not wait for work).
+    Idle,
+    Ended,
+}
+
+/// Where the plug-ins' loops run (a plug-in's own, the I/O and HTTP threads', a rescan, a close's grace): each on a
+/// thread of its own in the program; in the property test, as turns the test takes in an order of its own, so the
+/// interleavings of events, trees, stops and answers can be tried one by one.
+#[derive(Clone, Default)]
+enum Runner {
+    #[default]
+    Threads,
+    #[cfg(test)]
+    Steps(Rc<RefCell<Vec<Task>>>),
+}
+
+/// One of the property test's loops, given turns by the test.
+#[cfg(test)]
+type Task = Box<dyn FnMut() -> Turn>;
+
+impl Runner {
+    /// Runs `turn` until it ends: on a thread named `name`, waiting for work (`turn(true)`), or as one of the test's
+    /// loops (`turn(false)`). `false` when the thread could not start.
+    fn run(&self, name: String, mut turn: impl FnMut(bool) -> Turn + Send + 'static) -> bool {
+        match self {
+            Runner::Threads => match std::thread::Builder::new().name(name.clone()).spawn(move || while turn(true) != Turn::Ended {}) {
+                Ok(_) => true,
+                Err(e) => {
+                    log(&format!("plugins: the thread {name} could not start ({e})"));
+                    false
+                }
+            },
+            #[cfg(test)]
+            Runner::Steps(tasks) => {
+                tasks.borrow_mut().push(Box::new(move || turn(false)));
+                true
             }
-            r
         }
-        Err(fault) => {
-            send(Back::Plugin { open, calls: 1, result: Err(fault) });
-            return;
+    }
+}
+
+/// A plug-in's own loop, on its own thread: starts the plug-in, then hands its session the window's calls in order
+/// and sends back what each gave. A newer input replaces one still waiting. A component's event or a drop is checked
+/// against the latest tree the session gave before it is handed on, whatever tree the window showed when it was
+/// made: one that no longer fits (the button it names was disabled since, the row went) is dropped, so the session
+/// never gets an event of a tree it has replaced. When the loop ends (a `Close`, the plug-in's own close, a fault,
+/// the window gone), its generation stops being the live one at once, before the window hears of it, so nothing
+/// queued for the session is carried out after; the session (the module and its memory) goes with the loop.
+struct PluginLoop {
+    gen: u64,
+    opener: Option<Opener>,
+    stop: Stop,
+    calls: mpsc::Receiver<Call>,
+    back: mpsc::Sender<Back>,
+    wake: Wake,
+    live: Arc<AtomicU64>,
+    running: Option<Box<dyn Running>>,
+    latest: Latest,
+    waiting: VecDeque<Call>,
+    ended: bool,
+    _alive: Alive,
+}
+
+impl PluginLoop {
+    fn turn(&mut self, block: bool) -> Turn {
+        if self.ended {
+            return Turn::Ended;
         }
-    };
-    let mut waiting: VecDeque<Call> = VecDeque::new();
-    loop {
-        if waiting.is_empty() {
-            match calls.recv() {
-                Ok(c) => waiting.push_back(c),
-                Err(_) => return,
+        if let Some(opener) = self.opener.take() {
+            // Closed before it started: it is not started at all.
+            if self.live.load(Ordering::Acquire) != self.gen {
+                return self.finish();
+            }
+            return match opener(self.stop.clone()) {
+                Ok((running, actions)) => {
+                    let s = steps(&*running, actions, &mut self.latest);
+                    let ends = s.iter().any(|s| matches!(s, Step::Close));
+                    self.running = Some(running);
+                    self.answer(1, Vec::new(), Ok(s), ends)
+                }
+                Err(fault) => self.answer(1, Vec::new(), Err(fault), true),
+            };
+        }
+        if self.waiting.is_empty() {
+            let got = if block {
+                self.calls.recv().ok()
+            } else {
+                match self.calls.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(mpsc::TryRecvError::Empty) => return Turn::Idle,
+                    Err(mpsc::TryRecvError::Disconnected) => None,
+                }
+            };
+            match got {
+                Some(c) => self.waiting.push_back(c),
+                None => return self.finish(),
             }
         }
-        waiting.extend(calls.try_iter());
-        let Some(mut call) = waiting.pop_front() else { continue };
+        self.waiting.extend(self.calls.try_iter());
+        let Some(mut call) = self.waiting.pop_front() else { return Turn::Idle };
         let mut n = 1;
-        while matches!(call, Call::Input(_)) && matches!(waiting.front(), Some(Call::Input(_))) {
-            call = waiting.pop_front().expect("an input waits");
+        while matches!(call, Call::Input(_)) && matches!(self.waiting.front(), Some(Call::Input(_))) {
+            call = self.waiting.pop_front().expect("an input waits");
             n += 1;
         }
+        let Some(running) = self.running.as_mut() else { return self.finish() };
         let closing = matches!(call, Call::Close);
+        // The window let go of this generation (closed the panel, the plug-in was removed or stopped): nothing but
+        // the `Close` it sent is handed to the session any more, and nothing is told back.
+        if !closing && self.live.load(Ordering::Acquire) != self.gen {
+            return Turn::Did;
+        }
+        let mut answered = Vec::new();
         let result = match call {
             Call::Input(text) => running.input(&text),
-            Call::Event(e) => running.event(e),
-            Call::Drop { zone, files } => running.drop_files(&zone, files),
-            Call::FileRead { request, outcome, bytes } => running.file_read(request, outcome, bytes),
+            Call::Event { event, tree } => {
+                if fits_latest(&self.latest, &event) {
+                    running.event(event)
+                } else {
+                    log(&format!("plugin: an event made on tree {tree} no longer fits tree {}; not handed on", self.latest.number));
+                    Ok(Vec::new())
+                }
+            }
+            Call::Drop { zone, files, tree } => {
+                if fits_latest(&self.latest, &pui::Event::Dropped { id: zone.clone(), files: Vec::new() }) {
+                    running.drop_files(&zone, files)
+                } else {
+                    log(&format!("plugin: a drop made on tree {tree} no longer fits tree {}; not handed on", self.latest.number));
+                    Ok(Vec::new())
+                }
+            }
+            Call::FileRead { request, outcome, bytes } => {
+                answered.push(Answered::Read(request));
+                running.file_read(request, outcome, bytes)
+            }
             Call::Written { request, outcome } => running.written(request, outcome),
-            Call::Http { request, outcome, body } => running.http(request, outcome, body),
+            Call::Http { request, outcome, body } => {
+                answered.push(Answered::Http(request));
+                running.http(request, outcome, body)
+            }
             Call::Close => running.close(),
         };
         match result {
             Ok(actions) => {
-                let s = steps(&*running, actions);
-                let ends = s.iter().any(|s| matches!(s, Step::Close));
-                send(Back::Plugin { open, calls: n, result: Ok(s) });
-                if closing || ends {
-                    return;
-                }
+                let s = steps(&**running, actions, &mut self.latest);
+                let ends = closing || s.iter().any(|s| matches!(s, Step::Close));
+                self.answer(n, answered, Ok(s), ends)
             }
-            Err(fault) => {
-                send(Back::Plugin { open, calls: n, result: Err(fault) });
-                return;
-            }
+            Err(fault) => self.answer(n, answered, Err(fault), true),
         }
+    }
+
+    /// Tells the window what came of `calls` calls. When the plug-in ends with them, its generation stops being the
+    /// live one first.
+    fn answer(&mut self, calls: usize, answered: Vec<Answered>, result: Result<Vec<Step>, Fault>, ends: bool) -> Turn {
+        if ends {
+            self.end_generation();
+        }
+        if self.back.send(Back::Plugin { gen: self.gen, calls, answered, result }).is_ok() {
+            (self.wake)();
+        }
+        if ends {
+            self.ended = true;
+            self.running = None;
+            return Turn::Ended;
+        }
+        Turn::Did
+    }
+
+    /// The window let go of the plug-in: the loop ends with nothing more to tell.
+    fn finish(&mut self) -> Turn {
+        self.end_generation();
+        self.ended = true;
+        self.running = None;
+        Turn::Ended
+    }
+
+    fn end_generation(&self) {
+        let _ = self.live.compare_exchange(self.gen, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
-/// Work for the plug-ins' I/O thread, so that no file is read, written or decoded on the window's thread.
-enum IoJob {
+/// Whether an event still fits the latest tree the session gave (none before its first).
+fn fits_latest(latest: &Latest, event: &pui::Event) -> bool {
+    latest.tree.as_ref().is_some_and(|t| event_fits(t, event))
+}
+
+/// Work for the plug-ins' I/O and HTTP threads, so that no file is looked at, read, written or decoded, and nothing is
+/// sent, on the window's thread; with the stamp of the session and tree it was made for.
+struct IoJob {
+    stamp: Stamp,
+    work: Work,
+}
+
+enum Work {
     /// A file read for the plug-in; `budget` is the size it was dropped with, the most read.
-    Read { open: u64, request: RequestId, path: PathBuf, budget: u64 },
+    Read { request: RequestId, path: PathBuf, budget: u64 },
     /// A dropped file decoded for the tree's `picture` components and row icons.
-    File { open: u64, file: FileId, path: PathBuf },
-    /// A picture the plug-in sent, decoded.
-    Sent { open: u64, picture: PictureId, bytes: Vec<u8> },
+    File { file: FileId, path: PathBuf },
+    /// A picture the plug-in sent, decoded; `job` numbers the decode, so an older one's result is told from a newer.
+    Sent { job: u64, picture: PictureId, bytes: Vec<u8> },
     /// A file the plug-in wrote.
-    Write { open: u64, request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf> },
+    Write { request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf> },
     /// 打开所在文件夹 for a file the plug-in wrote.
-    Reveal { open: u64, path: PathBuf },
+    Reveal { path: PathBuf },
     /// A plug-in's HTTP request, on the HTTP thread.
-    Http { open: u64, request: RequestId, job: HttpJob },
+    Http { request: RequestId, job: HttpJob },
+    /// The paths of a drop on zone `zone`, to be looked at and filtered ([`dropped_files`]).
+    Drop { zone: String, paths: Vec<PathBuf>, accept: Vec<String>, multiple: bool },
 }
 
-impl IoJob {
-    fn open(&self) -> u64 {
-        match self {
-            IoJob::Read { open, .. } | IoJob::File { open, .. } | IoJob::Sent { open, .. } | IoJob::Write { open, .. } | IoJob::Reveal { open, .. } | IoJob::Http { open, .. } => *open,
-        }
-    }
+/// A job done, or not carried out (`Skipped`: its generation was no longer the live one, or it had nothing to tell),
+/// back on the window's thread with its stamp.
+struct Done {
+    stamp: Stamp,
+    out: Out,
 }
 
-/// A job done (or skipped because its panel closed), back on the window's thread.
-enum Done {
-    Read { open: u64, request: RequestId, outcome: FileOutcome, bytes: Vec<u8> },
-    File { open: u64, file: FileId, picture: Option<Picture> },
-    Sent { open: u64, picture: PictureId, decoded: Option<Picture> },
-    Written { open: u64, request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
-    Http { open: u64, request: RequestId, outcome: HttpOutcome, body: Vec<u8> },
+enum Out {
+    Read { request: RequestId, outcome: FileOutcome, bytes: Vec<u8> },
+    File { file: FileId, picture: Option<Picture> },
+    Sent { job: u64, picture: PictureId, decoded: Option<Picture> },
+    Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
+    Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8> },
+    Dropped { zone: String, files: Vec<Dropped> },
     Skipped,
 }
 
-/// The plug-ins' I/O thread (`plugin-io`), or their HTTP thread (`plugin-http`, so a slow server holds up no read
-/// or write): jobs in, results out to the window's results, and a wake after each. It skips the jobs of a panel that
-/// closed (a write too: nothing is written for a plug-in that is gone; a request is not sent), a request on its way
-/// stops at its next round once its panel closed, and the thread ends when the [`Plugins`] that made it goes. The I/O
-/// thread holds a COM apartment for Explorer.
-struct Worker {
-    jobs: mpsc::Sender<IoJob>,
-}
-
-impl Worker {
-    fn spawn(name: &str, wake: Arc<dyn Fn() + Send + Sync>, seen: Arc<AtomicU64>, back: mpsc::Sender<Back>, system: System) -> Option<Worker> {
-        let (jobs, rx) = mpsc::channel::<IoJob>();
-        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
-            let _apartment = crate::util::Apartment::enter();
-            while let Ok(job) = rx.recv() {
-                let open = job.open();
-                let cancelled = || seen.load(Ordering::Acquire) != open;
-                let out = if cancelled() { Done::Skipped } else { work(job, &system, &cancelled) };
-                if back.send(Back::Io(out)).is_err() {
-                    return;
-                }
-                wake();
-            }
-        });
-        match spawned {
-            Ok(_) => Some(Worker { jobs }),
-            Err(e) => {
-                log(&format!("plugins: the thread {name} could not start ({e})"));
-                None
-            }
+/// The plug-ins' I/O loop (`plugin-io`, holding a COM apartment for Explorer) or HTTP loop (`plugin-http`, so a slow
+/// server holds up no read or write): one job a turn, its result to the window and a wake after it. A job whose
+/// generation is not the live one is not carried out (nothing is read, written, shown or sent for a session that
+/// stopped) and comes back skipped; a request on its way stops at its next round once its generation went.
+fn worker(rx: mpsc::Receiver<IoJob>, live: Arc<AtomicU64>, back: mpsc::Sender<Back>, wake: Wake, system: System, com: bool) -> impl FnMut(bool) -> Turn + Send + 'static {
+    let mut apartment = None;
+    move |block| {
+        if block && com && apartment.is_none() {
+            apartment = Some(crate::util::Apartment::enter());
         }
+        let job = if block {
+            match rx.recv() {
+                Ok(j) => j,
+                Err(_) => return Turn::Ended,
+            }
+        } else {
+            match rx.try_recv() {
+                Ok(j) => j,
+                Err(mpsc::TryRecvError::Empty) => return Turn::Idle,
+                Err(mpsc::TryRecvError::Disconnected) => return Turn::Ended,
+            }
+        };
+        let gen = job.stamp.gen;
+        let cancelled = || live.load(Ordering::Acquire) != gen;
+        let out = if cancelled() { Out::Skipped } else { work(job.work, &system, &cancelled) };
+        if back.send(Back::Io(Done { stamp: job.stamp, out })).is_err() {
+            return Turn::Ended;
+        }
+        wake();
+        Turn::Did
     }
 }
 
-/// One job, on the plug-ins' I/O or HTTP thread; `cancelled` says the job's panel closed.
-fn work(job: IoJob, system: &System, cancelled: &dyn Fn() -> bool) -> Done {
-    match job {
-        IoJob::Read { open, request, path, budget } => {
+/// One job, on the plug-ins' I/O or HTTP thread; `cancelled` says the job's generation went.
+fn work(work: Work, system: &System, cancelled: &dyn Fn() -> bool) -> Out {
+    match work {
+        Work::Read { request, path, budget } => {
             let (outcome, bytes) = read_file(&path, budget);
-            Done::Read { open, request, outcome, bytes }
+            Out::Read { request, outcome, bytes }
         }
-        IoJob::File { open, file, path } => Done::File { open, file, picture: decode_file(&path) },
-        IoJob::Sent { open, picture, bytes } => Done::Sent { open, picture, decoded: Picture::from_encoded(&bytes) },
-        IoJob::Write { open, request, name, bytes, beside } => {
+        Work::File { file, path } => Out::File { file, picture: decode_file(&path) },
+        Work::Sent { job, picture, bytes } => Out::Sent { job, picture, decoded: Picture::from_sent(&bytes) },
+        Work::Write { request, name, bytes, beside } => {
             let outcome = write_out(&name, &bytes, beside.as_deref(), || (system.downloads)());
             if let Err(e) = &outcome {
                 log(&format!("plugins: {name:?} was not written ({e:?})"));
             }
-            Done::Written { open, request, outcome }
+            Out::Written { request, outcome }
         }
-        IoJob::Reveal { path, .. } => {
+        Work::Reveal { path } => {
             (system.reveal)(&path);
-            Done::Skipped
+            Out::Skipped
         }
-        IoJob::Http { open, request, job } => match (system.http)(&job, cancelled) {
-            Some((outcome, body)) => Done::Http { open, request, outcome, body },
-            None => Done::Skipped,
+        // Stopped on its way: told as unreachable, which the window drops as its generation went.
+        Work::Http { request, job } => match (system.http)(&job, cancelled) {
+            Some((outcome, body)) => Out::Http { request, outcome, body },
+            None => Out::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new() },
         },
+        Work::Drop { zone, paths, accept, multiple } => Out::Dropped { zone, files: dropped_files(&paths, &accept, multiple) },
     }
 }
 
@@ -901,11 +1132,18 @@ fn picture_bytes(p: &Picture) -> u64 {
     u64::from(w) * u64::from(h) * 4
 }
 
+/// Takes `n` off a count. A count that would go below nothing is a fault of the books (the tests catch it); it stops
+/// at nothing.
+fn release(count: &mut u64, n: u64) {
+    debug_assert!(n <= *count, "a count would go below nothing: {count} - {n}");
+    *count = count.saturating_sub(n);
+}
+
 /// The open plug-in, as the window's thread knows it.
 struct Open {
-    /// This panel's number: the jobs it started and its plug-in's answers carry it, and a result for another panel
-    /// is dropped.
-    seq: u64,
+    /// This session's generation: the jobs it started and its plug-in's answers carry it, and a result of another is
+    /// dropped.
+    gen: u64,
     index: usize,
     /// The plug-in's thread, while it runs; `None` once it stopped and the panel stays to say so.
     calls: Option<mpsc::Sender<Call>>,
@@ -914,25 +1152,38 @@ struct Open {
     /// is at work.
     busy: usize,
     tree: Option<Rc<Tree>>,
+    /// The number of the tree on screen.
+    tree_number: u64,
     /// The dropped files the trees named as pictures, by the numbers the session gave them, with their sizes then.
     files: HashMap<FileId, (PathBuf, u64)>,
     /// The pictures the plug-in sent, decoded; `fresh` while no tree came since it arrived (a picture may come
     /// before the tree that shows it).
     sent: HashMap<PictureId, (Picture, bool)>,
-    /// The pictures the plug-in sent that are being decoded, with what each holds until it is done.
-    sending: HashMap<PictureId, u64>,
+    /// The decodes of sent pictures on their way, by job: the picture and what the job holds until it is done.
+    sending: HashMap<u64, (PictureId, u64)>,
+    /// The newest decode job of each sent picture on its way: an older one's result is dropped when it comes.
+    newest: HashMap<PictureId, u64>,
+    next_job: u64,
     /// The dropped files the tree shows as pictures, decoded (`None`: not a picture, or too large).
     decoded: HashMap<FileId, Option<Picture>>,
     /// The dropped files being decoded.
     decoding: Vec<FileId>,
     /// The bytes the pictures hold: decoded ones by their pixels, the ones being decoded by what they wait with.
     picture_bytes: u64,
-    /// The reads on their way by request, each with the bytes it was counted by, and their sum.
+    /// The reads on their way, or answered and not yet taken by the session, each with the bytes it was counted by
+    /// (its size when dropped), and their sum.
     reading_by: HashMap<RequestId, u64>,
     reading: u64,
-    /// The HTTP requests on their way by request, each with its body's bytes, and their sum.
+    /// The HTTP requests on their way, each counted by its body, and their sum.
     sending_by: HashMap<RequestId, u64>,
     sending_http: u64,
+    /// The HTTP answers handed to the plug-in's thread and not yet taken by the session, each counted by its body,
+    /// and their sum.
+    receiving_by: HashMap<RequestId, u64>,
+    receiving: u64,
+    /// The writes on their way, each with its bytes, and their sum.
+    writing_by: HashMap<RequestId, u64>,
+    writing: u64,
     notice: Option<Notice>,
 }
 
@@ -958,7 +1209,79 @@ impl Open {
             *fresh = false;
             keep
         });
-        self.picture_bytes = self.picture_bytes.saturating_sub(freed);
+        release(&mut self.picture_bytes, freed);
+    }
+
+    /// The session's generation ended with the panel staying (out of time, stopped): nothing on its way for it will
+    /// be carried out or taken, so what it held is let go now. The pictures drawn stay with the tree.
+    fn halt(&mut self) {
+        self.calls = None;
+        self.busy = 0;
+        self.reading_by.clear();
+        self.reading = 0;
+        self.sending_by.clear();
+        self.sending_http = 0;
+        self.receiving_by.clear();
+        self.receiving = 0;
+        self.writing_by.clear();
+        self.writing = 0;
+        let held: u64 = self.sending.drain().map(|(_, (_, held))| held).sum::<u64>() + self.decoding.len() as u64 * DECODE_RESERVE;
+        self.newest.clear();
+        self.decoding.clear();
+        release(&mut self.picture_bytes, held);
+    }
+
+    /// The tests' look at the books: each count is the sum of what it counts, and the pictures' bytes are those of
+    /// the pictures kept and the decodes on their way.
+    #[cfg(test)]
+    fn books(&self) -> Result<(), String> {
+        let sum = |m: &HashMap<RequestId, u64>| m.values().sum::<u64>();
+        if sum(&self.reading_by) != self.reading {
+            return Err(format!("reads: {} counted, {} on the list", self.reading, sum(&self.reading_by)));
+        }
+        if sum(&self.sending_by) != self.sending_http {
+            return Err(format!("requests: {} counted, {} on the list", self.sending_http, sum(&self.sending_by)));
+        }
+        if sum(&self.receiving_by) != self.receiving {
+            return Err(format!("answers: {} counted, {} on the list", self.receiving, sum(&self.receiving_by)));
+        }
+        if sum(&self.writing_by) != self.writing {
+            return Err(format!("writes: {} counted, {} on the list", self.writing, sum(&self.writing_by)));
+        }
+        let pictures = self.decoded.values().flatten().map(picture_bytes).sum::<u64>()
+            + self.sent.values().map(|(p, _)| picture_bytes(p)).sum::<u64>()
+            + self.sending.values().map(|(_, held)| held).sum::<u64>()
+            + self.decoding.len() as u64 * DECODE_RESERVE;
+        if pictures != self.picture_bytes {
+            return Err(format!("pictures: {} counted, {pictures} held", self.picture_bytes));
+        }
+        Ok(())
+    }
+
+    /// The tests' look once nothing is on its way: no read, request, write or decode is still counted.
+    #[cfg(test)]
+    fn settled(&self) -> Result<(), String> {
+        self.books()?;
+        if !self.reading_by.is_empty()
+            || !self.sending_by.is_empty()
+            || !self.receiving_by.is_empty()
+            || !self.writing_by.is_empty()
+            || !self.sending.is_empty()
+            || !self.decoding.is_empty()
+        {
+            return Err(format!(
+                "still counted with nothing on its way: reads {:?}, requests {:?}, answers {:?}, writes {:?}, sent decodes {:?}, file decodes {:?}",
+                self.reading_by, self.sending_by, self.receiving_by, self.writing_by, self.sending, self.decoding
+            ));
+        }
+        Ok(())
+    }
+
+    /// The bytes the host holds for the plug-in: files read and not yet taken, requests' bodies on their way, answers
+    /// not yet taken, writes on their way, pictures. Never past [`MAX_HELD`].
+    #[cfg(test)]
+    fn held(&self) -> u64 {
+        self.reading + self.sending_http + self.receiving + self.writing + self.picture_bytes
     }
 }
 
@@ -986,18 +1309,21 @@ pub struct Plugins {
     /// shows.
     selected: Option<usize>,
     icons: HashMap<String, Option<Picture>>,
-    /// Told from the plug-ins' threads after each result, so the window's thread takes it ([`Plugins::poll`]).
-    wake: Arc<dyn Fn() + Send + Sync>,
+    wake: Wake,
     system: System,
+    runner: Runner,
     /// What the threads send back, and the end they send it on.
     results: mpsc::Receiver<Back>,
     results_to: mpsc::Sender<Back>,
-    /// The I/O thread and the HTTP thread, each started with its first job.
-    worker: Option<Worker>,
-    http: Option<Worker>,
-    /// The panel whose jobs are wanted (the open one's `seq`), shared with the I/O thread.
-    current: Arc<AtomicU64>,
-    seq: u64,
+    /// The I/O loop's and the HTTP loop's jobs, each loop started with its first job.
+    worker: Option<mpsc::Sender<IoJob>>,
+    http: Option<mpsc::Sender<IoJob>>,
+    /// The live generation (the open session's while its plug-in runs; 0 when none), shared with the plug-in's
+    /// thread and the I/O and HTTP threads. The window sets it when a session opens and clears it when the panel
+    /// closes or the plug-in stops; the plug-in's thread clears it when its session ends.
+    live: Arc<AtomicU64>,
+    /// Generations given out.
+    gens: u64,
     /// I/O jobs sent and not come back.
     pending: usize,
     /// The plug-in threads alive.
@@ -1008,22 +1334,22 @@ impl Plugins {
     /// A fixed list (the tests). `wake` is called on the plug-ins' threads whenever a result waits for
     /// [`Plugins::poll`].
     #[cfg(test)]
-    pub fn new(runtime: Box<dyn Runtime>, wake: Arc<dyn Fn() + Send + Sync>) -> Plugins {
+    pub fn new(runtime: Box<dyn Runtime>, wake: Wake) -> Plugins {
         Plugins::with_system(runtime, wake, System::real())
     }
 
     /// The plug-ins `scan` reads, now (at the start, on the window's thread) and again for each [`Plugins::rescan`].
-    pub fn scanned(scan: Scan, wake: Arc<dyn Fn() + Send + Sync>) -> Plugins {
+    pub fn scanned(scan: Scan, wake: Wake) -> Plugins {
         Plugins::scanned_with(scan, wake, System::real())
     }
 
-    pub fn scanned_with(scan: Scan, wake: Arc<dyn Fn() + Send + Sync>, system: System) -> Plugins {
+    pub fn scanned_with(scan: Scan, wake: Wake, system: System) -> Plugins {
         let mut p = Plugins::with_system(scan(), wake, system);
         p.scan = Some(scan);
         p
     }
 
-    pub fn with_system(runtime: Box<dyn Runtime>, wake: Arc<dyn Fn() + Send + Sync>, system: System) -> Plugins {
+    pub fn with_system(runtime: Box<dyn Runtime>, wake: Wake, system: System) -> Plugins {
         let icons = icons_of(&*runtime);
         let (results_to, results) = mpsc::channel();
         Plugins {
@@ -1035,15 +1361,26 @@ impl Plugins {
             icons,
             wake,
             system,
+            runner: Runner::Threads,
             results,
             results_to,
             worker: None,
             http: None,
-            current: Arc::new(AtomicU64::new(0)),
-            seq: 0,
+            live: Arc::new(AtomicU64::new(0)),
+            gens: 0,
             pending: 0,
             alive: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// The property test's: every loop is a turn the test takes.
+    #[cfg(test)]
+    fn stepped(runtime: Box<dyn Runtime>, system: System, scan: Option<Scan>) -> (Plugins, Rc<RefCell<Vec<Task>>>) {
+        let tasks: Rc<RefCell<Vec<Task>>> = Rc::default();
+        let mut p = Plugins::with_system(runtime, Arc::new(|| {}), system);
+        p.runner = Runner::Steps(tasks.clone());
+        p.scan = scan;
+        (p, tasks)
     }
 
     pub fn is_open(&self) -> bool {
@@ -1119,30 +1456,45 @@ impl Plugins {
             log(&format!("plugin {id}: could not be opened"));
             return false;
         };
-        self.seq += 1;
-        let seq = self.seq;
+        self.gens += 1;
+        let gen = self.gens;
         let stop = Stop::new();
         let (calls, rx) = mpsc::channel::<Call>();
-        let (back, wake, thread_stop) = (self.results_to.clone(), self.wake.clone(), stop.clone());
         self.alive.fetch_add(1, Ordering::AcqRel);
-        let alive = Alive(self.alive.clone());
-        let started = std::thread::Builder::new().name(format!("plugin {id}")).spawn(move || run_plugin(seq, opener, thread_stop, rx, back, wake, alive));
-        if let Err(e) = started {
-            log(&format!("plugin {id}: its thread could not start ({e})"));
+        let mut plugin_loop = PluginLoop {
+            gen,
+            opener: Some(opener),
+            stop: stop.clone(),
+            calls: rx,
+            back: self.results_to.clone(),
+            wake: self.wake.clone(),
+            live: self.live.clone(),
+            running: None,
+            latest: Latest::default(),
+            waiting: VecDeque::new(),
+            ended: false,
+            _alive: Alive(self.alive.clone()),
+        };
+        // The generation is live before the loop can end it.
+        self.live.store(gen, Ordering::Release);
+        if !self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block)) {
+            self.live.store(0, Ordering::Release);
             return false;
         }
         log(&format!("plugin {id}: opened"));
-        self.current.store(seq, Ordering::Release);
         self.open = Some(Open {
-            seq,
+            gen,
             index,
             calls: Some(calls),
             stop,
             busy: 1,
             tree: None,
+            tree_number: 0,
             files: HashMap::new(),
             sent: HashMap::new(),
             sending: HashMap::new(),
+            newest: HashMap::new(),
+            next_job: 1,
             decoded: HashMap::new(),
             decoding: Vec::new(),
             picture_bytes: 0,
@@ -1150,6 +1502,10 @@ impl Plugins {
             reading: 0,
             sending_by: HashMap::new(),
             sending_http: 0,
+            receiving_by: HashMap::new(),
+            receiving: 0,
+            writing_by: HashMap::new(),
+            writing: 0,
             notice: None,
         });
         self.selected = None;
@@ -1175,43 +1531,41 @@ impl Plugins {
     }
 
     /// What the person did in the panel. Checked against the tree on screen first: an event for a component that
-    /// went, changed kind, was disabled, or a drop the zone no longer takes, is dropped here.
+    /// went, changed kind or was disabled, or a drop on a zone that went, is dropped here; the plug-in's thread checks
+    /// the event again against the latest tree before the session gets it. The paths of a drop are looked at on the
+    /// I/O thread, which hands the files the zone takes to the plug-in's thread.
     pub fn panel_event(&mut self, event: PanelEvent) -> Outcome {
-        let Some(tree) = self.open.as_ref().and_then(|o| o.tree.clone()) else { return Outcome::default() };
+        let Some(open) = self.open.as_ref() else { return Outcome::default() };
+        let Some(tree) = open.tree.clone() else { return Outcome::default() };
+        let stamp = Stamp { gen: open.gen, tree: open.tree_number };
+        let running = open.calls.is_some();
         match event {
             PanelEvent::Component(e) => {
                 if !event_fits(&tree, &e) {
                     log(&format!("plugin {}: an event no longer fits the panel; not handed on", self.open_id_or_empty()));
                     return Outcome::default();
                 }
-                self.call(Call::Event(e));
+                self.call(Call::Event { event: e, tree: stamp.tree });
             }
             PanelEvent::Dropped { id, paths } => {
-                let files: Vec<Dropped> = dropped_files(&tree, &id, paths)
-                    .into_iter()
-                    .filter_map(|(path, size)| {
-                        let name = path.file_name()?.to_string_lossy().into_owned();
-                        Some(Dropped { path, name, size })
-                    })
-                    .collect();
-                if files.is_empty() {
-                    return Outcome::default();
+                let Some(Kind::DropZone { accept, multiple, .. }) = tree.find(&id).map(|n| &n.kind) else { return Outcome::default() };
+                if running {
+                    let work = Work::Drop { zone: id, paths, accept: accept.clone(), multiple: *multiple };
+                    self.submit(IoJob { stamp, work });
                 }
-                log(&format!("plugin {}: {} file(s) dropped on {id}", self.open_id_or_empty(), files.len()));
-                self.call(Call::Drop { zone: id, files });
             }
         }
         Outcome::default()
     }
 
-    /// The person closes the panel (Esc, the window's hide, Alt+F4, a confirm step): a plug-in at work is stopped
-    /// at once; an idle one is told `Close` and stopped if it is not done in [`CLOSE_GRACE`]. Its thread ends within
-    /// a fuel slice of the stop, and the session goes with it. What the panel held (pictures, the reads and decodes
-    /// on their way) goes now. Nothing when none is open.
+    /// The person closes the panel (Esc, the window's hide, Alt+F4, a confirm step): the session's generation ends at
+    /// once (nothing queued for it is carried out), a plug-in at work is stopped at once, and an idle one is told
+    /// `Close` and stopped if it is not done in [`CLOSE_GRACE`] (at once when the grace's thread cannot start). Its
+    /// thread ends within a fuel slice of the stop, and the session goes with it. What the panel held goes now.
+    /// Nothing when none is open.
     pub fn close(&mut self) {
         let Some(open) = self.open.take() else { return };
-        // The I/O thread skips what is still queued for this panel.
-        self.current.store(0, Ordering::Release);
+        self.live.store(0, Ordering::Release);
         let id = self.runtime.plugins().get(open.index).map(|p| p.id.clone()).unwrap_or_default();
         match open.calls {
             None => log(&format!("plugin {id}: closed")),
@@ -1221,21 +1575,30 @@ impl Plugins {
             }
             Some(calls) => {
                 if calls.send(Call::Close).is_ok() {
-                    let stop = open.stop.clone();
-                    let _ = std::thread::Builder::new().name("plugin close".into()).spawn(move || {
-                        std::thread::sleep(CLOSE_GRACE);
-                        stop.stop();
+                    let mut grace = Some(open.stop.clone());
+                    let started = self.runner.run("plugin close".into(), move |block| {
+                        if block {
+                            std::thread::sleep(CLOSE_GRACE);
+                        }
+                        if let Some(stop) = grace.take() {
+                            stop.stop();
+                        }
+                        Turn::Ended
                     });
+                    if !started {
+                        open.stop.stop();
+                        log(&format!("plugin {id}: the grace for its close could not start; stopped at once"));
+                    }
                 }
                 log(&format!("plugin {id}: closed"));
             }
         }
     }
 
-    /// The panel goes without a word to the plug-in: it closed itself or stopped, and its thread has ended.
+    /// The panel goes without a word to the plug-in: it closed itself or stopped, or was removed; it is stopped.
     fn end(&mut self) {
         if let Some(open) = self.open.take() {
-            self.current.store(0, Ordering::Release);
+            self.live.store(0, Ordering::Release);
             open.stop.stop();
         }
     }
@@ -1243,27 +1606,27 @@ impl Plugins {
     /// The installed plug-ins changed (the store installed, removed, switched one off or on): they are read again
     /// (`plugins/` and `disabled.txt`) on a thread of their own, and [`Plugins::poll`] takes the new list with
     /// `rows_changed`. A plug-in removed or switched off whose panel is open has its panel closed and is stopped
-    /// then. `false` for a fixed list, or when the thread could not start.
+    /// then (its generation ends). `false` for a fixed list, or when the thread could not start.
     pub fn rescan(&mut self) -> bool {
         let Some(scan) = self.scan.clone() else { return false };
         self.scans += 1;
         let (number, back, wake) = (self.scans, self.results_to.clone(), self.wake.clone());
-        let started = std::thread::Builder::new().name("plugin scan".into()).spawn(move || {
-            let runtime = scan();
-            let icons = icons_of(&*runtime);
-            if back.send(Back::Scanned { scan: number, runtime, icons }).is_ok() {
-                wake();
+        let mut once = Some(scan);
+        self.runner.run("plugin scan".into(), move |_| {
+            if let Some(scan) = once.take() {
+                let runtime = scan();
+                let icons = icons_of(&*runtime);
+                if back.send(Back::Scanned { scan: number, runtime, icons }).is_ok() {
+                    wake();
+                }
             }
-        });
-        if let Err(e) = started {
-            log(&format!("plugins: the rescan could not start ({e})"));
-            return false;
-        }
-        true
+            Turn::Ended
+        })
     }
 
     /// The plug-ins read again take the old ones' place. The open panel's plug-in, if it is still among them, keeps
-    /// its panel; if it was removed or switched off, the panel goes and the plug-in is stopped at once.
+    /// its panel and its session's generation (its requests on their way are its session's, which goes on); if it
+    /// was removed or switched off, the panel goes, the generation ends and the plug-in is stopped at once.
     fn replace(&mut self, runtime: Box<dyn Runtime>, icons: HashMap<String, Option<Picture>>) -> Outcome {
         let open_id = self.open_plugin().map(|p| p.id.clone());
         self.runtime = runtime;
@@ -1337,9 +1700,24 @@ impl Plugins {
                 }
                 self.replace(runtime, icons)
             }
-            Back::Plugin { open, calls, result } => {
-                let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
+            Back::Plugin { gen, calls, answered, result } => {
+                let Some(o) = self.open.as_mut().filter(|o| o.gen == gen && o.calls.is_some()) else { return Outcome::default() };
                 o.busy = o.busy.saturating_sub(calls);
+                // The answers the session took: their bytes are no longer the window's to count.
+                for a in answered {
+                    match a {
+                        Answered::Read(r) => {
+                            if let Some(n) = o.reading_by.remove(&r) {
+                                release(&mut o.reading, n);
+                            }
+                        }
+                        Answered::Http(r) => {
+                            if let Some(n) = o.receiving_by.remove(&r) {
+                                release(&mut o.receiving, n);
+                            }
+                        }
+                    }
+                }
                 match result {
                     Ok(steps) => {
                         for step in steps {
@@ -1355,8 +1733,8 @@ impl Plugins {
         }
     }
 
-    /// The plug-in stopped. Out of time, the panel stays to say so (and so does a stop the program made while the
-    /// panel stayed); any other fault closes it.
+    /// The plug-in stopped, and its generation with it. Out of time, the panel stays to say so (and so does a stop
+    /// the program made while the panel stayed), and what was on its way for it is let go; any other fault closes it.
     fn fault(&mut self, fault: Fault) -> Outcome {
         let id = self.open_id_or_empty();
         let text = match fault {
@@ -1369,92 +1747,105 @@ impl Plugins {
             }
         };
         log(&format!("plugin {id}: stopped; {fault:?}"));
+        self.live.store(0, Ordering::Release);
         if let Some(o) = self.open.as_mut() {
-            o.calls = None;
-            o.busy = 0;
+            o.halt();
             o.notice = Some(Notice { text: text.into(), level: Level::Error });
         }
         Outcome::default()
     }
 
-    /// One result of the I/O thread.
+    /// One result of the I/O or HTTP thread. A result of a generation that is not the open session's live one is
+    /// dropped: what it held was let go when that generation ended.
     fn take_io(&mut self, done: Done) -> Outcome {
         self.pending = self.pending.saturating_sub(1);
-        match done {
-            Done::Skipped => {}
-            Done::Read { open, request, outcome, bytes } => {
-                let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
-                // The read's count comes off now; the bytes go to the plug-in at once and are not kept.
-                let counted = o.reading_by.remove(&request).unwrap_or(0);
-                o.reading = o.reading.saturating_sub(counted);
-                self.call(Call::FileRead { request, outcome, bytes });
-            }
-            Done::Written { open, request, outcome } => {
-                if self.open.as_ref().is_some_and(|o| o.seq == open) {
-                    self.call(Call::Written { request, outcome });
+        let Done { stamp, out } = done;
+        if matches!(out, Out::Skipped) {
+            return Outcome::default();
+        }
+        let id = self.open_id_or_empty();
+        let Some(o) = self.open.as_mut().filter(|o| o.gen == stamp.gen && o.calls.is_some()) else { return Outcome::default() };
+        match out {
+            Out::Skipped => {}
+            // The read stays counted until the session takes the answer.
+            Out::Read { request, outcome, bytes } => self.call(Call::FileRead { request, outcome, bytes }),
+            Out::Written { request, outcome } => {
+                if let Some(n) = o.writing_by.remove(&request) {
+                    release(&mut o.writing, n);
                 }
+                self.call(Call::Written { request, outcome });
             }
-            Done::Http { open, request, outcome, body } => {
-                let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
-                let counted = o.sending_by.remove(&request).unwrap_or(0);
-                o.sending_http = o.sending_http.saturating_sub(counted);
+            Out::Http { request, outcome, body } => {
+                if let Some(n) = o.sending_by.remove(&request) {
+                    release(&mut o.sending_http, n);
+                }
+                // Counted from now by the answer's body, until the session takes it; an answer past what may wait for
+                // the session is told `too_large`, and its body is let go here.
+                let size = body.len() as u64;
+                let (outcome, body) = if o.receiving + size > MAX_RECEIVING {
+                    log(&format!("plugin {id}: an answer past the host's limit of answers waiting; answered too_large"));
+                    (HttpOutcome::TooLarge, Vec::new())
+                } else {
+                    (outcome, body)
+                };
+                let size = body.len() as u64;
+                o.receiving_by.insert(request, size);
+                o.receiving += size;
                 self.call(Call::Http { request, outcome, body });
             }
-            Done::File { open, file, picture } => {
-                let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
-                o.decoding.retain(|f| *f != file);
-                o.picture_bytes = o.picture_bytes.saturating_sub(DECODE_RESERVE);
-                let shown = o.tree.as_ref().is_some_and(|t| names(t, pui::Picture::File { file }));
-                // A picture the tree stopped showing while it was decoded is let go at once.
-                if shown {
-                    o.picture_bytes += picture.as_ref().map_or(0, picture_bytes);
-                    o.decoded.insert(file, picture);
+            Out::File { file, picture } => {
+                if o.decoding.contains(&file) {
+                    o.decoding.retain(|f| *f != file);
+                    release(&mut o.picture_bytes, DECODE_RESERVE);
+                    let shown = o.tree.as_ref().is_some_and(|t| names(t, pui::Picture::File { file }));
+                    // A picture the tree stopped showing while it was decoded is let go at once.
+                    if shown {
+                        o.picture_bytes += picture.as_ref().map_or(0, picture_bytes);
+                        if let Some(Some(old)) = o.decoded.insert(file, picture) {
+                            release(&mut o.picture_bytes, picture_bytes(&old));
+                        }
+                    }
                 }
                 self.want_pictures();
             }
-            Done::Sent { open, picture, decoded } => {
-                let id = self.open_id_or_empty();
-                let Some(o) = self.open.as_mut().filter(|o| o.seq == open) else { return Outcome::default() };
-                let held = o.sending.remove(&picture).unwrap_or(0);
-                o.picture_bytes = o.picture_bytes.saturating_sub(held);
-                match decoded {
-                    Some(p) => {
-                        o.picture_bytes += picture_bytes(&p);
-                        // Fresh while no tree that shows it has come: the tree on screen may already be that tree.
-                        let shown = o.tree.as_ref().is_some_and(|t| names(t, pui::Picture::Sent { picture }));
-                        if let Some((old, _)) = o.sent.insert(picture, (p, !shown)) {
-                            o.picture_bytes = o.picture_bytes.saturating_sub(picture_bytes(&old));
+            Out::Sent { job, picture, decoded } => {
+                if let Some((_, held)) = o.sending.remove(&job) {
+                    release(&mut o.picture_bytes, held);
+                }
+                // A newer decode of the same picture is on its way: this one's result is out of date.
+                if o.newest.get(&picture) == Some(&job) {
+                    o.newest.remove(&picture);
+                    match decoded {
+                        Some(p) => {
+                            o.picture_bytes += picture_bytes(&p);
+                            // Fresh while no tree that shows it has come: the tree on screen may already be that tree.
+                            let shown = o.tree.as_ref().is_some_and(|t| names(t, pui::Picture::Sent { picture }));
+                            if let Some((old, _)) = o.sent.insert(picture, (p, !shown)) {
+                                release(&mut o.picture_bytes, picture_bytes(&old));
+                            }
                         }
+                        None => log(&format!("plugin {id}: picture {} is not a picture it may send; not shown", picture.0)),
                     }
-                    None => log(&format!("plugin {id}: picture {} is not a picture it may send; not shown", picture.0)),
                 }
                 self.want_pictures();
+            }
+            Out::Dropped { zone, files } => {
+                if !files.is_empty() {
+                    log(&format!("plugin {id}: {} file(s) dropped on {zone}", files.len()));
+                    self.call(Call::Drop { zone, files, tree: stamp.tree });
+                }
             }
         }
         Outcome::default()
     }
 
-    /// A request for the plug-ins' HTTP thread, which starts with the first. `false` when it could not be handed over.
-    fn submit_http(&mut self, job: IoJob) -> bool {
-        if self.http.is_none() {
-            self.http = Worker::spawn("plugin-http", self.wake.clone(), self.current.clone(), self.results_to.clone(), self.system.clone());
-        }
-        let Some(w) = self.http.as_ref() else { return false };
-        if w.jobs.send(job).is_err() {
-            self.http = None;
-            return false;
-        }
-        self.pending += 1;
-        true
-    }
-
-    /// A job for the plug-ins' I/O thread, which starts with the first. `false` when it could not be handed over.
+    /// A job for the plug-ins' I/O loop, which starts with the first. `false` when it could not be handed over.
     fn submit(&mut self, job: IoJob) -> bool {
         if self.worker.is_none() {
-            self.worker = Worker::spawn("plugin-io", self.wake.clone(), self.current.clone(), self.results_to.clone(), self.system.clone());
+            self.worker = self.start_worker("plugin-io", true);
         }
         let Some(w) = self.worker.as_ref() else { return false };
-        if w.jobs.send(job).is_err() {
+        if w.send(job).is_err() {
             self.worker = None;
             return false;
         }
@@ -1462,11 +1853,35 @@ impl Plugins {
         true
     }
 
+    /// A request for the plug-ins' HTTP loop, which starts with the first. `false` when it could not be handed over.
+    fn submit_http(&mut self, job: IoJob) -> bool {
+        if self.http.is_none() {
+            self.http = self.start_worker("plugin-http", false);
+        }
+        let Some(w) = self.http.as_ref() else { return false };
+        if w.send(job).is_err() {
+            self.http = None;
+            return false;
+        }
+        self.pending += 1;
+        true
+    }
+
+    fn start_worker(&self, name: &str, com: bool) -> Option<mpsc::Sender<IoJob>> {
+        let (jobs, rx) = mpsc::channel::<IoJob>();
+        let turn = worker(rx, self.live.clone(), self.results_to.clone(), self.wake.clone(), self.system.clone(), com);
+        self.runner.run(name.into(), turn).then_some(jobs)
+    }
+
     /// The dropped files the tree shows as pictures and that are not decoded yet: as many as the limits let start
-    /// now; the rest wait for those to come back or for pictures to go.
+    /// now; the rest wait for those to come back or for pictures to go. None once the plug-in stopped.
     fn want_pictures(&mut self) {
         let Some(o) = self.open.as_ref() else { return };
+        if o.calls.is_none() {
+            return;
+        }
         let Some(tree) = o.tree.clone() else { return };
+        let stamp = Stamp { gen: o.gen, tree: o.tree_number };
         let mut wanted = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
             if let pui::Picture::File { file } = k {
@@ -1494,25 +1909,25 @@ impl Plugins {
             }
             o.decoding.push(file);
             o.picture_bytes += DECODE_RESERVE;
-            let seq = o.seq;
-            if !self.submit(IoJob::File { open: seq, file, path }) {
+            if !self.submit(IoJob { stamp, work: Work::File { file, path } }) {
                 if let Some(o) = self.open.as_mut() {
                     o.decoding.retain(|f| *f != file);
-                    o.picture_bytes = o.picture_bytes.saturating_sub(DECODE_RESERVE);
+                    release(&mut o.picture_bytes, DECODE_RESERVE);
                     o.decoded.insert(file, None);
                 }
             }
         }
     }
 
-    /// One step of the plug-in's, carried out. Reads, writes, decodes and 打开所在文件夹 go to the I/O thread; a
-    /// read past the limits is answered at once.
+    /// One step of the plug-in's, carried out. Reads, writes, decodes and 打开所在文件夹 go to the I/O thread and
+    /// requests to the HTTP thread, each stamped with the session's generation; one past the limits is answered at
+    /// once.
     fn act(&mut self, step: Step) -> Outcome {
         let id = self.open_id_or_empty();
         let Some(open) = self.open.as_mut() else { return Outcome { closed: true, ..Outcome::default() } };
-        let seq = open.seq;
+        let stamp = Stamp { gen: open.gen, tree: open.tree_number };
         match step {
-            Step::Ui { tree, files } => {
+            Step::Ui { tree, number, files } => {
                 // The session checked it; checked again, as everything drawn is.
                 if let Err(fault) = tree.check() {
                     log(&format!("plugin {id}: stopped; its tree failed the check: {fault:?}"));
@@ -1522,6 +1937,7 @@ impl Plugins {
                 open.files.extend(files.into_iter().map(|(f, p, s)| (f, (p, s))));
                 open.let_go(&tree);
                 open.tree = Some(Rc::new(tree));
+                open.tree_number = number;
                 // The dropped files the tree shows as pictures are decoded on the I/O thread, once each.
                 self.want_pictures();
             }
@@ -1534,12 +1950,13 @@ impl Plugins {
                 } else {
                     open.reading_by.insert(request, size);
                     open.reading += size;
-                    if self.submit(IoJob::Read { open: seq, request, path, budget: size }) {
+                    if self.submit(IoJob { stamp, work: Work::Read { request, path, budget: size } }) {
                         None
                     } else {
                         if let Some(open) = self.open.as_mut() {
-                            open.reading_by.remove(&request);
-                            open.reading = open.reading.saturating_sub(size);
+                            if let Some(n) = open.reading_by.remove(&request) {
+                                release(&mut open.reading, n);
+                            }
                         }
                         Some(FileOutcome::Failed)
                     }
@@ -1549,50 +1966,71 @@ impl Plugins {
                 }
             }
             Step::Write { request, name, bytes, beside } => {
-                if !self.submit(IoJob::Write { open: seq, request, name, bytes, beside }) {
+                let size = bytes.len() as u64;
+                if open.writing_by.len() >= MAX_WRITES || open.writing + size > MAX_WRITING {
+                    log(&format!("plugin {id}: a write past the host's limit of writes on their way; answered failed"));
+                    self.call(Call::Written { request, outcome: Err(WriteOutcome::Failed) });
+                    return Outcome::default();
+                }
+                open.writing_by.insert(request, size);
+                open.writing += size;
+                if !self.submit(IoJob { stamp, work: Work::Write { request, name, bytes, beside } }) {
+                    if let Some(open) = self.open.as_mut() {
+                        if let Some(n) = open.writing_by.remove(&request) {
+                            release(&mut open.writing, n);
+                        }
+                    }
                     self.call(Call::Written { request, outcome: Err(WriteOutcome::Failed) });
                 }
             }
             // On the HTTP thread, one after another; past the limits of requests on their way, `unreachable` at once.
             Step::Http { request, job } => {
                 let size = job.body.len() as u64;
-                if open.sending_by.len() >= MAX_REQUESTS || open.sending_http + size > MAX_SENDING {
+                if open.sending_by.len() + open.receiving_by.len() >= MAX_REQUESTS || open.sending_http + size > MAX_SENDING {
                     log(&format!("plugin {id}: a request past the host's limit of requests on their way; answered unreachable"));
                     self.call(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new() });
                     return Outcome::default();
                 }
                 open.sending_by.insert(request, size);
                 open.sending_http += size;
-                if !self.submit_http(IoJob::Http { open: seq, request, job }) {
+                if !self.submit_http(IoJob { stamp, work: Work::Http { request, job } }) {
                     if let Some(open) = self.open.as_mut() {
-                        open.sending_by.remove(&request);
-                        open.sending_http = open.sending_http.saturating_sub(size);
+                        if let Some(n) = open.sending_by.remove(&request) {
+                            release(&mut open.sending_http, n);
+                        }
                     }
                     self.call(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new() });
                 }
             }
-            Step::Picture { picture, bytes } => {
-                let held = bytes.len() as u64 + DECODE_RESERVE;
-                // A picture sent again before the last of that id was decoded: the newer one counts instead.
-                let before = open.sending.remove(&picture).unwrap_or(0);
-                open.picture_bytes = open.picture_bytes.saturating_sub(before);
-                if open.picture_bytes + held > MAX_PICTURE_BYTES {
+            // Counted by the decode on its way, by its bytes and what its header says decoding takes (past
+            // [`MAX_SENT_DECODE`] it is not decoded at all), each decode by itself: an older decode of the same
+            // picture still on its way counts until it comes back (its result is then dropped for the newer).
+            Step::Picture { picture, bytes, decode } => {
+                let held = bytes.len() as u64 + decode;
+                if decode > MAX_SENT_DECODE || open.picture_bytes + held > MAX_PICTURE_BYTES {
                     log(&format!("plugin {id}: picture {} is past the host's limit for pictures; not shown", picture.0));
                     return Outcome::default();
                 }
+                let job = open.next_job;
+                open.next_job += 1;
                 open.picture_bytes += held;
-                open.sending.insert(picture, held);
-                if !self.submit(IoJob::Sent { open: seq, picture, bytes }) {
+                open.sending.insert(job, (picture, held));
+                open.newest.insert(picture, job);
+                if !self.submit(IoJob { stamp, work: Work::Sent { job, picture, bytes } }) {
                     if let Some(open) = self.open.as_mut() {
-                        open.sending.remove(&picture);
-                        open.picture_bytes = open.picture_bytes.saturating_sub(held);
+                        if let Some((_, held)) = open.sending.remove(&job) {
+                            release(&mut open.picture_bytes, held);
+                        }
+                        if open.newest.get(&picture) == Some(&job) {
+                            open.newest.remove(&picture);
+                        }
                     }
                 }
             }
             // The session lets one through per call, in answer to the person's action, for a file this plug-in wrote.
             Step::Reveal { path } => {
                 log(&format!("plugin {id}: shows the folder of a file it wrote"));
-                self.submit(IoJob::Reveal { open: seq, path });
+                self.submit(IoJob { stamp, work: Work::Reveal { path } });
             }
             Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
             Step::Close => {
@@ -1616,7 +2054,7 @@ impl Plugins {
         self.open.as_ref()?.notice.as_ref().map(|n| n.text.clone())
     }
 
-    /// Unit tests: waits for every call and job on its way and takes the results, as the window's thread would.
+    /// Tests: takes the threads' results until the plug-in has answered every call and every I/O job is back.
     #[cfg(test)]
     fn settle(&mut self) -> Outcome {
         let mut outcome = Outcome::default();
@@ -1637,19 +2075,19 @@ impl Drop for Plugins {
     }
 }
 
-/// Whether the tree names this picture.
+/// Whether the tree shows `picture` anywhere.
 fn names(tree: &Tree, picture: pui::Picture) -> bool {
-    let mut named = false;
-    collect_pictures(&tree.root, &mut |k| named |= k == picture);
-    named
+    let mut found = false;
+    collect_pictures(&tree.root, &mut |k| found |= k == picture);
+    found
 }
 
-/// Every picture a tree names: the `picture` components and the list rows' icons.
+/// Every picture the tree names: `picture` components and list rows' icons.
 fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect_pictures(c, f)),
         Kind::Picture { picture, .. } => f(*picture),
-        Kind::List { rows } => rows.iter().filter_map(|r| r.icon).for_each(f),
+        Kind::List { rows } => rows.iter().filter_map(|r| r.icon).for_each(&mut *f),
         _ => {}
     }
 }
@@ -1669,7 +2107,7 @@ mod panel_tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -1842,6 +2280,17 @@ mod panel_tests {
         while p.open.as_ref().is_some_and(|o| o.busy > 0) {
             one(p);
         }
+    }
+
+    /// A drop on zone `id`: its paths are looked at on the I/O thread, then the files handed to the plug-in, which
+    /// answers; the other I/O results are left for later.
+    fn drop_on(p: &mut Plugins, id: &str, paths: Vec<PathBuf>) {
+        let before = p.pending;
+        p.panel_event(PanelEvent::Dropped { id: id.into(), paths });
+        while p.pending > before {
+            one(p);
+        }
+        answered(p);
     }
 
     /// Waits until no plug-in thread is alive; how long it took.
@@ -2080,9 +2529,10 @@ mod panel_tests {
         assert!(h.p.open_row(0, "p"));
         h.p.settle();
         let events = |seen: &Seen| seen.lock().unwrap().iter().filter(|m| matches!(m, Got::Event(_))).count();
+        // Round 2, item 1: no settle between them. Every event below is made on the tree on screen, where go is
+        // enabled and every component is there, so the window's own check passes each; they queue behind the first
+        // click, which disables go, and the plug-in's thread checks each against the tree the session gave since.
         h.p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "go".into() }));
-        h.p.settle();
-        assert_eq!(events(&h.seen), 1);
         let stale = [
             pui::Event::Clicked { id: "go".into() },
             pui::Event::Clicked { id: "gone".into() },
@@ -2098,28 +2548,35 @@ mod panel_tests {
         let png = dir.join("a.png");
         std::fs::write(&png, b"x").unwrap();
         h.p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths: vec![png] });
+        assert_eq!(h.p.open.as_ref().unwrap().tree_number, 1, "all of it made on the first tree");
         h.p.settle();
-        assert_eq!(events(&h.seen), 1, "none of them reached the plug-in: {:?}", h.seen.lock().unwrap());
+        assert_eq!(events(&h.seen), 1, "only the first click reached the plug-in: {:?}", h.seen.lock().unwrap());
+        assert_eq!(h.p.open.as_ref().unwrap().tree_number, 2);
         assert!(h.files.lock().unwrap().is_empty(), "no file was handed over");
         h.p.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The drop is checked again on the program's side: folders and gone paths out first, then the zone's
-    /// extensions, then one file for a zone that takes one, so a folder first in the drop does not take the one
-    /// place.
+    /// Round 2, item 2: a drop's paths are looked at on the I/O thread: the ones the zone's extensions do not take,
+    /// gone paths and folders out first, and only then the first of the rest for a zone that takes one file, so a
+    /// gone or unaccepted first path does not push out a good second one.
     #[test]
-    fn a_drop_leaves_out_folders_before_it_takes_the_one_file() {
+    fn a_drop_filters_before_it_takes_the_one_file() {
         let dir = temp_dir("drop");
         let folder = dir.join("folder.png");
         std::fs::create_dir_all(&folder).unwrap();
-        let (txt, png) = (dir.join("b.txt"), dir.join("c.png"));
+        let (txt, png, png2) = (dir.join("b.txt"), dir.join("c.png"), dir.join("d.PNG"));
         std::fs::write(&txt, b"t").unwrap();
         std::fs::write(&png, b"pp").unwrap();
-        let tree = Tree { root: node("drop", Kind::DropZone { label: "d".into(), accept: vec!["png".into()], multiple: false }) };
-        let got = dropped_files(&tree, "drop", vec![folder.clone(), dir.join("gone.png"), txt.clone(), png.clone()]);
-        assert_eq!(got, [(png.clone(), 2)]);
-        assert_eq!(dropped_files(&tree, "other", vec![png.clone()]), [], "no such zone");
+        std::fs::write(&png2, b"ppp").unwrap();
+        let paths = vec![folder.clone(), dir.join("gone.png"), txt.clone(), png.clone(), png2.clone()];
+        let one = |p: &PathBuf, size| Dropped { path: p.clone(), name: p.file_name().unwrap().to_string_lossy().into_owned(), size };
+        assert_eq!(dropped_files(&paths, &["png".into()], false), [one(&png, 2)]);
+        assert_eq!(dropped_files(&paths, &["png".into()], true), [one(&png, 2), one(&png2, 3)]);
+        assert_eq!(dropped_files(&paths, &[], false), [one(&txt, 1)], "no list: the first file, past the folder and the gone one");
+        assert_eq!(dropped_files(&paths, &["gif".into()], true), []);
+        let many: Vec<PathBuf> = std::iter::repeat_n(png.clone(), MAX_LOOKED + 10).collect();
+        assert_eq!(dropped_files(&many, &[], true).len(), MAX_DROPPED, "at most this many handed on");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2216,8 +2673,7 @@ mod panel_tests {
         h.pictures = pictures;
         assert!(h.p.open_row(0, "p"));
         h.p.settle();
-        h.p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths });
-        answered(&mut h.p);
+        drop_on(&mut h.p, "drop", paths);
         let o = h.p.open.as_ref().unwrap();
         assert_eq!(o.files.len(), 200, "the tree's files, as the plug-in numbered them");
         assert!(o.decoding.len() <= MAX_DECODING && h.p.pending <= MAX_DECODING, "a few at a time: {} {}", o.decoding.len(), h.p.pending);
@@ -2415,8 +2871,29 @@ mod panel_tests {
         assert_eq!(installed.plugins().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["ok"]);
         assert_eq!(installed.icon("ok"), Some(icon));
         assert!(installed.opener("ok").is_some() && installed.opener("off").is_none());
-        assert_eq!(disabled(&root), BTreeSet::from(["off".to_string()]));
+        assert_eq!(read_switched_off(&root), Ok(BTreeSet::from(["off".to_string()])));
         assert!(Installed::scan(&data.join("none"), Limits::default()).plugins().is_empty(), "no plug-ins folder");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Round 2: a list of the plug-ins switched off that cannot be read (here, past its limit) leaves the last list
+    /// read in force rather than switching every plug-in on; no file at all is no plug-in switched off.
+    #[test]
+    fn an_unreadable_switched_off_list_keeps_the_last_one() {
+        let data = temp_dir("disabled");
+        let root = data.join("plugins");
+        std::fs::create_dir_all(&root).unwrap();
+        let off = Disabled::default();
+        assert_eq!(off.read(&root), BTreeSet::new(), "no file");
+        std::fs::write(root.join(DISABLED_FILE), "a\nb\n").unwrap();
+        assert_eq!(off.read(&root), BTreeSet::from(["a".to_string(), "b".to_string()]));
+        std::fs::write(root.join(DISABLED_FILE), vec![b'x'; MAX_MANIFEST as usize + 1]).unwrap();
+        assert!(read_switched_off(&root).is_err());
+        assert_eq!(off.read(&root), BTreeSet::from(["a".to_string(), "b".to_string()]), "the last list read");
+        std::fs::write(root.join(DISABLED_FILE), "c").unwrap();
+        assert_eq!(off.read(&root), BTreeSet::from(["c".to_string()]));
+        std::fs::remove_file(root.join(DISABLED_FILE)).unwrap();
+        assert_eq!(off.read(&root), BTreeSet::new(), "removed: none switched off");
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -2770,6 +3247,717 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    // Round 2: the session's generation, and the property test of the interleavings.
+
+    /// Gives one turn to the stepped loop at `i`; an ended loop is taken off the list.
+    fn turn_at(tasks: &Rc<RefCell<Vec<Task>>>, i: usize) -> Turn {
+        let mut task = tasks.borrow_mut().remove(i);
+        let t = task();
+        if t != Turn::Ended {
+            let mut list = tasks.borrow_mut();
+            let at = i.min(list.len());
+            list.insert(at, task);
+        }
+        t
+    }
+
+    /// Turns every stepped loop and takes every result until nothing has anything left to do; `after` sees each
+    /// result's outcome.
+    fn run_dry(p: &mut Plugins, tasks: &Rc<RefCell<Vec<Task>>>, after: &mut dyn FnMut(&mut Plugins, Outcome)) {
+        loop {
+            let mut did = false;
+            let mut i = 0;
+            while i < tasks.borrow().len() {
+                match turn_at(tasks, i) {
+                    Turn::Did => {
+                        did = true;
+                        i += 1;
+                    }
+                    // Taken off the list: the next one is at the same place.
+                    Turn::Ended => did = true,
+                    Turn::Idle => i += 1,
+                }
+            }
+            while let Ok(back) = p.results.try_recv() {
+                did = true;
+                let o = p.take(back);
+                after(p, o);
+            }
+            if !did {
+                return;
+            }
+        }
+    }
+
+    /// Round 2, item 7: a plug-in out of time (or stopped) ends its generation with it: the write, the 打开所在文件夹
+    /// and the HTTP request its session asked for just before are not carried out, whether the window had handed
+    /// them to the I/O and HTTP threads before the plug-in stopped or took them after, and what they held is let go.
+    #[test]
+    fn nothing_queued_is_carried_out_after_the_plugin_stops() {
+        for timed in [true, false] {
+            for window_first in [true, false] {
+                let ran: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+                let (r1, r2, r3) = (ran.clone(), ran.clone(), ran.clone());
+                let dir = temp_dir("gen-stop");
+                let into = dir.clone();
+                let system = System {
+                    downloads: Arc::new(move || {
+                        r1.lock().unwrap().push("write");
+                        Some(into.clone())
+                    }),
+                    reveal: Arc::new(move |_: &Path| r2.lock().unwrap().push("reveal")),
+                    http: Arc::new(move |_: &HttpJob, _: &dyn Fn() -> bool| {
+                        r3.lock().unwrap().push("http");
+                        Some((HttpOutcome::Unreachable, Vec::new()))
+                    }),
+                };
+                let shown = dir.join("a.txt");
+                let script: Script = Box::new(move |got, _| match got {
+                    Got::Open => Ok(vec![ui(node(
+                        "root",
+                        Kind::Column { children: vec![node("go", Kind::Button { label: "go".into(), enabled: true }), node("spin", Kind::Button { label: "s".into(), enabled: true })] },
+                    ))]),
+                    Got::Event(pui::Event::Clicked { id }) if id == "go" => Ok(vec![
+                        Action::Write { request: RequestId(1), name: "a.txt".into(), bytes: b"a".to_vec(), beside: None },
+                        Action::Reveal { path: shown.clone() },
+                        http_action(2, Method::Post, 9, "/", b"body"),
+                    ]),
+                    Got::Event(pui::Event::Clicked { id }) if id == "spin" => Err(Fault::Trap(if timed { Trap::Time } else { Trap::Cancelled })),
+                    _ => Ok(vec![]),
+                });
+                let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+                let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen, files, pictures));
+                let (mut p, tasks) = Plugins::stepped(runtime, system, None);
+                assert!(p.open_row(0, "p"));
+                run_dry(&mut p, &tasks, &mut |_, _| {});
+                assert!(p.open.as_ref().unwrap().tree.is_some());
+                p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "go".into() }));
+                p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "spin".into() }));
+                assert_eq!(tasks.borrow().len(), 1, "only the plug-in's loop so far");
+                assert_eq!(turn_at(&tasks, 0), Turn::Did, "go");
+                if window_first {
+                    // The window hands the write, the folder and the request on before the plug-in stops.
+                    p.poll();
+                    assert_eq!(p.pending, 3);
+                    assert_eq!(turn_at(&tasks, 0), Turn::Ended, "spin: the plug-in stops");
+                } else {
+                    // The plug-in stops before the window took what go asked for.
+                    assert_eq!(turn_at(&tasks, 0), Turn::Ended, "spin: the plug-in stops");
+                    assert_eq!(p.live.load(Ordering::Acquire), 0, "its generation ended with it, before the window heard");
+                }
+                run_dry(&mut p, &tasks, &mut |_, _| {});
+                assert_eq!(*ran.lock().unwrap(), Vec::<&str>::new(), "timed {timed}, window first {window_first}");
+                let o = p.open.as_ref().unwrap();
+                assert_eq!(o.notice.as_ref().unwrap().text, if timed { TIMED_OUT } else { CANCELLED });
+                o.settled().unwrap();
+                assert_eq!(p.pending, 0);
+                assert!(!dir.join("a.txt").exists());
+                p.close();
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// #61 review P1: a plug-in that asks for 16 more reads for each answer while it takes its time cannot pile the
+    /// answers up in the host: a read counts from when it is asked for until the session took its answer, so the
+    /// reads on their way and the answers waiting for the session together stay within the limits, and one past
+    /// them is answered `failed` (no bytes) at once.
+    #[test]
+    fn answers_waiting_for_the_plugin_count_until_it_takes_them() {
+        let dir = temp_dir("pile");
+        let file = dir.join("f.bin");
+        std::fs::write(&file, vec![7u8; 4096]).unwrap();
+        let mut next = 100u32;
+        let mut h = scripted(Box::new(move |m, ctx| {
+            let path = ctx.files[&FileId(1)].path.clone();
+            let mut reads = |n: u32| {
+                (0..n)
+                    .map(|_| {
+                        next += 1;
+                        Action::Read { request: RequestId(next), file: FileId(1), path: path.clone() }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            Ok(match m {
+                Got::Open => vec![ui(node("r", Kind::Divider))],
+                Got::Input(t) if t == "go" => reads(16),
+                Got::File { .. } => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    reads(16)
+                }
+                _ => vec![],
+            })
+        }));
+        h.files.lock().unwrap().insert(FileId(1), Dropped { path: file.clone(), name: "f.bin".into(), size: 4096 });
+        assert!(h.p.open_row(0, "p"));
+        h.p.settle();
+        h.p.input("go");
+        let t = Instant::now();
+        let mut most = 0;
+        while t.elapsed() < Duration::from_millis(600) {
+            if let Ok(back) = h.p.results.recv_timeout(Duration::from_millis(20)) {
+                h.p.take(back);
+            }
+            let o = h.p.open.as_ref().unwrap();
+            o.books().unwrap();
+            assert!(o.reading_by.len() <= MAX_READS && o.reading <= MAX_READING && o.held() <= MAX_HELD);
+            most = most.max(o.reading_by.len());
+        }
+        assert_eq!(most, MAX_READS, "the plug-in did reach the limit");
+        let with_data = h.seen.lock().unwrap().iter().filter(|g| matches!(g, Got::File { len, .. } if *len > 0)).count();
+        let refused = h.seen.lock().unwrap().iter().filter(|g| matches!(g, Got::File { outcome: FileOutcome::Failed, .. })).count();
+        assert!(with_data > 0 && refused > 0, "answered with data {with_data}, refused {refused}");
+        h.p.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #61 review P1: HTTP answers waiting for the session count too: requests on their way and answers not yet
+    /// taken together are within the requests' limit, and an answer past the bytes that may wait is told
+    /// `too_large` with its body let go.
+    #[test]
+    fn http_answers_waiting_for_the_plugin_are_bounded() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let script: Script = Box::new(|got, _| {
+            Ok(match got {
+                Got::Open => vec![ui(node("t", Kind::Divider))],
+                Got::Input(t) if t == "go" => (1..=3).map(|r| http_action(r, Method::Get, 9, "/", &[])).collect(),
+                _ => vec![],
+            })
+        });
+        let system = System {
+            downloads: Arc::new(|| None),
+            reveal: Arc::new(|_: &Path| {}),
+            http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| Some((HttpOutcome::Response { status: 200, headers: vec![] }, vec![0; 10]))),
+        };
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, system, None);
+        assert!(p.open_row(0, "p"));
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        p.input("go");
+        assert_eq!(turn_at(&tasks, 0), Turn::Did);
+        p.poll();
+        // As if most of what may wait were already waiting: the next answer past it is not kept.
+        p.open.as_mut().unwrap().receiving = MAX_RECEIVING - 15;
+        p.open.as_mut().unwrap().receiving_by.insert(RequestId(99), MAX_RECEIVING - 15);
+        let http = tasks.borrow().len() - 1;
+        for _ in 0..3 {
+            assert_eq!(turn_at(&tasks, http), Turn::Did);
+        }
+        p.poll();
+        let o = p.open.as_ref().unwrap();
+        assert_eq!(o.sending_by.len(), 0);
+        assert_eq!(o.receiving_by.len(), 4, "the three answers wait for the session, each holding a request's place");
+        assert_eq!(o.receiving, MAX_RECEIVING - 15 + 10, "the first with its body; the second and third told too_large, without");
+        assert!(o.held() <= MAX_HELD && o.receiving <= MAX_RECEIVING);
+        o.books().unwrap();
+        p.open.as_mut().unwrap().receiving_by.remove(&RequestId(99));
+        p.open.as_mut().unwrap().receiving -= MAX_RECEIVING - 15;
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        let got = seen.lock().unwrap().iter().filter_map(|g| if let Got::Http { request, outcome, len } = g { Some((request.0, outcome.clone(), *len)) } else { None }).collect::<Vec<_>>();
+        assert_eq!(got[0], (1, HttpOutcome::Response { status: 200, headers: vec![] }, 10));
+        assert_eq!(got[1..], [(2, HttpOutcome::TooLarge, 0), (3, HttpOutcome::TooLarge, 0)]);
+        p.open.as_ref().unwrap().settled().unwrap();
+    }
+
+    /// Round 2, item 3: a picture sent again and again in one batch is decoded once, and a decode left behind by a
+    /// newer one is counted until it comes back, then dropped for the newer: the pictures' count is always what is
+    /// held, and comes back to the pictures kept.
+    #[test]
+    fn a_picture_sent_again_is_decoded_once_a_batch_and_counted_by_its_decodes() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let mut png = Vec::new();
+        image_png(&mut png);
+        pictures.lock().unwrap().insert(PictureId(1), png);
+        let script: Script = Box::new(|got, _| {
+            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new() }));
+            Ok(match got {
+                Got::Open => vec![shown],
+                Got::Input(_) => vec![Action::Picture(PictureId(1)), Action::Picture(PictureId(1)), Action::Picture(PictureId(1)), shown],
+                _ => vec![],
+            })
+        });
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen, files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p"));
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        p.input("a");
+        assert_eq!(turn_at(&tasks, 0), Turn::Did);
+        p.poll();
+        assert_eq!(p.pending, 1, "one decode for the three copies");
+        // A second batch while the first decode waits: two decodes on their way, each counted.
+        p.input("b");
+        assert_eq!(turn_at(&tasks, 0), Turn::Did);
+        p.poll();
+        let o = p.open.as_ref().unwrap();
+        assert_eq!((o.sending.len(), p.pending), (2, 2));
+        o.books().unwrap();
+        run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
+        let o = p.open.as_ref().unwrap();
+        o.settled().unwrap();
+        assert_eq!(o.sent.len(), 1);
+        assert_eq!(o.picture_bytes, 3 * 4, "the one picture kept, 3 × 1 pixels");
+        assert_eq!(p.panel_scene().unwrap().pictures.len(), 1);
+    }
+
+    /// #61 review B1: a plug-in's picture is counted by what its header says decoding takes, before it is decoded:
+    /// a small PNG that says thousands of pixels a side is not decoded at all.
+    #[test]
+    fn a_picture_that_says_too_many_pixels_is_not_decoded() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let mut bomb = Vec::new();
+        png_saying(&mut bomb, 5_000, 5_000);
+        assert_eq!(Picture::sent_size(&bomb), Some((5_000, 5_000)));
+        pictures.lock().unwrap().insert(PictureId(1), bomb);
+        let script: Script = Box::new(|got, _| {
+            Ok(match got {
+                Got::Open => vec![Action::Picture(PictureId(1)), ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new() }))],
+                _ => vec![],
+            })
+        });
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen, files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p"));
+        assert_eq!(turn_at(&tasks, 0), Turn::Did);
+        p.poll();
+        assert_eq!(p.pending, 0, "no decode started");
+        let o = p.open.as_ref().unwrap();
+        assert_eq!((o.picture_bytes, o.sent.len()), (0, 0));
+        assert!(p.panel_scene().unwrap().pictures.is_empty());
+    }
+
+    /// A small seeded generator for the property test (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    /// What the property test sees from outside the program: the sessions that stopped (closed by the test, or by
+    /// their own fault or close), and what the system was asked to do, by the session that asked. The writes are
+    /// files in `out`, named after their session.
+    struct World {
+        stopped: Mutex<BTreeSet<u32>>,
+        done: Mutex<Vec<(String, u32)>>,
+        out: PathBuf,
+        writes: Mutex<BTreeSet<String>>,
+    }
+
+    impl World {
+        /// The session stops: the writes made so far are taken as made before, so any file of it found later was
+        /// written after its stop.
+        fn stop(&self, session: u32) {
+            self.new_writes();
+            self.stopped.lock().unwrap().insert(session);
+        }
+
+        /// The files written since the last look, each checked as carried out for its session.
+        fn new_writes(&self) {
+            let names: Vec<String> = std::fs::read_dir(&self.out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            for name in names {
+                if self.writes.lock().unwrap().insert(name.clone()) {
+                    self.carry_out("a write", session_in(&name));
+                }
+            }
+        }
+
+        /// The system does `what` for `session`: never once it stopped.
+        fn carry_out(&self, what: &str, session: u32) {
+            assert!(!self.stopped.lock().unwrap().contains(&session), "{what} carried out for session {session} after it stopped");
+            self.done.lock().unwrap().push((what.to_string(), session));
+        }
+    }
+
+    /// The session's number in a name the property test gave: `s<n>` up to the first character that is no digit.
+    fn session_in(text: &str) -> u32 {
+        let at = text.find('s').expect("a session's name") + 1;
+        text[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().expect("a session number")
+    }
+
+    /// What the property test's plug-in was handed.
+    enum Handed {
+        Open,
+        Input,
+        Event(pui::Event),
+        Drop,
+        Answer,
+        Close,
+    }
+
+    /// The property test's plug-in: each open is a session of its own, numbered, that draws trees at random and asks
+    /// for reads, writes, requests, pictures (the same one twice in a batch at times) and 打开所在文件夹, each named
+    /// after it; it stops itself now and then (out of time, stopped, closed). It checks every event and drop it is
+    /// handed against the latest tree it gave.
+    struct Fuzzed {
+        session: u32,
+        rng: Rng,
+        world: Arc<World>,
+        latest: Option<Tree>,
+        go: bool,
+        zone: bool,
+        multiple: bool,
+        rows: Vec<String>,
+        pictures: Vec<PictureId>,
+        files: BTreeMap<FileId, Dropped>,
+        next: u32,
+        png: Vec<u8>,
+    }
+
+    impl Fuzzed {
+        fn tree(&self) -> Tree {
+            let icon = self.files.keys().next().map(|f| pui::Picture::File { file: *f });
+            let rows = self.rows.iter().map(|r| pui::ListRow { id: r.clone(), icon, title: r.clone(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
+            let mut children = vec![node("go", Kind::Button { label: "go".into(), enabled: self.go }), node("re", Kind::Button { label: "re".into(), enabled: true }), node("l", Kind::List { rows })];
+            if self.zone {
+                children.push(node("drop", Kind::DropZone { label: "d".into(), accept: vec!["png".into(), "txt".into()], multiple: self.multiple }));
+            }
+            for p in &self.pictures {
+                children.push(node(&format!("p{}", p.0), Kind::Picture { picture: pui::Picture::Sent { picture: *p }, caption: String::new() }));
+            }
+            Tree { root: node("root", Kind::Column { children }) }
+        }
+
+        fn request(&mut self) -> RequestId {
+            self.next += 1;
+            RequestId(self.next)
+        }
+
+        fn reads(&mut self) -> Vec<Action> {
+            let files: Vec<(FileId, PathBuf)> = self.files.iter().map(|(f, d)| (*f, d.path.clone())).collect();
+            if files.is_empty() {
+                return Vec::new();
+            }
+            (0..1 + self.rng.below(3))
+                .map(|_| {
+                    let (file, path) = files[self.rng.below(files.len() as u64) as usize].clone();
+                    Action::Read { request: self.request(), file, path }
+                })
+                .collect()
+        }
+
+        fn http(&mut self) -> Action {
+            let request = self.request();
+            let url = format!("https://example.com/s{}/{}", self.session, request.0);
+            Action::Http { request, method: Method::Post, target: ft_plugin_core::url::parse(&url).unwrap(), url, headers: vec![], body: vec![2; 8] }
+        }
+
+        fn respond(&mut self, handed: Handed) -> Result<Vec<Action>, Fault> {
+            if let Handed::Event(e) = &handed {
+                let latest = self.latest.as_ref().expect("an event before any tree");
+                assert!(event_fits(latest, e), "session {} was handed an event of a tree it replaced: {e:?}", self.session);
+            }
+            if !matches!(handed, Handed::Close) && self.rng.chance(3) {
+                self.world.stop(self.session);
+                return Err(Fault::Trap(if self.rng.chance(50) { Trap::Time } else { Trap::Cancelled }));
+            }
+            let s = self.session;
+            let mut out = Vec::new();
+            match handed {
+                Handed::Event(pui::Event::Clicked { id }) if id == "go" => {
+                    self.go = false;
+                    let request = self.request();
+                    out.push(Action::Write { request, name: format!("s{s}-{}.txt", request.0), bytes: vec![1; 16], beside: None });
+                    out.push(self.http());
+                    out.push(Action::Reveal { path: PathBuf::from(format!("s{s}")) });
+                    out.extend(self.reads());
+                    let picture = PictureId(1 + self.rng.below(3) as u32);
+                    if !self.pictures.contains(&picture) {
+                        self.pictures.push(picture);
+                    }
+                    out.push(Action::Picture(picture));
+                    if self.rng.chance(50) {
+                        out.push(Action::Picture(picture));
+                    }
+                }
+                Handed::Event(pui::Event::Clicked { .. }) => {
+                    self.go = true;
+                    self.zone = self.rng.chance(70);
+                    self.multiple = self.rng.chance(50);
+                }
+                Handed::Event(pui::Event::RowClicked { row, .. }) => self.rows.retain(|r| *r != row),
+                Handed::Event(pui::Event::Dropped { .. }) | Handed::Drop => out.extend(self.reads()),
+                Handed::Input | Handed::Open => {
+                    self.zone = self.rng.chance(70);
+                    if self.rows.len() < 5 && self.rng.chance(60) {
+                        let row = format!("r{}", self.next);
+                        self.next += 1;
+                        self.rows.push(row);
+                    }
+                    if self.pictures.len() > 1 && self.rng.chance(20) {
+                        self.pictures.remove(0);
+                    }
+                }
+                Handed::Answer => {
+                    if self.rng.chance(30) {
+                        out.extend(self.reads());
+                    }
+                    if self.rng.chance(20) {
+                        out.push(self.http());
+                    }
+                }
+                Handed::Event(_) | Handed::Close => {}
+            }
+            if self.rng.chance(2) {
+                self.world.stop(s);
+                out.push(Action::Close);
+                return Ok(out);
+            }
+            if matches!(out.last(), Some(Action::Picture(_)) | None) || self.rng.chance(80) {
+                let tree = self.tree();
+                self.latest = Some(tree.clone());
+                out.push(Action::Ui(tree));
+            }
+            Ok(out)
+        }
+    }
+
+    impl Running for Fuzzed {
+        fn input(&mut self, _: &str) -> Result<Vec<Action>, Fault> {
+            self.respond(Handed::Input)
+        }
+        fn event(&mut self, event: pui::Event) -> Result<Vec<Action>, Fault> {
+            self.respond(Handed::Event(event))
+        }
+        fn drop_files(&mut self, zone: &str, files: Vec<Dropped>) -> Result<Vec<Action>, Fault> {
+            let mut told = Vec::new();
+            for d in files {
+                self.next += 1;
+                let file = FileId(self.next);
+                told.push(pui::DroppedFile { file, name: d.name.clone(), size: d.size });
+                self.files.insert(file, d);
+            }
+            let event = pui::Event::Dropped { id: zone.into(), files: told };
+            let latest = self.latest.as_ref().expect("a drop before any tree");
+            assert!(event_fits(latest, &event), "session {} was handed a drop on a zone its tree no longer has", self.session);
+            self.respond(Handed::Drop)
+        }
+        fn file_read(&mut self, _: RequestId, _: FileOutcome, _: Vec<u8>) -> Result<Vec<Action>, Fault> {
+            self.respond(Handed::Answer)
+        }
+        fn written(&mut self, _: RequestId, _: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault> {
+            self.respond(Handed::Answer)
+        }
+        fn http(&mut self, _: RequestId, _: HttpOutcome, _: Vec<u8>) -> Result<Vec<Action>, Fault> {
+            self.respond(Handed::Answer)
+        }
+        fn close(&mut self) -> Result<Vec<Action>, Fault> {
+            self.respond(Handed::Close)
+        }
+        fn picture(&self, _: PictureId) -> Option<Vec<u8>> {
+            Some(self.png.clone())
+        }
+        fn file(&self, id: FileId) -> Option<Dropped> {
+            self.files.get(&id).cloned()
+        }
+    }
+
+    /// The property test's plug-ins: the fuzzed one, when installed. Each opener is a new session, numbered when it
+    /// is made.
+    struct FuzzRuntime {
+        plugins: Vec<Plugin>,
+        world: Arc<World>,
+        sessions: Arc<AtomicU32>,
+        seed: u64,
+    }
+
+    impl Runtime for FuzzRuntime {
+        fn plugins(&self) -> &[Plugin] {
+            &self.plugins
+        }
+        fn icon(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn opener(&self, _: &str) -> Option<Opener> {
+            let session = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+            let (world, seed) = (self.world.clone(), self.seed);
+            Some(Box::new(move |_: Stop| {
+                let mut png = Vec::new();
+                image_png(&mut png);
+                let mut f = Fuzzed {
+                    session,
+                    rng: Rng(seed ^ (u64::from(session) << 32) | 1),
+                    world,
+                    latest: None,
+                    go: true,
+                    zone: true,
+                    multiple: false,
+                    rows: Vec::new(),
+                    pictures: Vec::new(),
+                    files: BTreeMap::new(),
+                    next: 0,
+                    png,
+                };
+                let first = f.respond(Handed::Open)?;
+                Ok((Box::new(f) as Box<dyn Running>, first))
+            }))
+        }
+    }
+
+    /// The books of the open panel, at any moment: each count is the sum of what it counts, none is past its limit,
+    /// and the host holds no more than [`MAX_HELD`] for the plug-in.
+    fn books_hold(p: &Plugins) {
+        let Some(o) = p.open.as_ref() else { return };
+        o.books().unwrap();
+        assert!(o.reading <= MAX_READING && o.reading_by.len() <= MAX_READS, "reads {} {:?}", o.reading, o.reading_by);
+        assert!(o.sending_http <= MAX_SENDING && o.receiving <= MAX_RECEIVING && o.sending_by.len() + o.receiving_by.len() <= MAX_REQUESTS);
+        assert!(o.writing <= MAX_WRITING && o.writing_by.len() <= MAX_WRITES);
+        assert!(o.picture_bytes <= MAX_PICTURE_BYTES, "pictures {}", o.picture_bytes);
+        assert!(o.held() <= MAX_HELD);
+    }
+
+    /// Round 2: the property test. Events, drops, inputs, trees, answers, stops (the plug-in's own, a close, a
+    /// removal by a rescan) and the turns of every loop come in an order a seeded generator picks, trial after trial.
+    /// At no point may
+    /// - an HTTP request, a write or a 打开所在文件夹 be carried out for a session that stopped,
+    /// - an event or a drop made on a tree the session replaced be handed to it,
+    /// - a count go below nothing (the books' own check), stop matching what it counts, or pass its limit, or the
+    ///   host hold more than [`MAX_HELD`] for the plug-in;
+    ///
+    /// and once nothing is on its way, nothing may still be counted (no leak).
+    #[test]
+    fn no_interleaving_breaks_the_generations_or_the_books() {
+        let base = temp_dir("fuzz");
+        let png_file = base.join("a.png");
+        let mut png = Vec::new();
+        image_png(&mut png);
+        std::fs::write(&png_file, &png).unwrap();
+        let txt = base.join("b.txt");
+        std::fs::write(&txt, b"text").unwrap();
+        let folder = base.join("c.png");
+        std::fs::create_dir_all(&folder).unwrap();
+        let gone = base.join("gone.png");
+        let candidates = [png_file.clone(), txt.clone(), folder.clone(), gone.clone()];
+        for trial in 0..300u64 {
+            eprintln!("trial {trial}");
+            let out = base.join(format!("out{trial}"));
+            std::fs::create_dir_all(&out).unwrap();
+            let world = Arc::new(World { stopped: Mutex::default(), done: Mutex::default(), out: out.clone(), writes: Mutex::default() });
+            let sessions = Arc::new(AtomicU32::new(0));
+            let installed = Arc::new(AtomicBool::new(true));
+            let seed = 0x9E37_79B9_7F4A_7C15 ^ (trial + 1).wrapping_mul(0x1000_0000_01B3);
+            let runtime_of = {
+                let (world, sessions, installed) = (world.clone(), sessions.clone(), installed.clone());
+                move || -> Box<dyn Runtime> {
+                    let plugins = if installed.load(Ordering::SeqCst) { vec![plugin("p", &["p"])] } else { vec![] };
+                    Box::new(FuzzRuntime { plugins, world: world.clone(), sessions: sessions.clone(), seed })
+                }
+            };
+            let scan: Scan = Arc::new(runtime_of.clone());
+            let (w1, w2, into) = (world.clone(), world.clone(), out.clone());
+            let system = System {
+                downloads: Arc::new(move || Some(into.clone())),
+                reveal: Arc::new(move |path: &Path| w1.carry_out("a 打开所在文件夹", session_in(&path.to_string_lossy()))),
+                http: Arc::new(move |job: &HttpJob, _: &dyn Fn() -> bool| {
+                    w2.carry_out("an HTTP request", session_in(&job.target.path));
+                    Some((HttpOutcome::Response { status: 200, headers: vec![] }, vec![3; 32]))
+                }),
+            };
+            let (mut p, tasks) = Plugins::stepped(runtime_of(), system, Some(scan));
+            let mut rng = Rng(seed);
+            let mut current: Option<u32> = None;
+            let after = {
+                let world = world.clone();
+                move |p: &mut Plugins, o: Outcome, current: &mut Option<u32>| {
+                    if o.closed || !p.is_open() {
+                        if let Some(s) = current.take() {
+                            world.stop(s);
+                        }
+                    }
+                    books_hold(p);
+                }
+            };
+            for _ in 0..80 {
+                match rng.below(13) {
+                    0 if !p.is_open() => {
+                        if p.open_row(0, "p") {
+                            current = Some(sessions.load(Ordering::SeqCst));
+                        }
+                    }
+                    0 | 1 => {
+                        let id = if rng.chance(70) { "go" } else { "re" };
+                        p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: id.into() }));
+                    }
+                    2 => {
+                        let row = p.open.as_ref().and_then(|o| o.tree.clone()).and_then(|t| match t.find("l").map(|n| n.kind.clone()) {
+                            Some(Kind::List { rows }) if !rows.is_empty() => Some(rows[rng.below(rows.len() as u64) as usize].id.clone()),
+                            _ => None,
+                        });
+                        if let Some(row) = row {
+                            p.panel_event(PanelEvent::Component(pui::Event::RowClicked { list: "l".into(), row }));
+                        }
+                    }
+                    3 => {
+                        let paths = (0..1 + rng.below(4)).map(|_| candidates[rng.below(candidates.len() as u64) as usize].clone()).collect();
+                        p.panel_event(PanelEvent::Dropped { id: "drop".into(), paths });
+                    }
+                    4 => {
+                        p.input(&format!("t{}", rng.below(100)));
+                    }
+                    5..=7 => {
+                        for _ in 0..1 + rng.below(3) {
+                            let n = tasks.borrow().len();
+                            if n > 0 {
+                                turn_at(&tasks, rng.below(n as u64) as usize);
+                            }
+                            world.new_writes();
+                        }
+                    }
+                    8 | 9 => {
+                        if let Ok(back) = p.results.try_recv() {
+                            let o = p.take(back);
+                            after(&mut p, o, &mut current);
+                        }
+                    }
+                    10 => {
+                        if p.is_open() && rng.chance(40) {
+                            if let Some(s) = current.take() {
+                                world.stop(s);
+                            }
+                            p.close();
+                        }
+                    }
+                    11 => {
+                        installed.store(rng.chance(80), Ordering::SeqCst);
+                        p.rescan();
+                    }
+                    _ => {
+                        run_dry(&mut p, &tasks, &mut |p, o| after(p, o, &mut current));
+                        world.new_writes();
+                    }
+                }
+                books_hold(&p);
+            }
+            run_dry(&mut p, &tasks, &mut |p, o| after(p, o, &mut current));
+            world.new_writes();
+            assert_eq!(p.pending, 0, "every job came back");
+            if let Some(o) = p.open.as_ref() {
+                o.settled().unwrap_or_else(|e| panic!("trial {trial}: {e}"));
+                assert_eq!(o.busy, 0);
+            }
+            if let Some(s) = current.take() {
+                world.stop(s);
+            }
+            p.close();
+            run_dry(&mut p, &tasks, &mut |_, _| {});
+            world.new_writes();
+            drop(p);
+            let _ = std::fs::remove_dir_all(&out);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Modules written byte by byte for the host tests.
     mod wasm {
         fn leb(mut n: u32, out: &mut Vec<u8>) {
@@ -2837,6 +4025,11 @@ mod panel_tests {
 
     /// A small PNG, written by hand: the signature, a header, one row of three red pixels, the end.
     pub(super) fn image_png(out: &mut Vec<u8>) {
+        png_saying(out, 3, 1);
+    }
+
+    /// The same few bytes with a header that says `width` × `height` pixels (only a 3 × 1 picture's data follows).
+    fn png_saying(out: &mut Vec<u8>, width: u32, height: u32) {
         fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
             out.extend_from_slice(&(data.len() as u32).to_be_bytes());
             let start = out.len();
@@ -2865,8 +4058,8 @@ mod panel_tests {
         }
         out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         let mut header = Vec::new();
-        header.extend_from_slice(&3u32.to_be_bytes());
-        header.extend_from_slice(&1u32.to_be_bytes());
+        header.extend_from_slice(&width.to_be_bytes());
+        header.extend_from_slice(&height.to_be_bytes());
         header.extend_from_slice(&[8, 2, 0, 0, 0]);
         chunk(out, b"IHDR", &header);
         // One stored deflate block: the filter byte and three RGB pixels.

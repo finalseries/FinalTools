@@ -1125,10 +1125,11 @@ mod tests {
         assert_eq!(view.read_with(vcx, |v, cx| v.panel.field_shown("name", cx)), Some("k1".into()));
     }
 
-    /// Files dropped on a zone are told by the extensions it accepts, one when it takes one, and a drop anywhere else
-    /// tells nothing.
+    /// Files dropped on a zone are told as the drop gave them, every path, whatever the zone accepts or how many it
+    /// takes: the window's thread looks at none of them (the host filters them off it). A drop anywhere else tells
+    /// nothing.
     #[gpui::test]
-    fn dropped_files_are_filtered_by_the_zone(cx: &mut TestAppContext) {
+    fn dropped_files_are_told_as_dropped_on_a_zone(cx: &mut TestAppContext) {
         let host = PanelHost::open(every_kind("开始", "", true));
         let (_shared, view, window) = panel_window(cx, host.clone());
         let zone = centre_of(cx, &view, "drop");
@@ -1143,14 +1144,15 @@ mod tests {
         };
         let vcx = &mut gpui::VisualTestContext::from_window(window, cx);
         host.told();
+        let all = || vec![PathBuf::from(r"C:\pics\a.png"), PathBuf::from(r"C:\docs\b.txt"), PathBuf::from(r"C:\pics\c.JPG")];
         drop(vcx, zone);
-        assert_eq!(host.told(), [PanelEvent::Dropped { id: "drop".into(), paths: vec![PathBuf::from(r"C:\pics\a.png"), PathBuf::from(r"C:\pics\c.JPG")] }]);
+        assert_eq!(host.told(), [PanelEvent::Dropped { id: "drop".into(), paths: all() }]);
         drop(vcx, title);
         assert_eq!(host.told(), [], "no zone there");
         *host.tree.borrow_mut() = Some(Rc::new(every_kind("开始", "", false)));
         redraw(vcx, &view, window);
         drop(vcx, zone);
-        assert_eq!(host.told(), [PanelEvent::Dropped { id: "drop".into(), paths: vec![PathBuf::from(r"C:\pics\a.png")] }], "one file for a zone that takes one");
+        assert_eq!(host.told(), [PanelEvent::Dropped { id: "drop".into(), paths: all() }], "a zone that takes one file: the host keeps the first it takes");
     }
 
     /// Esc anywhere in the panel is the host's; when the host closes the panel and empties the box, the window
@@ -1285,6 +1287,57 @@ mod tests {
         assert!(host.keys().is_empty(), "none of these keys reached the host as the box's");
         cx.simulate_keystrokes(window, "tab enter");
         assert_eq!(host.keys(), [Key::Enter], "Enter in the box with the panel open is told to the host");
+    }
+
+    /// Round 2, item 4: Enter on a list takes its selected row only while that row itself is wholly in sight, not
+    /// the list around it. A list taller than the panel still takes its seen row at the first Enter; a row the keys
+    /// move to is brought into sight; one scrolled out of the list's sight with the wheel is brought back by Enter,
+    /// which takes nothing until it is seen.
+    #[gpui::test]
+    fn enter_takes_a_list_row_only_while_the_row_itself_is_seen(cx: &mut TestAppContext) {
+        let rows: Vec<ListRow> = (0..30).map(|i| row(&format!("r{i}"), &format!("第 {i} 行"), &[])).collect();
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children: vec![node("list", Kind::List { rows })] }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(gpui::size(px(800.0), px(220.0)));
+        redraw(cx, &view, window);
+        let (list, panel) = view.read_with(cx, |v, _| (v.panel.drawn("list").unwrap(), v.panel.view_bounds()));
+        assert!(list.size.height > panel.size.height, "the list is taller than the panel: {list:?} {panel:?}");
+        let key = |cx: &mut TestAppContext, k: &str| {
+            cx.simulate_keystrokes(window, k);
+            redraw(cx, &view, window);
+        };
+        key(cx, "down");
+        assert_eq!(focused_control(cx, &view, window), Some("list".into()));
+        host.events.borrow_mut().clear();
+        assert!(view.read_with(cx, |v, _| v.panel.row_seen("list", 0)));
+        key(cx, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "list".into(), row: "r0".into() })], "a list taller than the panel takes its seen row");
+        for _ in 0..8 {
+            key(cx, "down");
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("list")), Some("r8".into()));
+        assert!(view.read_with(cx, |v, _| v.panel.row_seen("list", 8)), "the keys bring the row they move to into sight");
+        key(cx, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "list".into(), row: "r8".into() })]);
+        // The wheel scrolls the list so the selected row is out of its sight.
+        view.read_with(cx, |v, _| v.panel.set_list_offset("list", point(px(0.0), px(-1000.0))));
+        redraw(cx, &view, window);
+        assert!(!view.read_with(cx, |v, _| v.panel.row_seen("list", 8)));
+        key(cx, "enter");
+        assert_eq!(host.told(), [], "an unseen row is not taken");
+        assert!(view.read_with(cx, |v, _| v.panel.row_seen("list", 8)), "Enter brought it into sight");
+        key(cx, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "list".into(), row: "r8".into() })]);
+        // The panel scrolled so the list's rows are above its view: the same.
+        view.read_with(cx, |v, _| v.panel.set_scroll_offset(point(px(0.0), px(-10_000.0))));
+        redraw(cx, &view, window);
+        if !view.read_with(cx, |v, _| v.panel.row_seen("list", 8)) {
+            key(cx, "enter");
+            assert_eq!(host.told(), [], "not taken while the panel hides it");
+            assert!(view.read_with(cx, |v, _| v.panel.row_seen("list", 8)));
+        }
+        key(cx, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "list".into(), row: "r8".into() })]);
     }
 
     /// Fix round 1, item 6: a long panel scrolls to the control Tab moves to, so the button below the fold is in
