@@ -51,6 +51,10 @@ macro_rules! settings {
         pub struct Settings { $(pub $key: $ty,)+ }
 
         impl Settings {
+            pub fn copy_from(&mut self, key: Key, other: &Self) {
+                match key { $(Key::$id => self.$key.clone_from(&other.$key),)+ }
+            }
+
             pub fn defaults($ctx: &Context<'_>) -> Self {
                 Self { $($key: $default,)+ }
             }
@@ -212,6 +216,12 @@ impl<'a> Document<'a> {
         (snapshot, invalid)
     }
 
+    /// Copy just the field the page edited. Other tokens, including unknown ones, stay verbatim.
+    pub fn set(&self, key: Key, snapshot: &Settings, ctx: &Context<'_>) -> Result<String, Error> {
+        let data = serde_json::to_value(snapshot).map_err(|_| Error::Document)?;
+        self.edit(key, &data[key.name()], ctx)
+    }
+
     pub fn reset(&self, key: Key, ctx: &Context<'_>) -> Result<String, Error> {
         let defaults = serde_json::to_value(Settings::defaults(ctx)).map_err(|_| Error::Document)?;
         self.edit(key, &defaults[key.name()], ctx)
@@ -233,5 +243,32 @@ impl<'a> Document<'a> {
             );
         }
         Ok(out)
+    }
+}
+
+impl Settings {
+    pub fn backup(&self) -> Result<String, Error> {
+        serde_json::to_string(self).map_err(|_| Error::Document)
+    }
+
+    /// A backup replaces every known value. In particular, a missing optional
+    /// field is not interchangeable with an explicit null.
+    pub fn from_backup(text: &str, ctx: &Context<'_>) -> Result<Self, Error> {
+        let data: Value = serde_json::from_str(text).map_err(|_| Error::Document)?;
+        let mut snapshot = Self::defaults(ctx);
+        for &key in Key::ALL {
+            let value = data.get(key.name()).ok_or(Error::Invalid(key))?;
+            key.apply(&mut snapshot, value.clone(), ctx)?;
+        }
+        Ok(snapshot)
+    }
+
+    pub fn merge_into(&self, local: Option<&str>, ctx: &Context<'_>) -> Result<String, Error> {
+        let mut text = Document::read(local).or_else(|_| Document::read(None))?.source.to_owned();
+        let data = serde_json::to_value(self).map_err(|_| Error::Document)?;
+        for &key in Key::ALL {
+            text = Document::read(Some(&text))?.edit(key, &data[key.name()], ctx)?;
+        }
+        Ok(text)
     }
 }

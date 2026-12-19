@@ -171,3 +171,21 @@ fn random_edits_preserve_unrelated_bytes() {
         assert_eq!(inserted, out.replace("  } \n}", "  ,\"language\":null} \n}"));
     }
 }
+
+#[test]
+fn import_replaces_known_fields_preserving_local_extensions() {
+    let ctx = Context { pictures: r"C:\Pictures", installed: &|_| true };
+    let mut next = Settings::defaults(&ctx);
+    next.quality = 71;
+    next.language = Some("zh-Hans".into());
+    let source = r#"{"v":1,"data":{"quality":"bad","future":[  7 ]},"outside": 1}"#;
+    let merged = next.merge_into(Some(source), &ctx).unwrap();
+    assert!(merged.contains(r#""future":[  7 ]"#) && merged.contains(r#""outside": 1"#));
+    for source in [Some(merged.as_str()), Some("{"), None] {
+        let text = next.merge_into(source, &ctx).unwrap();
+        assert_eq!(Document::read(Some(&text)).unwrap().effective(&ctx), (next.clone(), vec![]));
+        for key in Key::ALL {
+            assert!(text.contains(key.name()));
+        }
+    }
+}

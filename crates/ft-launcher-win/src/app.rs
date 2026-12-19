@@ -82,6 +82,7 @@ mod hgui;
 mod plugins;
 mod pr9;
 mod shot;
+mod shot_settings;
 pub(crate) use shot::is_shot_process;
 pub use shot::TEST_ACTIONS as SHOT_TEST_ACTIONS;
 #[cfg(feature = "shot-test-actions")]
@@ -250,6 +251,7 @@ struct App {
     /// The engine while it starts on its own thread.
     engine_start: Option<EngineStart>,
     store: Store,
+    screenshot: shot_settings::FileSettings,
     monitors: Monitors,
     gate: Box<dyn SummonGate>,
     settings_link: SettingsLink,
@@ -679,6 +681,7 @@ pub fn run(opts: Options) -> i32 {
         _clip_watch: clip_watch,
         clip: clip_settings,
         engine_start: None,
+        screenshot: shot_settings::FileSettings::load(store.dir()),
         store,
         monitors,
         gate: opts.gate,
@@ -776,6 +779,7 @@ pub fn run(opts: Options) -> i32 {
     settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act, leave: plugins::leave });
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
     shot::start(h.hwnd);
+    shot_settings::install();
     // The input window's plug-ins were read before the store's start put back or cleared what an unfinished step left:
     // read again once it has.
     plugins_changed();
@@ -1668,7 +1672,8 @@ fn export_backup(path: &std::path::Path, warn: impl FnOnce(&str) -> bool) -> Res
             return Err(String::new());
         }
     }
-    let Some(text) = backup::export_text(&b) else {
+    let screenshot = with(|a| a.screenshot.values.backup().ok()).flatten().ok_or_else(|| backup::text::NOT_WRITTEN.to_string())?;
+    let Some(text) = backup::export_with_screenshot(&b, &screenshot) else {
         log("backup: larger than import takes; not exported");
         return Err(backup::text::EXPORT_TOO_LARGE.to_string());
     };
@@ -1876,6 +1881,7 @@ fn replace_settings(
     user: Option<&ft_launcher_core::user::UserData>,
     autostart: Option<bool>,
     mut expect: Vec<(Group, u64)>,
+    screenshot: Option<ft_shot_core::settings::Settings>,
     committed: impl FnOnce(),
 ) -> Result<String, String> {
     use crate::storage::{Replacement, ReplaceError};
@@ -1927,7 +1933,15 @@ fn replace_settings(
             false
         }
     };
-    let done = with(|a| a.store.replace(Replacement { values, user, autostart: intent, expect }, &mut apply));
+    let done = with(|a| {
+        let replacement = Replacement { values, user, autostart: intent, expect };
+        if let Some(next) = &screenshot {
+            let text = a.screenshot.merge(a.store.dir(), next).map_err(ReplaceError::NotWritten)?;
+            a.store.replace_with_shot(replacement, text, &mut apply)
+        } else {
+            a.store.replace(replacement, &mut apply)
+        }
+    });
     let result = match done {
         Some(Ok(c)) => {
             // L4: this flow wrote the record; it closes it after its result is reported ([`with_notices_held`]).
@@ -1947,6 +1961,10 @@ fn replace_settings(
         }
         None => return Err(not_written()),
     };
+    let has_shot = screenshot.is_some();
+    if let Some(next) = screenshot {
+        shot_settings::imported(next);
+    }
     committed();
     if order == HotkeyOrder::HistoryFirst {
         if let Some(c) = with(|a| a.clip_link.take()).flatten() {
@@ -1955,6 +1973,9 @@ fn replace_settings(
     }
     // The links were posted to: applied now, so what follows sees the new values.
     drain_mailboxes();
+    if has_shot {
+        shot_settings::register();
+    }
     // Review 13: a value the replacement left as it was is not adopted again (the table answers Same), so a row the
     // system refused earlier, such as a default another program held, is tried again here.
     retry_unavailable("settings replaced");
@@ -2160,7 +2181,8 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
     std::fs::File::open(path)
         .and_then(|f| f.take(backup::SIZE_CAP + 1).read_to_end(&mut bytes))
         .map_err(|e| refused(ImportError::Unread(e.to_string())))?;
-    let b = backup::decode(&bytes).map_err(refused)?;
+    let (b, section) = backup::decode_with_screenshot(&bytes).map_err(refused)?;
+    let screenshot = section.as_deref().map(|s| shot_settings::validate_import(&b, s)).transpose().map_err(refused)?;
     let Some(limits) = LimitsStep::of(&b.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let base = if limits.removes() { backup::text::IMPORT_ASK_REMOVING } else { backup::text::IMPORT_ASK };
     if !confirm(&format!("{base}{}", limits.ask_line())) {
@@ -2171,7 +2193,7 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
     let values = vec![Value::Launcher(b.launcher.clone()), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
     let commands = b.commands.clone();
     // M1: refused when the clipboard settings were accepted from outside after the replacement read them.
-    let lines = replace_settings(values, Some(&user), Some(b.autostart), Vec::new(), move || session_takes_command_data(commands))
+    let lines = replace_settings(values, Some(&user), Some(b.autostart), Vec::new(), screenshot, move || session_takes_command_data(commands))
         .map_err(|t| if t == backup::text::STALE { backup::text::IMPORT_STALE.to_string() } else { t })?;
     let kept = limits.apply(&mut confirm);
     log("backup: imported");
@@ -2205,7 +2227,7 @@ fn restore_defaults(mut confirm: impl FnMut(&str) -> bool) -> Result<String, Str
         let Some((actions, prefs)) = with(|a| (a.session.action_settings().clone(), a.prefs.clone())) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
         let r = backup::restore_defaults(&actions, &prefs, settings::hotkeys::default_of(HotkeySlot::Summon), settings::hotkeys::default_of(HotkeySlot::History));
         let values = vec![Value::Launcher(r.launcher), Value::Clipboard(r.clipboard), Value::Actions(r.actions), Value::Preferences(r.prefs)];
-        match replace_settings(values, None, Some(r.autostart), expect, || {}) {
+        match replace_settings(values, None, Some(r.autostart), expect, None, || {}) {
             Err(t) if t == backup::text::STALE && attempt == 0 => log("restore defaults: a kept value changed meanwhile; taken again"),
             Err(t) => return Err(t),
             Ok(lines) => {
@@ -3461,6 +3483,7 @@ fn announce(slot: HotkeySlot, row: table::Row) {
         }
         // A command row has no notice of its own (REQ-416 ③ asks for the summon's and the history's); its line on the
         // 快捷键 page says it.
+        (HotkeySlot::Plugin(_), status) => log(&format!("screenshot hotkey {name}: {status:?}")),
         (HotkeySlot::Command(b), status) => log(&format!("command hotkey {} {name}: {status:?}", b.get())),
     }
 }
@@ -3556,6 +3579,7 @@ fn slot_name(slot: HotkeySlot) -> &'static str {
     match slot {
         HotkeySlot::Summon => "summon",
         HotkeySlot::History => "history",
+        HotkeySlot::Plugin(_) => "screenshot",
         HotkeySlot::Command(_) => "command",
     }
 }
@@ -3670,10 +3694,11 @@ impl HubSide for AppHub {
             let commands: Vec<ft_prefs_core::prefs::CommandHotkey> = table.command_list().iter().cloned().collect();
             let row_at = match slot {
                 HotkeySlot::Command(b) => table.commands().iter().position(|c| c.binding == b),
-                HotkeySlot::Summon | HotkeySlot::History => None,
+                HotkeySlot::Summon | HotkeySlot::History | HotkeySlot::Plugin(_) => None,
             };
             let save = |hk: Hotkey| {
                 let value = match slot {
+                    HotkeySlot::Plugin(_) => return Err(table::SaveRefused::Refused),
                     HotkeySlot::Command(_) => {
                         let mut list = commands;
                         if let Some(i) = row_at {
@@ -3726,6 +3751,7 @@ fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::Hotkeys
     let group = match slot {
         HotkeySlot::Summon => Group::Launcher,
         HotkeySlot::History => Group::Clipboard,
+        HotkeySlot::Plugin(_) => return HotkeysDone::Same(hotkeys_or_last(base)),
         HotkeySlot::Command(_) => Group::Preferences,
     };
     let not_saved = || HotkeysDone::Refused { reason: settings::general::text::NOT_SAVED.to_string(), now: hotkeys_or_last(base) };
@@ -3765,6 +3791,7 @@ fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settings::Hotkeys
                         history_settings_saved(c);
                     }
                 }
+                HotkeySlot::Plugin(_) => {}
                 HotkeySlot::Command(_) => command_list_saved(),
             }
             announce_retried(retried);
@@ -5378,6 +5405,7 @@ fn on_hotkey(wp: WPARAM, lp: LPARAM) {
     let named = HotkeyId::from_message(id).and_then(|i| with(|a| a.table.slot_of(i)).flatten());
     let what = match named {
         Some(HotkeySlot::History) => "the history hotkey",
+        Some(HotkeySlot::Plugin(_)) => "a screenshot hotkey",
         Some(HotkeySlot::Command(_)) => "a command hotkey",
         Some(HotkeySlot::Summon) | None => "the summon hotkey",
     };
@@ -5407,6 +5435,7 @@ fn on_hotkey(wp: WPARAM, lp: LPARAM) {
         return;
     }
     match slot {
+        HotkeySlot::Plugin(key) => shot_settings::press(key),
         HotkeySlot::Command(b) => command_press(b, pressed),
         HotkeySlot::Summon | HotkeySlot::History => summon_by(slot),
     }

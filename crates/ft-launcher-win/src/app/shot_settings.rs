@@ -1,0 +1,399 @@
+//! The launcher owns the effective snapshot. Only an explicit edit or a
+//! confirmed import writes screenshot.json. Each Run gets a separate copy.
+use super::{handles, place_notice, with};
+use crate::centre::{
+    self,
+    screenshot::{Edit, View, ACTIONS},
+};
+use ft_common::summon::Hotkey;
+use ft_prefs_core::{
+    backup::{Backup, ImportError, Item, Why},
+    keyname::{self, OemNames},
+    table::{Edited, SaveRefused, Slot, Status},
+};
+use ft_shot_core::settings::{Context, Document, Error, Settings};
+use std::{io, path::Path};
+
+const UNREADABLE: &str = "无法读取 screenshot.json，已使用默认值。请修复文件后再修改设置。";
+
+fn pictures() -> Option<String> {
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
+    };
+    // SAFETY: the shell allocates the returned string with the COM allocator.
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let result = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        result
+    }
+}
+
+fn context(pictures: &str) -> Context<'_> {
+    // Until module 08 supplies its list, retain an existing language code.
+    Context {
+        pictures,
+        installed: &|code| !code.is_empty(),
+    }
+}
+
+fn read(dir: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(dir.join("screenshot.json")) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse(text: &str) -> Option<Hotkey> {
+    // The file uses layout-independent key names. A name such as "Num +"
+    // is a single key, so consume only the four possible modifier prefixes.
+    let mut rest = text;
+    let mut modifier = |name: &str| {
+        rest.strip_prefix(name).is_some_and(|tail| {
+            rest = tail;
+            true
+        })
+    };
+    let hk = Hotkey {
+        ctrl: modifier("Ctrl+"),
+        alt: modifier("Alt+"),
+        shift: modifier("Shift+"),
+        win: modifier("Win+"),
+        virtual_key: (1..255).find(|&vk| keyname::key_text(vk, &OemNames::NONE) == rest)?,
+    };
+    ft_prefs_core::hotkey::form(hk).ok().map(|_| hk)
+}
+
+fn keys(s: &Settings) -> [Option<&str>; 6] {
+    [
+        s.capture_key.as_deref(),
+        s.ocr_key.as_deref(),
+        s.clipboard_key.as_deref(),
+        s.file_key.as_deref(),
+        s.toggle_key.as_deref(),
+        s.close_key.as_deref(),
+    ]
+}
+
+fn set_key(s: &mut Settings, i: u8, hk: Option<Hotkey>) {
+    let fields = [
+        &mut s.capture_key,
+        &mut s.ocr_key,
+        &mut s.clipboard_key,
+        &mut s.file_key,
+        &mut s.toggle_key,
+        &mut s.close_key,
+    ];
+    *fields[i as usize] = hk.map(|k| keyname::text(k, &OemNames::NONE));
+}
+
+pub(super) struct FileSettings {
+    pictures: String,
+    pub(super) values: Settings,
+    enabled: bool,
+    notice: Option<String>,
+}
+
+impl FileSettings {
+    pub(super) fn load(dir: &Path) -> Self {
+        Self::from_file(read(dir), pictures().unwrap_or_default())
+    }
+
+    fn from_file(source: io::Result<Option<String>>, pictures: String) -> Self {
+        let ctx = context(&pictures);
+        let (values, notice) = match source.as_ref().ok().and_then(|text| Document::read(text.as_deref()).ok()) {
+            None => (Settings::defaults(&ctx), Some(UNREADABLE.into())),
+            Some(doc) => {
+                let (mut values, mut invalid) = doc.effective(&ctx);
+                for (i, (key, _)) in ACTIONS.iter().enumerate() {
+                    if keys(&values)[i].is_some_and(|s| parse(s).is_none()) {
+                        invalid.push(*key);
+                        set_key(&mut values, i as u8, None);
+                    }
+                }
+                let notice = (!invalid.is_empty()).then(|| {
+                    format!(
+                        "以下截图设置无效，已使用默认值：{}",
+                        invalid.iter().map(|k| k.label()).collect::<Vec<_>>().join("、")
+                    )
+                });
+                (values, notice)
+            }
+        };
+        Self {
+            pictures,
+            values,
+            enabled: super::shot::launcher::status().actions_and_hotkeys(),
+            notice,
+        }
+    }
+
+    pub(super) fn merge(&self, dir: &Path, next: &Settings) -> io::Result<String> {
+        let local = read(dir).unwrap_or_default();
+        next.merge_into(local.as_deref(), &context(&self.pictures))
+            .map_err(|_| io::Error::other("invalid screenshot settings"))
+    }
+}
+
+pub(super) fn validate_import(b: &Backup, text: &str) -> Result<Settings, ImportError> {
+    let invalid = |name: &str, why| ImportError::Invalid {
+        item: Item::Member(name.into()),
+        why,
+    };
+    let next = Settings::from_backup(text, &context("")).map_err(|e| match e {
+        Error::Invalid(key) => invalid(key.label(), Why::Malformed),
+        Error::Document => invalid("screenshot", Why::Malformed),
+    })?;
+    let mut taken = vec![b.launcher.hotkey, b.clipboard.hotkey];
+    taken.extend(b.prefs.command_hotkeys.iter().map(|c| c.hotkey));
+    for ((key, _), value) in ACTIONS.iter().zip(keys(&next)) {
+        if let Some(name) = value {
+            let hk = parse(name).ok_or_else(|| invalid(key.label(), Why::Malformed))?;
+            if taken.contains(&hk) {
+                return Err(invalid(key.label(), Why::Duplicate));
+            }
+            taken.push(hk);
+        }
+    }
+    Ok(next)
+}
+
+pub(super) fn imported(next: Settings) {
+    // Let the imported host rows settle before registering the new plugin keys.
+    with(|a| {
+        a.table.load_plugins([], &mut crate::hotkeys::System { hwnd: handles().hwnd });
+        a.screenshot.values = next;
+    });
+}
+
+pub(super) fn install() {
+    centre::screenshot::install(current, apply);
+    register();
+    if let Some(text) = with(|a| a.screenshot.notice.take()).flatten() {
+        place_notice(&text);
+    }
+}
+
+pub(super) fn enabled(on: bool) {
+    if with(|a| std::mem::replace(&mut a.screenshot.enabled, on)) != Some(on) {
+        register();
+    }
+}
+
+pub(super) fn register() {
+    super::cmd_hotkeys_publish();
+    let Some((errors, failed)) = with(|a| {
+        let saved = keys(&a.screenshot.values)
+            .into_iter()
+            .enumerate()
+            .filter(|_| a.screenshot.enabled)
+            .filter_map(|(i, name)| Some((i as u8, parse(name?)?)));
+        a.table.load_plugins(saved, &mut crate::hotkeys::System { hwnd: handles().hwnd });
+        let mut errors = Vec::new();
+        for (i, (key, _)) in ACTIONS.iter().enumerate() {
+            let slot = Slot::Plugin(i as u8);
+            if a.table.has(slot) {
+                let row = a.table.row(slot);
+                if let Status::Unavailable(why) = row.status {
+                    errors.push(format!(
+                        "{}：{}",
+                        key.label(),
+                        centre::hotkeys::text::unavailable(&crate::hotkeys::text(row.stored), why)
+                    ));
+                }
+            }
+        }
+        (errors, a.table.take_failed())
+    }) else {
+        return;
+    };
+    super::log_failed(&failed);
+    if !errors.is_empty() {
+        place_notice(&errors.join("\n"));
+    }
+    crate::guard::request();
+    centre::screenshot::refresh();
+}
+
+fn current() -> Option<View> {
+    with(|a| View {
+        enabled: a.screenshot.enabled,
+        values: a.screenshot.values.clone(),
+        names: keys(&a.screenshot.values).map(|s| s.and_then(parse).map(crate::hotkeys::text).unwrap_or_default()),
+        rows: std::array::from_fn(|i| {
+            let slot = Slot::Plugin(i as u8);
+            a.table.has(slot).then(|| a.table.row(slot))
+        }),
+    })
+}
+
+fn apply(edit: Edit) -> Result<(), String> {
+    super::cmd_hotkeys_publish();
+    let result = with(|a| {
+        let file = &mut a.screenshot;
+        let not_saved = centre::general::text::NOT_SAVED;
+        if !file.enabled {
+            return Err("插件已停用".into());
+        }
+        let ctx = context(&file.pictures);
+        let source = read(a.store.dir()).map_err(|_| UNREADABLE)?;
+        let doc = Document::read(source.as_deref()).map_err(|_| UNREADABLE)?;
+        let (key, next) = match edit {
+            Edit::Reset(key) => (key, Settings::defaults(&ctx)),
+            Edit::Value(key, value) => (key, *value),
+            Edit::Record(i, hk) => {
+                let mut next = file.values.clone();
+                set_key(&mut next, i, Some(hk));
+                (ACTIONS[i as usize].0, next)
+            }
+        };
+        let text = doc.set(key, &next, &ctx).map_err(|_| not_saved)?;
+        let save = || a.store.save_shot(&text).map_err(|_| SaveRefused::Refused);
+        if let Some(i) = ACTIONS.iter().position(|(k, _)| *k == key) {
+            let hk = keys(&next)[i].and_then(parse);
+            let result = a
+                .table
+                .edit_plugin(i as u8, hk, &mut crate::hotkeys::System { hwnd: handles().hwnd }, save);
+            super::log_failed(&a.table.take_failed());
+            match result {
+                Edited::Done => {}
+                Edited::Closed => return Err(not_saved.into()),
+                Edited::Refused(r) => return Err(centre::hotkeys::refusal_text(r, &hk.map(crate::hotkeys::text).unwrap_or_default())),
+            }
+        } else {
+            save().map_err(|_| not_saved)?;
+        }
+        // Update only this field in the running snapshot, as on disk.
+        file.values.copy_from(key, &next);
+        Ok(())
+    })
+    .unwrap_or_else(|| Err(centre::general::text::NOT_SAVED.into()));
+    if let Err(reason) = &result {
+        place_notice(reason);
+    }
+    crate::guard::request();
+    result
+}
+
+pub(super) fn press(key: u8) {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let Some(&(_, action)) = ACTIONS.get(key as usize) else { return };
+    // SAFETY: query only. The handle is opaque to the launcher.
+    let window = unsafe { GetForegroundWindow() }.0 as u64;
+    if let Some(settings) = with(|a| a.screenshot.values.clone()) {
+        super::shot::invoke(action, window, settings);
+    }
+}
+
+/// Exercise our own message handler and the real registration table. This
+/// command never sends keystrokes to the desktop or reads another app's UI.
+#[cfg(feature = "desktop-tests")]
+pub(super) fn test_command(id: usize) -> isize {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    let row = centre::screenshot::row(0);
+    match id {
+        500 => {
+            super::open_settings_at(|launcher| centre::Entry::Tray { launcher }, Some(centre::PageId::Screenshot));
+            isize::from(centre::open_window().is_some())
+        }
+        501 | 502 => {
+            let key = if id == 501 { "Ctrl+Alt+Shift+F9" } else { "Ctrl+Alt+Shift+F11" };
+            let Some(hk) = parse(key) else { return 0 };
+            centre::screenshot::record(0, hk);
+            isize::from(centre::screenshot::row(0).is_some_and(|row| row.holds(hk)))
+        }
+        503 => match row.map(|r| r.status) {
+            Some(Status::Registered(_)) => 1,
+            Some(Status::Yielded) => 2,
+            Some(Status::Unavailable(_)) => 3,
+            None => 0,
+        },
+        504 => {
+            let Some(ft_prefs_core::table::Row {
+                status: Status::Registered(id),
+                stored,
+            }) = row
+            else {
+                return 0;
+            };
+            if !stored.ctrl || !stored.alt || !stored.shift || stored.win {
+                return 0;
+            }
+            super::on_hotkey(WPARAM(id.get() as usize), LPARAM(((stored.virtual_key as isize) << 16) | 7));
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_shot_core::settings::{Format, Key};
+
+    #[test]
+    fn one_invalid_value_does_not_rewrite_or_hide_the_other_settings() {
+        let source = r#"{"v":1,"data":{"format":"gif", "language":"zh-Hans", "capture_key":"bad", "quality":88, "extra":[  1 ]}}"#;
+        let file = FileSettings::from_file(Ok(Some(source.into())), r"C:\Pictures".into());
+        let notice = file.notice.unwrap();
+        assert!(notice.contains(Key::Format.label()) && notice.contains(Key::CaptureKey.label()));
+        assert_eq!(file.values.format, Format::Png);
+        assert_eq!(file.values.language.as_deref(), Some("zh-Hans"));
+        assert_eq!(file.values.quality, 88);
+        assert!(file.values.capture_key.is_none());
+        let ctx = context(&file.pictures);
+        let fixed = Document::read(Some(source)).unwrap().reset(Key::Format, &ctx).unwrap();
+        assert_eq!(fixed, source.replace("gif", "png"));
+        let fixed = Document::read(Some(&fixed)).unwrap().reset(Key::CaptureKey, &ctx).unwrap();
+        assert!(FileSettings::from_file(Ok(Some(fixed)), file.pictures).notice.is_none());
+    }
+
+    #[test]
+    fn a_backup_requires_all_keys_and_rejects_conflicts_before_install() {
+        let b = Backup {
+            launcher: Default::default(),
+            clipboard: Default::default(),
+            actions: Default::default(),
+            prefs: Default::default(),
+            commands: Default::default(),
+            autostart: false,
+        };
+        let ctx = context(r"C:\Pictures");
+        let mut values = Settings::defaults(&ctx);
+        values.capture_key = Some("Ctrl+Alt+Shift+F9".into());
+        let text = values.backup().unwrap();
+        let exported = ft_prefs_core::backup::export_with_screenshot(&b, &text).unwrap();
+        let (host, section) = ft_prefs_core::backup::decode_with_screenshot(exported.as_bytes()).unwrap();
+        assert_eq!(validate_import(&host, &section.unwrap()).unwrap(), values);
+        assert_eq!(
+            ft_prefs_core::backup::decode_with_screenshot(ft_prefs_core::backup::encode(&b).as_bytes())
+                .unwrap()
+                .1,
+            None
+        );
+        assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", "")).is_err());
+        assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0")).is_err());
+        values.ocr_key.clone_from(&values.capture_key);
+        assert!(validate_import(&b, &values.backup().unwrap()).is_err());
+        values.ocr_key = Some(keyname::text(b.launcher.hotkey, &OemNames::NONE));
+        assert!(validate_import(&b, &values.backup().unwrap()).is_err());
+    }
+
+    #[test]
+    fn file_combinations_round_trip_without_a_keyboard_layout() {
+        for virtual_key in 0..=255 {
+            let hk = Hotkey {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                win: false,
+                virtual_key,
+            };
+            if ft_prefs_core::hotkey::form(hk).is_ok() {
+                assert_eq!(parse(&keyname::text(hk, &OemNames::NONE)), Some(hk));
+            }
+        }
+    }
+}

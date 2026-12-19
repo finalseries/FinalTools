@@ -44,7 +44,7 @@ impl Section {
         match self {
             Section::Commands => &[PageId::Commands, PageId::Actions],
             Section::Clipboard => &[PageId::Clipboard],
-            Section::Plugins => &[PageId::PluginStore, PageId::PluginsInstalled],
+            Section::Plugins => &[PageId::PluginStore, PageId::PluginsInstalled, PageId::Screenshot],
             // The owner's order of 04's pages (decisions.md, K-431 and the page order), less the three found under
             // their own function: 数据 second to last, 关于 last.
             Section::Settings => &[PageId::General, PageId::Launcher, PageId::Appearance, PageId::Hotkeys, PageId::Quiet, PageId::Data, PageId::About],
@@ -77,6 +77,7 @@ pub enum PageId {
     PluginStore,
     /// 插件 › 已安装: the installed plug-ins.
     PluginsInstalled,
+    Screenshot,
 }
 
 impl PageId {
@@ -106,6 +107,7 @@ impl PageId {
             PageId::Actions => "动作",
             PageId::Data => "数据",
             PageId::About => "关于",
+            PageId::Screenshot => "截图与贴图",
             PageId::PluginStore => ft_plugin_store::text::STORE,
             PageId::PluginsInstalled => ft_plugin_store::text::INSTALLED,
         }
@@ -116,7 +118,7 @@ impl PageId {
         match self {
             PageId::Commands | PageId::Actions => Section::Commands,
             PageId::Clipboard => Section::Clipboard,
-            PageId::PluginStore | PageId::PluginsInstalled => Section::Plugins,
+            PageId::PluginStore | PageId::PluginsInstalled | PageId::Screenshot => Section::Plugins,
             PageId::General | PageId::Launcher | PageId::Appearance | PageId::Hotkeys | PageId::Quiet | PageId::Data | PageId::About => Section::Settings,
         }
     }
@@ -135,13 +137,13 @@ mod tests {
     /// Every one of 04's ten pages is found under exactly one function, and under the function it names.
     #[test]
     fn every_page_is_found_under_one_function() {
-        for page in PageId::ALL.iter().chain([&PageId::PluginStore, &PageId::PluginsInstalled]) {
+        for page in PageId::ALL.iter().chain([&PageId::PluginStore, &PageId::PluginsInstalled, &PageId::Screenshot]) {
             let holders: Vec<Section> = Section::ALL.into_iter().filter(|s| s.pages().contains(page)).collect();
             assert_eq!(holders, [page.section()], "{page:?}");
         }
         assert_eq!(Section::ALL.map(Section::title), ["指令", "剪贴板历史", "插件", "设置"]);
         assert_eq!(Section::Settings.pages().iter().map(|p| p.title()).collect::<Vec<_>>(), ["常规", "输入窗", "外观", "快捷键", "免打扰", "数据", "关于"]);
         assert_eq!(Section::Commands.pages().iter().map(|p| p.title()).collect::<Vec<_>>(), ["指令", "动作"]);
-        assert_eq!(Section::Plugins.pages().iter().map(|p| p.title()).collect::<Vec<_>>(), ["商店", "已安装"]);
+        assert_eq!(Section::Plugins.pages().iter().map(|p| p.title()).collect::<Vec<_>>(), ["商店", "已安装", "截图与贴图"]);
     }
 }

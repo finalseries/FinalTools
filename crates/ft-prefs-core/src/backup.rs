@@ -222,6 +222,20 @@ pub fn export_text(b: &Backup) -> Option<String> {
     Some(encode(b)).filter(|t| t.len() as u64 <= SIZE_CAP)
 }
 
+/// Add the effective screenshot values before checking the combined size.
+pub fn export_with_screenshot(b: &Backup, screenshot: &str) -> Option<String> {
+    let mut doc: serde_json::Value = serde_json::from_str(&encode(b)).ok()?;
+    doc["screenshot"] = serde_json::from_str(screenshot).ok()?;
+    let text = serde_json::to_string_pretty(&doc).ok()?;
+    (text.len() as u64 <= SIZE_CAP).then_some(text)
+}
+
+pub fn decode_with_screenshot(bytes: &[u8]) -> Result<(Backup, Option<String>), ImportError> {
+    let backup = decode(bytes)?;
+    let doc: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ImportError::Unreadable)?;
+    Ok((backup, doc.get("screenshot").map(ToString::to_string)))
+}
+
 /// A backup from a file's bytes: every rule checked, the first broken one named.
 pub fn decode(bytes: &[u8]) -> Result<Backup, ImportError> {
     if bytes.len() as u64 > SIZE_CAP {
