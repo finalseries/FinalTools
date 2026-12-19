@@ -259,6 +259,9 @@ waits in, and however long the window waits to take it:
   `too_large` there, its body let go on the HTTP thread.
 - A read counts until the session has taken its answer; a write until it is written; a picture by what decoding it
   takes until it is decoded, then by its pixels while it is kept.
+- An answer's count (a read's or a request's) goes as soon as the session's handler returns, before what the session
+  asks for in return is counted: a plug-in that reads one large file after another, each in answer to the last, or
+  asks for a request in the place of each answer, is not refused for the answer it has just taken.
 
 Answers waiting for a slow plug-in count as much as work on its way. Beside the limits of each kind, the host holds
 at most 512 MiB for one plug-in in all (twice a frame's payload: any one kind may be used up to its own limit, not
@@ -280,7 +283,8 @@ all of them at once); a piece past it is refused as one past its own limit is.
   it waits counts both until the older comes back (its result is then dropped for the newer). A sent picture is
   counted when the session sends it, while the pictures a tree in the same batch stops showing still count: they go
   only as the window draws that tree. Dropped files are decoded four at a time, the next ones starting as results
-  come back and only while the limit allows; a picture the plug-in sends past the limit is not kept (logged; the protocol has no answer to `picture`), and its component
+  come back and only while the limit allows (and the whole: a file waiting for room starts once counts go, the
+  window looking at the waiting files again after every result and every answer of the plug-in's); a picture the plug-in sends past the limit is not kept (logged; the protocol has no answer to `picture`), and its component
   shows the placeholder. A file's or a sent picture's decoded copy goes as soon as a tree no longer shows it (a sent
   picture that came before the tree that shows it waits for that tree), and the panel drops it from GPUI's atlas as
   the next frame is drawn.
@@ -343,7 +347,12 @@ all of them at once); a piece past it is refused as one past its own limit is.
   while the window takes nothing, the answers waiting never past their limit, each request keeping its place from
   body to answer and the ones past it told `too_large`; writes and a sent picture counted while their batch waits for
   the window, a write past the writes' limit holding nothing; the confirm step's box taking what the panel's yield
-  gives it (`app.rs`, the same effects `yield_to_confirm` applies). And the property test
+  gives it (`app.rs`, the same effects `yield_to_confirm` applies). Fix round 4: exactly 512 MiB held across three
+  kinds, one byte more of any kind refused and an answer one byte past it told `too_large`, and what was let go held
+  again; three reads one after another, each asked for in answer to the last and each counted as just over half the
+  reads' limit, all answered; a request asked for in answer to each of the first answers while every request's
+  place is taken, none answered `unreachable`; a dropped file waiting to be decoded while the whole is held, decoded
+  once the session took the read that held it. And the property test
   (`no_interleaving_breaks_the_generations_or_the_books`): every loop (the plug-in's, the I/O and HTTP threads', a
   rescan, a close's grace) runs as turns a seeded generator orders, with clicks, row clicks, drops, inputs, the
   plug-in's own trees, reads, writes, requests, pictures and stops (out of time, stopped, its own close, a close,

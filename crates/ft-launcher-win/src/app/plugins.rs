@@ -1035,8 +1035,8 @@ impl PluginLoop {
         if !closing && self.live.load(Ordering::Acquire) != self.gen {
             return Turn::Did;
         }
-        // An answer's count is let go once the session took it, at the end of this turn.
-        let mut _taken: Option<Held> = None;
+        // An answer's count is let go as soon as the session took it, before what it asks for in return is counted.
+        let mut taken: Option<Held> = None;
         let result = match call {
             Call::Input(text) => running.input(&text),
             Call::Event { event, tree } => {
@@ -1056,16 +1056,17 @@ impl PluginLoop {
                 }
             }
             Call::FileRead { request, outcome, bytes, held } => {
-                _taken = held;
+                taken = held;
                 running.file_read(request, outcome, bytes)
             }
             Call::Written { request, outcome } => running.written(request, outcome),
             Call::Http { request, outcome, body, held } => {
-                _taken = held;
+                taken = held;
                 running.http(request, outcome, body)
             }
             Call::Close => running.close(),
         };
+        drop(taken);
         match result {
             Ok(actions) => {
                 let s = steps(&**running, actions, &mut self.latest, &self.books, &self.id);
@@ -1875,6 +1876,9 @@ impl Plugins {
                                 return Outcome { closed: true, ..Outcome::default() };
                             }
                         }
+                        // The answers the session took let their counts go: dropped files waiting to be decoded may
+                        // start now.
+                        self.want_pictures();
                         Outcome::default()
                     }
                     Err(fault) => self.fault(fault),
@@ -1906,7 +1910,9 @@ impl Plugins {
     }
 
     /// One result of the I/O or HTTP thread. A result of a generation that is not the open session's live one is
-    /// dropped, and what it held with it.
+    /// dropped, and what it held with it. Whatever came back may have let counts go (a file written, an answer
+    /// smaller than its request's body, a picture decoded or dropped): the dropped files waiting to be decoded are
+    /// looked at again after it.
     fn take_io(&mut self, done: Done) -> Outcome {
         self.pending = self.pending.saturating_sub(1);
         let Done { stamp, out } = done;
@@ -1929,7 +1935,6 @@ impl Plugins {
                         o.decoded.insert(file, picture);
                     }
                 }
-                self.want_pictures();
             }
             Out::Sent { job, picture, decoded } => {
                 // A newer decode of the same picture is on its way: this one's result is out of date.
@@ -1944,7 +1949,6 @@ impl Plugins {
                         None => log(&format!("plugin {id}: picture {} is not a picture it may send; not shown", picture.0)),
                     }
                 }
-                self.want_pictures();
             }
             Out::Dropped { zone, files } => {
                 if !files.is_empty() {
@@ -1953,6 +1957,7 @@ impl Plugins {
                 }
             }
         }
+        self.want_pictures();
         Outcome::default()
     }
 
@@ -3573,6 +3578,145 @@ mod panel_tests {
         assert!(got[3..].iter().all(|(_, o, len)| *o == HttpOutcome::TooLarge && *len == 0), "{got:?}");
         assert_eq!(got.len(), MAX_REQUESTS);
         p.open.as_ref().unwrap().settled().unwrap();
+    }
+
+    /// Round 4 (Astra): the host holds at most [`MAX_HELD`] for a plug-in across the kinds: exactly that much, of
+    /// three kinds together, is held; one byte more, of any kind, is refused, and an answer one byte past it is told
+    /// `too_large`; what is let go can be held again.
+    #[test]
+    fn the_host_holds_at_most_max_held_across_the_kinds() {
+        let books = Arc::new(Books::default());
+        let read = books.take(Hold::Read, MAX_READING).unwrap();
+        let picture = books.take(Hold::Picture, MAX_PICTURE_BYTES).unwrap();
+        let rest = MAX_HELD - MAX_READING - MAX_PICTURE_BYTES;
+        assert!(rest < MAX_RECEIVING, "the whole binds before the answers' own limit");
+        let (answer, fits) = books.take(Hold::Send, 0).unwrap().into_answer(rest);
+        assert!(fits, "an answer that fills the whole exactly");
+        assert_eq!(books.counts().total(), MAX_HELD);
+        for kind in [Hold::Read, Hold::Send, Hold::Receive, Hold::Write, Hold::Picture] {
+            assert!(books.take(kind, 1).is_none(), "one byte more of {kind:?}");
+        }
+        let (past, fits) = books.take(Hold::Send, 0).unwrap().into_answer(1);
+        assert!(!fits && past.bytes == 0, "an answer one byte past the whole is told too_large, without its body");
+        drop(past);
+        assert_eq!(books.counts().total(), MAX_HELD);
+        drop(picture);
+        let write = books.take(Hold::Write, MAX_PICTURE_BYTES).expect("what was let go is held again");
+        assert_eq!(books.counts().total(), MAX_HELD);
+        assert!(books.take(Hold::Write, 1).is_none());
+        drop((read, answer, write));
+        assert_eq!(books.counts(), Counts::default());
+    }
+
+    /// Round 4 (Astra): an answer's count goes as soon as the session took it, before what it asks for in return is
+    /// counted: a plug-in that reads one file after another, each asked for in answer to the last and each counted as
+    /// most of the reads' limit, gets them all, with nothing else on its way.
+    #[test]
+    fn one_read_after_another_each_near_the_limit_is_answered() {
+        let dir = temp_dir("one-after-another");
+        let file = dir.join("f.bin");
+        std::fs::write(&file, b"12345").unwrap();
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let near = MAX_READING / 2 + 1;
+        for f in 1..=3 {
+            files.lock().unwrap().insert(FileId(f), Dropped { path: file.clone(), name: "f.bin".into(), size: near });
+        }
+        let script: Script = Box::new(|got, ctx| {
+            let read = |r: u32| Action::Read { request: RequestId(r), file: FileId(r), path: ctx.files[&FileId(r)].path.clone() };
+            Ok(match got {
+                Got::Open => vec![ui(node("t", Kind::Divider))],
+                Got::Input(t) if t == "go" => vec![read(1)],
+                Got::File { request, .. } if request.0 < 3 => vec![read(request.0 + 1)],
+                _ => vec![],
+            })
+        });
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p"));
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        p.input("go");
+        run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
+        let got: Vec<(u32, FileOutcome)> = seen.lock().unwrap().iter().filter_map(|g| if let Got::File { request, outcome, .. } = g { Some((request.0, outcome.clone())) } else { None }).collect();
+        assert_eq!(got, (1..=3).map(|r| (r, FileOutcome::Data { size: 5 })).collect::<Vec<_>>());
+        p.open.as_ref().unwrap().settled().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 4 (Astra): with every request's place taken, a plug-in that asks for one more as each answer comes has it
+    /// sent: the answer it took gave its place back first.
+    #[test]
+    fn a_request_asked_for_in_answer_to_one_takes_its_place() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let more = MAX_REQUESTS as u32 + 3;
+        let script: Script = Box::new(move |got, _| {
+            Ok(match got {
+                Got::Open => vec![ui(node("t", Kind::Divider))],
+                Got::Input(t) if t == "go" => (1..=MAX_REQUESTS as u32).map(|r| http_action(r, Method::Get, 9, "/", &[])).collect(),
+                // One more in answer to each of the first answers.
+                Got::Http { request, .. } if request.0 <= more - MAX_REQUESTS as u32 => vec![http_action(request.0 + MAX_REQUESTS as u32, Method::Get, 9, "/", &[])],
+                _ => vec![],
+            })
+        });
+        let system = System {
+            downloads: Arc::new(|| None),
+            reveal: Arc::new(|_: &Path| {}),
+            http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| Some((HttpOutcome::Response { status: 200, headers: vec![] }, vec![0; 10]))),
+        };
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, system, None);
+        assert!(p.open_row(0, "p"));
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        p.input("go");
+        run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
+        let mut got = http_answers(&seen);
+        got.sort_by_key(|(r, _, _)| *r);
+        assert_eq!(got, (1..=more).map(|r| (r, HttpOutcome::Response { status: 200, headers: vec![] }, 10)).collect::<Vec<_>>(), "none answered unreachable");
+        p.open.as_ref().unwrap().settled().unwrap();
+    }
+
+    /// Round 4 (Astra): a dropped file the tree shows waits to be decoded while the whole is held; once the session
+    /// took the read that held it, the decode starts and the picture is drawn (no placeholder left for good).
+    #[test]
+    fn a_decode_waiting_for_room_starts_once_a_read_is_taken() {
+        let dir = temp_dir("waiting-decode");
+        let (png_file, big) = (dir.join("a.png"), dir.join("big.bin"));
+        let mut png = Vec::new();
+        image_png(&mut png);
+        std::fs::write(&png_file, &png).unwrap();
+        std::fs::write(&big, b"12345").unwrap();
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        files.lock().unwrap().insert(FileId(1), Dropped { path: png_file.clone(), name: "a.png".into(), size: png.len() as u64 });
+        // Counted as the whole of the reads' limit, as it was dropped.
+        files.lock().unwrap().insert(FileId(2), Dropped { path: big.clone(), name: "big.bin".into(), size: MAX_READING });
+        let script: Script = Box::new(|got, ctx| {
+            Ok(match got {
+                Got::Open => vec![ui(node("t", Kind::Divider))],
+                Got::Input(t) if t == "go" => vec![
+                    Action::Read { request: RequestId(1), file: FileId(2), path: ctx.files[&FileId(2)].path.clone() },
+                    ui(node("p", Kind::Picture { picture: pui::Picture::File { file: FileId(1) }, caption: String::new() })),
+                ],
+                _ => vec![],
+            })
+        });
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p"));
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        // As if a write as large as the writes' limit were on its way: with the read, the whole is held.
+        let write = p.open.as_ref().unwrap().books.take(Hold::Write, MAX_WRITING).unwrap();
+        p.input("go");
+        assert_eq!(turn_at(&tasks, 0), Turn::Did);
+        p.poll();
+        let o = p.open.as_ref().unwrap();
+        assert_eq!(o.held(), MAX_HELD);
+        assert!(o.decoding.is_empty() && !o.decoded.contains_key(&FileId(1)), "no room to decode: it waits");
+        assert_eq!(p.pending, 1, "only the read on its way");
+        run_dry(&mut p, &tasks, &mut |p, _| p.open.as_ref().unwrap().books().unwrap());
+        assert!(seen.lock().unwrap().iter().any(|g| matches!(g, Got::File { outcome: FileOutcome::Data { size: 5 }, .. })));
+        assert_eq!(p.panel_scene().unwrap().pictures.len(), 1, "decoded once the read was taken");
+        drop(write);
+        p.open.as_ref().unwrap().settled().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Round 3 (Astra): what the session asks for is counted on its plug-in's thread before it is handed on: writes'
