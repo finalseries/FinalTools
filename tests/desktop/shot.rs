@@ -38,6 +38,7 @@ const EXITS: usize = 14;
 fn isolated(name: &str) -> Setup {
     let mut setup = Setup::new(name);
     setup.recording_off = true;
+    std::fs::write(setup.data.join("screenshot-enabled"), b"1").unwrap();
     setup
 }
 
@@ -435,4 +436,169 @@ fn summon_above_hung_overlay_within_median_budget() {
     eprintln!("20 summons, median hung={hung:?}");
     assert!(hung <= disabled + Duration::from_millis(100));
     app.quit_clean();
+}
+
+// P4 drives the same form and launcher as the installed-page tests. Use
+// immediate input clearing so successive summons cannot inherit a query.
+mod launcher {
+    use super::*;
+    use crate::desktop::update::{click, close_settings, open_page, query};
+    use ft_launcher_core::settings::InputRetention;
+    use ft_launcher_win::centre::plugins::ids;
+
+    fn setup(name: &str) -> Setup {
+        let mut setup = isolated(name);
+        setup.settings.input_retention = InputRetention::Immediately;
+        setup
+    }
+
+    fn search(app: &Launcher, name: &str) -> State {
+        app.summon();
+        let state = app.search(name);
+        assert!(state.actions.iter().any(|a| a.name == name), "{name}: {:?}", state.actions);
+        state
+    }
+
+    fn dismiss(app: &Launcher) {
+        press(VK_ESCAPE);
+        app.wait_shown("query cleared", |s| s.text.is_empty());
+        press(VK_ESCAPE);
+        assert!(wait_until(TWO, || !app.shown()));
+    }
+
+    fn execute(app: &Launcher, name: &str) -> Instant {
+        let state = search(app, name);
+        let (list, i) = state.pick.unwrap();
+        assert_eq!(list, "action");
+        assert_eq!(state.actions[i].name, name);
+        assert!(state.actions[i].kind.starts_with("shot|"));
+        assert_eq!(app.input_window(), Some(foreground()));
+        let start = Instant::now();
+        tap(VK_RETURN);
+        start
+    }
+
+    fn overlay(app: &Launcher, name: &str) -> HWND {
+        execute(app, name);
+        let mut hwnd = HWND::default();
+        assert!(wait_until(TWO, || {
+            hwnd = HWND(shot(app, WINDOW) as *mut _);
+            !hwnd.is_invalid() && is_shown(hwnd)
+        }));
+        assert!(!app.shown(), "launcher visible at overlay presentation");
+        assert_eq!(pid_of(hwnd), shot(app, PID) as u32);
+        allow_process(pid_of(hwnd));
+        assert!(wait_until(TWO, || foreground() == hwnd));
+        hwnd
+    }
+
+    fn switch(app: &Launcher, setup: &Setup, on: bool) -> Instant {
+        let start = Instant::now();
+        click(app, ids::SHOT);
+        let expected = if on { "1" } else { "0" };
+        query(app, setup, "installed switch", |m| {
+            m.get(&format!("switch_{}", ids::SHOT)).is_some_and(|v| v == expected)
+        });
+        assert_eq!(std::fs::read(setup.data.join("screenshot-enabled")).unwrap(), expected.as_bytes());
+        close_settings(app);
+        start
+    }
+
+    fn check_names(app: &Launcher, enabled: bool) {
+        let state = search(app, "截图");
+        let has = |id: &str, name: &str| state.actions.iter().any(|a| a.kind == id && a.name == name);
+        assert_eq!(has("shot|capture", "截图"), enabled);
+        assert!(has("screenshot", if enabled { "系统截图工具" } else { "截图" }));
+        assert_eq!(has("shot|end", "结束截图插件"), enabled);
+    }
+
+    #[test]
+    #[ignore = "requires desktop gate and acceptance launcher"]
+    fn seven_actions_and_live_switch_after_upgrade() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let setup = setup("shot-101-104");
+        std::fs::remove_file(setup.data.join("screenshot-enabled")).unwrap();
+        let app = setup.start_test_build();
+        check_names(&app, false);
+        dismiss(&app);
+        for on in [true, false] {
+            open_page(&app, &setup, "已安装");
+            let start = switch(&app, &setup, on);
+            check_names(&app, on);
+            let elapsed = start.elapsed();
+            assert!(elapsed <= TWO, "{elapsed:?}");
+            eprintln!("switch on={on} to search results {elapsed:?}");
+            dismiss(&app);
+            if on {
+                for name in ["文字识别", "从剪贴板贴图", "从文件贴图", "收起或显示所有贴图", "关闭所有贴图"] {
+                    let state = search(&app, name);
+                    assert!(state.actions.iter().any(|a| a.name == name && a.kind.starts_with("shot|")));
+                    dismiss(&app);
+                }
+                execute(&app, "结束截图插件");
+                app.wait_notice("not running", "截图插件未在运行");
+            }
+        }
+        app.quit_clean();
+    }
+
+    #[test]
+    #[ignore = "requires desktop gate and acceptance helper"]
+    fn hides_before_overlay_restores_origin_and_ends_hung_helper() {
+        let _one = serial();
+        let desk = Desk::new();
+        let setup = setup("shot-110-111-116");
+        let app = setup.start_test_build();
+        desk.focus_editor();
+        let hwnd = overlay(&app, "测试：画面");
+        let start = Instant::now();
+        tap(VK_ESCAPE);
+        let budget = Duration::from_millis(500);
+        assert!(wait_until(budget, || foreground() == desk.editor && !is_shown(hwnd)));
+        let elapsed = start.elapsed();
+        assert!(elapsed <= budget, "{elapsed:?}");
+        eprintln!("cancel to editor foreground {elapsed:?}");
+        assert!(wait_until(TWO, || shot(&app, WINDOW) == 0));
+        let hung = overlay(&app, "测试：卡住");
+        let start = execute(&app, "结束截图插件");
+        ended(&app, hung, start, TWO, "已结束截图插件");
+        app.quit_clean();
+    }
+
+    #[test]
+    #[ignore = "requires desktop gate and acceptance helper"]
+    fn disable_clean_and_marked_overlay() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let setup = setup("shot-edge-105");
+        let app = setup.start_test_build();
+        let hwnd = overlay(&app, "测试：画面");
+        let start = Instant::now();
+        invoke(&app, DISABLE);
+        assert!(wait_until(TWO, || !is_shown(hwnd) && shot(&app, PID) == 0));
+        assert!(start.elapsed() <= TWO);
+        assert!(app.state().dialog.is_none());
+        eprintln!("clean overlay disable {:?}", start.elapsed());
+        invoke(&app, ENABLE);
+        assert!(wait_until(TWO, || std::fs::read(setup.data.join("screenshot-enabled")).is_ok_and(|b| b == b"1")));
+        let hwnd = overlay(&app, "测试：画面");
+        click_client(hwnd, 50, 50, true);
+        assert!(wait_until(TWO, || shot(&app, 15) == 1));
+        let prompt = prompt_from_foreground(&app, true);
+        assert_eq!(foreground(), prompt);
+        press(VK_RETURN);
+        app.wait("kept mark", |s| s.dialog.is_none());
+        assert!(is_shown(hwnd));
+        assert_eq!(shot(&app, 15), 1);
+        let prompt = prompt_from_foreground(&app, true);
+        press(VK_TAB);
+        assert_eq!(foreground(), prompt);
+        let start = Instant::now();
+        tap(VK_RETURN);
+        assert!(wait_until(TWO, || !is_shown(hwnd) && shot(&app, PID) == 0));
+        assert!(start.elapsed() <= TWO);
+        eprintln!("marked overlay confirmed disable {:?}", start.elapsed());
+        app.quit_clean();
+    }
 }
