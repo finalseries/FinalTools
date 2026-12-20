@@ -5,7 +5,11 @@
 pub mod capture;
 
 use ft_shot_core::region::{DesktopRect, Point};
-use std::{cell::Cell, process::ExitCode, time::Instant};
+use std::{
+    cell::Cell,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 use windows::{
     core::w,
     Win32::{
@@ -112,6 +116,65 @@ impl Drop for Pattern {
     }
 }
 
+// UpdateWindow paints the client area, but it does not guarantee that the
+// new surface has replaced the preceding frame on the desktop. Check the
+// fixture before triggering a single capture. Never retry a captured image.
+// https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-updatewindow
+// https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-getpixel
+fn wait_for_pattern(windows: &[Pattern], rects: &[DesktopRect]) -> Option<()> {
+    let (left, top) = ORIGIN.get();
+    let started = Instant::now();
+    loop {
+        if !capture::input_desktop() {
+            return None;
+        }
+        // SAFETY: pump only this thread's messages. Sample known positions
+        // only after checking that they belong to our own pattern windows.
+        unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                if message.message == WM_QUIT {
+                    return None;
+                }
+                DispatchMessageW(&message);
+            }
+            if FAILED.get() || !GdiFlush().as_bool() {
+                return None;
+            }
+            let dc = GetDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let mut covered = true;
+            let ready = windows.iter().zip(rects).all(|(window, r)| {
+                [
+                    (r.left, r.top),
+                    (r.left + r.width() / 2, r.top + r.height() / 2),
+                    (r.right - 1, r.bottom - 1),
+                ]
+                .into_iter()
+                .all(|(x, y)| {
+                    if WindowFromPoint(POINT { x, y }) != window.0 {
+                        covered = false;
+                        return false;
+                    }
+                    let [b, g, red, _] = color(x.abs_diff(left), y.abs_diff(top));
+                    GetPixel(dc, x, y).0 == u32::from_le_bytes([red, g, b, 0])
+                })
+            });
+            ReleaseDC(None, dc);
+            if ready {
+                return Some(());
+            }
+            if started.elapsed() >= Duration::from_secs(2) {
+                eprintln!("pattern not ready, covered={covered}");
+                return None;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
 fn probe(rects: &[DesktopRect]) -> Option<()> {
     let mut cursor = POINT::default();
     // SAFETY: read only the current cursor position.
@@ -190,15 +253,29 @@ fn run(auto: bool) -> Option<()> {
             )
             .ok()?;
             windows.push(Pattern(hwnd));
-            let _ = ShowWindow(hwnd, if auto { SW_SHOWNOACTIVATE } else { SW_SHOW });
-            if !UpdateWindow(hwnd).as_bool() || FAILED.get() {
+            if auto {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+                .ok()?;
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            if !InvalidateRect(Some(hwnd), None, false).as_bool()
+                || !UpdateWindow(hwnd).as_bool()
+                || FAILED.get()
+            {
                 return None;
             }
         }
         if auto {
-            if !GdiFlush().as_bool() {
-                return None;
-            }
+            wait_for_pattern(&windows, &rects)?;
             return probe(&rects);
         }
         let mut message = MSG::default();
