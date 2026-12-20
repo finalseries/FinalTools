@@ -452,3 +452,42 @@ fn recognition_locks_until_reset_without_copy_or_toolbar() {
     assert!(s.aiming(m));
     assert_eq!(s.input(SelectAll(p(0, 0)), m), Effect::Recognize);
 }
+
+#[test]
+fn offset_handles_snap_to_exposed_top_and_left_but_not_shared_seams() {
+    let second = screen(r(1920, 300, 3840, 1380), 144);
+    let layout = Layout::new(vec![primary(), second]).unwrap();
+    for offset in [-4, 4] {
+        let mut s = Region::new(layout.clone(), Purpose::Capture(Selection::Toolbar));
+        drag(&mut s, p(2000, 400), p(2300, 1300));
+        drag(&mut s, p(2150, 400 + offset), p(2150, 300));
+        assert_eq!(s.rect(), Some(r(2000, 300, 2300, 1300)));
+        drag(&mut s, p(2000 + offset, 600), p(1920, 600));
+        assert_eq!(s.rect(), Some(r(1920 - offset, 300, 2300, 1300)));
+        drag(&mut s, p(1920, 1200), p(1930, 1200));
+        drag(&mut s, p(1930, 1200), p(1920, 1200));
+        assert_eq!(s.rect(), Some(r(1920, 300, 2300, 1300)));
+    }
+}
+
+#[test]
+fn double_click_belongs_to_editor_or_ime() {
+    let mut s = ready();
+    let m = Marks::default();
+    for marks in [
+        Marks {
+            text_editing: true,
+            ..m
+        },
+        Marks {
+            composing: true,
+            ..m
+        },
+    ] {
+        assert_eq!(s.input(DoubleClick(p(150, 150)), marks), Effect::None);
+    }
+    assert_eq!(
+        s.input(DoubleClick(p(150, 150)), m),
+        Effect::Selected(Selection::Copy)
+    );
+}

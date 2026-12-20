@@ -193,7 +193,7 @@ impl Region {
             }
             Input::Enter if !editing => return self.copy(),
             Input::DoubleClick(p)
-                if !marks.tool_selected && self.rect.is_some_and(|r| r.contains(p)) =>
+                if !editing && !marks.tool_selected && self.rect.is_some_and(|r| r.contains(p)) =>
             {
                 return self.copy();
             }
@@ -347,17 +347,26 @@ fn resize(mut r: DesktopRect, layout: &Layout, hit: Hit, start: Point, p: Point)
     let end = layout.grid(p);
     // At an exposed screen edge the pointer cannot travel any further.
     // Drop the grab offset there, even on a monitor short of the desktop edge.
-    fn target(edge: i32, stationary: bool, origin: i32, raw: i32, grid: i32, min: i32) -> i32 {
+    fn target(edge: i32, stationary: bool, origin: i32, grid: i32, snap: bool) -> i32 {
         if stationary {
             edge
-        } else if grid != raw || grid == min {
+        } else if snap {
             grid
         } else {
             edge + grid - origin
         }
     }
-    let x = |edge| target(edge, start.x == p.x, a.x, p.x, end.x, b.left);
-    let y = |edge| target(edge, start.y == p.y, a.y, p.y, end.y, b.top);
+    let monitor = layout.at(p);
+    let snap_x = end.x != p.x
+        || end.x == b.left
+        || monitor
+            .is_some_and(|m| p.x == m.rect.left && layout.at(Point { x: p.x - 1, ..p }).is_none());
+    let snap_y = end.y != p.y
+        || end.y == b.top
+        || monitor
+            .is_some_and(|m| p.y == m.rect.top && layout.at(Point { y: p.y - 1, ..p }).is_none());
+    let x = |edge| target(edge, start.x == p.x, a.x, end.x, snap_x);
+    let y = |edge| target(edge, start.y == p.y, a.y, end.y, snap_y);
     (r.left, r.right) = match hit {
         TopLeft | Left | BottomLeft => span(r.right, r.left, x(r.left), b.left, b.right),
         TopRight | Right | BottomRight => span(r.left, r.right, x(r.right), b.left, b.right),
