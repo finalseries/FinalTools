@@ -1,0 +1,4 @@
+//! Private helper-side operations. No image data crosses the host protocol.
+#![forbid(unsafe_code)]
+
+pub mod output;
