@@ -19,6 +19,7 @@ use windows::Win32::{
     Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE,
 };
 
+pub mod copy;
 mod encode;
 #[cfg(test)]
 mod tests;
