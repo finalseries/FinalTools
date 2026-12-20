@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod notice;
 pub mod output;
+pub mod pin;
 pub mod region;
 pub mod settings;
 pub mod watch;
