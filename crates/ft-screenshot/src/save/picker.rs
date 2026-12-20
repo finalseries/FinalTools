@@ -201,18 +201,7 @@ pub(super) fn pick(
     prompt: &Prompt<'_>,
     cancel: Arc<Cancellation>,
 ) -> std::result::Result<Option<Choice>, SaveError> {
-    let mut pid = 0;
-    // SAFETY: only validate the opaque owner, never inspect window contents.
-    unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)) };
-    if pid != std::process::id() {
-        return Err(SaveError::Write);
-    }
-    // SAFETY: fresh worker thread. Release all interfaces before balancing
-    // the successful initialization on this same thread.
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }.map_err(|_| SaveError::Write)?;
-    let result = show(owner, prompt, cancel);
-    unsafe { CoUninitialize() };
-    match result {
+    match while_active(&cancel, || pick_sta(owner, prompt, &cancel)) {
         Ok(choice) => Ok(Some(choice)),
         Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
         Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => Err(SaveError::Permission),
@@ -223,7 +212,38 @@ pub(super) fn pick(
     }
 }
 
-fn show(owner: HWND, prompt: &Prompt<'_>, cancel: Arc<Cancellation>) -> Result<Choice> {
+// Destroying the owner after cancelling a job can make either setup or
+// Show fail. Such failures must not become save-failure notifications.
+fn while_active<T>(cancel: &Cancellation, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    let cancelled = || windows::core::Error::from_hresult(ERROR_CANCELLED.to_hresult());
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let result = operation();
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    result
+}
+
+fn pick_sta(owner: HWND, prompt: &Prompt<'_>, cancel: &Arc<Cancellation>) -> Result<Choice> {
+    let mut pid = 0;
+    // SAFETY: only validate the opaque owner, never inspect window contents.
+    unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)) };
+    if pid != std::process::id() {
+        return Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_HANDLE,
+        ));
+    }
+    // SAFETY: fresh worker thread. Release all interfaces before balancing
+    // the successful initialization on this same thread.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let result = show(owner, prompt, cancel);
+    unsafe { CoUninitialize() };
+    result
+}
+
+fn show(owner: HWND, prompt: &Prompt<'_>, cancel: &Arc<Cancellation>) -> Result<Choice> {
     let filters = [
         COMDLG_FILTERSPEC {
             pszName: w!("PNG (*.png)"),
@@ -274,10 +294,10 @@ fn show(owner: HWND, prompt: &Prompt<'_>, cancel: Arc<Cancellation>) -> Result<C
             slot.replace(Some(Active {
                 dialog: dialog.clone().into(),
                 names,
-                cancel,
+                cancel: Arc::clone(cancel),
             }))
         });
-        let result = dialog.Show(Some(owner));
+        let result = while_active(cancel, || dialog.Show(Some(owner)));
         ACTIVE.with(|slot| slot.take());
         let _ = KillTimer(None, timer);
         let _ = dialog.Unadvise(cookie);
@@ -293,6 +313,27 @@ fn show(owner: HWND, prompt: &Prompt<'_>, cancel: Arc<Cancellation>) -> Result<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_during_setup_skips_show_and_suppresses_owner_errors() {
+        let cancel = Cancellation::default();
+        let owner_error = || {
+            Err::<(), _>(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_HANDLE,
+            ))
+        };
+        assert_eq!(
+            while_active(&cancel, owner_error).unwrap_err().code(),
+            windows::Win32::Foundation::E_HANDLE
+        );
+        let result = while_active(&cancel, || {
+            cancel.cancel();
+            owner_error()
+        });
+        assert_eq!(result.unwrap_err().code(), ERROR_CANCELLED.to_hresult());
+        let skipped = while_active::<()>(&cancel, || panic!("unexpected Show"));
+        assert_eq!(skipped.unwrap_err().code(), ERROR_CANCELLED.to_hresult());
+    }
 
     #[test]
     fn only_untouched_suggestions_follow_the_filter() {
