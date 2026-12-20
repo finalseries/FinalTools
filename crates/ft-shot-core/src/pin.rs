@@ -43,15 +43,14 @@ impl PinView {
         ((u16::from(self.opacity_percent) * 255 + 50) / 100) as u8
     }
 
-    // Preserve the requested origin unless the exclusive far edge would
-    // overflow. A truncated content rectangle would distort sampling.
-    fn place(&mut self, left: i32, top: i32) {
-        let (w, h) = self.display_size();
-        self.left = left.min(i32::MAX - w);
-        self.top = top.min(i32::MAX - h);
+    // The nearest valid origin is the requested one whenever even a single
+    // content pixel overlaps a monitor and the far edges are representable.
+    fn place(&mut self, target: Point, layout: &DisplayLayout) {
+        let p = layout.clamp(target, self.display_size());
+        (self.left, self.top) = (p.x, p.y);
     }
 
-    fn zoom_step(&mut self, up: bool, cursor: Point) -> bool {
+    fn zoom_step(&mut self, up: bool, cursor: Point, layout: &DisplayLayout) -> bool {
         let tiny = self.image_width.min(self.image_height) < MIN_DISPLAY_PX as u32;
         let mut scale = if up {
             (self.scale * ZOOM_FACTOR).min(MAX_SCALE)
@@ -73,10 +72,11 @@ impl PinView {
         };
         let (old_w, old_h) = self.display_size();
         self.scale = scale;
-        self.place(
-            anchor(cursor.x, self.left, old_w, w),
-            anchor(cursor.y, self.top, old_h, h),
-        );
+        let target = Point {
+            x: anchor(cursor.x, self.left, old_w, w),
+            y: anchor(cursor.y, self.top, old_h, h),
+        };
+        self.place(target, layout);
         true
     }
 }
@@ -94,7 +94,13 @@ struct Pin {
 }
 
 impl Pin {
-    fn wheel(&mut self, mode: WheelMode, delta: i32, cursor: Point) -> PinEffect {
+    fn wheel(
+        &mut self,
+        mode: WheelMode,
+        delta: i32,
+        cursor: Point,
+        layout: &DisplayLayout,
+    ) -> PinEffect {
         if mode != self.mode {
             self.mode = mode;
             self.remainder = 0;
@@ -109,7 +115,7 @@ impl Pin {
         let percent = match mode {
             WheelMode::Zoom => {
                 for _ in 0..steps.unsigned_abs() {
-                    if !v.zoom_step(steps > 0, cursor) {
+                    if !v.zoom_step(steps > 0, cursor, layout) {
                         break;
                     }
                 }
@@ -132,8 +138,8 @@ impl Pin {
 #[derive(Clone, Copy, Debug)]
 pub enum PinInput<'a> {
     Raise,
-    DragTo(Point, &'a DisplayLayout),
-    Arrow(Direction, &'a DisplayLayout),
+    DragTo(Point),
+    Arrow(Direction),
     Wheel {
         mode: WheelMode,
         delta: i32,
@@ -263,7 +269,12 @@ impl PinCollection {
     }
 
     /// Keyboard and menu commands pass through the same availability check.
-    pub fn interact(&mut self, id: PinId, input: PinInput<'_>) -> PinEffect {
+    pub fn interact(
+        &mut self,
+        id: PinId,
+        input: PinInput<'_>,
+        layout: &DisplayLayout,
+    ) -> PinEffect {
         if self.confirming {
             return PinEffect::Ignored;
         }
@@ -285,12 +296,9 @@ impl PinCollection {
                 mode,
                 delta,
                 cursor,
-            } => return pin.wheel(mode, delta, cursor),
-            PinInput::DragTo(target, layout) => {
-                let p = layout.clamp(target, v.display_size());
-                (v.left, v.top) = (p.x, p.y);
-            }
-            PinInput::Arrow(direction, layout) => {
+            } => return pin.wheel(mode, delta, cursor, layout),
+            PinInput::DragTo(target) => v.place(target, layout),
+            PinInput::Arrow(direction) => {
                 let mut target = Point {
                     x: v.left,
                     y: v.top,
@@ -320,7 +328,13 @@ impl PinCollection {
                     }
                     Command::ResetZoom => {
                         v.scale = 1.0;
-                        v.place(v.left, v.top);
+                        v.place(
+                            Point {
+                                x: v.left,
+                                y: v.top,
+                            },
+                            layout,
+                        );
                         return PinEffect::ShowPercent {
                             id,
                             mode: WheelMode::Zoom,
@@ -431,7 +445,13 @@ impl PinCollection {
         for pin in &mut self.pins {
             let v = &mut pin.view;
             if !layout.overlaps(v.content_rect()) {
-                v.place(work.left, work.top);
+                v.place(
+                    Point {
+                        x: work.left,
+                        y: work.top,
+                    },
+                    layout,
+                );
                 if v.visible() {
                     moved.push(v.id);
                 }

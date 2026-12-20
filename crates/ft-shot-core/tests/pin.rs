@@ -40,11 +40,18 @@ fn secondary() -> DisplayMonitor {
         primary: false,
     }
 }
+fn displays() -> DisplayLayout {
+    DisplayLayout::new(vec![monitor(), secondary()]).unwrap()
+}
 fn add(p: &mut PinCollection) -> PinId {
     p.create(400, 300, at(0, 0), true).unwrap()
 }
 fn cmd(p: &mut PinCollection, id: PinId, command: Command) -> PinEffect {
-    p.interact(id, PinInput::Command(command, MenuOptions::default()))
+    p.interact(
+        id,
+        PinInput::Command(command, MenuOptions::default()),
+        &displays(),
+    )
 }
 fn wheel(
     p: &mut PinCollection,
@@ -60,6 +67,7 @@ fn wheel(
             delta,
             cursor,
         },
+        &displays(),
     )
 }
 fn hint(id: PinId, mode: WheelMode, percent: u16) -> PinEffect {
@@ -112,7 +120,7 @@ fn capture_and_annotation_placement_stays_one_to_one_across_dpi_boundaries() {
     assert_eq!(v.outer_rect(2), rect(-514, -146, -210, 58));
     assert_eq!(v.scale, 1.0);
     for x in [-300, 600, -150] {
-        assert_eq!(p.interact(id, DragTo(pt(x, 10), &layout)), Update(id));
+        assert_eq!(p.interact(id, DragTo(pt(x, 10)), &layout), Update(id));
         assert_eq!(p.get(id).unwrap().content_rect(), rect(x, 10, x + 300, 210));
     }
     assert_eq!(
@@ -242,10 +250,98 @@ fn recovery_and_reset_keep_the_full_content_at_the_coordinate_limit() {
     assert_eq!(p.apply_display_layout(&layout), vec![id]);
     let full = rect(end - 400, end - 300, end, end);
     assert_eq!(p.get(id).unwrap().content_rect(), full);
-    wheel(&mut p, id, Zoom, -120, pt(end - 1, end - 1));
+    p.interact(
+        id,
+        Wheel {
+            mode: Zoom,
+            delta: -120,
+            cursor: pt(end - 1, end - 1),
+        },
+        &layout,
+    );
     assert!(p.get(id).unwrap().left > full.left);
-    cmd(&mut p, id, Command::ResetZoom);
+    p.interact(
+        id,
+        PinInput::Command(Command::ResetZoom, MenuOptions::default()),
+        &layout,
+    );
     assert_eq!(p.get(id).unwrap().content_rect(), full);
+}
+
+#[test]
+fn reset_clamps_only_when_no_monitor_keeps_a_content_pixel() {
+    let single = DisplayLayout::new(vec![monitor()]).unwrap();
+    let dual = displays();
+    for (layout, left, expected) in [
+        (&single, -500, -399),
+        (&single, -399, -399),
+        (&single, -120, -120),
+        (&dual, -500, -500),
+    ] {
+        let mut p = PinCollection::default();
+        let id = add(&mut p);
+        p.interact(
+            id,
+            Wheel {
+                mode: Zoom,
+                delta: 240,
+                cursor: pt(0, 0),
+            },
+            layout,
+        );
+        p.interact(id, DragTo(pt(left, 80)), layout);
+        assert_eq!(p.get(id).unwrap().left, left);
+        let reset = PinInput::Command(Command::ResetZoom, MenuOptions::default());
+        assert_eq!(p.interact(id, reset, layout), hint(id, Zoom, 100));
+        let v = p.get(id).unwrap();
+        assert_eq!((v.left, v.top, v.scale), (expected, 80, 1.0));
+        assert!(layout.overlaps(v.content_rect()));
+    }
+}
+
+#[test]
+fn zoom_at_frame_keeps_the_anchor_until_the_last_pixel_would_disappear() {
+    let layout = DisplayLayout::new(vec![monitor()]).unwrap();
+    for (left, expected) in [(1919, 1919), (1918, 1919), (1900, 1901)] {
+        let mut p = PinCollection::default();
+        let id = p.create(400, 300, at(left, 20), true).unwrap();
+        let input = Wheel {
+            mode: Zoom,
+            delta: 120,
+            cursor: pt(left - 2, 20),
+        };
+        assert_eq!(p.interact(id, input, &layout), hint(id, Zoom, 125));
+        assert_eq!(
+            p.get(id).unwrap().content_rect(),
+            rect(expected, 20, expected + 500, 395)
+        );
+    }
+}
+
+#[test]
+fn shrinking_from_the_top_frame_cannot_round_the_last_pixel_off_screen() {
+    let layout = DisplayLayout::new(vec![monitor()]).unwrap();
+    let mut p = PinCollection::default();
+    let id = p.create(1, 1, at(0, 10), true).unwrap();
+    p.interact(
+        id,
+        Wheel {
+            mode: Zoom,
+            delta: 240,
+            cursor: pt(0, 10),
+        },
+        &layout,
+    );
+    p.interact(id, DragTo(pt(-1, 10)), &layout);
+    assert_eq!(p.get(id).unwrap().content_rect(), rect(-1, 10, 1, 12));
+    // At the upper frame the anchored x would round from -0.5 to -1.
+    let input = Wheel {
+        mode: Zoom,
+        delta: -120,
+        cursor: pt(0, 9),
+    };
+    assert_eq!(p.interact(id, input, &layout), hint(id, Zoom, 125));
+    assert_eq!(p.get(id).unwrap().content_rect(), rect(0, 10, 1, 11));
 }
 
 #[test]
@@ -360,7 +456,7 @@ fn arrows_and_drag_keep_a_content_pixel_on_a_real_monitor() {
     let mut p = PinCollection::default();
     let id = add(&mut p);
     for _ in 0..3 {
-        p.interact(id, Arrow(Right, &layout));
+        p.interact(id, Arrow(Right), &layout);
     }
     assert_eq!(p.get(id).unwrap().left, 3);
     for (target, expected, a, b) in [
@@ -372,24 +468,24 @@ fn arrows_and_drag_keep_a_content_pixel_on_a_real_monitor() {
             Down,
         ),
     ] {
-        p.interact(id, DragTo(target, &layout));
+        p.interact(id, DragTo(target), &layout);
         assert_eq!(p.get(id).unwrap().content_rect(), expected);
         for dir in [a, b] {
-            assert_eq!(p.interact(id, Arrow(dir, &layout)), Ignored);
+            assert_eq!(p.interact(id, Arrow(dir), &layout), Ignored);
             assert_eq!(p.get(id).unwrap().content_rect(), expected);
         }
         assert!(p.apply_display_layout(&layout).is_empty());
     }
     let layout = DisplayLayout::new(vec![main, secondary()]).unwrap();
     let small = p.create(10, 8, at(-4000, 1000), true).unwrap();
-    p.interact(small, Arrow(Right, &layout));
+    p.interact(small, Arrow(Right), &layout);
     assert!(layout.overlaps(p.get(small).unwrap().content_rect()));
-    p.interact(small, DragTo(pt(-100, 910), &layout));
+    p.interact(small, DragTo(pt(-100, 910)), &layout);
     assert_eq!(
         p.get(small).unwrap().content_rect(),
         rect(-100, 879, -90, 887)
     );
-    p.interact(small, DragTo(pt(-100, 700), &layout));
+    p.interact(small, DragTo(pt(-100, 700)), &layout);
     assert_eq!(
         p.get(small).unwrap().content_rect(),
         rect(-100, 700, -90, 708)
@@ -444,7 +540,7 @@ fn toggle_preserves_stacking_and_independent_topmost_when_new_pins_arrive() {
     assert_eq!(p.toggle_all(false, false), Hide(vec![c]));
     assert_eq!(p.toggle_all(false, false), Show(vec![b, a, c]));
     assert_eq!(*p.get(b).unwrap(), before);
-    p.interact(a, Raise);
+    p.interact(a, Raise, &displays());
     assert_eq!(p.toggle_all(false, false), Hide(vec![b, c, a]));
     assert_eq!(p.toggle_all(false, false), Show(vec![b, c, a]));
 }
@@ -505,7 +601,7 @@ fn save_dialog_blocks_toggle_but_confirmation_locks_all_user_interactions() {
     for command in [Command::Close, Command::ToggleTopmost, Command::Save] {
         assert_eq!(cmd(&mut p, b, command), Ignored);
     }
-    assert_eq!(p.interact(b, Raise), Ignored);
+    assert_eq!(p.interact(b, Raise, &displays()), Ignored);
     assert_eq!(wheel(&mut p, b, Zoom, 120, pt(0, 0)), Ignored);
     assert_eq!(p.answer_close_all(Choice::default()), CancelConfirmation);
     assert_eq!(*p.get(b).unwrap(), before);
@@ -539,7 +635,7 @@ fn fifty_plus_one_pins_can_move_zoom_and_close_independently() {
     let mut ids = Vec::new();
     for x in 0..51 {
         let id = p.create(1920, 1080, at(0, 0), true).unwrap();
-        p.interact(id, DragTo(pt(x, 0), &layout));
+        p.interact(id, DragTo(pt(x, 0)), &layout);
         wheel(&mut p, id, Zoom, 120, pt(x, 0));
         ids.push(id);
     }
@@ -652,7 +748,7 @@ fn menu_and_keyboard_share_copy_gate_recovery_and_extension_availability() {
     ));
     for command in [Copy, SaveAs, Extension(0x2000)] {
         assert_eq!(
-            p.interact(id, PinInput::Command(command, enabled)),
+            p.interact(id, PinInput::Command(command, enabled), &displays()),
             Dispatch(id, command)
         );
     }
