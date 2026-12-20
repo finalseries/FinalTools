@@ -44,6 +44,7 @@ fn shot_preserves_origin_and_all_channels() {
 // clipboard or real screenshots. Only the tiny pin and the HUD ever show.
 #[test]
 fn native_lifetime_and_resources() {
+    let _guard = NATIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let layout = enumerate_displays().unwrap();
     let work = monitor_work_at_cursor().unwrap();
     let placement = PinPlacement::AtDesktop {

@@ -9,10 +9,11 @@ mod protocol;
 pub mod save;
 mod session;
 
-use ft_shot_core::wire::{FromHelper, State, ToHelper};
+use ft_shot_core::wire::{Action, FromHelper, State, ToHelper};
+use pin_window::PinBoard;
 use platform::{now, report};
 use session::Session;
-use std::{fs::File, sync::mpsc};
+use std::{cell::Cell, fs::File, sync::mpsc};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
@@ -27,6 +28,11 @@ use windows::{
 
 const CONTROL: PCWSTR = w!("FinalTools.Screenshot");
 const RUN: u32 = WM_APP + 1;
+
+thread_local! {
+    static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static NESTED_RUN: Cell<bool> = const { Cell::new(false) };
+}
 
 fn main() {
     let Some((mut input, mut output)) = platform::install() else {
@@ -88,24 +94,19 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
 
 fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut session = Session::default();
+    let mut board = PinBoard::default();
+    let mut last_tick = now();
     session.observe(now(), State::default());
     #[cfg(feature = "shot-test-actions")]
     let mut screen = acceptance::Screen::default();
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        if msg.hwnd == control && msg.message == RUN {
-            if let Ok(ToHelper::Run {
-                action,
-                trigger_window,
-                ..
-            }) = rx.try_recv()
-            {
-                #[cfg(feature = "shot-test-actions")]
-                screen.run(action, trigger_window, &mut session);
-                #[cfg(not(feature = "shot-test-actions"))]
-                let _ = (action, trigger_window);
-            }
-        } else {
+        let run = msg.hwnd == control && msg.message == RUN;
+        if !run
+            && !board
+                .confirm_hwnd()
+                .is_some_and(|h| unsafe { IsDialogMessageW(h, &msg).as_bool() })
+        {
             #[cfg(feature = "shot-test-actions")]
             screen.event(&msg);
             unsafe {
@@ -113,15 +114,39 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 DispatchMessageW(&msg);
             }
         }
+        if NESTED_RUN.replace(false) || run {
+            while let Ok(ToHelper::Run {
+                action,
+                trigger_window,
+                ..
+            }) = rx.try_recv()
+            {
+                if matches!(action, Action::TogglePins | Action::ClosePins) {
+                    #[cfg(feature = "shot-test-actions")]
+                    let overlay = screen.state().overlay;
+                    #[cfg(not(feature = "shot-test-actions"))]
+                    let overlay = false;
+                    board.handle_run(action, trigger_window, overlay);
+                } else if !board.dialog_open() {
+                    #[cfg(feature = "shot-test-actions")]
+                    screen.run(action, trigger_window, &mut session);
+                }
+            }
+        }
+        board.drain_inputs();
+        let time = now();
+        if DISPLAY_CHANGED.replace(false)
+            || (msg.hwnd == control && msg.message == WM_TIMER)
+            || time.saturating_sub(last_tick) >= 250
+        {
+            board.tick(time);
+            last_tick = time;
+        }
         #[cfg(feature = "shot-test-actions")]
         let state = screen.state();
         #[cfg(not(feature = "shot-test-actions"))]
         let state = State::default();
-        let state = State {
-            dialog: state.dialog || save::dialog_open(),
-            ..state
-        };
-        if let Some(message) = session.observe(now(), state) {
+        if let Some(message) = session.observe(now(), board.merge_state(state)) {
             let done = matches!(message, FromHelper::IdleExit {});
             report(message);
             if done {
@@ -173,8 +198,19 @@ fn control_window() -> windows::core::Result<HWND> {
 }
 
 unsafe extern "system" fn control_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if m == WM_CLOSE {
-        ExitProcess(0)
+    match m {
+        WM_CLOSE => ExitProcess(0),
+        WM_DISPLAYCHANGE => {
+            DISPLAY_CHANGED.set(true);
+            // Do not wait for a popup on the removed display to be dismissed.
+            let _ = EndMenu();
+        }
+        // TrackPopupMenuEx may dispatch a wakeup before the outer loop sees it.
+        RUN => {
+            NESTED_RUN.set(true);
+            let _ = EndMenu();
+        }
+        _ => (),
     }
     session_message(h, m, w, l)
 }
