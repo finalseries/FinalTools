@@ -1,0 +1,493 @@
+//! UI-thread owner. Window callbacks only enqueue, even inside a popup's
+//! nested message loop. No queue borrow survives a call into USER32.
+use super::{
+    confirm::{self, Confirm},
+    enumerate_displays, monitor_work_at_cursor, pin_from_shot, Hud, Notice, PinWindow,
+};
+use crate::{
+    capture::Shot,
+    platform::{now, report},
+    save,
+};
+use ft_screenshot::{
+    output::{
+        capture::Clipboard,
+        copy::{self, DibV5, Pending, Progress},
+        dialog, Error,
+    },
+    pin::PinImage,
+};
+use ft_shot_core::{
+    pin::{
+        Command, DisplayLayout, MenuExtension, MenuOptions, PinCollection, PinEffect, PinId,
+        PinInput, PinPlacement,
+    },
+    region::DesktopRect,
+    watch::Choice,
+    wire::{Action, FromHelper, State},
+};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+    sync::{mpsc::TryRecvError, Arc},
+};
+use windows::Win32::Foundation::HWND;
+
+#[cfg(test)]
+mod tests;
+
+pub type Original = (Arc<[u8]>, u32, u32, DesktopRect);
+type Inputs = Rc<RefCell<VecDeque<(PinId, PinInput<'static>)>>>;
+
+pub trait MenuProvider {
+    fn items(&self, id: PinId) -> &'static [MenuExtension];
+    fn selected(&mut self, id: PinId, command: u32);
+}
+
+struct PinEntry {
+    window: PinWindow,
+    save: Option<save::Job>,
+    save_as_recovery: bool,
+    copy: Option<Pending<DibV5>>,
+    copy_retry_at: Option<u64>,
+}
+
+impl PinEntry {
+    fn cancel(&mut self) {
+        if let Some(job) = self.save.take() {
+            job.cancel();
+        }
+        self.copy = None;
+        self.copy_retry_at = None;
+    }
+
+    fn poll_save(&mut self) {
+        let Some(job) = &self.save else { return };
+        match job.try_finish_with_mode() {
+            Err(TryRecvError::Empty) => return,
+            Ok((Ok(()), _)) => self.save_as_recovery = false,
+            Ok((Err(Error::Cancelled), _)) | Err(TryRecvError::Disconnected) => (),
+            Ok((Err(_), automatic)) => self.save_as_recovery |= automatic,
+        }
+        self.save = None;
+        self.window.set_menu_options(MenuOptions {
+            save_as_recovery: self.save_as_recovery,
+            ..self.window.menu_options()
+        });
+    }
+
+    fn poll_copy(&mut self, time: u64, commit: &mut Clipboard) -> Option<Notice> {
+        if self.copy_retry_at.is_some_and(|at| time < at) {
+            return None;
+        }
+        match self.copy.take()?.poll(time, commit) {
+            Progress::Retry { pending, at_ms } => {
+                self.copy = Some(pending);
+                self.copy_retry_at = Some(at_ms);
+                None
+            }
+            Progress::Finished(notice) => {
+                self.copy_retry_at = None;
+                Some(notice)
+            }
+        }
+    }
+}
+
+impl Drop for PinEntry {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub struct PinBoard {
+    pins: PinCollection,
+    // A transient enumeration failure at startup must not break the session.
+    layout: Option<DisplayLayout>,
+    entries: HashMap<PinId, PinEntry>,
+    inputs: Inputs,
+    hud: Option<Hud>,
+    confirm: Option<Confirm>,
+    clipboard: Option<Clipboard>,
+    menu: Option<Box<dyn MenuProvider>>,
+    #[cfg(test)]
+    reports: Option<std::sync::mpsc::Sender<FromHelper>>,
+}
+
+impl Default for PinBoard {
+    fn default() -> Self {
+        Self {
+            pins: PinCollection::default(),
+            layout: enumerate_displays().ok(),
+            entries: HashMap::new(),
+            inputs: Inputs::default(),
+            hud: Hud::acquire(),
+            confirm: None,
+            clipboard: None,
+            menu: None,
+            #[cfg(test)]
+            reports: None,
+        }
+    }
+}
+
+impl PinBoard {
+    fn notify(&self, notice: Notice) {
+        #[cfg(test)]
+        if let Some(tx) = &self.reports {
+            tx.send(FromHelper::Notice(notice)).unwrap();
+            return;
+        }
+        report(FromHelper::Notice(notice));
+    }
+
+    pub fn merge_state(&self, mut state: State) -> State {
+        let (pins, hidden, dialog) = self.pins.stats(save::dialog_open());
+        state.pins = state.pins.saturating_add(pins);
+        state.hidden_pins = state.hidden_pins.saturating_add(hidden);
+        state.dialog |= dialog;
+        state
+    }
+
+    pub fn dialog_open(&self) -> bool {
+        self.pins.confirmation_open()
+    }
+
+    pub fn confirm_hwnd(&self) -> Option<HWND> {
+        self.confirm.as_ref().map(Confirm::hwnd)
+    }
+
+    pub fn set_menu_provider(&mut self, provider: Box<dyn MenuProvider>) {
+        self.menu = Some(provider);
+        for &id in self.entries.keys() {
+            self.refresh_menu(id);
+        }
+    }
+
+    fn refresh_menu(&self, id: PinId) {
+        let entry = &self.entries[&id];
+        entry.window.set_menu_options(MenuOptions {
+            copy_available: self.clipboard.is_some(),
+            save_as_recovery: entry.save_as_recovery,
+            extensions: self.menu.as_ref().map_or(&[], |m| m.items(id)),
+        });
+    }
+
+    pub fn create_from_shot(&mut self, shot: Shot, topmost: bool) -> Result<PinId, Notice> {
+        self.create(|| pin_from_shot(shot), topmost)
+    }
+
+    pub fn create_centered(&mut self, image: PinImage, topmost: bool) -> Result<PinId, Notice> {
+        self.create(
+            || {
+                monitor_work_at_cursor()
+                    .map(|work_area| (image, PinPlacement::CenteredOnMonitor { work_area }))
+            },
+            topmost,
+        )
+    }
+
+    pub fn create_pin(
+        &mut self,
+        image: PinImage,
+        placement: PinPlacement,
+        topmost: bool,
+    ) -> Result<PinId, Notice> {
+        self.create(|| Ok((image, placement)), topmost)
+    }
+
+    fn create(
+        &mut self,
+        source: impl FnOnce() -> Result<(PinImage, PinPlacement), Notice>,
+        topmost: bool,
+    ) -> Result<PinId, Notice> {
+        if self.dialog_open() {
+            // The public result has no Locked variant. Callers must not
+            // report it again. Only real failures below send a notice.
+            return Err(Notice::OutOfMemory);
+        }
+        source()
+            .and_then(|(image, placement)| self.insert(image, placement, topmost))
+            .inspect_err(|n| self.notify(n.clone()))
+    }
+
+    fn insert(
+        &mut self,
+        image: PinImage,
+        placement: PinPlacement,
+        topmost: bool,
+    ) -> Result<PinId, Notice> {
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| Notice::OutOfMemory)?;
+        if self.layout.is_none() {
+            self.layout = Some(enumerate_displays()?);
+        }
+        let layout = self.layout.as_ref().unwrap();
+        let original = image.as_output_image();
+        let id = self
+            .pins
+            .create(original.width, original.height, placement, topmost)
+            .map_err(|_| Notice::OutOfMemory)?;
+        let inputs = self.inputs.clone();
+        let view = *self.pins.get(id).unwrap();
+        let window = PinWindow::new(image, view, layout, move |id, input| {
+            inputs.borrow_mut().push_back((id, input))
+        })
+        .inspect_err(|_| {
+            // The just-created view is visible and unlocked. Only its id
+            // has been published to P1. No existing HWND is touched.
+            self.pins.interact(
+                id,
+                PinInput::Command(Command::Close, MenuOptions::default()),
+                layout,
+            );
+        })?;
+        self.entries.insert(
+            id,
+            PinEntry {
+                window,
+                save: None,
+                save_as_recovery: false,
+                copy: None,
+                copy_retry_at: None,
+            },
+        );
+        self.refresh_menu(id);
+        Ok(id)
+    }
+
+    pub fn pin_image(&self, id: PinId) -> Option<Original> {
+        let view = self.pins.get(id)?;
+        Some((
+            self.entries.get(&id)?.window.image().clone_bgra(),
+            view.image_width,
+            view.image_height,
+            view.content_rect(),
+        ))
+    }
+
+    pub fn visible_content_rects(&self) -> Vec<(HWND, DesktopRect)> {
+        self.pins
+            .visible_content_rects()
+            .into_iter()
+            .map(|(id, r)| (self.entries[&id].window.hwnd(), r))
+            .collect()
+    }
+
+    pub fn hide_visible_for_capture(&mut self) -> Vec<PinId> {
+        let ids = self.pins.hide_visible_for_capture();
+        self.hide(&ids);
+        ids
+    }
+
+    pub fn restore_after_capture(&mut self, ids: &[PinId]) {
+        let show = self.pins.restore_after_capture(ids);
+        self.show(show);
+    }
+
+    fn hide(&mut self, ids: &[PinId]) {
+        if let Some(hud) = &mut self.hud {
+            hud.hide_if_expired(u64::MAX);
+        }
+        for id in ids {
+            self.entries[id].window.hide();
+        }
+    }
+
+    fn show(&self, ids: Vec<PinId>) {
+        for id in ids {
+            if let Err(n) = self.sync(id).and_then(|_| self.entries[&id].window.show()) {
+                self.notify(n);
+            }
+        }
+    }
+
+    fn sync(&self, id: PinId) -> Result<(), Notice> {
+        self.entries[&id]
+            .window
+            .update(*self.pins.get(id).unwrap(), self.layout.as_ref().unwrap())
+    }
+
+    pub fn handle_run(&mut self, action: Action, trigger_window: u64, overlay_active: bool) {
+        let effect = match action {
+            Action::TogglePins => self.pins.toggle_all(overlay_active, save::dialog_open()),
+            Action::ClosePins => self.pins.request_close_all(overlay_active),
+            _ => return,
+        };
+        match effect {
+            PinEffect::Hide(ids) => self.hide(&ids),
+            PinEffect::Show(ids) => self.show(ids),
+            PinEffect::Notify(n) => self.notify(n),
+            PinEffect::ConfirmClose { count, .. } => match Confirm::open(count, trigger_window) {
+                Ok(dialog) => {
+                    self.confirm = Some(dialog);
+                    for pin in self.entries.values() {
+                        pin.window.lock_input(true);
+                    }
+                    return;
+                }
+                Err(n) => {
+                    self.pins.answer_close_all(Choice::Cancel);
+                    self.notify(n);
+                }
+            },
+            PinEffect::RaiseConfirmation => {
+                if let Some(dialog) = &self.confirm {
+                    dialog.raise();
+                }
+                return;
+            }
+            _ => return,
+        }
+        confirm::restore(trigger_window);
+    }
+
+    pub fn drain_inputs(&mut self) {
+        loop {
+            let next = self.inputs.borrow_mut().pop_front();
+            let Some((id, input)) = next else { break };
+            let Some(layout) = &self.layout else { continue };
+            match self.pins.interact(id, input, layout) {
+                PinEffect::Update(id) => {
+                    if let Err(n) = self.sync(id) {
+                        self.notify(n);
+                    }
+                }
+                PinEffect::ShowPercent { id, percent, .. } => {
+                    if let Err(n) = self.sync(id) {
+                        self.notify(n);
+                        continue;
+                    }
+                    if let Some(hud) = &mut self.hud {
+                        let anchor = self.pins.get(id).unwrap().content_rect();
+                        if let Err(n) = hud.show(anchor, layout, percent, now()) {
+                            self.notify(n);
+                        }
+                    }
+                }
+                PinEffect::Dispatch(id, command) => self.dispatch(id, command),
+                PinEffect::CancelJobsThenClose(ids) => self.close(ids),
+                _ => (),
+            }
+        }
+        if let Some(choice) = self.confirm.as_ref().and_then(Confirm::choice) {
+            match self.pins.answer_close_all(choice) {
+                PinEffect::CancelJobsThenClose(ids) => self.close(ids),
+                PinEffect::CancelConfirmation => {
+                    for pin in self.entries.values() {
+                        pin.window.lock_input(false);
+                    }
+                }
+                _ => (),
+            }
+            self.confirm = None;
+        }
+    }
+
+    fn close(&mut self, ids: Vec<PinId>) {
+        for id in &ids {
+            if let Some(pin) = self.entries.get_mut(id) {
+                pin.cancel();
+            }
+        }
+        for id in ids {
+            self.entries.remove(&id);
+        }
+        if let Some(hud) = &mut self.hud {
+            hud.hide_if_expired(u64::MAX);
+        }
+    }
+
+    fn dispatch(&mut self, id: PinId, command: Command) {
+        let pin = self.entries.get_mut(&id).unwrap();
+        let image = pin.window.image();
+        let original = image.as_output_image();
+        match command {
+            Command::Save | Command::SaveAs if pin.save.is_none() => {
+                let request = save::Request {
+                    source: save::Source::Pin,
+                    action: if command == Command::SaveAs {
+                        dialog::Action::SaveAs
+                    } else {
+                        dialog::Action::Save
+                    },
+                    width: original.width,
+                    height: original.height,
+                    bgra: image.clone_bgra(),
+                };
+                let owner = pin.window.hwnd();
+                #[cfg(test)]
+                let result = if let Some(tx) = self.reports.clone() {
+                    request.start_reporting(owner, move |m| {
+                        let _ = tx.send(m);
+                    })
+                } else {
+                    request.start(owner)
+                };
+                #[cfg(not(test))]
+                let result = request.start(owner);
+                match result {
+                    Ok(job) => pin.save = Some(job),
+                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                        self.notify(Notice::OutOfMemory)
+                    }
+                    Err(_) => self.notify(Notice::SaveFailed {
+                        reason: ft_shot_core::notice::SaveError::Write,
+                    }),
+                }
+            }
+            Command::Copy if self.clipboard.is_some() && pin.copy.is_none() => {
+                match copy::prepare(&original) {
+                    Ok(pending) => pin.copy = Some(pending),
+                    Err(n) => self.notify(n),
+                }
+            }
+            Command::Extension(cmd) => {
+                if let Some(menu) = &mut self.menu {
+                    menu.selected(id, cmd);
+                    self.refresh_menu(id);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    pub fn on_display_change(&mut self, layout: DisplayLayout) {
+        if self.layout.as_ref() == Some(&layout) {
+            return;
+        }
+        self.pins.apply_display_layout(&layout);
+        self.layout = Some(layout);
+        // A new desktop can also reveal a previously clipped portion of a
+        // large pin whose origin did not move. Hidden windows sync on show.
+        for (id, _) in self.pins.visible_content_rects() {
+            if let Err(n) = self.sync(id) {
+                self.notify(n);
+            }
+        }
+    }
+
+    pub fn tick(&mut self, time: u64) {
+        if let Ok(layout) = enumerate_displays() {
+            self.on_display_change(layout);
+        }
+        if let Some(hud) = &mut self.hud {
+            hud.hide_if_expired(time);
+        }
+        for pin in self.entries.values_mut() {
+            pin.poll_save();
+        }
+        if let Some(commit) = &mut self.clipboard {
+            let notices: Vec<_> = self
+                .entries
+                .values_mut()
+                .filter_map(|pin| pin.poll_copy(time, commit))
+                .collect();
+            for n in notices {
+                self.notify(n);
+            }
+        }
+    }
+}

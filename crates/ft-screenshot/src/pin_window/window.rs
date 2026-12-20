@@ -21,13 +21,14 @@ use windows::{
     },
 };
 
-const CLASS: PCWSTR = w!("FinalTools.Screenshot.Pin");
+const CLASS: PCWSTR = w!("FinalTools.Screenshot.PinWindow");
 type Input = PinInput<'static>;
 
 struct State {
     view: Cell<PinView>,
     viewport: Cell<Viewport>,
     drag: Cell<Option<Point>>,
+    locked: Cell<bool>,
     options: Cell<MenuOptions<'static>>,
     sink: Box<dyn Fn(PinId, Input)>,
 }
@@ -55,7 +56,16 @@ fn viewport(view: PinView, layout: &DisplayLayout) -> Result<Viewport, Notice> {
         .ok_or(Notice::OutOfMemory)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_UPLOAD: Cell<bool> = const { Cell::new(false) };
+}
+
 fn upload(hwnd: HWND, image: &PinImage, view: PinView, v: &Viewport) -> Result<(), Notice> {
+    #[cfg(test)]
+    if FAIL_UPLOAD.replace(false) {
+        return Err(Notice::OutOfMemory);
+    }
     let surface = render_viewport(image, v)?;
     present(
         hwnd,
@@ -96,6 +106,7 @@ impl PinWindow {
             view: Cell::new(view),
             viewport: Cell::new(v),
             drag: Cell::new(None),
+            locked: Cell::new(false),
             options: Cell::default(),
             sink: Box::new(sink),
         });
@@ -129,7 +140,28 @@ impl PinWindow {
         self.window.show(self.state.view.get().topmost)
     }
     pub fn hide(&self) {
+        self.end_drag();
         self.window.hide()
+    }
+
+    fn end_drag(&self) {
+        self.state.drag.set(None);
+        unsafe {
+            if GetCapture() == self.hwnd() {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    pub(super) fn lock_input(&self, locked: bool) {
+        self.state.locked.set(locked);
+        if locked {
+            self.end_drag();
+        }
+    }
+
+    pub(super) fn menu_options(&self) -> MenuOptions<'static> {
+        self.state.options.get()
     }
 
     /// Apply one P1 update. Visibility is managed separately by show/hide.
@@ -256,6 +288,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     let Some(state) = WINDOWS.with_borrow(|map| map.get(&(h.0 as usize)).cloned()) else {
         return unsafe { DefWindowProcW(h, m, w, l) };
     };
+    if state.locked.get()
+        && matches!(
+            m,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
+                | WM_CONTEXTMENU
+                | WM_MOUSEWHEEL
+                | WM_KEYDOWN
+                | WM_CLOSE
+        )
+    {
+        return LRESULT(0);
+    }
     let options = state.options.get();
     // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setcapture
     // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setforegroundwindow

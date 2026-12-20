@@ -1,4 +1,6 @@
 //! UI-thread adapters. The owner supplies the input sink and drives HUD expiry.
+mod board;
+mod confirm;
 mod display;
 mod hud;
 mod menu;
@@ -7,6 +9,11 @@ mod surface;
 mod tests;
 mod window;
 
+// Native tests share a process-wide HUD and GDI resource counters.
+#[cfg(test)]
+static NATIVE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub use board::{MenuProvider, PinBoard};
 pub use display::{enumerate_displays, monitor_work_at_cursor, pin_from_shot};
 pub use hud::Hud;
 pub use window::PinWindow;

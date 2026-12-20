@@ -1,0 +1,520 @@
+use super::*;
+use crate::pin_window::{window::FAIL_UPLOAD, NATIVE_TEST};
+use ft_screenshot::output::copy::Attempt;
+use ft_shot_core::{
+    pin::{DisplayMonitor, WheelMode},
+    region::Point,
+    settings::{Format, SaveMode},
+    wire::SaveOptions,
+};
+use std::{
+    cell::Cell,
+    fs,
+    path::PathBuf,
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::{RECT, WPARAM},
+    System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+struct Sandbox(PathBuf);
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn context_id(rx: &Receiver<FromHelper>) -> u64 {
+    let FromHelper::RequestSaveContext { id } = receive(rx) else {
+        panic!("missing fresh context request")
+    };
+    id
+}
+
+#[test]
+fn fresh_save_settings_recovery_and_original_png() {
+    let (_guard, mut b, rx) = setup();
+    let path = std::env::temp_dir().join(format!("ft-board-{}-{}", std::process::id(), now()));
+    fs::create_dir(&path).unwrap();
+    let dir = Sandbox(path);
+    let bad = dir.0.join("not-a-directory");
+    fs::write(&bad, b"keep").unwrap();
+    let bgra: Vec<_> = (0..400 * 300)
+        .flat_map(|i| [i as u8, (i / 400) as u8, 31, 255])
+        .collect();
+    let id = b
+        .create_centered(PinImage::from_vec(400, 300, bgra.clone()).unwrap(), true)
+        .unwrap();
+    let other = b.create_centered(image(20, 20), false).unwrap();
+    zoom_and_fade(&mut b, id);
+    let before = *b.pins.get(id).unwrap();
+    for (folder, fails) in [(&bad, true), (&dir.0, false)] {
+        command(&mut b, id, Command::Save);
+        command(&mut b, id, Command::Save);
+        save::receive(
+            context_id(&rx),
+            None,
+            Some(SaveOptions {
+                save_mode: SaveMode::Automatic,
+                folder: folder.to_str().unwrap().to_owned(),
+                format: Format::Png,
+                quality: 85,
+            }),
+        );
+        let result = receive(&rx);
+        if fails {
+            assert!(matches!(
+                result,
+                FromHelper::Notice(Notice::SaveFailed { .. })
+            ));
+        } else {
+            assert!(matches!(result, FromHelper::Saved { .. }));
+        }
+        let start = Instant::now();
+        while b.entries[&id].save.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            b.tick(now());
+        }
+        let options = b.entries[&id].window.menu_options();
+        assert_eq!(options.enabled(Command::SaveAs), fails);
+        assert!(!b.entries[&other]
+            .window
+            .menu_options()
+            .enabled(Command::SaveAs));
+        assert_eq!(b.pins.get(id), Some(&before));
+    }
+    let path = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p != &bad)
+        .unwrap();
+    let decoded = image::open(path).unwrap().into_rgba8();
+    assert_eq!(decoded.dimensions(), (400, 300));
+    assert!(decoded
+        .pixels()
+        .zip(bgra.as_chunks::<4>().0)
+        .all(|(p, x)| p.0 == [x[2], x[1], x[0], 255]));
+    assert_eq!(fs::read(&bad).unwrap(), b"keep");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn extension_and_copy_use_original_alpha_and_retry_clock() {
+    struct Extra(Rc<Cell<Option<(PinId, u32)>>>);
+    impl MenuProvider for Extra {
+        fn items(&self, _: PinId) -> &'static [MenuExtension] {
+            &[MenuExtension {
+                id: 8192,
+                label: "识别文字",
+                enabled: true,
+            }]
+        }
+        fn selected(&mut self, id: PinId, cmd: u32) {
+            self.0.set(Some((id, cmd)));
+        }
+    }
+    let (_guard, mut b, rx) = setup();
+    let id = b.create_centered(image(32, 32), false).unwrap();
+    assert!(!b.entries[&id].window.menu_options().copy_available);
+    command(&mut b, id, Command::Copy);
+    b.tick(1);
+    assert!(rx.try_recv().is_err());
+    let selected = Rc::new(Cell::new(None));
+    b.set_menu_provider(Box::new(Extra(selected.clone())));
+    let pixels: Arc<[u8]> = [7, 9, 11, 0, 8, 2, 5, 90].repeat(16 * 32).into();
+    let calls = Rc::new(Cell::new(0));
+    b.clipboard = Some(Box::new({
+        let expected = pixels.clone();
+        let n = calls.clone();
+        move |dib| {
+            assert_eq!(DibV5::FORMAT, 17);
+            assert_eq!(&dib.as_bytes()[124..], &*expected);
+            n.set(n.get() + 1);
+            match n.get() {
+                2 => Attempt::Committed,
+                3 => Attempt::OutOfMemory,
+                _ => Attempt::Busy(dib),
+            }
+        }
+    }));
+    let id = b
+        .create_centered(PinImage::from_arc(32, 32, pixels.clone()).unwrap(), true)
+        .unwrap();
+    zoom_and_fade(&mut b, id);
+    let before = *b.pins.get(id).unwrap();
+    command(&mut b, id, Command::Extension(8192));
+    assert_eq!(selected.get(), Some((id, 8192)));
+    let (data, w, h, r) = b.pin_image(id).unwrap();
+    assert!(Arc::ptr_eq(&data, &pixels));
+    assert_eq!((w, h, r), (32, 32, before.content_rect()));
+    command(&mut b, id, Command::Copy);
+    b.tick(100);
+    b.tick(109);
+    assert_eq!(calls.get(), 1);
+    b.tick(110);
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::Copied));
+    command(&mut b, id, Command::Copy);
+    b.tick(200);
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::OutOfMemory));
+    command(&mut b, id, Command::Copy);
+    b.tick(300);
+    b.tick(1300);
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::CopyFailed));
+    assert_eq!(b.pins.get(id), Some(&before));
+    command(&mut b, id, Command::Copy);
+    b.tick(1400);
+    command(&mut b, id, Command::Close);
+    b.tick(1410);
+    assert_eq!(calls.get(), 5);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn confirm_cancels_context_wait_and_pending_copy() {
+    let (_guard, mut b, rx) = setup();
+    b.clipboard = Some(Box::new(Attempt::Busy));
+    let id = b.create_centered(image(40, 30), true).unwrap();
+    let pixels = Arc::downgrade(&b.pin_image(id).unwrap().0);
+    command(&mut b, id, Command::Copy);
+    command(&mut b, id, Command::Save);
+    let request = context_id(&rx);
+    b.tick(0);
+    assert!(b.entries[&id].copy.is_some());
+    b.handle_run(Action::ClosePins, 0, false);
+    answer(&mut b, confirm::CLOSE_ALL);
+    let start = Instant::now();
+    while pixels.strong_count() != 0 {
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    save::receive(request, None, None);
+    b.tick(2000);
+    assert!(rx.try_recv().is_err());
+    assert!(b.entries.is_empty());
+}
+
+#[test]
+fn fifty_full_hd_pins_and_failed_upload() {
+    let (_guard, mut b, rx) = setup();
+    let gdi = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+    // Warm class registration and native controls before measuring.
+    b.create_centered(image(16, 16), false).unwrap();
+    b.handle_run(Action::ClosePins, 0, false);
+    answer(&mut b, confirm::CLOSE_ALL);
+    let baseline = gdi();
+    let mut slowest = Duration::ZERO;
+    let start = Instant::now();
+    let originals: Vec<_> = (0..50).map(|_| image(1920, 1080)).collect();
+    let prepare = start.elapsed();
+    let start = Instant::now();
+    for original in originals {
+        let t = Instant::now();
+        b.create_centered(original, false).unwrap();
+        slowest = slowest.max(t.elapsed());
+    }
+    let elapsed = start.elapsed();
+    let before = b.visible_content_rects();
+    assert_eq!(before.len(), 50);
+    FAIL_UPLOAD.set(true);
+    assert_eq!(
+        b.create_centered(image(1920, 1080), true),
+        Err(Notice::OutOfMemory)
+    );
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::OutOfMemory));
+    assert_eq!(b.visible_content_rects(), before);
+    assert_eq!(b.entries.len(), 50);
+    let live = gdi();
+    b.handle_run(Action::ClosePins, 0, false);
+    let start = Instant::now();
+    answer(&mut b, confirm::CLOSE_ALL);
+    let close = start.elapsed();
+    let after = gdi();
+    eprintln!("50 full HD PinBoard windows: prepare {prepare:?}, create {elapsed:?}, slowest {slowest:?}, close {close:?}, GDI {baseline} -> {live} -> {after}");
+    assert_eq!((live, after), (baseline, baseline));
+    assert!(close < Duration::from_secs(1));
+    assert!(slowest < Duration::from_millis(500));
+    assert!(before
+        .iter()
+        .all(|(h, _)| !unsafe { IsWindow(Some(*h)) }.as_bool()));
+    assert!(b.entries.is_empty());
+}
+
+fn setup() -> (
+    std::sync::MutexGuard<'static, ()>,
+    PinBoard,
+    Receiver<FromHelper>,
+) {
+    let guard = NATIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let (tx, rx) = mpsc::channel();
+    let board = PinBoard {
+        reports: Some(tx),
+        ..Default::default()
+    };
+    (guard, board, rx)
+}
+
+fn image(w: u32, h: u32) -> PinImage {
+    PinImage::from_vec(w, h, vec![255; (w * h * 4) as usize]).unwrap()
+}
+
+fn command(board: &mut PinBoard, id: PinId, cmd: Command) {
+    let options = board.entries[&id].window.menu_options();
+    board
+        .inputs
+        .borrow_mut()
+        .push_back((id, PinInput::Command(cmd, options)));
+    board.drain_inputs();
+}
+
+fn zoom_and_fade(board: &mut PinBoard, id: PinId) {
+    let v = board.pins.get(id).unwrap();
+    let cursor = Point {
+        x: v.left,
+        y: v.top,
+    };
+    for (mode, delta) in [(WheelMode::Zoom, 240), (WheelMode::Opacity, -360)] {
+        board.inputs.borrow_mut().push_back((
+            id,
+            PinInput::Wheel {
+                mode,
+                delta,
+                cursor,
+            },
+        ));
+    }
+    board.drain_inputs();
+    let v = board.pins.get(id).unwrap();
+    assert_eq!((v.scale, v.opacity_percent), (1.5625, 70));
+}
+
+fn answer(board: &mut PinBoard, id: usize) {
+    let h = board.confirm_hwnd().unwrap();
+    unsafe { SendMessageW(h, WM_COMMAND, Some(WPARAM(id)), None) };
+    assert!(unsafe { IsWindow(Some(h)) }.as_bool());
+    board.drain_inputs();
+    assert!(!board.dialog_open());
+    assert!(!unsafe { IsWindow(Some(h)) }.as_bool());
+}
+
+fn receive(rx: &Receiver<FromHelper>) -> FromHelper {
+    rx.recv_timeout(Duration::from_secs(5)).unwrap()
+}
+
+#[test]
+fn dialog_keyboard_and_title_bar_cancel() {
+    let (_guard, mut b, _rx) = setup();
+    let id = b.create_centered(image(32, 24), true).unwrap();
+    let before = *b.pins.get(id).unwrap();
+    for key in [Some(VK_ESCAPE), Some(VK_SPACE), None] {
+        b.handle_run(Action::ClosePins, 0, false);
+        let h = b.confirm_hwnd().unwrap();
+        if let Some(key) = key {
+            for message in [WM_KEYDOWN, WM_KEYUP] {
+                let msg = MSG {
+                    hwnd: unsafe { GetFocus() },
+                    message,
+                    wParam: WPARAM(key.0 as usize),
+                    ..Default::default()
+                };
+                if !unsafe { IsDialogMessageW(h, &msg) }.as_bool() {
+                    unsafe {
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+        } else {
+            unsafe { SendMessageW(h, WM_CLOSE, None, None) };
+        }
+        b.drain_inputs();
+        assert!(!b.dialog_open());
+        assert_eq!(b.pins.get(id), Some(&before));
+    }
+    b.handle_run(Action::ClosePins, 0, false);
+    let h = b.confirm_hwnd().unwrap();
+    for key in [VK_TAB, VK_RETURN] {
+        let msg = MSG {
+            hwnd: unsafe { GetFocus() },
+            message: WM_KEYDOWN,
+            wParam: WPARAM(key.0 as usize),
+            ..Default::default()
+        };
+        assert!(unsafe { IsDialogMessageW(h, &msg) }.as_bool());
+        b.drain_inputs();
+    }
+    assert!(b.entries.is_empty());
+}
+
+#[test]
+fn toggle_capture_and_modeless_confirmation() {
+    let (_guard, mut b, rx) = setup();
+    for action in [Action::TogglePins, Action::ClosePins] {
+        b.handle_run(action, 0, false);
+        assert_eq!(receive(&rx), FromHelper::Notice(Notice::NoPins));
+        assert!(b.confirm_hwnd().is_none());
+    }
+    let work = monitor_work_at_cursor().unwrap();
+    let r = DesktopRect {
+        left: work.left + 8,
+        top: work.top + 8,
+        right: work.left + 48,
+        bottom: work.top + 38,
+    };
+    let a = b
+        .create_from_shot(
+            Shot {
+                rect: r,
+                bgra: vec![255; 40 * 30 * 4],
+            },
+            true,
+        )
+        .unwrap();
+    let hwnd = b.entries[&a].window.hwnd();
+    assert_eq!(b.visible_content_rects(), [(hwnd, r)]);
+    let mut outer = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut outer) }.unwrap();
+    assert_eq!((outer.left, outer.top), (r.left - 2, r.top - 2));
+    zoom_and_fade(&mut b, a);
+    let original = *b.pins.get(a).unwrap();
+    save::with_dialog(|| {
+        b.handle_run(Action::TogglePins, 0, false);
+        assert!(b.merge_state(State::default()).dialog);
+        assert!(b.pins.get(a).unwrap().visible());
+    });
+    b.handle_run(Action::TogglePins, 0, true);
+    b.handle_run(Action::ClosePins, 0, true);
+    assert!(!b.dialog_open());
+    assert_eq!(b.pins.get(a), Some(&original));
+    b.handle_run(Action::TogglePins, 0, false);
+    let c = b.create_centered(image(32, 24), false).unwrap();
+    let other = *b.pins.get(c).unwrap();
+    let ids = b.hide_visible_for_capture();
+    assert_eq!(ids, [c]);
+    assert!(b.pins.get(c).unwrap().capture_hidden);
+    assert!(b.visible_content_rects().is_empty());
+    b.restore_after_capture(&ids);
+    assert_eq!(b.visible_content_rects().len(), 1);
+    assert!(b.pins.get(a).unwrap().user_hidden);
+    b.handle_run(Action::ClosePins, 0, false);
+    let h = b.confirm_hwnd().unwrap();
+    let state = b.merge_state(State {
+        pins: 3,
+        hidden_pins: 2,
+        ..Default::default()
+    });
+    assert_eq!((state.pins, state.hidden_pins, state.dialog), (5, 3, true));
+    let mut label = [0; 64];
+    let len = unsafe { GetDlgItemTextW(h, 100, &mut label) };
+    assert_eq!(
+        String::from_utf16_lossy(&label[..len as usize]),
+        "确定要关闭全部 2 张贴图吗？"
+    );
+    b.handle_run(Action::ClosePins, 0, false);
+    b.handle_run(Action::TogglePins, 0, false);
+    command(&mut b, c, Command::Close);
+    assert!(b.create_centered(image(1, 1), true).is_err());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(b.confirm_hwnd(), Some(h));
+    let cancel = unsafe { GetDlgItem(Some(h), 2) }.unwrap();
+    assert_eq!(unsafe { GetFocus() }, cancel);
+    let msg = MSG {
+        hwnd: cancel,
+        message: WM_KEYDOWN,
+        wParam: WPARAM(VK_RETURN.0 as usize),
+        ..Default::default()
+    };
+    assert!(unsafe { IsDialogMessageW(h, &msg) }.as_bool());
+    b.drain_inputs();
+    assert!(!b.dialog_open());
+    assert_eq!(b.pins.get(c), Some(&other));
+    assert_eq!(b.pins.user_hidden_count(), 1);
+    b.handle_run(Action::TogglePins, 0, false);
+    assert_eq!(b.pins.user_hidden_count(), 2);
+    b.handle_run(Action::TogglePins, 0, false);
+    for v in [original, other] {
+        assert_eq!(b.pins.get(v.id), Some(&v));
+        let h = b.entries[&v.id].window.hwnd();
+        assert!(unsafe { IsWindowVisible(h) }.as_bool());
+        assert_eq!(
+            (unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0,
+            v.topmost
+        );
+    }
+    b.handle_run(Action::ClosePins, 0, false);
+    answer(&mut b, 2);
+    assert_eq!(b.pins.total_count(), 2);
+    b.handle_run(Action::ClosePins, 0, false);
+    answer(&mut b, confirm::CLOSE_ALL);
+    assert!(b.entries.is_empty());
+    assert!(b.merge_state(State::default()).idle());
+}
+
+#[test]
+fn centered_oversize_and_class_registration() {
+    let (_guard, mut b, _rx) = setup();
+    #[cfg(feature = "shot-test-actions")]
+    crate::acceptance::init().unwrap();
+    let work = monitor_work_at_cursor().unwrap();
+    let id = b.create_centered(image(5000, 3000), true).unwrap();
+    let v = b.pins.get(id).unwrap();
+    assert_eq!(v.display_size(), (5000, 3000));
+    if work.width() < 5000 || work.height() < 3000 {
+        assert_eq!((v.left, v.top), (work.left, work.top));
+    }
+    let h = b.entries[&id].window.hwnd();
+    unsafe { SendMessageW(h, WM_CLOSE, None, None) };
+    assert!(unsafe { IsWindow(Some(h)) }.as_bool());
+    b.drain_inputs();
+    assert!(b.pin_image(id).is_none());
+    assert!(!unsafe { IsWindow(Some(h)) }.as_bool());
+}
+
+#[test]
+fn unplug_updates_both_origins_without_showing_hidden_windows() {
+    let (_guard, mut b, _rx) = setup();
+    let actual = enumerate_displays().unwrap();
+    let work = actual.primary_work();
+    let left = actual.bounds().right + 100;
+    let monitor = DesktopRect {
+        left,
+        top: 0,
+        right: left + 1000,
+        bottom: 800,
+    };
+    let mut displays = actual.monitors().to_vec();
+    displays.push(DisplayMonitor {
+        monitor,
+        work: monitor,
+        primary: false,
+        dpi: 96,
+    });
+    b.on_display_change(DisplayLayout::new(displays).unwrap());
+    let place = PinPlacement::AtDesktop { left, top: 5 };
+    let a = b.create_pin(image(40, 30), place, false).unwrap();
+    b.handle_run(Action::TogglePins, 0, false);
+    let c = b.create_pin(image(40, 30), place, true).unwrap();
+    zoom_and_fade(&mut b, c);
+    let start = Instant::now();
+    b.on_display_change(actual);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    for id in [a, c] {
+        let v = b.pins.get(id).unwrap();
+        assert_eq!((v.left, v.top), (work.left, work.top));
+        assert_eq!(
+            unsafe { IsWindowVisible(b.entries[&id].window.hwnd()) }.as_bool(),
+            id == c
+        );
+    }
+    b.handle_run(Action::TogglePins, 0, false);
+    b.handle_run(Action::TogglePins, 0, false);
+    for id in [a, c] {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(b.entries[&id].window.hwnd(), &mut r) }.unwrap();
+        assert_eq!((r.left, r.top), (work.left - 2, work.top - 2));
+    }
+    let v = b.pins.get(c).unwrap();
+    assert_eq!((v.scale, v.opacity_percent), (1.5625, 70));
+}

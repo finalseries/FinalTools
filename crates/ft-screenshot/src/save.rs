@@ -31,6 +31,18 @@ pub(super) fn dialog_open() -> bool {
     DIALOGS.load(Ordering::Acquire) != 0
 }
 
+pub(super) fn with_dialog<T>(pick: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DIALOGS.fetch_sub(1, Ordering::Release);
+        }
+    }
+    DIALOGS.fetch_add(1, Ordering::Release);
+    let _guard = Guard;
+    pick()
+}
+
 // Called by the pipe reader. Never post paths in window messages.
 pub(super) fn receive(id: u64, previous: Option<SaveFolder>, options: Option<SaveOptions>) {
     if let Some(tx) = WAITING.lock().unwrap().remove(&id) {
@@ -95,7 +107,7 @@ pub struct Request {
 /// Ok(()) completes an overlay. Pins and failed or cancelled edits stay put.
 pub struct Job {
     cancel: Arc<Cancellation>,
-    done: Receiver<Result<(), Error>>,
+    done: Receiver<(Result<(), Error>, bool)>,
 }
 
 impl Job {
@@ -104,6 +116,13 @@ impl Job {
     }
 
     pub fn try_finish(&self) -> Result<Result<(), Error>, mpsc::TryRecvError> {
+        self.try_finish_with_mode().map(|(result, _)| result)
+    }
+
+    // Only an actual automatic attempt can enable recovery on this pin.
+    pub(crate) fn try_finish_with_mode(
+        &self,
+    ) -> Result<(Result<(), Error>, bool), mpsc::TryRecvError> {
         self.done.try_recv()
     }
 }
@@ -141,6 +160,14 @@ impl SaveJob for Job {
 
 impl Request {
     pub fn start(self, owner: HWND) -> std::io::Result<Job> {
+        self.start_reporting(owner, report)
+    }
+
+    pub(crate) fn start_reporting(
+        self,
+        owner: HWND,
+        report: impl Fn(FromHelper) + Send + 'static,
+    ) -> std::io::Result<Job> {
         // SAFETY: the OS supplies a local calendar value by value.
         let now = unsafe { GetLocalTime() };
         let time = LocalTime {
@@ -158,7 +185,8 @@ impl Request {
         std::thread::Builder::new()
             .name("shot-save".into())
             .spawn(move || {
-                let result = self.run(HWND(owner as *mut _), time, worker);
+                let mut automatic = false;
+                let result = self.run(HWND(owner as *mut _), time, worker, &report, &mut automatic);
                 match &result {
                     Ok(Saved { folder, file_name }) => report(FromHelper::Saved {
                         folder: folder.clone(),
@@ -170,23 +198,29 @@ impl Request {
                         }
                     }
                 }
-                let _ = tx.send(result.map(|_| ()));
+                let _ = tx.send((result.map(|_| ()), automatic));
             })?;
         Ok(Job { cancel, done })
     }
 
-    fn run(self, owner: HWND, time: LocalTime, cancel: Arc<Cancellation>) -> Result<Saved, Error> {
+    fn run(
+        self,
+        owner: HWND,
+        time: LocalTime,
+        cancel: Arc<Cancellation>,
+        report: impl FnOnce(FromHelper),
+        automatic: &mut bool,
+    ) -> Result<Saved, Error> {
         let timeout = Duration::from_millis(ft_shot_core::watch::STARTUP_TIMEOUT);
         let (previous, latest) = context(&cancel, timeout, report)?;
         let options = self.source.options(latest)?;
+        *automatic = self.action == Action::Save
+            && options.save_mode == ft_shot_core::settings::SaveMode::Automatic;
         let dest = Destination::choose(&options, previous.as_ref(), self.action, time, |prompt| {
             if cancel.is_cancelled() {
                 return Ok(None);
             }
-            DIALOGS.fetch_add(1, Ordering::Release);
-            let result = picker::pick(owner, prompt, Arc::clone(&cancel));
-            DIALOGS.fetch_sub(1, Ordering::Release);
-            result
+            with_dialog(|| picker::pick(owner, prompt, Arc::clone(&cancel)))
         })?;
         dest.write(
             Image {
