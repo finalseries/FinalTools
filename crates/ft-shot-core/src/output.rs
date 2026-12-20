@@ -87,7 +87,7 @@ impl SaveName {
 }
 
 fn explicit_format(name: &str) -> Option<Format> {
-    let (_, ext) = name.rsplit_once('.')?;
+    let ext = std::path::Path::new(name).extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("png") {
         Some(Format::Png)
     } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {

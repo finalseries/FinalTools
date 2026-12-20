@@ -61,6 +61,23 @@ fn final_extension_determines_encoding_and_preserves_spelling() {
 }
 
 #[test]
+fn leading_dot_alone_does_not_separate_an_extension() {
+    for (input, selected, expected, second) in [
+        (".png", Jpeg, ".png.jpg", ".png (2).jpg"),
+        (".jpg", Png, ".jpg.png", ".jpg (2).png"),
+        (".jpeg", Png, ".jpeg.png", ".jpeg (2).png"),
+    ] {
+        let name = SaveName::resolve(NameSource::Explicit(input), selected).unwrap();
+        assert_eq!(name.leaf(), expected);
+        assert_eq!(name.format(), selected);
+        assert_eq!(name.candidates().nth(1).unwrap(), second);
+    }
+    let named = SaveName::resolve(NameSource::Explicit(".photo.PNG"), Jpeg).unwrap();
+    assert_eq!(named.format(), Png);
+    assert_eq!(named.leaf(), ".photo.PNG");
+}
+
+#[test]
 fn invalid_leaves_are_rejected_before_appending_a_suffix() {
     for input in [
         "",
