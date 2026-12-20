@@ -23,6 +23,8 @@ use windows::Win32::{
     },
 };
 
+mod region;
+
 struct Host {
     child: Child,
     replies: Receiver<FromHelper>,
@@ -247,6 +249,8 @@ fn lifecycle() {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("region") => region::measure(false),
+        Some("region-release") => region::measure(true),
         Some("measure") => measure(),
         Some("lifecycle") => lifecycle(),
         Some("idle") => {

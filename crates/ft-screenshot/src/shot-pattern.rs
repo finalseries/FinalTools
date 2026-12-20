@@ -23,6 +23,7 @@ use windows::{
 thread_local! {
     static ORIGIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static FAILED: Cell<bool> = const { Cell::new(false) };
+    static INVERT: Cell<bool> = const { Cell::new(false) };
 }
 
 fn color(x: u32, y: u32) -> [u8; 4] {
@@ -50,9 +51,16 @@ fn paint(hwnd: HWND, dc: HDC) -> Option<()> {
     pixels
         .try_reserve_exact((width as usize).checked_mul(height as usize)?)
         .ok()?;
+    let invert = INVERT.get();
     for y in 0..height as u32 {
         for x in 0..width as u32 {
-            pixels.push(color(x0.wrapping_add(x), y0.wrapping_add(y)));
+            let mut pixel = color(x0.wrapping_add(x), y0.wrapping_add(y));
+            if invert {
+                for channel in &mut pixel[..3] {
+                    *channel = !*channel;
+                }
+            }
+            pixels.push(pixel);
         }
     }
     let info = BITMAPINFO {
@@ -91,6 +99,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     // SAFETY: all messages belong to this thread's own pattern windows.
     unsafe {
         match msg {
+            WM_APP => {
+                INVERT.set(w.0 != 0);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(UpdateWindow(hwnd).as_bool() as isize);
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
@@ -277,6 +290,18 @@ fn run(auto: bool) -> Option<()> {
         if auto {
             wait_for_pattern(&windows, &rects)?;
             return probe(&rects);
+        }
+        if std::env::args_os().any(|arg| arg == "--fixture") {
+            // The measurement host owns stdin. EOF tears down the fixture
+            // even when that host terminates without an orderly shutdown.
+            let _ = SetForegroundWindow(windows[0].0);
+            let hwnd = (windows[0].0).0 as usize;
+            std::thread::spawn(move || {
+                let _ = std::io::stdin().read_line(&mut String::new());
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            });
+            wait_for_pattern(&windows, &rects)?;
+            println!("{hwnd}");
         }
         let mut message = MSG::default();
         loop {
