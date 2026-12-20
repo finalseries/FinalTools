@@ -2,6 +2,7 @@
 
 #[cfg(feature = "shot-test-actions")]
 mod acceptance;
+pub mod capture;
 mod platform;
 mod protocol;
 pub mod save;
