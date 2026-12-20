@@ -19,6 +19,7 @@ use windows::Win32::{
     Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE,
 };
 
+pub mod capture;
 pub mod copy;
 pub mod dialog;
 mod encode;
