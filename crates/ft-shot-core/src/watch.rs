@@ -1,8 +1,8 @@
 //! Deterministic supervision. Times are monotonic milliseconds from the caller.
 //! Each monitor belongs to one host session. Route events only from its current process.
 use crate::{
-    notice::HostNotice,
-    wire::{Error, FromHelper, QuitReason, State, ToHelper, VERSION},
+    notice::{HostNotice, Notice},
+    wire::{Error, FromHelper, QuitReason, SaveFolder, State, ToHelper, VERSION},
 };
 
 pub const POLL: u64 = 250;
@@ -90,6 +90,10 @@ pub enum Event {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
     Send(ToHelper),
+    SaveContext {
+        id: u64,
+        previous: Option<SaveFolder>,
+    },
     PollHung(u64),
     Kill,
     Log(Error),
@@ -175,6 +179,7 @@ enum Process {
 /// issued so its timestamp represents an actual request to the helper.
 #[derive(Debug)]
 pub struct Monitor {
+    previous: Option<SaveFolder>,
     process: Process,
     status: Status,
     crashes: u8,
@@ -185,6 +190,7 @@ pub struct Monitor {
 impl Monitor {
     pub fn new(enabled: bool) -> Self {
         Self {
+            previous: None,
             process: Process::Absent,
             status: if enabled { Status::Enabled } else { Status::Disabled },
             crashes: 0,
@@ -321,6 +327,18 @@ impl Monitor {
                     live.poll = now;
                 }
                 live.state = state;
+            }
+            Ok(FromHelper::RequestSaveContext { id }) if live.ready => {
+                out.push(Effect::SaveContext {
+                    id,
+                    previous: self.previous.clone(),
+                });
+            }
+            Ok(FromHelper::Saved { folder, file_name }) if live.ready => {
+                self.previous = Some(folder);
+                out.push(Effect::Notify(HostNotice::Helper(Notice::Saved {
+                    file_name,
+                })));
             }
             Ok(FromHelper::Notice(n)) if live.ready => out.push(Effect::Notify(HostNotice::Helper(n))),
             Ok(FromHelper::IdleExit {}) if live.ready && live.state.idle() => {

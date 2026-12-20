@@ -4,6 +4,7 @@
 mod acceptance;
 mod platform;
 mod protocol;
+pub mod save;
 mod session;
 
 use ft_shot_core::wire::{FromHelper, State, ToHelper};
@@ -59,6 +60,13 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
                 }
                 report(FromHelper::Pong {});
             }
+            ToHelper::SaveContext {
+                id,
+                previous,
+                options,
+            } => {
+                save::receive(id, previous, options);
+            }
             ToHelper::Run { .. } => {
                 if tx.send(message).is_err()
                     || unsafe {
@@ -107,6 +115,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = screen.state();
         #[cfg(not(feature = "shot-test-actions"))]
         let state = State::default();
+        let state = State {
+            dialog: state.dialog || save::dialog_open(),
+            ..state
+        };
         if let Some(message) = session.observe(now(), state) {
             let done = matches!(message, FromHelper::IdleExit {});
             report(message);

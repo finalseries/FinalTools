@@ -20,6 +20,7 @@ use windows::Win32::{
 };
 
 pub mod copy;
+pub mod dialog;
 mod encode;
 #[cfg(test)]
 mod tests;
@@ -55,6 +56,10 @@ const CANCELLED: u8 = 2;
 pub struct Cancellation(AtomicU8);
 
 impl Cancellation {
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) & CANCELLED != 0
+    }
+
     /// False if a commit already started. A collision still honours the
     /// cancellation before trying another name.
     pub fn cancel(&self) -> bool {

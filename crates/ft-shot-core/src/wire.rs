@@ -7,13 +7,73 @@
 //! stream carries diagnostics. Closing the host writer signals immediate exit.
 //! In acceptance builds only, --crash-on-start triggers a crash before hello.
 use crate::{
-    notice::Notice,
-    settings::{valid_folder, Settings},
+    notice::{FileName, Notice},
+    settings::{valid_folder, Format, SaveMode, Settings},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_JSON: usize = 1 << 20;
+
+/// One successful parent directory, only for the lifetime of the host.
+/// Never serialize it into a notice, preferences, or diagnostics.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct SaveFolder(String);
+
+impl SaveFolder {
+    pub fn path(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SaveFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaveFolder(..)")
+    }
+}
+
+impl TryFrom<String> for SaveFolder {
+    type Error = &'static str;
+
+    fn try_from(path: String) -> Result<Self, Self::Error> {
+        let drive = path.strip_prefix(r"\\?\").unwrap_or(&path);
+        if drive.as_bytes().get(1) == Some(&b':')
+            && path.encode_utf16().count() < 32_768
+            && valid_folder(&path)
+        {
+            Ok(Self(path))
+        } else {
+            Err("invalid save directory")
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveOptions {
+    pub save_mode: SaveMode,
+    pub folder: String,
+    pub format: Format,
+    pub quality: u8,
+}
+
+impl std::fmt::Debug for SaveOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaveOptions(..)")
+    }
+}
+
+impl From<&Settings> for SaveOptions {
+    fn from(s: &Settings) -> Self {
+        Self {
+            save_mode: s.save_mode,
+            folder: s.folder.clone(),
+            format: s.format,
+            quality: s.quality,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +132,11 @@ pub enum ToHelper {
         trigger_window: u64,
         settings: Box<Settings>,
     },
+    SaveContext {
+        id: u64,
+        previous: Option<SaveFolder>,
+        options: Option<SaveOptions>,
+    },
     Quit {
         reason: QuitReason,
     },
@@ -109,6 +174,13 @@ pub enum FromHelper {
     Mismatch {},
     Pong {},
     State(State),
+    RequestSaveContext {
+        id: u64,
+    },
+    Saved {
+        folder: SaveFolder,
+        file_name: FileName,
+    },
     Notice(Notice),
     Crashing {},
     IdleExit {},
@@ -163,6 +235,14 @@ fn decode<T: DeserializeOwned>(frame: &[u8]) -> Result<T, Error> {
 
 impl ToHelper {
     fn validate(&self) -> Result<(), Error> {
+        if let Self::SaveContext {
+            options: Some(s), ..
+        } = self
+        {
+            if !(1..=100).contains(&s.quality) || !valid_folder(&s.folder) {
+                return Err(Error::InvalidMessage);
+            }
+        }
         if let Self::Run { settings, .. } = self {
             if !(1..=100).contains(&settings.quality) || !valid_folder(&settings.folder) {
                 return Err(Error::InvalidMessage);

@@ -4,7 +4,7 @@
 use ft_shot_core::{
     notice::HostNotice,
     watch::{Choice, Effect, Event, EventSource, Monitor, Status},
-    wire::{body_len, Error, FromHelper, ToHelper},
+    wire::{body_len, Error, FromHelper, SaveOptions, ToHelper},
 };
 use std::{
     cell::RefCell,
@@ -14,6 +14,7 @@ use std::{
     sync::{
         atomic::{AtomicU32, Ordering},
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -144,6 +145,7 @@ impl Input {
 }
 
 struct Supervisor<C> {
+    save_options: Arc<Mutex<Option<SaveOptions>>>,
     monitor: Monitor,
     child: Option<C>,
     input: Input,
@@ -159,6 +161,7 @@ impl<C: Child> Supervisor<C> {
     fn new(reply: impl Fn(Reply) + 'static, log: fn(&'static str)) -> Self {
         Self {
             monitor: Monitor::new(true),
+            save_options: Arc::default(),
             child: None,
             input: Input::default(),
             pending: None,
@@ -278,6 +281,14 @@ impl<C: Child> Supervisor<C> {
                     }
                 }
                 Effect::Send(msg) => { self.send(msg); }
+                Effect::SaveContext { id, previous } => {
+                    let options = self.save_options.lock().unwrap().clone();
+                    self.send(ToHelper::SaveContext {
+                        id,
+                        previous,
+                        options,
+                    });
+                }
                 Effect::Ready => {
                     if let Some(msg) = self.pending.take() {
                         self.send(msg);
@@ -669,6 +680,7 @@ pub(super) fn start(hwnd: HWND) {
 pub(super) const WM_SHOT: u32 = WM_APP + 0x3F;
 
 struct Mailbox {
+    save_options: Arc<Mutex<Option<SaveOptions>>>,
     commands: Sender<Command>,
     replies: Receiver<Reply>,
 }
@@ -682,11 +694,13 @@ thread_local! {
 }
 
 fn start_worker<C: Child>(hwnd: HWND, clock: fn() -> u64) {
+    let save_options = Arc::default();
+    let shared = Arc::clone(&save_options);
     let (commands, rx) = channel();
     let (tx, replies) = channel();
     let enabled = launcher::status().actions_and_hotkeys();
     let target = hwnd.0 as usize;
-    let started = std::thread::Builder::new().name("shot-monitor".into()).spawn(move || {
+    let worker = move || {
         let post = move |reply| {
             if tx.send(reply).is_ok() {
                 // SAFETY: only wake our own window. No pointer or data rides in the message.
@@ -697,6 +711,7 @@ fn start_worker<C: Child>(hwnd: HWND, clock: fn() -> u64) {
             }
         };
         let mut s = Supervisor::<C>::new(post, super::log);
+        s.save_options = shared;
         s.monitor = Monitor::new(enabled);
         loop {
             let command = if s.child.is_none() {
@@ -717,12 +732,29 @@ fn start_worker<C: Child>(hwnd: HWND, clock: fn() -> u64) {
                 (s.reply)(Reply::Status(s.monitor.status()));
             }
         }
-    });
+    };
+    let started = std::thread::Builder::new()
+        .name("shot-monitor".into())
+        .spawn(worker);
     if started.is_ok() {
-        MAIL.with(|m| m.replace(Some(Mailbox { commands, replies })));
+        MAIL.with(|m| {
+            m.replace(Some(Mailbox {
+                commands,
+                replies,
+                save_options,
+            }))
+        });
     } else {
         super::log("shot.worker_failed");
     }
+}
+
+pub(super) fn update_save_options(settings: &ft_shot_core::settings::Settings) {
+    MAIL.with(|m| {
+        if let Some(mail) = m.borrow().as_ref() {
+            *mail.save_options.lock().unwrap() = Some(settings.into());
+        }
+    });
 }
 
 pub(super) fn stop() {
@@ -1033,6 +1065,52 @@ mod tests {
             self.peer().exited = true;
             self.step(now, None);
         }
+    }
+
+    #[test]
+    fn save_context_uses_current_preferences_and_only_notifies_the_leaf() {
+        let (mut s, replies) = host();
+        s.ready(0);
+        let ToHelper::Run { settings, .. } = run(1) else {
+            unreachable!()
+        };
+        let mut options = SaveOptions::from(&*settings);
+        *s.save_options.lock().unwrap() = Some(options.clone());
+        s.peer().say(FromHelper::RequestSaveContext { id: 8 });
+        s.step(1, None);
+        assert_eq!(
+            s.peer().recv(),
+            ToHelper::SaveContext {
+                id: 8,
+                previous: None,
+                options: Some(options.clone()),
+            }
+        );
+        let folder = ft_shot_core::wire::SaveFolder::try_from(r"D:\private".to_owned()).unwrap();
+        s.peer().say(FromHelper::Saved {
+            folder: folder.clone(),
+            file_name: "shot (2).png".to_owned().try_into().unwrap(),
+        });
+        s.step(2, None);
+        let Reply::Notice(notice) = replies.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(notice.text(), "已保存 shot (2).png");
+        s.peer().say(FromHelper::IdleExit {});
+        s.finish(3);
+        options.quality = 99;
+        *s.save_options.lock().unwrap() = Some(options.clone());
+        s.ready(4);
+        s.peer().say(FromHelper::RequestSaveContext { id: 9 });
+        s.step(5, None);
+        assert_eq!(
+            s.peer().recv(),
+            ToHelper::SaveContext {
+                id: 9,
+                previous: Some(folder),
+                options: Some(options),
+            }
+        );
     }
 
     #[test]

@@ -165,10 +165,12 @@ pub(super) fn imported(next: Settings) {
     with(|a| {
         a.table.load_plugins([], &mut crate::hotkeys::System { hwnd: handles().hwnd });
         a.screenshot.values = next;
+        super::shot::update_save_options(&a.screenshot.values);
     });
 }
 
 pub(super) fn install() {
+    with(|a| super::shot::update_save_options(&a.screenshot.values));
     centre::screenshot::install(current, apply);
     register();
     if let Some(text) = with(|a| a.screenshot.notice.take()).flatten() {
@@ -267,6 +269,7 @@ fn apply(edit: Edit) -> Result<(), String> {
         }
         // Update only this field in the running snapshot, as on disk.
         file.values.copy_from(key, &next);
+        super::shot::update_save_options(&file.values);
         Ok(())
     })
     .unwrap_or_else(|| Err(centre::general::text::NOT_SAVED.into()));
