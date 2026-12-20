@@ -3,6 +3,7 @@ mod picker;
 
 use crate::platform::report;
 use ft_screenshot::output::{
+    capture::SaveJob,
     dialog::{Action, Destination, Saved},
     Cancellation, Error, Image,
 };
@@ -110,6 +111,31 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+impl SaveJob for Job {
+    type Owner = HWND;
+
+    fn launch(
+        owner: &HWND,
+        options: SaveOptions,
+        action: Action,
+        rect: ft_shot_core::region::DesktopRect,
+        bgra: Arc<[u8]>,
+    ) -> std::io::Result<Self> {
+        Request {
+            source: Source::Capture(options),
+            action,
+            width: rect.right.abs_diff(rect.left),
+            height: rect.bottom.abs_diff(rect.top),
+            bgra,
+        }
+        .start(*owner)
+    }
+
+    fn poll(&self) -> Result<Result<(), Error>, mpsc::TryRecvError> {
+        self.try_finish()
     }
 }
 
