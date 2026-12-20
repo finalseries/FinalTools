@@ -43,6 +43,8 @@ pub enum Notice {
     OcrNoText,
     OcrNoLanguage,
     OutOfMemory,
+    DisplayChanged { discarded_marks: bool },
+    CaptureFailed,
 }
 
 impl Notice {
@@ -63,6 +65,14 @@ impl Notice {
             Self::OcrNoText => "图中找不到可识别的文字",
             Self::OcrNoLanguage => "没有可用的识别语言，请在 Windows 设置中安装或在设置中心选择已安装的语言",
             Self::OutOfMemory => "内存不足，无法完成截图或创建贴图",
+            Self::DisplayChanged { discarded_marks } => {
+                if *discarded_marks {
+                    "屏幕设置已改变，截图已取消，标注已舍弃"
+                } else {
+                    "屏幕设置已改变，截图已取消"
+                }
+            }
+            Self::CaptureFailed => "无法截图",
         }
         .to_owned()
     }
