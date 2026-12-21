@@ -15,7 +15,7 @@ mod tests;
 
 use crate::{
     capture::{self, Frozen},
-    pin_window::enumerate_displays,
+    pin_window::{enumerate_displays, PinBoard},
 };
 use frame::Frame;
 use ft_shot_core::{
@@ -76,6 +76,7 @@ pub(crate) struct Overlay {
     toolbar: Cell<Option<toolbar::Bar>>,
     pressed: Cell<Option<Button>>,
     pending: Cell<Option<Button>>,
+    topmost: bool,
     controller: RefCell<Capture<crate::save::Job>>,
     recovery: Cell<bool>,
     #[cfg(feature = "shot-test-actions")]
@@ -206,6 +207,7 @@ impl Overlay {
             toolbar: Cell::new(None),
             pressed: Cell::new(None),
             pending: Cell::new(None),
+            topmost: settings.topmost,
             #[cfg(feature = "shot-test-actions")]
             fail_output: Cell::new(false),
             close: Cell::new(false),
@@ -273,7 +275,12 @@ impl Overlay {
                 .any(|p| unsafe { GetDpiForWindow(p.window.0) } != p.monitor.dpi))
     }
 
-    pub fn finished(&self, tick: bool, output: &mut Output) -> Result<bool, Notice> {
+    pub fn finished(
+        &self,
+        tick: bool,
+        output: &mut Output,
+        board: &mut PinBoard,
+    ) -> Result<bool, Notice> {
         if self.close.get() {
             return Ok(true);
         }
@@ -295,7 +302,7 @@ impl Overlay {
             }
         }
         // A failed crop keeps the selection editable for a retry.
-        match self.dispatch_output(output) {
+        match self.dispatch_output(output, board) {
             Ok(done) => Ok(done),
             Err(notice) => {
                 crate::report(ft_shot_core::wire::FromHelper::Notice(notice));
