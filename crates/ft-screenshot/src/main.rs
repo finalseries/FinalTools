@@ -169,7 +169,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             || (msg.hwnd == control && msg.message == WM_TIMER)
             || time.saturating_sub(last_tick) >= 250;
         if let Some(active) = &capture {
-            let result = active.finished(tick, &mut output);
+            let result = active.finished(tick, &mut output, &mut board);
             if result != Ok(false) {
                 capture = None;
                 if let Some(ids) = hidden.take() {

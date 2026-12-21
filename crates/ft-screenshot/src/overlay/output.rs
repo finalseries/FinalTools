@@ -7,7 +7,7 @@ use ft_screenshot::output::capture::Update;
 mod preview;
 
 pub(super) fn available(action: Selection) -> bool {
-    action == Selection::Save
+    matches!(action, Selection::Save | Selection::Pin)
         || (cfg!(feature = "shot-test-actions") && action != Selection::Toolbar)
 }
 
@@ -66,7 +66,11 @@ impl Output {
 
 impl Overlay {
     /// Run only after cancellation and display changes have been checked.
-    pub fn dispatch_output(&self, _output: &mut Output) -> Result<bool, Notice> {
+    pub(super) fn dispatch_output(
+        &self,
+        _output: &mut Output,
+        board: &mut PinBoard,
+    ) -> Result<bool, Notice> {
         let request = self.pending.take();
         let update = if let Some(button) = request {
             #[cfg(feature = "shot-test-actions")]
@@ -76,6 +80,22 @@ impl Overlay {
                 };
                 let result = _output.submit(action, rect, self);
                 if result.is_err() {
+                    self.select_bar_for(Some(rect));
+                }
+                return result;
+            }
+            if button == Button::Output(Selection::Pin) {
+                let Some(rect) = self.region.borrow().rect() else {
+                    return Ok(false);
+                };
+                // Release the region borrow before creating a native window.
+                // PinBoard already reports creation errors. Only crop errors
+                // need a notice from the overlay.
+                let result = self
+                    .frozen
+                    .copy_rect(rect)
+                    .map(|shot| board.create_from_shot(shot, self.topmost).is_ok());
+                if result != Ok(true) {
                     self.select_bar_for(Some(rect));
                 }
                 return result;

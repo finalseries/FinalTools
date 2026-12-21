@@ -198,6 +198,57 @@ fn confirm_cancels_context_wait_and_pending_copy() {
 }
 
 #[test]
+fn failed_capture_pin_preserves_hidden_sources_and_retry_is_pixel_exact() {
+    let (_guard, mut board, rx) = setup();
+    let area = monitor_work_at_cursor().unwrap();
+    let rect = DesktopRect {
+        left: area.left + 10,
+        top: area.top + 10,
+        right: area.left + 210,
+        bottom: area.top + 160,
+    };
+    let pixels: Vec<_> = (0..150u8)
+        .flat_map(|y| (0..200u8).flat_map(move |x| [x, y, x ^ y, 255]))
+        .collect();
+    let shot = || Shot {
+        rect,
+        bgra: pixels.clone(),
+    };
+    let first = board.create_from_shot(shot(), true).unwrap();
+    let old = board.entries[&first].window.hwnd();
+    let hidden = board.hide_visible_for_capture();
+    assert_eq!(hidden, [first]);
+    FAIL_UPLOAD.set(true);
+    assert_eq!(
+        board.create_from_shot(shot(), false),
+        Err(Notice::OutOfMemory)
+    );
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::OutOfMemory));
+    assert_eq!(board.entries.len(), 1);
+    assert!(!unsafe { IsWindowVisible(old) }.as_bool());
+    let id = board.create_from_shot(shot(), false).unwrap();
+    board.restore_after_capture(&hidden);
+    let view = board.pins.get(id).unwrap();
+    assert_eq!(
+        (view.scale, view.opacity_percent, view.topmost),
+        (1., 100, false)
+    );
+    let (image, width, height, content) = board.pin_image(id).unwrap();
+    assert_eq!((width, height, content), (200, 150, rect));
+    assert!(image.as_ref() == pixels);
+    assert!(board.pins.get(first).unwrap().topmost);
+    assert!(unsafe { IsWindowVisible(old) }.as_bool());
+    assert_eq!(
+        board.merge_state(State::default()),
+        State {
+            pins: 2,
+            ..State::default()
+        }
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn fifty_full_hd_pins_and_failed_upload() {
     let (_guard, mut b, rx) = setup();
     let gdi = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };

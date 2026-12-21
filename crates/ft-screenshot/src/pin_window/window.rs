@@ -139,6 +139,25 @@ impl PinWindow {
     pub fn show(&self) -> Result<(), Notice> {
         self.window.show(self.state.view.get().topmost)
     }
+
+    // A temporary hide preserves Z order. Raising the restored windows as
+    // for TogglePins would cover a new pin created over the same selection.
+    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwindowpos
+    pub(super) fn restore_after_capture(&self) -> Result<(), Notice> {
+        unsafe {
+            SetWindowPos(
+                self.hwnd(),
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        }
+        .map_err(|_| Notice::OutOfMemory)
+    }
+
     pub fn hide(&self) {
         self.end_drag();
         self.window.hide()

@@ -269,8 +269,10 @@ fn toolbar_hit_boundaries_and_output_availability() {
         );
         assert_eq!(
             button.enabled(),
-            matches!(button, Button::Cancel | Button::Output(Selection::Save))
-                || cfg!(feature = "shot-test-actions")
+            matches!(
+                button,
+                Button::Cancel | Button::Output(Selection::Save | Selection::Pin)
+            ) || cfg!(feature = "shot-test-actions")
         );
         assert_eq!(button.active(true), button == Button::Cancel);
     }

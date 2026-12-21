@@ -284,7 +284,7 @@ impl PinBoard {
 
     pub fn restore_after_capture(&mut self, ids: &[PinId]) {
         let show = self.pins.restore_after_capture(ids);
-        self.show(show);
+        self.show(show, PinWindow::restore_after_capture);
     }
 
     fn hide(&mut self, ids: &[PinId]) {
@@ -296,9 +296,12 @@ impl PinBoard {
         }
     }
 
-    fn show(&self, ids: Vec<PinId>) {
+    fn show(&self, ids: Vec<PinId>, display: fn(&PinWindow) -> Result<(), Notice>) {
         for id in ids {
-            if let Err(n) = self.sync(id).and_then(|_| self.entries[&id].window.show()) {
+            if let Err(n) = self
+                .sync(id)
+                .and_then(|_| display(&self.entries[&id].window))
+            {
                 self.notify(n);
             }
         }
@@ -318,7 +321,7 @@ impl PinBoard {
         };
         match effect {
             PinEffect::Hide(ids) => self.hide(&ids),
-            PinEffect::Show(ids) => self.show(ids),
+            PinEffect::Show(ids) => self.show(ids, PinWindow::show),
             PinEffect::Notify(n) => self.notify(n),
             PinEffect::ConfirmClose { count, .. } => match Confirm::open(count, trigger_window) {
                 Ok(dialog) => {

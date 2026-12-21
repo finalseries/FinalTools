@@ -5,15 +5,21 @@ use ft_shot_core::{
 };
 use windows::core::w;
 
+mod real_pins;
 mod saves;
 
 fn capture(host: &mut Host, selection: Selection, hide_pins: bool) -> HWND {
+    capture_with(host, selection, hide_pins, true)
+}
+
+fn capture_with(host: &mut Host, selection: Selection, hide_pins: bool, topmost: bool) -> HWND {
     let mut settings = Settings::defaults(&Context {
         pictures: r"C:\Pictures",
         installed: &|_| false,
     });
     settings.selection = selection;
     settings.hide_pins = hide_pins;
+    settings.topmost = topmost;
     let trigger = unsafe { GetForegroundWindow() };
     let _ = unsafe { AllowSetForegroundWindow(host.child.id()) };
     host.send(ToHelper::Run {
@@ -176,7 +182,7 @@ fn release_checks(host: &mut Host) {
     let y = 150 + px(25);
     send(h, WM_KEYDOWN, VK_RETURN.0 as usize, 0);
     mouse(h, WM_LBUTTONDBLCLK, 250, 125);
-    for i in [0, 2, 3] {
+    for i in [0, 3] {
         let x = 500 - px(217 - i * 62);
         check_owner(h, host.child.id());
         mouse(h, WM_LBUTTONDOWN, x, y);
@@ -186,12 +192,10 @@ fn release_checks(host: &mut Host) {
         }
     }
     state(host, 0, 0, 0);
-    for action in [Selection::Copy, Selection::Pin] {
-        let h = capture(host, action, false);
-        draw(h, 120);
-        send(h, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
-        state(host, 0, 0, 0);
-    }
+    let h = capture(host, Selection::Copy, false);
+    draw(h, 120);
+    send(h, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+    state(host, 0, 0, 0);
 }
 
 fn run_checks(host: &mut Host, pattern: &Fixture) {
@@ -257,6 +261,7 @@ pub(crate) fn verify(release: bool) {
     if release {
         release_checks(&mut host);
         saves::verify(&mut host, &pattern);
+        real_pins::verify(&mut host, &pattern);
     } else {
         run_checks(&mut host, &pattern)
     }
