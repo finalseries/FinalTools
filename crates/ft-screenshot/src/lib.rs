@@ -2,5 +2,6 @@
 #![forbid(unsafe_code)]
 
 pub mod annotate;
+pub mod loupe;
 pub mod output;
 pub mod pin;

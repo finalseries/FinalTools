@@ -407,6 +407,9 @@ struct Solid {
 }
 
 impl Background for Solid {
+    fn pixel(&self, _: Point) -> Option<[u8; 4]> {
+        Some([44, 80, 160, 255])
+    }
     fn screens(&self) -> impl Iterator<Item = (DesktopRect, &[u8])> {
         std::iter::empty()
     }
@@ -427,8 +430,10 @@ fn fixture(purpose: Purpose) -> Overlay<Solid> {
         pictures: r"C:\Pictures",
         installed: &|_| false,
     });
-    Overlay::new(
-        Layout::new(vec![monitor(0, 0, 96)]).unwrap(),
+    let layout = Layout::new(vec![monitor(0, 0, 96)]).unwrap();
+    let loupe = loupe::Loupe::new(&settings, &layout).unwrap();
+    let mut o = Overlay::new(
+        layout,
         purpose,
         Solid {
             crops: Cell::new(0),
@@ -437,7 +442,9 @@ fn fixture(purpose: Purpose) -> Overlay<Solid> {
         HWND::default(),
         &settings,
         AnnotatePrefs::default(),
-    )
+    );
+    o.loupe = loupe;
+    o
 }
 
 fn ready() -> Overlay<Solid> {
@@ -995,5 +1002,354 @@ fn failed_render_and_cancelled_save_keep_selection_marks_and_redo() {
         assert_eq!(o.region.borrow().rect(), Some(rect));
         assert_eq!(o.annotate.borrow().revision(), rev);
         assert!(o.enabled(Button::Undo) && o.enabled(Button::Redo));
+    }
+}
+
+/// Coordinates encoded as colours. Nothing exists outside the monitors.
+struct Pattern(Layout);
+
+impl Pattern {
+    fn color(p: Point) -> [u8; 4] {
+        [
+            (p.x >> 8) as u8 ^ (p.y >> 4) as u8,
+            p.y as u8,
+            p.x as u8,
+            255,
+        ]
+    }
+
+    fn overlay(monitors: Vec<Monitor>, settings: &Settings) -> Overlay<Self> {
+        let layout = Layout::new(monitors).unwrap();
+        let loupe = loupe::Loupe::new(settings, &layout).unwrap();
+        let mut o = Overlay::new(
+            layout.clone(),
+            Purpose::Capture(Selection::Toolbar),
+            Pattern(layout),
+            HWND::default(),
+            settings,
+            AnnotatePrefs::default(),
+        );
+        o.loupe = loupe;
+        o
+    }
+}
+
+impl Background for Pattern {
+    fn pixel(&self, p: Point) -> Option<[u8; 4]> {
+        self.0.at(p).map(|_| Self::color(p))
+    }
+    fn screens(&self) -> impl Iterator<Item = (DesktopRect, &[u8])> {
+        std::iter::empty()
+    }
+    fn copy_rect(&self, _: DesktopRect) -> Result<capture::Shot, Notice> {
+        Err(Notice::CaptureFailed)
+    }
+}
+
+fn settings() -> Settings {
+    Settings::defaults(&ft_shot_core::settings::Context {
+        pictures: r"C:\Pictures",
+        installed: &|_| false,
+    })
+}
+
+/// A private bitmap in place of one window's paint DC.
+struct Paint {
+    dc: HDC,
+    old: HGDIOBJ,
+    _bitmap: windows::core::Owned<HBITMAP>,
+}
+
+impl Paint {
+    fn new(size: DesktopRect) -> Self {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let bitmap =
+                windows::core::Owned::new(CreateBitmap(size.width(), size.height(), 1, 32, None));
+            let old = SelectObject(dc, (*bitmap).into());
+            assert!(!old.is_invalid());
+            Paint {
+                dc,
+                old,
+                _bitmap: bitmap,
+            }
+        }
+    }
+
+    /// The same order as WM_PAINT.
+    fn run(&self, o: &Overlay<impl Background>, monitor: Monitor, frame: &Frame) {
+        unsafe {
+            let saved = SaveDC(self.dc);
+            assert!(o.paint_loupe(self.dc, monitor));
+            assert!(frame.present(self.dc, frame::local(monitor.rect, monitor.rect)));
+            assert!(RestoreDC(self.dc, saved).as_bool());
+        }
+    }
+
+    fn at(&self, x: i32, y: i32) -> [u8; 3] {
+        let [r, g, b, _] = unsafe { GetPixel(self.dc, x, y) }.0.to_le_bytes();
+        [b, g, r]
+    }
+}
+
+impl Drop for Paint {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+fn visible(o: &Overlay<impl Background>) -> Option<loupe::View> {
+    o.update_loupe().unwrap();
+    o.loupe.as_ref()?.shown.get()
+}
+
+#[test]
+fn loupe_paints_unshaded_blocks_only_on_the_monitor_under_the_cursor() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let a = monitor(-640, -40, 96);
+    let b = monitor(0, 0, 192);
+    let o = Pattern::overlay(vec![a, b], &settings());
+    let gray = [200, 200, 200, 255].repeat(640 * 480);
+    let panes = [a, b].map(|m| (m, Frame::new(m, &gray).unwrap(), Paint::new(m.rect)));
+    for (x, y, screen) in [
+        (-1, 200, a),
+        (0, 200, b),
+        (-640, -40, a),
+        (-1, -40, a),
+        (639, 479, b),
+    ] {
+        let target = Point { x, y };
+        o.point_at(Some(target));
+        let view = visible(&o).unwrap();
+        assert_eq!((view.target, view.at.monitor), (target, screen));
+        let side = if screen == a { 10 } else { 20 };
+        for (m, frame, paint) in &panes {
+            paint.run(&o, *m, frame);
+            // The frozen background stays dark around the loupe, and comes
+            // back in full on the monitor that the cursor has left.
+            let r = frame::local(view.at.rect, m.rect);
+            for (x, y) in [(r.left - 1, r.top), (r.right, r.top), (r.left, r.top - 1)] {
+                if (0..640).contains(&x) && (0..480).contains(&y) {
+                    assert_eq!(paint.at(x, y), [100; 3]);
+                }
+            }
+            if *m != screen {
+                for y in (0..480).step_by(7) {
+                    for x in (0..640).step_by(7) {
+                        assert_eq!(paint.at(x, y), [100; 3]);
+                    }
+                }
+                continue;
+            }
+            for (i, at) in ft_shot_core::loupe::samples(target).enumerate() {
+                let [b, g, r2, _] = o.frozen.pixel(at).unwrap_or([0, 0, 0, 255]);
+                let x = r.left + i as i32 % 15 * side + side / 2;
+                let y = r.top + i as i32 / 15 * side + side / 2;
+                assert_eq!(paint.at(x, y), [b, g, r2], "{target:?} block {i}");
+            }
+            // The information row is opaque, not the darkened background.
+            assert_eq!(paint.at(r.right - 1, r.bottom - 1), [0x30, 0x22, 0x1b]);
+        }
+    }
+    // A cursor outside every monitor has no target pixel.
+    o.point_at(Some(Point { x: 5, y: -20 }));
+    assert_eq!(visible(&o), None);
+}
+
+#[test]
+fn loupe_follows_the_aiming_phase_through_every_state_change() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = fixture(Purpose::Capture(Selection::Toolbar));
+    assert_eq!(visible(&o), None);
+    type Message = Option<fn(Point) -> Input>;
+    let steps: [(&str, Message, i32, i32, bool); 11] = [
+        ("hover", None, 40, 50, true),
+        ("start", Some(Input::Down), 100, 100, true),
+        ("drag", Some(Input::Move), 300, 220, true),
+        ("release", Some(Input::Up), 300, 220, false),
+        ("hover again", None, 400, 300, false),
+        ("corner", Some(Input::Down), 300, 220, true),
+        ("resize", Some(Input::Move), 310, 230, true),
+        ("resized", Some(Input::Up), 310, 230, false),
+        ("interior", Some(Input::Down), 200, 160, false),
+        ("moving", Some(Input::Move), 210, 170, false),
+        ("moved", Some(Input::Up), 210, 170, false),
+    ];
+    for (name, message, x, y, expected) in steps {
+        let at = Point { x, y };
+        o.point_at(Some(at));
+        if let Some(message) = message {
+            o.input(message(at));
+        }
+        // The outer pump updates the loupe after every dispatched message.
+        let done = o.finished(
+            false,
+            &mut Output::default(),
+            &mut PinBoard::default(),
+            &mut [0; 16],
+        );
+        assert_eq!(done, Ok(false));
+        let shown = o.loupe.as_ref().unwrap().shown.get();
+        assert_eq!(shown.map(|v| v.target), expected.then_some(at), "{name}");
+    }
+
+    // The interior drag moved the lower right corner to (320, 240).
+    let corner = Point { x: 320, y: 240 };
+    let mark = Point { x: 150, y: 150 };
+    click(&o, Button::Tool(Tool::Number));
+    o.input(Input::Down(mark));
+    o.input(Input::Up(mark));
+    assert_eq!(visible(&o), None);
+    click(&o, Button::Tool(Tool::Number));
+    o.input(Input::Down(corner));
+    assert_eq!(visible(&o), None, "marks lock the selection");
+    o.input(Input::Up(corner));
+    click(&o, Button::Undo);
+    assert_eq!(visible(&o), None);
+    o.input(Input::Down(corner));
+    assert!(visible(&o).is_some());
+    o.confirm_requested.set(true);
+    assert_eq!(visible(&o), None);
+    o.confirm_requested.set(false);
+    assert!(visible(&o).is_some());
+}
+
+#[test]
+fn loupe_never_reaches_the_output() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = ready();
+    o.input(Input::Down(Point { x: 100, y: 100 }));
+    o.point_at(Some(Point { x: 100, y: 100 }));
+    let view = visible(&o).unwrap();
+    let rect = o.region.borrow().rect().unwrap();
+    assert!(view.at.rect.intersection(rect).is_some());
+    let shot = o.flatten(rect).unwrap();
+    let source = o.frozen.copy_rect(rect).unwrap();
+    assert!(shot.bgra == source.bgra);
+}
+
+#[test]
+fn loupe_settings_are_fixed_when_the_capture_opens() {
+    use ft_shot_core::settings::ColorFormat;
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let target = Point { x: -640, y: 20 };
+    let mut settings = settings();
+    for (format, text) in [
+        (ColorFormat::Hex, "#1A2B3C"),
+        (ColorFormat::Rgb, "rgb(26, 43, 60)"),
+        (ColorFormat::Numbers, "26, 43, 60"),
+    ] {
+        settings.color_format = format;
+        let o = Pattern::overlay(vec![monitor(-640, 0, 96)], &settings);
+        settings.color_format = ColorFormat::Hex;
+        settings.loupe = false;
+        let lines = o
+            .loupe
+            .as_ref()
+            .unwrap()
+            .lines(target, [0x3c, 0x2b, 0x1a, 255]);
+        assert_eq!(lines, ["-640, 20", text]);
+
+        let off = Pattern::overlay(vec![monitor(-640, 0, 96)], &settings);
+        settings.loupe = true;
+        off.point_at(Some(target));
+        assert!(!off.allows_loupe());
+        assert_eq!(visible(&off), None);
+        o.point_at(Some(target));
+        assert!(visible(&o).is_some());
+    }
+}
+
+#[test]
+fn loupe_information_row_fits_every_scale() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for dpi in [96, 106, 120, 144, 168, 192, 288] {
+        let mut m = monitor(-32768, -32768, dpi);
+        m.rect.right += 1280;
+        m.rect.bottom += 1280;
+        let mut settings = settings();
+        settings.color_format = ft_shot_core::settings::ColorFormat::Rgb;
+        let o = Pattern::overlay(vec![m], &settings);
+        // The most characters that either line can have.
+        let target = Point {
+            x: -32513,
+            y: -32513,
+        };
+        let color = o.frozen.pixel(target).unwrap();
+        assert_eq!(
+            o.loupe.as_ref().unwrap().lines(target, color),
+            ["-32513, -32513", "rgb(255, 255, 143)"]
+        );
+        o.point_at(Some(target));
+        let rect = visible(&o).unwrap().at.rect;
+        let frame = Frame::new(m, &vec![0; (m.rect.width() * m.rect.height() * 4) as usize]);
+        let paint = Paint::new(m.rect);
+        paint.run(&o, m, &frame.unwrap());
+        let r = frame::local(rect, m.rect);
+        let blocks = r.top + 15 * ft_shot_core::loupe::block_side(dpi);
+        let pad = frame::px(dpi, 6);
+        let mut text = 0;
+        for y in blocks..r.bottom {
+            for x in r.left..r.right {
+                let margin = x < r.left + pad || x >= r.right - pad;
+                let edge = y < blocks + pad || y >= r.bottom - pad;
+                if paint.at(x, y) != [0x30, 0x22, 0x1b] {
+                    assert!(!margin && !edge, "{dpi} dpi, text at {x}, {y}");
+                    text += 1;
+                }
+            }
+        }
+        assert!(text > 100, "{dpi} dpi");
+    }
+}
+
+#[test]
+#[ignore = "manual release timing, no machine-dependent threshold"]
+fn measure_loupe_update() {
+    use std::time::Instant;
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for dpi in [96, 192] {
+        let mut m = monitor(0, 0, dpi);
+        m.rect.right = 3840;
+        m.rect.bottom = 2160;
+        let o = Pattern::overlay(vec![m], &settings());
+        let src = [200, 200, 200, 255].repeat(3840 * 2160);
+        let frame = Frame::new(m, &src).unwrap();
+        let paint = Paint::new(m.rect);
+        let mut times = Vec::new();
+        for i in 0..200 {
+            let start = Instant::now();
+            o.point_at(Some(Point {
+                x: 100 + i * 17,
+                y: 100 + i * 9,
+            }));
+            assert!(visible(&o).is_some());
+            // An upper bound: a real update only repaints the two loupe areas.
+            paint.run(&o, m, &frame);
+            assert!(unsafe { GdiFlush() }.as_bool());
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        println!(
+            "{dpi} dpi, 3840x2160, n=200: median {:?}, max {:?}",
+            (times[99] + times[100]) / 2,
+            times[199]
+        );
     }
 }

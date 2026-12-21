@@ -23,12 +23,6 @@ impl<F: Background> Overlay<F> {
             || crate::save::dialog_open()
     }
 
-    // Consumed by the acceptance probe and the forthcoming loupe.
-    #[cfg_attr(not(feature = "shot-test-actions"), allow(dead_code))]
-    pub fn allows_loupe(&self) -> bool {
-        self.region.borrow().aiming(self.annotate.borrow().marks()) && !self.dialog_open()
-    }
-
     pub(super) fn enabled(&self, button: Button) -> bool {
         if self.dialog_open() || !button.active(self.busy()) {
             return false;
