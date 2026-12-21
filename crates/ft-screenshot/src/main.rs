@@ -146,7 +146,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         #[cfg(feature = "shot-test-actions")]
                         screen.hide_for_capture();
                     }
-                    match overlay::Overlay::open(trigger_window, settings.selection) {
+                    match overlay::Overlay::open(trigger_window, &settings) {
                         Ok(opened) => capture = opened,
                         Err(n) => report(FromHelper::Notice(n)),
                     }

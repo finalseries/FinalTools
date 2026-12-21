@@ -5,6 +5,8 @@ use ft_shot_core::{
 };
 use windows::core::w;
 
+mod saves;
+
 fn capture(host: &mut Host, selection: Selection, hide_pins: bool) -> HWND {
     let mut settings = Settings::defaults(&Context {
         pictures: r"C:\Pictures",
@@ -174,7 +176,7 @@ fn release_checks(host: &mut Host) {
     let y = 150 + px(25);
     send(h, WM_KEYDOWN, VK_RETURN.0 as usize, 0);
     mouse(h, WM_LBUTTONDBLCLK, 250, 125);
-    for i in 0..4 {
+    for i in [0, 2, 3] {
         let x = 500 - px(217 - i * 62);
         check_owner(h, host.child.id());
         mouse(h, WM_LBUTTONDOWN, x, y);
@@ -184,7 +186,7 @@ fn release_checks(host: &mut Host) {
         }
     }
     state(host, 0, 0, 0);
-    for action in [Selection::Copy, Selection::Save, Selection::Pin] {
+    for action in [Selection::Copy, Selection::Pin] {
         let h = capture(host, action, false);
         draw(h, 120);
         send(h, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
@@ -253,7 +255,8 @@ pub(crate) fn verify(release: bool) {
     let before = unsafe { GetClipboardSequenceNumber() };
     assert_ne!(before, 0);
     if release {
-        release_checks(&mut host)
+        release_checks(&mut host);
+        saves::verify(&mut host, &pattern);
     } else {
         run_checks(&mut host, &pattern)
     }

@@ -5,7 +5,11 @@ use ft_shot_core::{
     region::{Input, Layout, Marks, Monitor, Point, Purpose},
     settings::Format,
 };
-use std::{cell::Cell, rc::Rc, sync::mpsc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{mpsc, Arc},
+};
 
 const START: Point = Point { x: -10, y: 2 };
 const END: Point = Point { x: -7, y: 4 };
@@ -85,6 +89,7 @@ impl Drop for Job {
 
 impl SaveJob for Job {
     type Owner = mpsc::Sender<Work>;
+    type Pixels = Arc<[u8]>;
 
     fn launch(
         owner: &Self::Owner,

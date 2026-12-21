@@ -4,8 +4,8 @@
 mod frame;
 mod output;
 mod toolbar;
-use ft_shot_core::region::Placement;
-use output::available;
+use ft_screenshot::output::capture::Capture;
+use ft_shot_core::{settings::Settings, wire::SaveOptions};
 pub(super) use output::Output;
 use toolbar::Button;
 #[cfg(feature = "shot-test-actions")]
@@ -73,9 +73,11 @@ pub(crate) struct Overlay {
     panes: Vec<Pane>,
     frozen: Frozen,
     region: RefCell<Region>,
-    toolbar: Cell<Option<Placement>>,
+    toolbar: Cell<Option<toolbar::Bar>>,
     pressed: Cell<Option<Button>>,
-    pending: Cell<Option<(Selection, DesktopRect)>>,
+    pending: Cell<Option<Button>>,
+    controller: RefCell<Capture<crate::save::Job>>,
+    recovery: Cell<bool>,
     #[cfg(feature = "shot-test-actions")]
     fail_output: Cell<bool>,
     trigger: HWND,
@@ -131,7 +133,7 @@ fn changed() -> Notice {
 }
 
 impl Overlay {
-    pub fn open(trigger: u64, selection: Selection) -> Result<Option<Rc<Self>>, Notice> {
+    pub fn open(trigger: u64, settings: &Settings) -> Result<Option<Rc<Self>>, Notice> {
         if !capture::input_desktop() {
             return Ok(None);
         }
@@ -198,7 +200,9 @@ impl Overlay {
             trigger,
             panes,
             frozen,
-            region: RefCell::new(Region::new(layout, Purpose::Capture(selection))),
+            region: RefCell::new(Region::new(layout, Purpose::Capture(settings.selection))),
+            controller: RefCell::new(Capture::new(primary, SaveOptions::from(settings), None)),
+            recovery: Cell::new(false),
             toolbar: Cell::new(None),
             pressed: Cell::new(None),
             pending: Cell::new(None),
@@ -300,7 +304,7 @@ impl Overlay {
         }
     }
 
-    fn repaint_bar(&self, bar: Option<Placement>) {
+    fn repaint_bar(&self, bar: Option<toolbar::Bar>) {
         if let Some(bar) = bar {
             if let Some(p) = self.panes.iter().find(|p| p.monitor == bar.monitor) {
                 let dirty = frame::local(bar.rect, p.monitor.rect);
@@ -311,7 +315,7 @@ impl Overlay {
         }
     }
 
-    fn set_bar(&self, bar: Option<Placement>) {
+    fn set_bar(&self, bar: Option<toolbar::Bar>) {
         let old = self.toolbar.replace(bar);
         if old != bar {
             self.repaint_bar(old);
@@ -323,17 +327,24 @@ impl Overlay {
         toolbar::hit(self.toolbar.get()?, at)
     }
 
+    fn busy(&self) -> bool {
+        self.pending.get().is_some() || self.controller.borrow().busy()
+    }
+
     fn select(&self, action: Selection) {
-        let region = self.region.borrow();
-        let Some(rect) = region.rect() else { return };
+        let rect = self.region.borrow().rect();
         if action == Selection::Toolbar {
-            let bar = toolbar::place(region.layout(), rect);
-            drop(region);
-            self.set_bar(bar);
-        } else if available(action) && self.pending.get().is_none() {
+            self.select_bar_for(rect);
+        } else if output::available(action) {
+            self.queue(Button::Output(action));
+        }
+    }
+
+    fn queue(&self, request: Button) {
+        if !self.busy() && self.region.borrow().rect().is_some() && !self.close.get() {
             // The outer pump owns allocation and publication, including for
             // synchronous messages dispatched inside GetMessage.
-            self.pending.set(Some((action, rect)));
+            self.pending.set(Some(request));
             unsafe {
                 let _ = PostMessageW(Some(self.primary), WM_NULL, WPARAM(0), LPARAM(0));
             }
@@ -341,9 +352,7 @@ impl Overlay {
     }
 
     fn input(&self, input: Input) {
-        if self.close.get()
-            || (self.pending.get().is_some() && !matches!(input, Input::Cancel | Input::Escape))
-        {
+        if self.close.get() || (self.busy() && !matches!(input, Input::Cancel | Input::Escape)) {
             return;
         }
         let (old, new, effect, dragging) = {
@@ -394,7 +403,8 @@ impl Overlay {
     }
 
     fn select_bar_for(&self, rect: Option<DesktopRect>) {
-        let bar = rect.and_then(|r| toolbar::place(self.region.borrow().layout(), r));
+        let bar = rect
+            .and_then(|r| toolbar::place(self.region.borrow().layout(), r, self.recovery.get()));
         self.set_bar(bar);
     }
 
@@ -427,6 +437,8 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        // Revoke the worker before its owner HWND or original pixels go away.
+        self.controller.get_mut().invalidate();
         // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setforegroundwindow
         unsafe {
             let _ = WTSUnRegisterSessionNotification(self.primary);
@@ -482,7 +494,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let bar = overlay.toolbar.get().filter(|p| p.monitor == pane.monitor);
             if dc.is_invalid()
                 || !frame.present(dc, ps.rcPaint)
-                || bar.is_some_and(|p| !toolbar::paint(dc, p, *frame.font, overlay.pressed.get()))
+                || bar.is_some_and(|p| {
+                    !toolbar::paint(dc, p, *frame.font, overlay.pressed.get(), overlay.busy())
+                })
             {
                 overlay.error.set(Some(Notice::CaptureFailed));
             }
@@ -490,7 +504,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_SETCURSOR => {
             let icon = cursor().map_or(IDC_CROSS, |p| match overlay.button(p) {
-                Some(button) if button.enabled() => IDC_HAND,
+                Some(button) if button.active(overlay.busy()) => IDC_HAND,
                 Some(_) => IDC_ARROW,
                 None => shape(overlay.region.borrow().hit(p)),
             });
@@ -501,13 +515,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setcapture
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if overlay.button(at()).is_some() => {
+            if !overlay
+                .button(at())
+                .is_some_and(|b| b.active(overlay.busy()))
+            {
+                return LRESULT(0);
+            }
             SetCapture(h);
             if GetCapture() == h {
                 overlay.pressed.set(overlay.button(at()));
                 overlay.repaint_bar(overlay.toolbar.get());
             }
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN if !overlay.busy() => {
             SetCapture(h);
             if GetCapture() == h {
                 overlay.input(Input::Down(at()));
@@ -524,9 +544,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let _ = ReleaseCapture();
                 if pressed == overlay.button(at()) {
                     match pressed {
-                        Some(Button::Output(action)) => overlay.select(action),
                         Some(Button::Cancel) => overlay.input(Input::Cancel),
-                        None => (),
+                        Some(button) if button.enabled() => overlay.queue(button),
+                        _ => (),
                     }
                 }
             }

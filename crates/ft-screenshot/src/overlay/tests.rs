@@ -184,7 +184,7 @@ fn toolbar_follows_physical_edges_and_separates_the_label() {
             ),
             (b.rect, b),
         ] {
-            let p = toolbar::place(&layout, selection).unwrap();
+            let p = toolbar::place(&layout, selection, false).unwrap();
             assert_eq!(p.monitor, expected);
             assert_eq!(p.rect.intersection(expected.rect), Some(p.rect));
             assert_eq!(p.rect.width(), frame::px(expected.dpi, 248));
@@ -202,9 +202,53 @@ fn toolbar_follows_physical_edges_and_separates_the_label() {
 }
 
 #[test]
+fn recovery_adds_save_as_between_save_and_pin() {
+    let m = monitor(-640, 0, 144);
+    let p = toolbar::place(&Layout::new(vec![m]).unwrap(), m.rect, true).unwrap();
+    for (i, button) in [
+        Button::Output(Selection::Copy),
+        Button::Output(Selection::Save),
+        Button::SaveAs,
+        Button::Output(Selection::Pin),
+        Button::Cancel,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = p.rect.left + (2 * i as i32 + 1) * p.rect.width() / 10;
+        assert_eq!(toolbar::hit(p, Point { x, y: p.rect.top }), Some(button));
+        assert_eq!(button.active(true), button == Button::Cancel);
+    }
+    assert!(Button::SaveAs.active(false));
+    let m = monitor(0, 0, 192);
+    let p = toolbar::place(&Layout::new(vec![m]).unwrap(), m.rect, true).unwrap();
+    assert_eq!(p.rect.intersection(m.rect), Some(p.rect));
+    assert_eq!(
+        toolbar::hit(
+            p,
+            Point {
+                x: p.rect.left + p.rect.width() / 2,
+                y: p.rect.top
+            }
+        ),
+        Some(Button::SaveAs)
+    );
+    assert_eq!(
+        toolbar::hit(
+            p,
+            Point {
+                x: p.rect.right - 1,
+                y: p.rect.top
+            }
+        ),
+        Some(Button::Cancel)
+    );
+}
+
+#[test]
 fn toolbar_hit_boundaries_and_output_availability() {
     let m = monitor(-640, 0, 144);
-    let p = toolbar::place(&Layout::new(vec![m]).unwrap(), m.rect).unwrap();
+    let p = toolbar::place(&Layout::new(vec![m]).unwrap(), m.rect, false).unwrap();
     let r = p.rect;
     let at = |x| toolbar::hit(p, Point { x, y: r.top });
     assert_eq!(at(r.left - 1), None);
@@ -225,8 +269,10 @@ fn toolbar_hit_boundaries_and_output_availability() {
         );
         assert_eq!(
             button.enabled(),
-            button == Button::Cancel || cfg!(feature = "shot-test-actions")
+            matches!(button, Button::Cancel | Button::Output(Selection::Save))
+                || cfg!(feature = "shot-test-actions")
         );
+        assert_eq!(button.active(true), button == Button::Cancel);
     }
     assert_eq!(
         toolbar::hit(
