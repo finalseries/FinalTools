@@ -43,6 +43,7 @@ pub enum Notice {
     CopyFailed,
     ColorCopied { color: ColorCode },
     ColorFailed,
+    ColorFailedCleared,
     Saved { file_name: FileName },
     SaveFailed { reason: SaveError },
     OcrNoText,
@@ -60,6 +61,7 @@ impl Notice {
             Self::CopyFailed => "复制失败，请重试",
             Self::ColorCopied { color } => return format!("已复制 {}", color.text()),
             Self::ColorFailed => "取色失败，请重试",
+            Self::ColorFailedCleared => "取色失败，剪贴板原内容可能已清空",
             Self::Saved { file_name } => return format!("已保存 {}", file_name.0),
             Self::SaveFailed { reason } => match reason {
                 SaveError::CreateFolder => "保存失败，无法创建文件夹",
