@@ -1,8 +1,10 @@
 use ft_shot_core::{
     annotate::{AnnotateSession, LocalPoint, Tool},
     loupe::*,
+    notice::{HostNotice, Notice},
     region::{DesktopRect, Input, Layout, Marks, Monitor, Point, Purpose, Region},
     settings::{ColorFormat, Context, Document, Key, Selection, Settings},
+    wire::{Error, FromHelper},
 };
 
 const CAPTURE: Purpose = Purpose::Capture(Selection::Toolbar);
@@ -346,4 +348,61 @@ fn one_success_per_capture_but_failures_can_retry() {
     // A late failure report cannot reopen a finished pick.
     picker.finish(false);
     assert!(!picker.press(PRESS) && !picker.writing());
+}
+
+fn frame(body: &str) -> Vec<u8> {
+    let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(body.as_bytes());
+    frame
+}
+
+#[test]
+fn color_notices_carry_only_the_color_and_never_print_it() {
+    for (format, text) in [
+        (ColorFormat::Hex, "已复制 #1A2B3C"),
+        (ColorFormat::Rgb, "已复制 rgb(26, 43, 60)"),
+        (ColorFormat::Numbers, "已复制 26, 43, 60"),
+    ] {
+        let color = ColorCode::from_bgra([60, 43, 26, 255], format);
+        let notice = Notice::ColorCopied { color };
+        assert_eq!(notice.text(), text);
+        let message = FromHelper::Notice(notice.clone());
+        assert_eq!(
+            FromHelper::decode(&message.encode().unwrap()),
+            Ok(message.clone())
+        );
+        for debug in [
+            format!("{message:?}"),
+            format!("{:?}", HostNotice::Helper(notice)),
+        ] {
+            assert!(debug.contains("ColorCode(..)"));
+            assert!(!debug.contains("26") && !debug.contains("1A"), "{debug}");
+        }
+    }
+    let failed = FromHelper::Notice(Notice::ColorFailed);
+    assert_eq!(Notice::ColorFailed.text(), "取色失败，请重试");
+    assert_eq!(FromHelper::decode(&failed.encode().unwrap()), Ok(failed));
+}
+
+#[test]
+fn color_notices_reject_free_text_coordinates_and_out_of_range_channels() {
+    let notice = |color: &str| {
+        frame(&format!(
+            r#"{{"type":"notice","code":"color_copied","args":{{"color":{color}}}}}"#
+        ))
+    };
+    assert!(FromHelper::decode(&notice(r#"{"rgb":[26,43,60],"format":"hex"}"#)).is_ok());
+    for color in [
+        r##""#1A2B3C""##,
+        r#"{"rgb":[26,43],"format":"hex"}"#,
+        r#"{"rgb":[26,43,256],"format":"hex"}"#,
+        r#"{"rgb":[26,43,60],"format":"secret"}"#,
+        r#"{"rgb":[26,43,60],"format":"hex","x":500}"#,
+    ] {
+        assert_eq!(
+            FromHelper::decode(&notice(color)),
+            Err(Error::InvalidMessage),
+            "{color}"
+        );
+    }
 }

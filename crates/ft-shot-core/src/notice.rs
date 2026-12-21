@@ -1,5 +1,8 @@
 //! SC-REQ-128. No general-purpose message, path, or error detail crosses back to the host.
-use crate::settings::{valid_component, Key};
+use crate::{
+    loupe::ColorCode,
+    settings::{valid_component, Key},
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +41,8 @@ pub enum Notice {
     NoPins,
     Copied,
     CopyFailed,
+    ColorCopied { color: ColorCode },
+    ColorFailed,
     Saved { file_name: FileName },
     SaveFailed { reason: SaveError },
     OcrNoText,
@@ -53,6 +58,8 @@ impl Notice {
             Self::NoPins => "目前没有贴图",
             Self::Copied => "已复制",
             Self::CopyFailed => "复制失败，请重试",
+            Self::ColorCopied { color } => return format!("已复制 {}", color.text()),
+            Self::ColorFailed => "取色失败，请重试",
             Self::Saved { file_name } => return format!("已保存 {}", file_name.0),
             Self::SaveFailed { reason } => match reason {
                 SaveError::CreateFolder => "保存失败，无法创建文件夹",

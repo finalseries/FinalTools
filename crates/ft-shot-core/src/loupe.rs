@@ -4,6 +4,7 @@ use crate::{
     region::{DesktopRect, Layout, Placement, Point, Purpose},
     settings::ColorFormat,
 };
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Physical pixels shown on each side of the target pixel.
@@ -75,8 +76,9 @@ pub fn place(
     })
 }
 
-/// One picked colour. The loupe and the clipboard share its text.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// One picked colour. The loupe, the clipboard and the notice share its text.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ColorCode {
     rgb: [u8; 3],
     format: ColorFormat,

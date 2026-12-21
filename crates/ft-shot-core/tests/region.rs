@@ -194,7 +194,7 @@ fn gap_anchor_uses_largest_overlap() {
 
 #[test]
 fn notices_round_trip_and_reject_old_version() {
-    assert_eq!(VERSION, 4);
+    assert_eq!(VERSION, 5);
     assert_eq!(handshake(1), FromHelper::Mismatch {});
     for (notice, text) in [
         (

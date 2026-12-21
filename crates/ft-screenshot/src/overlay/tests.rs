@@ -455,7 +455,7 @@ fn ready() -> Overlay<Solid> {
     o
 }
 
-fn click(o: &Overlay<Solid>, button: Button) {
+fn click(o: &Overlay<impl Background>, button: Button) {
     assert!(o.enabled(button));
     o.pending.set(Some(button));
     o.after_input(&mut [0; 16]).unwrap();
@@ -1352,4 +1352,211 @@ fn measure_loupe_update() {
             times[199]
         );
     }
+}
+
+use ft_screenshot::output::copy::Attempt;
+use ft_shot_core::{loupe::ColorCode, settings::ColorFormat};
+
+/// Counts attempts. It never opens the clipboard.
+fn stand_in(
+    o: &Overlay<impl Background>,
+    outcome: fn(ColorCode) -> Attempt<ColorCode>,
+) -> Rc<RefCell<Vec<String>>> {
+    let texts = Rc::new(RefCell::new(Vec::new()));
+    let log = texts.clone();
+    o.pick.borrow_mut().commit = Some(Box::new(move |color| {
+        log.borrow_mut().push(color.text());
+        outcome(color)
+    }));
+    texts
+}
+
+fn aim(settings: &Settings) -> Overlay<Pattern> {
+    let o = Pattern::overlay(vec![monitor(0, 0, 96)], settings);
+    o.point_at(Some(Point { x: 26, y: 43 }));
+    o
+}
+
+#[test]
+fn picking_copies_the_text_on_the_loupe_once() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut settings = settings();
+    for (format, text) in [
+        (ColorFormat::Hex, "#1A2B02"),
+        (ColorFormat::Rgb, "rgb(26, 43, 2)"),
+        (ColorFormat::Numbers, "26, 43, 2"),
+    ] {
+        settings.color_format = format;
+        let o = aim(&settings);
+        let texts = stand_in(&o, |_| Attempt::Committed);
+        let view = visible(&o).unwrap();
+        let pixel = o.frozen.pixel(view.target).unwrap();
+        assert_eq!(o.loupe.as_ref().unwrap().lines(view.target, pixel)[1], text);
+        assert!(o.pick_color(false, false));
+        assert!(o.picking() && o.busy());
+        // The second of two quick presses comes before the first attempt.
+        assert!(!o.pick_color(false, false));
+        let Some(Notice::ColorCopied { color }) = o.poll_pick(5) else {
+            panic!("no success notice")
+        };
+        assert_eq!(color.text(), text);
+        assert_eq!(*texts.borrow(), [text]);
+        assert!(!o.picking());
+        assert!(!o.pick_color(false, false));
+        assert_eq!(o.poll_pick(20), None);
+        assert_eq!(texts.borrow().len(), 1);
+        // A colour is not a screenshot result.
+        assert!(o.pending.get().is_none() && o.region.borrow().rect().is_none());
+    }
+}
+
+#[test]
+fn picking_needs_a_visible_loupe_and_a_fresh_press_without_a_mouse_button() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = aim(&settings());
+    let texts = stand_in(&o, |_| Attempt::Committed);
+    // Enabled, but not painted yet.
+    assert!(!o.pick_color(false, false));
+    o.update_loupe().unwrap();
+    assert!(!o.pick_color(true, false));
+    assert!(!o.pick_color(false, true));
+
+    // The loupe is visible while a selection is dragged with the button down.
+    o.input(Input::Down(Point { x: 100, y: 100 }));
+    o.input(Input::Move(Point { x: 300, y: 220 }));
+    assert!(visible(&o).is_some());
+    assert!(!o.pick_color(false, true));
+    let dragged = o.region.borrow().rect();
+    assert!(dragged.is_some() && o.region.borrow().dragging());
+
+    // The key can arrive before the outer pump hides the loupe.
+    o.input(Input::Up(Point { x: 300, y: 220 }));
+    assert!(!o.pick_color(false, false));
+    o.update_loupe().unwrap();
+    assert!(!o.pick_color(false, false));
+    assert_eq!(o.region.borrow().rect(), dragged);
+
+    // Text editing and composition, even if the key reached this window.
+    click(&o, Button::Tool(Tool::Text));
+    o.input(Input::Down(Point { x: 120, y: 150 }));
+    o.annotate.borrow_mut().ime_start_composition();
+    o.update_loupe().unwrap();
+    assert!(!o.pick_color(false, false));
+    assert!(o.annotate.borrow().marks().text_editing);
+    assert_eq!(o.poll_pick(0), None);
+    assert!(texts.borrow().is_empty() && !o.close.get());
+
+    let mut settings = settings();
+    settings.loupe = false;
+    let off = aim(&settings);
+    settings.loupe = true;
+    let mut ocr = aim(&settings);
+    ocr.purpose = Purpose::Ocr;
+    let dialog = aim(&settings);
+    for (o, shown) in [(&off, false), (&ocr, true), (&dialog, true)] {
+        let texts = stand_in(o, |_| Attempt::Committed);
+        assert_eq!(visible(o).is_some(), shown);
+        o.confirm_requested.set(std::ptr::eq(o, &dialog));
+        assert!(!o.pick_color(false, false));
+        assert_eq!(o.poll_pick(0), None);
+        assert!(texts.borrow().is_empty() && !o.close.get());
+    }
+}
+
+#[test]
+fn a_busy_clipboard_keeps_the_capture_open_for_another_press() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = aim(&settings());
+    let texts = stand_in(&o, Attempt::Busy);
+    o.update_loupe().unwrap();
+    assert!(o.pick_color(false, false));
+    // A timer may fire more often than one attempt every 10 ms.
+    for now in (100..1_100).step_by(5) {
+        assert_eq!(o.poll_pick(now), None, "{now}");
+        // Moving on changes the loupe but not the colour being written, and
+        // the screen takes no other input until the outcome is known.
+        o.point_at(Some(Point { x: 200, y: 200 }));
+        o.input(Input::Down(Point { x: 200, y: 200 }));
+        o.input(Input::SelectAll(Point { x: 200, y: 200 }));
+        assert!(!o.pick_color(false, false));
+        assert!(visible(&o).is_some() && o.region.borrow().rect().is_none());
+    }
+    assert_eq!(o.poll_pick(1_100), Some(Notice::ColorFailed));
+    assert_eq!(texts.borrow().len(), 100);
+    assert!(texts.borrow().iter().all(|t| t == "#1A2B02"));
+    assert!(!o.close.get() && !o.busy() && o.allows_loupe());
+    assert_eq!(o.poll_pick(1_110), None);
+
+    for (outcome, notice) in [
+        (
+            (|_| Attempt::OutOfMemory) as fn(ColorCode) -> Attempt<ColorCode>,
+            Notice::OutOfMemory,
+        ),
+        (|_| Attempt::Failed, Notice::ColorFailed),
+    ] {
+        stand_in(&o, outcome);
+        assert!(o.pick_color(false, false));
+        assert_eq!(o.poll_pick(2_000), Some(notice));
+        assert!(!o.close.get() && o.allows_loupe());
+    }
+    let texts = stand_in(&o, |_| Attempt::Committed);
+    assert!(o.pick_color(false, false));
+    assert!(matches!(
+        o.poll_pick(3_000),
+        Some(Notice::ColorCopied { .. })
+    ));
+    assert_eq!(*texts.borrow(), ["#C8C80C"]);
+}
+
+#[test]
+fn escape_and_a_display_change_cancel_a_pending_pick() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let finish = |o: &Overlay<Pattern>| {
+        o.finished(
+            false,
+            &mut Output::default(),
+            &mut PinBoard::default(),
+            &mut [0; 16],
+        )
+    };
+    for escape in [true, false] {
+        let o = aim(&settings());
+        let texts = stand_in(&o, Attempt::Busy);
+        o.update_loupe().unwrap();
+        assert!(o.pick_color(false, false));
+        assert_eq!(finish(&o), Ok(false));
+        assert_eq!(texts.borrow().len(), 1);
+        let expected = if escape {
+            o.key(VK_ESCAPE, false, false);
+            Ok(true)
+        } else {
+            o.display_changed.set(true);
+            Err(Notice::DisplayChanged {
+                discarded_marks: false,
+            })
+        };
+        assert_eq!(finish(&o), expected);
+        assert_eq!(texts.borrow().len(), 1);
+    }
+}
+
+#[cfg(not(feature = "shot-test-actions"))]
+#[test]
+fn the_pick_key_stays_off_without_a_safe_clipboard_adapter() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = aim(&settings());
+    assert!(visible(&o).is_some());
+    assert!(!o.pick_color(false, false));
+    assert!(!o.picking() && !o.busy() && !o.close.get());
+    assert_eq!(o.poll_pick(0), None);
 }

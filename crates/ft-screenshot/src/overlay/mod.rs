@@ -6,6 +6,7 @@ mod frame;
 mod interaction;
 mod loupe;
 mod output;
+mod pick;
 mod toolbar;
 use ft_screenshot::output::capture::Capture;
 use ft_shot_core::{settings::Settings, wire::SaveOptions};
@@ -101,6 +102,7 @@ pub(crate) struct Overlay<F = Frozen> {
     region: RefCell<Region>,
     purpose: Purpose,
     loupe: Option<loupe::Loupe>,
+    pick: RefCell<pick::Pick>,
     annotate: RefCell<AnnotateSession>,
     canvas: RefCell<canvas::Canvas>,
     editor: RefCell<Option<TextEdit>>,
@@ -300,6 +302,7 @@ impl<F: Background> Overlay<F> {
             region: RefCell::new(Region::new(layout, purpose)),
             purpose,
             loupe: None,
+            pick: RefCell::default(),
             annotate: RefCell::new(AnnotateSession::new(prefs)),
             canvas: RefCell::default(),
             editor: RefCell::default(),
@@ -405,6 +408,15 @@ impl<F: Background> Overlay<F> {
             return Ok(true);
         }
         self.update_loupe()?;
+        if self.picking() {
+            // Escape and a display change were handled above, without a write.
+            let notice = self.poll_pick(crate::platform::now());
+            let done = matches!(notice, Some(Notice::ColorCopied { .. }));
+            if let Some(n) = notice {
+                crate::report(crate::FromHelper::Notice(n));
+            }
+            return Ok(done);
+        }
         if self.confirm.borrow().is_some() || self.picker.borrow().is_some() {
             return Ok(false);
         }
@@ -446,7 +458,10 @@ impl<F: Background> Overlay<F> {
     }
 
     fn busy(&self) -> bool {
-        self.pending.get().is_some() || self.controller.borrow().busy() || self.dialog_open()
+        self.pending.get().is_some()
+            || self.controller.borrow().busy()
+            || self.dialog_open()
+            || self.picking()
     }
 
     fn select(&self, action: Selection) {
@@ -887,6 +902,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         // Holding Enter through a failed redraw is still a single confirmation.
         WM_KEYDOWN if w.0 == VK_RETURN.0 as usize && l.0 & (1 << 30) != 0 => (),
+        WM_KEYDOWN if w.0 == VK_C.0 as usize && pick::chord() => {
+            // The outer pump makes the first attempt right after this message.
+            if overlay.pick_color(l.0 & (1 << 30) != 0, pick::mouse_down()) {
+                SetTimer(Some(h), pick::TIMER, USER_TIMER_MINIMUM, None);
+            }
+        }
+        // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-settimer
+        WM_TIMER if w.0 == pick::TIMER => {
+            if !overlay.picking() {
+                let _ = KillTimer(Some(h), pick::TIMER);
+            }
+        }
         WM_KEYDOWN => overlay.key(
             VIRTUAL_KEY(w.0 as u16),
             GetKeyState(VK_CONTROL.0 as i32) < 0,
