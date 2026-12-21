@@ -2,6 +2,7 @@
 
 #[cfg(feature = "shot-test-actions")]
 mod acceptance;
+pub mod annotate_win;
 pub mod capture;
 mod overlay;
 pub mod pin_window;
