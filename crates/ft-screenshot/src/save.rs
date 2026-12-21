@@ -1,4 +1,4 @@
-//! Save operations for the upcoming overlay and pin window entry points.
+//! Save operations for the overlay and pin window entry points.
 mod picker;
 
 use crate::platform::report;
@@ -95,12 +95,12 @@ impl Source {
     }
 }
 
-pub struct Request {
+pub struct Request<P = Arc<[u8]>> {
     pub source: Source,
     pub action: Action,
     pub width: u32,
     pub height: u32,
-    pub bgra: Arc<[u8]>,
+    pub bgra: P,
 }
 
 /// The overlay/pin owns this job until the completion is consumed. Only
@@ -135,13 +135,14 @@ impl Drop for Job {
 
 impl SaveJob for Job {
     type Owner = HWND;
+    type Pixels = Vec<u8>;
 
     fn launch(
         owner: &HWND,
         options: SaveOptions,
         action: Action,
         rect: ft_shot_core::region::DesktopRect,
-        bgra: Arc<[u8]>,
+        bgra: Self::Pixels,
     ) -> std::io::Result<Self> {
         Request {
             source: Source::Capture(options),
@@ -158,7 +159,7 @@ impl SaveJob for Job {
     }
 }
 
-impl Request {
+impl<P: AsRef<[u8]> + Send + 'static> Request<P> {
     pub fn start(self, owner: HWND) -> std::io::Result<Job> {
         self.start_reporting(owner, report)
     }
@@ -226,7 +227,7 @@ impl Request {
             Image {
                 width: self.width,
                 height: self.height,
-                bgra: &self.bgra,
+                bgra: self.bgra.as_ref(),
             },
             &cancel,
         )

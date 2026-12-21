@@ -4,6 +4,7 @@
 #[allow(dead_code)]
 mod desktop {
     pub mod kit;
+    pub mod region;
 }
 
 use desktop::kit::*;

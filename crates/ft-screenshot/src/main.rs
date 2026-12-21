@@ -97,6 +97,8 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut session = Session::default();
     let mut board = PinBoard::default();
     let mut capture = None;
+    let mut hidden = None;
+    let mut output = overlay::Output::default();
     let mut last_tick = now();
     session.observe(now(), State::default());
     #[cfg(feature = "shot-test-actions")]
@@ -135,9 +137,25 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 } else if board.dialog_open() {
                     continue;
                 } else if action == Action::Capture {
-                    match overlay::Overlay::open(trigger_window, settings.selection) {
+                    if !capture::input_desktop() {
+                        continue;
+                    }
+                    output.reset();
+                    if settings.hide_pins {
+                        hidden = Some(board.hide_visible_for_capture());
+                        #[cfg(feature = "shot-test-actions")]
+                        screen.hide_for_capture();
+                    }
+                    match overlay::Overlay::open(trigger_window, &settings) {
                         Ok(opened) => capture = opened,
                         Err(n) => report(FromHelper::Notice(n)),
+                    }
+                    if capture.is_none() {
+                        if let Some(ids) = hidden.take() {
+                            board.restore_after_capture(&ids);
+                        }
+                        #[cfg(feature = "shot-test-actions")]
+                        screen.restore_after_capture();
                     }
                 } else {
                     #[cfg(feature = "shot-test-actions")]
@@ -151,14 +169,20 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             || (msg.hwnd == control && msg.message == WM_TIMER)
             || time.saturating_sub(last_tick) >= 250;
         if let Some(active) = &capture {
-            let result = active.finished(tick);
+            let result = active.finished(tick, &mut output);
             if result != Ok(false) {
                 capture = None;
+                if let Some(ids) = hidden.take() {
+                    board.restore_after_capture(&ids);
+                }
+                #[cfg(feature = "shot-test-actions")]
+                screen.restore_after_capture();
                 if let Err(notice) = result {
                     report(FromHelper::Notice(notice));
                 }
             }
         }
+        output.after_dispatch();
         if tick {
             board.tick(time);
             last_tick = time;
@@ -170,7 +194,8 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = capture
             .as_ref()
             .map_or(state, |active| active.merge_state(state));
-        if let Some(message) = session.observe(now(), board.merge_state(state)) {
+        if let Some(message) = session.observe(now(), output.merge_state(board.merge_state(state)))
+        {
             let done = matches!(message, FromHelper::IdleExit {});
             report(message);
             if done {
