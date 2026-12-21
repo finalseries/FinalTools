@@ -7,12 +7,13 @@
 //! stream carries diagnostics. Closing the host writer signals immediate exit.
 //! In acceptance builds only, --crash-on-start triggers a crash before hello.
 use crate::{
+    annotate::AnnotatePrefs,
     notice::{FileName, Notice},
     settings::{valid_folder, Format, SaveMode, Settings},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -132,6 +133,7 @@ pub enum ToHelper {
         trigger_window: u64,
         settings: Box<Settings>,
     },
+    AnnotatePrefs(AnnotatePrefs),
     SaveContext {
         id: u64,
         previous: Option<SaveFolder>,
@@ -163,7 +165,11 @@ impl State {
         self.unexported_marks || self.pins != 0 || self.hidden_pins != 0 || self.dirty_results != 0
     }
     pub fn idle(self) -> bool {
-        !self.needs_confirmation() && !self.overlay && self.results == 0 && !self.dialog && !self.recognizing
+        !self.needs_confirmation()
+            && !self.overlay
+            && self.results == 0
+            && !self.dialog
+            && !self.recognizing
     }
 }
 
@@ -174,6 +180,7 @@ pub enum FromHelper {
     Mismatch {},
     Pong {},
     State(State),
+    AnnotatePrefs(AnnotatePrefs),
     RequestSaveContext {
         id: u64,
     },

@@ -11,6 +11,7 @@ mod protocol;
 pub mod save;
 mod session;
 
+use ft_shot_core::annotate::AnnotatePrefs;
 use ft_shot_core::wire::{Action, FromHelper, State, ToHelper};
 use pin_window::PinBoard;
 use platform::{now, report};
@@ -77,7 +78,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
             } => {
                 save::receive(id, previous, options);
             }
-            ToHelper::Run { .. } => {
+            ToHelper::Run { .. } | ToHelper::AnnotatePrefs(_) => {
                 if tx.send(message).is_err()
                     || unsafe {
                         PostMessageW(Some(HWND(control as *mut _)), RUN, WPARAM(0), LPARAM(0))
@@ -97,7 +98,9 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
 fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut session = Session::default();
     let mut board = PinBoard::default();
-    let mut capture = None;
+    let mut capture: Option<std::rc::Rc<overlay::Overlay>> = None;
+    let mut annotate_prefs = AnnotatePrefs::default();
+    let mut custom_colors = [0u32; 16];
     let mut hidden = None;
     let mut output = overlay::Output::default();
     let mut last_tick = now();
@@ -108,6 +111,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         let run = msg.hwnd == control && msg.message == RUN;
         if !run
+            && !capture
+                .as_ref()
+                .and_then(|o| o.confirm_hwnd())
+                .is_some_and(|h| unsafe { IsDialogMessageW(h, &msg).as_bool() })
             && !board
                 .confirm_hwnd()
                 .is_some_and(|h| unsafe { IsDialogMessageW(h, &msg).as_bool() })
@@ -120,12 +127,19 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             }
         }
         if NESTED_RUN.replace(false) || run {
-            while let Ok(ToHelper::Run {
-                action,
-                trigger_window,
-                settings,
-            }) = rx.try_recv()
-            {
+            while let Ok(command) = rx.try_recv() {
+                if let ToHelper::AnnotatePrefs(prefs) = command {
+                    annotate_prefs = prefs;
+                    continue;
+                }
+                let ToHelper::Run {
+                    action,
+                    trigger_window,
+                    settings,
+                } = command
+                else {
+                    continue;
+                };
                 #[cfg(feature = "shot-test-actions")]
                 let testing = screen.state().overlay;
                 #[cfg(not(feature = "shot-test-actions"))]
@@ -147,7 +161,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         #[cfg(feature = "shot-test-actions")]
                         screen.hide_for_capture();
                     }
-                    match overlay::Overlay::open(trigger_window, &settings) {
+                    match overlay::Overlay::open(trigger_window, &settings, annotate_prefs) {
                         Ok(opened) => capture = opened,
                         Err(n) => report(FromHelper::Notice(n)),
                     }
@@ -170,7 +184,12 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             || (msg.hwnd == control && msg.message == WM_TIMER)
             || time.saturating_sub(last_tick) >= 250;
         if let Some(active) = &capture {
-            let result = active.finished(tick, &mut output, &mut board);
+            let result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
+            let prefs = active.prefs();
+            if prefs != annotate_prefs {
+                annotate_prefs = prefs;
+                report(FromHelper::AnnotatePrefs(prefs));
+            }
             if result != Ok(false) {
                 capture = None;
                 if let Some(ids) = hidden.take() {

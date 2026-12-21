@@ -68,7 +68,14 @@ fn darken(dest: &mut [u8], src: &[u8]) {
 }
 
 // Restore only the damaged rows. No desktop-sized allocation per mouse move.
-fn compose(dst: &mut [u8], src: &[u8], screen: Rect, area: Rect, selection: Option<Rect>) {
+fn compose(
+    dst: &mut [u8],
+    src: &[u8],
+    screen: Rect,
+    area: Rect,
+    selection: Option<Rect>,
+    image: Option<&[u8]>,
+) {
     let bright = selection.and_then(|r| r.intersection(area));
     let offset = |x: i32, y: i32| {
         ((y - screen.top) as usize * screen.width() as usize + (x - screen.left) as usize) * 4
@@ -79,7 +86,14 @@ fn compose(dst: &mut [u8], src: &[u8], screen: Rect, area: Rect, selection: Opti
         if let Some(b) = bright.filter(|b| (b.top..b.bottom).contains(&y)) {
             let (x1, x2) = (offset(b.left, y), offset(b.right, y));
             darken(&mut dst[l..x1], &src[l..x1]);
-            dst[x1..x2].copy_from_slice(&src[x1..x2]);
+            if let (Some(selection), Some(pixels)) = (selection, image) {
+                let start = ((y - selection.top) as usize * selection.width() as usize
+                    + (b.left - selection.left) as usize)
+                    * 4;
+                dst[x1..x2].copy_from_slice(&pixels[start..start + x2 - x1]);
+            } else {
+                dst[x1..x2].copy_from_slice(&src[x1..x2]);
+            }
             darken(&mut dst[x2..r], &src[x2..r]);
         } else {
             darken(&mut dst[l..r], &src[l..r]);
@@ -166,7 +180,8 @@ pub(super) struct Frame {
     // The DC must release its selected objects before their owners drop.
     dc: MemoryDc,
     _bitmap: Owned<HBITMAP>,
-    pub(super) font: Owned<HFONT>,
+    _font: Owned<HFONT>,
+    pub(super) toolbar_font: Owned<HFONT>,
     bits: NonNull<u8>,
     len: usize,
     monitor: Monitor,
@@ -223,6 +238,29 @@ impl Frame {
                 return Err(Notice::OutOfMemory);
             }
             let font = Owned::new(font);
+            // The full toolbar also fits on portrait displays at high scaling.
+            // Keep the dimension label at the monitor's normal UI font size.
+            let toolbar_px = px(monitor.dpi, 15).min((width / 42).max(1));
+            let toolbar_font = CreateFontW(
+                -toolbar_px,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            if toolbar_font.is_invalid() {
+                return Err(Notice::OutOfMemory);
+            }
+            let toolbar_font = Owned::new(toolbar_font);
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
                 return Err(Notice::OutOfMemory);
@@ -238,7 +276,8 @@ impl Frame {
             Ok(Self {
                 dc,
                 _bitmap: bitmap,
-                font,
+                _font: font,
+                toolbar_font,
                 bits,
                 len,
                 monitor,
@@ -246,12 +285,25 @@ impl Frame {
         }
     }
 
+    #[cfg(test)]
     pub fn update(
         &mut self,
         src: &[u8],
         layout: &Layout,
         old: Option<Rect>,
         new: Option<Rect>,
+    ) -> Result<Option<RECT>, Notice> {
+        self.render(src, layout, old, new, None, false)
+    }
+
+    pub fn render(
+        &mut self,
+        src: &[u8],
+        layout: &Layout,
+        old: Option<Rect>,
+        new: Option<Rect>,
+        image: Option<&[u8]>,
+        locked: bool,
     ) -> Result<Option<RECT>, Notice> {
         let screen = self.monitor.rect;
         let Some(area) = [old, new]
@@ -274,6 +326,7 @@ impl Frame {
                 screen,
                 area,
                 new,
+                image,
             );
         }
         if let Some(r) = new {
@@ -308,7 +361,9 @@ impl Frame {
                 }
             }
             decorations(r, self.monitor.dpi, |rect, handle| {
-                ok &= fill(rect, if handle { 0xffffff } else { 0xf0c828 });
+                if !handle || !locked {
+                    ok &= fill(rect, if handle { 0xffffff } else { 0xf0c828 });
+                }
             });
             if !ok {
                 return Err(Notice::CaptureFailed);

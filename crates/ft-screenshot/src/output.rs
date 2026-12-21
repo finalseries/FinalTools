@@ -23,6 +23,18 @@ pub mod capture;
 pub mod copy;
 pub mod dialog;
 mod encode;
+
+#[cfg(test)]
+pub(crate) fn encode_to_memory(
+    image: &Image<'_>,
+    format: ft_shot_core::settings::Format,
+    quality: u8,
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    encode::prepare(image, format, quality)?.write(&mut bytes)?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests;
 

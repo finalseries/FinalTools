@@ -1,26 +1,7 @@
 use super::redaction::{sample, H, W};
 use super::*;
-use crate::output::{copy, Error, Image};
-use ft_shot_core::{notice::SaveError, settings::Format};
-
-// The save encoder is private to output. Compile that same source against
-// a memory sink so the tests need neither file access nor a wider save API.
-mod encode {
-    include!("../../output/encode.rs");
-}
-
-// Supply the encoder's enclosing error adapter for its own disk-full test.
-fn failure(e: &std::io::Error, fallback: SaveError) -> Error {
-    Error::Failed(if e.kind() == std::io::ErrorKind::StorageFull {
-        SaveError::DiskFull
-    } else {
-        fallback
-    })
-}
-
-fn write_error(e: std::io::Error) -> Error {
-    failure(&e, SaveError::Write)
-}
+use crate::output::{copy, encode_to_memory, Image};
+use ft_shot_core::settings::Format;
 
 fn drag(session: &mut AnnotateSession, tool: Tool, start: LocalPoint, end: LocalPoint) {
     if session.selected_tool() != Some(tool) {
@@ -107,14 +88,7 @@ fn verify_outputs(buf: &[u8]) {
     });
     assert!(matches!(progress, copy::Progress::Finished(Notice::Copied)));
 
-    let bytes = |format| {
-        let mut data = Vec::new();
-        encode::prepare(&image, format, 90)
-            .unwrap()
-            .write(&mut data)
-            .unwrap();
-        data
-    };
+    let bytes = |format| encode_to_memory(&image, format, 90).unwrap();
     let png = bytes(Format::Png);
     let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
     assert_eq!(decoded.dimensions(), (image.width, image.height));

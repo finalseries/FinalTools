@@ -52,19 +52,53 @@ impl Output {
         &mut self,
         action: Selection,
         rect: DesktopRect,
-        overlay: &Overlay,
+        overlay: &Overlay<impl Background>,
     ) -> Result<bool, Notice> {
         if overlay.fail_output.replace(false) {
             return Err(Notice::OutOfMemory);
         }
-        let shot = overlay.frozen.copy_rect(rect)?;
-        let errors = probe::count_errors(overlay.region.borrow().layout(), shot.rect, &shot.bgra);
+        let shot = overlay.flatten(rect)?;
+        // Coordinate validation applies to the original pattern. Marks deliberately
+        // change it, so compare the annotated output to an independent replay.
+        let errors = if overlay.annotate.borrow().can_undo() {
+            let base = overlay.frozen.copy_rect(rect)?;
+            let replay = ft_screenshot::annotate::compose(
+                rect.width() as u32,
+                rect.height() as u32,
+                &base.bgra,
+                overlay.annotate.borrow().active_marks(),
+                None,
+                &crate::annotate_win::gdi_text::GdiTextRasterizer,
+            )?;
+            replay
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(shot.bgra.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count() as isize
+        } else {
+            probe::count_errors(overlay.region.borrow().layout(), shot.rect, &shot.bgra)
+        };
         self.preview = Some(preview::Preview::prepare(action, shot, errors)?);
         Ok(true)
     }
 }
 
-impl Overlay {
+impl<F: Background> Overlay<F> {
+    pub(super) fn flatten(&self, rect: DesktopRect) -> Result<capture::Shot, Notice> {
+        self.canvas
+            .borrow_mut()
+            .flatten(rect, &self.annotate.borrow(), |r| self.frozen.copy_rect(r))
+    }
+
+    pub(super) fn recover(&self, save_as: bool) {
+        self.recovery.set(save_as);
+        let rect = self.region.borrow().rect();
+        self.select_bar_for(rect);
+        self.repaint_bar(self.toolbar.get());
+    }
+
     /// Run only after cancellation and display changes have been checked.
     pub(super) fn dispatch_output(
         &self,
@@ -92,15 +126,14 @@ impl Overlay {
                 // PinBoard already reports creation errors. Only crop errors
                 // need a notice from the overlay.
                 let result = self
-                    .frozen
-                    .copy_rect(rect)
+                    .flatten(rect)
                     .map(|shot| board.create_from_shot(shot, self.topmost).is_ok());
                 if result != Ok(true) {
                     self.select_bar_for(Some(rect));
                 }
                 return result;
             }
-            let crop = |rect| self.frozen.copy_rect(rect).ok().map(|shot| shot.bgra);
+            let crop = |rect| self.flatten(rect).ok().map(|shot| shot.bgra);
             let region = self.region.borrow();
             let mut controller = self.controller.borrow_mut();
             match button {
@@ -108,7 +141,7 @@ impl Overlay {
                     controller.handle(Effect::Selected(action), &region, crop)
                 }
                 Button::SaveAs => controller.save_as(&region, crop),
-                Button::Cancel => unreachable!("cancel is handled synchronously"),
+                _ => unreachable!("only output requests reach the controller"),
             }
         } else if self.busy() {
             self.controller.borrow_mut().poll(crate::platform::now())
@@ -125,10 +158,7 @@ impl Overlay {
                 return Ok(true);
             }
             Update::Recover { save_as, notice } => {
-                self.recovery.set(save_as);
-                let rect = self.region.borrow().rect();
-                self.select_bar_for(rect);
-                self.repaint_bar(self.toolbar.get());
+                self.recover(save_as);
                 if let Some(n) = notice {
                     return Err(n);
                 }
