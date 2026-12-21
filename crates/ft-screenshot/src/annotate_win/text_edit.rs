@@ -49,13 +49,14 @@ struct History {
 }
 
 impl History {
-    fn record(&mut self, text: &[u16]) {
+    fn record(&mut self, text: &[u16]) -> bool {
         if self.snapshots.get(self.cursor).is_some_and(|s| s == text) {
-            return;
+            return false;
         }
         self.snapshots.truncate(self.cursor + 1);
         self.cursor = self.snapshots.len();
         self.snapshots.push(text.to_vec());
+        true
     }
 
     fn step(&mut self, undo: bool) -> Option<Vec<u16>> {
@@ -234,6 +235,11 @@ impl TextEdit {
     }
 }
 
+// AltGr layouts report both Ctrl and Alt while producing ordinary text.
+fn shortcut_ctrl() -> bool {
+    unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0 }
+}
+
 impl State {
     // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowtextw
     fn read(&self) -> Vec<u16> {
@@ -282,8 +288,7 @@ impl State {
             return;
         }
         let text = self.read();
-        if !self.composing.get() {
-            self.history.borrow_mut().record(&text);
+        if !self.composing.get() && self.history.borrow_mut().record(&text) {
             self.changed.set(true);
         }
         let _ = self.resize(&text);
@@ -308,7 +313,7 @@ impl State {
     // https://learn.microsoft.com/en-us/windows/win32/controls/em-setsel
     // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowtextw
     fn key(&self, vk: VIRTUAL_KEY) -> bool {
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let ctrl = shortcut_ctrl();
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         // TranslateMessage can queue the control character behind Shift-up.
         if vk == VK_C {
@@ -350,7 +355,10 @@ impl State {
                         );
                     }
                     self.changing.set(false);
+                    self.changed.set(true);
                     self.change();
+                    // Restoring a snapshot may have just changed the clip bounds.
+                    self.align_view();
                 }
                 self.event(Event::Key(key));
             }
@@ -393,7 +401,7 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             if matches!(w.0, 1 | 10 | 25 | 26 | 27)
                 || (w.0 == 3
                     && (s.suppress_copy.replace(false) || GetKeyState(VK_SHIFT.0 as i32) < 0))
-                || (w.0 == 13 && GetKeyState(VK_CONTROL.0 as i32) < 0) =>
+                || (w.0 == 13 && shortcut_ctrl()) =>
         {
             return LRESULT(0)
         }
@@ -403,9 +411,13 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 s.event(Event::Finish(FinishReason::FocusLost));
             }
         }
-        // Multiline EDIT does not send EN_CHANGE for WM_SETTEXT.
-        WM_SETTEXT => {
+        // Replacing a selection may send separate deletion and insertion
+        // notifications. Snapshot the complete edit once. Multiline WM_SETTEXT
+        // can also finish without an EN_CHANGE notification.
+        WM_CHAR | WM_PASTE | WM_SETTEXT if !s.changing.get() => {
+            s.changing.set(true);
             let result = forward();
+            s.changing.set(false);
             s.change();
             s.align_view();
             return result;

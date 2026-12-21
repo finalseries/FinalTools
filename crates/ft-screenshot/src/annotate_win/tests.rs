@@ -167,15 +167,71 @@ fn send(h: HWND, msg: u32, w: usize) -> usize {
 // Only this test thread's keyboard queue is changed. No system input.
 // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setkeyboardstate
 fn key(h: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) {
+    modified_key(h, vk, ctrl, shift, false);
+}
+
+fn modified_key(h: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) {
     unsafe {
         let mut saved = [0; 256];
         GetKeyboardState(&mut saved).unwrap();
         let mut state = saved;
         state[VK_CONTROL.0 as usize] = if ctrl { 128 } else { 0 };
         state[VK_SHIFT.0 as usize] = if shift { 128 } else { 0 };
+        state[VK_MENU.0 as usize] = if alt { 128 } else { 0 };
         SetKeyboardState(&state).unwrap();
         send(h, WM_KEYDOWN, vk.0 as usize);
         SetKeyboardState(&saved).unwrap();
+    }
+}
+
+#[test]
+fn altgr_preserves_input_and_history() {
+    let _guard = NATIVE_TEST.lock().unwrap();
+    let owner = owner();
+    let editor =
+        TextEdit::open(owner.0, WORK, LocalPoint { x: 0, y: 0 }, Color::BLACK, 28).unwrap();
+    let edit = unsafe { GetWindow(editor.hwnd(), GW_CHILD).unwrap() };
+    send(edit, WM_CHAR, 'B' as usize);
+    for (vk, ch) in [(VK_A, 'ą'), (VK_Z, 'ż'), (VK_Y, 'ý')] {
+        modified_key(edit, vk, true, false, true);
+        send(edit, WM_CHAR, ch as usize);
+        assert_eq!(editor.take_event(), None);
+    }
+    assert!(editor.text() == "Bążý");
+    key(edit, VK_Z, true, false);
+    assert!(editor.text() == "Bąż");
+}
+
+#[test]
+fn edit_history_restores_clipped_origin() {
+    use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_POSFROMCHAR};
+    let _guard = NATIVE_TEST.lock().unwrap();
+    let owner = owner();
+    let editor = TextEdit::open(
+        owner.0,
+        WORK,
+        LocalPoint { x: 450, y: 330 },
+        Color::BLACK,
+        28,
+    )
+    .unwrap();
+    let edit = unsafe { GetWindow(editor.hwnd(), GW_CHILD).unwrap() };
+    send(edit, WM_CHAR, 'B' as usize);
+    unsafe {
+        SetWindowTextW(edit, w!("ABCDEFGHIJKLMNOP\r\nEFGH\r\nABCDEFGHIJKLMNOP")).unwrap();
+    }
+    key(edit, VK_A, true, false);
+    send(edit, WM_CHAR, 'X' as usize);
+    assert!(editor.text() == "X");
+    for vk in [VK_Z, VK_Y] {
+        key(edit, vk, true, false);
+        assert!(!editor.text().is_empty());
+        assert!(editor.text().starts_with("ABC"));
+        assert_eq!(rect(editor.hwnd()).right, WORK.right);
+        assert_eq!(send(edit, EM_GETFIRSTVISIBLELINE, 0), 0);
+        assert_eq!(send(edit, EM_POSFROMCHAR, 0) as i16, 0);
+        key(edit, VK_Z, true, false);
+        assert!(editor.text() == "B");
     }
 }
 
