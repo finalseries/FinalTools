@@ -68,11 +68,12 @@ impl Loupe {
         .map(|at| View { target, at })
     }
 
+    pub fn color(&self, pixel: [u8; 4]) -> ColorCode {
+        ColorCode::from_bgra(pixel, self.format)
+    }
+
     pub fn lines(&self, target: Point, pixel: [u8; 4]) -> [String; 2] {
-        [
-            coordinates(target),
-            ColorCode::from_bgra(pixel, self.format).text(),
-        ]
+        [coordinates(target), self.color(pixel).text()]
     }
 }
 
