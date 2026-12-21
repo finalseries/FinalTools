@@ -3,6 +3,7 @@
 #[cfg(feature = "shot-test-actions")]
 mod acceptance;
 pub mod capture;
+mod overlay;
 pub mod pin_window;
 mod platform;
 mod protocol;
@@ -95,6 +96,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
 fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut session = Session::default();
     let mut board = PinBoard::default();
+    let mut capture = None;
     let mut last_tick = now();
     session.observe(now(), State::default());
     #[cfg(feature = "shot-test-actions")]
@@ -118,16 +120,26 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             while let Ok(ToHelper::Run {
                 action,
                 trigger_window,
-                ..
+                settings,
             }) = rx.try_recv()
             {
+                #[cfg(feature = "shot-test-actions")]
+                let testing = screen.state().overlay;
+                #[cfg(not(feature = "shot-test-actions"))]
+                let testing = false;
+                if capture.is_some() || testing {
+                    continue;
+                }
                 if matches!(action, Action::TogglePins | Action::ClosePins) {
-                    #[cfg(feature = "shot-test-actions")]
-                    let overlay = screen.state().overlay;
-                    #[cfg(not(feature = "shot-test-actions"))]
-                    let overlay = false;
-                    board.handle_run(action, trigger_window, overlay);
-                } else if !board.dialog_open() {
+                    board.handle_run(action, trigger_window, false);
+                } else if board.dialog_open() {
+                    continue;
+                } else if action == Action::Capture {
+                    match overlay::Overlay::open(trigger_window, settings.selection) {
+                        Ok(opened) => capture = opened,
+                        Err(n) => report(FromHelper::Notice(n)),
+                    }
+                } else {
                     #[cfg(feature = "shot-test-actions")]
                     screen.run(action, trigger_window, &mut session);
                 }
@@ -135,10 +147,19 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         }
         board.drain_inputs();
         let time = now();
-        if DISPLAY_CHANGED.replace(false)
+        let tick = DISPLAY_CHANGED.replace(false)
             || (msg.hwnd == control && msg.message == WM_TIMER)
-            || time.saturating_sub(last_tick) >= 250
-        {
+            || time.saturating_sub(last_tick) >= 250;
+        if let Some(active) = &capture {
+            let result = active.finished(tick);
+            if result != Ok(false) {
+                capture = None;
+                if let Err(notice) = result {
+                    report(FromHelper::Notice(notice));
+                }
+            }
+        }
+        if tick {
             board.tick(time);
             last_tick = time;
         }
@@ -146,6 +167,9 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = screen.state();
         #[cfg(not(feature = "shot-test-actions"))]
         let state = State::default();
+        let state = capture
+            .as_ref()
+            .map_or(state, |active| active.merge_state(state));
         if let Some(message) = session.observe(now(), board.merge_state(state)) {
             let done = matches!(message, FromHelper::IdleExit {});
             report(message);

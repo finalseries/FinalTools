@@ -11,7 +11,7 @@ mod window;
 
 // Native tests share a process-wide HUD and GDI resource counters.
 #[cfg(test)]
-static NATIVE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static NATIVE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub use board::{MenuProvider, PinBoard};
 pub use display::{enumerate_displays, monitor_work_at_cursor, pin_from_shot};
