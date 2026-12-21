@@ -13,7 +13,7 @@ use windows::{
     },
 };
 
-fn px(dpi: u32, n: i32) -> i32 {
+pub(super) fn px(dpi: u32, n: i32) -> i32 {
     ((dpi as i32 * n + 48) / 96).max(1)
 }
 
@@ -47,7 +47,7 @@ fn damage(layout: &Layout, screen: Monitor, r: Rect) -> Option<Rect> {
         .intersection(screen.rect)
 }
 
-fn local(rect: Rect, screen: Rect) -> RECT {
+pub(super) fn local(rect: Rect, screen: Rect) -> RECT {
     RECT {
         left: rect.left - screen.left,
         top: rect.top - screen.top,
@@ -166,7 +166,7 @@ pub(super) struct Frame {
     // The DC must release its selected objects before their owners drop.
     dc: MemoryDc,
     _bitmap: Owned<HBITMAP>,
-    _font: Owned<HFONT>,
+    pub(super) font: Owned<HFONT>,
     bits: NonNull<u8>,
     len: usize,
     monitor: Monitor,
@@ -238,7 +238,7 @@ impl Frame {
             Ok(Self {
                 dc,
                 _bitmap: bitmap,
-                _font: font,
+                font,
                 bits,
                 len,
                 monitor,

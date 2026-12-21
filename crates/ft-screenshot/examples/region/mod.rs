@@ -1,6 +1,8 @@
 //! Run only on an idle, locked test desktop with the matching binaries.
+mod outputs;
 use super::{ms, Action, Child, Command, Duration, FromHelper, Host, Instant, Stdio};
 use ft_shot_core::{notice::Notice, wire::State};
+pub(super) use outputs::verify;
 use std::{
     io::{BufRead, BufReader},
     sync::mpsc,
@@ -126,10 +128,13 @@ fn exercise(h: HWND, pattern: &Fixture) {
     assert_eq!(read(h, 0), 0);
     mouse(h, WM_LBUTTONDOWN, 100, 100);
     mouse(h, WM_MOUSEMOVE, 200, 200);
+    assert_eq!(rect(h, 13), [0; 4]);
     // Capture can cause an extra move at the real cursor with no button held.
     send(h, WM_MOUSEMOVE, 0, (301 << 16) | 302);
     assert_eq!(rect(h, 1), [x, y, x + 100, y + 100]);
     mouse(h, WM_LBUTTONUP, 200, 200);
+    let bar = rect(h, 13);
+    assert!(bar[1] > y + 100 && bar[2] > bar[0]);
     assert_eq!(rect(h, 5)[3], y);
     // Check physical pixel locations on the helper's own surface only.
     unsafe {
@@ -146,6 +151,7 @@ fn exercise(h: HWND, pattern: &Fixture) {
     }
     mouse(h, WM_LBUTTONDOWN, 150, 150);
     mouse(h, WM_LBUTTONUP, 160, 155);
+    assert_eq!(rect(h, 13)[1], bar[1] + 5);
     assert_eq!(rect(h, 1), [x + 10, y + 5, x + 110, y + 105]);
     mouse(h, WM_LBUTTONDOWN, 209, 204);
     mouse(h, WM_LBUTTONUP, 219, 214);

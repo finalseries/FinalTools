@@ -4,8 +4,13 @@ use super::*;
 pub(super) const QUERY: u32 = WM_APP + 40;
 pub(super) const KEY: u32 = WM_APP + 41;
 pub(super) const CHANGE: u32 = WM_APP + 42;
+pub(super) const FAIL_OUTPUT: u32 = WM_APP + 43;
 
 pub(super) fn handle(overlay: &Overlay, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m == FAIL_OUTPUT {
+        overlay.fail_output.set(true);
+        return LRESULT(0);
+    }
     if m == KEY {
         overlay.key(VIRTUAL_KEY(w.0 as u16), l.0 & 1 != 0, l.0 & 2 != 0);
         return LRESULT(0);
@@ -25,9 +30,10 @@ pub(super) fn handle(overlay: &Overlay, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 .map(|p| p.rect),
             w.0 - 5,
         ),
-        9 => differences(&overlay.frozen),
+        9 => differences(&overlay.frozen, r.layout()),
         10 => overlay.panes.len() as isize,
         12 => overlay.frozen_at as isize,
+        13..=16 => coordinate(overlay.toolbar.get().map(|p| p.rect), w.0 - 13),
         11 => overlay
             .panes
             .get(l.0 as usize)
@@ -41,21 +47,34 @@ fn coordinate(rect: Option<DesktopRect>, i: usize) -> isize {
     rect.map_or(0, |r| [r.left, r.top, r.right, r.bottom][i] as isize)
 }
 
-fn differences(frozen: &Frozen) -> isize {
-    let origin = frozen.bounds();
+fn differences(frozen: &Frozen, layout: &Layout) -> isize {
+    frozen
+        .screens()
+        .map(|(rect, pixels)| count_errors(layout, rect, pixels))
+        .sum()
+}
+
+pub(super) fn count_errors(layout: &Layout, rect: DesktopRect, pixels: &[u8]) -> isize {
+    let origin = layout.bounds();
     let mut errors = 0;
-    for (rect, pixels) in frozen.screens() {
-        for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
-            let x = rect.left.abs_diff(origin.left) + (i % rect.width() as usize) as u32;
-            let y = rect.top.abs_diff(origin.top) + (i / rect.width() as usize) as u32;
-            let expected = [
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        let at = rect.desktop(Point {
+            x: (i % rect.width() as usize) as i32,
+            y: (i / rect.width() as usize) as i32,
+        });
+        let x = at.x.abs_diff(origin.left);
+        let y = at.y.abs_diff(origin.top);
+        let expected = if layout.at(at).is_none() {
+            [0, 0, 0, 255]
+        } else {
+            [
                 ((x >> 8) & 15 | (y >> 4) & 240) as u8,
                 y as u8,
                 x as u8,
                 255,
-            ];
-            errors += isize::from(*pixel != expected);
-        }
+            ]
+        };
+        errors += isize::from(*pixel != expected);
     }
     errors
 }

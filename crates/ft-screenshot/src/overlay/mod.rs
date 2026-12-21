@@ -2,6 +2,12 @@
 //! WndProc never destroys the windows. The outer message loop owns the
 //! last strong reference and consumes cancellation after dispatch.
 mod frame;
+mod output;
+mod toolbar;
+use ft_shot_core::region::Placement;
+use output::available;
+pub(super) use output::Output;
+use toolbar::Button;
 #[cfg(feature = "shot-test-actions")]
 mod probe;
 #[cfg(test)]
@@ -67,6 +73,11 @@ pub(crate) struct Overlay {
     panes: Vec<Pane>,
     frozen: Frozen,
     region: RefCell<Region>,
+    toolbar: Cell<Option<Placement>>,
+    pressed: Cell<Option<Button>>,
+    pending: Cell<Option<(Selection, DesktopRect)>>,
+    #[cfg(feature = "shot-test-actions")]
+    fail_output: Cell<bool>,
     trigger: HWND,
     primary: HWND,
     close: Cell<bool>,
@@ -188,6 +199,11 @@ impl Overlay {
             panes,
             frozen,
             region: RefCell::new(Region::new(layout, Purpose::Capture(selection))),
+            toolbar: Cell::new(None),
+            pressed: Cell::new(None),
+            pending: Cell::new(None),
+            #[cfg(feature = "shot-test-actions")]
+            fail_output: Cell::new(false),
             close: Cell::new(false),
             error: Cell::new(None),
             check_layout: Cell::new(false),
@@ -253,27 +269,81 @@ impl Overlay {
                 .any(|p| unsafe { GetDpiForWindow(p.window.0) } != p.monitor.dpi))
     }
 
-    pub fn finished(&self, tick: bool) -> Result<bool, Notice> {
+    pub fn finished(&self, tick: bool, output: &mut Output) -> Result<bool, Notice> {
         if self.close.get() {
             return Ok(true);
         }
         if let Some(n) = self.error.take() {
             return Err(n);
         }
-        if (self.check_layout.replace(false) || tick) && capture::input_desktop() {
+        if self.check_layout.replace(false) || tick || self.pending.get().is_some() {
+            if !capture::input_desktop() {
+                self.pending.take();
+                return Ok(false);
+            }
             match self.layout_changed() {
                 Ok(true) => return Err(changed()),
                 // Enumeration can straddle a topology change. The next
                 // timer compares a fresh snapshot, never a partial one.
-                Ok(false) | Err(Notice::CaptureFailed) => (),
+                Err(Notice::CaptureFailed) => return Ok(false),
+                Ok(false) => (),
                 Err(n) => return Err(n),
             }
         }
-        Ok(false)
+        // A failed crop keeps the selection editable for a retry.
+        match self.dispatch_output(output) {
+            Ok(done) => Ok(done),
+            Err(notice) => {
+                crate::report(ft_shot_core::wire::FromHelper::Notice(notice));
+                Ok(false)
+            }
+        }
+    }
+
+    fn repaint_bar(&self, bar: Option<Placement>) {
+        if let Some(bar) = bar {
+            if let Some(p) = self.panes.iter().find(|p| p.monitor == bar.monitor) {
+                let dirty = frame::local(bar.rect, p.monitor.rect);
+                if !unsafe { InvalidateRect(Some(p.window.0), Some(&dirty), false) }.as_bool() {
+                    self.error.set(Some(Notice::CaptureFailed));
+                }
+            }
+        }
+    }
+
+    fn set_bar(&self, bar: Option<Placement>) {
+        let old = self.toolbar.replace(bar);
+        if old != bar {
+            self.repaint_bar(old);
+            self.repaint_bar(bar);
+        }
+    }
+
+    fn button(&self, at: Point) -> Option<Button> {
+        toolbar::hit(self.toolbar.get()?, at)
+    }
+
+    fn select(&self, action: Selection) {
+        let region = self.region.borrow();
+        let Some(rect) = region.rect() else { return };
+        if action == Selection::Toolbar {
+            let bar = toolbar::place(region.layout(), rect);
+            drop(region);
+            self.set_bar(bar);
+        } else if available(action) && self.pending.get().is_none() {
+            // The outer pump owns allocation and publication, including for
+            // synchronous messages dispatched inside GetMessage.
+            self.pending.set(Some((action, rect)));
+            unsafe {
+                let _ = PostMessageW(Some(self.primary), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     fn input(&self, input: Input) {
-        if self.close.get() {
+        if self.close.get()
+            || (self.pending.get().is_some() && !matches!(input, Input::Cancel | Input::Escape))
+        {
             return;
         }
         let (old, new, effect, dragging) = {
@@ -282,8 +352,6 @@ impl Overlay {
             let effect = region.input(input, Marks::default());
             (old, region.rect(), effect, region.dragging())
         };
-        // R4 consumes Selected. R3 never publishes an output or closes
-        // an otherwise valid selection when an output isn't connected.
         if effect == Effect::Close {
             self.close.set(true);
             return;
@@ -295,6 +363,11 @@ impl Overlay {
                     let _ = ReleaseCapture();
                 }
             }
+        }
+        if let Effect::Selected(action) = effect {
+            self.select(action);
+        } else if self.toolbar.get().is_some() && old != new {
+            self.select_bar_for(new);
         }
         if old == new {
             return;
@@ -320,7 +393,15 @@ impl Overlay {
         }
     }
 
+    fn select_bar_for(&self, rect: Option<DesktopRect>) {
+        let bar = rect.and_then(|r| toolbar::place(self.region.borrow().layout(), r));
+        self.set_bar(bar);
+    }
+
     fn key(&self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) {
+        if self.pressed.get().is_some() && key != VK_ESCAPE {
+            return;
+        }
         let input = match key {
             VK_ESCAPE => Input::Escape,
             VK_RETURN => Input::Enter,
@@ -397,31 +478,68 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
-            if dc.is_invalid() || !pane.frame.borrow().present(dc, ps.rcPaint) {
+            let frame = pane.frame.borrow();
+            let bar = overlay.toolbar.get().filter(|p| p.monitor == pane.monitor);
+            if dc.is_invalid()
+                || !frame.present(dc, ps.rcPaint)
+                || bar.is_some_and(|p| !toolbar::paint(dc, p, *frame.font, overlay.pressed.get()))
+            {
                 overlay.error.set(Some(Notice::CaptureFailed));
             }
             let _ = EndPaint(h, &ps);
         }
         WM_SETCURSOR => {
-            let hit = cursor().map_or(Hit::Outside, |p| overlay.region.borrow().hit(p));
-            if let Ok(c) = LoadCursorW(None, shape(hit)) {
+            let icon = cursor().map_or(IDC_CROSS, |p| match overlay.button(p) {
+                Some(button) if button.enabled() => IDC_HAND,
+                Some(_) => IDC_ARROW,
+                None => shape(overlay.region.borrow().hit(p)),
+            });
+            if let Ok(c) = LoadCursorW(None, icon) {
                 SetCursor(Some(c));
             }
             return LRESULT(1);
         }
         // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setcapture
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if overlay.button(at()).is_some() => {
+            SetCapture(h);
+            if GetCapture() == h {
+                overlay.pressed.set(overlay.button(at()));
+                overlay.repaint_bar(overlay.toolbar.get());
+            }
+        }
         WM_LBUTTONDOWN => {
             SetCapture(h);
             if GetCapture() == h {
                 overlay.input(Input::Down(at()));
             }
         }
-        WM_MOUSEMOVE if w.0 & MK_LBUTTON != 0 && GetCapture() == h => {
+        WM_MOUSEMOVE
+            if w.0 & MK_LBUTTON != 0 && GetCapture() == h && overlay.pressed.get().is_none() =>
+        {
             overlay.input(Input::Move(at()))
+        }
+        WM_LBUTTONUP if overlay.pressed.get().is_some() => {
+            let pressed = overlay.pressed.take();
+            if GetCapture() == h {
+                let _ = ReleaseCapture();
+                if pressed == overlay.button(at()) {
+                    match pressed {
+                        Some(Button::Output(action)) => overlay.select(action),
+                        Some(Button::Cancel) => overlay.input(Input::Cancel),
+                        None => (),
+                    }
+                }
+            }
+            overlay.repaint_bar(overlay.toolbar.get());
         }
         WM_LBUTTONUP => overlay.input(Input::Up(at())),
         WM_LBUTTONDBLCLK => overlay.input(Input::DoubleClick(at())),
-        WM_CANCELMODE | WM_CAPTURECHANGED => overlay.input(Input::CaptureLost),
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            if overlay.pressed.take().is_some() {
+                overlay.repaint_bar(overlay.toolbar.get());
+            }
+            overlay.input(Input::CaptureLost)
+        }
         WM_KEYDOWN => overlay.key(
             VIRTUAL_KEY(w.0 as u16),
             GetKeyState(VK_CONTROL.0 as i32) < 0,
@@ -431,7 +549,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_WTSSESSION_CHANGE if w.0 as u32 == WTS_SESSION_LOCK => overlay.close.set(true),
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => overlay.check_layout.set(true),
         #[cfg(feature = "shot-test-actions")]
-        probe::QUERY | probe::KEY | probe::CHANGE => return probe::handle(&overlay, m, w, l),
+        probe::QUERY | probe::KEY | probe::CHANGE | probe::FAIL_OUTPUT => {
+            return probe::handle(&overlay, m, w, l)
+        }
         _ => return crate::session_message(h, m, w, l),
     }
     LRESULT(0)

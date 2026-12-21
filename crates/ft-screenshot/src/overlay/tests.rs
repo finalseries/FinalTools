@@ -147,3 +147,124 @@ fn rejects_incomplete_frame_before_upload() {
         Err(Notice::CaptureFailed)
     ));
 }
+
+#[test]
+fn toolbar_follows_physical_edges_and_separates_the_label() {
+    let a = monitor(-640, -40, 96);
+    for dpi in [96, 144, 192] {
+        let b = monitor(0, 0, dpi);
+        let layout = Layout::new(vec![a, b]).unwrap();
+        for (selection, expected) in [
+            (
+                DesktopRect {
+                    left: -300,
+                    top: 30,
+                    right: 540,
+                    bottom: 190,
+                },
+                b,
+            ),
+            (
+                DesktopRect {
+                    left: 130,
+                    top: 280,
+                    right: 370,
+                    bottom: 480,
+                },
+                b,
+            ),
+            (
+                DesktopRect {
+                    left: -345,
+                    top: 360,
+                    right: -340,
+                    bottom: 414,
+                },
+                a,
+            ),
+            (b.rect, b),
+        ] {
+            let p = toolbar::place(&layout, selection).unwrap();
+            assert_eq!(p.monitor, expected);
+            assert_eq!(p.rect.intersection(expected.rect), Some(p.rect));
+            assert_eq!(p.rect.width(), frame::px(expected.dpi, 248));
+            assert!(p
+                .rect
+                .intersection(frame::dimensions(&layout, selection).unwrap().rect)
+                .is_none());
+            if selection == b.rect {
+                assert_eq!(p.rect.intersection(selection), Some(p.rect));
+            } else {
+                assert_eq!(p.rect.intersection(selection), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn toolbar_hit_boundaries_and_output_availability() {
+    let m = monitor(-640, 0, 144);
+    let p = toolbar::place(&Layout::new(vec![m]).unwrap(), m.rect).unwrap();
+    let r = p.rect;
+    let at = |x| toolbar::hit(p, Point { x, y: r.top });
+    assert_eq!(at(r.left - 1), None);
+    assert_eq!(at(r.right), None);
+    for (i, button) in [
+        Button::Output(Selection::Copy),
+        Button::Output(Selection::Save),
+        Button::Output(Selection::Pin),
+        Button::Cancel,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(at(r.left + (i as i32) * r.width() / 4), Some(button));
+        assert_eq!(
+            at(r.left + (i as i32 + 1) * r.width() / 4 - 1),
+            Some(button)
+        );
+        assert_eq!(
+            button.enabled(),
+            button == Button::Cancel || cfg!(feature = "shot-test-actions")
+        );
+    }
+    assert_eq!(
+        toolbar::hit(
+            p,
+            Point {
+                x: r.left,
+                y: r.bottom
+            }
+        ),
+        None
+    );
+}
+
+#[cfg(feature = "shot-test-actions")]
+#[test]
+fn result_validation_checks_alpha_and_global_coordinates() {
+    let layout = Layout::new(vec![monitor(-640, -40, 96), monitor(0, 100, 192)]).unwrap();
+    let origin = &layout;
+    let rect = DesktopRect {
+        left: -385,
+        top: -39,
+        right: -383,
+        bottom: -38,
+    };
+    assert_eq!(
+        probe::count_errors(origin, rect, &[0, 1, 255, 255, 1, 1, 0, 255]),
+        0
+    );
+    assert_eq!(
+        probe::count_errors(origin, rect, &[0, 1, 255, 0, 0, 1, 0, 255]),
+        2
+    );
+    let gap = DesktopRect {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 1,
+    };
+    assert_eq!(probe::count_errors(origin, gap, &[0, 0, 0, 255]), 0);
+    assert_eq!(probe::count_errors(origin, gap, &[2, 40, 128, 255]), 1);
+}

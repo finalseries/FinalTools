@@ -251,6 +251,8 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("region") => region::measure(false),
         Some("region-release") => region::measure(true),
+        Some("outputs") => region::verify(false),
+        Some("outputs-release") => region::verify(true),
         Some("measure") => measure(),
         Some("lifecycle") => lifecycle(),
         Some("idle") => {

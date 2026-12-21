@@ -46,9 +46,31 @@ pub struct Screen {
     fail_allocation: bool,
     unexported_marks: bool,
     pins: Vec<(HWND, bool)>,
+    capture_hidden: Vec<HWND>,
 }
 
 impl Screen {
+    pub fn hide_for_capture(&mut self) {
+        for &(h, hidden) in &self.pins {
+            if !hidden && unsafe { IsWindowVisible(h) }.as_bool() {
+                self.capture_hidden.push(h);
+                unsafe {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    pub fn restore_after_capture(&mut self) {
+        for h in self.capture_hidden.drain(..) {
+            if self.pins.contains(&(h, false)) {
+                unsafe {
+                    let _ = ShowWindow(h, SW_SHOWNA);
+                }
+            }
+        }
+    }
+
     pub fn state(&self) -> State {
         State {
             overlay: self.overlay.is_some(),
