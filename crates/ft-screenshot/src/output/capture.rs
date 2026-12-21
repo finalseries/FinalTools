@@ -11,10 +11,7 @@ use ft_shot_core::{
     settings::{SaveMode, Selection},
     wire::SaveOptions,
 };
-use std::{
-    io,
-    sync::{mpsc::TryRecvError, Arc},
-};
+use std::{io, sync::mpsc::TryRecvError};
 
 #[cfg(test)]
 mod tests;
@@ -23,12 +20,15 @@ mod tests;
 /// own notices. Dropping the job must cancel any uncommitted publication.
 pub trait SaveJob: Sized {
     type Owner;
+    // A freshly cropped Vec can move straight to the worker. No second,
+    // infallible desktop-sized allocation to promote it to a shared slice.
+    type Pixels: AsRef<[u8]>;
     fn launch(
         owner: &Self::Owner,
         options: SaveOptions,
         action: Action,
         rect: DesktopRect,
-        bgra: Arc<[u8]>,
+        bgra: Self::Pixels,
     ) -> io::Result<Self>;
     fn poll(&self) -> Result<Result<(), Error>, TryRecvError>;
 }
@@ -100,7 +100,7 @@ impl<J: SaveJob> Capture<J> {
         &mut self,
         effect: Effect,
         region: &Region,
-        render: impl FnOnce(DesktopRect) -> Option<Arc<[u8]>>,
+        render: impl FnOnce(DesktopRect) -> Option<J::Pixels>,
     ) -> Update {
         if matches!(self.state, State::Closed) {
             return Update::Ignored;
@@ -124,7 +124,7 @@ impl<J: SaveJob> Capture<J> {
     pub fn save_as(
         &mut self,
         region: &Region,
-        render: impl FnOnce(DesktopRect) -> Option<Arc<[u8]>>,
+        render: impl FnOnce(DesktopRect) -> Option<J::Pixels>,
     ) -> Update {
         if !self.save_as || !matches!(self.state, State::Ready) {
             return Update::Ignored;
@@ -136,7 +136,7 @@ impl<J: SaveJob> Capture<J> {
         &mut self,
         region: &Region,
         operation: Operation,
-        render: impl FnOnce(DesktopRect) -> Option<Arc<[u8]>>,
+        render: impl FnOnce(DesktopRect) -> Option<J::Pixels>,
     ) -> Update {
         let Some(rect) = region.rect() else {
             return Update::Ignored;
@@ -156,7 +156,7 @@ impl<J: SaveJob> Capture<J> {
         if (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
-            != Some(bgra.len())
+            != Some(bgra.as_ref().len())
         {
             return failed(self, Notice::CaptureFailed);
         }
@@ -177,7 +177,7 @@ impl<J: SaveJob> Capture<J> {
             match copy::prepare(&Image {
                 width,
                 height,
-                bgra: &bgra,
+                bgra: bgra.as_ref(),
             }) {
                 Ok(pending) => State::Copying(pending),
                 Err(notice) => return self.recover(Some(notice)),
