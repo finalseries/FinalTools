@@ -51,7 +51,10 @@ impl Options {
 }
 
 enum Command {
-    Launcher { ticket: u64, run: Option<ToHelper> },
+    Launcher {
+        ticket: u64,
+        run: Option<ToHelper>,
+    },
     Run(ToHelper),
     Control(Event),
     #[cfg(feature = "shot-test-actions")]
@@ -134,7 +137,14 @@ impl Input {
         // available cannot be consumed by any other thread before read.
         // https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-peeknamedpipe
         unsafe {
-            PeekNamedPipe(HANDLE(pipe.as_raw_handle()), None, 0, None, Some(&mut available), None)?;
+            PeekNamedPipe(
+                HANDLE(pipe.as_raw_handle()),
+                None,
+                0,
+                None,
+                Some(&mut available),
+                None,
+            )?;
         }
         if available == 0 {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -193,11 +203,17 @@ impl<C: Child> Supervisor<C> {
         }
         match command {
             Some(Command::Launcher { ticket, run }) => {
-                let event = if run.is_some() { Event::Invoke } else { Event::EndPlugin };
+                let event = if run.is_some() {
+                    Event::Invoke
+                } else {
+                    Event::EndPlugin
+                };
                 let accepted = self.handle(now, event, run);
                 (self.reply)(Reply::Dispatched(ticket, accepted));
             }
-            Some(Command::Run(run)) => { self.handle(now, Event::Invoke, Some(run)); }
+            Some(Command::Run(run)) => {
+                self.handle(now, Event::Invoke, Some(run));
+            }
             Some(Command::Control(event)) => {
                 // One snapshot for a manual close, disable or shutdown query.
                 // Never enumerate on a timer or in the UI's window procedure.
@@ -245,7 +261,10 @@ impl<C: Child> Supervisor<C> {
     fn handle(&mut self, now: u64, event: Event, mut run: Option<ToHelper>) -> bool {
         let mut accepted = false;
         let exited = matches!(event, Event::Exited);
-        if matches!(event, Event::Exited | Event::Message(Ok(FromHelper::State(_)))) {
+        if matches!(
+            event,
+            Event::Exited | Event::Message(Ok(FromHelper::State(_)))
+        ) {
             self.awaiting_state.clear();
         }
         let effects = self.monitor.handle(now, event);
@@ -280,7 +299,9 @@ impl<C: Child> Supervisor<C> {
                         }
                     }
                 }
-                Effect::Send(msg) => { self.send(msg); }
+                Effect::Send(msg) => {
+                    self.send(msg);
+                }
                 Effect::SaveContext { id, previous } => {
                     let options = self.save_options.lock().unwrap().clone();
                     self.send(ToHelper::SaveContext {
@@ -318,7 +339,11 @@ impl<C: Child> Supervisor<C> {
                     Error::InvalidMessage => "shot.invalid_message",
                 }),
                 Effect::Notify(notice) => (self.reply)(Reply::Notice(notice)),
-                Effect::Confirm { source, hung, default } => {
+                Effect::Confirm {
+                    source,
+                    hung,
+                    default,
+                } => {
                     debug_assert_eq!(default, Choice::Cancel);
                     (self.reply)(Reply::Confirm(source, hung));
                 }
@@ -336,7 +361,10 @@ impl<C: Child> Supervisor<C> {
         if let Some(child) = &mut self.child {
             match msg.encode() {
                 Ok(bytes) => {
-                    if child.send(bytes, matches!(msg, ToHelper::Run { .. })).is_err() {
+                    if child
+                        .send(bytes, matches!(msg, ToHelper::Run { .. }))
+                        .is_err()
+                    {
                         (self.log)("shot.write_failed");
                     } else {
                         if let Some(action) = action {
@@ -393,7 +421,9 @@ impl Process {
         // WaitForSingleObject polls through EXIT_WAIT and retains the slot
         // even after a timeout, until the process is actually signalled.
         // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess
-        if unsafe { TerminateProcess(HANDLE(self.handle.as_raw_handle()), 1) }.is_err() && !self.exited() {
+        if unsafe { TerminateProcess(HANDLE(self.handle.as_raw_handle()), 1) }.is_err()
+            && !self.exited()
+        {
             super::log("shot.terminate_failed");
         }
     }
@@ -406,7 +436,9 @@ impl Process {
         // SAFETY: check ownership even for an overlay ID from the pipe. No
         // window messages, control inspection, text reads or modifications.
         unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0 && pid == self.id && IsHungAppWindow(hwnd).as_bool()
+            GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0
+                && pid == self.id
+                && IsHungAppWindow(hwnd).as_bool()
         }
     }
 
@@ -444,7 +476,10 @@ fn pipe() -> io::Result<(File, File)> {
     // https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createpipe
     unsafe {
         CreatePipe(&mut read, &mut write, None, 0)?;
-        Ok((File::from_raw_handle(read.0), File::from_raw_handle(write.0)))
+        Ok((
+            File::from_raw_handle(read.0),
+            File::from_raw_handle(write.0),
+        ))
     }
 }
 
@@ -457,13 +492,15 @@ impl Writer {
     fn start(mut pipe: File) -> io::Result<Self> {
         use std::io::Write;
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-        std::thread::Builder::new().name("shot-writer".into()).spawn(move || {
-            for bytes in rx {
-                if pipe.write_all(&bytes).is_err() {
-                    break;
+        std::thread::Builder::new()
+            .name("shot-writer".into())
+            .spawn(move || {
+                for bytes in rx {
+                    if pipe.write_all(&bytes).is_err() {
+                        break;
+                    }
                 }
-            }
-        })?;
+            })?;
         Ok(Self(tx))
     }
 
@@ -488,8 +525,9 @@ fn with_startup<T>(
     use windows::Win32::{
         Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT},
         System::Threading::{
-            DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
-            LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+            UpdateProcThreadAttribute, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
             STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
         },
     };
@@ -501,7 +539,10 @@ fn with_startup<T>(
             unsafe { DeleteProcThreadAttributeList(self.0) }
         }
     }
-    let handles = [HANDLE(input.as_raw_handle()), HANDLE(output.as_raw_handle())];
+    let handles = [
+        HANDLE(input.as_raw_handle()),
+        HANDLE(output.as_raw_handle()),
+    ];
     let jobs = job.map(|h| [HANDLE(h.as_raw_handle())]);
     let count = 1 + u32::from(jobs.is_some());
     let mut size = 0;
@@ -592,7 +633,9 @@ impl Child for Helper {
     fn launch(options: &Options) -> io::Result<Self> {
         use windows::{
             core::{HSTRING, PWSTR},
-            Win32::System::Threading::{CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION},
+            Win32::System::Threading::{
+                CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+            },
         };
         let (path, mut line) = options.target(&std::env::current_exe()?);
         let (input, writer) = pipe()?;
@@ -642,7 +685,9 @@ impl Child for Helper {
             // SAFETY: only the child we created, whose handle is still held.
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-allowsetforegroundwindow
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(self.process.id);
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    self.process.id,
+                );
             }
         }
         self.outgoing.enqueue(frame)
@@ -769,8 +814,16 @@ fn submit(command: Command) -> bool {
     })
 }
 
-pub(super) fn invoke(action: ft_shot_core::wire::Action, trigger_window: u64, settings: ft_shot_core::settings::Settings) {
-    submit(Command::Run(ToHelper::Run { action, trigger_window, settings: Box::new(settings) }));
+pub(super) fn invoke(
+    action: ft_shot_core::wire::Action,
+    trigger_window: u64,
+    settings: ft_shot_core::settings::Settings,
+) {
+    submit(Command::Run(ToHelper::Run {
+        action,
+        trigger_window,
+        settings: Box::new(settings),
+    }));
 }
 
 pub(super) fn request_close() -> bool {
@@ -792,7 +845,14 @@ pub(super) fn on_reply() {
             Reply::Status(status) => launcher::changed(status),
             Reply::Dispatched(ticket, accepted) => {
                 use ft_launcher_core::session::ActionOutcome;
-                super::action_finished(ticket, if accepted { ActionOutcome::Done } else { ActionOutcome::Cancelled });
+                super::action_finished(
+                    ticket,
+                    if accepted {
+                        ActionOutcome::Done
+                    } else {
+                        ActionOutcome::Cancelled
+                    },
+                );
             }
             #[cfg(feature = "shot-test-actions")]
             Reply::Snapshot(pid, state) => {
@@ -807,7 +867,8 @@ pub(super) fn on_reply() {
             }
             Reply::Confirm(source, hung) => {
                 let owner = crate::centre::open_window().unwrap_or_else(|| super::handles().hwnd);
-                let (dpi, font) = super::with(|a| (a.font_dpi, a.font)).unwrap_or((96, Default::default()));
+                let (dpi, font) =
+                    super::with(|a| (a.font_dpi, a.font)).unwrap_or((96, Default::default()));
                 let (title, ok) = match source {
                     EventSource::Disable => ("停用截图与贴图", "停用"),
                     EventSource::HostExit => ("退出 FinalTools", "退出"),
@@ -1003,7 +1064,10 @@ mod tests {
         }
 
         fn send(&mut self, frame: Vec<u8>, run: bool) -> io::Result<()> {
-            assert_eq!(run, matches!(ToHelper::decode(&frame), Ok(ToHelper::Run { .. })));
+            assert_eq!(
+                run,
+                matches!(ToHelper::decode(&frame), Ok(ToHelper::Run { .. }))
+            );
             self.output.write_all(&frame)
         }
 
@@ -1068,6 +1132,28 @@ mod tests {
     }
 
     #[test]
+    fn annotation_preferences_precede_the_first_run_after_idle_exit() {
+        use ft_shot_core::annotate::{AnnotatePrefs, Color, Thickness};
+        let (mut s, replies) = host();
+        s.ready(0);
+        let prefs = AnnotatePrefs {
+            color: Color::BLUE,
+            thickness: Thickness::Thick,
+        };
+        s.peer().say(FromHelper::AnnotatePrefs(prefs));
+        s.peer().say(FromHelper::IdleExit {});
+        s.finish(30_000);
+        s.step(30_001, Some(Command::Run(run(2))));
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.peer().say(FromHelper::Ready {});
+        s.step(30_002, None);
+        assert_eq!(s.peer().recv(), ToHelper::AnnotatePrefs(prefs));
+        assert_eq!(s.peer().recv(), run(2));
+        assert!(replies.try_recv().is_err());
+        host().0.ready(0);
+    }
+
+    #[test]
     fn save_context_uses_current_preferences_and_only_notifies_the_leaf() {
         let (mut s, replies) = host();
         s.ready(0);
@@ -1127,7 +1213,9 @@ mod tests {
         );
         #[cfg(feature = "shot-test-actions")]
         {
-            let options = Options { crash_on_start: true };
+            let options = Options {
+                crash_on_start: true,
+            };
             assert_eq!(
                 String::from_utf16(&options.target(host).1).unwrap(),
                 format!("\"{}\" --crash-on-start\0", helper.display())
@@ -1145,7 +1233,10 @@ mod tests {
             assert_eq!(s.peer().scans, 0);
             s.step(POLL + 1, Some(Command::Control(Event::Request(source))));
             assert_eq!(replies.try_recv(), Ok(Reply::Confirm(source, true)));
-            s.step(POLL + 2, Some(Command::Control(Event::Answer(Choice::Cancel))));
+            s.step(
+                POLL + 2,
+                Some(Command::Control(Event::Answer(Choice::Cancel))),
+            );
             assert_eq!(s.peer().scans, 1);
             assert!(!s.peer().killed);
             s.peer().hung = None;
@@ -1166,7 +1257,9 @@ mod tests {
     fn blocked_writer_does_not_hold_the_monitor() {
         let (_reader, writer) = pipe().unwrap();
         let writer = Writer::start(writer).unwrap();
-        let error = (0..32).find_map(|_| writer.enqueue(vec![0; 65536]).err()).unwrap();
+        let error = (0..32)
+            .find_map(|_| writer.enqueue(vec![0; 65536]).err())
+            .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
 
@@ -1179,7 +1272,10 @@ mod tests {
             overlay_window: Some(7),
             ..State::default()
         }));
-        s.step(1, Some(Command::Control(Event::Request(EventSource::HostExit))));
+        s.step(
+            1,
+            Some(Command::Control(Event::Request(EventSource::HostExit))),
+        );
         assert_eq!(
             s.peer().recv(),
             ToHelper::Quit {
@@ -1199,8 +1295,8 @@ mod tests {
         use windows::Win32::{
             Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT},
             System::JobObjects::{
-                JobObjectExtendedLimitInformation, QueryInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JobObjectExtendedLimitInformation, QueryInformationJobObject,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
         };
         let job = job().unwrap();
@@ -1238,8 +1334,14 @@ mod tests {
         };
         let (input, writer) = pipe().unwrap();
         let (reader, output) = pipe().unwrap();
-        let expected = [HANDLE(input.as_raw_handle()), HANDLE(output.as_raw_handle())];
-        let parent = [HANDLE(reader.as_raw_handle()), HANDLE(writer.as_raw_handle())];
+        let expected = [
+            HANDLE(input.as_raw_handle()),
+            HANDLE(output.as_raw_handle()),
+        ];
+        let parent = [
+            HANDLE(reader.as_raw_handle()),
+            HANDLE(writer.as_raw_handle()),
+        ];
         with_startup(input, output, None, |startup| {
             let info = &startup.StartupInfo;
             assert_eq!(info.cb as usize, size_of::<STARTUPINFOEXW>());
@@ -1261,12 +1363,26 @@ mod tests {
     #[test]
     fn launcher_end_reports_absence_or_kills_and_paused_run_does_not_start() {
         let (mut s, replies) = host();
-        let end = || Some(Command::Launcher { ticket: 2, run: None });
+        let end = || {
+            Some(Command::Launcher {
+                ticket: 2,
+                run: None,
+            })
+        };
         s.step(0, end());
-        assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::NotRunning)));
+        assert_eq!(
+            replies.try_recv(),
+            Ok(Reply::Notice(HostNotice::NotRunning))
+        );
         assert_eq!(HostNotice::NotRunning.text(), "截图插件未在运行");
         assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(2, false)));
-        s.step(1, Some(Command::Launcher { ticket: 1, run: Some(run(37)) }));
+        s.step(
+            1,
+            Some(Command::Launcher {
+                ticket: 1,
+                run: Some(run(37)),
+            }),
+        );
         assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
         s.peer().say(FromHelper::Ready {});
         s.step(2, None);
@@ -1284,7 +1400,13 @@ mod tests {
             assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Crashed)));
         }
         assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Paused)));
-        s.step(8, Some(Command::Launcher { ticket: 3, run: Some(run(42)) }));
+        s.step(
+            8,
+            Some(Command::Launcher {
+                ticket: 3,
+                run: Some(run(42)),
+            }),
+        );
         assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Paused)));
         assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(3, false)));
         assert!(s.child.is_none());
@@ -1379,7 +1501,10 @@ mod tests {
         s.step(3, None);
         assert!(s.peer().killed);
         s.finish(4);
-        assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::ProtocolError)));
+        assert_eq!(
+            replies.try_recv(),
+            Ok(Reply::Notice(HostNotice::ProtocolError))
+        );
         assert_eq!(s.monitor.crashes(), 0);
     }
 
@@ -1398,10 +1523,17 @@ mod tests {
             s.step(POLL, None);
             assert_eq!(s.peer().recv(), ToHelper::Ping {});
             assert!(!s.peer().killed);
-            s.step(POLL + 1, manual.then_some(Command::Control(Event::EndPlugin)));
+            s.step(
+                POLL + 1,
+                manual.then_some(Command::Control(Event::EndPlugin)),
+            );
             assert!(s.peer().killed);
             s.finish(POLL + 2);
-            let expected = if manual { HostNotice::Ended } else { HostNotice::Hung };
+            let expected = if manual {
+                HostNotice::Ended
+            } else {
+                HostNotice::Hung
+            };
             assert_eq!(replies.try_recv(), Ok(Reply::Notice(expected)));
         }
     }

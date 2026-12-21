@@ -1,7 +1,9 @@
 //! One UI-thread selection, one borderless window per physical monitor.
 //! WndProc never destroys the windows. The outer message loop owns the
 //! last strong reference and consumes cancellation after dispatch.
+mod canvas;
 mod frame;
+mod interaction;
 mod output;
 mod toolbar;
 use ft_screenshot::output::capture::Capture;
@@ -14,11 +16,15 @@ mod probe;
 mod tests;
 
 use crate::{
+    annotate_win::{
+        color_picker::ColorPickerJob, discard_confirm::DiscardConfirm, text_edit::TextEdit,
+    },
     capture::{self, Frozen},
     pin_window::{enumerate_displays, PinBoard},
 };
 use frame::Frame;
 use ft_shot_core::{
+    annotate::{AnnotatePrefs, AnnotateSession, LocalPoint},
     notice::Notice,
     region::{
         DesktopRect, Direction, Effect, Hit, Input, Layout, Marks, Monitor, Point, Purpose, Region,
@@ -69,11 +75,39 @@ struct Pane {
     frame: RefCell<Frame>,
 }
 
-pub(crate) struct Overlay {
+// Allows the same event and output paths to run over synthetic pixels in tests.
+pub(crate) trait Background {
+    fn copy_rect(&self, rect: DesktopRect) -> Result<capture::Shot, Notice>;
+    fn screens(&self) -> impl Iterator<Item = (DesktopRect, &[u8])>;
+}
+
+impl Background for Frozen {
+    fn copy_rect(&self, rect: DesktopRect) -> Result<capture::Shot, Notice> {
+        self.copy_rect(rect)
+    }
+    fn screens(&self) -> impl Iterator<Item = (DesktopRect, &[u8])> {
+        self.screens()
+    }
+}
+
+pub(crate) struct Overlay<F = Frozen> {
     panes: Vec<Pane>,
-    frozen: Frozen,
+    frozen: F,
     region: RefCell<Region>,
+    purpose: Purpose,
+    annotate: RefCell<AnnotateSession>,
+    canvas: RefCell<canvas::Canvas>,
+    editor: RefCell<Option<TextEdit>>,
+    finish_edit: Cell<bool>,
+    picker: RefCell<Option<ColorPickerJob>>,
+    confirm: RefCell<Option<DiscardConfirm>>,
+    confirm_requested: Cell<bool>,
+    display_changed: Cell<bool>,
+    render_error: Cell<Option<Notice>>,
+    view_stale: Cell<bool>,
     toolbar: Cell<Option<toolbar::Bar>>,
+    bar_origin: Cell<Option<Point>>,
+    bar_drag: Cell<Option<Point>>,
     pressed: Cell<Option<Button>>,
     pending: Cell<Option<Button>>,
     topmost: bool,
@@ -127,14 +161,18 @@ fn register() -> Result<(), Notice> {
     Ok(())
 }
 
-fn changed() -> Notice {
+fn changed(marks: Marks) -> Notice {
     Notice::DisplayChanged {
-        discarded_marks: false,
+        discarded_marks: marks.unexported,
     }
 }
 
 impl Overlay {
-    pub fn open(trigger: u64, settings: &Settings) -> Result<Option<Rc<Self>>, Notice> {
+    pub fn open(
+        trigger: u64,
+        settings: &Settings,
+        prefs: AnnotatePrefs,
+    ) -> Result<Option<Rc<Self>>, Notice> {
         if !capture::input_desktop() {
             return Ok(None);
         }
@@ -149,7 +187,7 @@ impl Overlay {
             .map(|(r, _)| r)
             .eq(layout.monitors().iter().map(|m| m.rect))
         {
-            return Err(changed());
+            return Err(changed(Marks::default()));
         }
         register()?;
         let trigger = HWND(trigger as *mut _);
@@ -196,33 +234,20 @@ impl Overlay {
         // https://learn.microsoft.com/windows/win32/api/wtsapi32/nf-wtsapi32-wtsregistersessionnotification
         unsafe { WTSRegisterSessionNotification(primary, NOTIFY_FOR_THIS_SESSION) }
             .map_err(|_| Notice::CaptureFailed)?;
-        let overlay = Rc::new(Self {
-            primary,
-            trigger,
-            panes,
-            frozen,
-            region: RefCell::new(Region::new(layout, Purpose::Capture(settings.selection))),
-            controller: RefCell::new(Capture::new(primary, SaveOptions::from(settings), None)),
-            recovery: Cell::new(false),
-            toolbar: Cell::new(None),
-            pressed: Cell::new(None),
-            pending: Cell::new(None),
-            topmost: settings.topmost,
-            #[cfg(feature = "shot-test-actions")]
-            fail_output: Cell::new(false),
-            close: Cell::new(false),
-            error: Cell::new(None),
-            check_layout: Cell::new(false),
-            #[cfg(feature = "shot-test-actions")]
-            simulate_change: Cell::new(false),
-            #[cfg(feature = "shot-test-actions")]
-            frozen_at,
-        });
+        let purpose = Purpose::Capture(settings.selection);
+        let mut overlay = Self::new(layout, purpose, frozen, primary, settings, prefs);
+        overlay.trigger = trigger;
+        overlay.panes = panes;
+        #[cfg(feature = "shot-test-actions")]
+        {
+            overlay.frozen_at = frozen_at;
+        }
+        let overlay = Rc::new(overlay);
         if !capture::input_desktop() {
             return Ok(None);
         }
         if overlay.layout_changed()? {
-            return Err(changed());
+            return Err(changed(Marks::default()));
         }
         ACTIVE.with_borrow_mut(|slot| *slot = Rc::downgrade(&overlay));
         unsafe {
@@ -245,6 +270,53 @@ impl Overlay {
         }
         Ok(Some(overlay))
     }
+}
+
+impl<F: Background> Overlay<F> {
+    fn new(
+        layout: Layout,
+        purpose: Purpose,
+        frozen: F,
+        primary: HWND,
+        settings: &Settings,
+        prefs: AnnotatePrefs,
+    ) -> Self {
+        Self {
+            primary,
+            trigger: HWND::default(),
+            panes: Vec::new(),
+            frozen,
+            region: RefCell::new(Region::new(layout, purpose)),
+            purpose,
+            annotate: RefCell::new(AnnotateSession::new(prefs)),
+            canvas: RefCell::default(),
+            editor: RefCell::default(),
+            finish_edit: Cell::default(),
+            picker: RefCell::default(),
+            confirm: RefCell::default(),
+            confirm_requested: Cell::default(),
+            display_changed: Cell::default(),
+            render_error: Cell::default(),
+            view_stale: Cell::default(),
+            controller: RefCell::new(Capture::new(primary, SaveOptions::from(settings), None)),
+            recovery: Cell::new(false),
+            toolbar: Cell::new(None),
+            bar_origin: Cell::default(),
+            bar_drag: Cell::default(),
+            pressed: Cell::new(None),
+            pending: Cell::new(None),
+            topmost: settings.topmost,
+            #[cfg(feature = "shot-test-actions")]
+            fail_output: Cell::new(false),
+            close: Cell::new(false),
+            error: Cell::new(None),
+            check_layout: Cell::new(false),
+            #[cfg(feature = "shot-test-actions")]
+            simulate_change: Cell::new(false),
+            #[cfg(feature = "shot-test-actions")]
+            frozen_at: 0,
+        }
+    }
 
     pub fn merge_state(&self, mut state: State) -> State {
         let fg = unsafe { GetForegroundWindow() };
@@ -253,6 +325,8 @@ impl Overlay {
             .iter()
             .find(|p| p.window.0 == fg)
             .map_or(self.primary, |p| p.window.0);
+        state.unexported_marks = self.annotate.borrow().marks().unexported;
+        state.dialog |= self.dialog_open();
         state.overlay = true;
         state.overlay_window = Some(active.0 as u64);
         state
@@ -280,9 +354,13 @@ impl Overlay {
         tick: bool,
         output: &mut Output,
         board: &mut PinBoard,
+        custom_colors: &mut [u32; 16],
     ) -> Result<bool, Notice> {
         if self.close.get() {
             return Ok(true);
+        }
+        if self.display_changed.get() {
+            return Err(changed(self.annotate.borrow().marks()));
         }
         if let Some(n) = self.error.take() {
             return Err(n);
@@ -293,13 +371,29 @@ impl Overlay {
                 return Ok(false);
             }
             match self.layout_changed() {
-                Ok(true) => return Err(changed()),
+                Ok(true) => return Err(changed(self.annotate.borrow().marks())),
                 // Enumeration can straddle a topology change. The next
                 // timer compares a fresh snapshot, never a partial one.
                 Err(Notice::CaptureFailed) => return Ok(false),
                 Ok(false) => (),
-                Err(n) => return Err(n),
+                Err(n) => {
+                    crate::report(crate::FromHelper::Notice(n));
+                    return Ok(false);
+                }
             }
+        }
+        if let Some(n) = self.render_error.take() {
+            crate::report(crate::FromHelper::Notice(n));
+        }
+        if let Err(n) = self.after_input(custom_colors) {
+            crate::report(crate::FromHelper::Notice(n));
+            return Ok(false);
+        }
+        if self.close.get() {
+            return Ok(true);
+        }
+        if self.confirm.borrow().is_some() || self.picker.borrow().is_some() {
+            return Ok(false);
         }
         // A failed crop keeps the selection editable for a retry.
         match self.dispatch_output(output, board) {
@@ -335,7 +429,7 @@ impl Overlay {
     }
 
     fn busy(&self) -> bool {
-        self.pending.get().is_some() || self.controller.borrow().busy()
+        self.pending.get().is_some() || self.controller.borrow().busy() || self.dialog_open()
     }
 
     fn select(&self, action: Selection) {
@@ -349,6 +443,9 @@ impl Overlay {
 
     fn queue(&self, request: Button) {
         if !self.busy() && self.region.borrow().rect().is_some() && !self.close.get() {
+            if matches!(request, Button::Output(_) | Button::SaveAs) && self.refresh_stale_view() {
+                return;
+            }
             // The outer pump owns allocation and publication, including for
             // synchronous messages dispatched inside GetMessage.
             self.pending.set(Some(request));
@@ -359,40 +456,110 @@ impl Overlay {
     }
 
     fn input(&self, input: Input) {
-        if self.close.get() || (self.busy() && !matches!(input, Input::Cancel | Input::Escape)) {
+        if self.bar_input(input) {
+            return;
+        }
+        if self.close.get()
+            || self.dialog_open()
+            || (self.busy() && !matches!(input, Input::Cancel | Input::Escape | Input::CaptureLost))
+        {
+            return;
+        }
+        if self.tool_input(input) {
             return;
         }
         let (old, new, effect, dragging) = {
             let mut region = self.region.borrow_mut();
             let old = region.rect();
-            let effect = region.input(input, Marks::default());
+            let effect = region.input(input, self.annotate.borrow().marks());
             (old, region.rect(), effect, region.dragging())
         };
+        if old != new {
+            self.bar_origin.take();
+            self.annotate.borrow_mut().on_selection_changed();
+            self.canvas.replace(canvas::Canvas::default());
+        }
+        if effect == Effect::ConfirmDiscard {
+            self.annotate.borrow_mut().cancel_drag();
+            self.redraw(new);
+            self.confirm_requested.set(true);
+            self.pending.take();
+            self.pressed.take();
+            self.release();
+            return;
+        }
         if effect == Effect::Close {
             self.close.set(true);
             return;
         }
         if !dragging {
-            unsafe {
-                let captured = GetCapture();
-                if self.panes.iter().any(|p| p.window.0 == captured) {
-                    let _ = ReleaseCapture();
-                }
-            }
+            self.release();
         }
         if let Effect::Selected(action) = effect {
             self.select(action);
         } else if self.toolbar.get().is_some() && old != new {
             self.select_bar_for(new);
         }
-        if old == new {
-            return;
+        if old != new {
+            self.redraw(old);
         }
+    }
+
+    fn release(&self) {
+        unsafe {
+            let captured = GetCapture();
+            if self.panes.iter().any(|p| p.window.0 == captured) {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    // Consume the request even on recovery. The user must see the new
+    // pixels before confirming an export, especially after undoing a mask.
+    fn refresh_stale_view(&self) -> bool {
+        if !self.view_stale.get() {
+            return false;
+        }
+        let rect = self.region.borrow().rect();
+        if self.toolbar.get().is_none() {
+            self.select_bar_for(rect);
+        }
+        self.redraw(rect);
+        true
+    }
+
+    fn redraw(&self, old: Option<DesktopRect>) {
+        // A partial update may have left an older selection on another pane.
+        let retry = self.view_stale.replace(true);
+        let old = if retry {
+            Some(self.region.borrow().layout().bounds())
+        } else {
+            old
+        };
+        self.repaint_bar(self.toolbar.get());
+        let new = self.region.borrow().rect();
+        let mut canvas = self.canvas.borrow_mut();
+        let session = self.annotate.borrow();
+        let image = if let Some(rect) = new {
+            match canvas.render(rect, &session, |r| self.frozen.copy_rect(r)) {
+                Ok(image) => image,
+                Err(n) => {
+                    self.render_error.set(Some(n));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         for (pane, (_, src)) in self.panes.iter().zip(self.frozen.screens()) {
-            let update =
-                pane.frame
-                    .borrow_mut()
-                    .update(src, self.region.borrow().layout(), old, new);
+            let update = pane.frame.borrow_mut().render(
+                src,
+                self.region.borrow().layout(),
+                old,
+                new,
+                image,
+                session.marks().locked,
+            );
             match update {
                 Ok(Some(rect)) => unsafe {
                     if !InvalidateRect(Some(pane.window.0), Some(&rect), false).as_bool() {
@@ -402,21 +569,125 @@ impl Overlay {
                 },
                 Ok(None) => (),
                 Err(n) => {
-                    self.error.set(Some(n));
+                    self.render_error.set(Some(n));
                     return;
                 }
             }
         }
+        if retry {
+            drop(session);
+            drop(canvas);
+            for pane in &self.panes {
+                if !unsafe { UpdateWindow(pane.window.0) }.as_bool() {
+                    self.error.set(Some(Notice::CaptureFailed));
+                    return;
+                }
+            }
+        }
+        if let Some(error) = self.error.take() {
+            self.error.set(Some(error));
+            return;
+        }
+        self.view_stale.set(false);
     }
 
     fn select_bar_for(&self, rect: Option<DesktopRect>) {
-        let bar = rect
-            .and_then(|r| toolbar::place(self.region.borrow().layout(), r, self.recovery.get()));
-        self.set_bar(bar);
+        let bar = rect.and_then(|r| {
+            toolbar::for_purpose(
+                self.region.borrow().layout(),
+                r,
+                self.recovery.get(),
+                self.purpose,
+            )
+        });
+        if let (Some(bar), Some(origin)) = (bar, self.bar_origin.get()) {
+            self.move_bar(bar, origin);
+        } else {
+            self.set_bar(bar);
+        }
+    }
+
+    fn move_bar(&self, bar: toolbar::Bar, origin: Point) {
+        let bar = bar.at(origin);
+        self.bar_origin.set(Some(Point {
+            x: bar.rect.left,
+            y: bar.rect.top,
+        }));
+        self.set_bar(Some(bar));
+    }
+
+    fn grip_at(&self, at: Point) -> Option<DesktopRect> {
+        self.toolbar.get()?.grip().filter(|r| r.contains(at))
+    }
+
+    fn bar_input(&self, input: Input) -> bool {
+        if let Some(offset) = self.bar_drag.get() {
+            match input {
+                Input::Move(at) | Input::Up(at) => {
+                    if let Some(bar) = self.toolbar.get().filter(|_| !self.busy()) {
+                        self.move_bar(
+                            bar,
+                            Point {
+                                x: at.x - offset.x,
+                                y: at.y - offset.y,
+                            },
+                        );
+                    }
+                    if matches!(input, Input::Move(_)) {
+                        return true;
+                    }
+                }
+                Input::CaptureLost | Input::Escape | Input::Cancel => (),
+                _ => return true,
+            }
+            self.bar_drag.take();
+            self.release();
+            return !matches!(input, Input::Escape | Input::Cancel);
+        }
+        if let Input::Down(at) | Input::DoubleClick(at) = input {
+            if let Some(grip) = self.grip_at(at) {
+                if !self.busy() && !self.close.get() {
+                    self.finish_edit.set(true);
+                    self.bar_drag.set(Some(grip.local(at)));
+                }
+                return true;
+            }
+        }
+        false
     }
 
     fn key(&self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) {
-        if self.pressed.get().is_some() && key != VK_ESCAPE {
+        if self.dialog_open()
+            || self.annotate.borrow().marks().text_editing
+            || ((self.pressed.get().is_some() || self.bar_drag.get().is_some()) && key != VK_ESCAPE)
+        {
+            return;
+        }
+        if self.annotate.borrow().draft().is_some() && key == VK_RETURN {
+            if !output::available(Selection::Copy) {
+                return;
+            }
+            let Some(at) = cursor() else {
+                return;
+            };
+            let stale = self.view_stale.get();
+            self.input(Input::Up(at));
+            if stale {
+                return;
+            }
+        }
+        if ctrl && matches!(key, VK_Z | VK_Y) {
+            let button = if key == VK_Y || shift {
+                Button::Redo
+            } else {
+                Button::Undo
+            };
+            if self.enabled(button) {
+                self.history(button);
+            }
+            return;
+        }
+        if self.annotate.borrow().draft().is_some() && !matches!(key, VK_ESCAPE | VK_RETURN) {
             return;
         }
         let input = match key {
@@ -442,10 +713,13 @@ impl Overlay {
     }
 }
 
-impl Drop for Overlay {
+impl<F> Drop for Overlay<F> {
     fn drop(&mut self) {
         // Revoke the worker before its owner HWND or original pixels go away.
         self.controller.get_mut().invalidate();
+        self.picker.get_mut().take();
+        self.confirm.get_mut().take();
+        self.editor.get_mut().take();
         // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setforegroundwindow
         unsafe {
             let _ = WTSUnRegisterSessionNotification(self.primary);
@@ -502,7 +776,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             if dc.is_invalid()
                 || !frame.present(dc, ps.rcPaint)
                 || bar.is_some_and(|p| {
-                    !toolbar::paint(dc, p, *frame.font, overlay.pressed.get(), overlay.busy())
+                    !toolbar::paint(dc, p, *frame.toolbar_font, overlay.pressed.get(), &overlay)
                 })
             {
                 overlay.error.set(Some(Notice::CaptureFailed));
@@ -511,8 +785,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_SETCURSOR => {
             let icon = cursor().map_or(IDC_CROSS, |p| match overlay.button(p) {
-                Some(button) if button.active(overlay.busy()) => IDC_HAND,
+                _ if overlay.grip_at(p).is_some() && !overlay.busy() => IDC_SIZEALL,
+                Some(button) if overlay.enabled(button) => IDC_HAND,
                 Some(_) => IDC_ARROW,
+                None if overlay.annotate.borrow().marks().tool_selected
+                    || overlay.annotate.borrow().marks().locked =>
+                {
+                    IDC_CROSS
+                }
                 None => shape(overlay.region.borrow().hit(p)),
             });
             if let Ok(c) = LoadCursorW(None, icon) {
@@ -521,11 +801,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             return LRESULT(1);
         }
         // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setcapture
+        WM_MOUSEACTIVATE if overlay.dialog_open() => {
+            if let Some(dialog) = overlay.confirm.borrow().as_ref() {
+                dialog.raise();
+            }
+            return LRESULT(MA_NOACTIVATEANDEAT as isize);
+        }
+        WM_MOUSEACTIVATE if overlay.annotate.borrow().marks().text_editing => {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if overlay.button(at()).is_some() => {
-            if !overlay
-                .button(at())
-                .is_some_and(|b| b.active(overlay.busy()))
-            {
+            if !overlay.button(at()).is_some_and(|b| overlay.enabled(b)) {
+                overlay.finish_edit.set(true);
                 return LRESULT(0);
             }
             SetCapture(h);
@@ -534,7 +821,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 overlay.repaint_bar(overlay.toolbar.get());
             }
         }
-        WM_LBUTTONDOWN if !overlay.busy() => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK
+            if !overlay.busy()
+                && (m == WM_LBUTTONDOWN
+                    || overlay.grip_at(at()).is_some()
+                    || overlay.annotate.borrow().marks().tool_selected) =>
+        {
             SetCapture(h);
             if GetCapture() == h {
                 overlay.input(Input::Down(at()));
@@ -546,12 +838,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             overlay.input(Input::Move(at()))
         }
         WM_LBUTTONUP if overlay.pressed.get().is_some() => {
+            overlay.finish_edit.set(true);
             let pressed = overlay.pressed.take();
             if GetCapture() == h {
                 let _ = ReleaseCapture();
                 if pressed == overlay.button(at()) {
                     match pressed {
-                        Some(Button::Cancel) => overlay.input(Input::Cancel),
+                        Some(Button::Cancel) => overlay.cancel(),
                         Some(button) if button.enabled() => overlay.queue(button),
                         _ => (),
                     }
@@ -567,14 +860,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             overlay.input(Input::CaptureLost)
         }
+        // Holding Enter through a failed redraw is still a single confirmation.
+        WM_KEYDOWN if w.0 == VK_RETURN.0 as usize && l.0 & (1 << 30) != 0 => (),
         WM_KEYDOWN => overlay.key(
             VIRTUAL_KEY(w.0 as u16),
             GetKeyState(VK_CONTROL.0 as i32) < 0,
             GetKeyState(VK_SHIFT.0 as i32) < 0,
         ),
-        WM_CLOSE => overlay.input(Input::Cancel),
+        WM_CLOSE => overlay.cancel(),
         WM_WTSSESSION_CHANGE if w.0 as u32 == WTS_SESSION_LOCK => overlay.close.set(true),
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => overlay.check_layout.set(true),
+        WM_DISPLAYCHANGE | WM_DPICHANGED => overlay.display_changed.set(true),
+        WM_SETTINGCHANGE => overlay.check_layout.set(true),
         #[cfg(feature = "shot-test-actions")]
         probe::QUERY | probe::KEY | probe::CHANGE | probe::FAIL_OUTPUT => {
             return probe::handle(&overlay, m, w, l)

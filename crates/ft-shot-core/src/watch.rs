@@ -1,6 +1,7 @@
 //! Deterministic supervision. Times are monotonic milliseconds from the caller.
 //! Each monitor belongs to one host session. Route events only from its current process.
 use crate::{
+    annotate::AnnotatePrefs,
     notice::{HostNotice, Notice},
     wire::{Error, FromHelper, QuitReason, SaveFolder, State, ToHelper, VERSION},
 };
@@ -179,6 +180,7 @@ enum Process {
 /// issued so its timestamp represents an actual request to the helper.
 #[derive(Debug)]
 pub struct Monitor {
+    annotate_prefs: Option<AnnotatePrefs>,
     previous: Option<SaveFolder>,
     process: Process,
     status: Status,
@@ -190,9 +192,14 @@ pub struct Monitor {
 impl Monitor {
     pub fn new(enabled: bool) -> Self {
         Self {
+            annotate_prefs: None,
             previous: None,
             process: Process::Absent,
-            status: if enabled { Status::Enabled } else { Status::Disabled },
+            status: if enabled {
+                Status::Enabled
+            } else {
+                Status::Disabled
+            },
             crashes: 0,
             confirmation: None,
             deferred_action: false,
@@ -212,7 +219,8 @@ impl Monitor {
 
     /// SC-REQ-119/120. An unresponsive helper cannot vouch for the last snapshot.
     pub fn needs_confirmation(&self, now: u64) -> bool {
-        self.hung(now) || matches!(&self.process, Process::Live(live) if live.state.needs_confirmation())
+        self.hung(now)
+            || matches!(&self.process, Process::Live(live) if live.state.needs_confirmation())
     }
 
     /// Tick at the next deadline, including while the helper is starting or stopping.
@@ -226,7 +234,9 @@ impl Monitor {
             }
         }
         match event {
-            Event::Started if self.status == Status::Enabled && matches!(self.process, Process::Absent) => {
+            Event::Started
+                if self.status == Status::Enabled && matches!(self.process, Process::Absent) =>
+            {
                 self.process = Process::Live(Live {
                     started: now,
                     ready: false,
@@ -241,7 +251,9 @@ impl Monitor {
             Event::Invoke => match (&self.status, &self.process) {
                 (Status::Paused, _) => out.push(Effect::Notify(HostNotice::Paused)),
                 (Status::Enabled, Process::Absent) => out.push(Effect::StartHelper),
-                (Status::Enabled, Process::Quitting { .. } | Process::Killing { .. }) if !self.deferred_action => {
+                (Status::Enabled, Process::Quitting { .. } | Process::Killing { .. })
+                    if !self.deferred_action =>
+                {
                     self.deferred_action = true;
                     out.push(Effect::DeferAction);
                 }
@@ -271,7 +283,9 @@ impl Monitor {
                     self.kill(now, Stop::Ended, &mut out);
                 }
             }
-            Event::Request(source) if self.confirmation.is_none() && self.status != Status::Exiting => {
+            Event::Request(source)
+                if self.confirmation.is_none() && self.status != Status::Exiting =>
+            {
                 if self.needs_confirmation(now) {
                     self.confirmation = Some(source);
                     out.push(Effect::Confirm {
@@ -307,12 +321,21 @@ impl Monitor {
     }
 
     fn message(&mut self, now: u64, msg: Result<FromHelper, Error>, out: &mut Vec<Effect>) {
-        let Process::Live(live) = &mut self.process else { return };
+        let Process::Live(live) = &mut self.process else {
+            return;
+        };
         match msg {
             Ok(FromHelper::Ready {}) if !live.ready => {
                 live.ready = true;
                 live.last_ping = now;
+                // The supervisor drains these effects in order before the pending Run.
+                if let Some(prefs) = self.annotate_prefs {
+                    out.push(Effect::Send(ToHelper::AnnotatePrefs(prefs)));
+                }
                 out.push(Effect::Ready);
+            }
+            Ok(FromHelper::AnnotatePrefs(prefs)) if live.ready => {
+                self.annotate_prefs = Some(prefs);
             }
             Ok(FromHelper::Mismatch {}) if !live.ready => {
                 self.process = Process::Quitting {
@@ -340,7 +363,9 @@ impl Monitor {
                     file_name,
                 })));
             }
-            Ok(FromHelper::Notice(n)) if live.ready => out.push(Effect::Notify(HostNotice::Helper(n))),
+            Ok(FromHelper::Notice(n)) if live.ready => {
+                out.push(Effect::Notify(HostNotice::Helper(n)))
+            }
             Ok(FromHelper::IdleExit {}) if live.ready && live.state.idle() => {
                 self.process = Process::Quitting {
                     since: now,
@@ -388,9 +413,9 @@ impl Monitor {
                 };
                 self.kill(now, reason, out);
             }
-            Process::Killing { since, timed_out, .. }
-                if !*timed_out && now.saturating_sub(*since) >= EXIT_WAIT =>
-            {
+            Process::Killing {
+                since, timed_out, ..
+            } if !*timed_out && now.saturating_sub(*since) >= EXIT_WAIT => {
                 *timed_out = true;
                 out.push(Effect::Notify(HostNotice::ExitTimeout));
             }

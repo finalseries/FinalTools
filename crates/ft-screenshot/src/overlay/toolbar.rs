@@ -3,17 +3,56 @@ use super::{
     frame::{local, px},
     *,
 };
-use ft_shot_core::region::Item;
+use crate::annotate_win::color_picker::color_to_colorref;
+use ft_shot_core::{
+    annotate::{Color, Thickness, Tool},
+    region::Item,
+};
 use windows::Win32::Foundation::COLORREF;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Button {
+    Tool(Tool),
+    Undo,
+    Redo,
+    Weight(Thickness),
+    Swatch(Color),
+    Current,
+    More,
     Output(Selection),
     SaveAs,
     Cancel,
 }
 
 use Button::{Cancel, Output, SaveAs};
+type Entry = (Button, &'static str);
+const TOOLS: [Entry; 11] = [
+    (Button::Tool(Tool::Rect), "矩形"),
+    (Button::Tool(Tool::Ellipse), "椭圆"),
+    (Button::Tool(Tool::Arrow), "箭头"),
+    (Button::Tool(Tool::Line), "直线"),
+    (Button::Tool(Tool::Freehand), "画笔"),
+    (Button::Tool(Tool::Text), "文字"),
+    (Button::Tool(Tool::Number), "编号"),
+    (Button::Tool(Tool::Mosaic), "马赛克"),
+    (Button::Tool(Tool::Blur), "模糊"),
+    (Button::Undo, "撤销"),
+    (Button::Redo, "重做"),
+];
+
+const STYLE: [Entry; 11] = [
+    (Button::Weight(Thickness::Thin), "细"),
+    (Button::Weight(Thickness::Medium), "中"),
+    (Button::Weight(Thickness::Thick), "粗"),
+    (Button::Swatch(Color::RED), ""),
+    (Button::Swatch(Color::YELLOW), ""),
+    (Button::Swatch(Color::GREEN), ""),
+    (Button::Swatch(Color::BLUE), ""),
+    (Button::Swatch(Color::BLACK), ""),
+    (Button::Swatch(Color::WHITE), ""),
+    (Button::Current, "当前"),
+    (Button::More, "更多颜色…"),
+];
 const BUTTONS: [(Button, &str); 4] = [
     (Output(Selection::Copy), "复制"),
     (Output(Selection::Save), "保存"),
@@ -33,14 +72,39 @@ const RECOVERY: [(Button, &str); 5] = [
 pub(super) struct Bar {
     pub rect: DesktopRect,
     pub monitor: Monitor,
-    buttons: &'static [(Button, &'static str)],
+    buttons: &'static [Entry],
+    expanded: bool,
+}
+
+impl Bar {
+    pub fn grip(self) -> Option<DesktopRect> {
+        self.expanded.then(|| DesktopRect {
+            right: self.rect.left + px(self.monitor.dpi, 16).min(self.rect.width() / 4),
+            ..self.rect
+        })
+    }
+
+    pub fn at(mut self, origin: Point) -> Self {
+        let screen = self.monitor.rect;
+        let (w, h) = (self.rect.width(), self.rect.height());
+        let left = origin.x.clamp(screen.left, screen.right - w);
+        let top = origin.y.clamp(screen.top, screen.bottom - h);
+        self.rect = DesktopRect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        self
+    }
 }
 
 impl Button {
     pub fn enabled(self) -> bool {
         match self {
-            Cancel | SaveAs => true,
+            Button::Current => false,
             Output(action) => super::output::available(action),
+            _ => true,
         }
     }
 
@@ -50,18 +114,44 @@ impl Button {
 }
 
 pub(super) fn place(layout: &Layout, selection: DesktopRect, recovery: bool) -> Option<Bar> {
-    // Allow room for the resize handles even when the strip goes inside.
-    let place = |width| {
-        layout.place(selection, Item::Toolbar, |dpi| {
-            (px(dpi, width), px(dpi, 44))
-        })
+    place_rows(layout, selection, recovery, false)
+}
+
+pub(super) fn for_purpose(
+    layout: &Layout,
+    selection: DesktopRect,
+    recovery: bool,
+    purpose: Purpose,
+) -> Option<Bar> {
+    if purpose == Purpose::Ocr {
+        return None;
+    }
+    place_rows(layout, selection, recovery, true).or_else(|| place(layout, selection, recovery))
+}
+
+fn place_rows(
+    layout: &Layout,
+    selection: DesktopRect,
+    recovery: bool,
+    expanded: bool,
+) -> Option<Bar> {
+    // Measure on the monitor chosen by Layout, including when the anchor is in a gap.
+    let screen = layout
+        .place(selection, Item::Toolbar, |_| (1, 1))?
+        .monitor
+        .rect;
+    let width = match (expanded, recovery) {
+        (true, true) => 840,
+        (true, false) => 760,
+        (false, true) => 350,
+        (false, false) => 248,
     };
-    // A narrow high-DPI monitor may only have room for the original strip.
-    let mut p = if recovery {
-        place(350).or_else(|| place(248))
-    } else {
-        place(248)
-    }?;
+    let mut p = layout.place(selection, Item::Toolbar, |dpi| {
+        (
+            px(dpi, width).min(screen.width()),
+            px(dpi, if expanded { 82 } else { 44 }),
+        )
+    })?;
     let gap = px(p.monitor.dpi, 6);
     let r = &mut p.rect;
     if r.top >= selection.bottom {
@@ -79,7 +169,7 @@ pub(super) fn place(layout: &Layout, selection: DesktopRect, recovery: bool) -> 
         let above = label.rect.top - height;
         let inside = selection.bottom.min(screen.bottom) - height - gap;
         let below = label.rect.bottom + gap;
-        r.top = [above, inside, below]
+        r.top = [above, inside, below, screen.top, screen.bottom - height]
             .into_iter()
             .find(|&y| {
                 y >= screen.top
@@ -92,41 +182,70 @@ pub(super) fn place(layout: &Layout, selection: DesktopRect, recovery: bool) -> 
     Some(Bar {
         rect: p.rect,
         monitor: p.monitor,
+        expanded,
         buttons: if recovery { &RECOVERY } else { &BUTTONS },
     })
 }
 
-fn slot(p: Bar, i: i32) -> DesktopRect {
-    let r = p.rect;
-    let edge = |n| {
-        if p.buttons.len() == 5 {
-            // Reserve the longer label its full width, even on the compact bar.
-            let extra = px(p.monitor.dpi, 70);
-            r.left
-                + if n <= 2 {
-                    (r.width() - extra) * n / 4
-                } else {
-                    extra + (r.width() - extra) * (n - 1) / 4
-                }
-        } else {
-            r.left + r.width() * n / 4
-        }
-    };
-    DesktopRect {
-        left: edge(i),
-        right: edge(i + 1),
-        ..r
+// Weighted columns keep the longer labels readable on narrower monitors.
+pub(super) fn slots(p: Bar) -> impl Iterator<Item = (Button, &'static str, DesktopRect)> {
+    let mut r = p.rect;
+    if let Some(grip) = p.grip() {
+        r.left = grip.right;
     }
+    let split = if p.expanded {
+        r.top.midpoint(r.bottom)
+    } else {
+        r.bottom
+    };
+    let tools = if p.expanded { &TOOLS[..] } else { &[] };
+    let style = if p.expanded { &STYLE[..] } else { &[] };
+    fn row(
+        r: DesktopRect,
+        entries: impl Iterator<Item = Entry> + Clone,
+        top: i32,
+        bottom: i32,
+    ) -> impl Iterator<Item = (Button, &'static str, DesktopRect)> {
+        let weight = |b| match b {
+            Button::More => 5,
+            Button::Current | SaveAs => 4,
+            Button::Tool(Tool::Mosaic) => 3,
+            _ => 2,
+        };
+        let total: i32 = entries.clone().map(|(b, _)| weight(b)).sum();
+        let mut column = 0;
+        entries.map(move |(b, label)| {
+            let edge = |i| r.left + r.width() * i / total;
+            let left = edge(column);
+            column += weight(b);
+            (
+                b,
+                label,
+                DesktopRect {
+                    left,
+                    right: edge(column),
+                    top,
+                    bottom,
+                },
+            )
+        })
+    }
+    row(r, tools.iter().chain(p.buttons).copied(), r.top, split).chain(row(
+        r,
+        style.iter().copied(),
+        split,
+        r.bottom,
+    ))
 }
 
 pub(super) fn hit(p: Bar, at: Point) -> Option<Button> {
-    p.buttons
-        .iter()
-        .enumerate()
-        .find_map(|(i, (button, _))| slot(p, i as i32).contains(at).then_some(*button))
+    if !p.rect.contains(at) {
+        return None;
+    }
+    slots(p).find_map(|(button, _, rect)| rect.contains(at).then_some(button))
 }
 
-pub(super) fn paint(dc: HDC, p: Bar, font: HFONT, down: Option<Button>, busy: bool) -> bool {
+pub(super) fn paint(dc: HDC, p: Bar, font: HFONT, down: Option<Button>, overlay: &Overlay) -> bool {
     // Paint after the frozen back buffer, clipped by BeginPaint.
     unsafe {
         let saved = SaveDC(dc);
@@ -140,30 +259,78 @@ pub(super) fn paint(dc: HDC, p: Bar, font: HFONT, down: Option<Button>, busy: bo
             SetDCBrushColor(dc, COLORREF(color)).0 != u32::MAX && FillRect(dc, r, brush) != 0
         };
         ok &= fill(&local(p.rect, screen), 0x30221b);
-        let pad = px(p.monitor.dpi, 3);
-        for (i, (button, label)) in p.buttons.iter().enumerate() {
-            let mut rect = local(slot(p, i as i32), screen);
+        if let Some(grip) = p.grip() {
+            let dot = px(p.monitor.dpi, 3).min(grip.width() / 4);
+            let cx = grip.left.midpoint(grip.right);
+            let cy = grip.top.midpoint(grip.bottom);
+            for x in [cx - 2 * dot, cx + dot] {
+                for y in [cy - 2 * dot, cy, cy + 2 * dot] {
+                    let top = y - dot / 2;
+                    let r = DesktopRect {
+                        left: x,
+                        right: x + dot,
+                        top,
+                        bottom: top + dot,
+                    };
+                    ok &= fill(&local(r, screen), 0xded5cc);
+                }
+            }
+        }
+        let pad = px(p.monitor.dpi, 3).min((p.rect.width() / 260).max(1));
+        let session = overlay.annotate.borrow();
+        let prefs = session.prefs();
+        for (button, label, slot) in slots(p) {
+            let mut rect = local(slot, screen);
             rect.left += pad;
             rect.top += pad;
             rect.right -= pad;
             rect.bottom -= pad;
-            let enabled = button.active(busy);
+            let enabled = overlay.enabled(button);
+            let selected = match button {
+                Button::Tool(tool) => session.selected_tool() == Some(tool),
+                Button::Weight(weight) => prefs.thickness == weight,
+                Button::Swatch(color) => prefs.color == color,
+                _ => false,
+            };
             let color = if !enabled {
                 0x42352c
-            } else if down == Some(*button) {
+            } else if down == Some(button) {
                 0x876027
-            } else if *button == Cancel {
+            } else if selected {
+                0xc9670b
+            } else if button == Cancel {
                 0x68503d
             } else {
                 0x795224
             };
-            let mut text = [0; 4];
+            ok &= fill(&rect, color);
+            if matches!(button, Button::Swatch(_) | Button::Current) {
+                let swatch = match button {
+                    Button::Swatch(c) => c,
+                    _ => prefs.color,
+                };
+                let mut sample = rect;
+                let side = (rect.bottom - rect.top).min(rect.right - rect.left) * 2 / 3;
+                sample.left = if button == Button::Current {
+                    rect.right - side - pad
+                } else {
+                    (rect.left + rect.right - side) / 2
+                };
+                sample.right = sample.left + side;
+                sample.top = (rect.top + rect.bottom - side) / 2;
+                sample.bottom = sample.top + side;
+                ok &= fill(&sample, color_to_colorref(swatch));
+                if button != Button::Current {
+                    continue;
+                }
+                rect.right = sample.left;
+            }
+            let mut text = [0; 5];
             for (dest, ch) in text.iter_mut().zip(label.encode_utf16()) {
                 *dest = ch;
             }
-            ok &= fill(&rect, color)
-                && SetTextColor(dc, COLORREF(if enabled { 0xffffff } else { 0xb5aaa0 })).0
-                    != u32::MAX
+            ok &= SetTextColor(dc, COLORREF(if enabled { 0xffffff } else { 0xb5aaa0 })).0
+                != u32::MAX
                 && DrawTextW(
                     dc,
                     &mut text[..label.encode_utf16().count()],

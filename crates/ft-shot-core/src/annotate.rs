@@ -5,6 +5,7 @@ pub use geometry::{constrain_line, constrain_rect, LocalPoint, LocalRect};
 pub use text::{Key, KeyRoute, TextEditState};
 
 use crate::region::Marks;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,7 +21,8 @@ pub enum Tool {
     Blur,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -60,7 +62,8 @@ impl Color {
     ];
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Thickness {
     Thin,
     #[default]
@@ -102,7 +105,8 @@ impl Thickness {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnnotatePrefs {
     pub color: Color,
     pub thickness: Thickness,
@@ -389,6 +393,14 @@ impl AnnotateSession {
         self.history.push(mark);
         self.cursor += 1;
         self.revision += 1;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.cursor > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.cursor < self.history.len()
     }
 
     pub fn undo(&mut self) -> bool {

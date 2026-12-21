@@ -30,6 +30,20 @@ pub(super) fn handle(overlay: &Overlay, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 .map(|p| p.rect),
             w.0 - 5,
         ),
+        17 => overlay.annotate.borrow().active_count() as isize,
+        18 => overlay.allows_loupe() as isize,
+        19 => overlay.dialog_open() as isize,
+        20 => overlay.annotate.borrow().marks().text_editing as isize,
+        21 => overlay.annotate.borrow().marks().composing as isize,
+        22 => overlay.annotate.borrow().can_redo() as isize,
+        23..=26 => coordinate(
+            overlay
+                .toolbar
+                .get()
+                .and_then(|bar| toolbar::slots(bar).nth(l.0 as usize))
+                .map(|slot| slot.2),
+            w.0 - 23,
+        ),
         9 => differences(&overlay.frozen, r.layout()),
         10 => overlay.panes.len() as isize,
         12 => overlay.frozen_at as isize,
