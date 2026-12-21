@@ -4,6 +4,8 @@
 mod acceptance;
 pub mod annotate_win;
 pub mod capture;
+#[cfg(not(feature = "shot-test-actions"))]
+mod image_clipboard;
 mod overlay;
 pub mod pin_window;
 mod platform;
@@ -31,6 +33,8 @@ use windows::{
 
 const CONTROL: PCWSTR = w!("FinalTools.Screenshot");
 const RUN: u32 = WM_APP + 1;
+const TICK_TIMER: usize = 1;
+const COPY_TIMER: usize = 2;
 
 thread_local! {
     static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
@@ -98,6 +102,8 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
 fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut session = Session::default();
     let mut board = PinBoard::default();
+    #[cfg(not(feature = "shot-test-actions"))]
+    board.set_clipboard(image_clipboard::adapter(control));
     let mut capture: Option<std::rc::Rc<overlay::Overlay>> = None;
     let mut annotate_prefs = AnnotatePrefs::default();
     let mut custom_colors = [0u32; 16];
@@ -181,7 +187,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         board.drain_inputs();
         let time = now();
         let tick = DISPLAY_CHANGED.replace(false)
-            || (msg.hwnd == control && msg.message == WM_TIMER)
+            || (msg.hwnd == control && msg.message == WM_TIMER && msg.wParam.0 == TICK_TIMER)
             || time.saturating_sub(last_tick) >= 250;
         if let Some(active) = &capture {
             let result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
@@ -203,6 +209,11 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             }
         }
         output.after_dispatch();
+        if board.poll_copies(time) {
+            unsafe {
+                SetTimer(Some(control), COPY_TIMER, USER_TIMER_MINIMUM, None);
+            }
+        }
         if tick {
             board.tick(time);
             last_tick = time;
@@ -259,7 +270,7 @@ fn control_window() -> windows::core::Result<HWND> {
             Some(GetModuleHandleW(None)?.into()),
             None,
         )?;
-        if SetTimer(Some(hwnd), 1, 250, None) == 0 {
+        if SetTimer(Some(hwnd), TICK_TIMER, 250, None) == 0 {
             return Err(windows::core::Error::from_thread());
         }
         Ok(hwnd)
@@ -278,6 +289,10 @@ unsafe extern "system" fn control_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         RUN => {
             NESTED_RUN.set(true);
             let _ = EndMenu();
+        }
+        // One shot. The outer loop starts it again while a copy waits.
+        WM_TIMER if w.0 == COPY_TIMER => {
+            let _ = KillTimer(Some(h), COPY_TIMER);
         }
         _ => (),
     }

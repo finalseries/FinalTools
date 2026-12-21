@@ -158,6 +158,13 @@ impl PinBoard {
         self.confirm.as_ref().map(Confirm::hwnd)
     }
 
+    /// Call before the first pin. Only the event loop attaches the system
+    /// clipboard, so no unit test can reach it by accident.
+    #[cfg(not(feature = "shot-test-actions"))]
+    pub fn set_clipboard(&mut self, clipboard: Clipboard) {
+        self.clipboard = Some(clipboard);
+    }
+
     pub fn set_menu_provider(&mut self, provider: Box<dyn MenuProvider>) {
         self.menu = Some(provider);
         for &id in self.entries.keys() {
@@ -482,6 +489,12 @@ impl PinBoard {
         for pin in self.entries.values_mut() {
             pin.poll_save();
         }
+        self.poll_copies(time);
+    }
+
+    /// True while a copy waits for its next attempt. Retries are due more
+    /// often than the regular tick.
+    pub fn poll_copies(&mut self, time: u64) -> bool {
         if let Some(commit) = &mut self.clipboard {
             let notices: Vec<_> = self
                 .entries
@@ -492,5 +505,6 @@ impl PinBoard {
                 self.notify(n);
             }
         }
+        self.entries.values().any(|pin| pin.copy.is_some())
     }
 }

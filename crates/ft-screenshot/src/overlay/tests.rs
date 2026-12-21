@@ -267,13 +267,7 @@ fn toolbar_hit_boundaries_and_output_availability() {
             at(r.left + (i as i32 + 1) * r.width() / 4 - 1),
             Some(button)
         );
-        assert_eq!(
-            button.enabled(),
-            matches!(
-                button,
-                Button::Cancel | Button::Output(Selection::Save | Selection::Pin)
-            ) || cfg!(feature = "shot-test-actions")
-        );
+        assert!(button.enabled());
         assert_eq!(button.active(true), button == Button::Cancel);
     }
     assert_eq!(
@@ -602,10 +596,7 @@ fn double_click_numbers_lock_and_nudge_clears_redo_after_unlock() {
     assert_eq!(o.annotate.borrow().active_number_count(), 2);
     assert_eq!(o.pending.get(), None);
     o.key(VK_RETURN, false, false);
-    assert_eq!(
-        o.pending.take(),
-        cfg!(feature = "shot-test-actions").then_some(Button::Output(Selection::Copy))
-    );
+    assert_eq!(o.pending.take(), Some(Button::Output(Selection::Copy)));
     click(&o, Button::Tool(Tool::Number));
     o.key(VK_RIGHT, false, false);
     o.input(Input::SelectAll(p));
@@ -1578,4 +1569,58 @@ fn a_cleared_clipboard_is_reported_and_another_press_can_succeed() {
     assert!(o.pick_color(false, false));
     assert!(matches!(o.poll_pick(20), Some(Notice::ColorCopied { .. })));
     assert_eq!(texts.borrow().len(), 1);
+}
+
+/// Acceptance builds show a preview instead of copying.
+#[cfg(not(feature = "shot-test-actions"))]
+#[test]
+fn a_failed_copy_keeps_the_selection_and_the_toolbar_for_another_try() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let calls = Rc::new(Cell::new(0));
+    for trigger in 0..3 {
+        let o = ready();
+        let rect = o.region.borrow().rect();
+        calls.set(0);
+        let counter = calls.clone();
+        let options = SaveOptions::from(&settings());
+        o.controller.replace(Capture::new(
+            HWND::default(),
+            options,
+            Some(Box::new(move |dib| {
+                counter.set(counter.get() + 1);
+                if counter.get() == 1 {
+                    Attempt::Busy(dib)
+                } else {
+                    Attempt::Cleared
+                }
+            })),
+        ));
+        let dispatch = || o.dispatch_output(&mut Output::default(), &mut PinBoard::default());
+        for _ in 0..2 {
+            match trigger {
+                0 => o.key(VK_RETURN, false, false),
+                1 => o.input(Input::DoubleClick(Point { x: 200, y: 160 })),
+                _ => o.queue(Button::Output(Selection::Copy)),
+            }
+            assert_eq!(o.pending.get(), Some(Button::Output(Selection::Copy)));
+            assert_eq!(dispatch(), Ok(false));
+            assert!(o.busy());
+            let start = std::time::Instant::now();
+            let notice = loop {
+                match dispatch() {
+                    Ok(done) => assert!(!done && o.busy()),
+                    Err(notice) => break notice,
+                }
+                assert!(start.elapsed().as_secs() < 5);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert_eq!(notice, Notice::CopyFailedCleared);
+            assert!(!o.busy() && !o.close.get());
+            assert_eq!(o.region.borrow().rect(), rect);
+            assert!(o.toolbar.get().is_some());
+        }
+        assert_eq!(calls.get(), 3);
+    }
 }

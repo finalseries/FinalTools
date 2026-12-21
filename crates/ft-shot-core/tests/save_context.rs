@@ -72,7 +72,7 @@ fn session_directory_outlives_the_helper_but_never_the_host() {
 
 #[test]
 fn v3_save_context_is_typed_bounded_and_redacted() {
-    assert_eq!(VERSION, 6);
+    assert_eq!(VERSION, 7);
     assert_eq!(handshake(2), FromHelper::Mismatch {});
     let mut options = SaveOptions::from(&Settings::defaults(&CTX));
     let msg = ToHelper::SaveContext {
