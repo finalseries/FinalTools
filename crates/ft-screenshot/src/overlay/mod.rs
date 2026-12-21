@@ -104,7 +104,10 @@ pub(crate) struct Overlay<F = Frozen> {
     confirm_requested: Cell<bool>,
     display_changed: Cell<bool>,
     render_error: Cell<Option<Notice>>,
+    view_stale: Cell<bool>,
     toolbar: Cell<Option<toolbar::Bar>>,
+    bar_origin: Cell<Option<Point>>,
+    bar_drag: Cell<Option<Point>>,
     pressed: Cell<Option<Button>>,
     pending: Cell<Option<Button>>,
     topmost: bool,
@@ -294,9 +297,12 @@ impl<F: Background> Overlay<F> {
             confirm_requested: Cell::default(),
             display_changed: Cell::default(),
             render_error: Cell::default(),
+            view_stale: Cell::default(),
             controller: RefCell::new(Capture::new(primary, SaveOptions::from(settings), None)),
             recovery: Cell::new(false),
             toolbar: Cell::new(None),
+            bar_origin: Cell::default(),
+            bar_drag: Cell::default(),
             pressed: Cell::new(None),
             pending: Cell::new(None),
             topmost: settings.topmost,
@@ -437,6 +443,9 @@ impl<F: Background> Overlay<F> {
 
     fn queue(&self, request: Button) {
         if !self.busy() && self.region.borrow().rect().is_some() && !self.close.get() {
+            if matches!(request, Button::Output(_) | Button::SaveAs) && self.refresh_stale_view() {
+                return;
+            }
             // The outer pump owns allocation and publication, including for
             // synchronous messages dispatched inside GetMessage.
             self.pending.set(Some(request));
@@ -447,6 +456,9 @@ impl<F: Background> Overlay<F> {
     }
 
     fn input(&self, input: Input) {
+        if self.bar_input(input) {
+            return;
+        }
         if self.close.get()
             || self.dialog_open()
             || (self.busy() && !matches!(input, Input::Cancel | Input::Escape | Input::CaptureLost))
@@ -463,6 +475,7 @@ impl<F: Background> Overlay<F> {
             (old, region.rect(), effect, region.dragging())
         };
         if old != new {
+            self.bar_origin.take();
             self.annotate.borrow_mut().on_selection_changed();
             self.canvas.replace(canvas::Canvas::default());
         }
@@ -501,7 +514,28 @@ impl<F: Background> Overlay<F> {
         }
     }
 
+    // Consume the request even on recovery. The user must see the new
+    // pixels before confirming an export, especially after undoing a mask.
+    fn refresh_stale_view(&self) -> bool {
+        if !self.view_stale.get() {
+            return false;
+        }
+        let rect = self.region.borrow().rect();
+        if self.toolbar.get().is_none() {
+            self.select_bar_for(rect);
+        }
+        self.redraw(rect);
+        true
+    }
+
     fn redraw(&self, old: Option<DesktopRect>) {
+        // A partial update may have left an older selection on another pane.
+        let retry = self.view_stale.replace(true);
+        let old = if retry {
+            Some(self.region.borrow().layout().bounds())
+        } else {
+            old
+        };
         self.repaint_bar(self.toolbar.get());
         let new = self.region.borrow().rect();
         let mut canvas = self.canvas.borrow_mut();
@@ -540,6 +574,21 @@ impl<F: Background> Overlay<F> {
                 }
             }
         }
+        if retry {
+            drop(session);
+            drop(canvas);
+            for pane in &self.panes {
+                if !unsafe { UpdateWindow(pane.window.0) }.as_bool() {
+                    self.error.set(Some(Notice::CaptureFailed));
+                    return;
+                }
+            }
+        }
+        if let Some(error) = self.error.take() {
+            self.error.set(Some(error));
+            return;
+        }
+        self.view_stale.set(false);
     }
 
     fn select_bar_for(&self, rect: Option<DesktopRect>) {
@@ -551,13 +600,66 @@ impl<F: Background> Overlay<F> {
                 self.purpose,
             )
         });
-        self.set_bar(bar);
+        if let (Some(bar), Some(origin)) = (bar, self.bar_origin.get()) {
+            self.move_bar(bar, origin);
+        } else {
+            self.set_bar(bar);
+        }
+    }
+
+    fn move_bar(&self, bar: toolbar::Bar, origin: Point) {
+        let bar = bar.at(origin);
+        self.bar_origin.set(Some(Point {
+            x: bar.rect.left,
+            y: bar.rect.top,
+        }));
+        self.set_bar(Some(bar));
+    }
+
+    fn grip_at(&self, at: Point) -> Option<DesktopRect> {
+        self.toolbar.get()?.grip().filter(|r| r.contains(at))
+    }
+
+    fn bar_input(&self, input: Input) -> bool {
+        if let Some(offset) = self.bar_drag.get() {
+            match input {
+                Input::Move(at) | Input::Up(at) => {
+                    if let Some(bar) = self.toolbar.get().filter(|_| !self.busy()) {
+                        self.move_bar(
+                            bar,
+                            Point {
+                                x: at.x - offset.x,
+                                y: at.y - offset.y,
+                            },
+                        );
+                    }
+                    if matches!(input, Input::Move(_)) {
+                        return true;
+                    }
+                }
+                Input::CaptureLost | Input::Escape | Input::Cancel => (),
+                _ => return true,
+            }
+            self.bar_drag.take();
+            self.release();
+            return !matches!(input, Input::Escape | Input::Cancel);
+        }
+        if let Input::Down(at) | Input::DoubleClick(at) = input {
+            if let Some(grip) = self.grip_at(at) {
+                if !self.busy() && !self.close.get() {
+                    self.finish_edit.set(true);
+                    self.bar_drag.set(Some(grip.local(at)));
+                }
+                return true;
+            }
+        }
+        false
     }
 
     fn key(&self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) {
         if self.dialog_open()
             || self.annotate.borrow().marks().text_editing
-            || (self.pressed.get().is_some() && key != VK_ESCAPE)
+            || ((self.pressed.get().is_some() || self.bar_drag.get().is_some()) && key != VK_ESCAPE)
         {
             return;
         }
@@ -568,7 +670,11 @@ impl<F: Background> Overlay<F> {
             let Some(at) = cursor() else {
                 return;
             };
+            let stale = self.view_stale.get();
             self.input(Input::Up(at));
+            if stale {
+                return;
+            }
         }
         if ctrl && matches!(key, VK_Z | VK_Y) {
             let button = if key == VK_Y || shift {
@@ -679,6 +785,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_SETCURSOR => {
             let icon = cursor().map_or(IDC_CROSS, |p| match overlay.button(p) {
+                _ if overlay.grip_at(p).is_some() && !overlay.busy() => IDC_SIZEALL,
                 Some(button) if overlay.enabled(button) => IDC_HAND,
                 Some(_) => IDC_ARROW,
                 None if overlay.annotate.borrow().marks().tool_selected
@@ -716,7 +823,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK
             if !overlay.busy()
-                && (m == WM_LBUTTONDOWN || overlay.annotate.borrow().marks().tool_selected) =>
+                && (m == WM_LBUTTONDOWN
+                    || overlay.grip_at(at()).is_some()
+                    || overlay.annotate.borrow().marks().tool_selected) =>
         {
             SetCapture(h);
             if GetCapture() == h {
@@ -751,6 +860,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             overlay.input(Input::CaptureLost)
         }
+        // Holding Enter through a failed redraw is still a single confirmation.
+        WM_KEYDOWN if w.0 == VK_RETURN.0 as usize && l.0 & (1 << 30) != 0 => (),
         WM_KEYDOWN => overlay.key(
             VIRTUAL_KEY(w.0 as u16),
             GetKeyState(VK_CONTROL.0 as i32) < 0,

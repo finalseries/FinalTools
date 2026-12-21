@@ -76,6 +76,29 @@ pub(super) struct Bar {
     expanded: bool,
 }
 
+impl Bar {
+    pub fn grip(self) -> Option<DesktopRect> {
+        self.expanded.then(|| DesktopRect {
+            right: self.rect.left + px(self.monitor.dpi, 16).min(self.rect.width() / 4),
+            ..self.rect
+        })
+    }
+
+    pub fn at(mut self, origin: Point) -> Self {
+        let screen = self.monitor.rect;
+        let (w, h) = (self.rect.width(), self.rect.height());
+        let left = origin.x.clamp(screen.left, screen.right - w);
+        let top = origin.y.clamp(screen.top, screen.bottom - h);
+        self.rect = DesktopRect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        self
+    }
+}
+
 impl Button {
     pub fn enabled(self) -> bool {
         match self {
@@ -166,7 +189,10 @@ fn place_rows(
 
 // Weighted columns keep the longer labels readable on narrower monitors.
 pub(super) fn slots(p: Bar) -> impl Iterator<Item = (Button, &'static str, DesktopRect)> {
-    let r = p.rect;
+    let mut r = p.rect;
+    if let Some(grip) = p.grip() {
+        r.left = grip.right;
+    }
     let split = if p.expanded {
         r.top.midpoint(r.bottom)
     } else {
@@ -233,6 +259,23 @@ pub(super) fn paint(dc: HDC, p: Bar, font: HFONT, down: Option<Button>, overlay:
             SetDCBrushColor(dc, COLORREF(color)).0 != u32::MAX && FillRect(dc, r, brush) != 0
         };
         ok &= fill(&local(p.rect, screen), 0x30221b);
+        if let Some(grip) = p.grip() {
+            let dot = px(p.monitor.dpi, 3).min(grip.width() / 4);
+            let cx = grip.left.midpoint(grip.right);
+            let cy = grip.top.midpoint(grip.bottom);
+            for x in [cx - 2 * dot, cx + dot] {
+                for y in [cy - 2 * dot, cy, cy + 2 * dot] {
+                    let top = y - dot / 2;
+                    let r = DesktopRect {
+                        left: x,
+                        right: x + dot,
+                        top,
+                        bottom: top + dot,
+                    };
+                    ok &= fill(&local(r, screen), 0xded5cc);
+                }
+            }
+        }
         let pad = px(p.monitor.dpi, 3).min((p.rect.width() / 260).max(1));
         let session = overlay.annotate.borrow();
         let prefs = session.prefs();

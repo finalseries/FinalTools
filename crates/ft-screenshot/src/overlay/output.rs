@@ -107,6 +107,10 @@ impl<F: Background> Overlay<F> {
     ) -> Result<bool, Notice> {
         let request = self.pending.take();
         let update = if let Some(button) = request {
+            // Committing the text editor can fail to redraw after queue().
+            if self.refresh_stale_view() {
+                return self.render_error.take().map_or(Ok(false), Err);
+            }
             #[cfg(feature = "shot-test-actions")]
             if let Button::Output(action) = button {
                 let Some(rect) = self.region.borrow().rect() else {

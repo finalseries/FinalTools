@@ -455,6 +455,111 @@ fn click(o: &Overlay<Solid>, button: Button) {
 }
 
 #[test]
+fn full_screen_grip_frees_the_covered_canvas_and_stays_on_screen() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = fixture(Purpose::Capture(Selection::Toolbar));
+    let screen = o.region.borrow().layout().bounds();
+    o.input(Input::SelectAll(Point { x: 100, y: 100 }));
+    let bar = o.toolbar.get().unwrap();
+    assert_eq!(bar.rect.right, screen.right);
+    assert_eq!(bar.rect.bottom, screen.bottom - 6);
+    let covered = Point { x: 560, y: 420 };
+    assert!(o.button(covered).is_some());
+    let grip = Point {
+        x: bar.rect.left + 8,
+        y: bar.rect.top + 12,
+    };
+    assert!(o.grip_at(grip).is_some());
+    assert_eq!(o.button(grip), None);
+    click(&o, Button::Tool(Tool::Number));
+    o.confirm_requested.set(true);
+    o.input(Input::Down(grip));
+    o.confirm_requested.set(false);
+    o.pending.set(Some(Button::Undo));
+    o.input(Input::Down(grip));
+    o.pending.take();
+    assert!(o.bar_drag.get().is_none());
+    o.input(Input::Down(grip));
+    o.input(Input::Move(Point { x: 80, y: 180 }));
+    assert_eq!(o.toolbar.get().unwrap().rect.top, 168);
+    o.input(Input::Up(Point { x: -50, y: -10 }));
+    let moved = o.toolbar.get().unwrap();
+    assert_eq!((moved.rect.left, moved.rect.top), (0, 0));
+    assert_eq!(moved.rect.intersection(screen), Some(moved.rect));
+    assert_eq!(o.button(covered), None);
+    assert!(o.grip_at(covered).is_none());
+    assert_eq!(
+        o.button(Point { x: 16, y: 5 }),
+        Some(Button::Tool(Tool::Rect))
+    );
+    assert!(o.bar_drag.get().is_none() && o.pending.get().is_none());
+    assert_eq!(o.annotate.borrow().active_count(), 0);
+    assert!(o
+        .flatten(screen)
+        .unwrap()
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| *p == [44, 80, 160, 255]));
+
+    o.input(Input::Down(covered));
+    click(&o, Button::Tool(Tool::Rect));
+    o.input(Input::Down(covered));
+    o.input(Input::Up(Point { x: 600, y: 450 }));
+    click(&o, Button::Tool(Tool::Text));
+    o.input(Input::Down(covered));
+    let at = LocalPoint {
+        x: covered.x,
+        y: covered.y,
+    };
+    let session = o.annotate.borrow();
+    assert!(
+        matches!(session.active_marks(), [Mark::Number { center, .. }, Mark::Rect { .. }] if *center == at)
+    );
+    assert_eq!(session.text_editor().unwrap().origin, at);
+    assert_eq!(o.toolbar.get(), Some(moved));
+}
+
+#[test]
+fn moved_bar_clamps_on_save_as_and_resets_when_selection_changes() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = fixture(Purpose::Capture(Selection::Toolbar));
+    let mut m = monitor(-1000, -50, 96);
+    m.rect.right = 0;
+    o.region
+        .replace(Region::new(Layout::new(vec![m]).unwrap(), o.purpose));
+    o.input(Input::SelectAll(Point { x: -20, y: 0 }));
+    let bar = o.toolbar.get().unwrap();
+    o.input(Input::DoubleClick(Point {
+        x: bar.rect.left + 5,
+        y: bar.rect.top + 5,
+    }));
+    o.input(Input::Move(Point { x: 200, y: 55 }));
+    o.input(Input::CaptureLost);
+    assert!(o.bar_drag.get().is_none());
+    o.recover(true);
+    let wider = o.toolbar.get().unwrap();
+    assert_eq!(
+        (wider.rect.left, wider.rect.top, wider.rect.right),
+        (-840, 50, 0)
+    );
+    o.recover(false);
+    assert_eq!(o.toolbar.get().unwrap().rect.left, -840);
+    o.key(VK_LEFT, false, true);
+    let region = o.region.borrow();
+    assert_ne!(region.rect(), Some(m.rect));
+    assert_eq!(
+        o.toolbar.get(),
+        toolbar::for_purpose(region.layout(), region.rect().unwrap(), false, o.purpose)
+    );
+}
+
+#[test]
 fn ocr_has_no_toolbar_or_annotation_and_dialog_suppresses_aiming() {
     let _guard = crate::pin_window::NATIVE_TEST
         .lock()
@@ -654,17 +759,7 @@ fn editor_commits_before_outputs_styles_and_discard_confirmation() {
             .unwrap(),
         )
     };
-    for button in [
-        Button::Output(Selection::Save),
-        Button::SaveAs,
-        Button::Output(Selection::Pin),
-        #[cfg(feature = "shot-test-actions")]
-        Button::Output(Selection::Copy),
-        Button::Weight(Thickness::Thick),
-        Button::Swatch(Color::BLUE),
-        Button::Undo,
-        Button::Cancel,
-    ] {
+    let editing = || {
         let mut o = ready();
         o.primary = owner.0;
         click(&o, Button::Tool(Tool::Text));
@@ -677,6 +772,47 @@ fn editor_commits_before_outputs_styles_and_discard_confirmation() {
         }
         o.after_input(&mut [0; 16]).unwrap();
         assert!(o.merge_state(State::default()).unexported_marks);
+        (o, popup)
+    };
+    let (o, popup) = editing();
+    let grip = o.toolbar.get().unwrap().grip().unwrap();
+    o.input(Input::Down(Point {
+        x: grip.left,
+        y: grip.top,
+    }));
+    o.after_input(&mut [0; 16]).unwrap();
+    assert!(!unsafe { IsWindow(Some(popup)) }.as_bool());
+    assert!(
+        matches!(o.annotate.borrow().active_marks(), [Mark::Text { text, .. }] if text == "XY")
+    );
+    o.input(Input::Up(Point { x: 0, y: 0 }));
+    assert_eq!(o.toolbar.get().unwrap().rect.top, 0);
+
+    let (o, _) = editing();
+    o.frozen.fail.set(true);
+    o.queue(Button::SaveAs);
+    o.after_input(&mut [0; 16]).unwrap();
+    assert!(o.view_stale.get());
+    assert_eq!(o.render_error.take(), Some(Notice::OutOfMemory));
+    o.frozen.fail.set(false);
+    assert_eq!(
+        o.dispatch_output(&mut Output::default(), &mut PinBoard::default()),
+        Ok(false)
+    );
+    assert!(!o.view_stale.get() && !o.busy());
+
+    for button in [
+        Button::Output(Selection::Save),
+        Button::SaveAs,
+        Button::Output(Selection::Pin),
+        #[cfg(feature = "shot-test-actions")]
+        Button::Output(Selection::Copy),
+        Button::Weight(Thickness::Thick),
+        Button::Swatch(Color::BLUE),
+        Button::Undo,
+        Button::Cancel,
+    ] {
+        let (o, popup) = editing();
         click(&o, button);
         assert!(!unsafe { IsWindow(Some(popup)) }.as_bool());
         assert!(o.editor.borrow().is_none());
@@ -720,6 +856,72 @@ fn editor_commits_before_outputs_styles_and_discard_confirmation() {
             Button::Swatch(color) => assert_eq!(o.prefs().color, color),
             _ => (),
         }
+    }
+}
+
+#[test]
+fn failed_mosaic_undo_blocks_export_until_repaint_and_reconfirmation() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = ready();
+    let rect = o.region.borrow().rect().unwrap();
+    let at = Point { x: 130, y: 130 };
+    click(&o, Button::Tool(Tool::Rect));
+    o.input(Input::Down(at));
+    o.input(Input::Up(Point { x: 195, y: 188 }));
+    let revealed = o.flatten(rect).unwrap();
+    click(&o, Button::Tool(Tool::Mosaic));
+    o.input(Input::Down(Point { x: 110, y: 110 }));
+    o.input(Input::Up(Point { x: 220, y: 210 }));
+    assert!(o.flatten(rect).unwrap().bgra != revealed.bgra);
+    click(&o, Button::Tool(Tool::Mosaic));
+    o.canvas.replace(canvas::Canvas::default());
+    o.frozen.fail.set(true);
+    o.key(VK_Z, true, false);
+    assert_eq!(o.render_error.take(), Some(Notice::OutOfMemory));
+    assert!(o.view_stale.get());
+    let save = Button::Output(Selection::Save);
+    for button in [
+        save,
+        Button::Output(Selection::Pin),
+        Button::SaveAs,
+        Button::Output(Selection::Copy),
+    ] {
+        o.queue(button);
+        assert_eq!(o.pending.get(), None);
+        assert_eq!(o.render_error.take(), Some(Notice::OutOfMemory));
+        assert!(o.view_stale.get());
+    }
+    #[cfg(feature = "shot-test-actions")]
+    {
+        o.key(VK_RETURN, false, false);
+        assert_eq!(o.render_error.take(), Some(Notice::OutOfMemory));
+        o.input(Input::DoubleClick(at));
+        assert_eq!(o.render_error.take(), Some(Notice::OutOfMemory));
+        assert_eq!(o.pending.get(), None);
+    }
+    // A redraw can also fail between queuing and dispatch (editor commit).
+    let mut output = Output::default();
+    let mut board = PinBoard::default();
+    o.pending.set(Some(save));
+    assert_eq!(
+        o.dispatch_output(&mut output, &mut board),
+        Err(Notice::OutOfMemory)
+    );
+    assert!(o.view_stale.get() && !o.busy());
+    o.frozen.fail.set(false);
+    o.queue(save);
+    assert!(!o.view_stale.get() && !o.busy());
+    assert_eq!(o.dispatch_output(&mut output, &mut board), Ok(false));
+    assert_eq!(output.merge_state(State::default()).results, 0);
+    assert!(o.flatten(rect).unwrap().bgra == revealed.bgra);
+    o.queue(save);
+    assert_eq!(o.pending.get(), Some(save));
+    #[cfg(feature = "shot-test-actions")]
+    {
+        assert_eq!(o.dispatch_output(&mut output, &mut board), Ok(true));
+        assert_eq!(output.merge_state(State::default()).results, 1);
     }
 }
 

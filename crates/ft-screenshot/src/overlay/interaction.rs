@@ -225,7 +225,10 @@ impl<F: Background> Overlay<F> {
             match button {
                 Button::Output(_) | Button::SaveAs => self.pending.set(Some(button)),
                 Button::Cancel => self.input(Input::Cancel),
-                Button::Tool(tool) => self.annotate.borrow_mut().select_tool(tool),
+                Button::Tool(tool) => {
+                    self.annotate.borrow_mut().select_tool(tool);
+                    self.refresh_stale_view();
+                }
                 Button::Undo | Button::Redo => self.history(button),
                 Button::Weight(weight) => self.annotate.borrow_mut().set_thickness(weight),
                 Button::Swatch(color) => self.annotate.borrow_mut().set_color(color),
