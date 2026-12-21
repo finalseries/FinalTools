@@ -1366,7 +1366,7 @@ fn stand_in(
     let log = texts.clone();
     o.pick.borrow_mut().commit = Some(Box::new(move |color| {
         log.borrow_mut().push(color.text());
-        outcome(color)
+        outcome(color).into()
     }));
     texts
 }
@@ -1559,4 +1559,23 @@ fn the_pick_key_stays_off_without_a_safe_clipboard_adapter() {
     assert!(!o.pick_color(false, false));
     assert!(!o.picking() && !o.busy() && !o.close.get());
     assert_eq!(o.poll_pick(0), None);
+}
+
+#[test]
+fn a_cleared_clipboard_is_reported_and_another_press_can_succeed() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = aim(&settings());
+    o.pick.borrow_mut().commit = Some(Box::new(|_| pick::Outcome::Cleared));
+    o.update_loupe().unwrap();
+    assert!(o.pick_color(false, false));
+    assert_eq!(o.poll_pick(0), Some(Notice::ColorFailedCleared));
+    // Emptied once. No automatic retry could bring the old contents back.
+    assert_eq!(o.poll_pick(10), None);
+    assert!(!o.close.get() && !o.busy() && o.allows_loupe());
+    let texts = stand_in(&o, |_| Attempt::Committed);
+    assert!(o.pick_color(false, false));
+    assert!(matches!(o.poll_pick(20), Some(Notice::ColorCopied { .. })));
+    assert_eq!(texts.borrow().len(), 1);
 }

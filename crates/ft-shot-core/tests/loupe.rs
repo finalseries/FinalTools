@@ -406,3 +406,11 @@ fn color_notices_reject_free_text_coordinates_and_out_of_range_channels() {
         );
     }
 }
+
+#[test]
+fn a_cleared_clipboard_has_its_own_notice() {
+    let notice = Notice::ColorFailedCleared;
+    assert_eq!(notice.text(), "取色失败，剪贴板原内容可能已清空");
+    let message = FromHelper::Notice(notice);
+    assert_eq!(FromHelper::decode(&message.encode().unwrap()), Ok(message));
+}

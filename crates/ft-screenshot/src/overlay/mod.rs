@@ -246,6 +246,7 @@ impl Overlay {
         let loupe = loupe::Loupe::new(settings, &layout)?;
         let mut overlay = Self::new(layout, purpose, frozen, primary, settings, prefs);
         overlay.loupe = loupe;
+        overlay.pick.get_mut().commit = Some(pick::adapter(primary));
         overlay.trigger = trigger;
         overlay.panes = panes;
         #[cfg(feature = "shot-test-actions")]

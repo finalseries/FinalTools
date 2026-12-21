@@ -1,38 +1,47 @@
 //! Ctrl+Shift+C in the aiming phase (06). Decide, retry and report here, on
 //! the overlay's own message loop. The key is never a global hotkey.
+#[cfg_attr(feature = "shot-test-actions", allow(dead_code))]
+mod clipboard;
+
 use super::*;
 use ft_screenshot::output::copy::{Attempt, Pending, Progress};
 use ft_shot_core::loupe::{ColorCode, Picker, Press};
 
 pub(super) const TIMER: usize = 1;
 
-/// Must leave the clipboard unchanged on every outcome but `Committed`.
-pub(super) type Commit = Box<dyn FnMut(ColorCode) -> Attempt<ColorCode>>;
+/// `Cleared` is the one failure that may cost the user the old clipboard
+/// contents. Every other failed attempt leaves the clipboard unchanged.
+pub(super) enum Outcome {
+    Attempt(Attempt<ColorCode>),
+    Cleared,
+}
 
+impl From<Attempt<ColorCode>> for Outcome {
+    fn from(attempt: Attempt<ColorCode>) -> Self {
+        Self::Attempt(attempt)
+    }
+}
+
+pub(super) type Commit = Box<dyn FnMut(ColorCode) -> Outcome>;
+
+/// The key does nothing without `commit`. Only `Overlay::open` provides the
+/// real one, so no unit test can reach the system clipboard by accident.
+#[derive(Default)]
 pub(super) struct Pick {
     picker: Picker,
     writing: Option<(ColorCode, Pending<ColorCode>)>,
     pub commit: Option<Commit>,
 }
 
-impl Default for Pick {
-    fn default() -> Self {
-        Self {
-            picker: Picker::default(),
-            writing: None,
-            commit: stand_in(),
-        }
-    }
+/// Acceptance builds walk the same flow without touching the clipboard.
+#[cfg(feature = "shot-test-actions")]
+pub(super) fn adapter(_: HWND) -> Commit {
+    Box::new(|_| Attempt::Committed.into())
 }
 
-/// Nothing can write to the system clipboard without first discarding what it
-/// holds, so the key stays off, like image copies. Acceptance builds walk the
-/// rest of the flow, and do not touch the clipboard either.
-fn stand_in() -> Option<Commit> {
-    #[cfg(feature = "shot-test-actions")]
-    return Some(Box::new(|_| Attempt::Committed));
-    #[cfg(not(feature = "shot-test-actions"))]
-    None
+#[cfg(not(feature = "shot-test-actions"))]
+pub(super) fn adapter(owner: HWND) -> Commit {
+    Box::new(move |color| clipboard::write(&mut clipboard::System(owner), color))
 }
 
 /// Read inside WM_KEYDOWN, for the state that belongs to that message.
@@ -94,12 +103,21 @@ impl<F: Background> Overlay<F> {
         } = &mut *pick;
         let (color, pending) = writing.take()?;
         let commit = commit.as_mut()?;
-        let notice = match pending.poll(now, commit) {
+        let mut cleared = false;
+        let progress = pending.poll(now, |color| match commit(color) {
+            Outcome::Attempt(attempt) => attempt,
+            Outcome::Cleared => {
+                cleared = true;
+                Attempt::Failed
+            }
+        });
+        let notice = match progress {
             Progress::Retry { pending, .. } => {
                 *writing = Some((color, pending));
                 return None;
             }
             Progress::Finished(Notice::Copied) => Notice::ColorCopied { color },
+            Progress::Finished(_) if cleared => Notice::ColorFailedCleared,
             Progress::Finished(Notice::CopyFailed) => Notice::ColorFailed,
             Progress::Finished(notice) => notice,
         };
