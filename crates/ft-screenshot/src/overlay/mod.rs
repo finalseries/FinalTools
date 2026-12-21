@@ -4,6 +4,7 @@
 mod canvas;
 mod frame;
 mod interaction;
+mod loupe;
 mod output;
 mod toolbar;
 use ft_screenshot::output::capture::Capture;
@@ -78,12 +79,16 @@ struct Pane {
 // Allows the same event and output paths to run over synthetic pixels in tests.
 pub(crate) trait Background {
     fn copy_rect(&self, rect: DesktopRect) -> Result<capture::Shot, Notice>;
+    fn pixel(&self, point: Point) -> Option<[u8; 4]>;
     fn screens(&self) -> impl Iterator<Item = (DesktopRect, &[u8])>;
 }
 
 impl Background for Frozen {
     fn copy_rect(&self, rect: DesktopRect) -> Result<capture::Shot, Notice> {
         self.copy_rect(rect)
+    }
+    fn pixel(&self, point: Point) -> Option<[u8; 4]> {
+        self.pixel(point)
     }
     fn screens(&self) -> impl Iterator<Item = (DesktopRect, &[u8])> {
         self.screens()
@@ -95,6 +100,7 @@ pub(crate) struct Overlay<F = Frozen> {
     frozen: F,
     region: RefCell<Region>,
     purpose: Purpose,
+    loupe: Option<loupe::Loupe>,
     annotate: RefCell<AnnotateSession>,
     canvas: RefCell<canvas::Canvas>,
     editor: RefCell<Option<TextEdit>>,
@@ -235,7 +241,9 @@ impl Overlay {
         unsafe { WTSRegisterSessionNotification(primary, NOTIFY_FOR_THIS_SESSION) }
             .map_err(|_| Notice::CaptureFailed)?;
         let purpose = Purpose::Capture(settings.selection);
+        let loupe = loupe::Loupe::new(settings, &layout)?;
         let mut overlay = Self::new(layout, purpose, frozen, primary, settings, prefs);
+        overlay.loupe = loupe;
         overlay.trigger = trigger;
         overlay.panes = panes;
         #[cfg(feature = "shot-test-actions")]
@@ -249,6 +257,9 @@ impl Overlay {
         if overlay.layout_changed()? {
             return Err(changed(Marks::default()));
         }
+        // The first frame already has the loupe, before any mouse message.
+        overlay.point_at(cursor());
+        overlay.update_loupe()?;
         ACTIVE.with_borrow_mut(|slot| *slot = Rc::downgrade(&overlay));
         unsafe {
             for pane in &overlay.panes {
@@ -288,6 +299,7 @@ impl<F: Background> Overlay<F> {
             frozen,
             region: RefCell::new(Region::new(layout, purpose)),
             purpose,
+            loupe: None,
             annotate: RefCell::new(AnnotateSession::new(prefs)),
             canvas: RefCell::default(),
             editor: RefCell::default(),
@@ -392,6 +404,7 @@ impl<F: Background> Overlay<F> {
         if self.close.get() {
             return Ok(true);
         }
+        self.update_loupe()?;
         if self.confirm.borrow().is_some() || self.picker.borrow().is_some() {
             return Ok(false);
         }
@@ -407,11 +420,15 @@ impl<F: Background> Overlay<F> {
 
     fn repaint_bar(&self, bar: Option<toolbar::Bar>) {
         if let Some(bar) = bar {
-            if let Some(p) = self.panes.iter().find(|p| p.monitor == bar.monitor) {
-                let dirty = frame::local(bar.rect, p.monitor.rect);
-                if !unsafe { InvalidateRect(Some(p.window.0), Some(&dirty), false) }.as_bool() {
-                    self.error.set(Some(Notice::CaptureFailed));
-                }
+            self.repaint(bar.monitor, bar.rect);
+        }
+    }
+
+    fn repaint(&self, monitor: Monitor, rect: DesktopRect) {
+        if let Some(p) = self.panes.iter().find(|p| p.monitor == monitor) {
+            let dirty = frame::local(rect, p.monitor.rect);
+            if !unsafe { InvalidateRect(Some(p.window.0), Some(&dirty), false) }.as_bool() {
+                self.error.set(Some(Notice::CaptureFailed));
             }
         }
     }
@@ -766,6 +783,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         return crate::session_message(h, m, w, l);
     };
     let at = || point(pane.monitor.rect, l);
+    // Hovering only moves the loupe. The selection still needs a held button.
+    if matches!(
+        m,
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+    ) {
+        overlay.point_at(Some(at()));
+    }
     match m {
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
@@ -774,6 +798,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let frame = pane.frame.borrow();
             let bar = overlay.toolbar.get().filter(|p| p.monitor == pane.monitor);
             if dc.is_invalid()
+                || !overlay.paint_loupe(dc, pane.monitor)
                 || !frame.present(dc, ps.rcPaint)
                 || bar.is_some_and(|p| {
                     !toolbar::paint(dc, p, *frame.toolbar_font, overlay.pressed.get(), &overlay)

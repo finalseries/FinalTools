@@ -44,6 +44,9 @@ pub(super) fn handle(overlay: &Overlay, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 .map(|slot| slot.2),
             w.0 - 23,
         ),
+        27..=30 => coordinate(shown(overlay).map(|v| v.at.rect), w.0 - 27),
+        31 => shown(overlay).map_or(0, |v| v.target.x as isize),
+        32 => shown(overlay).map_or(0, |v| v.target.y as isize),
         9 => differences(&overlay.frozen, r.layout()),
         10 => overlay.panes.len() as isize,
         12 => overlay.frozen_at as isize,
@@ -55,6 +58,10 @@ pub(super) fn handle(overlay: &Overlay, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         _ => -1,
     };
     LRESULT(value)
+}
+
+fn shown(overlay: &Overlay) -> Option<loupe::View> {
+    overlay.loupe.as_ref()?.shown.get()
 }
 
 fn coordinate(rect: Option<DesktopRect>, i: usize) -> isize {
