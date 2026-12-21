@@ -52,16 +52,21 @@ impl Clipboard for System {
     type Block = Owned<HGLOBAL>;
 
     fn prepare(&mut self, text: &str) -> Option<Self::Block> {
-        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        // SAFETY: a private block of exactly this size, locked only for the
-        // copy. Owned frees it unless the clipboard takes it over.
+        // No buffer in between. A failed Vec allocation would end the process
+        // instead of keeping the capture open.
+        let units = text.encode_utf16().chain([0]);
+        let bytes = units.clone().count() * size_of::<u16>();
+        // SAFETY: a private block with room for every unit, locked only while
+        // it is filled. Owned frees it unless the clipboard takes it over.
         unsafe {
-            let block = Owned::new(GlobalAlloc(GMEM_MOVEABLE, size_of_val(&text[..])).ok()?);
+            let block = Owned::new(GlobalAlloc(GMEM_MOVEABLE, bytes).ok()?);
             let at = GlobalLock(*block).cast::<u16>();
             if at.is_null() {
                 return None;
             }
-            at.copy_from_nonoverlapping(text.as_ptr(), text.len());
+            for (i, unit) in units.enumerate() {
+                at.add(i).write(unit);
+            }
             let _ = GlobalUnlock(*block);
             Some(block)
         }
