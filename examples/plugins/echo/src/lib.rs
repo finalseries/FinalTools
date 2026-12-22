@@ -141,13 +141,19 @@ impl Echo {
     fn command(&mut self, command: &str, host: &mut Host) -> bool {
         let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
         let arg = match verb {
-            "wait" | "after" | "save" | "save-large" | "forget" => match arg.strip_suffix(';') {
-                Some(whole) => whole.trim_end(),
+            // The two without an argument are whole with the mark alone; anything before it is no form of theirs.
+            "save-large" | "forget" if arg == ";" => "",
+            "wait" | "after" | "save" => match arg.strip_suffix(" ;") {
+                Some(whole) => whole,
                 None => {
                     self.typed = format!("!{verb} runs once the line ends with \" ;\"");
                     return true;
                 }
             },
+            "save-large" | "forget" => {
+                self.typed = format!("!{verb} takes nothing but \";\"");
+                return true;
+            }
             _ => arg,
         };
         match verb {
@@ -200,7 +206,6 @@ impl Echo {
                 let (wait, after) = if verb == "wait" { (Some(seconds), None) } else { (None, Some(seconds)) };
                 host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait, after }, &[]);
             }
-            "save" if arg.is_empty() => self.typed = "nothing to save; !forget ; forgets the record".into(),
             "save" | "forget" => {
                 let request = self.request();
                 host.save(request, if verb == "save" { arg.as_bytes() } else { &[] });

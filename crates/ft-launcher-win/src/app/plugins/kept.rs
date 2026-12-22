@@ -146,9 +146,10 @@ fn temp_of(file: &Path) -> PathBuf {
     file.with_extension("tmp")
 }
 
-/// The record goes, and what a cut write left of one.
+/// What a cut write left goes, then the record: when either will not go, the record is still there.
 fn forget(file: &Path) -> io::Result<()> {
-    delete(&temp_of(file)).and(delete(file))
+    delete(&temp_of(file))?;
+    delete(file)
 }
 
 /// The mark and the plug-in's bytes: the mark's length in one byte, the mark, the bytes.
@@ -167,8 +168,12 @@ fn delete(file: &Path) -> io::Result<()> {
 /// The plug-in was removed: its record goes. One that will not go now goes at the next start ([`sweep`]).
 pub fn remove(data_dir: &Path, id: &str) {
     let _disk = disk();
-    if let Err(e) = forget(&file_of(data_dir, id)) {
-        log(&format!("plugins: the record of {id} could not be deleted ({e}); tried again at the next start"));
+    let file = file_of(data_dir, id);
+    // Both are tried: one that will not go keeps the other from nothing.
+    for path in [temp_of(&file), file] {
+        if let Err(e) = delete(&path) {
+            log(&format!("plugins: the record of {id} could not be deleted ({e}); tried again at the next start"));
+        }
     }
 }
 
@@ -335,6 +340,21 @@ mod tests {
             }
             assert_eq!(std::fs::read_dir(dir.join(FOLDER)).unwrap().count(), 0);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy that will not go (a folder stands in for a file held open): forgetting fails and the record stays, a
+    /// removal takes the record all the same.
+    #[test]
+    fn a_copy_that_will_not_go_fails_a_forgetting_whole_and_not_a_removal() {
+        let dir = data("held");
+        let k = Keeper::new(&dir, "p", Some("17"));
+        k.save(b"key", &always);
+        std::fs::create_dir(temp_of(&k.file)).unwrap();
+        assert_eq!(k.save(b"", &always), SaveOutcome::Failed);
+        assert_eq!(k.load(), Record::Data(b"key".to_vec()));
+        remove(&dir, "p");
+        assert!(!k.file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -172,7 +172,7 @@ fn a_request_waits_and_is_held_as_long_as_it_says() {
     let actions = s.input("!after 20 https://api.example.com/x ;").unwrap();
     assert!(matches!(&actions[0], Action::Http { after, .. } if *after == Duration::from_secs(20)), "{actions:?}");
     // Typed key by key, nothing is asked for before the line is whole; nor with something that is no number.
-    let line = "!after 20 https://api.example.com/x ;";
+    let line = "!after 20 https://api.example.com/x;y ;";
     for (end, _) in line.char_indices() {
         assert!(matches!(s.input(&line[..end]).unwrap()[..], [Action::Ui(_)]), "{:?}", &line[..end]);
     }
@@ -195,9 +195,14 @@ fn a_record_is_handed_over_at_open_and_saved_through_the_program() {
     assert_eq!(actions[0], Action::Save { request: RequestId(0), bytes: "新的".into() });
     assert_eq!(typed(&s.saved(RequestId(0), SaveOutcome::Saved).unwrap()), "saved #0: Saved");
     assert!(s.saved(RequestId(0), SaveOutcome::Saved).unwrap().is_empty(), "an answered request is not open");
-    let line = "!save-large ;";
-    for (end, _) in line.char_indices() {
-        assert!(matches!(s.input(&line[..end]).unwrap()[..], [Action::Ui(_)]), "typed so far: {:?}", &line[..end]);
+    // Typed key by key, nothing is saved or forgotten before the line is whole, nor by a line of another form.
+    for line in ["!save-large ;", "!save a;b ;"] {
+        for (end, _) in line.char_indices() {
+            assert!(matches!(s.input(&line[..end]).unwrap()[..], [Action::Ui(_)]), "typed so far: {:?}", &line[..end]);
+        }
+    }
+    for other in ["!forget abc ;", "!forget", "!save ;", "!save-large x ;"] {
+        assert!(matches!(s.input(other).unwrap()[..], [Action::Ui(_)]), "{other:?}");
     }
     let actions = s.input("!forget ;").unwrap();
     assert_eq!(actions[0], Action::Save { request: RequestId(1), bytes: vec![] }, "nothing in it forgets it");
