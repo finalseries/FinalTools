@@ -2,7 +2,7 @@
 //! Coordinates are signed Win32 virtual-screen coordinates. DPI scales UI only.
 mod detect;
 mod selection;
-pub use detect::{detectable, Kind, TopLevel, Traits, Windows};
+pub use detect::{detectable, Kind, TopLevel, Traits};
 pub use selection::{Direction, Effect, Hit, Input, Marks, Purpose, Region};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

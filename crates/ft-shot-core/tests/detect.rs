@@ -2,7 +2,7 @@ use ft_shot_core::{
     region::{
         detectable, DesktopRect, Direction, Effect,
         Input::{self, *},
-        Kind, Layout, Marks, Monitor, Point, Purpose, Region, TopLevel, Traits, Windows,
+        Kind, Layout, Marks, Monitor, Point, Purpose, Region, TopLevel, Traits,
     },
     settings::Selection,
 };
@@ -60,8 +60,7 @@ fn backdrop(frame: DesktopRect) -> TopLevel {
     }
 }
 fn region(layout: Layout, purpose: Purpose, front_to_back: &[TopLevel]) -> Region {
-    let windows = Windows::new(&layout, front_to_back).unwrap();
-    Region::with_windows(layout, purpose, windows)
+    Region::with_windows(layout, purpose, front_to_back).unwrap()
 }
 fn plain(layout: Layout, frame: DesktopRect) -> Region {
     region(layout, TOOLBAR, &[window(frame)])
@@ -205,6 +204,34 @@ fn windows_under_a_raised_desktop_are_not_snap_targets() {
         let mut s = region(layout.clone(), TOOLBAR, &list);
         drag(&mut s, p(100, 100), p(403, 203));
         assert_eq!(s.rect(), Some(r(100, 100, right, 203)));
+    }
+}
+
+#[test]
+fn backdrops_on_each_monitor_cover_a_window_together() {
+    let left = backdrop(r(0, 0, 1920, 1080));
+    let right = backdrop(r(1920, 0, 5760, 2160));
+    // Also reaches into the gap below the left monitor, where nothing shows.
+    let w = window(r(1800, 500, 2200, 1500));
+    // Two backdrops can also share one monitor.
+    let upper = backdrop(r(1920, 0, 5760, 900));
+    let lower = backdrop(r(1920, 900, 5760, 2160));
+    let hole = backdrop(r(1920, 901, 5760, 2160));
+    for (list, edge) in [
+        (vec![left, right, w], 1803),
+        (vec![right, left, w], 1803),
+        (vec![left, lower, upper, w], 1803),
+        (vec![left, upper, hole, w], 1800),
+        (vec![left, w], 1800),
+        (vec![right, w], 1800),
+        (vec![left, w, right], 1800),
+        (vec![w, left, right], 1800),
+    ] {
+        let mut s = region(mixed(), TOOLBAR, &list);
+        assert_eq!(
+            draw(&mut s, p(100, 100), p(1803, 203)),
+            Some(r(100, 100, edge, 203))
+        );
     }
 }
 
@@ -871,8 +898,7 @@ fn window_types_cannot_be_printed() {
         Probe::<Point>::PRINTS,
         Probe::<Traits>::PRINTS,
         Probe::<TopLevel>::PRINTS,
-        Probe::<Windows>::PRINTS,
         Probe::<Region>::PRINTS,
     ];
-    assert_eq!(printable, [true, false, false, false, false]);
+    assert_eq!(printable, [true, false, false, false]);
 }

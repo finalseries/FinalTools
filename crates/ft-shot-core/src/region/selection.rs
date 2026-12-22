@@ -1,8 +1,9 @@
 use super::{
-    detect::{beyond_click, Edge, Edges, Windows},
+    detect::{beyond_click, Edge, Edges, TopLevel, Windows},
     DesktopRect, Layout, Point,
 };
 use crate::settings::Selection;
+use std::collections::TryReserveError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
@@ -145,12 +146,18 @@ impl Region {
     }
 
     /// Window detection is on for this capture: clicks pick a window and
-    /// dragged edges snap.
-    pub fn with_windows(layout: Layout, purpose: Purpose, windows: Windows) -> Self {
-        Self {
+    /// dragged edges snap. `front_to_back` holds detectable windows and
+    /// backdrops only.
+    pub fn with_windows(
+        layout: Layout,
+        purpose: Purpose,
+        front_to_back: &[TopLevel],
+    ) -> Result<Self, TryReserveError> {
+        let windows = Windows::new(&layout, front_to_back)?;
+        Ok(Self {
             windows: Some(windows),
             ..Self::new(layout, purpose)
-        }
+        })
     }
 
     pub fn layout(&self) -> &Layout {

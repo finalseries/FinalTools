@@ -2,7 +2,7 @@
 //! only: no handle, title or program ever reaches this module. Nothing here
 //! implements Debug, so a window list cannot end up in a log.
 use super::{DesktopRect, Layout, Monitor, Point};
-use std::collections::TryReserveError;
+use std::{collections::TryReserveError, iter::once};
 
 const CLICK: i64 = 3;
 const SNAP: i32 = 5;
@@ -55,7 +55,8 @@ pub struct TopLevel {
 }
 
 /// Immutable for the whole capture, so later window changes have no effect.
-pub struct Windows {
+/// Every method takes the layout that built it. `Region` keeps the two together.
+pub(super) struct Windows {
     // Front to back.
     list: Vec<(DesktopRect, Kind)>,
     // Grid lines, sorted and unique.
@@ -64,20 +65,17 @@ pub struct Windows {
 }
 
 impl Windows {
-    /// `front_to_back` holds detectable windows and backdrops only.
-    pub fn new(layout: &Layout, front_to_back: &[TopLevel]) -> Result<Self, TryReserveError> {
+    pub(super) fn new(
+        layout: &Layout,
+        front_to_back: &[TopLevel],
+    ) -> Result<Self, TryReserveError> {
         let mut list: Vec<(DesktopRect, Kind)> = Vec::new();
         list.try_reserve_exact(front_to_back.len())?;
         for window in front_to_back {
             let Some(rect) = clip(layout, window) else {
                 continue;
             };
-            // "Show desktop" raises the backdrop. Nothing it covers is on
-            // screen, unlike a window behind another window.
-            let covered = list
-                .iter()
-                .any(|&(r, kind)| kind == Kind::Backdrop && rect.intersection(r) == Some(rect));
-            if !covered {
+            if !under_backdrops(layout, &list, rect) {
                 list.push((rect, window.kind));
             }
         }
@@ -179,6 +177,33 @@ fn clip(layout: &Layout, window: &TopLevel) -> Option<DesktopRect> {
             .max_by_key(|&r| area(r));
     }
     frame.intersection(layout.bounds())
+}
+
+/// "Show desktop" raises the backdrop, which can be one window per monitor.
+/// What they cover together is not on screen. A window behind other windows
+/// is not on screen either, but still counts.
+fn under_backdrops(layout: &Layout, above: &[(DesktopRect, Kind)], rect: DesktopRect) -> bool {
+    let backdrops = || {
+        let all = above.iter().filter(|(_, kind)| *kind == Kind::Backdrop);
+        all.map(|(r, _)| *r)
+    };
+    // From any uncovered point, going left and up ends at one of these.
+    let uncovered = |part: DesktopRect| {
+        let mut xs = once(part.left).chain(backdrops().map(|r| r.right));
+        xs.any(|x| {
+            let mut ys = once(part.top).chain(backdrops().map(|r| r.bottom));
+            ys.any(|y| {
+                let p = Point { x, y };
+                part.contains(p) && !backdrops().any(|r| r.contains(p))
+            })
+        })
+    };
+    // Gaps between monitors show nothing, so only the parts on them matter.
+    let mut parts = layout
+        .monitors()
+        .iter()
+        .filter_map(|m| m.rect.intersection(rect));
+    backdrops().any(|r| r.intersection(rect).is_some()) && !parts.any(uncovered)
 }
 
 /// Whether the pointer has left the click tolerance of a press, in logical
