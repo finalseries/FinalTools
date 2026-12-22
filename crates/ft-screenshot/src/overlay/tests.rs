@@ -727,7 +727,7 @@ fn display_change_reports_unexported_text_and_preserves_incoming_dialog_flag() {
         });
         assert!(state.dialog);
         assert_eq!(state.unexported_marks, discarded_marks);
-        o.display_changed.set(true);
+        o.check_layout.set(true);
         assert_eq!(
             o.finished(
                 false,
@@ -738,6 +738,37 @@ fn display_change_reports_unexported_text_and_preserves_incoming_dialog_flag() {
             Err(Notice::DisplayChanged { discarded_marks })
         );
     }
+}
+
+#[test]
+fn a_display_message_without_a_new_layout_keeps_the_capture() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let finish = |o: &Overlay<Solid>| {
+        o.check_layout.set(true);
+        o.finished(
+            false,
+            &mut Output::default(),
+            &mut PinBoard::default(),
+            &mut [0; 16],
+        )
+    };
+    let changed = Err(Notice::DisplayChanged {
+        discarded_marks: false,
+    });
+    let mut o = ready();
+    assert_eq!(finish(&o), changed);
+    let purpose = o.purpose;
+    let real = snapshot().unwrap();
+    *o.region.get_mut() = Region::new(real.clone(), purpose);
+    assert_eq!(finish(&o), Ok(false));
+    assert!(!o.check_layout.get());
+    // One monitor scaled differently is a change even at the same place.
+    let mut monitors = real.monitors().to_vec();
+    monitors[0].dpi += 24;
+    *o.region.get_mut() = Region::new(Layout::new(monitors).unwrap(), purpose);
+    assert_eq!(finish(&o), changed);
 }
 
 #[test]
@@ -1536,7 +1567,7 @@ fn escape_and_a_display_change_cancel_a_pending_pick() {
             o.key(VK_ESCAPE, false, false);
             Ok(true)
         } else {
-            o.display_changed.set(true);
+            o.check_layout.set(true);
             Err(Notice::DisplayChanged {
                 discarded_marks: false,
             })

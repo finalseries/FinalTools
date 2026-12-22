@@ -112,7 +112,6 @@ pub(crate) struct Overlay<F = Frozen> {
     picker: RefCell<Option<ColorPickerJob>>,
     confirm: RefCell<Option<DiscardConfirm>>,
     confirm_requested: Cell<bool>,
-    display_changed: Cell<bool>,
     render_error: Cell<Option<Notice>>,
     view_stale: Cell<bool>,
     toolbar: Cell<Option<toolbar::Bar>>,
@@ -337,7 +336,6 @@ impl<F: Background> Overlay<F> {
             picker: RefCell::default(),
             confirm: RefCell::default(),
             confirm_requested: Cell::default(),
-            display_changed: Cell::default(),
             render_error: Cell::default(),
             view_stale: Cell::default(),
             controller: RefCell::new(Capture::new(primary, SaveOptions::from(settings), None)),
@@ -400,9 +398,6 @@ impl<F: Background> Overlay<F> {
     ) -> Result<bool, Notice> {
         if self.close.get() {
             return Ok(true);
-        }
-        if self.display_changed.get() {
-            return Err(changed(self.annotate.borrow().marks()));
         }
         if let Some(n) = self.error.take() {
             return Err(n);
@@ -978,8 +973,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         ),
         WM_CLOSE => overlay.cancel(),
         WM_WTSSESSION_CHANGE if w.0 as u32 == WTS_SESSION_LOCK => overlay.close.set(true),
-        WM_DISPLAYCHANGE | WM_DPICHANGED => overlay.display_changed.set(true),
-        WM_SETTINGCHANGE => overlay.check_layout.set(true),
+        // Also sent when nothing moved or scaled, such as for a new refresh
+        // rate. The frozen image still fits then, so compare before closing.
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => overlay.check_layout.set(true),
         #[cfg(feature = "shot-test-actions")]
         probe::QUERY | probe::KEY | probe::CHANGE | probe::FAIL_OUTPUT => {
             return probe::handle(&overlay, m, w, l)
