@@ -72,6 +72,27 @@ pub fn clipboard() -> crate::source::Reader {
     })
 }
 
+/// The real dialog in the folder of `--files=`, with a state of its own.
+/// The walk or test that opens it clears that afterwards.
+pub fn file_dialog() -> crate::source::dialog::Setup {
+    let folder = std::env::args().find_map(|a| a.strip_prefix("--files=").map(Into::into));
+    crate::source::dialog::Setup {
+        client: windows::core::GUID::from_u128(0x0f7e57f1_1e5d_4a10_b0c5_5c0e09f3f11e),
+        folder,
+    }
+}
+
+/// With `--lose-file`, no file is opened before the walk has deleted it.
+pub fn lose_file(path: &std::path::Path) {
+    let start = std::time::Instant::now();
+    while std::env::args().any(|a| a == "--lose-file")
+        && path.exists()
+        && start.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 #[derive(Default)]
 pub struct Screen {
     overlay: Option<(HWND, HWND)>,

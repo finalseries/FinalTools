@@ -1,158 +1,35 @@
-//! The real program reads a real clipboard, but never the user's: everything
-//! runs on an unnamed window station with a clipboard of its own. The test
-//! starts itself there, and a process it starts in turn proves where it is
-//! before the program is let near a clipboard.
+//! The real program reads a real clipboard, but never the user's, see `kit`.
 #![cfg(not(feature = "shot-test-actions"))]
+
+mod kit;
 
 use ft_screenshot::output::{copy, Image};
 use ft_shot_core::{
     notice::{Notice, PinError},
-    settings::{Context, Settings},
     source::format,
-    wire::{body_len, Action, FromHelper, State, ToHelper, VERSION},
+    wire::{Action, FromHelper, State},
 };
+use kit::{on_private_stations, Helper, HELPER};
 use std::{
-    ffi::c_void,
-    io::{Read, Write},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::{mpsc, Mutex},
+    process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 use windows::{
-    core::{w, BOOL, PCWSTR, PWSTR},
+    core::{w, PCWSTR},
     Win32::{
-        Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::CreateBitmap,
         System::{
-            DataExchange::*,
-            LibraryLoader::GetModuleHandleW,
-            Memory::*,
-            StationsAndDesktops::*,
-            Threading::{
-                GetCurrentThreadId, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
-                PROCESS_INFORMATION, STARTUPINFOW,
-            },
+            DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*,
+            Threading::GetCurrentThreadId,
         },
         UI::WindowsAndMessaging::*,
     },
 };
 
-// Declared here because the bindings want a feature that nothing else needs.
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn CreateWindowStationW(name: PCWSTR, flags: u32, access: u32, _: *const c_void) -> HWINSTA;
-    fn CreateDesktopW(
-        name: PCWSTR,
-        _: *const c_void,
-        _: *const c_void,
-        flags: u32,
-        access: u32,
-        _: *const c_void,
-    ) -> HDESK;
-}
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateProcessW(
-        program: PCWSTR,
-        line: PWSTR,
-        _: *const c_void,
-        _: *const c_void,
-        inherit: BOOL,
-        flags: u32,
-        environment: *const c_void,
-        folder: PCWSTR,
-        startup: *const STARTUPINFOW,
-        made: *mut PROCESS_INFORMATION,
-    ) -> BOOL;
-}
-
-/// Names the station on the way into it.
-const STATION: &str = "FT_SHOT_TEST_STATION";
-const HELPER: &str = env!("CARGO_BIN_EXE_ft-screenshot");
 const TEXT: u32 = 13;
 const PNG: PCWSTR = w!("PNG");
-
-fn name(object: HANDLE) -> String {
-    let mut buf = [0u16; 128];
-    unsafe {
-        let size = size_of_val(&buf) as u32;
-        GetUserObjectInformationW(object, UOI_NAME, Some(buf.as_mut_ptr().cast()), size, None)
-            .unwrap();
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap();
-    String::from_utf16_lossy(&buf[..end])
-}
-
-/// Station and desktop of this thread.
-fn place() -> String {
-    unsafe {
-        let station = GetProcessWindowStation().unwrap();
-        let desktop = GetThreadDesktop(GetCurrentThreadId()).unwrap();
-        format!("{}\\{}", name(HANDLE(station.0)), name(HANDLE(desktop.0)))
-    }
-}
-
-/// Panics on any process that is not on the private station.
-fn check_station() {
-    let expected = std::env::var(STATION).expect("started by its own test only");
-    assert!(!expected.starts_with("WinSta0"));
-    assert_eq!(place(), expected);
-}
-
-/// One at a time: within a logon session, every unnamed station is the same one.
-static STATION_USE: Mutex<()> = Mutex::new(());
-
-/// Runs `test` of this file on a station of its own and expects it to pass.
-fn on_private_station(test: &str) {
-    let _guard = STATION_USE.lock().unwrap_or_else(|e| e.into_inner());
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    unsafe {
-        let own = GetProcessWindowStation().unwrap();
-        let station = CreateWindowStationW(PCWSTR::null(), 0, 0x37f, std::ptr::null());
-        assert!(!station.is_invalid());
-        // The desktop goes to the station of the process. No thread moves.
-        SetProcessWindowStation(station).unwrap();
-        let null = std::ptr::null;
-        let desktop = CreateDesktopW(w!("ft-shot"), null(), null(), 0, 0x1000_0000, null());
-        SetProcessWindowStation(own).unwrap();
-        assert!(!desktop.is_invalid());
-        let place = format!("{}\\ft-shot", name(HANDLE(station.0)));
-        // Inherited by the new process.
-        std::env::set_var(STATION, &place);
-        let program = std::env::current_exe().unwrap();
-        let program = program.to_str().unwrap();
-        let mut line = wide(&format!(
-            "\"{program}\" --exact {test} --ignored --nocapture --test-threads=1"
-        ));
-        let mut place = wide(&place);
-        let startup = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: PWSTR(place.as_mut_ptr()),
-            ..Default::default()
-        };
-        let mut made = PROCESS_INFORMATION::default();
-        CreateProcessW(
-            PCWSTR(wide(program).as_ptr()),
-            PWSTR(line.as_mut_ptr()),
-            null(),
-            null(),
-            true.into(),
-            0,
-            null(),
-            PCWSTR::null(),
-            &startup,
-            &mut made,
-        )
-        .unwrap();
-        WaitForSingleObject(made.hProcess, 60_000);
-        let mut code = 0;
-        GetExitCodeProcess(made.hProcess, &mut code).unwrap();
-        let _ = TerminateProcess(made.hProcess, 1);
-        let _ = CloseHandle(made.hThread);
-        let _ = CloseHandle(made.hProcess);
-        assert_eq!(code, 0, "{test}");
-    }
-}
 
 enum Block {
     Bytes(u32, Vec<u8>),
@@ -365,61 +242,21 @@ fn read() -> Result<Picture, u8> {
     })
 }
 
-/// The whole program and the host's side of the protocol.
-struct Helper {
-    child: Child,
-    input: Option<ChildStdin>,
-    said: mpsc::Receiver<FromHelper>,
+on_private_stations! {
+    every_kind_of_source
+    no_picture
+    held_by_another_program
+    a_source_that_does_not_answer
+    timing
+    the_whole_helper
 }
 
-impl Helper {
-    fn new() -> Self {
-        let mut child = Command::new(HELPER)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut pipe = child.stdout.take().unwrap();
-        let (tx, said) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut header = [0; 4];
-            while pipe.read_exact(&mut header).is_ok() {
-                let mut bytes = header.to_vec();
-                bytes.resize(4 + body_len(&header).unwrap(), 0);
-                pipe.read_exact(&mut bytes[4..]).unwrap();
-                if tx.send(FromHelper::decode(&bytes).unwrap()).is_err() {
-                    break;
-                }
-            }
-        });
-        let input = child.stdin.take();
-        let mut helper = Self { child, input, said };
-        helper.send(ToHelper::Hello { version: VERSION });
-        assert_eq!(helper.next(), FromHelper::Ready {});
-        helper
-    }
+trait Clipboard {
+    fn pin_clipboard(&mut self);
+    fn fails(&self, reason: PinError);
+}
 
-    fn send(&mut self, message: ToHelper) {
-        let bytes = message.encode().unwrap();
-        self.input.as_mut().unwrap().write_all(&bytes).unwrap();
-    }
-
-    fn run(&mut self, action: Action) {
-        self.send(ToHelper::Run {
-            action,
-            trigger_window: 0,
-            settings: Box::new(Settings::defaults(&Context {
-                pictures: r"C:\Pictures",
-                installed: &|_| false,
-            })),
-        });
-    }
-
-    fn next(&self) -> FromHelper {
-        self.said.recv_timeout(Duration::from_secs(5)).unwrap()
-    }
-
+impl Clipboard for Helper {
     fn pin_clipboard(&mut self) {
         self.run(Action::PinClipboard);
         let loading = State {
@@ -434,71 +271,6 @@ impl Helper {
         assert_eq!(self.next(), FromHelper::Notice(notice));
         assert_eq!(self.next(), FromHelper::State(State::default()));
     }
-
-    /// The picture was read. It waits for a desktop with a user, which this
-    /// station does not have.
-    fn waits(&self, time: Duration) {
-        let said = self.said.recv_timeout(time);
-        assert_eq!(said, Err(mpsc::RecvTimeoutError::Timeout));
-    }
-
-    /// The host is gone.
-    fn end(mut self) {
-        self.input = None;
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Each `station::<name>` runs only there, started by the test `<name>`.
-macro_rules! on_private_stations {
-    ($($name:ident)+) => {
-        $(#[test]
-        fn $name() {
-            on_private_station(concat!("station::", stringify!($name)));
-        })+
-
-        mod station {
-            $(#[test]
-            #[ignore = "started by its own test on a private station"]
-            fn $name() {
-                super::check_children();
-                super::on_station::$name();
-            })+
-        }
-    };
-}
-
-on_private_stations! {
-    every_kind_of_source
-    no_picture
-    held_by_another_program
-    a_source_that_does_not_answer
-    timing
-    the_whole_helper
-}
-
-#[test]
-#[ignore = "started by the other tests on a private station"]
-fn probe() {
-    check_station();
-}
-
-/// The program is started in the same way as this probe.
-fn check_children() {
-    check_station();
-    let probe = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "probe", "--ignored"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(probe.status.success(), "a child process left the station");
 }
 
 mod on_station {
@@ -571,7 +343,7 @@ mod on_station {
     }
 
     pub fn held_by_another_program() {
-        let mut helper = Helper::new();
+        let mut helper = Helper::new(&[]);
         let _source = Source::new(vec![Block::Bytes(format::V5, v5(true))]);
         for (held, works) in [(500, true), (1_800, false)] {
             let (tx, rx) = mpsc::channel();
@@ -617,7 +389,7 @@ mod on_station {
         {
             let _source = Source::new(vec![Block::Late(format::V5, Duration::from_secs(1))]);
             assert_eq!(read().unwrap().width, 2);
-            let mut helper = Helper::new();
+            let mut helper = Helper::new(&[]);
             helper.pin_clipboard();
             helper.waits(Duration::from_millis(1_800));
             helper.end();
@@ -633,7 +405,7 @@ mod on_station {
             assert!(unsafe { OpenClipboard(None) }.is_ok());
             unsafe { CloseClipboard() }.unwrap();
         }
-        let mut helper = Helper::new();
+        let mut helper = Helper::new(&[]);
         let source = Source::new(vec![Block::Late(format::V5, Duration::from_secs(4))]);
         let start = Instant::now();
         helper.pin_clipboard();
@@ -680,10 +452,7 @@ mod on_station {
     }
 
     pub fn the_whole_helper() {
-        let mut helper = Helper::new();
-        // Not part of this version yet, but the host must not wait for it.
-        helper.run(Action::PinFile);
-        assert_eq!(helper.next(), FromHelper::State(State::default()));
+        let mut helper = Helper::new(&[]);
         let source = Source::new(vec![Block::Bytes(TEXT, vec![65, 0, 0, 0])]);
         for _ in 0..2 {
             helper.pin_clipboard();

@@ -26,6 +26,9 @@ use windows::{
 };
 
 mod ocr_capture;
+#[allow(dead_code)]
+mod picture_files;
+mod pin_file;
 mod pin_source;
 
 const RESULT: PCWSTR = w!("FinalTools.Screenshot.OcrResult");
@@ -637,6 +640,7 @@ fn main() {
             "pin" => pin(user, other),
             "pin-real" => pin_real(user),
             "pin-source" => pin_source::run(user),
+            "pin-file" => pin_file::run(user, other),
             "capture" => ocr_capture::run(),
             "capture-refused" => ocr_capture::refused(),
             "capture-timeout" => ocr_capture::timeout(),

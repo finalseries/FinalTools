@@ -13,8 +13,9 @@ shot-test-actions = ["ft-shot-core/shot-test-actions"]
 
 [dependencies]
 ft-shot-core = { path = "../ft-shot-core", version = "0.0.0" }
-image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.9", default-features = false, features = ["gif", "jpeg", "png"] }
 windows-core = "0.101"
+zune-jpeg = "0.5"
 
 [dependencies.windows]
 version = "0.101"
@@ -53,6 +54,10 @@ features = [
 
 [[example]]
 name = "shot-clipboard"
+required-features = ["shot-test-actions"]
+
+[[example]]
+name = "shot-files"
 required-features = ["shot-test-actions"]
 
 [[example]]

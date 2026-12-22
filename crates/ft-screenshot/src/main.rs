@@ -132,7 +132,11 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let clipboard = source::system();
     #[cfg(feature = "shot-test-actions")]
     let clipboard = acceptance::clipboard();
-    let mut desk = source::Desk::new(clipboard, ocr::wake(control));
+    #[cfg(not(feature = "shot-test-actions"))]
+    let dialog = source::dialog::Setup::default();
+    #[cfg(feature = "shot-test-actions")]
+    let dialog = acceptance::file_dialog();
+    let mut desk = source::Desk::new(clipboard, dialog, ocr::wake(control));
     let mut last_tick = now();
     session.observe(now(), State::default());
     #[cfg(feature = "shot-test-actions")]
@@ -254,6 +258,11 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     if let Err(n) = desk.pin_clipboard(settings.topmost, now()) {
                         report(FromHelper::Notice(n));
                     }
+                } else if action == Action::PinFile {
+                    let back = HWND(trigger_window as usize as *mut _);
+                    if let Err(n) = desk.pin_file(settings.topmost, back) {
+                        report(FromHelper::Notice(n));
+                    }
                 } else {
                     #[cfg(feature = "shot-test-actions")]
                     screen.run(action, trigger_window, &settings, &mut session);
@@ -294,7 +303,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         if unanswered {
             desk.poll_again();
         } else {
-            desk.poll(&mut board, capture.is_some(), &mut notify);
+            desk.poll(&mut board, capture.is_some(), time, &mut notify);
         }
         let copying = board.poll_copies(time);
         let copying = recognition.poll(&board, language.as_deref(), time, &mut notify) || copying;

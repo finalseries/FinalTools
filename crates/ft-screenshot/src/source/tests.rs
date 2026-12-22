@@ -2,7 +2,7 @@ use super::*;
 use crate::pin_window::NATIVE_TEST;
 use ft_shot_core::{notice::PinError, wire::Action};
 use std::{
-    sync::{Mutex, MutexGuard},
+    sync::{atomic::AtomicU64, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -26,6 +26,7 @@ type Read = Result<Pixels, Notice>;
 struct Bench {
     board: PinBoard,
     desk: Desk,
+    now: Arc<AtomicU64>,
     give: Sender<Read>,
     woken: Receiver<()>,
     notices: Vec<Notice>,
@@ -40,11 +41,16 @@ impl Bench {
         let (wake, woken) = mpsc::channel();
         let wake = Mutex::new(wake);
         let read = move || reads.lock().unwrap().recv().unwrap();
+        let mut desk = Desk::new(Arc::new(read), dialog::Setup::default(), move || {
+            let _ = wake.lock().unwrap().send(());
+        });
+        let now = Arc::new(AtomicU64::new(0));
+        let clock = now.clone();
+        desk.clock = Arc::new(move || clock.load(Ordering::SeqCst));
         Self {
             board: PinBoard::default(),
-            desk: Desk::new(Arc::new(read), move || {
-                let _ = wake.lock().unwrap().send(());
-            }),
+            desk,
+            now,
             give,
             woken,
             notices: Vec::new(),
@@ -58,11 +64,16 @@ impl Bench {
         self.woken.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
+    fn pass(&self, time: u64) {
+        self.now.fetch_add(time, Ordering::SeqCst);
+    }
+
     fn poll(&mut self, capturing: bool) {
+        let now = self.now.load(Ordering::SeqCst);
         let notices = &mut self.notices;
         self.board.drain_inputs();
         self.desk
-            .poll(&mut self.board, capturing, &mut |n| notices.push(n));
+            .poll(&mut self.board, capturing, now, &mut |n| notices.push(n));
     }
 
     fn loading(&self) -> bool {
@@ -218,4 +229,288 @@ fn a_4k_picture_becomes_a_pin_in_good_time() {
     assert_eq!(b.pins().len(), 1);
     eprintln!("3840x2160 from pixels to pin: {taken:?}");
     assert!(taken < Duration::from_secs(1));
+}
+
+/// What the dialog does next, and what then becomes of the file.
+enum Step {
+    Enter(Stage),
+    End(Read),
+}
+
+/// Neither a dialog nor a file. Both threads wait for the test.
+struct Fakes {
+    opened: Receiver<isize>,
+    window: Receiver<Arc<dialog::Window>>,
+    close: Sender<Chosen>,
+    refuse: Receiver<Refused>,
+    steps: Sender<Step>,
+}
+
+impl Fakes {
+    fn install(desk: &mut Desk) -> Self {
+        let (open, opened) = mpsc::channel();
+        let (window_tx, window) = mpsc::channel();
+        let (close, closed) = mpsc::channel::<Chosen>();
+        let (refuse_tx, refuse) = mpsc::channel();
+        let (steps, next) = mpsc::channel::<Step>();
+        let dialog = Mutex::new((open, closed, refuse_tx, window_tx));
+        let next = Mutex::new(next);
+        desk.files = Files {
+            choose: Arc::new(move |window, back, refused| {
+                let dialog = dialog.lock().unwrap();
+                dialog.3.send(window).unwrap();
+                dialog.0.send(back.0 as isize).unwrap();
+                dialog.2.send(refused).unwrap();
+                dialog.1.recv().unwrap()
+            }),
+            load: Arc::new(move |path, _, enter| {
+                assert_eq!(path, Path::new("a.png"));
+                loop {
+                    match next.lock().unwrap().recv().unwrap() {
+                        Step::Enter(stage) => enter(stage),
+                        Step::End(read) => return read,
+                    }
+                }
+            }),
+        };
+        Self {
+            opened,
+            window,
+            close,
+            refuse,
+            steps,
+        }
+    }
+}
+
+impl Bench {
+    fn wait(&mut self) {
+        self.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+        self.poll(false);
+    }
+
+    fn dialog(&self) -> bool {
+        self.desk.merge_state(State::default()).dialog
+    }
+
+    /// Asks for a file and chooses one.
+    fn choose(&mut self, fakes: &Fakes) {
+        self.desk.pin_file(true, HWND::default()).unwrap();
+        fakes.close.send(Ok(Some("a.png".into()))).unwrap();
+        self.wait();
+        assert!(self.loading() && !self.dialog());
+    }
+}
+
+fn unreadable() -> Notice {
+    Notice::PinFailed {
+        reason: PinError::Unreadable,
+    }
+}
+
+#[test]
+fn a_chosen_file_becomes_a_pin_and_there_is_one_dialog_at_a_time() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    let back = HWND(1234 as *mut _);
+    b.desk.pin_file(false, back).unwrap();
+    // The setting and the window of the first press count.
+    b.desk.pin_file(true, HWND::default()).unwrap();
+    assert_eq!(fakes.opened.recv().unwrap(), 1234);
+    b.poll(false);
+    assert!(b.dialog() && !b.loading());
+    // The clipboard works meanwhile.
+    b.desk.pin_clipboard(true, 0).unwrap();
+    b.read(picture(false));
+    b.poll(false);
+    let old = b.pins();
+    assert_eq!(old.len(), 1);
+    fakes.close.send(Ok(Some("a.png".into()))).unwrap();
+    b.wait();
+    assert!(!b.dialog() && b.loading());
+    fakes.steps.send(Step::End(picture(true))).unwrap();
+    b.wait();
+    let new = b.pins().into_iter().find(|h| !old.contains(h)).unwrap();
+    assert!(!topmost(new) && !b.loading());
+    assert_eq!(b.notices, [Notice::PinReducedDepth]);
+    assert!(fakes.opened.try_recv().is_err());
+    // Now there can be another one.
+    b.desk.pin_file(true, back).unwrap();
+    fakes.opened.recv_timeout(Duration::from_secs(5)).unwrap();
+    fakes.close.send(Ok(None)).unwrap();
+    b.wait();
+}
+
+#[test]
+fn a_cancelled_dialog_leaves_nothing_behind() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    b.desk.pin_file(true, HWND::default()).unwrap();
+    fakes.close.send(Ok(None)).unwrap();
+    b.wait();
+    assert!(!b.dialog() && !b.loading());
+    assert!(b.pins().is_empty() && b.notices.is_empty());
+    // It could not be shown at all.
+    b.desk.pin_file(true, HWND::default()).unwrap();
+    fakes.close.send(Err(unreadable())).unwrap();
+    b.wait();
+    assert!(!b.dialog() && !b.loading());
+    assert_eq!(b.notices, [unreadable()]);
+}
+
+#[test]
+fn a_web_address_is_reported_while_the_dialog_stays() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    b.desk.pin_file(true, HWND::default()).unwrap();
+    let refused = fakes.refuse.recv().unwrap();
+    for times in 1..=2 {
+        refused();
+        b.wait();
+        assert!(b.dialog());
+        assert_eq!(b.notices.len(), times);
+    }
+    let reason = PinError::WebAddress;
+    assert_eq!(b.notices[0], Notice::PinFailed { reason });
+    fakes.close.send(Ok(None)).unwrap();
+    b.wait();
+}
+
+#[test]
+fn a_file_is_given_up_only_when_nothing_more_arrives() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    b.choose(&fakes);
+    for _ in 0..3 {
+        b.pass(29_999);
+        fakes.steps.send(Step::Enter(Stage::Loading)).unwrap();
+        b.wait();
+    }
+    b.pass(29_999);
+    b.poll(false);
+    assert!(b.loading() && b.notices.is_empty());
+    b.pass(1);
+    b.poll(false);
+    assert!(!b.loading());
+    assert_eq!(b.notices, [unreadable()]);
+    // It does arrive after all.
+    fakes.steps.send(Step::End(picture(false))).unwrap();
+    b.wait();
+    assert!(b.pins().is_empty() && b.notices.len() == 1);
+    // Decoding may take its time.
+    b.choose(&fakes);
+    fakes.steps.send(Step::Enter(Stage::Decoding)).unwrap();
+    b.wait();
+    b.pass(1_000_000);
+    b.poll(false);
+    assert!(b.loading());
+    fakes.steps.send(Step::End(picture(false))).unwrap();
+    b.wait();
+    assert_eq!(b.pins().len(), 1);
+}
+
+#[test]
+fn a_file_that_cannot_be_used_is_reported_and_the_next_one_works() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    for reason in [
+        PinError::Unsupported,
+        PinError::Damaged,
+        PinError::NotFound,
+        PinError::Unreadable,
+        PinError::PathTooLong,
+    ] {
+        let notice = Notice::PinFailed { reason };
+        b.choose(&fakes);
+        fakes.steps.send(Step::End(Err(notice.clone()))).unwrap();
+        b.wait();
+        assert_eq!(std::mem::take(&mut b.notices), [notice]);
+        assert!(b.pins().is_empty() && !b.loading());
+    }
+    // During a capture the failure would be told, but the pin waits.
+    b.choose(&fakes);
+    fakes.steps.send(Step::End(picture(false))).unwrap();
+    b.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    b.poll(true);
+    assert!(b.pins().is_empty() && b.loading());
+    b.poll(false);
+    assert_eq!(b.pins().len(), 1);
+}
+
+#[test]
+fn a_press_while_the_dialog_goes_away_opens_the_next_one() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    let opened = || fakes.opened.recv_timeout(Duration::from_secs(5)).unwrap();
+    b.desk.pin_file(true, HWND(10 as *mut _)).unwrap();
+    assert_eq!(opened(), 10);
+    // It is hidden, but its end was not heard of yet.
+    fakes.window.recv().unwrap().close();
+    b.desk.pin_file(false, HWND(20 as *mut _)).unwrap();
+    b.desk.pin_file(false, HWND(30 as *mut _)).unwrap();
+    fakes.close.send(Ok(None)).unwrap();
+    b.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Not on top of a capture.
+    b.poll(true);
+    assert!(b.dialog() && fakes.opened.try_recv().is_err());
+    // Still the same request.
+    b.desk.pin_file(false, HWND(40 as *mut _)).unwrap();
+    b.poll(false);
+    assert_eq!(opened(), 20);
+    assert!(b.dialog());
+    fakes.close.send(Ok(None)).unwrap();
+    b.wait();
+    assert!(!b.dialog() && fakes.opened.try_recv().is_err());
+    assert!(b.notices.is_empty());
+}
+
+#[test]
+fn the_time_limit_counts_from_the_arrival_and_not_from_when_it_is_heard_of() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    let enter = |b: &Bench| {
+        fakes.steps.send(Step::Enter(Stage::Loading)).unwrap();
+        b.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    };
+    for (late, given_up) in [(20_000, false), (39_000, true)] {
+        b.choose(&fakes);
+        b.pass(1_000);
+        enter(&b);
+        // This thread is busy, and the next part arrives in the meantime.
+        b.pass(19_000);
+        if late > 20_000 {
+            b.poll(false);
+            assert!(b.loading() && b.notices.is_empty());
+            b.pass(late - 19_000);
+        }
+        enter(&b);
+        b.poll(false);
+        assert_eq!(b.loading(), !given_up);
+        assert_eq!(b.notices.len(), usize::from(given_up));
+        fakes.steps.send(Step::End(picture(false))).unwrap();
+        b.wait();
+        assert_eq!(b.pins().len(), 1);
+    }
+}
+
+#[test]
+fn files_that_load_together_do_not_end_each_others_time() {
+    let mut b = Bench::new();
+    let mut start = |now| {
+        let request = Request {
+            topmost: true,
+            _loading: None,
+        };
+        b.desk.jobs.start(request, Stage::Loading, now).unwrap()
+    };
+    let (first, second) = (start(0), start(1_000));
+    // The first one was in time, but the second one was quicker to say so.
+    for (id, at) in [(second, 30_001), (first, 29_999)] {
+        let entered = Event::Entered(id, Stage::Loading, at);
+        b.desk.events.0.send(entered).unwrap();
+    }
+    b.pass(30_001);
+    b.poll(false);
+    assert!(b.notices.is_empty());
+    assert!(b.desk.jobs.finish(first).is_some() && b.desk.jobs.finish(second).is_some());
 }

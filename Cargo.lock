@@ -1015,6 +1015,7 @@ dependencies = [
  "image",
  "windows 0.101.0",
  "windows-core 0.101.0",
+ "zune-jpeg 0.5.17",
 ]
 
 [[package]]
