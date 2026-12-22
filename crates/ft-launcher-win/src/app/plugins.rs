@@ -227,7 +227,7 @@ impl Installed {
                     if let Some(k) = record.as_ref().and_then(|r| chosen_keywords(r, &f.id, f.mark.as_deref())) {
                         p.keywords = k;
                     }
-                    found.push((p, install::plugin_dir(&root, &f.id), Keeper::new(data_dir, &f.id, f.mark_known.then(|| f.mark.as_deref().unwrap_or_default()))));
+                    found.push((p, install::plugin_dir(&root, &f.id), Keeper::new(data_dir, &f.id)));
                 }
             }
         }
@@ -3648,6 +3648,14 @@ mod panel_tests {
         }
     }
 
+    /// The place of plug-in `p`'s record, read once as at an `Open`, which the scripted plug-in has none of.
+    fn opened(data: &Path) -> Keeper {
+        kept::put(data, "p", "1");
+        let keeper = Keeper::new(data, "p");
+        assert_eq!(keeper.load(), ft_plugin_host::Record::Empty);
+        keeper
+    }
+
     /// A plug-in that saves what is typed, to be opened once.
     fn saver(keeper: Option<Keeper>) -> (Box<dyn Runtime>, Seen) {
         let script: Script = Box::new(|got, _| {
@@ -3679,7 +3687,7 @@ mod panel_tests {
     #[test]
     fn a_plugins_record_is_saved_and_answered() {
         let data = temp_dir("saved");
-        let keeper = Keeper::new(&data, "p", Some("1"));
+        let keeper = opened(&data);
         for (k, outcome, kept) in [(Some(keeper.clone()), SaveOutcome::Saved, ft_plugin_host::Record::Data(b"abc".to_vec())), (None, SaveOutcome::Failed, ft_plugin_host::Record::Empty)] {
             let _ = std::fs::remove_dir_all(data.join(kept::FOLDER));
             let (mut p, tasks, seen) = saving(k);
@@ -3696,7 +3704,7 @@ mod panel_tests {
     #[test]
     fn a_record_outlives_a_panel_closed_at_once_and_nothing_is_saved_after_a_stop() {
         let data = temp_dir("saved-late");
-        let keeper = Keeper::new(&data, "p", Some("1"));
+        let keeper = opened(&data);
         let (mut p, tasks, _) = saving(Some(keeper.clone()));
         p.input("kept");
         assert_eq!(turn_at(&tasks, 0), Turn::Did);
@@ -3718,7 +3726,7 @@ mod panel_tests {
     #[test]
     fn a_late_save_of_an_earlier_panel_does_not_replace_a_newer_record() {
         let data = temp_dir("saved-twice");
-        let keeper = Keeper::new(&data, "p", Some("1"));
+        let keeper = opened(&data);
         let (mut p, tasks, _) = saving(Some(keeper.clone()));
         let (first, newest) = (p.open.as_ref().unwrap().gen, p.newest["p"].clone());
         p.close();
@@ -3743,8 +3751,9 @@ mod panel_tests {
         let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("listed");
         assert_eq!(keeper().load(), ft_plugin_host::Record::Empty, "a folder not made by the installer has none");
         std::fs::create_dir(data.join("plugins").join("spin").join(ft_plugin_store::install::MARK)).unwrap();
-        assert_eq!(keeper().load(), ft_plugin_host::Record::Failed);
-        assert_eq!(keeper().save(b"x", &|| true), SaveOutcome::Failed);
+        let keeper = keeper();
+        assert_eq!(keeper.load(), ft_plugin_host::Record::Failed);
+        assert_eq!(keeper.save(b"x", &|| true), SaveOutcome::Failed);
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -3755,7 +3764,9 @@ mod panel_tests {
         store_over(&data);
         let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("installed");
         install_package(&spinning_package("spin", "0.1.0", "Spin"), "Spin");
-        assert_eq!(keeper().save(b"key", &|| true), SaveOutcome::Saved);
+        let first = keeper();
+        assert_eq!(first.load(), ft_plugin_host::Record::Empty);
+        assert_eq!(first.save(b"key", &|| true), SaveOutcome::Saved);
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
         assert_eq!(keeper().load(), ft_plugin_host::Record::Data(b"key".to_vec()));
         act(PluginsAct::Remove("spin".into()));

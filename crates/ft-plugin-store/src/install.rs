@@ -81,7 +81,7 @@ fn read_if_there(fs: &dyn Fs, p: &Path, max: usize) -> io::Result<Option<Vec<u8>
 
 /// The mark of the plug-in folder `dir`: `None` when it has none (a folder from before the mark, or one not made by
 /// the installer) or one that is not a mark; an error when it could not be read.
-fn read_mark(fs: &dyn Fs, dir: &Path) -> io::Result<Option<String>> {
+pub fn read_mark(fs: &dyn Fs, dir: &Path) -> io::Result<Option<String>> {
     let Some(bytes) = read_if_there(fs, &dir.join(MARK), MAX_MARK)? else { return Ok(None) };
     let text = String::from_utf8(bytes).unwrap_or_default();
     Ok((!text.is_empty() && text.len() <= MAX_MARK && text.bytes().all(|b| b.is_ascii_digit())).then_some(text))
@@ -748,8 +748,6 @@ pub struct Found {
     pub plugin: Result<Plugin, String>,
     /// The folder's [`MARK`], if it holds a readable one.
     pub mark: Option<String>,
-    /// Whether `mark` is the disk's answer: false when the file is there, or may be, and could not be read.
-    pub mark_known: bool,
 }
 
 /// Every folder under `plugins/` whose name is an id, with its manifest checked: the file read, the manifest
@@ -786,7 +784,7 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
                 Ok(m) => (m, Ok(())),
                 Err(e) => (None, Err(format!("{}: {e}", dir.join(MARK).display()))),
             };
-            (Found { id, plugin, mark, mark_known: known.is_ok() }, known)
+            (Found { id, plugin, mark }, known)
         })
         .unzip()
 }
