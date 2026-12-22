@@ -37,6 +37,8 @@ pub struct Theme {
     /// Laid on the ground under a control or a card, and under the pointer.
     pub(crate) raised: Hsla,
     pub(crate) hover: Hsla,
+    /// The two together, for a raised shape under the pointer: its one background is replaced, not laid over.
+    pub(crate) raised_hover: Hsla,
     /// Under selected text in a field.
     pub(crate) selection: Hsla,
     /// The border of a shape, the light caught inside it, and the hairline between two parts.
@@ -61,6 +63,18 @@ fn layer(l: Layer) -> Hsla {
     Hsla::from(rgba(l.colour)).opacity(f32::from(l.alpha) / 255.0)
 }
 
+/// One layer that looks as `over` laid on `under` does.
+fn stacked(under: Layer, over: Layer) -> Hsla {
+    let (u, o) = (rgba(under.colour), rgba(over.colour));
+    let (ua, oa) = (f32::from(under.alpha) / 255.0, f32::from(over.alpha) / 255.0);
+    let a = oa + ua * (1.0 - oa);
+    if a <= 0.0 {
+        return gpui::transparent_black();
+    }
+    let f = |u: f32, o: f32| (o * oa + u * ua * (1.0 - oa)) / a;
+    Rgba { r: f(u.r, o.r), g: f(u.g, o.g), b: f(u.b, o.b), a }.into()
+}
+
 impl From<Palette> for Theme {
     fn from(p: Palette) -> Theme {
         let dark = p.look == Look::Shaded(Shade::Dark);
@@ -82,6 +96,7 @@ impl From<Palette> for Theme {
             light: (none, none),
             raised: none,
             hover: text.opacity(0.08),
+            raised_hover: text.opacity(0.08),
             selection: Hsla::from(rgba(p.selected_background)).opacity(0.45),
             edge: border,
             glint: none,
@@ -93,7 +108,7 @@ impl From<Palette> for Theme {
         let Some(s) = Surface::of(&p) else { return plain };
         // The light helps the text on it: from above under dark text, fading to shade under light text.
         let (light, edge, glint, line, blank, shadow) = if dark {
-            ((none, black().opacity(0.22)), white().opacity(0.14), white().opacity(0.16), white().opacity(0.10), white().opacity(0.14), black().opacity(0.45))
+            ((none, black().opacity(0.14)), white().opacity(0.18), white().opacity(0.24), white().opacity(0.10), white().opacity(0.14), black().opacity(0.45))
         } else {
             ((white().opacity(0.45), white().opacity(0.0)), black().opacity(0.12), white().opacity(0.85), black().opacity(0.09), black().opacity(0.12), black().opacity(0.22))
         };
@@ -110,6 +125,7 @@ impl From<Palette> for Theme {
             light,
             raised: layer(s.raised),
             hover: layer(s.hover),
+            raised_hover: stacked(s.raised, s.hover),
             selection: layer(s.selection),
             edge,
             glint,
@@ -146,6 +162,11 @@ pub fn set(cx: &mut App, palette: Palette) {
     let theme = Theme::from(palette);
     if cx.try_global::<Theme>() != Some(&theme) {
         cx.set_global(theme);
+        // A hidden window draws no frame until it is shown: it is told of the material now, so that it does not come
+        // up in the old one. A window that is being updated is told as it draws ([`crate::glass::Backdrop`]).
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| crate::glass::let_through(&theme, window));
+        }
         cx.refresh_windows();
     }
 }
@@ -188,7 +209,7 @@ mod tests {
                     for behind in [black(), white(), gpui::red(), gpui::blue()] {
                         for lit in [t.light.0, t.light.1] {
                             let ground = behind.blend(t.ground).blend(lit);
-                            for under in [ground, ground.blend(t.hover), ground.blend(t.raised), ground.blend(t.raised).blend(t.hover)] {
+                            for under in [ground, ground.blend(t.hover), ground.blend(t.raised), ground.blend(t.raised_hover)] {
                                 for text in [t.text, t.secondary, t.mark, t.warning, t.disabled] {
                                     let c = contrast(text, under);
                                     assert!(c >= 4.5, "{mode:?} {accent:?}, transparency {transparency}: {c}");
@@ -197,6 +218,22 @@ mod tests {
                                 assert!(c >= 4.5, "{mode:?} {accent:?}: selected text {c}");
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A raised shape under the pointer looks as the hover laid over it does.
+    #[test]
+    fn the_pointer_adds_to_a_raised_shape() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for transparency in [true, false] {
+                let t = Theme::from(Palette::resolve(mode, Accent::Custom(Rgb(0, 95, 184)), System { dark: false, high_contrast: None, transparency }));
+                for ground in [black(), white(), gpui::red()] {
+                    let (one, two) = (Rgba::from(ground.blend(t.raised_hover)), Rgba::from(ground.blend(t.raised).blend(t.hover)));
+                    for (a, b) in [(one.r, two.r), (one.g, two.g), (one.b, two.b)] {
+                        assert!((a - b).abs() < 0.01, "{mode:?}, transparency {transparency}: {one:?} {two:?}");
                     }
                 }
             }

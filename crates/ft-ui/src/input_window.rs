@@ -49,6 +49,7 @@ const CHIP_PAD: f32 = 8.0;
 const CHIP_CLOSE: f32 = 24.0;
 const CLOSE_GLYPH: &str = "\u{E711}";
 const CLOSE_SIZE: f32 = 10.0;
+const CLOSE_MARK: f32 = 18.0;
 const NAME_FONT: f32 = 15.0;
 const SMALL_FONT: f32 = 12.0;
 const GLYPH_SIZE: f32 = 20.0;
@@ -616,6 +617,7 @@ impl Render for InputWindow {
         let close = scene.chip_close.then(|| {
             div()
                 .id("ft-chip-close")
+                .group("ft-chip-close")
                 .debug_selector(|| "ft-chip-close".into())
                 .flex_none()
                 .w(px(CHIP_CLOSE))
@@ -624,12 +626,20 @@ impl Render for InputWindow {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .font_family(GLYPH_FONT)
-                .text_size(px(CLOSE_SIZE))
-                .rounded_full()
-                .hover(|s| s.bg(t.selected_background).text_color(t.selected_text))
                 .on_click(move |_, _, _| chip_host.event(InputEvent::ChipClosed))
-                .child(CLOSE_GLYPH)
+                // The whole end of the capsule takes the click; what shows it is a circle inside that end.
+                .child(
+                    div()
+                        .size(px(CLOSE_MARK))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .font_family(GLYPH_FONT)
+                        .text_size(px(CLOSE_SIZE))
+                        .group_hover("ft-chip-close", |s| s.bg(t.selected_background).text_color(t.selected_text))
+                        .child(CLOSE_GLYPH),
+                )
         });
         let input_row = div()
             .relative()

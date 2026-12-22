@@ -2,7 +2,8 @@
 
 The owner's request: a complete interface in the manner of liquid glass. This document says what the look is, what
 it may never cost, and where each part lives. It changes how the windows are drawn, not what they do: no size the
-hosts place windows by, no key, no event and no setting changed.
+hosts place windows by, no key, no event and no setting changed. One size inside a
+window did: the history preview's info line, and with it the room a picture is fitted to.
 
 ## 1. What binds the look
 
@@ -24,13 +25,18 @@ hosts place windows by, no key, no event and no setting changed.
 - **Shapes.** Buttons, chips and choices are capsules. Cards have corners of 12 units, rows and fields of 9. A
   borderless window has the 8 the system gives it: blur is cut to the system's own corners, and only those.
 - **Lines go.** Parts are told apart by panes and space. The hairlines left are short of the window's sides.
-- **Disabled** controls lie flat: a border and no pane.
+- **Disabled** controls lie flat: a hairline and no pane.
+- **Under the pointer** a control keeps its pane and gets the hover on top.
+- **The keyboard** shows as an accent border. On a control already filled with the accent it is a line in the text's
+  colour inside a ring of the accent.
+- **Switches.** On is the accent with the bead in the colour of its text, so the bead shows on every accent; off is an
+  empty track.
 
 | Window | What it became |
 | --- | --- |
 | Input window | The input row on the ground, the attached content as a capsule, the selected line a pill inset from the edges |
 | Plug-in panel | Capsule buttons, raised fields and lists, a rounded progress bar; a field's placeholder is now in the secondary colour, since the old one fell short of 4.5:1 |
-| History window | The filters as capsules, rows as in the input window, the preview on a raised card behind the pane's content |
+| History window | The selected filter as a capsule, the others as one under the pointer; rows as in the input window; the preview on a raised card behind the pane's content, its info line 36 units high, from 24, to clear the card's corners |
 | Management centre | The rail a pane of its own standing off the window's edges (the rail is 76 units wide, from 64, so that 剪贴板历史 fits in its pill), the pages as pills, every control restyled, the title bar in the tint's colour |
 | Notice | Rounded by the system |
 
@@ -62,9 +68,12 @@ Two rules in `ft_ui::glass` keep the windows inside what is checked:
 
 | Case | Ground |
 | --- | --- |
-| The system's transparency effects are off (read with the mode, again at `WM_SETTINGCHANGE`) | The theme's opaque background; the shapes stay |
+| The system's transparency effects are off (read with the mode, again at `WM_SETTINGCHANGE`) | The theme's opaque background; the shapes stay. On the light one a raised pane is a shade darker than the ground, since white on white would not show |
 | Windows 10 | The same: a window blurred behind lags the pointer that drags it there |
 | High contrast | The system's window colour; borders at full strength, no light, no shadow |
+
+A hidden window is told of a change of material at once, not at its next frame, so it does not come up in the old one.
+GPUI turns the management centre's title bar with the system's mode; the bar is put back to the palette's after it.
 
 ## 5. Where it lives
 
@@ -85,6 +94,9 @@ The blur is GPUI's own `WindowBackgroundAppearance::Blurred`; no dependency and 
   instead would mean capturing whatever the person has open at every summon, and a picture that goes stale.
 - **It does not move.** There is no motion between states, as `docs/07-gpui`, section 6 set aside. A selection that
   slides would also leave its text for a moment on neither ground it was checked on.
+
+- **The rows of the input and history windows do not light up under the pointer.** Those windows come up under a pointer
+  that is standing still, and a second marked row beside the selected one would say something nobody asked.
 
 ## 7. Looking at it
 

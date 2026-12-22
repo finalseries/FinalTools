@@ -390,11 +390,12 @@ struct Look {
     accent: Hsla,
     on_accent: Hsla,
     hover: Hsla,
+    raised_hover: Hsla,
 }
 
 impl Look {
     fn of(t: Theme) -> Look {
-        Look { t, accent: t.selected_background.into(), on_accent: t.selected_text.into(), hover: t.hover }
+        Look { t, accent: t.selected_background.into(), on_accent: t.selected_text.into(), hover: t.hover, raised_hover: t.raised_hover }
     }
 }
 
@@ -406,6 +407,16 @@ fn shared(text: &str) -> SharedString {
 fn pressable(id: (&'static str, usize), look: &Look, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
     let accent = look.accent;
     div().id(id).tab_index(0).cursor_pointer().focus_visible(move |s| s.border_color(accent)).on_click(move |_, _, cx| act(cx))
+}
+
+/// [`pressable`] for one of several of which one is selected. The selected one is filled with the accent, on which a
+/// border of the accent shows nothing: the keyboard on it shows as a line in its text's colour, inside a ring of the
+/// accent around it.
+fn option(id: (&'static str, usize), look: &Look, selected: bool, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+    let (accent, on_accent) = (look.accent, look.on_accent);
+    pressable(id, look, act).when(selected, |d| {
+        d.focus_visible(move |s| s.border_color(on_accent).shadow(vec![BoxShadow::new(px(0.0), px(0.0), accent).spread_radius(px(2.0))]))
+    })
 }
 
 /// The keyboard's place for a button: a Tab stop, as every pressable is.
@@ -542,7 +553,7 @@ impl Centre {
         let host = self.host.clone();
         let icons = scene.rail.iter().enumerate().map(|(i, r)| {
             let host = self.host.clone();
-            pressable(("ft-rail", i), look, move |_| host.event(Event::Rail(i)))
+            option(("ft-rail", i), look, r.selected, move |_| host.event(Event::Rail(i)))
                 .mx(px(3.0))
                 .my(px(2.0))
                 .h(px(RAIL_ITEM - 4.0))
@@ -608,7 +619,7 @@ impl Centre {
         let t = look.t;
         let rows = scene.tabs.iter().enumerate().map(|(i, tab)| {
             let host = self.host.clone();
-            pressable(("ft-tab", i), look, move |_| host.event(Event::Tab(i)))
+            option(("ft-tab", i), look, tab.selected, move |_| host.event(Event::Tab(i)))
                 .h(px(TAB_ITEM))
                 .flex_none()
                 .flex()
@@ -648,9 +659,9 @@ impl Centre {
             Item::Gap => div().h(px(10.0)).flex_none().into_any_element(),
             Item::Switch { id, label, on } => {
                 let (id, on) = (*id, *on);
-                // Under high contrast the system's pair alone; else a white bead in both states.
-                let bead = if !t.high_contrast { gpui::white() } else if on { look.on_accent } else { Hsla::from(t.background) };
-                let off = if t.high_contrast { Hsla::from(t.secondary) } else { t.blank };
+                // On, the pair of a selected row, which reads in every accent. Off, an empty track: under high contrast
+                // an outline alone, in the system's colours.
+                let bead = if on { look.on_accent } else if t.high_contrast { t.text.into() } else { gpui::white() };
                 let knob = div().w(px(20.0)).h(px(16.0)).rounded_full().bg(bead).shadow(vec![BoxShadow::new(px(0.0), px(1.0), t.shadow).blur_radius(px(2.0))]);
                 let track = div()
                     .w(px(40.0))
@@ -661,9 +672,9 @@ impl Centre {
                     .px(px(2.0))
                     .rounded_full()
                     .border_1()
-                    .border_color(if on { look.accent } else if t.high_contrast { off } else { t.edge })
-                    .bg(if on { look.accent } else { off })
-                    .when(on, |d| d.justify_end())
+                    .border_color(t.edge)
+                    .when(!on && !t.high_contrast, |d| d.bg(t.blank))
+                    .when(on, |d| d.accented(&t).justify_end())
                     .child(knob);
                 pressable(("ft-switch", id as usize), look, move |_| host.event(Event::Click(id)))
                     .min_h(px(CONTROL))
@@ -671,9 +682,13 @@ impl Centre {
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
+                    // Room for the keyboard's border around the track, which stays in line with the page's edge.
+                    .px(px(6.0))
+                    .ml(px(-7.0))
                     .rounded(px(glass::ROW_RADIUS))
                     .border_1()
                     .border_color(gpui::transparent_black())
+                    .hover(|s| s.bg(look.hover))
                     .child(track)
                     .child(div().text_color(t.text).child(shared(label)))
                     .into_any_element()
@@ -683,7 +698,7 @@ impl Centre {
                 let pills = options.iter().enumerate().map(|(i, o)| {
                     let host = host.clone();
                     let chosen = *selected == Some(i);
-                    pressable(("ft-choice", (id as usize) << 8 | i), look, move |_| host.event(Event::Choose(id, i)))
+                    option(("ft-choice", (id as usize) << 8 | i), look, chosen, move |_| host.event(Event::Choose(id, i)))
                         .h(px(CONTROL))
                         .flex_none()
                         .flex()
@@ -694,9 +709,20 @@ impl Centre {
                         .rounded_full()
                         .whitespace_nowrap()
                         .when(chosen, |d| d.accented(&t).text_color(look.on_accent))
-                        .when(!chosen, |d| d.raised(&t).text_color(t.text).hover(|s| s.bg(look.hover)))
+                        .when(!chosen, |d| d.raised(&t).text_color(t.text).hover(|s| s.bg(look.raised_hover)))
                         .children(o.swatch.map(|(r, g, b)| {
-                            div().size(px(12.0)).flex_none().rounded_full().border_1().border_color(if chosen { look.on_accent } else { t.edge }).bg(gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)))
+                            // The chosen one lies on a pill of its own colour: a ring with a dot in it.
+                            div()
+                                .size(px(12.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if chosen { look.on_accent } else { t.edge })
+                                .bg(gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)))
+                                .when(chosen, |d| d.child(div().size(px(6.0)).rounded_full().bg(look.on_accent)))
                         }))
                         .child(shared(&o.label))
                 });
@@ -774,7 +800,7 @@ impl Centre {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .when(*recording, |d| d.border_color(look.accent).text_color(t.secondary))
-                            .when(!*recording, |d| d.text_color(t.text).hover(|s| s.bg(look.hover)))
+                            .when(!*recording, |d| d.text_color(t.text).hover(|s| s.bg(look.raised_hover)))
                             .child(shared(text)),
                     )
                     .into_any_element()
@@ -798,10 +824,10 @@ impl Centre {
                             .raised(&t)
                             .when(named, |d| d.border_color(look.accent))
                             .text_color(t.text)
-                            .hover(|s| s.bg(look.hover))
+                            .hover(|s| s.bg(look.raised_hover))
                             .child(shared(&b.label))
                     } else {
-                        base(div().id(("ft-button", id as usize))).text_color(t.disabled).child(shared(&b.label))
+                        base(div().id(("ft-button", id as usize))).border_color(t.line).text_color(t.disabled).child(shared(&b.label))
                     });
                 }
                 div().flex().flex_row().flex_wrap().gap(px(8.0)).children(made).into_any_element()
@@ -1060,6 +1086,8 @@ impl Render for Centre {
                 }
             }))
             .child(glass::ground(&t))
+            // Where the title bar, which nothing shows through, meets the glass.
+            .child(glass::hairline(&t, 0.0).top_0())
             .child(rail)
             .children(tabs)
             .child(page)

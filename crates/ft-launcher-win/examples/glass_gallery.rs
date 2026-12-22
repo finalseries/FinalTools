@@ -372,7 +372,7 @@ impl history::HistoryHost for History {
     fn event(&self, _: history::HistoryEvent) {}
 }
 
-struct Centre;
+struct Centre(Shade);
 
 impl centre::CentreHost for Centre {
     fn scene(&self) -> Rc<centre::Scene> {
@@ -383,7 +383,7 @@ impl centre::CentreHost for Centre {
             ('\u{EA86}', "插件"),
             ('\u{E713}', "设置"),
         ];
-        let accents = Preset::ALL.map(|p| ft_prefs_core::palette::preset_colour(p, Shade::Light));
+        let accents = Preset::ALL.map(|p| ft_prefs_core::palette::preset_colour(p, self.0));
         let names = ["蓝", "青", "绿", "紫", "粉", "红", "橙", "石墨"];
         let items = vec![
             Item::Choice {
@@ -623,9 +623,12 @@ fn main() {
                 h.set_rounded(true);
                 show(h.hwnd(), 760.0, 436.0, &palette);
             }),
-            "centre" => centre::open(cx, Rc::new(Centre), "FinalTools", move |h| {
-                show(h.expect("the window").hwnd(), 860.0, 660.0, &palette)
-            }),
+            "centre" => centre::open(
+                cx,
+                Rc::new(Centre(if dark { Shade::Dark } else { Shade::Light })),
+                "FinalTools",
+                move |h| show(h.expect("the window").hwnd(), 860.0, 660.0, &palette),
+            ),
             "panel" => input::open(
                 cx,
                 Rc::new(Input {

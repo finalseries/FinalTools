@@ -33,7 +33,11 @@ use crate::theme::{Theme, UI_FONT};
 /// The preview pane's margin, and the height of its line of source, time and size, in logical units. The host
 /// sizes a preview picture by them.
 pub const PREVIEW_MARGIN: f32 = 8.0;
-pub const PREVIEW_INFO: f32 = 24.0;
+pub const PREVIEW_INFO: f32 = 36.0;
+/// How far the preview's card starts under the input row's line, and how much further in than a picture its text is:
+/// clear of the card's round corners.
+const CARD_TOP: f32 = 6.0;
+const CARD_TEXT: f32 = 8.0;
 /// The space left and right of the search box, the list's texts and the status line.
 const MARGIN: f32 = 16.0;
 /// A row: where its type mark and its texts start, and the gap after a thumbnail.
@@ -576,6 +580,7 @@ impl HistoryWindow {
                         .into_any_element()
                 })
                 .size_full()
+                .px(px(CARD_TEXT))
                 .into_any_element()
             }
             PreviewBody::Picture(picture, w, h) => div()
@@ -588,6 +593,7 @@ impl HistoryWindow {
             PreviewBody::Waiting => div().into_any_element(),
             PreviewBody::Unavailable(text) => div()
                 .h(px(32.0))
+                .px(px(CARD_TEXT))
                 .flex()
                 .items_center()
                 .text_size(px(NAME_FONT))
@@ -607,10 +613,12 @@ impl HistoryWindow {
             .pb(px(PREVIEW_MARGIN))
             // The card is behind the pane's content and takes no room: the pane keeps the size the host fits its
             // picture to.
-            .child(div().absolute().top(px(2.0)).bottom_0().left_0().right(px(PREVIEW_MARGIN / 2.0)).rounded(px(glass::CARD_RADIUS)).raised(t))
+            .child(div().absolute().top(px(CARD_TOP)).bottom_0().left_0().right(px(PREVIEW_MARGIN / 2.0)).rounded(px(glass::CARD_RADIUS)).raised(t))
             .child(
                 div()
                     .h(px(PREVIEW_INFO))
+                    .pt(px(CARD_TOP))
+                    .px(px(CARD_TEXT))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -706,9 +714,11 @@ impl Render for HistoryWindow {
                     .line_height(px(FIELD_HEIGHT - 4.0))
                     .child(TextField::element(&self.field, t.field(), cx)),
             )
-            .children(scene.chips.iter().map(|(label, on)| {
+            .children(scene.chips.iter().enumerate().map(|(i, (label, on))| {
                 div().w(px(CHIP_DIP as f32)).h_full().flex_none().occlude().flex().items_center().justify_center().child(
                     div()
+                        .id(("ft-filter", i))
+                        .cursor_pointer()
                         .w(px(CHIP_DIP as f32 - 4.0))
                         .h(px(INPUT_ROW_DIP as f32 - 24.0))
                         .flex()
@@ -718,6 +728,7 @@ impl Render for HistoryWindow {
                         .rounded_full()
                         .text_color(if *on { t.selected_text } else { t.secondary })
                         .when(*on, |d| d.accented(&t))
+                        .when(!*on, |d| d.hover(|s| s.bg(t.hover)))
                         .child(SharedString::from(*label)),
                 )
             }));

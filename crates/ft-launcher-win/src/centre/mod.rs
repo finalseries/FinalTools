@@ -315,11 +315,17 @@ fn waker() -> Waker {
 }
 
 unsafe extern "system" fn centre_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match guarded("centre message", || on_message(msg, wp, lp)).flatten() {
+    let r = match guarded("centre message", || on_message(msg, wp, lp)).flatten() {
         Some(r) => r,
         // SAFETY: the procedure the window had, called with the message as it came.
         None => unsafe { CallWindowProcW(GPUI_PROC.with(|p| p.get()), hwnd, msg, wp, lp) },
+    };
+    // GPUI turns the title bar dark or light with the system's mode, whatever mode the person chose here (REQ-412):
+    // the bar is put back to the palette's, or its text would be lost on the bar's colour.
+    if msg == WM_SETTINGCHANGE {
+        guarded("centre title bar", || set_title_bar(hwnd));
     }
+    r
 }
 
 /// What this module takes of the window's messages before GPUI: `Some` when GPUI is not to see the message.
@@ -2101,6 +2107,44 @@ mod tests {
         assert!(!is_dark(Rgb(0xFF, 0xFF, 0xFF)));
         assert!(!is_dark(Rgb(0xF3, 0xF3, 0xF3)));
         assert!(is_dark(Rgb(0, 0, 0)));
+    }
+
+    /// REQ-412: the system's mode changes while the person has chosen the other one here. GPUI turns the bar to the
+    /// system's; the palette's stands once the message is done.
+    #[test]
+    fn the_title_bar_stays_the_palette_s_when_the_system_s_mode_changes() {
+        use windows::core::w;
+        use windows::Win32::Graphics::Dwm::DwmGetWindowAttribute;
+        fn bar(hwnd: HWND) -> Option<bool> {
+            let mut on = BOOL::default();
+            // SAFETY: a documented attribute of the test's own window, read into a local of its size.
+            unsafe { DwmGetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut on as *mut _ as *mut _, std::mem::size_of::<BOOL>() as u32) }.ok().map(|()| on.as_bool())
+        }
+        /// What GPUI's own procedure does with the message, for a system gone light.
+        unsafe extern "system" fn gone_light(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_SETTINGCHANGE {
+                let light = BOOL::from(false);
+                // SAFETY: a documented attribute of the test's own window, from a local.
+                let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &light as *const _ as *const _, std::mem::size_of::<BOOL>() as u32) };
+            }
+            // SAFETY: the default procedure, with the message as it came.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        // SAFETY: a window of a system class, never shown, destroyed below on this thread.
+        let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("bar"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }.expect("a window");
+        GPUI_PROC.with(|p| p.set(Some(gone_light)));
+        let system = ft_prefs_core::palette::System { dark: false, high_contrast: None, transparency: false };
+        let dark = crate::theme::current(ft_prefs_core::prefs::ThemeMode::Dark, ft_prefs_core::prefs::Accent::Preset(ft_prefs_core::prefs::Preset::Blue), system);
+        PALETTE.with(|p| p.set(Some(Palette::from(dark))));
+        set_title_bar(hwnd);
+        // A system without the attribute has nothing to keep.
+        if bar(hwnd) == Some(true) {
+            // SAFETY: this module's procedure, called for the test's own window.
+            unsafe { centre_proc(hwnd, WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+            assert_eq!(bar(hwnd), Some(true));
+        }
+        // SAFETY: the window made above.
+        unsafe { DestroyWindow(hwnd) }.expect("destroyed");
     }
 
     #[test]

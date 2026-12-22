@@ -33,7 +33,7 @@ use gpui::{
     UniformListScrollHandle, Window,
 };
 
-use crate::input_window::{InputEvent, InputHost, InputWindow};
+use crate::input_window::{InputEvent, InputHost, InputWindow, MARGIN};
 use crate::picture::Picture;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::glass::{self, Glassy};
@@ -623,8 +623,8 @@ impl Panel {
                 .flex()
                 .items_center()
                 .relative()
-                .px(px(PAD))
-                .child(glass::hairline(t, PAD).top_0())
+                .px(px(MARGIN))
+                .child(glass::hairline(t, MARGIN).top_0())
                 .text_size(px(SMALL_FONT))
                 .text_color(colour)
                 .whitespace_nowrap()
@@ -646,7 +646,8 @@ impl Panel {
                     .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .p(px(PAD))
+                    .px(px(MARGIN))
+                    .py(px(PAD))
                     .flex()
                     .flex_col()
                     .child(body),
@@ -702,7 +703,7 @@ impl Panel {
                     .justify_center()
                     .rounded_full()
                     .border_1()
-                    .border_color(t.edge)
+                    .border_color(t.line)
                     .when(enabled, |d| d.raised(t))
                     .when(focused, |d| d.border_color(look.accent))
                     .text_size(px(BODY_FONT))
@@ -712,7 +713,7 @@ impl Panel {
                     b = b.track_focus(h);
                 }
                 b = if enabled {
-                    b.cursor_pointer().text_color(t.text).hover(|s| s.bg(look.hover)).on_click(cx.listener(move |this, _, window, cx| {
+                    b.cursor_pointer().text_color(t.text).hover(|s| s.bg(look.raised_hover)).on_click(cx.listener(move |this, _, window, cx| {
                         this.panel.focus(&id, window, cx);
                         host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id: id.clone() })));
                         cx.notify();
@@ -744,7 +745,7 @@ impl Panel {
             Kind::DropZone { label, .. } => {
                 let (host, id) = (host.clone(), node.id.clone());
                 let accent = look.accent;
-                let hover = look.hover;
+                let hover = look.raised_hover;
                 div()
                     .id(ElementId::Name(SharedString::from(format!("ft-plugin-zone-{}", node.id))))
                     .w_full()
@@ -754,9 +755,9 @@ impl Panel {
                     .justify_center()
                     .px(px(PAD))
                     .rounded(px(glass::CARD_RADIUS))
-                    .border_1()
+                    .raised(t)
                     .border_dashed()
-                    .border_color(t.secondary)
+                    .border_color(if t.high_contrast { t.edge } else { Hsla::from(t.secondary).opacity(0.6) })
                     .text_size(px(BODY_FONT))
                     .text_color(t.secondary)
                     .text_center()
@@ -881,7 +882,9 @@ impl Panel {
                                 .text_size(px(SMALL_FONT))
                                 .text_color(fg)
                                 .cursor_pointer()
-                                .when(!chosen, |d| d.hover(|s| s.bg(look.hover)))
+                                // The row is under the pointer too and has its hover: a second one would lie
+                                // outside what the text was checked on (`glass`), so the border answers.
+                                .when(!chosen, |d| d.hover(|s| s.border_color(look.accent)))
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     let (list, row, button) = (list_id.clone(), row_id.clone(), button_id.clone());
@@ -1010,11 +1013,12 @@ struct Look {
     t: Theme,
     accent: Hsla,
     hover: Hsla,
+    raised_hover: Hsla,
 }
 
 impl Look {
     fn of(t: &Theme) -> Look {
-        Look { t: *t, accent: t.selected_background.into(), hover: t.hover }
+        Look { t: *t, accent: t.selected_background.into(), hover: t.hover, raised_hover: t.raised_hover }
     }
 }
 

@@ -43,13 +43,18 @@ impl Backdrop {
     /// Tells the system when the theme's material changed; called as each frame is drawn.
     pub(crate) fn follow(&self, t: &Theme, window: &Window) {
         if self.0.replace(Some(t.glass)) != Some(t.glass) {
-            window.set_background_appearance(if t.glass {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            });
+            let_through(t, window);
         }
     }
+}
+
+/// Has the system blur what is behind the window, or hide it, as the theme says.
+pub(crate) fn let_through(t: &Theme, window: &Window) {
+    window.set_background_appearance(if t.glass {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    });
 }
 
 /// A window's ground, to be its first child: the tint over what is behind, and the light that falls on it from above.

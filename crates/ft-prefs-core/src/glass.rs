@@ -80,13 +80,17 @@ impl Surface {
             ),
             Shade::Dark => (
                 Layer::new(Rgb(0x10, 0x11, 0x14), 204),
-                Layer::new(WHITE, 15),
-                Layer::new(WHITE, 15),
+                Layer::new(WHITE, 22),
+                Layer::new(WHITE, 13),
             ),
         };
-        let tint = match palette.material {
-            Material::Glass => tint,
-            Material::Solid => Layer::new(palette.background, 255),
+        let (tint, raised) = match (palette.material, shade) {
+            (Material::Glass, _) => (tint, raised),
+            // White laid on the solid white ground would show nothing: there a control is a shade darker instead.
+            (Material::Solid, Shade::Light) => {
+                (Layer::new(palette.background, 255), Layer::new(BLACK, 10))
+            }
+            (Material::Solid, Shade::Dark) => (Layer::new(palette.background, 255), raised),
         };
         let worst = worst_ground(shade, tint, raised, hover);
         let text = adjust(palette.text, worst);
@@ -264,6 +268,32 @@ mod tests {
                 palette(mode, blue, true).text,
                 "the main text needs no help, {mode:?}"
             );
+        }
+    }
+
+    /// A control stands off the ground it lies on, and the pointer over it shows, with glass and without.
+    #[test]
+    fn a_control_and_the_pointer_over_it_show() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for transparency in [true, false] {
+                let s = Surface::of(&palette(mode, Accent::Preset(Preset::Blue), transparency))
+                    .unwrap();
+                for behind in [BLACK, Rgb(128, 128, 128)] {
+                    let [tint, _, raised, hovered] = grounds(&s, behind);
+                    assert!(
+                        tint.0.abs_diff(raised.0) >= 8,
+                        "{mode:?} {transparency}: {} on {}",
+                        raised.hex(),
+                        tint.hex()
+                    );
+                    assert!(
+                        raised.0.abs_diff(hovered.0) >= 8,
+                        "{mode:?} {transparency}: {} on {}",
+                        hovered.hex(),
+                        raised.hex()
+                    );
+                }
+            }
         }
     }
 
