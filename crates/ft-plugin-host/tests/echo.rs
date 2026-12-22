@@ -171,16 +171,21 @@ fn a_request_waits_and_is_held_as_long_as_it_says() {
     assert!(matches!(&actions[0], Action::Http { wait, .. } if *wait == Duration::from_secs(180)), "{actions:?}");
     let actions = s.input("!after 20 https://api.example.com/x ;").unwrap();
     assert!(matches!(&actions[0], Action::Http { after, .. } if *after == Duration::from_secs(20)), "{actions:?}");
-    // Typed key by key, nothing is asked for before the line is whole; nor with something that is no number.
+    // Typed key by key, nothing is asked for before the line is whole; nor with something that is no number of
+    // seconds the protocol takes.
     let line = "!after 20 https://api.example.com/x;y ;";
     for (end, _) in line.char_indices() {
         assert!(matches!(s.input(&line[..end]).unwrap()[..], [Action::Ui(_)]), "{:?}", &line[..end]);
     }
-    for bad in ["!after abc https://api.example.com/x ;", "!wait -1 https://api.example.com/x ;", "!wait 5 ;", "!after 5 ;", "!wait 5  ;", "!after 5 api.example.com ;"] {
+    for bad in ["!after abc https://api.example.com/x ;", "!wait -1 https://api.example.com/x ;", "!wait 5 ;", "!after 5 ;", "!wait 5  ;", "!after 5 api.example.com ;", "!wait 0 https://api.example.com/x ;", "!wait 301 https://api.example.com/x ;", "!after 301 https://api.example.com/x ;"] {
         assert!(matches!(s.input(bad).unwrap()[..], [Action::Ui(_)]), "{bad:?}");
     }
-    let actions = s.input("!wait 301 https://api.example.com/x ;");
-    assert!(matches!(actions, Err(Fault::Message(ft_plugin_core::protocol::Fault::Wait))), "{actions:?}");
+    let usual = u64::from(ft_plugin_core::protocol::DEFAULT_WAIT);
+    for (command, waits, held) in [("!wait 300", 300, 0), ("!after 300", usual, 300), ("!after 0", usual, 0)] {
+        let actions = s.input(&format!("{command} https://api.example.com/x ;")).unwrap();
+        let Action::Http { wait, after, .. } = &actions[0] else { panic!("{command}: {actions:?}") };
+        assert_eq!((wait.as_secs(), after.as_secs()), (waits, held), "{command}");
+    }
 }
 
 #[test]

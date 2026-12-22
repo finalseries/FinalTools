@@ -90,6 +90,10 @@ pub fn read_mark(fs: &dyn Fs, dir: &Path) -> io::Result<Option<String>> {
 /// The longest mark.
 const MAX_MARK: usize = 40;
 
+/// The file the program puts in a folder that has no [`MARK`] (one put there by hand), to name the installation what it
+/// keeps for the plug-in belongs to. An update carries it over beside the mark it gives the folder.
+pub const KEPT: &str = ".kept";
+
 /// A file longer than its limit `max`: as one that could not be read.
 fn too_long(p: &Path, max: usize) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{} is longer than {max} bytes", p.display()))
@@ -422,7 +426,7 @@ fn tidy(fs: &dyn Fs, root: &Path, id: &str) {
 ///
 /// First what the step needs to know, before anything changes: whether `plugins/<id>` is there, what staging holds,
 /// and the mark of the plug-in as it stands; any of it the disk cannot answer is [`Failure::Unknown`]. Then the files
-/// into `<id>-<nonce>.new`, with the mark (the plug-in's as it stands, in its folder or in the backup that is the
+/// into `<id>-<nonce>.new`, with [`KEPT`] if the plug-in has it and the mark (the plug-in's as it stands, in its folder or in the backup that is the
 /// plug-in, or `nonce` for a new installation); with a version installed, its stale backups retired and the version
 /// renamed to `<id>-<nonce>.old`; the new folder renamed to `plugins/<id>`, the commit; then the backups, stale now,
 /// retired and removed where they can be.
@@ -442,6 +446,10 @@ pub fn install(fs: &dyn Fs, plugins: &Path, package: &Package, nonce: &str) -> R
         None => None,
     }
     .unwrap_or_else(|| nonce.to_string());
+    let kept = match s.current() {
+        Some(dir) => read_if_there(fs, &dir.join(KEPT), MAX_MARK).map_err(|e| unknown(&dir, e))?.filter(|k| k.len() <= MAX_MARK),
+        None => None,
+    };
     let new_name = staged_name(id, nonce, Kind::New);
     let new = s.root.join(&new_name);
     fs.create_dir_all(&s.root).map_err(|e| Failure::Folder(e.to_string()))?;
@@ -449,7 +457,7 @@ pub fn install(fs: &dyn Fs, plugins: &Path, package: &Package, nonce: &str) -> R
         fs.remove_dir_all(&new).map_err(|e| Failure::Folder(e.to_string()))?;
     }
     fs.create_dir_all(&new).map_err(|e| Failure::Folder(e.to_string()))?;
-    let files = package.files.iter().map(|f| (f.name.as_str(), f.data.as_slice())).chain([(MARK, mark.as_bytes())]);
+    let files = package.files.iter().map(|f| (f.name.as_str(), f.data.as_slice())).chain([(MARK, mark.as_bytes())]).chain(kept.as_deref().map(|k| (KEPT, k)));
     for (name, data) in files {
         if let Err(e) = fs.write(&new.join(name), data) {
             let _ = fs.remove_dir_all(&new);

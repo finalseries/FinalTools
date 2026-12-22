@@ -57,6 +57,8 @@ struct State {
     /// When the request went out, or its last part. Of one without a body WinHTTP says [`Said::Sent`] only once the
     /// answer's headers are there, so the server's time is counted from here.
     went: Option<Instant>,
+    /// When the last round of the body was written.
+    written: Option<Instant>,
     /// `HANDLE_CLOSING` came: no callback comes after it.
     closed: bool,
 }
@@ -157,7 +159,11 @@ unsafe extern "system" fn said(_: *mut c_void, context: usize, status: u32, info
         _ => return,
     };
     let mut state = shared.lock();
-    state.said = Some((said, Instant::now()));
+    let at = Instant::now();
+    if matches!(said, Said::Written(_)) {
+        state.written = Some(at);
+    }
+    state.said = Some((said, at));
     shared.changed.notify_all();
 }
 
@@ -314,7 +320,8 @@ pub fn plugin_request(
                 return Err(FetchError::Send("the body was not sent whole".into()));
             }
         }
-        let began = Instant::now();
+        // From when the body was sent, not from when this thread got to it.
+        let began = shared.lock().written.unwrap_or_else(Instant::now);
         WinHttpReceiveResponse(request.handle, std::ptr::null_mut()).map_err(|e| FetchError::Receive(e.message()))?;
         shared.wait_until(&|s| answering(s).unwrap_or((began, patience, FetchError::Receive)), cancelled)?;
         let mut status = 0u32;
@@ -376,6 +383,21 @@ mod tests {
             let r = shared.wait(began, patience, &never, FetchError::Receive);
             assert!(if ends { r == Ok(Said::Headers) } else { matches!(r, Err(FetchError::Receive(_))) }, "{after} ms: {r:?}");
         }
+    }
+
+    /// The answer's time starts when the last round went out: a thread held up between that and asking for the answer
+    /// gives the server no more.
+    #[test]
+    fn the_moment_a_round_was_written_outlives_the_look_at_it() {
+        let shared = Shared::default();
+        let context = std::ptr::from_ref(&shared) as usize;
+        let mut n = 5u32;
+        // SAFETY: the context is a `Shared` that lives through the call, and `info` points at the count of bytes.
+        unsafe { said(std::ptr::null_mut(), context, WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, (&raw mut n).cast(), 4) };
+        let told = shared.lock().said.map(|(_, at)| at);
+        assert_eq!(shared.wait(Instant::now(), LOOK, &never, FetchError::Send), Ok(Said::Written(5)));
+        let state = shared.lock();
+        assert!(state.said.is_none() && state.written.is_some() && state.written == told);
     }
 
     #[test]
