@@ -20,7 +20,7 @@ use ft_plugin_core::protocol::{SaveOutcome, MAX_RECORD};
 use ft_plugin_host::Record;
 use ft_plugin_store::install::{self, Fs as _, StdFs};
 use windows::core::{w, Error, HRESULT};
-use windows::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, HLOCAL, NTE_BAD_KEY_STATE};
+use windows::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, HLOCAL, NTE_BAD_KEY_STATE};
 use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
 use crate::backup_disk::{move_new, move_over};
@@ -258,8 +258,9 @@ pub fn remove(data_dir: &Path, id: &str) {
     match now.installation() {
         Ok(None) => {}
         Ok(Some(mark)) => match now.read(Some(&mark)) {
-            Record::Data(_) | Record::Failed => return,
-            Record::Empty | Record::Unreadable => {}
+            // Damaged or not to be decrypted, it may be this installation's all the same.
+            Record::Data(_) | Record::Failed | Record::Unreadable => return,
+            Record::Empty => {}
         },
         Err(e) => {
             log(&format!("plugins: the record of {id} was left: which installation is there now could not be told ({e})"));
@@ -294,10 +295,11 @@ pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) {
     }
 }
 
-/// Whether a record that failed to decrypt with `e` is lost for good: damaged, or sealed by another account or with a
+/// Whether a record that failed to decrypt with `e` is lost for good: damaged (cut to a few bytes, it is no valid
+/// parameter), or sealed by another account or with a
 /// key Windows no longer has (a password reset by an administrator). Any other failure may pass.
 fn lost(e: &Error) -> bool {
-    [HRESULT::from(ERROR_INVALID_DATA), HRESULT::from(ERROR_FILE_NOT_FOUND), NTE_BAD_KEY_STATE].contains(&e.code())
+    [HRESULT::from(ERROR_INVALID_DATA), HRESULT::from(ERROR_INVALID_PARAMETER), HRESULT::from(ERROR_FILE_NOT_FOUND), NTE_BAD_KEY_STATE].contains(&e.code())
 }
 
 fn blob(bytes: &[u8]) -> windows::core::Result<CRYPT_INTEGER_BLOB> {
@@ -501,6 +503,10 @@ mod tests {
         bytes[last] ^= 1;
         std::fs::write(&k.file, bytes).unwrap();
         assert_eq!(k.load(), Record::Unreadable);
+        for short in [&b""[..], b"damaged"] {
+            std::fs::write(&k.file, short).unwrap();
+            assert_eq!(k.load(), Record::Unreadable, "{} bytes", short.len());
+        }
         std::fs::write(&k.file, vec![0; MAX_FILE + 1]).unwrap();
         assert_eq!(k.load(), Record::Unreadable);
         std::fs::remove_file(&k.file).unwrap();
@@ -542,6 +548,12 @@ mod tests {
         assert_eq!(again.save(b"second", &always), SaveOutcome::Saved);
         remove(&dir, "p");
         assert_eq!(again.load(), Record::Data(b"second".to_vec()));
+        let mut bytes = std::fs::read(&again.file).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&again.file, bytes).unwrap();
+        assert_eq!(again.load(), Record::Unreadable);
+        remove(&dir, "p");
+        assert!(again.file.exists(), "whose it is cannot be told");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
