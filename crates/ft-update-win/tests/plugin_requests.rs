@@ -18,6 +18,8 @@ use ft_update_win::http::{plugin_request, FetchError};
 
 const UA: &str = "FinalTools/0.1.0";
 const LIMIT: usize = 1 << 20;
+/// The patience of the tests whose server answers at once.
+const WAIT: Duration = Duration::from_secs(15);
 
 /// One request as the server read it: the head (request line and headers) and the body.
 #[derive(Clone, Debug)]
@@ -125,6 +127,11 @@ fn never() -> impl Fn() -> bool {
     || false
 }
 
+/// An answer is kept up to `limit` bytes.
+fn upto(limit: usize) -> impl Fn(usize) -> bool {
+    move |total| total <= limit
+}
+
 #[test]
 fn a_post_goes_with_its_headers_and_body_and_the_answer_comes_back_whole() {
     let server = Server::start(Arc::new(|req: &Seen, s: &mut TcpStream| {
@@ -132,7 +139,7 @@ fn a_post_goes_with_its_headers_and_body_and_the_answer_comes_back_whole() {
         answer(s, "201 Created", &[("X-Got", &got), ("Set-Cookie", "id=1"), ("Location", "https://api.example.com/out/7")], b"{\"ok\":true}");
     }));
     let body = vec![7u8; 200_000];
-    let r = plugin_request(&server.url("/shrink?level=2"), Method::Post, &[header("Authorization", "Basic a2V5"), header("X-Kind", "png")], &body, UA, LIMIT, &never())
+    let r = plugin_request(&server.url("/shrink?level=2"), Method::Post, &[header("Authorization", "Basic a2V5"), header("X-Kind", "png")], &body, UA, WAIT, &upto(LIMIT), &never())
         .expect("an answer");
     assert_eq!(r.status, 201);
     assert_eq!(r.body, b"{\"ok\":true}");
@@ -148,7 +155,7 @@ fn a_post_goes_with_its_headers_and_body_and_the_answer_comes_back_whole() {
     assert_eq!(seen[0].body, body, "the body arrives whole, sent in rounds");
 
     // A second request: the cookie the server set is not sent back.
-    plugin_request(&server.url("/again"), Method::Get, &[], &[], UA, LIMIT, &never()).expect("an answer");
+    plugin_request(&server.url("/again"), Method::Get, &[], &[], UA, WAIT, &upto(LIMIT), &never()).expect("an answer");
     let seen = server.seen();
     assert_eq!(seen[1].line(), "GET /again HTTP/1.1");
     assert_eq!(seen[1].header("cookie"), None, "no cookie goes with a plug-in's request");
@@ -164,7 +171,7 @@ fn a_redirect_comes_back_as_it_is_and_is_not_followed() {
             answer(s, "200 OK", &[], b"followed");
         }
     }));
-    let r = plugin_request(&server.url("/from"), Method::Get, &[], &[], UA, LIMIT, &never()).expect("an answer");
+    let r = plugin_request(&server.url("/from"), Method::Get, &[], &[], UA, WAIT, &upto(LIMIT), &never()).expect("an answer");
     assert_eq!(r.status, 302);
     assert!(r.headers.iter().any(|h| h.name.eq_ignore_ascii_case("location") && h.value == "/to"));
     thread::sleep(Duration::from_millis(300));
@@ -175,7 +182,7 @@ fn a_redirect_comes_back_as_it_is_and_is_not_followed() {
 #[test]
 fn an_error_status_comes_back_with_its_body() {
     let server = Server::start(Arc::new(|_: &Seen, s: &mut TcpStream| answer(s, "429 Too Many Requests", &[("Retry-After", "30")], b"slow down")));
-    let r = plugin_request(&server.url("/"), Method::Put, &[], b"x", UA, LIMIT, &never()).expect("an answer");
+    let r = plugin_request(&server.url("/"), Method::Put, &[], b"x", UA, WAIT, &upto(LIMIT), &never()).expect("an answer");
     assert_eq!((r.status, r.body.as_slice()), (429, &b"slow down"[..]));
     assert_eq!(server.seen()[0].line(), "PUT / HTTP/1.1");
 }
@@ -183,15 +190,15 @@ fn an_error_status_comes_back_with_its_body() {
 #[test]
 fn a_body_past_the_limit_is_too_large_and_nothing_is_kept() {
     let server = Server::start(Arc::new(|_: &Seen, s: &mut TcpStream| answer(s, "200 OK", &[], &[1u8; 5_000])));
-    assert_eq!(plugin_request(&server.url("/big"), Method::Get, &[], &[], UA, 4_999, &never()), Err(FetchError::TooLarge));
-    let r = plugin_request(&server.url("/big"), Method::Get, &[], &[], UA, 5_000, &never()).expect("at the limit");
+    assert_eq!(plugin_request(&server.url("/big"), Method::Get, &[], &[], UA, WAIT, &upto(4_999), &never()), Err(FetchError::TooLarge));
+    let r = plugin_request(&server.url("/big"), Method::Get, &[], &[], UA, WAIT, &upto(5_000), &never()).expect("at the limit");
     assert_eq!(r.body.len(), 5_000);
 }
 
 #[test]
 fn a_cancelled_request_sends_nothing_and_one_cancelled_on_its_way_stops_reading() {
     let server = Server::start(Arc::new(|_: &Seen, s: &mut TcpStream| answer(s, "200 OK", &[], b"x")));
-    assert_eq!(plugin_request(&server.url("/"), Method::Get, &[], &[], UA, LIMIT, &|| true), Err(FetchError::Cancelled));
+    assert_eq!(plugin_request(&server.url("/"), Method::Get, &[], &[], UA, WAIT, &upto(LIMIT), &|| true), Err(FetchError::Cancelled));
     thread::sleep(Duration::from_millis(200));
     assert_eq!(server.connections.load(Ordering::SeqCst), 0, "nothing reached the server");
 
@@ -220,7 +227,7 @@ fn a_cancelled_request_sends_nothing_and_one_cancelled_on_its_way_stops_reading(
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let url = slow.url("/slow");
-    let request = thread::spawn(move || plugin_request(&url, Method::Get, &[], &[], UA, 64 << 20, &|| flag.load(Ordering::SeqCst)));
+    let request = thread::spawn(move || plugin_request(&url, Method::Get, &[], &[], UA, WAIT, &upto(64 << 20), &|| flag.load(Ordering::SeqCst)));
     began_rx.recv_timeout(Duration::from_secs(20)).expect("the answer began");
     cancel.store(true, Ordering::SeqCst);
     let t = Instant::now();
@@ -237,5 +244,67 @@ fn no_server_is_a_send_failure() {
         l.local_addr().unwrap().port()
     };
     let url = parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-    assert!(matches!(plugin_request(&url, Method::Get, &[], &[], UA, LIMIT, &never()), Err(FetchError::Send(_))));
+    assert!(matches!(plugin_request(&url, Method::Get, &[], &[], UA, WAIT, &upto(LIMIT), &never()), Err(FetchError::Send(_))));
+}
+
+/// A server that reads the request and says nothing for `silence`, then answers.
+fn silent(silence: Duration) -> Server {
+    Server::start(Arc::new(move |_: &Seen, s: &mut TcpStream| {
+        thread::sleep(silence);
+        answer(s, "200 OK", &[], b"late");
+    }))
+}
+
+#[test]
+fn a_silent_server_is_waited_for_as_long_as_the_request_says() {
+    let server = silent(Duration::from_millis(2_500));
+    let t = Instant::now();
+    let short = plugin_request(&server.url("/"), Method::Post, &[], b"x", UA, Duration::from_millis(500), &upto(LIMIT), &never());
+    assert!(matches!(short, Err(FetchError::Receive(_))), "out of patience: {short:?}");
+    assert!(t.elapsed() < Duration::from_millis(2_400), "it did not wait for the answer: {:?}", t.elapsed());
+    let long = plugin_request(&server.url("/"), Method::Post, &[], b"x", UA, WAIT, &upto(LIMIT), &never()).expect("an answer in time");
+    assert_eq!(long.body, b"late");
+}
+
+#[test]
+fn a_request_waiting_for_a_silent_server_ends_at_once_when_cancelled() {
+    let (closed, closed_rx) = mpsc::channel::<()>();
+    let closed = Mutex::new(closed);
+    let server = Server::start(Arc::new(move |_: &Seen, s: &mut TcpStream| {
+        // Nothing is answered; the read ends when the other side closes the connection.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+        let mut b = [0u8; 1];
+        if matches!(s.read(&mut b), Ok(0) | Err(_)) {
+            let _ = closed.lock().unwrap().send(());
+        }
+    }));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (flag, url) = (cancel.clone(), server.url("/wait"));
+    let request = thread::spawn(move || plugin_request(&url, Method::Post, &[], b"x", UA, Duration::from_secs(300), &upto(LIMIT), &|| flag.load(Ordering::SeqCst)));
+    let until = Instant::now() + Duration::from_secs(10);
+    while server.seen().is_empty() {
+        assert!(Instant::now() < until, "the request reached the server");
+        thread::sleep(Duration::from_millis(10));
+    }
+    cancel.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    assert_eq!(request.join().unwrap(), Err(FetchError::Cancelled));
+    assert!(t.elapsed() < Duration::from_secs(2), "ended at once: {:?}", t.elapsed());
+    closed_rx.recv_timeout(Duration::from_secs(5)).expect("the connection is closed, not left to the server");
+}
+
+#[test]
+fn many_requests_wait_side_by_side() {
+    let server = silent(Duration::from_millis(800));
+    let t = Instant::now();
+    let all: Vec<_> = (0..8)
+        .map(|i| {
+            let url = server.url(&format!("/{i}"));
+            thread::spawn(move || plugin_request(&url, Method::Post, &[], &[i as u8; 100_000], UA, WAIT, &upto(LIMIT), &never()).map(|r| r.body))
+        })
+        .collect();
+    for request in all {
+        assert_eq!(request.join().unwrap(), Ok(b"late".to_vec()));
+    }
+    assert!(t.elapsed() < Duration::from_millis(800 * 4), "not one after another: {:?}", t.elapsed());
 }

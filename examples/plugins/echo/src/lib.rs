@@ -9,11 +9,12 @@
 //! a hash and says so (long, but it ends), `!trap` panics, `!flood` sends a hundred trees, `!bad` sends a tree the
 //! host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`, `!http <url>`, `!write <name>`
 //! (five bytes), `!picture` and `!reveal <file> [n]` (`n` times) make those requests, `!arm <file> [n]` makes each
-//! click on `reveal` send `n` reveals, `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and
+//! click on `reveal` send `n` reveals, `!wait <seconds> <url>` and `!after <seconds> <url>` are `!http` with that field, `!save <text>` keeps the text
+//! as the record (none forgets it; the next `Open` shows it), `!save-large` one byte too many, `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and
 //! `!greedy` makes the plug-in answer every message from then on with a read of file 1, `!greedy <url>` with a
 //! request for that address (the loop a host must bound). What came back is shown where the typed text is.
 
-use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RequestId, ToPlugin, WriteOutcome};
+use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
@@ -48,11 +49,15 @@ impl Plugin for Echo {
             let request = self.request();
             match url.as_str() {
                 "" => host.send(&FromPlugin::Read { request, file: FileId(1) }, &[]),
-                url => host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![] }, &[]),
+                url => host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait: None, after: None }, &[]),
             }
         }
         match message {
-            ToPlugin::Open { .. } => {}
+            ToPlugin::Open { record, .. } => match record {
+                None | Some(RecordOutcome::Empty) => {}
+                Some(RecordOutcome::Data { size }) => self.typed = format!("record of {size}: {}", String::from_utf8_lossy(payload)),
+                Some(other) => self.typed = format!("record: {other:?}"),
+            },
             ToPlugin::Input { text } => {
                 if let Some(command) = text.strip_prefix('!') {
                     if !self.command(command, host) {
@@ -111,6 +116,7 @@ impl Plugin for Echo {
                     other => format!("http #{}: {other:?}", request.0),
                 };
             }
+            ToPlugin::Saved { request, outcome } => self.typed = format!("saved #{}: {outcome:?}", request.0),
             ToPlugin::Close => {
                 host.close();
                 return;
@@ -168,7 +174,25 @@ impl Echo {
             }
             "http" => {
                 let request = self.request();
-                host.send(&FromPlugin::Http { request, method: Method::Get, url: arg.to_string(), headers: vec![] }, &[]);
+                host.send(&FromPlugin::Http { request, method: Method::Get, url: arg.to_string(), headers: vec![], wait: None, after: None }, &[]);
+            }
+            "wait" => {
+                let request = self.request();
+                let (wait, url) = arg.split_once(' ').unwrap_or((arg, ""));
+                host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait: wait.parse().ok(), after: None }, &[]);
+            }
+            "after" => {
+                let request = self.request();
+                let (after, url) = arg.split_once(' ').unwrap_or((arg, ""));
+                host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait: None, after: after.parse().ok() }, &[]);
+            }
+            "save" => {
+                let request = self.request();
+                host.save(request, arg.as_bytes());
+            }
+            "save-large" => {
+                let request = self.request();
+                host.save(request, &vec![0; MAX_RECORD + 1]);
             }
             "write" => {
                 let request = self.request();
@@ -274,7 +298,7 @@ mod tests {
     #[test]
     fn open_shows_the_panel_and_a_drop_asks_to_read_each_file() {
         let mut echo = Echo::default();
-        deliver(&mut echo, ToPlugin::Open { api: 1 }, &[]);
+        deliver(&mut echo, ToPlugin::Open { api: 1, record: None }, &[]);
         let out = sent();
         assert_eq!(out.len(), 1);
         assert!(ui(&out).find("drop").is_some());
@@ -323,7 +347,7 @@ mod tests {
         let mut echo = Echo::default();
         deliver(&mut echo, ToPlugin::Input { text: "!http https://a.b/c".into() }, &[]);
         let out = sent();
-        assert_eq!(out[0].0, FromPlugin::Http { request: RequestId(0), method: Method::Get, url: "https://a.b/c".into(), headers: vec![] });
+        assert_eq!(out[0].0, FromPlugin::Http { request: RequestId(0), method: Method::Get, url: "https://a.b/c".into(), headers: vec![], wait: None, after: None });
         deliver(&mut echo, ToPlugin::Http { request: RequestId(0), outcome: HttpOutcome::Refused }, &[]);
         let out = sent();
         assert_eq!(ui(&out).find("typed").unwrap().kind, Kind::Text { text: "http #0: Refused".into(), style: TextStyle::Hint });

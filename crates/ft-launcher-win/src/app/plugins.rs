@@ -21,8 +21,9 @@
 //! they are handed on ([`event_fits`]).
 //!
 //! **Threads.** The plug-in's own thread runs the session; files are read, written and decoded, and folders shown, on
-//! the plug-ins' I/O thread, and HTTP requests go out on their HTTP thread (through the update module's WinHTTP, no
-//! redirect followed), within limits per panel; a closed panel's request is cancelled. They wake the window's
+//! the plug-ins' I/O thread, and HTTP requests go out on their HTTP threads, [`MAX_REQUESTS`] side by side (through
+//! the update module's WinHTTP, no redirect followed), within limits per panel; a closed panel's requests are
+//! cancelled. What a plug-in asks to keep ([`kept`]) is written on its own thread. They wake the window's
 //! thread, which takes the results ([`Plugins::poll`]). Nothing here blocks the window's thread on a plug-in.
 //!
 //! **Installed plug-ins** are read at the start and again after `app::plugins_changed` ([`Plugins::rescan`], on a
@@ -88,7 +89,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
 
 use ft_plugin_core::manifest::Plugin;
-use ft_plugin_core::protocol::{FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, WriteOutcome};
+use ft_plugin_core::protocol::{FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, WriteOutcome};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::url::Url;
 use ft_plugin_core::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
@@ -97,8 +98,11 @@ use ft_ui::input_window::{Line as SceneLine, Marked};
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 
+mod kept;
 #[cfg(any(test, feature = "desktop-tests"))]
 pub mod mock;
+
+use kept::Keeper;
 
 /// A plug-in at work on its own thread: `ft-plugin-host`'s [`Session`], or the mock of the test builds. The calls
 /// are the session's own; each returns what the program is to do, or the fault that stopped the plug-in.
@@ -109,6 +113,7 @@ pub trait Running: Send {
     fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) -> Result<Vec<Action>, Fault>;
     fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault>;
     fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault>;
+    fn saved(&mut self, request: RequestId, outcome: SaveOutcome) -> Result<Vec<Action>, Fault>;
     fn close(&mut self) -> Result<Vec<Action>, Fault>;
     /// The bytes of a picture the plug-in sent.
     fn picture(&self, id: PictureId) -> Option<Vec<u8>>;
@@ -135,6 +140,9 @@ impl Running for Session {
     fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault> {
         Session::http(self, request, outcome, body)
     }
+    fn saved(&mut self, request: RequestId, outcome: SaveOutcome) -> Result<Vec<Action>, Fault> {
+        Session::saved(self, request, outcome)
+    }
     fn close(&mut self) -> Result<Vec<Action>, Fault> {
         Session::close(self)
     }
@@ -158,6 +166,10 @@ pub trait Runtime: Send {
     fn icon(&self, id: &str) -> Option<Vec<u8>>;
     /// How to start the plug-in with this id, or none when there is no such plug-in.
     fn opener(&self, id: &str) -> Option<Opener>;
+    /// Where the plug-in with this id has its record kept; none when nothing is kept for it.
+    fn keeper(&self, _id: &str) -> Option<Keeper> {
+        None
+    }
 }
 
 /// The longest the list of the plug-ins switched off may be: as long as a `plugin.json` may be (design.md, section 2).
@@ -177,6 +189,7 @@ pub struct Installed {
     limits: Limits,
     plugins: Vec<Plugin>,
     folders: Vec<PathBuf>,
+    keepers: Vec<Keeper>,
 }
 
 impl Installed {
@@ -205,7 +218,7 @@ impl Installed {
                 Vec::new()
             }
         };
-        let mut found: Vec<(Plugin, PathBuf)> = Vec::new();
+        let mut found: Vec<(Plugin, PathBuf, Keeper)> = Vec::new();
         for f in listed {
             match f.plugin {
                 Err(why) => log(&format!("plugins: {}: {why}; not loaded", f.id)),
@@ -214,13 +227,18 @@ impl Installed {
                     if let Some(k) = record.as_ref().and_then(|r| chosen_keywords(r, &f.id, f.mark.as_deref())) {
                         p.keywords = k;
                     }
-                    found.push((p, install::plugin_dir(&root, &f.id)));
+                    found.push((p, install::plugin_dir(&root, &f.id), Keeper::new(data_dir, &f.id, f.mark.as_deref())));
                 }
             }
         }
         found.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-        let (plugins, folders) = found.into_iter().unzip();
-        Installed { engine: Arc::new(Engine::new()), limits, plugins, folders }
+        let mut installed = Installed { engine: Arc::new(Engine::new()), limits, plugins: Vec::new(), folders: Vec::new(), keepers: Vec::new() };
+        for (plugin, folder, keeper) in found {
+            installed.plugins.push(plugin);
+            installed.folders.push(folder);
+            installed.keepers.push(keeper);
+        }
+        installed
     }
 
     fn folder(&self, id: &str) -> Option<(&Plugin, &PathBuf)> {
@@ -299,6 +317,7 @@ impl Runtime for Installed {
     fn opener(&self, id: &str) -> Option<Opener> {
         let (plugin, folder) = self.folder(id)?;
         let (plugin, wasm, engine, limits) = (plugin.clone(), folder.join(&plugin.entry), self.engine.clone(), self.limits);
+        let keeper = self.keeper(id)?;
         Some(Box::new(move |stop: Stop| {
             if stop.is_stopped() {
                 return Err(Fault::Trap(Trap::Cancelled));
@@ -311,9 +330,13 @@ impl Runtime for Installed {
             if stop.is_stopped() {
                 return Err(Fault::Trap(Trap::Cancelled));
             }
-            let (session, actions) = Session::open_with(&engine, plugin, &bytes, limits, stop)?;
+            let (session, actions) = Session::open_with_record(&engine, plugin, &bytes, limits, stop, keeper.load())?;
             Ok((Box::new(session) as Box<dyn Running>, actions))
         }))
+    }
+
+    fn keeper(&self, id: &str) -> Option<Keeper> {
+        self.plugins.iter().zip(&self.keepers).find(|(p, _)| p.id == id).map(|(_, k)| k.clone())
     }
 }
 
@@ -351,6 +374,9 @@ impl Runtime for Chain {
     fn opener(&self, id: &str) -> Option<Opener> {
         self.part(id)?.opener(id)
     }
+    fn keeper(&self, id: &str) -> Option<Keeper> {
+        self.part(id)?.keeper(id)
+    }
 }
 
 /// What the I/O threads reach of the system: the Downloads folder for writes, Explorer for 打开所在文件夹, and the
@@ -369,6 +395,7 @@ pub type Http = Arc<dyn Fn(&HttpJob, &dyn Fn() -> bool) -> Option<(HttpOutcome, 
 impl System {
     pub fn real() -> System {
         let agent = ft_update_core::manifest::user_agent(super::update::version());
+        let arriving = Arriving::default();
         System {
             downloads: Arc::new(downloads_folder),
             reveal: Arc::new(reveal_in_folder),
@@ -382,7 +409,7 @@ impl System {
                     log(&format!("plugins: a request to {}: a test build reaches no network; answered unreachable", job.target.host));
                     return Some((HttpOutcome::Unreachable, Vec::new()));
                 }
-                send_http(job, &agent, cancelled)
+                send_http(job, &agent, &arriving, cancelled)
             }),
         }
     }
@@ -396,6 +423,40 @@ pub struct HttpJob {
     pub target: Url,
     pub headers: Vec<Header>,
     pub body: Vec<u8>,
+    /// How long the server may be silent.
+    pub wait: Duration,
+    /// How long the request is held before it is sent ([`held_back`]).
+    pub after: Duration,
+}
+
+/// The bytes of the answers being received, of every request together: requests run side by side, so what each may
+/// keep on its own is no bound on what the program holds. What an answer took is given back when its receiving ends
+/// (its plug-in's [`Books`] count it from then).
+#[derive(Clone, Default)]
+pub struct Arriving(Arc<AtomicU64>);
+
+/// One answer's part of [`Arriving`].
+struct Arrival<'a> {
+    all: &'a AtomicU64,
+    taken: std::cell::Cell<u64>,
+}
+
+impl Arrival<'_> {
+    /// Takes room until this answer has `total` bytes; `false`, with nothing taken, when all together would pass `max`.
+    fn grow(&self, total: u64, max: u64) -> bool {
+        let more = total.saturating_sub(self.taken.get());
+        let fits = self.all.try_update(Ordering::AcqRel, Ordering::Acquire, |all| (all + more <= max).then_some(all + more)).is_ok();
+        if fits {
+            self.taken.set(self.taken.get() + more);
+        }
+        fits
+    }
+}
+
+impl Drop for Arrival<'_> {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.taken.get(), Ordering::AcqRel);
+    }
 }
 
 /// The longest response body a plug-in is handed: the payload the host's [`Limits`] give a frame (the session turns
@@ -406,11 +467,14 @@ fn response_limit() -> usize {
 
 /// The request through the update module's WinHTTP ([`ft_update_win::http::plugin_request`]: no redirect followed,
 /// no cookie, no sign-in), answered as the protocol says: the status, headers and body whatever the status;
-/// `too_large` past the body's limit; `unreachable` for no connection, no name, a TLS failure or a timeout. `None`
-/// when `cancelled` said so on the way. The address is not logged (its query may hold a key), only its host.
-pub fn send_http(job: &HttpJob, user_agent: &str, cancelled: &dyn Fn() -> bool) -> Option<(HttpOutcome, Vec<u8>)> {
+/// `too_large` past the body's limit, its own or that of all `arriving` together; `unreachable` for no connection, no
+/// name, a TLS failure or a timeout. `None` when `cancelled` said so on the way. The address is not logged (its query
+/// may hold a key), only its host.
+pub fn send_http(job: &HttpJob, user_agent: &str, arriving: &Arriving, cancelled: &dyn Fn() -> bool) -> Option<(HttpOutcome, Vec<u8>)> {
     use ft_update_win::http::{plugin_request, FetchError};
-    match plugin_request(&job.target, job.method, &job.headers, &job.body, user_agent, response_limit(), cancelled) {
+    let arrival = Arrival { all: &arriving.0, taken: Default::default() };
+    let keep = |total: usize| total <= response_limit() && arrival.grow(total as u64, MAX_RECEIVING);
+    match plugin_request(&job.target, job.method, &job.headers, &job.body, user_agent, job.wait, &keep, cancelled) {
         Ok(r) => Some((HttpOutcome::Response { status: r.status, headers: r.headers }, r.body)),
         Err(FetchError::Cancelled) => None,
         Err(FetchError::TooLarge) => Some((HttpOutcome::TooLarge, Vec::new())),
@@ -470,8 +534,8 @@ pub const MAX_ROWS: usize = 3;
 const MAX_READING: u64 = MAX_PAYLOAD as u64;
 /// Reads on their way at once, whatever their sizes.
 const MAX_READS: usize = 16;
-/// HTTP requests on their way at once for the open plug-in (they go out one after another), and the bytes of their
-/// bodies together: a request past either is answered `unreachable` at once instead of waiting.
+/// HTTP requests on their way at once for the open plug-in, each on a loop of its own ([`Plugins::submit_http`]), and
+/// the bytes of their bodies together: a request past either is answered `unreachable` at once instead of waiting.
 const MAX_REQUESTS: usize = 8;
 const MAX_SENDING: u64 = MAX_PAYLOAD as u64;
 /// The bytes the open plug-in's pictures may hold, decoded or being decoded (a picture being decoded counts as the
@@ -833,6 +897,7 @@ enum Call {
     FileRead { request: RequestId, outcome: FileOutcome, bytes: Vec<u8>, held: Option<Held> },
     Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
     Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8>, held: Option<Held> },
+    Saved { request: RequestId, outcome: SaveOutcome },
     Close,
 }
 
@@ -848,6 +913,8 @@ enum Step {
     Write { request: RequestId, name: String, write: Option<(Vec<u8>, Held)>, beside: Option<PathBuf> },
     /// A request with its body's count, or `None`: answered `unreachable` at once.
     Http { request: RequestId, job: Option<(HttpJob, Held)> },
+    /// The record was saved, or not: carried out on the plug-in's thread already, to be answered.
+    Saved { request: RequestId, outcome: SaveOutcome },
     /// A picture sent, counted by its bytes and what its header says decoding takes (width × height × 4).
     Picture { picture: PictureId, bytes: Vec<u8>, held: Held },
     Reveal { path: PathBuf },
@@ -864,8 +931,9 @@ struct Latest {
 
 /// The session's actions with what the window needs put in, each piece of data counted in `books` before it leaves
 /// the plug-in's thread. A tree is numbered and kept as the latest; a picture sent more than once in one batch goes
-/// once, with its last bytes (the session keeps only those), so one decode is started for it, not one per copy.
-fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books: &Arc<Books>, id: &str) -> Vec<Step> {
+/// once, with its last bytes (the session keeps only those), so one decode is started for it, not one per copy. A
+/// record is saved here (`save`), before anything else the plug-in is told.
+fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books: &Arc<Books>, id: &str, save: &dyn Fn(&[u8]) -> SaveOutcome) -> Vec<Step> {
     let mut pictures: Vec<PictureId> = Vec::new();
     actions
         .into_iter()
@@ -904,8 +972,9 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
                 }
                 Some(Step::Write { request, name, write, beside })
             }
-            Action::Http { request, method, target, headers, body, .. } => {
-                let job = books.take(Hold::Send, body.len() as u64).map(|h| (HttpJob { method, target, headers, body }, h));
+            Action::Save { request, bytes } => Some(Step::Saved { request, outcome: save(&bytes) }),
+            Action::Http { request, method, target, headers, body, wait, after, .. } => {
+                let job = books.take(Hold::Send, body.len() as u64).map(|h| (HttpJob { method, target, headers, body, wait, after }, h));
                 if job.is_none() {
                     log(&format!("plugin {id}: a request past the host's limit of requests on their way; answered unreachable"));
                 }
@@ -1020,6 +1089,7 @@ struct PluginLoop {
     id: String,
     books: Arc<Books>,
     opener: Option<Opener>,
+    keeper: Option<Keeper>,
     stop: Stop,
     calls: mpsc::Receiver<Call>,
     back: mpsc::Sender<Back>,
@@ -1045,7 +1115,7 @@ impl PluginLoop {
             }
             return match opener(self.stop.clone()) {
                 Ok((running, actions)) => {
-                    let s = steps(&*running, actions, &mut self.latest, &self.books, &self.id);
+                    let s = steps(&*running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.live, self.gen));
                     let ends = s.iter().any(|s| matches!(s, Step::Close));
                     self.running = Some(running);
                     self.answer(1, Ok(s), ends)
@@ -1116,12 +1186,13 @@ impl PluginLoop {
                 taken = held;
                 running.http(request, outcome, body)
             }
+            Call::Saved { request, outcome } => running.saved(request, outcome),
             Call::Close => running.close(),
         };
         drop(taken);
         match result {
             Ok(actions) => {
-                let s = steps(&**running, actions, &mut self.latest, &self.books, &self.id);
+                let s = steps(&**running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.live, self.gen));
                 let ends = closing || s.iter().any(|s| matches!(s, Step::Close));
                 self.answer(n, Ok(s), ends)
             }
@@ -1167,6 +1238,16 @@ impl PluginLoop {
     }
 }
 
+/// Saves the record of the plug-in of generation `gen`, on its own thread: a panel closed the moment after loses
+/// nothing. Not once the plug-in was stopped (the store may be taking it out) or another panel opened (it may have
+/// read the record already).
+fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, live: &'a AtomicU64, gen: u64) -> impl Fn(&[u8]) -> SaveOutcome + 'a {
+    move |bytes| {
+        let wanted = || !stop.is_stopped() && [0, gen].contains(&live.load(Ordering::Acquire));
+        keeper.as_ref().map_or(SaveOutcome::Failed, |k| k.save(bytes, &wanted))
+    }
+}
+
 /// Whether an event still fits the latest tree the session gave (none before its first).
 fn fits_latest(latest: &Latest, event: &pui::Event) -> bool {
     latest.tree.as_ref().is_some_and(|t| event_fits(t, event))
@@ -1191,7 +1272,7 @@ enum Work {
     Write { request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf>, held: Held },
     /// 打开所在文件夹 for a file the plug-in wrote.
     Reveal { path: PathBuf },
-    /// A plug-in's HTTP request, on the HTTP thread, holding its body's count until the answer's takes its place.
+    /// A plug-in's HTTP request, on an HTTP thread, holding its body's count until the answer's takes its place.
     Http { request: RequestId, job: HttpJob, held: Held },
     /// The paths of a drop on zone `zone`, to be looked at and filtered ([`dropped_files`]).
     Drop { zone: String, paths: Vec<PathBuf>, accept: Vec<String>, multiple: bool },
@@ -1215,27 +1296,28 @@ enum Out {
     Skipped,
 }
 
-/// The plug-ins' I/O loop (`plugin-io`, holding a COM apartment for Explorer) or HTTP loop (`plugin-http`, so a slow
-/// server holds up no read or write): one job a turn, its result to the window and a wake after it. A job whose
+/// What the loops that share one kind of work take their jobs from: whichever is free takes the next.
+type Jobs = Mutex<mpsc::Receiver<IoJob>>;
+
+/// The plug-ins' I/O loop (`plugin-io`, holding a COM apartment for Explorer) or one of the HTTP loops (`plugin-http`,
+/// so a slow server holds up no read or write): one job a turn, its result to the window and a wake after it. A job whose
 /// generation is not the live one is not carried out (nothing is read, written, shown or sent for a session that
 /// stopped) and comes back skipped; a request on its way stops at its next round once its generation went.
-fn worker(rx: mpsc::Receiver<IoJob>, live: Arc<AtomicU64>, back: mpsc::Sender<Back>, wake: Wake, system: System, com: bool) -> impl FnMut(bool) -> Turn + Send + 'static {
+fn worker(jobs: Arc<Jobs>, live: Arc<AtomicU64>, back: mpsc::Sender<Back>, wake: Wake, system: System, com: bool) -> impl FnMut(bool) -> Turn + Send + 'static {
     let mut apartment = None;
     move |block| {
         if block && com && apartment.is_none() {
             apartment = Some(crate::util::Apartment::enter());
         }
-        let job = if block {
-            match rx.recv() {
-                Ok(j) => j,
-                Err(_) => return Turn::Ended,
-            }
-        } else {
-            match rx.try_recv() {
-                Ok(j) => j,
-                Err(mpsc::TryRecvError::Empty) => return Turn::Idle,
-                Err(mpsc::TryRecvError::Disconnected) => return Turn::Ended,
-            }
+        // The loops wait for a job one at a time, and none of them while it does one.
+        let next = {
+            let rx = jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if block { rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected) } else { rx.try_recv() }
+        };
+        let job = match next {
+            Ok(j) => j,
+            Err(mpsc::TryRecvError::Empty) => return Turn::Idle,
+            Err(mpsc::TryRecvError::Disconnected) => return Turn::Ended,
         };
         let gen = job.stamp.gen;
         let cancelled = || live.load(Ordering::Acquire) != gen;
@@ -1248,7 +1330,7 @@ fn worker(rx: mpsc::Receiver<IoJob>, live: Arc<AtomicU64>, back: mpsc::Sender<Ba
     }
 }
 
-/// One job, on the plug-ins' I/O or HTTP thread; `cancelled` says the job's generation went.
+/// One job, on the plug-ins' I/O thread or one of their HTTP threads; `cancelled` says the job's generation went.
 fn work(work: Work, system: &System, cancelled: &dyn Fn() -> bool) -> Out {
     match work {
         // Counted by the size the file was dropped with, the most it reads, until the session took it.
@@ -1278,7 +1360,8 @@ fn work(work: Work, system: &System, cancelled: &dyn Fn() -> bool) -> Out {
         // what may wait for the session is told `too_large`, and its body is let go here. Stopped on its way: told
         // as unreachable, which the window drops as its generation went.
         Work::Http { request, job, held } => {
-            let (outcome, body) = (system.http)(&job, cancelled).unwrap_or((HttpOutcome::Unreachable, Vec::new()));
+            let answer = if held_back(job.after, cancelled) { (system.http)(&job, cancelled) } else { None };
+            let (outcome, body) = answer.unwrap_or((HttpOutcome::Unreachable, Vec::new()));
             drop(job);
             let (held, fits) = held.into_answer(body.len() as u64);
             if fits {
@@ -1290,6 +1373,19 @@ fn work(work: Work, system: &System, cancelled: &dyn Fn() -> bool) -> Out {
         }
         Work::Drop { zone, paths, accept, multiple } => Out::Dropped { zone, files: dropped_files(&paths, &accept, multiple) },
     }
+}
+
+/// Waits `after` before a request is sent, on its HTTP thread; `false` once `cancelled` says so.
+fn held_back(after: Duration, cancelled: &dyn Fn() -> bool) -> bool {
+    let began = Instant::now();
+    while !cancelled() {
+        let left = after.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+    false
 }
 
 /// A decoded picture with its count, which holds its pixels from now (no more than it held to decode it); nothing
@@ -1522,6 +1618,14 @@ pub struct Outcome {
 /// them). Called once at the start and again, on a thread of its own, for each [`Plugins::rescan`].
 pub type Scan = Arc<dyn Fn() -> Box<dyn Runtime> + Send + Sync>;
 
+/// The HTTP loops ([`Plugins::submit_http`]).
+struct HttpLoops {
+    jobs: mpsc::Sender<IoJob>,
+    /// What they share; gone when every one of them has ended.
+    shared: std::sync::Weak<Jobs>,
+    started: usize,
+}
+
 pub struct Plugins {
     runtime: Box<dyn Runtime>,
     /// How to read the plug-ins again; `None` for a fixed list (the tests).
@@ -1545,9 +1649,9 @@ pub struct Plugins {
     /// What the threads send back, and the end they send it on.
     results: mpsc::Receiver<Back>,
     results_to: mpsc::Sender<Back>,
-    /// The I/O loop's and the HTTP loop's jobs, each loop started with its first job.
+    /// The I/O loop's jobs; it starts with the first.
     worker: Option<mpsc::Sender<IoJob>>,
-    http: Option<mpsc::Sender<IoJob>>,
+    http: Option<HttpLoops>,
     /// The live generation (the open session's while its plug-in runs; 0 when none), shared with the plug-in's
     /// thread and the I/O and HTTP threads. The window sets it when a session opens and clears it when the panel
     /// closes or the plug-in stops; the plug-in's thread clears it when its session ends.
@@ -1735,6 +1839,7 @@ impl Plugins {
             log(&format!("plugin {id}: could not be opened"));
             return false;
         };
+        let keeper = self.runtime.keeper(&id);
         self.gens += 1;
         let gen = self.gens;
         let stop = Stop::new();
@@ -1746,6 +1851,7 @@ impl Plugins {
             id: id.clone(),
             books: books.clone(),
             opener: Some(opener),
+            keeper,
             stop: stop.clone(),
             calls: rx,
             back: self.results_to.clone(),
@@ -2083,7 +2189,8 @@ impl Plugins {
     /// A job for the plug-ins' I/O loop, which starts with the first. `false` when it could not be handed over.
     fn submit(&mut self, job: IoJob) -> bool {
         if self.worker.is_none() {
-            self.worker = self.start_worker("plugin-io", true);
+            let (jobs, rx) = mpsc::channel();
+            self.worker = self.start_worker("plugin-io", &Arc::new(Mutex::new(rx)), true).then_some(jobs);
         }
         let Some(w) = self.worker.as_ref() else { return false };
         if w.send(job).is_err() {
@@ -2094,24 +2201,29 @@ impl Plugins {
         true
     }
 
-    /// A request for the plug-ins' HTTP loop, which starts with the first. `false` when it could not be handed over.
+    /// A request for the plug-ins' HTTP loops. One more loop starts with each request until there are
+    /// [`MAX_REQUESTS`], as many as a plug-in may have on their way, so no request waits for another; a loop that
+    /// cannot start leaves its request to the others. `false` when there is none to hand it to.
     fn submit_http(&mut self, job: IoJob) -> bool {
-        if self.http.is_none() {
-            self.http = self.start_worker("plugin-http", false);
+        let running = self.http.take().and_then(|h| h.shared.upgrade().map(|shared| (h.jobs, shared, h.started)));
+        let (jobs, shared, mut started) = running.unwrap_or_else(|| {
+            let (jobs, rx) = mpsc::channel();
+            (jobs, Arc::new(Mutex::new(rx)), 0)
+        });
+        if started < MAX_REQUESTS && self.start_worker("plugin-http", &shared, false) {
+            started += 1;
         }
-        let Some(w) = self.http.as_ref() else { return false };
-        if w.send(job).is_err() {
-            self.http = None;
+        if started == 0 || jobs.send(job).is_err() {
             return false;
         }
+        self.http = Some(HttpLoops { jobs, shared: Arc::downgrade(&shared), started });
         self.pending += 1;
         true
     }
 
-    fn start_worker(&self, name: &str, com: bool) -> Option<mpsc::Sender<IoJob>> {
-        let (jobs, rx) = mpsc::channel::<IoJob>();
-        let turn = worker(rx, self.live.clone(), self.results_to.clone(), self.wake.clone(), self.system.clone(), com);
-        self.runner.run(name.into(), turn).then_some(jobs)
+    fn start_worker(&self, name: &str, jobs: &Arc<Jobs>, com: bool) -> bool {
+        let turn = worker(jobs.clone(), self.live.clone(), self.results_to.clone(), self.wake.clone(), self.system.clone(), com);
+        self.runner.run(name.into(), turn)
     }
 
     /// The dropped files the tree shows as pictures and that are not decoded yet: as many as the limits let start
@@ -2161,7 +2273,7 @@ impl Plugins {
     }
 
     /// One step of the plug-in's, carried out. Reads, writes, decodes and 打开所在文件夹 go to the I/O thread and
-    /// requests to the HTTP thread, each stamped with the session's generation and holding its count; one the
+    /// requests to the HTTP threads, each stamped with the session's generation and holding its count; one the
     /// plug-in's thread found past the limits, or that cannot be handed over, is answered at once.
     fn act(&mut self, step: Step) -> Outcome {
         let id = self.open_id_or_empty();
@@ -2200,7 +2312,7 @@ impl Plugins {
                     self.call(Call::Written { request, outcome: Err(WriteOutcome::Failed) });
                 }
             }
-            // On the HTTP thread, one after another.
+            Step::Saved { request, outcome } => self.call(Call::Saved { request, outcome }),
             Step::Http { request, job } => {
                 let handed = match job {
                     Some((job, held)) => self.submit_http(IoJob { stamp, work: Work::Http { request, job, held } }),
@@ -2348,6 +2460,7 @@ mod panel_tests {
         File { request: RequestId, outcome: FileOutcome, len: usize },
         Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
         Http { request: RequestId, outcome: HttpOutcome, len: usize },
+        Saved { request: RequestId, outcome: SaveOutcome },
         Close,
     }
 
@@ -2407,6 +2520,9 @@ mod panel_tests {
         }
         fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault> {
             self.got(Got::Http { request, outcome, len: body.len() })
+        }
+        fn saved(&mut self, request: RequestId, outcome: SaveOutcome) -> Result<Vec<Action>, Fault> {
+            self.got(Got::Saved { request, outcome })
         }
         fn close(&mut self) -> Result<Vec<Action>, Fault> {
             self.got(Got::Close)
@@ -3238,7 +3354,7 @@ mod panel_tests {
         System {
             downloads: Arc::new(|| None),
             reveal: Arc::new(|_: &Path| {}),
-            http: Arc::new(|job: &HttpJob, cancelled: &dyn Fn() -> bool| send_http(job, "FinalTools/0.0.0-test", cancelled)),
+            http: Arc::new(|job: &HttpJob, cancelled: &dyn Fn() -> bool| send_http(job, "FinalTools/0.0.0-test", &Arriving::default(), cancelled)),
         }
     }
 
@@ -3290,10 +3406,13 @@ mod panel_tests {
         (port, seen)
     }
 
+    /// What the tests' requests wait: the protocol's default.
+    const WAIT: Duration = Duration::from_secs(ft_plugin_core::protocol::DEFAULT_WAIT as u64);
+
     fn http_action(request: u32, method: Method, port: u16, path: &str, body: &[u8]) -> Action {
         let url = format!("http://127.0.0.1:{port}{path}");
         let target = ft_plugin_core::url::parse(&url).unwrap();
-        Action::Http { request: RequestId(request), method, url, target, headers: vec![Header { name: "X-Plugin".into(), value: "p".into() }], body: body.to_vec() }
+        Action::Http { request: RequestId(request), method, url, target, headers: vec![Header { name: "X-Plugin".into(), value: "p".into() }], body: body.to_vec(), wait: WAIT, after: Duration::ZERO }
     }
 
     /// #61: a plug-in's request goes out on the HTTP thread through the update module's WinHTTP, to a server of the
@@ -3321,7 +3440,9 @@ mod panel_tests {
         let mut p = Plugins::with_system(Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen_by_plugin.clone(), files, pictures)), quiet(), loopback_system());
         assert!(p.open_row(0, "p go").is_some());
         p.settle();
-        let answers: Vec<Got> = seen_by_plugin.lock().unwrap().iter().filter(|g| matches!(g, Got::Http { .. })).cloned().collect();
+        // They go out side by side, so either may be first.
+        let mut answers: Vec<Got> = seen_by_plugin.lock().unwrap().iter().filter(|g| matches!(g, Got::Http { .. })).cloned().collect();
+        answers.sort_by_key(|g| if let Got::Http { request, .. } = g { request.0 } else { 0 });
         assert_eq!(answers.len(), 2, "both answered: {answers:?}");
         match &answers[0] {
             Got::Http { request, outcome: HttpOutcome::Response { status: 200, headers }, len: 7 } => {
@@ -3337,7 +3458,8 @@ mod panel_tests {
             }
             other => panic!("the redirect: {other:?}"),
         }
-        let seen = seen.lock().unwrap().clone();
+        let mut seen = seen.lock().unwrap().clone();
+        seen.sort_by_key(|(head, _)| !head.starts_with("POST "));
         assert_eq!(seen.len(), 2, "the redirect was not followed");
         assert!(seen[0].0.starts_with("POST /shrink?k=1 HTTP/1.1") && seen[0].0.contains("X-Plugin: p"), "{}", seen[0].0);
         assert_eq!(seen[0].1.len(), 70_000);
@@ -3349,7 +3471,7 @@ mod panel_tests {
     /// the second look) without a connection.
     #[test]
     fn the_program_refuses_a_request_that_is_not_https() {
-        let job = HttpJob { method: Method::Get, target: ft_plugin_core::url::parse("http://127.0.0.1:9/").unwrap(), headers: vec![], body: vec![] };
+        let job = HttpJob { method: Method::Get, target: ft_plugin_core::url::parse("http://127.0.0.1:9/").unwrap(), headers: vec![], body: vec![], wait: WAIT, after: Duration::ZERO };
         assert_eq!((System::real().http)(&job, &|| false), Some((HttpOutcome::Refused, Vec::new())));
     }
 
@@ -3431,6 +3553,169 @@ mod panel_tests {
         p.settle();
         assert_eq!(http(&seen_by_plugin).len(), MAX_REQUESTS + 1);
         p.close();
+    }
+
+    /// As many requests as a plug-in may have on their way are at the server together: each answer waits here until all
+    /// of them are asked for.
+    #[test]
+    fn a_plugins_requests_go_out_side_by_side() {
+        let (waiting, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (w, m) = (waiting.clone(), most.clone());
+        let system = System {
+            downloads: Arc::new(|| None),
+            reveal: Arc::new(|_: &Path| {}),
+            http: Arc::new(move |_: &HttpJob, _: &dyn Fn() -> bool| {
+                m.fetch_max(w.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let until = Instant::now() + Duration::from_secs(20);
+                while m.load(Ordering::SeqCst) < MAX_REQUESTS && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                w.fetch_sub(1, Ordering::SeqCst);
+                Some((HttpOutcome::Response { status: 204, headers: vec![] }, Vec::new()))
+            }),
+        };
+        let script: Script = Box::new(move |got, _| {
+            Ok(match got {
+                Got::Open => vec![ui(node("t", Kind::Divider))],
+                Got::Input(_) => (1..=MAX_REQUESTS as u32).map(|r| http_action(r, Method::Get, 9, "/", &[])).collect(),
+                _ => vec![],
+            })
+        });
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let mut p = Plugins::with_system(Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures)), quiet(), system);
+        assert!(p.open_row(0, "p go").is_some());
+        p.settle();
+        assert_eq!(most.load(Ordering::SeqCst), MAX_REQUESTS);
+        assert_eq!(http_answers(&seen).len(), MAX_REQUESTS);
+        assert_eq!(p.http.as_ref().unwrap().started, MAX_REQUESTS);
+        p.input("again");
+        p.settle();
+        assert_eq!(http_answers(&seen).len(), 2 * MAX_REQUESTS);
+        assert_eq!(p.http.as_ref().unwrap().started, MAX_REQUESTS, "the loops there are serve the next");
+        p.close();
+    }
+
+    /// A request held back is sent once its time is over, and not at all once its panel closed.
+    #[test]
+    fn a_request_held_back_is_sent_after_its_time_unless_cancelled() {
+        let after = Duration::from_millis(120);
+        let t = Instant::now();
+        assert!(held_back(after, &|| false) && t.elapsed() >= after);
+        assert!(held_back(Duration::ZERO, &|| false));
+        let (t, asked) = (Instant::now(), std::cell::Cell::new(0));
+        assert!(!held_back(Duration::from_secs(300), &|| asked.replace(asked.get() + 1) == 2));
+        assert!(t.elapsed() < Duration::from_secs(20));
+    }
+
+    /// The answers being received side by side share one limit, and each gives its part back when it ends.
+    #[test]
+    fn answers_arriving_together_share_one_limit() {
+        let arriving = Arriving::default();
+        let arrival = || Arrival { all: &arriving.0, taken: Default::default() };
+        let (a, b) = (arrival(), arrival());
+        assert!(a.grow(4, 10) && a.grow(6, 10) && b.grow(4, 10));
+        assert!(!b.grow(5, 10) && !a.grow(7, 10), "one byte past it");
+        drop(a);
+        assert!(b.grow(10, 10));
+        drop(b);
+        assert_eq!(arriving.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// The scripted plug-in, with a place for its record.
+    struct Kept(Once, Keeper);
+
+    impl Runtime for Kept {
+        fn plugins(&self) -> &[Plugin] {
+            self.0.plugins()
+        }
+        fn icon(&self, id: &str) -> Option<Vec<u8>> {
+            self.0.icon(id)
+        }
+        fn opener(&self, id: &str) -> Option<Opener> {
+            self.0.opener(id)
+        }
+        fn keeper(&self, _: &str) -> Option<Keeper> {
+            Some(self.1.clone())
+        }
+    }
+
+    /// A plug-in that saves what is typed.
+    fn saving(keeper: Option<Keeper>) -> (Plugins, Rc<RefCell<Vec<Task>>>, Seen) {
+        let script: Script = Box::new(|got, _| {
+            Ok(match got {
+                Got::Open => vec![ui(node("t", Kind::Divider))],
+                Got::Input(t) => vec![Action::Save { request: RequestId(1), bytes: t.clone().into_bytes() }],
+                _ => vec![],
+            })
+        });
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let once = Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures);
+        let runtime: Box<dyn Runtime> = match keeper {
+            Some(k) => Box::new(Kept(once, k)),
+            None => Box::new(once),
+        };
+        let (mut p, tasks) = Plugins::stepped(runtime, loopback_system(), None);
+        assert!(p.open_row(0, "p").is_some());
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        (p, tasks, seen)
+    }
+
+    /// A record is saved where the plug-in's next panel finds it, and answered; a plug-in nothing is kept for is told
+    /// `failed`.
+    #[test]
+    fn a_plugins_record_is_saved_and_answered() {
+        let data = temp_dir("saved");
+        let keeper = Keeper::new(&data, "p", Some("1"));
+        for (k, outcome, kept) in [(Some(keeper.clone()), SaveOutcome::Saved, ft_plugin_host::Record::Data(b"abc".to_vec())), (None, SaveOutcome::Failed, ft_plugin_host::Record::Empty)] {
+            let _ = std::fs::remove_dir_all(data.join(kept::FOLDER));
+            let (mut p, tasks, seen) = saving(k);
+            p.input("abc");
+            run_dry(&mut p, &tasks, &mut |_, _| {});
+            assert_eq!(seen.lock().unwrap().last(), Some(&Got::Saved { request: RequestId(1), outcome }));
+            assert_eq!(keeper.load(), kept);
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The record is on disk before the window hears of it, so closing the panel then loses nothing; a plug-in the
+    /// store withdrew, or one whose panel another took over, writes nothing any more.
+    #[test]
+    fn a_record_outlives_a_panel_closed_at_once_and_nothing_is_saved_after_a_stop() {
+        let data = temp_dir("saved-late");
+        let keeper = Keeper::new(&data, "p", Some("1"));
+        let (mut p, tasks, _) = saving(Some(keeper.clone()));
+        p.input("kept");
+        assert_eq!(turn_at(&tasks, 0), Turn::Did);
+        p.close();
+        assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"kept".to_vec()));
+
+        let (stop, live, some) = (Stop::new(), AtomicU64::new(0), Some(keeper.clone()));
+        assert_eq!(keeping(&some, &stop, &live, 3)(b"closed since"), SaveOutcome::Saved);
+        live.store(4, Ordering::SeqCst);
+        assert_eq!(keeping(&some, &stop, &live, 3)(b"another panel"), SaveOutcome::Failed);
+        live.store(3, Ordering::SeqCst);
+        stop.stop();
+        assert_eq!(keeping(&some, &stop, &live, 3)(b"stopped"), SaveOutcome::Failed);
+        assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"closed since".to_vec()));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// An update keeps the plug-in's record; a removal deletes it.
+    #[test]
+    fn a_record_stays_through_an_update_and_goes_with_the_plugin() {
+        let data = temp_dir("saved-store");
+        store_over(&data);
+        let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("installed");
+        install_package(&spinning_package("spin", "0.1.0", "Spin"), "Spin");
+        assert_eq!(keeper().save(b"key", &|| true), SaveOutcome::Saved);
+        install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+        assert_eq!(keeper().load(), ft_plugin_host::Record::Data(b"key".to_vec()));
+        act(PluginsAct::Remove("spin".into()));
+        assert_eq!(std::fs::read_dir(data.join(kept::FOLDER)).unwrap().count(), 0);
+        install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+        assert_eq!(keeper().load(), ft_plugin_host::Record::Empty);
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     fn install(data: &Path, id: &str) {
@@ -4667,7 +4952,7 @@ mod panel_tests {
         fn http(&mut self) -> Action {
             let request = self.request();
             let url = format!("https://example.com/s{}/{}", self.session, request.0);
-            Action::Http { request, method: Method::Post, target: ft_plugin_core::url::parse(&url).unwrap(), url, headers: vec![], body: vec![2; 8] }
+            Action::Http { request, method: Method::Post, target: ft_plugin_core::url::parse(&url).unwrap(), url, headers: vec![], body: vec![2; 8], wait: WAIT, after: Duration::ZERO }
         }
 
         fn respond(&mut self, handed: Handed) -> Result<Vec<Action>, Fault> {
@@ -4771,6 +5056,9 @@ mod panel_tests {
             if matches!(outcome, HttpOutcome::Response { .. }) {
                 World::record(&self.world.taken, self.session, body.len() as u64);
             }
+            self.respond(Handed::Answer)
+        }
+        fn saved(&mut self, _: RequestId, _: SaveOutcome) -> Result<Vec<Action>, Fault> {
             self.respond(Handed::Answer)
         }
         fn close(&mut self) -> Result<Vec<Action>, Fault> {
@@ -5353,6 +5641,9 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
     for id in &enabled_again {
         log(&format!("plugins: {id} taken off {}: its folder is gone", install::DISABLED));
     }
+    if unknown.is_empty() && cleaned.pending.is_empty() {
+        kept::sweep(data_dir, &|id| found.iter().any(|f| f.id == id));
+    }
     let disabled = read_disabled(&StdFs, &plugins_dir);
     for f in &found {
         if let Err(why) = &f.plugin {
@@ -5704,7 +5995,7 @@ fn start_install(id: &str, version: Version) {
 
 /// The plug-in taken out: its folder renamed away first (the commit: a rename that fails changes nothing and says
 /// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held
-/// ([`install::remove_recorded`]).
+/// ([`install::remove_recorded`]); and what was kept for it ([`kept`]).
 fn remove(id: &str) {
     if with_live(|l| l.job.is_none()).unwrap_or(false) {
         withdraw(id);
@@ -5731,7 +6022,12 @@ fn remove(id: &str) {
                     Removed::Deferred => "; some of its files are held and go at the next start",
                 }
             ));
-            with_live(|l| l.line = text::removed(&name));
+            with_live(|l| {
+                if let Some(data_dir) = l.plugins_dir.parent() {
+                    kept::remove(data_dir, id);
+                }
+                l.line = text::removed(&name);
+            });
             save_record();
         }
         Err(e) => {

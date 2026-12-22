@@ -1,0 +1,325 @@
+//! What a plug-in asked the program to keep for it (`Save`, handed back with the next `Open`): one file a plug-in,
+//! `plugin-data/<id>.bin` in the data folder, beside `plugins/` and not in it, since an update replaces the plug-in's
+//! own folder whole.
+//!
+//! The file is encrypted for the person's Windows account (DPAPI, with the plug-in's id mixed in): it may hold a key
+//! the person typed. Inside, the bytes follow the mark of the installation that saved them
+//! ([`ft_plugin_store::install::MARK`], which every update carries over). A record of another installation is not
+//! handed over: a plug-in removed and installed again starts with nothing, even if the removal could not take the
+//! file away. A removal deletes the file, and a start deletes those of plug-ins that are gone ([`sweep`]).
+//!
+//! What cannot be read is never taken for "nothing kept" ([`Record::Failed`]): the session answers every `Save` with
+//! `failed` then, so the file stays as it is.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use ft_plugin_core::protocol::{SaveOutcome, MAX_RECORD};
+use ft_plugin_host::Record;
+use ft_plugin_store::install::{Fs as _, StdFs};
+use windows::core::{w, Error, HRESULT};
+use windows::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, HLOCAL, NTE_BAD_KEY_STATE};
+use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+
+use crate::util::log;
+
+/// The folder of the records, in the data folder.
+pub const FOLDER: &str = "plugin-data";
+/// The longest file read: the longest record, with room for its mark and what the encryption adds.
+const MAX_FILE: usize = MAX_RECORD + (64 << 10);
+
+/// One read, write or removal at a time: a plug-in opened again reads after a write its last panel had begun, and a
+/// removal leaves no write behind it.
+static DISK: Mutex<()> = Mutex::new(());
+
+fn disk() -> MutexGuard<'static, ()> {
+    DISK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where one plug-in's record is, and the installation it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keeper {
+    file: PathBuf,
+    id: String,
+    /// The mark of the plug-in's folder; empty when it has none (a folder not made by the installer) or none that could
+    /// be read.
+    mark: String,
+}
+
+fn file_of(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join(FOLDER).join(format!("{id}.bin"))
+}
+
+impl Keeper {
+    pub fn new(data_dir: &Path, id: &str, mark: Option<&str>) -> Keeper {
+        Keeper { file: file_of(data_dir, id), id: id.to_string(), mark: mark.unwrap_or_default().to_string() }
+    }
+
+    /// The record as last saved.
+    pub fn load(&self) -> Record {
+        let _disk = disk();
+        let sealed = match StdFs.read(&self.file, MAX_FILE) {
+            Ok(bytes) if bytes.len() <= MAX_FILE => bytes,
+            Ok(_) => {
+                log(&format!("plugin {}: its record is longer than any it saved; not read", self.id));
+                return Record::Unreadable;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Record::Empty,
+            Err(e) => {
+                log(&format!("plugin {}: its record could not be read ({e}); kept as it is", self.id));
+                return Record::Failed;
+            }
+        };
+        let plain = match unseal(&sealed, &self.id) {
+            Ok(plain) => plain,
+            Err(e) => {
+                log(&format!("plugin {}: its record could not be decrypted ({})", self.id, e.message().trim()));
+                return if lost(&e) { Record::Unreadable } else { Record::Failed };
+            }
+        };
+        let Some((mark, bytes)) = split(&plain) else {
+            log(&format!("plugin {}: its record is damaged", self.id));
+            return Record::Unreadable;
+        };
+        if mark == self.mark.as_bytes() {
+            Record::Data(bytes.to_vec())
+        } else if self.mark.is_empty() {
+            // Whether it is this installation's cannot be told: neither handed over nor written over.
+            log(&format!("plugin {}: its folder names no installation and its record does; kept as it is", self.id));
+            Record::Failed
+        } else {
+            log(&format!("plugin {}: the record kept is of an earlier installation; not handed over", self.id));
+            Record::Empty
+        }
+    }
+
+    /// Keeps `bytes`, or forgets the record when there are none. `wanted` is asked once no other read or write is
+    /// under way: false, nothing is written (the plug-in was stopped, or opened again since).
+    pub fn save(&self, bytes: &[u8], wanted: &dyn Fn() -> bool) -> SaveOutcome {
+        if bytes.len() > MAX_RECORD {
+            return SaveOutcome::TooLarge;
+        }
+        let _disk = disk();
+        if !wanted() {
+            return SaveOutcome::Failed;
+        }
+        let done = if bytes.is_empty() { delete(&self.file) } else { self.write(bytes) };
+        match done {
+            Ok(()) => SaveOutcome::Saved,
+            Err(e) => {
+                log(&format!("plugin {}: its record was not saved ({e})", self.id));
+                SaveOutcome::Failed
+            }
+        }
+    }
+
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut plain = Vec::with_capacity(1 + self.mark.len() + bytes.len());
+        plain.push(u8::try_from(self.mark.len()).map_err(|_| io::Error::other("the mark is too long"))?);
+        plain.extend_from_slice(self.mark.as_bytes());
+        plain.extend_from_slice(bytes);
+        let sealed = seal(&plain, &self.id).map_err(|e| io::Error::other(e.message()))?;
+        let temp = self.file.with_extension("tmp");
+        if let Some(folder) = self.file.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(&temp, sealed)?;
+        // Replaces the record in one step: a cut leaves the one before or the new one, whole.
+        std::fs::rename(&temp, &self.file)
+    }
+}
+
+/// The mark and the plug-in's bytes: the mark's length in one byte, the mark, the bytes.
+fn split(plain: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = plain.split_first()?;
+    rest.split_at_checked(usize::from(*len))
+}
+
+fn delete(file: &Path) -> io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The plug-in was removed: its record goes. One that will not go now goes at the next start ([`sweep`]).
+pub fn remove(data_dir: &Path, id: &str) {
+    let _disk = disk();
+    if let Err(e) = delete(&file_of(data_dir, id)) {
+        log(&format!("plugins: the record of {id} could not be deleted ({e}); tried again at the next start"));
+    }
+}
+
+/// At a start that knows every plug-in there is: the records of the others go, and what a cut write left.
+pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) {
+    let _disk = disk();
+    let Ok(entries) = std::fs::read_dir(data_dir.join(FOLDER)) else { return };
+    for path in entries.flatten().map(|e| e.path()) {
+        let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let gone = match path.extension().and_then(|e| e.to_str()) {
+            Some("bin") => !installed(id),
+            Some("tmp") => true,
+            _ => false,
+        };
+        if gone {
+            match delete(&path) {
+                Ok(()) => log(&format!("plugins: a record left by {id} deleted")),
+                Err(e) => log(&format!("plugins: a record left by {id} could not be deleted ({e}); tried again at the next start")),
+            }
+        }
+    }
+}
+
+/// Whether a record that failed to decrypt with `e` is lost for good: damaged, or sealed by another account or with a
+/// key Windows no longer has (a password reset by an administrator). Any other failure may pass.
+fn lost(e: &Error) -> bool {
+    [HRESULT::from(ERROR_INVALID_DATA), HRESULT::from(ERROR_FILE_NOT_FOUND), NTE_BAD_KEY_STATE].contains(&e.code())
+}
+
+fn blob(bytes: &[u8]) -> windows::core::Result<CRYPT_INTEGER_BLOB> {
+    let len = u32::try_from(bytes.len()).map_err(|_| Error::from(ERROR_INVALID_DATA))?;
+    // Only read through: both functions take the pointer as `const` data.
+    Ok(CRYPT_INTEGER_BLOB { cbData: len, pbData: bytes.as_ptr().cast_mut() })
+}
+
+/// What DPAPI gave, copied and its memory given back.
+///
+/// # Safety
+/// `out` was filled by a `CryptProtectData` or `CryptUnprotectData` that succeeded, and is used no more after.
+unsafe fn taken(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    if out.pbData.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: DPAPI gave `cbData` bytes at `pbData`, this function's alone, to be freed with `LocalFree` once.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(Some(HLOCAL(out.pbData.cast())));
+        bytes
+    }
+}
+
+/// `plain` encrypted for the person's Windows account; opened again only with the same `id`.
+fn seal(plain: &[u8], id: &str) -> windows::core::Result<Vec<u8>> {
+    let (data, entropy) = (blob(plain)?, blob(id.as_bytes())?);
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: the input blobs point at `plain` and `id`, alive for the call, which only reads them; `out` is this
+    // function's. No window is shown (`CRYPTPROTECT_UI_FORBIDDEN`).
+    unsafe {
+        CryptProtectData(&data, w!("FinalTools"), Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
+        Ok(taken(out))
+    }
+}
+
+fn unseal(sealed: &[u8], id: &str) -> windows::core::Result<Vec<u8>> {
+    let (data, entropy) = (blob(sealed)?, blob(id.as_bytes())?);
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: as in `seal`.
+    unsafe {
+        CryptUnprotectData(&data, None, Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
+        Ok(taken(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ft-plugin-kept-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn always() -> bool {
+        true
+    }
+
+    #[test]
+    fn a_record_comes_back_as_saved_and_is_not_readable_on_disk() {
+        let dir = data("round");
+        let k = Keeper::new(&dir, "p", Some("17"));
+        assert_eq!(k.load(), Record::Empty);
+        assert_eq!(k.save("sk-秘密".as_bytes(), &always), SaveOutcome::Saved);
+        assert_eq!(k.load(), Record::Data("sk-秘密".into()));
+        let on_disk = std::fs::read(&k.file).unwrap();
+        assert!(!on_disk.windows(3).any(|w| w == b"sk-"), "encrypted");
+        assert_eq!(k.save(b"new", &always), SaveOutcome::Saved);
+        assert_eq!(k.load(), Record::Data(b"new".to_vec()));
+        assert_eq!(k.save(b"", &always), SaveOutcome::Saved, "nothing in it forgets it");
+        assert!(!k.file.exists());
+        assert_eq!((k.load(), k.save(b"", &always)), (Record::Empty, SaveOutcome::Saved));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_longest_record_fits_and_a_longer_one_leaves_the_one_before() {
+        let dir = data("long");
+        let k = Keeper::new(&dir, "p", Some("17"));
+        let longest = vec![7; MAX_RECORD];
+        assert_eq!(k.save(&longest, &always), SaveOutcome::Saved);
+        assert_eq!(k.save(&vec![8; MAX_RECORD + 1], &always), SaveOutcome::TooLarge);
+        assert!(k.load() == Record::Data(longest));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_is_handed_only_to_the_installation_and_the_plugin_that_saved_it() {
+        let dir = data("mark");
+        let first = Keeper::new(&dir, "p", Some("17"));
+        first.save(b"key", &always);
+        assert_eq!(Keeper::new(&dir, "p", Some("18")).load(), Record::Empty, "installed again");
+        assert_eq!(Keeper::new(&dir, "p", None).load(), Record::Failed, "which installation cannot be told");
+        let other = Keeper::new(&dir, "q", Some("17"));
+        std::fs::copy(&first.file, &other.file).unwrap();
+        assert_eq!(other.load(), Record::Unreadable, "another plug-in's file under its name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_record_is_unreadable_and_one_the_disk_does_not_give_is_kept() {
+        let dir = data("damaged");
+        let k = Keeper::new(&dir, "p", Some("17"));
+        k.save(b"key", &always);
+        let mut bytes = std::fs::read(&k.file).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&k.file, bytes).unwrap();
+        assert_eq!(k.load(), Record::Unreadable);
+        std::fs::write(&k.file, vec![0; MAX_FILE + 1]).unwrap();
+        assert_eq!(k.load(), Record::Unreadable);
+        std::fs::remove_file(&k.file).unwrap();
+        std::fs::create_dir(&k.file).unwrap();
+        assert_eq!(k.load(), Record::Failed);
+        assert_eq!(k.save(b"x", &always), SaveOutcome::Failed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_no_longer_wanted_writes_nothing() {
+        let dir = data("late");
+        let k = Keeper::new(&dir, "p", Some("17"));
+        k.save(b"new", &always);
+        assert_eq!(k.save(b"old", &|| false), SaveOutcome::Failed);
+        assert_eq!(k.load(), Record::Data(b"new".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sweep_takes_the_records_of_plugins_that_are_gone() {
+        let dir = data("sweep");
+        for id in ["here", "gone"] {
+            Keeper::new(&dir, id, Some("17")).save(b"x", &always);
+        }
+        let cut = dir.join(FOLDER).join("here.tmp");
+        std::fs::write(&cut, b"half").unwrap();
+        sweep(&dir, &|id| id == "here");
+        assert_eq!(Keeper::new(&dir, "here", Some("17")).load(), Record::Data(b"x".to_vec()));
+        assert_eq!(Keeper::new(&dir, "gone", Some("17")).load(), Record::Empty);
+        assert!(!cut.exists());
+        remove(&dir, "here");
+        assert_eq!(std::fs::read_dir(dir.join(FOLDER)).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

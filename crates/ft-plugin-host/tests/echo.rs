@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use ft_plugin_core::manifest::{self, Plugin};
-use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, Method, PictureId, RequestId, WriteOutcome};
+use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, WriteOutcome};
 use ft_plugin_core::ui::{Event, Kind};
-use ft_plugin_host::{Action, Dropped, Engine, Fault, LoadError, Limits, Session, Trap};
+use ft_plugin_host::{Action, Dropped, Engine, Fault, LoadError, Limits, Record, Session, Stop, Trap};
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -145,7 +146,7 @@ fn permissions_the_manifest_does_not_grant_are_refused_by_the_session_itself() {
         assert_eq!(actions[0], Action::Reveal { path: PathBuf::from("C:/fake/out (2).txt") });
         let actions = s.input("!http https://api.example.com/x").unwrap();
         let target = ft_plugin_core::url::parse("https://api.example.com/x").unwrap();
-        assert_eq!(actions[0], Action::Http { request: RequestId(2), method: Method::Get, url: "https://api.example.com/x".into(), target, headers: vec![], body: vec![] });
+        assert_eq!(actions[0], Action::Http { request: RequestId(2), method: Method::Get, url: "https://api.example.com/x".into(), target, headers: vec![], body: vec![], wait: Duration::from_secs(15), after: Duration::ZERO });
         let actions = s.http(RequestId(2), HttpOutcome::Response { status: 200, headers: vec![] }, vec![0; 10]).unwrap();
         assert_eq!(typed(&actions), "http #2: 200, 10 bytes");
         let actions = s.input("!http https://other.example.com/x").unwrap();
@@ -158,6 +159,55 @@ fn permissions_the_manifest_does_not_grant_are_refused_by_the_session_itself() {
         assert_eq!(typed(&actions), "written #4: Declined");
         let actions = s.input("!http http://api.example.com/x");
         assert!(matches!(actions, Err(Fault::Message(ft_plugin_core::protocol::Fault::Url))), "a non-https address is a fault, not a refusal: {actions:?}");
+    }
+}
+
+#[test]
+fn a_request_waits_and_is_held_as_long_as_it_says() {
+    let mut all = echo_plugin().to_manifest();
+    all.permissions.net = vec!["api.example.com".into()];
+    let (mut s, _) = open(&Engine::new(), manifest::check(&all).unwrap(), Limits::default());
+    let actions = s.input("!wait 180 https://api.example.com/x").unwrap();
+    assert!(matches!(&actions[0], Action::Http { wait, .. } if *wait == Duration::from_secs(180)), "{actions:?}");
+    let actions = s.input("!after 20 https://api.example.com/x").unwrap();
+    assert!(matches!(&actions[0], Action::Http { after, .. } if *after == Duration::from_secs(20)), "{actions:?}");
+    let actions = s.input("!wait 301 https://api.example.com/x");
+    assert!(matches!(actions, Err(Fault::Message(ft_plugin_core::protocol::Fault::Wait))), "{actions:?}");
+}
+
+#[test]
+fn a_record_is_handed_over_at_open_and_saved_through_the_program() {
+    let engine = Engine::new();
+    let open = |record| Session::open_with_record(&engine, echo_plugin(), echo_wasm(), Limits::default(), Stop::new(), record).unwrap();
+    let (_, actions) = open(Record::Data("旧的".into()));
+    assert_eq!(typed(&actions), "record of 6: 旧的");
+
+    let (mut s, _) = open(Record::Empty);
+    let actions = s.input("!save 新的").unwrap();
+    assert_eq!(actions[0], Action::Save { request: RequestId(0), bytes: "新的".into() });
+    assert_eq!(typed(&s.saved(RequestId(0), SaveOutcome::Saved).unwrap()), "saved #0: Saved");
+    assert!(s.saved(RequestId(0), SaveOutcome::Saved).unwrap().is_empty(), "an answered request is not open");
+    let actions = s.input("!save").unwrap();
+    assert_eq!(actions[0], Action::Save { request: RequestId(1), bytes: vec![] }, "nothing in it forgets it");
+    let actions = s.input("!save-large").unwrap();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Save { .. })), "{actions:?}");
+    assert_eq!(typed(&actions), "saved #2: TooLarge");
+
+    let (mut s, actions) = open(Record::Unreadable);
+    assert_eq!(typed(&actions), "record: Unreadable");
+    assert!(matches!(s.input("!save x").unwrap()[0], Action::Save { .. }), "a damaged record can be replaced");
+}
+
+#[test]
+fn a_record_nobody_could_read_is_not_written_over() {
+    let engine = Engine::new();
+    let (failed, actions) = Session::open_with_record(&engine, echo_plugin(), echo_wasm(), Limits::default(), Stop::new(), Record::Failed).unwrap();
+    assert_eq!(typed(&actions), "record: Failed");
+    let (unsupported, _) = open(&engine, echo_plugin(), Limits::default());
+    for mut s in [failed, unsupported] {
+        let actions = s.input("!save x").unwrap();
+        assert!(!actions.iter().any(|a| matches!(a, Action::Save { .. })), "{actions:?}");
+        assert_eq!(typed(&actions), "saved #0: Failed");
     }
 }
 

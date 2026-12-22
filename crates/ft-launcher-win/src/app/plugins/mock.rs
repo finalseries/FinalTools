@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::manifest::{Files, Plugin};
-use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, WriteOutcome};
+use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, SaveOutcome, WriteOutcome};
 use ft_plugin_core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_core::version::Version;
 use ft_plugin_core::API;
@@ -199,6 +199,10 @@ impl Running for Mock {
     }
 
     fn http(&mut self, _request: RequestId, _outcome: HttpOutcome, _body: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+
+    fn saved(&mut self, _request: RequestId, _outcome: SaveOutcome) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
 
