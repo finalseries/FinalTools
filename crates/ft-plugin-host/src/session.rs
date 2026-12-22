@@ -171,7 +171,8 @@ impl Session {
             requests: HashMap::new(),
             pictures: HashMap::new(),
             picture_bytes: 0,
-            // A record that could not be read is not written over: the plug-in never saw what is in it.
+            // A record that could not be read just now is not written over: the plug-in never saw what is in it. One
+            // that can never be opened again (`Unreadable`) is: the next save replaces it, as `RecordOutcome` says.
             saves: !matches!(record, None | Some(Record::Failed)),
             stop,
             state: State::Open,
