@@ -8,5 +8,6 @@ pub mod output;
 pub mod pin;
 pub mod region;
 pub mod settings;
+pub mod source;
 pub mod watch;
 pub mod wire;
