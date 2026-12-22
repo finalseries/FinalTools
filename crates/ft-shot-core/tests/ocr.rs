@@ -1,5 +1,5 @@
 use ft_shot_core::{
-    ocr::{choose, Change, Choice, Copy, Document, Jobs, Source, Text, TIMEOUT},
+    ocr::{choose, Change, Choice, Copy, Document, JobId, Jobs, Source, Text, TIMEOUT},
     pin::PinId,
 };
 
@@ -135,6 +135,36 @@ fn shared_punctuation_follows_its_chinese_neighbour() {
 }
 
 #[test]
+fn the_split_into_words_does_not_change_wide_text() {
+    for text in [
+        "等……好“你”。",
+        "……好",
+        "“你好”—「か\u{3099}く」",
+        "葛\u{E0100}城…",
+    ] {
+        assert_eq!(line(&[text]), text);
+        let apart: Vec<String> = text.chars().map(String::from).collect();
+        assert_eq!(
+            line(&apart.iter().map(String::as_str).collect::<Vec<_>>()),
+            text
+        );
+    }
+    assert_eq!(line(&["等…", "…", "好"]), "等……好");
+    assert_eq!(line(&["…", "…好"]), "……好");
+    // Only the run next to the wide character closes up.
+    assert_eq!(line(&["a", "b", "…", "…", "好"]), "a b ……好");
+    assert_eq!(line(&["…", "…", "a"]), "… … a");
+}
+
+#[test]
+fn a_mark_reported_alone_stays_with_its_character() {
+    assert_eq!(line(&["か", "\u{3099}", "く"]), "か\u{3099}く");
+    assert_eq!(line(&["e", "\u{0301}", "a"]), "e\u{0301} a");
+    assert_eq!(line(&["e", "\u{0301}a"]), "e\u{0301} a");
+    assert_eq!(arrange(&[&["a"], &["\u{0301}", "b"]]), "a\r\n\u{0301} b");
+}
+
+#[test]
 fn lines_without_characters_and_outer_spaces_disappear() {
     assert_eq!(
         arrange(&[
@@ -169,14 +199,18 @@ fn an_unpaired_surrogate_is_kept_as_reported() {
 const A: Source = Source::Pin(PinId(1));
 const B: Source = Source::Pin(PinId(2));
 
+fn start(jobs: &mut Jobs, source: Source, now: u64) -> Option<JobId> {
+    jobs.start(source, now).unwrap()
+}
+
 #[test]
 fn one_job_per_source_and_different_sources_side_by_side() {
     let mut jobs = Jobs::default();
     assert!(!jobs.active());
-    let a = jobs.start(A, 0).unwrap();
-    assert_eq!(jobs.start(A, 5), None);
-    let b = jobs.start(B, 5).unwrap();
-    let capture = jobs.start(Source::Capture, 5).unwrap();
+    let a = start(&mut jobs, A, 0).unwrap();
+    assert_eq!(start(&mut jobs, A, 5), None);
+    let b = start(&mut jobs, B, 5).unwrap();
+    let capture = start(&mut jobs, Source::Capture, 5).unwrap();
     assert_eq!(jobs.finish(b), Some(B));
     assert_eq!(jobs.finish(a), Some(A));
     assert!(jobs.active());
@@ -187,10 +221,10 @@ fn one_job_per_source_and_different_sources_side_by_side() {
 #[test]
 fn a_late_result_never_counts_as_the_next_job() {
     let mut jobs = Jobs::default();
-    let old = jobs.start(A, 0).unwrap();
+    let old = start(&mut jobs, A, 0).unwrap();
     assert_eq!(jobs.cancel(A), Some(old));
     assert_eq!(jobs.cancel(A), None);
-    let new = jobs.start(A, 1).unwrap();
+    let new = start(&mut jobs, A, 1).unwrap();
     assert_eq!(jobs.finish(old), None);
     assert!(jobs.active());
     assert_eq!(jobs.finish(new), Some(A));
@@ -200,8 +234,8 @@ fn a_late_result_never_counts_as_the_next_job() {
 #[test]
 fn a_job_expires_twenty_seconds_after_its_own_start() {
     let mut jobs = Jobs::default();
-    let a = jobs.start(A, 1_000).unwrap();
-    let b = jobs.start(B, 1_001).unwrap();
+    let a = start(&mut jobs, A, 1_000).unwrap();
+    let b = start(&mut jobs, B, 1_001).unwrap();
     assert_eq!(jobs.expire(1_000 + TIMEOUT - 1), None);
     assert_eq!(jobs.expire(1_000 + TIMEOUT), Some((a, A)));
     assert_eq!(jobs.expire(1_000 + TIMEOUT), None);
@@ -230,7 +264,7 @@ fn only_an_edit_that_would_be_lost_counts() {
     assert!(!doc.dirty());
     doc.edited(&units("Clean Room\r\n離線X")).unwrap();
     assert!(doc.dirty());
-    // GAP-77: back to the opening text by hand.
+    // Back to the opening text by hand.
     doc.edited(&units("Clean Room\r\n離線")).unwrap();
     assert!(!doc.dirty());
     doc.edited(&[]).unwrap();

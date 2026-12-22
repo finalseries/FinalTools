@@ -1,5 +1,6 @@
 //! The text of one result window: undo steps and what still needs copying.
 //! Positions are UTF-16 units, as the edit control counts them.
+use super::OutOfMemory;
 use std::{
     collections::{TryReserveError, VecDeque},
     ops::Range,
@@ -90,16 +91,6 @@ fn crlf(text: &[u16]) -> impl Iterator<Item = u16> + '_ {
     })
 }
 
-/// Carries no sizes or contents. Report it as `Notice::OutOfMemory`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OutOfMemory;
-
-impl From<TryReserveError> for OutOfMemory {
-    fn from(_: TryReserveError) -> Self {
-        Self
-    }
-}
-
 /// Taken when the user asks. Later edits do not change what gets written.
 pub struct Copy {
     text: Vec<u16>,
@@ -123,7 +114,7 @@ pub struct Change<'a> {
 
 pub struct Document {
     text: Vec<u16>,
-    /// The text at opening, or as last copied in full (GAP-77). CR LF only.
+    /// The text at opening, or as last copied in full. CR LF only.
     kept: Vec<u16>,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
@@ -154,6 +145,13 @@ impl Document {
     /// Call after every change with the control's whole text. Without memory
     /// the undo history is dropped, but the user's text is not affected.
     pub fn edited(&mut self, now: &[u16]) -> Result<(), OutOfMemory> {
+        if self.behind {
+            // `text` skipped an edit, so a step from it would undo too much.
+            self.replace(now)?;
+            self.behind = false;
+            self.revision += 1;
+            return Ok(());
+        }
         let result = self.record(now);
         if result.is_err() {
             self.undo = VecDeque::new();
@@ -161,8 +159,6 @@ impl Document {
             self.cost = 0;
             self.revision += 1;
             self.behind = self.replace(now).is_err();
-        } else {
-            self.behind = false;
         }
         result
     }
@@ -273,7 +269,7 @@ impl Document {
         }
     }
 
-    /// GAP-76. What to delete once a cut has reached the clipboard, or None if
+    /// What to delete once a cut has reached the clipboard, or None if
     /// the text has changed since and the range may cover something else.
     pub fn cut(&self, copy: &Copy) -> Option<Range<usize>> {
         (copy.revision == self.revision).then(|| copy.range.clone())

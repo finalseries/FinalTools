@@ -1,6 +1,6 @@
 //! SC-REQ-127, 821. An allocation that fails must not end the process or lose
 //! what the user typed.
-use ft_shot_core::ocr::{Document, OutOfMemory, Text};
+use ft_shot_core::ocr::{Document, Jobs, OutOfMemory, Source, Text};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -90,7 +90,14 @@ fn text_that_no_longer_fits_counts_as_an_uncopied_edit() {
     assert!(doc.dirty());
     // Never copy text other than what the window shows.
     assert_eq!(doc.copy(0..1).err(), Some(OutOfMemory));
+    // The skipped edit is not part of any later undo step.
     doc.edited(&typed).unwrap();
+    assert!(doc.undo().unwrap().is_none());
+    let mut more = large(b'b');
+    more.push(b'c'.into());
+    doc.edited(&more).unwrap();
+    doc.undo().unwrap().unwrap();
+    assert!(doc.text() == typed);
     let copy = doc.copy(0..LARGE).unwrap().unwrap();
     doc.copied(copy);
     assert!(!doc.dirty());
@@ -111,4 +118,13 @@ fn a_copy_without_memory_changes_nothing_and_undo_needs_no_room() {
         .redo()
         .is_ok_and(|change| change.is_some())));
     assert!(doc.text() == large(b'b'));
+}
+
+#[test]
+fn a_job_that_cannot_be_recorded_does_not_start() {
+    let mut jobs = Jobs::default();
+    let refused = limited(0, || jobs.start(Source::Capture, 0));
+    assert_eq!(refused, Err(OutOfMemory));
+    assert!(!jobs.active());
+    assert!(jobs.start(Source::Capture, 0).unwrap().is_some());
 }

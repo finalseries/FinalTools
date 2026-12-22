@@ -1,5 +1,6 @@
 //! One entry per recognition still wanted. A job leaves the table as soon as
 //! it ends for any reason, so a late result has no entry and opens no window.
+use super::OutOfMemory;
 use crate::pin::PinId;
 
 /// SC-EDGE-804. Milliseconds, counted from the start of recognition.
@@ -29,10 +30,11 @@ pub struct Jobs {
 
 impl Jobs {
     /// None while the same source is still being recognised (SC-EDGE-808).
-    pub fn start(&mut self, source: Source, now: u64) -> Option<JobId> {
+    pub fn start(&mut self, source: Source, now: u64) -> Result<Option<JobId>, OutOfMemory> {
         if self.running.iter().any(|job| job.source == source) {
-            return None;
+            return Ok(None);
         }
+        self.running.try_reserve(1)?;
         self.last += 1;
         let id = JobId(self.last);
         self.running.push(Job {
@@ -40,7 +42,7 @@ impl Jobs {
             source,
             started: now,
         });
-        Some(id)
+        Ok(Some(id))
     }
 
     /// The caller asks the engine to stop, but never waits for it.

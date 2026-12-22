@@ -48,7 +48,7 @@ fn mark(c: char) -> bool {
 fn joined(left: Class, right: Class) -> bool {
     use Class::*;
     match (left, right) {
-        // Korean separates words with spaces (GAP-78).
+        // Korean separates words with spaces.
         (Hangul, Hangul) => false,
         (Wide | Hangul, Wide | Hangul) | (Wide, Ambiguous) | (Ambiguous, Wide) => true,
         _ => false,
@@ -56,13 +56,18 @@ fn joined(left: Class, right: Class) -> bool {
 }
 
 /// Feed the words of each line in order, then end the line. A line without
-/// any character leaves no trace.
+/// any character leaves no trace. The result does not depend on where the
+/// engine splits a run of wide characters and shared punctuation.
 #[derive(Default)]
 pub struct Text {
     out: Vec<u16>,
     /// End of the current line, or None before its first word.
     last: Option<Class>,
+    /// Start of the last run in `out`, used while that run is ambiguous.
+    run: usize,
 }
+
+const SPACE: u16 = b' ' as u16;
 
 impl Text {
     pub fn word(&mut self, word: &[u16]) -> Result<(), TryReserveError> {
@@ -71,7 +76,6 @@ impl Text {
         word.split(|&unit| {
             char::from_u32(unit.into()).is_some_and(|c| c.is_whitespace() || c.is_control())
         })
-        .filter(|part| !part.is_empty())
         .try_for_each(|part| self.part(part))
     }
 
@@ -84,35 +88,65 @@ impl Text {
         self.out
     }
 
-    fn part(&mut self, part: &[u16]) -> Result<(), TryReserveError> {
-        // An unpaired surrogate is kept, but belongs to no script.
-        let mut classes = char::decode_utf16(part.iter().copied())
-            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .filter(|&c| !mark(c))
-            .map(class);
-        let first = classes.next().unwrap_or(Class::Other);
-        let (mut last, mut ambiguous) = (first, first == Class::Ambiguous);
-        for class in classes {
-            last = class;
-            ambiguous &= class == Class::Ambiguous;
+    fn part(&mut self, mut part: &[u16]) -> Result<(), TryReserveError> {
+        if self.last.is_some() {
+            // Marks reported apart from their character still belong to it.
+            let marks = chars(part).take_while(|&c| mark(c)).map(char::len_utf16);
+            let (marks, rest) = part.split_at(marks.sum());
+            self.out.try_reserve(marks.len())?;
+            self.out.extend_from_slice(marks);
+            part = rest;
+        }
+        if part.is_empty() {
+            return Ok(());
         }
 
+        let first = chars(part).find(|&c| !mark(c)).map_or(Class::Other, class);
         let gap: &[u16] = match self.last {
-            Some(left) if joined(left, first) => {
-                // Punctuation attached to Chinese stays full-width for what follows.
-                if ambiguous && left == Class::Wide {
-                    last = Class::Wide;
-                }
-                &[]
-            }
-            Some(_) => &[b' ' as u16],
+            Some(left) if joined(left, first) => &[],
+            Some(_) => &[SPACE],
             None if self.out.is_empty() => &[],
             None => &[b'\r' as u16, b'\n' as u16],
         };
         self.out.try_reserve(gap.len() + part.len())?;
         self.out.extend_from_slice(gap);
-        self.out.extend_from_slice(part);
-        self.last = Some(last);
+
+        let mut rest = part;
+        for c in chars(part) {
+            if !mark(c) {
+                self.last = Some(match (self.last, class(c)) {
+                    // Attached to Chinese, it is full-width for what follows.
+                    (Some(Class::Wide), Class::Ambiguous) => Class::Wide,
+                    (Some(Class::Ambiguous), Class::Wide) => {
+                        self.close_run();
+                        Class::Wide
+                    }
+                    (Some(Class::Ambiguous), Class::Ambiguous) => Class::Ambiguous,
+                    (_, class) => {
+                        self.run = self.out.len();
+                        class
+                    }
+                });
+            }
+            let (units, tail) = rest.split_at(c.len_utf16());
+            self.out.extend_from_slice(units);
+            rest = tail;
+        }
+        self.last.get_or_insert(Class::Other);
         Ok(())
     }
+
+    /// The ambiguous run turned out to be full-width, so its own gaps go too.
+    fn close_run(&mut self) {
+        let (mut at, run) = (0, self.run);
+        self.out.retain(|&unit| {
+            at += 1;
+            at <= run || unit != SPACE
+        });
+    }
+}
+
+/// An unpaired surrogate becomes one unit of no particular script.
+fn chars(text: &[u16]) -> impl Iterator<Item = char> + '_ {
+    char::decode_utf16(text.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
 }
