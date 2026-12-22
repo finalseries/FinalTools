@@ -43,8 +43,8 @@ struct Finished {
 
 /// The time of finishing is taken and the result stored under one lock.
 /// Otherwise `poll` could declare a timeout between the two.
-#[derive(Clone, Default)]
-struct Outbox(Arc<Mutex<VecDeque<Finished>>>);
+#[derive(Default)]
+struct Outbox(Mutex<VecDeque<Finished>>);
 
 impl Outbox {
     // Held for a moment only, never while an engine runs.
@@ -62,7 +62,8 @@ pub struct Recognizer {
     jobs: Jobs,
     /// One entry per thread that has not reported back, wanted or not.
     threads: Vec<(JobId, Arc<Stop>)>,
-    outbox: Outbox,
+    /// Threads hold it weakly: once this is gone, no text is kept for anyone.
+    outbox: Arc<Outbox>,
     looking: Arc<AtomicBool>,
 }
 
@@ -80,7 +81,7 @@ impl Recognizer {
             wake: Arc::new(wake),
             jobs: Jobs::default(),
             threads: Vec::new(),
-            outbox: Outbox::default(),
+            outbox: Arc::default(),
             looking: Arc::default(),
         }
     }
@@ -151,11 +152,14 @@ impl Recognizer {
         let stop = Arc::new(Stop::default());
         let (engine, wake) = (self.engine.clone(), self.wake.clone());
         let (asked, clock) = (stop.clone(), self.clock.clone());
-        let outbox = self.outbox.clone();
+        let outbox = Arc::downgrade(&self.outbox);
         let spawned = thread::Builder::new()
             .name("shot-recognition".into())
             .spawn(move || {
                 let result = engine.recognize(&ready.language, picture, &asked);
+                let Some(outbox) = outbox.upgrade() else {
+                    return;
+                };
                 let mut finished = outbox.lock();
                 let late = clock().saturating_sub(now) > TIMEOUT;
                 finished.push_back(Finished { id, late, result });
@@ -208,6 +212,11 @@ impl Recognizer {
         let (id, source) = self.jobs.expire(now)?;
         self.stop(id);
         Some((source, Err(Notice::OcrTimeout)))
+    }
+
+    #[cfg(test)]
+    pub fn stored(&self) -> std::sync::Weak<impl Sized> {
+        Arc::downgrade(&self.outbox)
     }
 
     /// `State::recognizing`.

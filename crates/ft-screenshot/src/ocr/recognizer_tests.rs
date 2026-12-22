@@ -230,6 +230,16 @@ fn engines_that_never_stop_are_limited() {
 }
 
 #[test]
+fn a_stuck_engine_keeps_no_text_of_others() {
+    let mut rig = fake(Outcome::Stuck);
+    rig.start(Source::Capture, small(), 0).unwrap();
+    let stored = rig.recognizer.stored();
+    assert!(stored.upgrade().is_some());
+    drop(rig);
+    assert!(stored.upgrade().is_none());
+}
+
+#[test]
 fn a_picture_is_released_and_must_match_its_size() {
     struct Pixels(Arc<AtomicUsize>);
     impl AsRef<[u8]> for Pixels {
