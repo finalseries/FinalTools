@@ -60,6 +60,9 @@ impl Engine for System {
     }
 }
 
+// The lists of the system are read by index. Their iterators end at an element
+// that could not be read, and text cut short would pass for all of it.
+
 /// The system decides which tags match. zh-CN finds zh-Hans-CN, for example.
 /// https://learn.microsoft.com/en-us/uwp/api/windows.system.userprofile.globalizationpreferences.languages
 /// https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.islanguagesupported
@@ -73,10 +76,14 @@ fn preferred(languages: &Languages) -> Option<usize> {
         let tag = super::text(&engine.RecognizerLanguage().ok()?.LanguageTag().ok()?)?;
         languages.iter().position(|l| l.tag == tag)
     };
-    GlobalizationPreferences::Languages()
-        .ok()?
-        .into_iter()
-        .find_map(|tag| resolve(&tag))
+    let wanted = GlobalizationPreferences::Languages().ok()?;
+    for index in 0..wanted.Size().ok()? {
+        let found = resolve(&wanted.GetAt(index).ok()?);
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
 }
 
 /// Holds up to three copies of the pixels for a moment, and one afterwards.
@@ -134,9 +141,12 @@ fn run(
 
 fn text(result: &OcrResult) -> Result<Vec<u16>, Failure> {
     let mut text = Text::default();
-    for line in result.Lines()? {
-        for word in line.Words()? {
-            text.word(&word.Text()?).map_err(|_| Failure::Memory)?;
+    let lines = result.Lines()?;
+    for line in 0..lines.Size()? {
+        let words = lines.GetAt(line)?.Words()?;
+        for word in 0..words.Size()? {
+            let word = words.GetAt(word)?.Text()?;
+            text.word(&word).map_err(|_| Failure::Memory)?;
         }
         text.end_line();
     }
