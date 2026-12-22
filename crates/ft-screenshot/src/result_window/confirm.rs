@@ -1,7 +1,7 @@
 //! A modeless prompt that locks its own result window and nothing else. The
 //! window procedure records a choice only, and the result reads it after dispatch.
-use super::{Class, Notice, Window};
-use ft_shot_core::watch::Choice;
+use super::{window::work_area, Class, Notice, Window};
+use ft_shot_core::{region::DesktopRect, watch::Choice};
 use windows::{
     core::{w, Owned, PCWSTR},
     Win32::{
@@ -27,6 +27,17 @@ pub(super) struct Confirm {
     owner: HWND,
 }
 
+/// Centred on the owner, but completely on its screen. The owner may have been
+/// dragged almost out of sight, and it is locked while the prompt is open.
+pub(super) fn beside(work: DesktopRect, owner: RECT, width: i32, height: i32) -> (i32, i32) {
+    let x = owner.left.midpoint(owner.right) - width / 2;
+    let y = owner.top.midpoint(owner.bottom) - height / 2;
+    (
+        x.min(work.right - width).max(work.left),
+        y.min(work.bottom - height).max(work.top),
+    )
+}
+
 impl Confirm {
     pub fn open(owner: HWND, visible: bool) -> Result<Self, Notice> {
         static REGISTERED: Class = Class::new();
@@ -37,15 +48,19 @@ impl Confirm {
             let instance = GetModuleHandleW(None).map_err(oom)?.into();
             let mut at = RECT::default();
             GetWindowRect(owner, &mut at).map_err(oom)?;
-            let (cx, cy) = (at.left.midpoint(at.right), at.top.midpoint(at.bottom));
+            // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-monitorfromwindow
+            let work = work_area(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST))
+                .ok_or(Notice::OutOfMemory)?;
+            // Created on that screen, so it starts with the right scale.
+            let (x, y) = beside(work, at, 1, 1);
             let ex = WINDOW_EX_STYLE::default();
             let h = CreateWindowExW(
                 ex,
                 CLASS,
                 w!("文字识别结果"),
                 style,
-                cx,
-                cy,
+                x,
+                y,
                 1,
                 1,
                 Some(owner),
@@ -69,7 +84,7 @@ impl Confirm {
             AdjustWindowRectExForDpi(&mut r, style, false, ex, dpi).map_err(oom)?;
             let (width, height) = (r.right - r.left, r.bottom - r.top);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-            let (x, y) = (cx - width / 2, cy - height / 2);
+            let (x, y) = beside(work, at, width, height);
             SetWindowPos(h, None, x, y, width, height, flags).map_err(oom)?;
             font = super::window::message_font(dpi)?;
             let child = |id: usize, class, label, style: WINDOW_STYLE, [x, y, w, h_]: [i32; 4]| {

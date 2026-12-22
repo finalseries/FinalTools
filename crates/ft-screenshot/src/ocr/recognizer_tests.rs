@@ -10,7 +10,7 @@ use ft_shot_core::{
 };
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver},
         Arc,
     },
@@ -21,6 +21,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 struct Rig {
     engine: Arc<Fake>,
+    /// What the engine's thread sees when it finishes.
+    clock: Arc<AtomicU64>,
     recognizer: Recognizer,
     woken: Receiver<()>,
 }
@@ -30,8 +32,12 @@ impl Rig {
         let engine = Arc::new(fake);
         let (tx, woken) = mpsc::channel();
         let wake = move || _ = tx.send(());
+        let clock = Arc::new(AtomicU64::new(0));
+        let time = clock.clone();
+        let now = move || time.load(Ordering::Relaxed);
         Self {
-            recognizer: Recognizer::new(engine.clone(), wake),
+            recognizer: Recognizer::new(engine.clone(), now, wake),
+            clock,
             engine,
             woken,
         }
@@ -128,12 +134,24 @@ fn outcomes_become_text_or_one_notice() {
         assert!(!rig.recognizer.active());
         assert!(rig.recognizer.poll(TIMEOUT * 2).is_none());
     }
-    let mut rig = fake(Outcome::Text("字"));
-    rig.start(Source::Capture, small(), 0).unwrap();
-    rig.wait();
-    // Already here, so it still counts at the time limit.
-    let (_, result) = rig.recognizer.poll(TIMEOUT).unwrap();
-    assert!(result.is_ok_and(|t| t == "字".encode_utf16().collect::<Vec<_>>()));
+}
+
+#[test]
+fn the_time_of_finishing_counts_and_not_the_time_of_polling() {
+    for (finished, in_time) in [(100 + TIMEOUT, true), (101 + TIMEOUT, false)] {
+        let mut rig = fake(Outcome::Text("字"));
+        rig.clock.store(finished, Ordering::Relaxed);
+        rig.start(Source::Capture, small(), 100).unwrap();
+        rig.wait();
+        let (_, result) = rig.recognizer.poll(TIMEOUT * 3).unwrap();
+        if in_time {
+            assert!(result.is_ok_and(|t| t == "字".encode_utf16().collect::<Vec<_>>()));
+        } else {
+            assert!(result.err() == Some(Notice::OcrTimeout));
+        }
+        assert!(!rig.recognizer.active());
+        assert!(rig.recognizer.poll(TIMEOUT * 3).is_none());
+    }
 }
 
 #[test]
@@ -226,7 +244,6 @@ fn real_engine() {
         "{tags:?}, preferred {:?}, max {}",
         installed.preferred, installed.max
     );
-    let stop = Arc::new(Stop::default());
     let Some(tag) = tags.iter().find(|t| t.starts_with("zh-Hans")) else {
         println!("NOT RUN: no Chinese recognition language");
         return;
@@ -234,7 +251,7 @@ fn real_engine() {
     let read = |picture| {
         let start = Instant::now();
         let text = system
-            .recognize(tag, picture, &stop)
+            .recognize(tag, picture, &Arc::default())
             .map(|t| String::from_utf16(&t).unwrap());
         println!(
             "{:?} after {:?}",
@@ -253,16 +270,18 @@ fn real_engine() {
     }
 
     let mut threads = Vec::new();
-    let stop = Arc::new(Stop::default());
     for _ in 0..2 {
-        let (stop, tag) = (stop.clone(), (*tag).to_owned());
-        let work = move || winrt::System.recognize(&tag, blank(8000, 8000).unwrap(), &stop);
-        threads.push(std::thread::spawn(work));
+        let stop = Arc::new(Stop::default());
+        let (asked, tag) = (stop.clone(), (*tag).to_owned());
+        let work = move || winrt::System.recognize(&tag, blank(8000, 8000).unwrap(), &asked);
+        threads.push((stop, std::thread::spawn(work)));
     }
     std::thread::sleep(Duration::from_millis(200));
     let start = Instant::now();
-    stop.request();
-    for thread in threads {
+    for (stop, _) in &threads {
+        stop.request();
+    }
+    for (_, thread) in threads {
         println!("cancelled: {:?}", thread.join().unwrap().map(|t| t.len()));
     }
     println!("both threads left after {:?}", start.elapsed());

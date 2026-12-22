@@ -43,14 +43,17 @@ const COPY: usize = 100;
 // https://learn.microsoft.com/windows/win32/dataxchg/standard-clipboard-formats
 const CF_UNICODETEXT: u32 = 13;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Close,
-    CopyAll,
-    CopySelection,
+    Copy(Writing),
+    Notice(Notice),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Take {
+    All,
+    Selection,
     Cut,
-    /// An edit could not be recorded, or the control refused it.
-    OutOfMemory,
 }
 
 pub(super) struct ResultWindow {
@@ -78,6 +81,8 @@ struct State {
     depth: Cell<u32>,
     composing: Cell<bool>,
     focus: Cell<HWND>,
+    /// From the request until the clipboard has answered for good.
+    copying: Cell<bool>,
     events: RefCell<VecDeque<Event>>,
 }
 
@@ -114,7 +119,7 @@ pub(super) fn screen(center: Point) -> Result<(DesktopRect, u32), Notice> {
     }
 }
 
-fn work_area(monitor: HMONITOR) -> Option<DesktopRect> {
+pub(super) fn work_area(monitor: HMONITOR) -> Option<DesktopRect> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -245,6 +250,7 @@ impl ResultWindow {
                 depth: Cell::new(0),
                 composing: Cell::new(false),
                 focus: Cell::new(edit),
+                copying: Cell::new(false),
                 events: RefCell::default(),
             });
             let result = Self {
@@ -324,16 +330,14 @@ impl ResultWindow {
             // The borrow ends before the event is handled.
             let event = self.state.events.borrow_mut().pop_front();
             let Some(event) = event else { break };
-            let result = match event {
+            match event {
                 Event::Close => match self.close() {
                     Ok(true) => return false,
-                    other => other.map(|_| ()),
+                    Ok(false) => {}
+                    Err(notice) => notify(notice),
                 },
-                Event::CopyAll | Event::CopySelection | Event::Cut => self.copy(event),
-                Event::OutOfMemory => Err(Notice::OutOfMemory),
-            };
-            if let Err(notice) = result {
-                notify(notice);
+                Event::Copy(writing) => self.writing = Some(writing),
+                Event::Notice(notice) => notify(notice),
             }
         }
         if let Some(choice) = self.confirm.as_ref().and_then(Confirm::choice) {
@@ -347,6 +351,7 @@ impl ResultWindow {
             match writing.poll(now, commit) {
                 Ok(waiting) => self.writing = Some(waiting),
                 Err((copy, cut, notice)) => {
+                    self.state.copying.set(false);
                     if notice == Notice::Copied {
                         if cut {
                             let range = self.state.document.borrow().cut(&copy);
@@ -381,30 +386,6 @@ impl ResultWindow {
         self.confirm = Some(Confirm::open(self.window.0, visible)?);
         Ok(false)
     }
-
-    /// Takes the text as it is now. A second request while one waits is dropped.
-    fn copy(&mut self, event: Event) -> Result<(), Notice> {
-        if self.writing.is_some() {
-            return Ok(());
-        }
-        let s = &self.state;
-        s.settle();
-        let oom = |_| Notice::OutOfMemory;
-        if s.touched.get() {
-            return Err(Notice::OutOfMemory);
-        }
-        let range = match event {
-            Event::CopyAll => 0..usize::MAX,
-            _ => s.selection(),
-        };
-        let copy = s.document.borrow().copy(range).map_err(oom)?;
-        match copy {
-            Some(copy) => self.writing = Some(Writing::new(copy, event == Event::Cut)),
-            None if event == Event::CopyAll => return Err(Notice::OcrNothingToCopy),
-            None => {}
-        }
-        Ok(())
-    }
 }
 
 // AltGr layouts report both Ctrl and Alt while producing ordinary text.
@@ -420,6 +401,33 @@ fn repeated(l: LPARAM) -> bool {
 impl State {
     fn event(&self, event: Event) {
         self.events.borrow_mut().push_back(event);
+    }
+
+    /// Takes the text as it is now, because a menu or a window being moved can
+    /// hold up `poll` while the text or the selection changes. A second
+    /// request while one waits is dropped.
+    fn copy(&self, take: Take) {
+        if self.copying.get() {
+            return;
+        }
+        self.settle();
+        if self.touched.get() {
+            return self.event(Event::Notice(Notice::OutOfMemory));
+        }
+        let range = match take {
+            Take::All => 0..usize::MAX,
+            _ => self.selection(),
+        };
+        let copy = self.document.borrow().copy(range);
+        match copy {
+            Ok(Some(copy)) => {
+                self.copying.set(true);
+                self.event(Event::Copy(Writing::new(copy, take == Take::Cut)));
+            }
+            Ok(None) if take == Take::All => self.event(Event::Notice(Notice::OcrNothingToCopy)),
+            Ok(None) => {}
+            Err(_) => self.event(Event::Notice(Notice::OutOfMemory)),
+        }
     }
 
     fn judge(&self) {
@@ -460,7 +468,7 @@ impl State {
                 self.touched.set(false);
                 self.judge();
                 if result.is_err() {
-                    self.event(Event::OutOfMemory);
+                    self.event(Event::Notice(Notice::OutOfMemory));
                 }
             }
             // Never lose track of an edit. The next message tries again.
@@ -528,7 +536,7 @@ impl State {
             Ok(Some((range, text))) => self.replace(range, &text),
             Ok(None) => {}
             Err(_) => {
-                self.event(Event::OutOfMemory);
+                self.event(Event::Notice(Notice::OutOfMemory));
                 // The document may be a step ahead of the control.
                 self.touched.set(true);
             }
@@ -553,10 +561,10 @@ impl State {
             VK_A if ctrl => self.select_all(),
             VK_Z if ctrl => self.step(!shift),
             VK_Y if ctrl => self.step(false),
-            VK_C if ctrl && !shift && !repeated(l) => self.event(Event::CopySelection),
-            VK_X if ctrl && !shift && !repeated(l) => self.event(Event::Cut),
-            VK_INSERT if ctrl && !repeated(l) => self.event(Event::CopySelection),
-            VK_DELETE if shift && !ctrl && !repeated(l) => self.event(Event::Cut),
+            VK_C if ctrl && !shift && !repeated(l) => self.copy(Take::Selection),
+            VK_X if ctrl && !shift && !repeated(l) => self.copy(Take::Cut),
+            VK_INSERT if ctrl && !repeated(l) => self.copy(Take::Selection),
+            VK_DELETE if shift && !ctrl && !repeated(l) => self.copy(Take::Cut),
             VK_INSERT if ctrl => {}
             VK_DELETE if shift && !ctrl => {}
             _ => return false,
@@ -620,8 +628,8 @@ impl State {
             let flags = (TPM_RETURNCMD | TPM_RIGHTBUTTON).0;
             match TrackPopupMenuEx(menu.0, flags, at.x, at.y, self.frame, None).0 {
                 1 => self.step(true),
-                3 => self.event(Event::Cut),
-                4 => self.event(Event::CopySelection),
+                3 => self.copy(Take::Cut),
+                4 => self.copy(Take::Selection),
                 5 => _ = self.send(WM_PASTE, 0, 0),
                 6 => _ = self.send(WM_CLEAR, 0, 0),
                 8 => self.select_all(),
@@ -697,11 +705,11 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         // would insert as boxes. Backspace, Ctrl+V and Enter are its own.
         WM_CHAR if (w.0 < 32 && !matches!(w.0, 8 | 13 | 22)) || w.0 == 127 => return LRESULT(0),
         WM_COPY => {
-            s.event(Event::CopySelection);
+            s.copy(Take::Selection);
             return LRESULT(0);
         }
         WM_CUT => {
-            s.event(Event::Cut);
+            s.copy(Take::Cut);
             return LRESULT(0);
         }
         // The control itself remembers a single step only.
@@ -710,8 +718,8 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             return LRESULT(1);
         }
         WM_CONTEXTMENU => {
-            if s.menu(l).is_err() {
-                s.event(Event::OutOfMemory);
+            if let Err(notice) = s.menu(l) {
+                s.event(Event::Notice(notice));
             }
             return LRESULT(0);
         }
@@ -731,7 +739,7 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
         match VIRTUAL_KEY(w.0 as u16) {
             VK_ESCAPE => s.event(Event::Close),
             VK_TAB if !shortcut_ctrl() => s.move_focus(s.edit),
-            VK_RETURN if !repeated(l) => s.event(Event::CopyAll),
+            VK_RETURN if !repeated(l) => s.copy(Take::All),
             VK_RETURN => {}
             _ => return CallWindowProcW(s.button_proc.get(), h, m, w, l),
         }
@@ -747,11 +755,17 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
     match m {
         WM_COMMAND if l.0 == s.edit.0 as isize => match (w.0 >> 16) as u32 {
             EN_CHANGE => s.touched.set(true),
-            EN_ERRSPACE => s.event(Event::OutOfMemory),
+            // Without a change there is no EN_CHANGE. After an undo the
+            // document is then ahead of what the control still shows.
+            // https://learn.microsoft.com/en-us/windows/win32/controls/en-errspace
+            EN_ERRSPACE => {
+                s.touched.set(true);
+                s.event(Event::Notice(Notice::OutOfMemory));
+            }
             _ => {}
         },
         WM_COMMAND if l.0 == s.button.0 as isize && (w.0 >> 16) as u32 == BN_CLICKED => {
-            s.event(Event::CopyAll);
+            s.copy(Take::All);
         }
         WM_CLOSE => s.event(Event::Close),
         WM_SIZE => s.layout(),

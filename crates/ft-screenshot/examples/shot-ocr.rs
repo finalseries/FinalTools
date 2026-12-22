@@ -383,8 +383,8 @@ fn measure(user: HWND) {
         activate(user);
         let start = host.recognize(None);
         host.opened(1);
-        times.push(ms(start));
         wait_front(host.windows(RESULT)[0]);
+        times.push(ms(start));
     }
     times.sort_by(f64::total_cmp);
     println!("request to focused window, 110,000 characters, 10 cold runs: {times:.0?} ms");

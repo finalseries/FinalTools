@@ -72,12 +72,9 @@ fn engine() -> Arc<dyn Engine> {
     })
 }
 
-fn source() -> Option<Picture> {
+fn source(max: u32) -> Option<Picture> {
     match option("--ocr-picture").as_str() {
-        "over" => {
-            let max = winrt::System.installed().map_or(10_000, |i| i.max);
-            blank(max + 1, 1)
-        }
+        "over" => blank(max + 1, 1),
         "tiny" => blank(1, 1),
         "blank" => blank(300, 300),
         _ => picture("Clean Room 2026\n离线辨识测试", 40),
@@ -101,7 +98,7 @@ impl Walk {
     pub fn new(control: HWND) -> Self {
         let address = control.0 as usize;
         Self {
-            recognizer: Recognizer::new(engine(), move || unsafe {
+            recognizer: Recognizer::new(engine(), crate::now, move || unsafe {
                 let control = HWND(address as *mut _);
                 let _ = PostMessageW(Some(control), WM_NULL, WPARAM(0), LPARAM(0));
             }),
@@ -115,15 +112,17 @@ impl Walk {
             .recognizer
             .prepare(settings.language.as_deref(), &mut notify);
         let Some(ready) = ready else { return };
-        let Some(picture) = source() else {
+        let Some(picture) = source(ready.max()) else {
             return notify(Notice::OutOfMemory);
         };
-        self.origin = HWND(origin as *mut _);
         let started = self
             .recognizer
             .start(Source::Capture, ready, picture, crate::now());
-        if let Err(notice) = started {
-            notify(notice);
+        match started {
+            Ok(true) => self.origin = HWND(origin as *mut _),
+            // The one that is running keeps the window it came from.
+            Ok(false) => {}
+            Err(notice) => notify(notice),
         }
     }
 

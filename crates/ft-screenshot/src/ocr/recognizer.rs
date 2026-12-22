@@ -3,7 +3,7 @@
 use super::engine::{Engine, Failure, Picture, Stop};
 use ft_shot_core::{
     notice::Notice,
-    ocr::{choose, JobId, Jobs, Source},
+    ocr::{choose, JobId, Jobs, Source, TIMEOUT},
 };
 use std::{
     sync::{
@@ -27,10 +27,25 @@ pub struct Ready {
     max: u32,
 }
 
-type Finished = (JobId, Result<Vec<u16>, Failure>);
+impl Ready {
+    #[cfg(feature = "shot-test-actions")]
+    pub fn max(&self) -> u32 {
+        self.max
+    }
+}
+
+struct Finished {
+    id: JobId,
+    /// After the time limit, although `poll` had not noticed yet.
+    late: bool,
+    result: Result<Vec<u16>, Failure>,
+}
+
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Recognizer {
     engine: Arc<dyn Engine>,
+    clock: Clock,
     wake: Arc<dyn Fn() + Send + Sync>,
     jobs: Jobs,
     /// One entry per thread that has not reported back, wanted or not.
@@ -41,11 +56,17 @@ pub struct Recognizer {
 }
 
 impl Recognizer {
-    /// `wake` runs on another thread and makes the owner call `poll`.
-    pub fn new(engine: Arc<dyn Engine>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    /// Both run on other threads. `clock` is the one behind every `now`, and
+    /// `wake` makes the owner call `poll`.
+    pub fn new(
+        engine: Arc<dyn Engine>,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             engine,
+            clock: Arc::new(clock),
             wake: Arc::new(wake),
             jobs: Jobs::default(),
             threads: Vec::new(),
@@ -120,11 +141,13 @@ impl Recognizer {
         };
         let stop = Arc::new(Stop::default());
         let (engine, tx, wake) = (self.engine.clone(), self.tx.clone(), self.wake.clone());
-        let asked = stop.clone();
+        let (asked, clock) = (stop.clone(), self.clock.clone());
         let spawned = thread::Builder::new()
             .name("shot-recognition".into())
             .spawn(move || {
-                let _ = tx.send((id, engine.recognize(&ready.language, picture, &asked)));
+                let result = engine.recognize(&ready.language, picture, &asked);
+                let late = clock().saturating_sub(now) > TIMEOUT;
+                let _ = tx.send(Finished { id, late, result });
                 wake();
             });
         if spawned.is_err() {
@@ -153,13 +176,14 @@ impl Recognizer {
     /// Call until None, after each wakeup and on every tick. The text is
     /// never empty.
     pub fn poll(&mut self, now: u64) -> Option<(Source, Result<Vec<u16>, Notice>)> {
-        // A result that is already here wins against the time limit.
-        while let Ok((id, result)) = self.rx.try_recv() {
+        // A result that came in time wins, even if this call comes late.
+        while let Ok(Finished { id, late, result }) = self.rx.try_recv() {
             self.threads.retain(|(job, _)| *job != id);
             let Some(source) = self.jobs.finish(id) else {
                 continue;
             };
             let result = match result {
+                _ if late => Err(Notice::OcrTimeout),
                 Ok(text) if text.is_empty() => Err(Notice::OcrNoText),
                 Ok(text) => Ok(text),
                 Err(Failure::Memory) => Err(Notice::OutOfMemory),

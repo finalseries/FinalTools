@@ -1,8 +1,8 @@
 use super::{
-    confirm::{Confirm, DISCARD},
+    confirm::{beside, Confirm, DISCARD},
     copy::write,
     focus::takes,
-    window::{place, screen},
+    window::{place, screen, work_area},
     *,
 };
 use crate::{overlay::pick::clipboard::Clipboard, pin_window::NATIVE_TEST};
@@ -10,7 +10,8 @@ use ft_screenshot::output::copy::Attempt;
 use ft_shot_core::region::DesktopRect;
 use std::{cell::RefCell, rc::Rc, sync::MutexGuard};
 use windows::Win32::{
-    Foundation::{LPARAM, RECT, WPARAM},
+    Foundation::{LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
     UI::{
         Controls::{EM_GETLIMITTEXT, EM_GETSEL, EM_REPLACESEL, EM_SETSEL, EM_UNDO},
         Input::KeyboardAndMouse::*,
@@ -341,6 +342,68 @@ fn a_cut_deletes_only_after_the_clipboard_has_the_text() {
     assert_eq!(desk.dirty(), (1, 1));
 }
 
+/// `poll` may come much later, for example while a menu is open.
+#[test]
+fn a_copy_or_cut_takes_what_was_there_at_the_request() {
+    let _guard = native();
+    let mut desk = Desk::new("ABCD");
+    let edit = desk.edit();
+    select(edit, 1, 3);
+    send(edit, WM_CUT, 0, 0);
+    select(edit, 0, 1);
+    // The first request still waits, so this one is dropped.
+    send(edit, WM_COPY, 0, 0);
+    desk.poll();
+    assert_eq!(desk.taken(), ["BC"]);
+    assert!(text(edit) == "AD");
+
+    desk.press_copy();
+    type_(edit, "x");
+    desk.poll();
+    assert_eq!(desk.taken(), ["AD"]);
+    assert_eq!(desk.dirty(), (1, 1));
+    // Edited since the request, so nothing is deleted.
+    let before = text(edit);
+    select(edit, 0, 1);
+    key(edit, VK_X, CTRL);
+    type_(edit, "y");
+    let after = text(edit);
+    desk.poll();
+    assert!(desk.taken() == [&before[..1]] && text(edit) == after);
+    assert_eq!(desk.notices(), vec![Notice::Copied; 3]);
+}
+
+/// What the control does when it has no memory for the new text.
+/// https://learn.microsoft.com/en-us/windows/win32/controls/en-errspace
+#[test]
+fn a_refused_undo_does_not_make_an_edit_look_saved() {
+    thread_local!(static NEXT: std::cell::Cell<WNDPROC> = const { std::cell::Cell::new(None) });
+    unsafe extern "system" fn refuse(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if m == EM_REPLACESEL {
+            let w = (EN_ERRSPACE as usize) << 16;
+            send(GetParent(h).unwrap(), WM_COMMAND, w, h.0 as isize);
+            return LRESULT(0);
+        }
+        CallWindowProcW(NEXT.get(), h, m, w, l)
+    }
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    let edit = desk.edit();
+    type_(edit, "x");
+    unsafe {
+        let old = SetWindowLongPtrW(edit, GWLP_WNDPROC, refuse as *const () as isize);
+        NEXT.set(std::mem::transmute::<isize, WNDPROC>(old));
+        key(edit, VK_Z, CTRL);
+        SetWindowLongPtrW(edit, GWLP_WNDPROC, old);
+    }
+    assert!(text(edit) == "xAB");
+    assert_eq!(desk.dirty(), (1, 1));
+    send(desk.frame(0), WM_CLOSE, 0, 0);
+    desk.poll();
+    assert_eq!(desk.notices(), [Notice::OutOfMemory]);
+    assert!(desk.results.windows[0].prompt().is_some());
+}
+
 #[test]
 fn undo_goes_back_over_many_edits() {
     let _guard = native();
@@ -502,6 +565,48 @@ fn escape_and_the_close_box_of_the_prompt_cancel() {
         assert_eq!(confirm.choice(), None);
         send(confirm.hwnd(), m, w, 0);
         assert_eq!(confirm.choice(), Some(ft_shot_core::watch::Choice::Cancel));
+    }
+}
+
+#[test]
+fn the_prompt_stays_on_the_screen_of_its_window() {
+    let work = DesktopRect {
+        left: -1920,
+        top: 40,
+        right: 0,
+        bottom: 1080,
+    };
+    let owner = |left, top| RECT {
+        left,
+        top,
+        right: left + 600,
+        bottom: top + 400,
+    };
+    for (at, expected) in [
+        (owner(-1500, 300), (-1350, 425)),
+        (owner(-2500, -340), (-1920, 40)),
+        (owner(-20, 1070), (-300, 930)),
+    ] {
+        assert_eq!(beside(work, at, 300, 150), expected);
+    }
+    // Too large for the screen: the start of it stays visible.
+    assert_eq!(beside(work, owner(-1500, 300), 3000, 2000), (-1920, 40));
+
+    let _guard = native();
+    let desk = Desk::new("AB");
+    let frame = desk.frame(0);
+    for (x, y) in [(-540, 100), (100_000, 100_000)] {
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        unsafe { SetWindowPos(frame, None, x, y, 0, 0, flags) }.unwrap();
+        let confirm = Confirm::open(frame, false).unwrap();
+        let mut r = RECT::default();
+        let monitor = unsafe {
+            GetWindowRect(confirm.hwnd(), &mut r).unwrap();
+            MonitorFromWindow(frame, MONITOR_DEFAULTTONEAREST)
+        };
+        let work = work_area(monitor).unwrap();
+        assert!(r.left >= work.left && r.right <= work.right);
+        assert!(r.top >= work.top && r.bottom <= work.bottom);
     }
 }
 
