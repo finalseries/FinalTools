@@ -636,6 +636,7 @@ fn main() {
             "pin" => pin(user, other),
             "pin-real" => pin_real(user),
             "capture" => ocr_capture::run(),
+            "capture-refused" => ocr_capture::refused(),
             "capture-timeout" => ocr_capture::timeout(),
             "capture-measure" => ocr_capture::measure(),
             "capture-real" => ocr_capture::real(),
