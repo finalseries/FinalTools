@@ -13,7 +13,7 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     sync::{
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
         Arc,
     },
 };
@@ -55,12 +55,24 @@ impl Default for Setup {
 
 /// The open dialog, for the UI thread.
 #[derive(Default)]
-pub struct Window(AtomicIsize);
+pub struct Window {
+    handle: AtomicIsize,
+    closed: AtomicBool,
+}
 
 impl Window {
+    /// From here on it cannot be brought back, only opened anew.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// It was asked for again. Windows may refuse.
     pub fn to_front(&self) {
-        let window = HWND(self.0.load(Ordering::Acquire) as *mut _);
+        let window = HWND(self.handle.load(Ordering::Acquire) as *mut _);
         // SAFETY: plain calls, which also take a window that is gone.
         unsafe {
             if IsWindow(Some(window)).as_bool() {
@@ -73,6 +85,9 @@ impl Window {
 
 fn bring(window: HWND) {
     unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindowAsync(window, SW_RESTORE);
+        }
         let _ = SetForegroundWindow(window);
         if GetForegroundWindow() != window {
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-flashwindowex
@@ -160,6 +175,7 @@ unsafe extern "system" fn dialog_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 // SAFETY: the message carries this structure, on this thread.
                 let hides = (*(l.0 as *const WINDOWPOS)).flags.contains(SWP_HIDEWINDOW);
                 if let Some(watch) = watch().filter(|_| hides) {
+                    watch.window.close();
                     if GetForegroundWindow() == h && IsWindow(Some(watch.back)).as_bool() {
                         let _ = SetForegroundWindow(watch.back);
                     }
@@ -231,17 +247,21 @@ unsafe fn selected(list: HWND) -> String {
     }
 }
 
+/// False if the window keeps its own procedure.
 unsafe fn replace(
     window: HWND,
     proc: Proc,
     old: &'static std::thread::LocalKey<Cell<Option<Proc>>>,
-) {
-    unsafe {
-        let current = GetWindowLongPtrW(window, GWLP_WNDPROC);
-        // SAFETY: both are window procedures, or zero.
-        old.set(std::mem::transmute::<isize, Option<Proc>>(current));
-        SetWindowLongPtrW(window, GWLP_WNDPROC, proc as *const () as isize);
+) -> bool {
+    if old.get().is_none() {
+        // SAFETY: both are window procedures. Zero is a failure. No message
+        // arrives in between, because the window belongs to this thread.
+        unsafe {
+            let before = SetWindowLongPtrW(window, GWLP_WNDPROC, proc as *const () as isize);
+            old.set(std::mem::transmute::<isize, Option<Proc>>(before));
+        }
     }
+    old.get().is_some()
 }
 
 fn descendant(window: HWND, class: &str) -> Option<HWND> {
@@ -280,16 +300,23 @@ fn install() -> bool {
             return false;
         }
         if let Some(bar) = descendant(window, "Address Band Root") {
-            replace(bar, bar_proc, &BAR_PROC);
+            if !replace(bar, bar_proc, &BAR_PROC) {
+                return false;
+            }
         } else if let Some(row) = descendant(window, "ReBarWindow32") {
             // No place to enter an address, instead of one that is not watched.
             let _ = ShowWindow(row, SW_HIDE);
         } else {
             return false;
         }
-        replace(window, dialog_proc, &DIALOG_PROC);
+        if !replace(window, dialog_proc, &DIALOG_PROC) {
+            return false;
+        }
     }
-    watch.window.0.store(window.0 as isize, Ordering::Release);
+    watch
+        .window
+        .handle
+        .store(window.0 as isize, Ordering::Release);
     WATCHED.set(true);
     true
 }
@@ -302,7 +329,7 @@ unsafe extern "system" fn tick(_: HWND, _: u32, timer: usize, _: u32) {
         let _ = unsafe { watch.dialog.Close(E_ABORT) };
         return;
     }
-    let window = HWND(watch.window.0.load(Ordering::Acquire) as *mut _);
+    let window = HWND(watch.window.handle.load(Ordering::Acquire) as *mut _);
     unsafe {
         if IsWindowVisible(window).as_bool() {
             let _ = KillTimer(None, timer);
@@ -485,6 +512,14 @@ mod tests {
         ] {
             assert!(!web_address(text), "{text}");
         }
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_watched_is_a_failure() {
+        thread_local!(static OLD: Cell<Option<Proc>> = const { Cell::new(None) });
+        // No window at all. It belongs to nobody, so nothing is replaced.
+        assert!(!unsafe { replace(HWND::default(), dialog_proc, &OLD) });
+        assert!(OLD.get().is_none());
     }
 
     #[test]

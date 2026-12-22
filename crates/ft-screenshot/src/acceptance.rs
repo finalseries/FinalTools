@@ -82,6 +82,17 @@ pub fn file_dialog() -> crate::source::dialog::Setup {
     }
 }
 
+/// With `--lose-file`, no file is opened before the walk has deleted it.
+pub fn lose_file(path: &std::path::Path) {
+    let start = std::time::Instant::now();
+    while std::env::args().any(|a| a == "--lose-file")
+        && path.exists()
+        && start.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 #[derive(Default)]
 pub struct Screen {
     overlay: Option<(HWND, HWND)>,

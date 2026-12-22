@@ -11,7 +11,10 @@ use std::{
     os::windows::io::AsRawHandle,
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 use windows::Win32::{
     Foundation::{
@@ -24,16 +27,29 @@ use windows::Win32::{
 /// Each one that arrives restarts the time limit.
 const PART: usize = 256 << 10;
 
-/// Blocks. `enter` hears of every step on the way.
-pub fn load(path: &Path, enter: &mut dyn FnMut(Stage)) -> Result<Pixels, Notice> {
-    let file = read(|| open(path), &mut || enter(Stage::Loading))?;
+/// Blocks. `enter` hears of every step on the way. After `stop` nobody wants
+/// the result, and nothing new begins.
+pub fn load(
+    path: &Path,
+    stop: &AtomicBool,
+    enter: &mut dyn FnMut(Stage),
+) -> Result<Pixels, Notice> {
+    let file = read(|| open(path), stop, &mut || enter(Stage::Loading))?;
     enter(Stage::Decoding);
     // One at a time, so that their memory does not add up.
     static DECODER: Mutex<()> = Mutex::new(());
     let _turn = DECODER.lock().unwrap_or_else(|e| e.into_inner());
+    go_on(stop)?;
     // A decoder that gives up on a file must not leave the job without an end.
     let decoded = catch_unwind(AssertUnwindSafe(|| decode(&file)));
     decoded.unwrap_or(Err(Error::Damaged)).map_err(notice)
+}
+
+fn go_on(stop: &AtomicBool) -> Result<(), Notice> {
+    if stop.load(Ordering::Acquire) {
+        return Err(failed(PinError::Unreadable));
+    }
+    Ok(())
 }
 
 fn failed(reason: PinError) -> Notice {
@@ -75,12 +91,15 @@ fn open(path: &Path) -> io::Result<File> {
 
 fn read<F: Read>(
     open: impl FnOnce() -> io::Result<F>,
+    stop: &AtomicBool,
     progress: &mut dyn FnMut(),
 ) -> Result<Vec<u8>, Notice> {
     let mut file = open().map_err(|e| refusal(&e))?;
     let mut bytes = Vec::new();
     let mut known = false;
     loop {
+        // Also after an interruption, which may be the attempt to stop this.
+        go_on(stop)?;
         let len = bytes.len();
         // Nothing but the beginning of a file that is no picture.
         let part = if known { PART } else { HEAD - len };

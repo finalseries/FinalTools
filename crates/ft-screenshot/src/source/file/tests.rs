@@ -1,12 +1,14 @@
 use super::*;
 use std::{cell::Cell, collections::VecDeque, fs, path::PathBuf, time::SystemTime};
 
+static GO: AtomicBool = AtomicBool::new(false);
+
 /// A new folder with nothing of the user in it.
 struct Folder(PathBuf);
 
 impl Folder {
     fn new() -> Self {
-        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::atomic::AtomicU32;
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("ft-shot-file-{}-{next}", std::process::id());
@@ -38,7 +40,7 @@ fn bmp() -> Vec<u8> {
 }
 
 fn load_quietly(path: &Path) -> Result<Pixels, Notice> {
-    load(path, &mut |_| ())
+    load(path, &GO, &mut |_| ())
 }
 
 #[test]
@@ -71,7 +73,7 @@ fn others_may_write_and_delete_while_it_is_open() {
     let file = open(&path).unwrap();
     fs::File::options().append(true).open(&path).unwrap();
     fs::remove_file(&path).unwrap();
-    assert_eq!(read(|| Ok(file), &mut || ()), Ok(bmp()));
+    assert_eq!(read(|| Ok(file), &GO, &mut || ()), Ok(bmp()));
 }
 
 #[test]
@@ -108,7 +110,7 @@ fn what_cannot_be_read_says_why_without_the_name() {
         (21, PinError::Unreadable),
     ] {
         let error = || io::Error::from_raw_os_error(code);
-        let read = read(|| Err::<File, _>(error()), &mut || ());
+        let read = read(|| Err::<File, _>(error()), &GO, &mut || ());
         assert_eq!(read, Err(failed(reason)), "{code}");
     }
 }
@@ -145,18 +147,47 @@ fn every_part_counts_as_progress_and_a_lost_connection_as_unreadable() {
         Parts(parts, &asked)
     };
     let mut progress = 0;
-    let whole = read(|| Ok(parts(Ok(file[40..].to_vec()))), &mut || progress += 1);
+    let whole = read(|| Ok(parts(Ok(file[40..].to_vec()))), &GO, &mut || {
+        progress += 1
+    });
     assert_eq!(whole.as_deref(), Ok(file.as_slice()));
     assert!(progress >= 3);
     let lost = read(
         || Ok(parts(Err(io::Error::from_raw_os_error(64)))),
+        &GO,
         &mut || (),
     );
     assert_eq!(lost, Err(failed(PinError::Unreadable)));
     // Only the beginning of something that is no picture.
     asked.set(0);
     let other = Parts([Ok(vec![b'x'; 5_000_000])].into(), &asked);
-    let other = read(|| Ok(other), &mut || ());
+    let other = read(|| Ok(other), &GO, &mut || ());
     assert_eq!(other, Err(failed(PinError::Unsupported)));
     assert_eq!(asked.get(), HEAD);
+}
+
+#[test]
+fn a_read_that_was_given_up_does_not_begin_again() {
+    /// Told to stop during the call, which then ends as an interruption.
+    struct Stopped<'a>(&'a AtomicBool, &'a Cell<usize>);
+    impl Read for Stopped<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.1.set(self.1.get() + 1);
+            assert_eq!(self.1.get(), 1);
+            self.0.store(true, Ordering::Release);
+            Err(ErrorKind::Interrupted.into())
+        }
+    }
+    let (stop, calls) = (AtomicBool::new(false), Cell::new(0));
+    let given_up = Err(failed(PinError::Unreadable));
+    let read = read(|| Ok(Stopped(&stop, &calls)), &stop, &mut || ());
+    assert_eq!((read, calls.get()), (given_up, 1));
+    // Nor is a whole file decoded.
+    let folder = Folder::new();
+    let path = folder.file("a.bmp", &bmp());
+    let stop = AtomicBool::new(false);
+    let decoded = load(&path, &stop, &mut |stage| {
+        stop.store(stage == Stage::Decoding, Ordering::Release);
+    });
+    assert_eq!(decoded, Err(failed(PinError::Unreadable)));
 }

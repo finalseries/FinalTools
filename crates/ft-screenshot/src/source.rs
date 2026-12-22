@@ -24,6 +24,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc,
     },
@@ -69,7 +70,8 @@ fn keep_host_pipes() {
 type Refused = Arc<dyn Fn() + Send + Sync>;
 type Chosen = Result<Option<PathBuf>, Notice>;
 type Choose = dyn Fn(Arc<dialog::Window>, HWND, Refused) -> Chosen + Send + Sync;
-type Load = dyn Fn(&Path, &mut dyn FnMut(Stage)) -> Result<Pixels, Notice> + Send + Sync;
+type Load =
+    dyn Fn(&Path, &AtomicBool, &mut dyn FnMut(Stage)) -> Result<Pixels, Notice> + Send + Sync;
 
 /// The two steps of a pin from a file. Both block, on threads of their own.
 #[derive(Clone)]
@@ -84,7 +86,11 @@ impl Files {
             choose: Arc::new(move |window, back, refused| {
                 dialog::choose(&setup, window, back, refused)
             }),
-            load: Arc::new(file::load),
+            load: Arc::new(|path, stop, enter| {
+                #[cfg(feature = "shot-test-actions")]
+                crate::acceptance::lose_file(path);
+                file::load(path, stop, enter)
+            }),
         }
     }
 }
@@ -107,7 +113,8 @@ enum Event {
     Chosen(Chosen),
     /// A web address was entered. The dialog is still open.
     Refused,
-    Entered(JobId, Stage),
+    /// At this time, however late it is heard of.
+    Entered(JobId, Stage, u64),
     Finished(JobId, Result<Picture, Notice>),
 }
 
@@ -120,11 +127,16 @@ struct Request {
 /// Goes with its job, usually when nothing is left to stop. A file that no
 /// longer arrives may hold up the thread. This is an attempt to free it.
 /// https://learn.microsoft.com/en-us/windows/win32/fileio/cancelsynchronousio-func
-struct Loading(Rc<OnceCell<JoinHandle<()>>>);
+struct Loading {
+    thread: Rc<OnceCell<JoinHandle<()>>>,
+    stop: Arc<AtomicBool>,
+}
 
 impl Drop for Loading {
     fn drop(&mut self) {
-        if let Some(thread) = self.0.get() {
+        // First, so that an interrupted call is not made again.
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.get() {
             // SAFETY: the thread is only told to give up its call.
             let _ = unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) };
         }
@@ -137,6 +149,9 @@ pub struct Desk {
     wake: Arc<dyn Fn() + Send + Sync>,
     /// At most one, with the setting for its pin.
     dialog: Option<(Arc<dialog::Window>, bool)>,
+    /// Asked for while the last dialog was already on its way out.
+    again: Option<(bool, HWND)>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     jobs: Jobs<Request>,
     events: (Sender<Event>, Receiver<Event>),
     /// Complete, but a capture, the prompt to close all pins or the lock
@@ -156,6 +171,8 @@ impl Desk {
             files: Files::new(dialog),
             wake: Arc::new(wake),
             dialog: None,
+            again: None,
+            clock: Arc::new(crate::now),
             jobs: Jobs::default(),
             events: mpsc::channel(),
             waiting: VecDeque::new(),
@@ -178,9 +195,17 @@ impl Desk {
     /// the user was before (SC-REQ-910).
     pub fn pin_file(&mut self, topmost: bool, back: HWND) -> Result<(), Notice> {
         if let Some((window, _)) = &self.dialog {
-            window.to_front();
+            if window.closed() {
+                self.again.get_or_insert((topmost, back));
+            } else {
+                window.to_front();
+            }
             return Ok(());
         }
+        self.open(topmost, back)
+    }
+
+    fn open(&mut self, topmost: bool, back: HWND) -> Result<(), Notice> {
         let window = Arc::new(dialog::Window::default());
         let (choose, shared) = (self.files.choose.clone(), window.clone());
         let (refused, done) = (self.sender(), self.sender());
@@ -189,7 +214,9 @@ impl Desk {
             .name("shot-open".into())
             .spawn(move || {
                 let refused = Arc::new(move || refused(Event::Refused));
-                done(Event::Chosen(choose(shared, HWND(back as *mut _), refused)));
+                let chosen = choose(shared.clone(), HWND(back as *mut _), refused);
+                shared.close();
+                done(Event::Chosen(chosen));
             })
             .map_err(|_| Notice::OutOfMemory)?;
         self.dialog = Some((window, topmost));
@@ -199,12 +226,16 @@ impl Desk {
     fn load(&mut self, path: PathBuf, topmost: bool, now: u64) -> Result<(), Notice> {
         let load = self.files.load.clone();
         let thread = Rc::new(OnceCell::new());
+        let stop = Arc::new(AtomicBool::new(false));
         let request = Request {
             topmost,
-            _loading: Some(Loading(thread.clone())),
+            _loading: Some(Loading {
+                thread: thread.clone(),
+                stop: stop.clone(),
+            }),
         };
         let started = self.start(request, Stage::Loading, now, move |enter| {
-            load(&path, enter)
+            load(&path, &stop, enter)
         })?;
         let _ = thread.set(started);
         Ok(())
@@ -230,11 +261,11 @@ impl Desk {
             .jobs
             .start(request, stage, now)
             .map_err(|_| Notice::OutOfMemory)?;
-        let report = self.sender();
+        let (report, clock) = (self.sender(), self.clock.clone());
         let started = std::thread::Builder::new()
             .name("shot-source".into())
             .spawn(move || {
-                let read = read(&mut |stage| report(Event::Entered(id, stage)));
+                let read = read(&mut |stage| report(Event::Entered(id, stage, clock())));
                 report(Event::Finished(id, read.and_then(Picture::new)));
             });
         started.map_err(|_| {
@@ -272,8 +303,10 @@ impl Desk {
                 Event::Refused => Err(Notice::PinFailed {
                     reason: PinError::WebAddress,
                 }),
-                Event::Entered(id, stage) => {
-                    self.jobs.enter(id, stage, now);
+                Event::Entered(id, stage, at) => {
+                    // This may be heard of long after it came too late.
+                    self.expire(at, notify);
+                    self.jobs.enter(id, stage, at);
                     Ok(())
                 }
                 Event::Finished(id, result) => match self.jobs.finish(id) {
@@ -286,11 +319,13 @@ impl Desk {
                 notify(notice);
             }
         }
-        // Only a file that stopped arriving has a limit here (SC-EDGE-908).
-        while self.jobs.expire(now).is_some() {
-            notify(Notice::PinFailed {
-                reason: PinError::Unreadable,
-            });
+        self.expire(now, notify);
+        if !capturing && self.dialog.is_none() && !board.dialog_open() {
+            if let Some((topmost, back)) = self.again.take() {
+                if let Err(notice) = self.open(topmost, back) {
+                    notify(notice);
+                }
+            }
         }
         // The board refuses new pins while its prompt is open. Without the
         // user's desktop, such as on the lock screen, there is no cursor to
@@ -306,6 +341,15 @@ impl Desk {
         }
     }
 
+    /// Only a file that stopped arriving has a limit here (SC-EDGE-908).
+    fn expire(&mut self, now: u64, notify: &mut dyn FnMut(Notice)) {
+        while self.jobs.expire(now).is_some() {
+            notify(Notice::PinFailed {
+                reason: PinError::Unreadable,
+            });
+        }
+    }
+
     fn keep(&mut self, picture: Picture, topmost: bool) -> Result<(), Notice> {
         self.waiting
             .try_reserve(1)
@@ -315,7 +359,7 @@ impl Desk {
     }
 
     pub fn merge_state(&self, mut state: State) -> State {
-        state.dialog |= self.dialog.is_some();
+        state.dialog |= self.dialog.is_some() || self.again.is_some();
         state.loading |= self.jobs.active() || !self.waiting.is_empty();
         state
     }

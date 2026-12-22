@@ -117,8 +117,8 @@ pub fn dialogs(process: u32) -> Vec<HWND> {
     found
 }
 
-/// Deletes the file as soon as the dialog that chose it is gone, which is
-/// before the program opens it.
+/// Deletes the file as soon as the dialog that chose it is gone. A program that
+/// does not wait for this may have opened it already.
 pub fn delete_after(dialog: HWND, file: &Path, limit: Duration) -> bool {
     let start = Instant::now();
     while unsafe { IsWindowVisible(dialog) }.as_bool() {

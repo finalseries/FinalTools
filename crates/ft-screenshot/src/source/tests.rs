@@ -2,7 +2,7 @@ use super::*;
 use crate::pin_window::NATIVE_TEST;
 use ft_shot_core::{notice::PinError, wire::Action};
 use std::{
-    sync::{Mutex, MutexGuard},
+    sync::{atomic::AtomicU64, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -26,7 +26,7 @@ type Read = Result<Pixels, Notice>;
 struct Bench {
     board: PinBoard,
     desk: Desk,
-    now: u64,
+    now: Arc<AtomicU64>,
     give: Sender<Read>,
     woken: Receiver<()>,
     notices: Vec<Notice>,
@@ -41,12 +41,16 @@ impl Bench {
         let (wake, woken) = mpsc::channel();
         let wake = Mutex::new(wake);
         let read = move || reads.lock().unwrap().recv().unwrap();
+        let mut desk = Desk::new(Arc::new(read), dialog::Setup::default(), move || {
+            let _ = wake.lock().unwrap().send(());
+        });
+        let now = Arc::new(AtomicU64::new(0));
+        let clock = now.clone();
+        desk.clock = Arc::new(move || clock.load(Ordering::SeqCst));
         Self {
             board: PinBoard::default(),
-            desk: Desk::new(Arc::new(read), dialog::Setup::default(), move || {
-                let _ = wake.lock().unwrap().send(());
-            }),
-            now: 0,
+            desk,
+            now,
             give,
             woken,
             notices: Vec::new(),
@@ -60,13 +64,16 @@ impl Bench {
         self.woken.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
+    fn pass(&self, time: u64) {
+        self.now.fetch_add(time, Ordering::SeqCst);
+    }
+
     fn poll(&mut self, capturing: bool) {
+        let now = self.now.load(Ordering::SeqCst);
         let notices = &mut self.notices;
         self.board.drain_inputs();
         self.desk
-            .poll(&mut self.board, capturing, self.now, &mut |n| {
-                notices.push(n)
-            });
+            .poll(&mut self.board, capturing, now, &mut |n| notices.push(n));
     }
 
     fn loading(&self) -> bool {
@@ -233,6 +240,7 @@ enum Step {
 /// Neither a dialog nor a file. Both threads wait for the test.
 struct Fakes {
     opened: Receiver<isize>,
+    window: Receiver<Arc<dialog::Window>>,
     close: Sender<Chosen>,
     refuse: Receiver<Refused>,
     steps: Sender<Step>,
@@ -241,19 +249,21 @@ struct Fakes {
 impl Fakes {
     fn install(desk: &mut Desk) -> Self {
         let (open, opened) = mpsc::channel();
+        let (window_tx, window) = mpsc::channel();
         let (close, closed) = mpsc::channel::<Chosen>();
         let (refuse_tx, refuse) = mpsc::channel();
         let (steps, next) = mpsc::channel::<Step>();
-        let dialog = Mutex::new((open, closed, refuse_tx));
+        let dialog = Mutex::new((open, closed, refuse_tx, window_tx));
         let next = Mutex::new(next);
         desk.files = Files {
-            choose: Arc::new(move |_, back, refused| {
+            choose: Arc::new(move |window, back, refused| {
                 let dialog = dialog.lock().unwrap();
+                dialog.3.send(window).unwrap();
                 dialog.0.send(back.0 as isize).unwrap();
                 dialog.2.send(refused).unwrap();
                 dialog.1.recv().unwrap()
             }),
-            load: Arc::new(move |path, enter| {
+            load: Arc::new(move |path, _, enter| {
                 assert_eq!(path, Path::new("a.png"));
                 loop {
                     match next.lock().unwrap().recv().unwrap() {
@@ -265,6 +275,7 @@ impl Fakes {
         };
         Self {
             opened,
+            window,
             close,
             refuse,
             steps,
@@ -371,14 +382,14 @@ fn a_file_is_given_up_only_when_nothing_more_arrives() {
     let fakes = Fakes::install(&mut b.desk);
     b.choose(&fakes);
     for _ in 0..3 {
-        b.now += 29_999;
+        b.pass(29_999);
         fakes.steps.send(Step::Enter(Stage::Loading)).unwrap();
         b.wait();
     }
-    b.now += 29_999;
+    b.pass(29_999);
     b.poll(false);
     assert!(b.loading() && b.notices.is_empty());
-    b.now += 1;
+    b.pass(1);
     b.poll(false);
     assert!(!b.loading());
     assert_eq!(b.notices, [unreadable()]);
@@ -390,7 +401,7 @@ fn a_file_is_given_up_only_when_nothing_more_arrives() {
     b.choose(&fakes);
     fakes.steps.send(Step::Enter(Stage::Decoding)).unwrap();
     b.wait();
-    b.now += 1_000_000;
+    b.pass(1_000_000);
     b.poll(false);
     assert!(b.loading());
     fakes.steps.send(Step::End(picture(false))).unwrap();
@@ -424,4 +435,58 @@ fn a_file_that_cannot_be_used_is_reported_and_the_next_one_works() {
     assert!(b.pins().is_empty() && b.loading());
     b.poll(false);
     assert_eq!(b.pins().len(), 1);
+}
+
+#[test]
+fn a_press_while_the_dialog_goes_away_opens_the_next_one() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    let opened = || fakes.opened.recv_timeout(Duration::from_secs(5)).unwrap();
+    b.desk.pin_file(true, HWND(10 as *mut _)).unwrap();
+    assert_eq!(opened(), 10);
+    // It is hidden, but its end was not heard of yet.
+    fakes.window.recv().unwrap().close();
+    b.desk.pin_file(false, HWND(20 as *mut _)).unwrap();
+    b.desk.pin_file(false, HWND(30 as *mut _)).unwrap();
+    fakes.close.send(Ok(None)).unwrap();
+    b.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Not on top of a capture.
+    b.poll(true);
+    assert!(b.dialog() && fakes.opened.try_recv().is_err());
+    b.poll(false);
+    assert_eq!(opened(), 20);
+    assert!(b.dialog());
+    fakes.close.send(Ok(None)).unwrap();
+    b.wait();
+    assert!(!b.dialog() && fakes.opened.try_recv().is_err());
+    assert!(b.notices.is_empty());
+}
+
+#[test]
+fn the_time_limit_counts_from_the_arrival_and_not_from_when_it_is_heard_of() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    let enter = |b: &Bench| {
+        fakes.steps.send(Step::Enter(Stage::Loading)).unwrap();
+        b.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    };
+    for (late, given_up) in [(20_000, false), (39_000, true)] {
+        b.choose(&fakes);
+        b.pass(1_000);
+        enter(&b);
+        // This thread is busy, and the next part arrives in the meantime.
+        b.pass(19_000);
+        if late > 20_000 {
+            b.poll(false);
+            assert!(b.loading() && b.notices.is_empty());
+            b.pass(late - 19_000);
+        }
+        enter(&b);
+        b.poll(false);
+        assert_eq!(b.loading(), !given_up);
+        assert_eq!(b.notices.len(), usize::from(given_up));
+        fakes.steps.send(Step::End(picture(false))).unwrap();
+        b.wait();
+        assert_eq!(b.pins().len(), 1);
+    }
 }

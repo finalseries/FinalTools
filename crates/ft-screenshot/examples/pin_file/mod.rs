@@ -114,6 +114,14 @@ fn focus(user: HWND, other: HWND, files: &str) {
     host.ask_for_file(other);
     wait_front(dialog);
     assert_eq!(dialogs(host.child.id()), [dialog]);
+    // Out of sight, as after "show the desktop".
+    let _ = unsafe { ShowWindowAsync(dialog, SW_MINIMIZE) };
+    wait("minimized", || {
+        unsafe { IsIconic(dialog) }.as_bool() && front() != dialog
+    });
+    host.ask_for_file(other);
+    wait_front(dialog);
+    wait("restored", || !unsafe { IsIconic(dialog) }.as_bool());
     // Longer than an idle helper lives.
     let until = Instant::now() + Duration::from_secs(33);
     while Instant::now() < until {
@@ -212,12 +220,15 @@ fn sources(user: HWND, folder: &Folder, files: &str) {
     }
     host.until(|s| s.pins == 3 && !s.loading && !s.dialog);
     // Gone between the choice and the reading.
+    drop(host);
+    let mut host = Host::new(&[files, "--lose-file"]);
     let path = folder.write("race.png", &png(&picture(400, 300)));
+    activate(user);
     let dialog = host.dialog(user);
     choose(dialog, "race.png");
     assert!(delete_after(dialog, &path, Duration::from_secs(2)));
     let reason = ft_shot_core::notice::PinError::NotFound;
     while host.next() != FromHelper::Notice(Notice::PinFailed { reason }) {}
-    assert_eq!(host.visible_pins().len(), 3);
+    assert!(host.visible_pins().is_empty());
     println!("pin-file: any name, turned upright, source free at once, a lost file has its notice");
 }
