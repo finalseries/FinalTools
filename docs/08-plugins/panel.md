@@ -154,7 +154,7 @@ after keystrokes.
 - **A confirm step comes first.** A command hotkey whose action asks first can be pressed while a panel is open, the
   window shown or hidden. The step is drawn and takes the keys, the presses and the typing as it does over the result
   lines, and the box shows empty (D8). The panel stays open under it (`cover_with_step`), and what the person typed and
-  chose in it is kept (`Scene::covered`). When the step goes (取消, Esc, a click elsewhere, typing, a summon) the panel
+  chose in it is kept (`Scene::covered`); a press in it told before the step's first frame does nothing. When the step goes (取消, Esc, a click elsewhere, typing, a summon) the panel
   and the plug-in's input are back, or the window hides again if it was hidden. Losing the activation hides the window
   with the step, as it does without a panel. A panel that closes under a step leaves the step standing, and the
   session's query comes back after it.

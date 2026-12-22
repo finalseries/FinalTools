@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 use ft_ui::input_window::{self as ui, InputEvent, InputHandle, InputHost};
 use ft_ui::picture::Picture;
+use ft_ui::plugin_panel::PanelEvent;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
@@ -747,8 +748,19 @@ fn on_event(event: InputEvent, at: u32) {
         }
         InputEvent::Presented(shown) => presented(shown, at),
         // 08-plugins: what the person did in the panel goes to the plug-in.
-        InputEvent::Panel(e) => plugin_step(|a| a.plugins.panel_event(e)),
+        InputEvent::Panel(e) => {
+            if panel_takes(&e, panel_open) {
+                plugin_step(|a| a.plugins.panel_event(e));
+            }
+        }
     }
+}
+
+/// Whether the plug-in gets what the person did in its panel. `shows` is false once a confirm step is over the panel: a
+/// press told before the next frame drew the step does nothing, since what it asked for could no longer be seen. A
+/// field's new text still goes, for the panel comes back with it.
+fn panel_takes(event: &PanelEvent, shows: bool) -> bool {
+    shows || matches!(event, PanelEvent::Component(ft_plugin_core::ui::Event::Changed { .. }))
 }
 
 /// A click on the brand logo: the input window hides and the management centre opens on 指令, as a click on a
@@ -919,6 +931,22 @@ mod tests {
         assert_eq!(close_as(true, true, false), CloseAs::Repeat, "K-410");
         assert_eq!(close_as(true, true, true), CloseAs::Repeat);
         assert_eq!(close_as(false, true, true), CloseAs::Escape, "the confirm step's");
+    }
+
+    /// A press in the panel told after a confirm step came over it reaches no plug-in; the text typed before it does.
+    #[test]
+    fn a_panel_under_a_confirm_step_is_not_pressed() {
+        use ft_plugin_core::ui::Event;
+        let changed = PanelEvent::Component(Event::Changed { id: "a".into(), value: "x".into() });
+        let presses = [
+            PanelEvent::Component(Event::Clicked { id: "a".into() }),
+            PanelEvent::Component(Event::Submitted { id: "a".into(), value: "x".into() }),
+            PanelEvent::Component(Event::RowClicked { list: "l".into(), row: "r".into() }),
+            PanelEvent::Component(Event::RowButton { list: "l".into(), row: "r".into(), button: "b".into() }),
+            PanelEvent::Dropped { id: "d".into(), paths: vec!["a.png".into()] },
+        ];
+        assert!(presses.iter().all(|e| panel_takes(e, true) && !panel_takes(e, false)));
+        assert!(panel_takes(&changed, true) && panel_takes(&changed, false));
     }
 
     /// Fix round 1, item 4: Shift+F10 on a selected plug-in row opens no item menu of the session's pick under it.

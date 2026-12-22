@@ -180,9 +180,11 @@ fn a_request_waits_and_is_held_as_long_as_it_says() {
     for bad in ["!after abc https://api.example.com/x ;", "!wait -1 https://api.example.com/x ;", "!wait 5 ;", "!after 5 ;", "!wait 5  ;", "!after 5 api.example.com ;", "!wait 0 https://api.example.com/x ;", "!wait 301 https://api.example.com/x ;", "!after 301 https://api.example.com/x ;"] {
         assert!(matches!(s.input(bad).unwrap()[..], [Action::Ui(_)]), "{bad:?}");
     }
-    for (line, longest) in [("!wait 300 https://api.example.com/x ;", true), ("!after 300 https://api.example.com/x ;", true), ("!after 0 https://api.example.com/x ;", false)] {
-        let actions = s.input(line).unwrap();
-        assert!(matches!(&actions[0], Action::Http { wait, after, .. } if (*wait.max(after) == Duration::from_secs(300)) == longest), "{line}: {actions:?}");
+    let usual = u64::from(ft_plugin_core::protocol::DEFAULT_WAIT);
+    for (command, waits, held) in [("!wait 300", 300, 0), ("!after 300", usual, 300), ("!after 0", usual, 0)] {
+        let actions = s.input(&format!("{command} https://api.example.com/x ;")).unwrap();
+        let Action::Http { wait, after, .. } = &actions[0] else { panic!("{command}: {actions:?}") };
+        assert_eq!((wait.as_secs(), after.as_secs()), (waits, held), "{command}");
     }
 }
 
