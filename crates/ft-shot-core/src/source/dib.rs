@@ -15,6 +15,7 @@ const OS2: usize = 64;
 /// Sizes from here on have an alpha mask field.
 const V3: usize = 56;
 const V4: usize = 108;
+const V5: usize = 124;
 
 const RGB: u32 = 0;
 const RLE8: u32 = 1;
@@ -116,6 +117,8 @@ struct Layout {
     entry: usize,
     entries: usize,
     data: usize,
+    /// Where the coded runs end at the latest.
+    end: usize,
 }
 
 impl Layout {
@@ -213,11 +216,22 @@ impl Layout {
                     && size >= V4
                     && entries == 0
                     && dib.get(size..size + 12) == Some(&dib[INFO..INFO + 12]);
-                if repeated && rows_fit(dib, data + 12, width, height, depth).is_some() {
+                // A profile must not count as the end of longer rows.
+                let rows = &dib[..profile(header).unwrap_or(dib.len()).min(dib.len())];
+                if repeated && rows_fit(rows, data + 12, width, height, depth).is_some() {
                     data += 12;
                 }
                 data
             }
+        };
+        // Zero if unknown. Longer than the input is found while decoding.
+        let image_size = match size {
+            CORE => 0,
+            _ => u32_at(header, 20).ok_or(short)? as usize,
+        };
+        let end = match image_size {
+            0 => dib.len(),
+            size => data.saturating_add(size).min(dib.len()),
         };
         let coding = if matches!(coding, RLE8 | RLE4) {
             if data > dib.len() {
@@ -240,6 +254,7 @@ impl Layout {
             entry,
             entries,
             data,
+            end,
         })
     }
 
@@ -327,15 +342,22 @@ impl Layout {
             (4, _) => byte & 0xf,
             _ => byte,
         };
-        let mut data = dib[self.data..].iter().copied();
+        let mut data = dib[self.data..self.end].iter().copied();
         let mut next = || data.next().ok_or(Error::Damaged);
         loop {
             match (next()?, next()?) {
-                (0, 0) => (x, y) = (0, y + 1),
+                // The last line may be ended too.
+                (0, 0) if y < height => (x, y) = (0, y + 1),
+                (0, 0) => return Err(Error::Damaged),
                 (0, 1) => return Ok(()),
                 (0, 2) => {
-                    x += usize::from(next()?);
+                    let right = usize::from(next()?);
+                    x += right;
                     y += usize::from(next()?);
+                    // Straight up from the end of a full line is still valid.
+                    if right > 0 && x >= width || y >= height {
+                        return Err(Error::Damaged);
+                    }
                 }
                 (0, count) => {
                     let count = usize::from(count);
@@ -391,6 +413,15 @@ impl Palette {
         let colour = self.colours[..self.len].get(index);
         colour.copied().ok_or(Error::Damaged)
     }
+}
+
+/// Where a V5 header says its colour profile starts.
+fn profile(header: &[u8]) -> Option<usize> {
+    const EMBEDDED: u32 = 0x4d42_4544;
+    const LINKED: u32 = 0x4c49_4e4b;
+    let kind = u32_at(header, 56)?;
+    let start = u32_at(header, 112)? as usize;
+    (header.len() == V5 && matches!(kind, EMBEDDED | LINKED)).then_some(start)
 }
 
 /// The length of one stored row, if all of them are there.

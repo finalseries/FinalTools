@@ -18,6 +18,7 @@ struct Dib {
     height: i32,
     depth: u16,
     coding: u32,
+    image_size: u32,
     used: u32,
     masks: Vec<u32>,
     palette: Vec<u32>,
@@ -32,6 +33,7 @@ impl Dib {
             height,
             depth,
             coding: 0,
+            image_size: 0,
             used: 0,
             masks: Vec::new(),
             palette: Vec::new(),
@@ -68,7 +70,7 @@ impl Dib {
             self.height as u32,
             1 | u32::from(self.depth) << 16,
             self.coding,
-            0,
+            self.image_size,
             0,
             0,
             self.used,
@@ -247,6 +249,16 @@ fn an_embedded_profile_changes_nothing() {
     dib.data.extend([0x5a; 64]);
     assert_eq!(dib.bytes().len(), 196);
     assert!(dib.read() == plain);
+
+    // Pixels that look like repeated masks, with a profile long enough to
+    // pass for the rest of the rows.
+    let mut lookalike = Dib::new(124, (3, 1), 32, &words(&RGB)).masks(3, &RGB);
+    lookalike.masks.extend([0, 0x4d42_4544]);
+    lookalike.masks.extend([0; 13]);
+    lookalike.masks.extend([136, 64, 0]);
+    lookalike.data.extend([0x5a; 64]);
+    assert_eq!(lookalike.bytes().len(), 200);
+    shows(&lookalike.read(), (3, 1), &[RED, GREEN, BLUE]);
 }
 
 #[test]
@@ -305,6 +317,34 @@ fn runs_follow_the_documented_examples() {
             (small.width, small.height) = (width, height);
             assert_eq!(small.error(), Error::Damaged);
         }
+    }
+}
+
+#[test]
+fn runs_stay_within_the_picture_and_their_stated_length() {
+    let runs = |size, data: &[u8]| {
+        let mut dib = Dib::new(40, size, 8, data).palette();
+        dib.coding = 1;
+        dib
+    };
+    // The end marker is outside the length the header gives.
+    let mut stated = runs((1, 1), &[1, 1, 0, 1]);
+    stated.image_size = 4;
+    shows(&stated.read(), (1, 1), &[GREEN]);
+    stated.image_size = 2;
+    assert_eq!(stated.error(), Error::Damaged);
+
+    // Up from the end of a full line, and an ended last line.
+    let up = runs((2, 2), &[2, 1, 0, 2, 0, 1, 0, 0, 0, 1]);
+    shows(&up.read(), (2, 2), &[RED, RED, GREEN, GREEN]);
+    for outside in [
+        &[0, 2, 2, 0, 0, 1][..],
+        &[0, 2, 0, 2, 0, 1],
+        &[0, 2, 255, 255, 0, 1],
+        &[2, 1, 0, 2, 1, 0, 0, 1],
+        &[0, 0, 0, 0, 0, 0, 0, 1],
+    ] {
+        assert_eq!(runs((2, 2), outside).error(), Error::Damaged);
     }
 }
 

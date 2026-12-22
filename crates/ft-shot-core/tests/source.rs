@@ -205,6 +205,9 @@ fn png_chunks_that_matter_must_be_intact() {
     assert_eq!(png(&noted), Ok(facts(false, 1)));
     let two_headers = png_file(8, &[header(8)]);
     assert_eq!(png(&two_headers), Err(Error::Damaged));
+    let mut full_end = good[..good.len() - 12].to_vec();
+    full_end.extend(chunk(b"IEND", &[0]));
+    assert_eq!(png(&full_end), Err(Error::Damaged));
     let no_data = [&good[..33], &chunk(b"IEND", &[])].concat();
     assert_eq!(png(&no_data), Err(Error::Damaged));
 }
@@ -276,6 +279,9 @@ fn orientation_is_read_from_both_formats_and_ignored_unless_valid() {
         tiff(true, &[(0x0112, 3, 1, 6), (0x0112, 3, 1, 6)]),
         tiff(true, &[]),
         turned(6)[..17].to_vec(),
+        // Cut after the value, and within an entry that follows it.
+        turned(6)[..20].to_vec(),
+        tiff(true, &[(0x0112, 3, 1, 6), (0x0132, 2, 1, 0)])[..30].to_vec(),
         b"MM\0*\xff\xff\xff\xff".to_vec(),
         b"MM".to_vec(),
         b"XX\0*\0\0\0\x08".to_vec(),

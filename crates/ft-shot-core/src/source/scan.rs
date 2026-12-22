@@ -78,7 +78,7 @@ pub fn png(file: &[u8]) -> Result<Facts, Error> {
             (b"IDAT", _) => data = true,
             (b"eXIf", _) if intact() => exif.add(body),
             (b"IEND", Some((width, height, deep))) => {
-                if !intact() || !data {
+                if !intact() || !body.is_empty() || !data {
                     return Err(Error::Damaged);
                 }
                 return Ok(Facts {

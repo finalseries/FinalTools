@@ -62,6 +62,8 @@ fn find(tiff: &[u8]) -> Option<u16> {
     };
     let directory = usize::try_from(u32_at(4)?).ok()?;
     let entries = usize::from(u16_at(directory)?);
+    // All of them must be there, even past the one that is read.
+    tiff.get(directory..)?.get(..2 + entries * 12)?;
     let mut found = None;
     for i in 0..entries {
         let at = directory.checked_add(2 + i * 12)?;
