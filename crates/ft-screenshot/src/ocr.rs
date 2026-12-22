@@ -2,6 +2,7 @@
 //! on this computer. Languages are installed by the user in Windows Settings,
 //! never from here.
 //! https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine
+mod capture;
 pub mod engine;
 #[cfg(any(test, feature = "shot-test-actions"))]
 #[cfg_attr(not(feature = "shot-test-actions"), allow(dead_code))]

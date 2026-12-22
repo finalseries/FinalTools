@@ -1,0 +1,61 @@
+//! A selection made for its text (SC-REQ-805–807). The overlay asks for the
+//! recognition and shows that it runs. `ocr::capture` does the rest.
+use super::*;
+use crate::result_window::Origin;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Recognition {
+    #[default]
+    None,
+    /// The outer loop has not seen the finished selection yet.
+    Asked,
+    Running,
+}
+
+impl<F: Background> Overlay<F> {
+    pub(super) fn recognizing(&self) -> bool {
+        self.recognition.get() != Recognition::None
+    }
+
+    pub(super) fn ask_recognition(&self) {
+        self.recognition.set(Recognition::Asked);
+        self.wake();
+    }
+
+    /// The frozen pixels of a finished selection, once. Call only after
+    /// `finished`, which checks for cancellation and display changes.
+    pub fn take_selection(&self) -> Option<Result<capture::Shot, Notice>> {
+        if self.recognition.get() != Recognition::Asked {
+            return None;
+        }
+        self.recognition.set(Recognition::Running);
+        let rect = self.region.borrow().rect()?;
+        Some(self.frozen.copy_rect(rect))
+    }
+
+    /// Back to no selection, for another try (SC-EDGE-802, 804, 805).
+    pub fn start_over(&self) {
+        self.recognition.set(Recognition::None);
+        let old = self.region.borrow().rect();
+        self.region.borrow_mut().reset();
+        self.redraw(old);
+    }
+
+    /// The result takes the focus over from this overlay. Closing the overlay
+    /// then leaves the foreground alone.
+    pub fn origin(&self) -> Origin {
+        let region = self.region.borrow();
+        let r = region.rect().unwrap_or(region.layout().bounds());
+        Origin {
+            center: Point {
+                x: r.left.midpoint(r.right),
+                y: r.top.midpoint(r.bottom),
+            },
+            from: self.front(),
+            back: self.trigger,
+        }
+    }
+}

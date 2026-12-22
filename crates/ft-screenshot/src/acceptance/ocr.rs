@@ -1,10 +1,11 @@
-//! Recognition without an entry of its own yet. `Action::Ocr` starts one on a
-//! synthetic picture, with the engine and faults named on the command line.
+//! Recognition with the engine and faults named on the command line. With
+//! `--ocr-capture`, `Action::Ocr` opens the real capture. Otherwise it starts
+//! at once, on a synthetic picture.
 use crate::{
     ocr::{
         engine::{Engine, Failure, Picture},
         fake::{blank, picture, Fake, Outcome},
-        pins::Pins,
+        pins::Entries,
         recognizer::Recognizer,
         wake, winrt,
     },
@@ -89,13 +90,17 @@ fn commit(control: HWND) -> Commit {
     }
 }
 
-/// The real entry on real pins, one for each picture named in `--ocr-pins`.
-pub fn pins(control: HWND, board: &mut PinBoard) -> Pins {
-    let pins = Pins::new(engine(), commit(control), control);
-    board.set_menu_provider(pins.provider());
+pub fn captures() -> bool {
+    std::env::args().any(|arg| arg == "--ocr-capture")
+}
+
+/// The real entries, with one pin for each picture named in `--ocr-pins`.
+pub fn entries(control: HWND, board: &mut PinBoard) -> Entries {
+    let entries = Entries::new(engine(), commit(control), control);
+    board.set_menu_provider(entries.provider());
     // Nothing may warm the engine up for the walks without pins.
     if option("--ocr-pins").is_empty() {
-        return pins;
+        return entries;
     }
     // Off the UI thread, as in `Recognizer`.
     let limit = std::thread::spawn(|| engine().installed().map_or(1, |i| i.max));
@@ -106,7 +111,7 @@ pub fn pins(control: HWND, board: &mut PinBoard) -> Pins {
         let image = PinImage::from_vec(width, height, picture.bgra().to_vec()).expect("image");
         board.create_centered(image, true).expect("pin");
     }
-    pins
+    entries
 }
 
 fn notify(notice: Notice) {

@@ -24,6 +24,39 @@ pub(super) fn dimensions(layout: &Layout, r: Rect) -> Option<Placement> {
     })
 }
 
+const HINT: &str = "正在识别… 按 Esc 取消";
+
+/// Below the selection. At the bottom of the screen it goes into the corner
+/// of the selection, or above the dimensions if the selection is too flat.
+pub(super) fn hint(layout: &Layout, r: Rect) -> Option<Placement> {
+    let label = dimensions(layout, r)?;
+    let Monitor { rect: screen, dpi } = label.monitor;
+    let (w, h) = (px(dpi, 196), label.rect.height());
+    // The dimensions can reach below a flat selection at the top.
+    let below = r.bottom.max(label.rect.bottom);
+    let bottom = r.bottom.min(screen.bottom);
+    let top = if below + h <= screen.bottom {
+        below
+    } else if bottom - h >= r.top.max(label.rect.bottom) {
+        bottom - h
+    } else {
+        label.rect.top - h
+    };
+    let left = r.left.min(screen.right - w).max(screen.left);
+    let rect = Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    };
+    // Never cut off. Without room for it there is none.
+    let fits = rect.intersection(screen) == Some(rect);
+    fits.then_some(Placement {
+        monitor: label.monitor,
+        rect,
+    })
+}
+
 fn union(a: Rect, b: Rect) -> Rect {
     Rect {
         left: a.left.min(b.left),
@@ -107,6 +140,8 @@ pub(super) enum Outline {
     Selection,
     /// Marks keep the selection in place, so it has no handles.
     Locked,
+    /// As locked, with a hint beside it (SC-REQ-806).
+    Recognizing,
     /// Not a selection yet: a thicker border and no handles.
     Candidate,
 }
@@ -211,6 +246,8 @@ pub(super) struct Frame {
     bits: NonNull<u8>,
     len: usize,
     monitor: Monitor,
+    /// Where the hint is, until something else is drawn.
+    hint: Option<Rect>,
 }
 
 impl Frame {
@@ -307,6 +344,7 @@ impl Frame {
                 bits,
                 len,
                 monitor,
+                hint: None,
             })
         }
     }
@@ -332,10 +370,17 @@ impl Frame {
         outline: Outline,
     ) -> Result<Option<RECT>, Notice> {
         let screen = self.monitor.rect;
+        let hint = new
+            .filter(|_| outline == Outline::Recognizing)
+            .and_then(|r| hint(layout, r))
+            .filter(|p| p.monitor == self.monitor)
+            .map(|p| p.rect);
+        let hints = [std::mem::replace(&mut self.hint, hint), hint];
         let Some(area) = [old, new]
             .into_iter()
             .flatten()
             .filter_map(|r| damage(layout, self.monitor, r))
+            .chain(hints.into_iter().flatten())
             .reduce(union)
         else {
             return Ok(None);
@@ -368,23 +413,25 @@ impl Frame {
                 }
                 true
             };
-            if let Some(label) = dimensions(layout, r).filter(|p| p.monitor == self.monitor) {
-                ok &= fill(label.rect, 0x30221b);
-                let text: Vec<_> = r.dimensions().encode_utf16().collect();
-                let rect = local(label.rect, screen);
+            let write = |label: Rect, text: &str| {
+                let text: Vec<_> = text.encode_utf16().collect();
+                let rect = local(label, screen);
                 let mut size = SIZE::default();
                 unsafe {
-                    ok &= SetBkMode(dc, TRANSPARENT) != 0
+                    SetBkMode(dc, TRANSPARENT) != 0
                         && SetTextColor(dc, COLORREF(0xffffff)).0 != u32::MAX
                         && GetTextExtentPoint32W(dc, &text, &mut size).as_bool()
                         && TextOutW(
                             dc,
-                            rect.left + (label.rect.width() - size.cx) / 2,
-                            rect.top + (label.rect.height() - size.cy) / 2,
+                            rect.left + (label.width() - size.cx) / 2,
+                            rect.top + (label.height() - size.cy) / 2,
                             &text,
                         )
-                        .as_bool();
+                        .as_bool()
                 }
+            };
+            if let Some(label) = dimensions(layout, r).filter(|p| p.monitor == self.monitor) {
+                ok &= fill(label.rect, 0x30221b) && write(label.rect, &r.dimensions());
             }
             let thick = |dpi| match outline {
                 Outline::Candidate => px(dpi, 3),
@@ -393,6 +440,13 @@ impl Frame {
             border(layout, r, thick, |rect| ok &= fill(rect, 0xf0c828));
             if outline == Outline::Selection {
                 handles(r, self.monitor.dpi, |rect| ok &= fill(rect, 0xffffff));
+            }
+            // Last, so that the border does not cross it.
+            if let Some(hint) = hint {
+                // The other font has no Chinese characters of its own.
+                let font = unsafe { SelectObject(dc, (*self.toolbar_font).into()) };
+                ok &= !font.is_invalid() && fill(hint, 0x30221b) && write(hint, HINT);
+                unsafe { SelectObject(dc, font) };
             }
             if !ok {
                 return Err(Notice::CaptureFailed);

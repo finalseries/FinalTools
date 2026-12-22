@@ -7,7 +7,7 @@ use ft_shot_core::{
     settings::Settings,
     wire::{Action, FromHelper, State},
 };
-pub use ocr::pins;
+pub use ocr::entries;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
     core::{w, PCWSTR},
@@ -99,6 +99,11 @@ impl Screen {
             ..State::default()
         };
         self.ocr.as_ref().map_or(state, |o| o.merge_state(state))
+    }
+
+    /// The walk on synthetic pictures takes the place of the capture.
+    pub fn replaces(&self, action: Action) -> bool {
+        action == Action::Ocr && !ocr::captures()
     }
 
     pub fn run(&mut self, action: Action, origin: u64, settings: &Settings, session: &mut Session) {

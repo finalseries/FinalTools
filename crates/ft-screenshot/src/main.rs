@@ -16,6 +16,7 @@ pub mod save;
 mod session;
 
 use ft_shot_core::annotate::AnnotatePrefs;
+use ft_shot_core::region::Purpose;
 use ft_shot_core::wire::{Action, FromHelper, State, ToHelper};
 use pin_window::PinBoard;
 use platform::{now, report};
@@ -108,14 +109,14 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     #[cfg(not(feature = "shot-test-actions"))]
     board.set_clipboard(image_clipboard::adapter(control));
     #[cfg(not(feature = "shot-test-actions"))]
-    let mut pins = {
+    let mut recognition = {
         let engine = std::sync::Arc::new(ocr::winrt::System);
-        let pins = ocr::pins::Pins::new(engine, result_window::adapter(control), control);
-        board.set_menu_provider(pins.provider());
-        pins
+        let entries = ocr::pins::Entries::new(engine, result_window::adapter(control), control);
+        board.set_menu_provider(entries.provider());
+        entries
     };
     #[cfg(feature = "shot-test-actions")]
-    let mut pins = acceptance::pins(control, &mut board);
+    let mut recognition = acceptance::entries(control, &mut board);
     let mut language = None;
     let mut capture: Option<std::rc::Rc<overlay::Overlay>> = None;
     let mut annotate_prefs = AnnotatePrefs::default();
@@ -131,7 +132,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         let run = msg.hwnd == control && msg.message == RUN;
-        let prompt = !run && pins.prompt_message(&msg);
+        let prompt = !run && recognition.prompt_message(&msg);
         #[cfg(feature = "shot-test-actions")]
         let prompt = prompt || !run && screen.prompt_message(&msg);
         if !run
@@ -151,6 +152,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 DispatchMessageW(&msg);
             }
         }
+        let mut unanswered = false;
         if NESTED_RUN.replace(false) || run {
             while let Ok(command) = rx.try_recv() {
                 let (action, trigger_window, settings) = match command {
@@ -176,29 +178,57 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 if capture.is_some() || testing {
                     continue;
                 }
+                let purpose = match action {
+                    Action::Capture => Some(Purpose::Capture(settings.selection)),
+                    Action::Ocr => Some(Purpose::Ocr),
+                    _ => None,
+                };
+                #[cfg(feature = "shot-test-actions")]
+                let purpose = purpose.filter(|_| !screen.replaces(action));
                 if matches!(action, Action::TogglePins | Action::ClosePins) {
                     board.handle_run(action, trigger_window, false);
                 } else if board.dialog_open() {
                     continue;
-                } else if action == Action::Capture {
+                } else if let Some(purpose) = purpose {
+                    unanswered |= purpose == Purpose::Ocr;
                     if !capture::input_desktop() {
+                        continue;
+                    }
+                    // Reported once the picture is taken, to stay out of it.
+                    let mut notices = Vec::new();
+                    let wanted = purpose != Purpose::Ocr
+                        || recognition
+                            .begin_capture(settings.language.as_deref(), &mut |n| notices.push(n));
+                    if !wanted {
+                        for n in notices {
+                            report(FromHelper::Notice(n));
+                        }
                         continue;
                     }
                     output.reset();
                     if settings.hide_pins {
                         hidden = Some(board.hide_visible_for_capture());
-                        pins.follow(&board);
+                        recognition.follow(&board);
                         #[cfg(feature = "shot-test-actions")]
                         screen.hide_for_capture();
                     }
                     // Empty if the pins were just hidden for this capture.
                     let shown = board.visible_content_rects();
-                    match overlay::Overlay::open(trigger_window, &settings, annotate_prefs, &shown)
-                    {
+                    match overlay::Overlay::open(
+                        trigger_window,
+                        purpose,
+                        &settings,
+                        annotate_prefs,
+                        &shown,
+                    ) {
                         Ok(opened) => capture = opened,
-                        Err(n) => report(FromHelper::Notice(n)),
+                        Err(n) => notices.push(n),
+                    }
+                    for n in notices {
+                        report(FromHelper::Notice(n));
                     }
                     if capture.is_none() {
+                        recognition.end_capture();
                         if let Some(ids) = hidden.take() {
                             board.restore_after_capture(&ids);
                         }
@@ -216,8 +246,12 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let tick = DISPLAY_CHANGED.replace(false)
             || (msg.hwnd == control && msg.message == WM_TIMER && msg.wParam.0 == TICK_TIMER)
             || time.saturating_sub(last_tick) >= 250;
+        let mut notify = |notice| report(FromHelper::Notice(notice));
         if let Some(active) = &capture {
-            let result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
+            let mut result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
+            if result == Ok(false) {
+                result = recognition.capture(active, time, &mut notify);
+            }
             let prefs = active.prefs();
             if prefs != annotate_prefs {
                 annotate_prefs = prefs;
@@ -225,6 +259,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             }
             if result != Ok(false) {
                 capture = None;
+                recognition.end_capture();
                 if let Some(ids) = hidden.take() {
                     board.restore_after_capture(&ids);
                 }
@@ -237,8 +272,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         }
         output.after_dispatch();
         let copying = board.poll_copies(time);
-        let mut notify = |notice| report(FromHelper::Notice(notice));
-        let copying = pins.poll(&board, language.as_deref(), time, &mut notify) || copying;
+        let copying = recognition.poll(&board, language.as_deref(), time, &mut notify) || copying;
         #[cfg(feature = "shot-test-actions")]
         let copying = screen.poll(time) || copying;
         if copying {
@@ -254,12 +288,15 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = screen.state();
         #[cfg(not(feature = "shot-test-actions"))]
         let state = State::default();
-        let state = pins.merge_state(state);
+        let state = recognition.merge_state(state);
         let state = capture
             .as_ref()
             .map_or(state, |active| active.merge_state(state));
-        if let Some(message) = session.observe(now(), output.merge_state(board.merge_state(state)))
-        {
+        let state = output.merge_state(board.merge_state(state));
+        // Until the host hears of a state, it takes every further press of the
+        // key for a repeat. Nothing changed if there is no language.
+        let answer = unanswered.then_some(FromHelper::State(state));
+        if let Some(message) = session.observe(now(), state).or(answer) {
             let done = matches!(message, FromHelper::IdleExit {});
             report(message);
             if done {
