@@ -29,6 +29,13 @@ fn main() {
         }
     };
     std::fs::write(&out, text).expect("OUT_DIR is writable");
+    // An example that runs GPUI imports what only Common Controls v6 has, so it needs the program's own manifest.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let program = manifest.join("../../src/finaltools.manifest");
+        println!("cargo:rerun-if-changed={}", program.display());
+        println!("cargo:rustc-link-arg-examples=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-examples=/MANIFESTINPUT:{}", program.display());
+    }
 }
 
 fn find_lock(from: &Path) -> Option<PathBuf> {

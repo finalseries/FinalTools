@@ -35,7 +35,8 @@ use gpui::{
 
 use crate::input_window::{InputEvent, InputHost, InputWindow};
 use crate::picture::Picture;
-use crate::text_field::{FieldColours, TextField, TextFieldEvent};
+use crate::text_field::{TextField, TextFieldEvent};
+use crate::glass::{self, Glassy};
 use crate::theme::Theme;
 
 /// The panel's inner margin and the gap between a column's children.
@@ -621,9 +622,9 @@ impl Panel {
                 .flex_none()
                 .flex()
                 .items_center()
+                .relative()
                 .px(px(PAD))
-                .border_t_1()
-                .border_color(t.border)
+                .child(glass::hairline(t, PAD).top_0())
                 .text_size(px(SMALL_FONT))
                 .text_color(colour)
                 .whitespace_nowrap()
@@ -699,8 +700,11 @@ impl Panel {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded_full()
                     .border_1()
-                    .border_color(if focused { look.accent } else { t.border.into() })
+                    .border_color(t.edge)
+                    .when(enabled, |d| d.raised(t))
+                    .when(focused, |d| d.border_color(look.accent))
                     .text_size(px(BODY_FONT))
                     .whitespace_nowrap()
                     .child(SharedString::from(label.clone()));
@@ -721,18 +725,18 @@ impl Panel {
             Kind::TextField { .. } => match self.fields.get(&node.id) {
                 Some(f) => {
                     let focused = f.entity.read(cx).focus_handle(cx).is_focused(window);
-                    let colours = FieldColours { text: t.text.into(), placeholder: t.placeholder.into(), selection: Hsla::from(t.selected_background).opacity(0.45), caret: t.text.into() };
                     div()
                         .w_full()
                         .h(px(FIELD_HEIGHT))
                         .flex()
                         .items_center()
                         .px(px(8.0))
-                        .border_1()
-                        .border_color(if focused { look.accent } else { t.border.into() })
+                        .rounded(px(glass::ROW_RADIUS))
+                        .raised(t)
+                        .when(focused, |d| d.border_color(look.accent))
                         .text_size(px(BODY_FONT))
                         .line_height(px(FIELD_HEIGHT - 6.0))
-                        .child(TextField::element(&f.entity, colours, cx))
+                        .child(TextField::element(&f.entity, t.field(), cx))
                         .into_any_element()
                 }
                 None => div().into_any_element(),
@@ -749,9 +753,10 @@ impl Panel {
                     .items_center()
                     .justify_center()
                     .px(px(PAD))
+                    .rounded(px(glass::CARD_RADIUS))
                     .border_1()
                     .border_dashed()
-                    .border_color(t.border)
+                    .border_color(t.secondary)
                     .text_size(px(BODY_FONT))
                     .text_color(t.secondary)
                     .text_center()
@@ -768,15 +773,15 @@ impl Panel {
             }
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
             Kind::Progress { value } => {
-                let track = div().w_full().h(px(PROGRESS_HEIGHT)).relative().overflow_hidden().bg(t.placeholder);
+                let track = div().w_full().h(px(PROGRESS_HEIGHT)).relative().rounded_full().overflow_hidden().bg(t.blank);
                 match value {
-                    Some(v) => track.child(div().absolute().left_0().top_0().h_full().w(relative(v.clamp(0.0, 1.0))).bg(look.accent)).into_any_element(),
+                    Some(v) => track.child(div().absolute().left_0().top_0().h_full().w(relative(v.clamp(0.0, 1.0))).rounded_full().bg(look.accent)).into_any_element(),
                     None => {
                         *animate = true;
                         let phase = (self.started.elapsed().as_millis() as f32 % SWEEP_MS) / SWEEP_MS;
                         let width = 0.3;
                         let left = phase * (1.0 + width) - width;
-                        track.child(div().absolute().top_0().h_full().left(relative(left)).w(relative(width)).bg(look.accent)).into_any_element()
+                        track.child(div().absolute().top_0().h_full().left(relative(left)).w(relative(width)).rounded_full().bg(look.accent)).into_any_element()
                     }
                 }
             }
@@ -790,7 +795,8 @@ impl Panel {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(look.panel)
+                        .rounded(px(glass::CARD_RADIUS))
+                        .raised(t)
                         .text_size(px(SMALL_FONT))
                         .text_color(t.secondary)
                         .child(SharedString::from("图片"))
@@ -807,7 +813,7 @@ impl Panel {
                     }))
                     .into_any_element()
             }
-            Kind::Divider => div().w_full().h(px(DIVIDER_HEIGHT)).bg(t.border).into_any_element(),
+            Kind::Divider => div().w_full().h(px(DIVIDER_HEIGHT)).bg(t.line).into_any_element(),
         };
         div().relative().w_full().flex_none().child(inner).child(frame).into_any_element()
     }
@@ -847,7 +853,7 @@ impl Panel {
                     let (fg, sec): (Hsla, Hsla) = if chosen { (t.selected_text.into(), t.selected_text.into()) } else { (t.text.into(), t.secondary.into()) };
                     let icon: Option<AnyElement> = with_icons.then(|| match row.icon.and_then(|k| pictures.iter().find(|(x, _)| *x == k).map(|(_, p)| p.clone())) {
                         Some(p) => img(ImageSource::Render(p.0.clone())).size(px(ICON)).flex_none().into_any_element(),
-                        None => div().size(px(ICON)).flex_none().bg(t.placeholder).into_any_element(),
+                        None => div().size(px(ICON)).flex_none().rounded(px(8.0)).bg(t.blank).into_any_element(),
                     });
                     let line = |text: &str, colour: Hsla, size: f32, line: f32| {
                         div().text_size(px(size)).line_height(px(line)).text_color(colour).whitespace_nowrap().overflow_hidden().text_ellipsis().child(SharedString::from(text.to_string()))
@@ -869,8 +875,9 @@ impl Panel {
                                 .px(px(8.0))
                                 .flex()
                                 .items_center()
+                                .rounded_full()
                                 .border_1()
-                                .border_color(if outlined { if chosen { t.selected_text.into() } else { look.accent } } else if chosen { Hsla::from(t.selected_text).opacity(0.5) } else { t.border.into() })
+                                .border_color(if outlined { if chosen { t.selected_text.into() } else { look.accent } } else if chosen { Hsla::from(t.selected_text).opacity(0.5) } else { t.edge })
                                 .text_size(px(SMALL_FONT))
                                 .text_color(fg)
                                 .cursor_pointer()
@@ -901,9 +908,10 @@ impl Panel {
                             .flex_row()
                             .items_center()
                             .gap(px(GAP))
-                            .px(px(8.0))
+                            .px(px(12.0))
                             .cursor_pointer()
-                            .when(chosen, |d| d.bg(look.accent))
+                            .rounded(px(glass::ROW_RADIUS))
+                            .when(chosen, |d| d.child(glass::row_mark(&t)))
                             .when(!chosen, |d| d.hover(|s| s.bg(look.hover)))
                             .on_click(move |_, window, cx| {
                                 let (list, row) = (list_id.clone(), row_id.clone());
@@ -937,8 +945,9 @@ impl Panel {
             .id(ElementId::Name(SharedString::from(format!("ft-plugin-list-frame-{id}"))))
             .w_full()
             .h(px(shown as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER))
-            .border_1()
-            .border_color(if focused { look.accent } else { t.border.into() })
+            .rounded(px(glass::CARD_RADIUS))
+            .raised(&t)
+            .when(focused, |d| d.border_color(look.accent))
             .overflow_hidden();
         if let Some(h) = &handle {
             frame = frame.track_focus(h);
@@ -1001,12 +1010,11 @@ struct Look {
     t: Theme,
     accent: Hsla,
     hover: Hsla,
-    panel: Hsla,
 }
 
 impl Look {
     fn of(t: &Theme) -> Look {
-        Look { t: *t, accent: t.selected_background.into(), hover: Hsla::from(t.text).opacity(0.08), panel: Hsla::from(t.text).opacity(0.04) }
+        Look { t: *t, accent: t.selected_background.into(), hover: t.hover }
     }
 }
 

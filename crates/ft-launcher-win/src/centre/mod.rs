@@ -35,7 +35,7 @@ use ft_ui::centre::{CentreHandle, CentreHost, Rail, Scene, Tab};
 use ft_ui::picture::Picture;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -172,6 +172,8 @@ thread_local! {
     /// R1: high contrast as the app resolved it, and the palette, for the title bar.
     static HIGH_CONTRAST: Cell<bool> = const { Cell::new(false) };
     static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
+    /// The title bar's colour; `None` leaves it the system's.
+    static CAPTION: Cell<Option<Rgb>> = const { Cell::new(None) };
     /// The 快捷键 page's hooks, installed once by the app; without them the page is not listed.
     static HOTKEYS: Cell<Option<HotkeysHooks>> = const { Cell::new(None) };
     /// The rows the 快捷键 page last took from the app: what a recording is applied against.
@@ -696,8 +698,13 @@ fn is_dark(c: Rgb) -> bool {
 fn set_title_bar(hwnd: HWND) {
     let Some(p) = PALETTE.with(|p| p.get()) else { return };
     let dark = BOOL::from(is_dark(p.background) && !HIGH_CONTRAST.with(|h| h.get()));
-    // SAFETY: a documented attribute of our own window, from a local value.
-    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, std::mem::size_of::<BOOL>() as u32) };
+    // The bar's colour goes with the glass under it, on Windows 11; elsewhere the call fails and the bar is the system's.
+    let caption = CAPTION.with(|c| c.get()).map_or(DWMWA_COLOR_DEFAULT, |c| c.colorref().0);
+    // SAFETY: documented attributes of our own window, from local values.
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, std::mem::size_of::<BOOL>() as u32);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as *const _, std::mem::size_of::<u32>() as u32);
+    }
 }
 
 /// The window in the middle of the look's work area, at its size at open, never larger than the work area.
@@ -952,7 +959,8 @@ pub fn is_other(hwnd: HWND) -> bool {
 
 /// The palette changed: the title bar follows, and the window draws in the new colours. `high_contrast` is the app's
 /// resolved bit (R1).
-pub fn palette_changed(p: Palette, high_contrast: bool) {
+pub fn palette_changed(p: Palette, high_contrast: bool, caption: Option<Rgb>) {
+    CAPTION.with(|c| c.set(caption));
     HIGH_CONTRAST.with(|h| h.set(high_contrast));
     PALETTE.with(|c| c.set(Some(p)));
     if let Some(hwnd) = hwnd() {

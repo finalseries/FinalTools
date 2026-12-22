@@ -5,7 +5,7 @@ services stay as they were. Three pull requests did it (#54 the input window, #5
 default search list of #48, #52 the clipboard history window), and a fourth removed what only the old Win32 screens
 needed. This document says how the program is put together now and what the earlier documents under `docs/` still
 describe; where they describe the old screens, the old settings window or the old desktop test suite, this one
-supersedes them.
+supersedes them. How the windows look since 2026-12-23 is `docs/09-glass`.
 
 ## 1. Shape
 

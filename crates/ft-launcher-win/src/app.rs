@@ -49,6 +49,7 @@ use windows::Win32::Graphics::Gdi::{
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetDoubleClickTime, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -648,7 +649,7 @@ pub fn run(opts: Options) -> i32 {
     let resolved = theme::current(prefs.theme, prefs.accent, theme::system());
     let palette: theme::Palette = resolved.into();
     crate::dialogs::palette_changed(palette, resolved.disabled.into());
-    settings::palette_changed(palette, resolved.look == ft_prefs_core::palette::Look::HighContrast);
+    settings::palette_changed(palette, resolved.look == ft_prefs_core::palette::Look::HighContrast, ft_prefs_core::glass::caption(&resolved).map(Into::into));
     // The palette installed now is the one `refresh_palette` compares with: a first refresh that resolves the same look
     // ends no menu, closes no window info and repaints nothing.
     LAST_RESOLVED.with(|l| l.set(Some(resolved)));
@@ -2572,6 +2573,9 @@ fn create_windows() -> Option<Handles> {
         )
         .ok()?;
         guard.windows.push(notice);
+        // Rounded as the other borderless windows are, where the system does it.
+        let round = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(notice, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&round).cast(), std::mem::size_of_val(&round) as u32);
         guard.armed = false;
         Some(Handles { hwnd, notice, input: HWND::default(), history: HWND::default() })
     }
@@ -5715,7 +5719,7 @@ fn refresh_palette() {
     if changed {
         // GPUI's windows, the history's among them, are all drawn again with it.
         gui::set_palette(resolved);
-        settings::palette_changed(palette, high_contrast);
+        settings::palette_changed(palette, high_contrast, ft_prefs_core::glass::caption(&resolved).map(Into::into));
         // Ends a tracked menu of ours (R6) and redraws an open prompt (R15).
         crate::dialogs::palette_changed(palette, resolved.disabled.into());
         invalidate_notice();

@@ -5,6 +5,7 @@
 //! their messages from that loop too.
 
 pub mod centre;
+mod glass;
 pub mod history_window;
 pub mod input_window;
 mod native;
