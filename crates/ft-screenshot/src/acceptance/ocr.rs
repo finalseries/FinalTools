@@ -93,6 +93,10 @@ fn commit(control: HWND) -> Commit {
 pub fn pins(control: HWND, board: &mut PinBoard) -> Pins {
     let pins = Pins::new(engine(), commit(control), control);
     board.set_menu_provider(pins.provider());
+    // Nothing may warm the engine up for the walks without pins.
+    if option("--ocr-pins").is_empty() {
+        return pins;
+    }
     // Off the UI thread, as in `Recognizer`.
     let limit = std::thread::spawn(|| engine().installed().map_or(1, |i| i.max));
     let max = limit.join().expect("limit");
