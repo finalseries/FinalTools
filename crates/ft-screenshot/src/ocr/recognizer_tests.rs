@@ -1,0 +1,269 @@
+use super::{
+    engine::{Engine, Failure, Picture, Stop},
+    fake::{blank, picture, Fake, Outcome},
+    recognizer::{Ready, Recognizer},
+    winrt,
+};
+use ft_shot_core::{
+    notice::Notice,
+    ocr::{Source, TIMEOUT},
+};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
+struct Rig {
+    engine: Arc<Fake>,
+    recognizer: Recognizer,
+    woken: Receiver<()>,
+}
+
+impl Rig {
+    fn new(fake: Fake) -> Self {
+        let engine = Arc::new(fake);
+        let (tx, woken) = mpsc::channel();
+        let wake = move || _ = tx.send(());
+        Self {
+            recognizer: Recognizer::new(engine.clone(), wake),
+            engine,
+            woken,
+        }
+    }
+
+    fn prepare(&self, stored: Option<&str>) -> (Option<Ready>, Vec<Notice>) {
+        let mut notices = Vec::new();
+        let ready = self.recognizer.prepare(stored, &mut |n| notices.push(n));
+        (ready, notices)
+    }
+
+    fn start(&mut self, source: Source, picture: Picture, now: u64) -> Result<bool, Notice> {
+        let ready = self.prepare(None).0.unwrap();
+        self.recognizer.start(source, ready, picture, now)
+    }
+
+    fn wait(&self) {
+        self.woken.recv_timeout(PATIENCE).unwrap();
+    }
+
+    fn calls(&self) -> usize {
+        self.engine.calls.load(Ordering::Relaxed)
+    }
+}
+
+fn small() -> Picture {
+    blank(2, 2).unwrap()
+}
+
+fn fake(outcome: Outcome) -> Rig {
+    Rig::new(Fake {
+        outcome,
+        ..Fake::default()
+    })
+}
+
+#[test]
+fn a_language_is_settled_before_anything_starts() {
+    let rig = Rig::new(Fake::default());
+    assert!(matches!(rig.prepare(None), (Some(_), n) if n.is_empty()));
+    assert!(matches!(rig.prepare(Some("EN-us")), (Some(_), n) if n.is_empty()));
+    let (ready, notices) = rig.prepare(Some("ja"));
+    assert!(ready.is_some());
+    assert_eq!(notices, [Notice::OcrLanguageInvalid]);
+
+    let gone = Rig::new(Fake {
+        preferred: None,
+        ..Fake::default()
+    });
+    let (ready, notices) = gone.prepare(Some("ja"));
+    assert!(ready.is_none());
+    assert_eq!(notices, [Notice::OcrLanguageInvalid, Notice::OcrNoLanguage]);
+    // No other installed language stands in for the system's own.
+    assert!(matches!(gone.prepare(None), (None, n) if n == [Notice::OcrNoLanguage]));
+
+    for tags in [None, Some(&[][..])] {
+        let rig = Rig::new(Fake {
+            tags,
+            preferred: None,
+            ..Fake::default()
+        });
+        assert!(matches!(rig.prepare(None), (None, n) if n == [Notice::OcrNoLanguage]));
+        assert_eq!(rig.calls(), 0);
+    }
+}
+
+#[test]
+fn a_slow_lookup_counts_as_no_language_and_is_not_repeated_meanwhile() {
+    let rig = Rig::new(Fake {
+        lookup: Duration::from_millis(1_500),
+        ..Fake::default()
+    });
+    let start = Instant::now();
+    assert!(matches!(rig.prepare(None), (None, n) if n == [Notice::OcrNoLanguage]));
+    assert!(start.elapsed() >= Duration::from_millis(300));
+    let again = Instant::now();
+    assert!(rig.prepare(None).0.is_none());
+    assert!(again.elapsed() < Duration::from_millis(300));
+}
+
+#[test]
+fn outcomes_become_text_or_one_notice() {
+    for (outcome, notice) in [
+        (Outcome::Text(""), Notice::OcrNoText),
+        (Outcome::Fail(Failure::Failed), Notice::OcrFailed),
+        (Outcome::Fail(Failure::Memory), Notice::OutOfMemory),
+    ] {
+        let mut rig = fake(outcome);
+        assert_eq!(rig.start(Source::Capture, small(), 0), Ok(true));
+        assert!(rig.recognizer.active());
+        rig.wait();
+        let (source, result) = rig.recognizer.poll(1).unwrap();
+        assert!(source == Source::Capture && result.err() == Some(notice));
+        assert!(!rig.recognizer.active());
+        assert!(rig.recognizer.poll(TIMEOUT * 2).is_none());
+    }
+    let mut rig = fake(Outcome::Text("字"));
+    rig.start(Source::Capture, small(), 0).unwrap();
+    rig.wait();
+    // Already here, so it still counts at the time limit.
+    let (_, result) = rig.recognizer.poll(TIMEOUT).unwrap();
+    assert!(result.is_ok_and(|t| t == "字".encode_utf16().collect::<Vec<_>>()));
+}
+
+#[test]
+fn a_picture_over_the_limit_never_reaches_the_engine() {
+    let mut rig = Rig::new(Fake {
+        max: 8,
+        ..Fake::default()
+    });
+    for (w, h) in [(9, 1), (1, 9)] {
+        let result = rig.start(Source::Capture, blank(w, h).unwrap(), 0);
+        assert_eq!(result, Err(Notice::OcrTooLarge { max: 8 }));
+        assert!(!rig.recognizer.active());
+    }
+    assert_eq!(rig.calls(), 0);
+    assert_eq!(
+        rig.start(Source::Capture, blank(8, 8).unwrap(), 0),
+        Ok(true)
+    );
+    rig.wait();
+    assert_eq!(rig.calls(), 1);
+}
+
+#[test]
+fn a_time_limit_or_a_cancellation_drops_the_late_result() {
+    let mut rig = fake(Outcome::Never);
+    rig.start(Source::Capture, small(), 100).unwrap();
+    // The same source again changes nothing.
+    assert_eq!(rig.start(Source::Capture, small(), 200), Ok(false));
+    assert!(rig.recognizer.poll(100 + TIMEOUT - 1).is_none());
+    let (_, result) = rig.recognizer.poll(100 + TIMEOUT).unwrap();
+    assert!(result.err() == Some(Notice::OcrTimeout));
+    // The engine was asked to stop, and what it says then is of no interest.
+    rig.wait();
+    assert!(rig.recognizer.poll(100 + TIMEOUT).is_none());
+
+    let mut rig = fake(Outcome::Never);
+    rig.start(Source::Capture, small(), 0).unwrap();
+    assert!(rig.recognizer.cancel(Source::Capture));
+    assert!(!rig.recognizer.active());
+    assert!(!rig.recognizer.cancel(Source::Capture));
+    rig.wait();
+    assert!(rig.recognizer.poll(TIMEOUT * 2).is_none());
+}
+
+#[test]
+fn engines_that_never_stop_are_limited() {
+    let mut rig = fake(Outcome::Stuck);
+    for _ in 0..4 {
+        assert_eq!(rig.start(Source::Capture, small(), 0), Ok(true));
+        assert!(rig.recognizer.cancel(Source::Capture));
+    }
+    assert_eq!(
+        rig.start(Source::Capture, small(), 0),
+        Err(Notice::OcrFailed)
+    );
+}
+
+#[test]
+fn a_picture_is_released_and_must_match_its_size() {
+    struct Pixels(Arc<AtomicUsize>);
+    impl AsRef<[u8]> for Pixels {
+        fn as_ref(&self) -> &[u8] {
+            &[0; 16]
+        }
+    }
+    impl Drop for Pixels {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let freed = Arc::new(AtomicUsize::new(0));
+    for (w, h) in [(0, 0), (2, 1), (u32::MAX, u32::MAX)] {
+        assert!(Picture::new(w, h, Pixels(freed.clone())).is_none());
+    }
+    let picture = Picture::new(2, 2, Pixels(freed.clone())).unwrap();
+    let mut rig = Rig::new(Fake::default());
+    rig.start(Source::Capture, picture, 0).unwrap();
+    rig.wait();
+    assert_eq!(freed.load(Ordering::Relaxed), 4);
+}
+
+/// Needs a recognition language for Chinese. Reads a synthetic picture only.
+#[test]
+#[ignore = "real engine, depends on the installed languages"]
+fn real_engine() {
+    let system = winrt::System;
+    let installed = system.installed().expect("languages");
+    let tags: Vec<_> = installed.languages.iter().map(|l| l.tag.as_str()).collect();
+    println!(
+        "{tags:?}, preferred {:?}, max {}",
+        installed.preferred, installed.max
+    );
+    let stop = Arc::new(Stop::default());
+    let Some(tag) = tags.iter().find(|t| t.starts_with("zh-Hans")) else {
+        println!("NOT RUN: no Chinese recognition language");
+        return;
+    };
+    let read = |picture| {
+        let start = Instant::now();
+        let text = system
+            .recognize(tag, picture, &stop)
+            .map(|t| String::from_utf16(&t).unwrap());
+        println!(
+            "{:?} after {:?}",
+            text.as_ref().map(String::len),
+            start.elapsed()
+        );
+        text
+    };
+    let text = read(picture("Clean Room 2026\n离线辨识测试\n你好，世界", 40).unwrap());
+    assert_eq!(
+        text.unwrap(),
+        "Clean Room 2026\r\n离线辨识测试\r\n你好，世界"
+    );
+    for (w, h) in [(1, 1), (300, 300), (installed.max, 1)] {
+        assert_eq!(read(blank(w, h).unwrap()).unwrap(), "");
+    }
+
+    let mut threads = Vec::new();
+    let stop = Arc::new(Stop::default());
+    for _ in 0..2 {
+        let (stop, tag) = (stop.clone(), (*tag).to_owned());
+        let work = move || winrt::System.recognize(&tag, blank(8000, 8000).unwrap(), &stop);
+        threads.push(std::thread::spawn(work));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    stop.request();
+    for thread in threads {
+        println!("cancelled: {:?}", thread.join().unwrap().map(|t| t.len()));
+    }
+    println!("both threads left after {:?}", start.elapsed());
+}

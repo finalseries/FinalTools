@@ -1,4 +1,5 @@
-//! The only text this program writes to the clipboard: one colour code.
+//! The text this program writes to the clipboard: one colour code, or what
+//! the user copies from a result window.
 use super::Outcome;
 use ft_screenshot::output::copy::Attempt;
 use ft_shot_core::loupe::ColorCode;
@@ -14,7 +15,7 @@ use windows::{
 const CF_UNICODETEXT: u32 = 13;
 
 /// The Windows calls, so that tests can fail each one without a clipboard.
-pub(super) trait Clipboard {
+pub(crate) trait Clipboard {
     type Block;
     fn prepare(&mut self, text: &str) -> Option<Self::Block>;
     fn open(&mut self) -> bool;
@@ -30,46 +31,61 @@ pub(super) fn write(clipboard: &mut impl Clipboard, color: ColorCode) -> Outcome
     let Some(block) = clipboard.prepare(&color.text()) else {
         return Attempt::OutOfMemory.into();
     };
+    match put(clipboard, block) {
+        Attempt::Busy(()) => Attempt::Busy(color).into(),
+        Attempt::Cleared => Outcome::Cleared,
+        Attempt::Committed => Attempt::Committed.into(),
+        Attempt::Failed => Attempt::Failed.into(),
+        Attempt::OutOfMemory => Attempt::OutOfMemory.into(),
+    }
+}
+
+/// Replaces the contents with a block that is already complete.
+pub(crate) fn put<C: Clipboard>(clipboard: &mut C, block: C::Block) -> Attempt<()> {
     if !clipboard.open() {
-        return Attempt::Busy(color).into();
+        return Attempt::Busy(());
     }
     let outcome = if !clipboard.empty() {
-        Attempt::Failed.into()
+        Attempt::Failed
     } else if clipboard.set(block) {
-        Attempt::Committed.into()
+        Attempt::Committed
     } else {
-        Outcome::Cleared
+        Attempt::Cleared
     };
     clipboard.close();
     outcome
 }
 
+/// The units and a terminating zero, or None without memory. No buffer in
+/// between: a failed Vec allocation would end the process.
+pub(crate) fn block(text: impl Iterator<Item = u16> + Clone) -> Option<Owned<HGLOBAL>> {
+    let units = text.chain([0]);
+    let bytes = units.clone().count() * size_of::<u16>();
+    // SAFETY: a private block with room for every unit, locked only while
+    // it is filled. Owned frees it unless the clipboard takes it over.
+    unsafe {
+        let block = Owned::new(GlobalAlloc(GMEM_MOVEABLE, bytes).ok()?);
+        let at = GlobalLock(*block).cast::<u16>();
+        if at.is_null() {
+            return None;
+        }
+        for (i, unit) in units.enumerate() {
+            at.add(i).write(unit);
+        }
+        let _ = GlobalUnlock(*block);
+        Some(block)
+    }
+}
+
 /// The owner must be a window of the calling thread, never null.
 // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setclipboarddata
-pub(super) struct System(pub HWND);
+pub(crate) struct System(pub HWND);
 
 impl Clipboard for System {
     type Block = Owned<HGLOBAL>;
 
     fn prepare(&mut self, text: &str) -> Option<Self::Block> {
-        // No buffer in between. A failed Vec allocation would end the process
-        // instead of keeping the capture open.
-        let units = text.encode_utf16().chain([0]);
-        let bytes = units.clone().count() * size_of::<u16>();
-        // SAFETY: a private block with room for every unit, locked only while
-        // it is filled. Owned frees it unless the clipboard takes it over.
-        unsafe {
-            let block = Owned::new(GlobalAlloc(GMEM_MOVEABLE, bytes).ok()?);
-            let at = GlobalLock(*block).cast::<u16>();
-            if at.is_null() {
-                return None;
-            }
-            for (i, unit) in units.enumerate() {
-                at.add(i).write(unit);
-            }
-            let _ = GlobalUnlock(*block);
-            Some(block)
-        }
+        block(text.encode_utf16())
     }
 
     fn open(&mut self) -> bool {

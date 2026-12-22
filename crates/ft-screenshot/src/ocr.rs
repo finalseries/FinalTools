@@ -2,6 +2,19 @@
 //! on this computer. Languages are installed by the user in Windows Settings,
 //! never from here.
 //! https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine
+// Nothing in a release build starts a recognition yet.
+#[cfg(any(test, feature = "shot-test-actions"))]
+pub mod engine;
+#[cfg(any(test, feature = "shot-test-actions"))]
+#[cfg_attr(not(feature = "shot-test-actions"), allow(dead_code))]
+pub mod fake;
+#[cfg(any(test, feature = "shot-test-actions"))]
+pub mod recognizer;
+#[cfg(test)]
+mod recognizer_tests;
+#[cfg(any(test, feature = "shot-test-actions"))]
+pub mod winrt;
+
 use crate::platform::report;
 use ft_shot_core::{
     ocr::{Language, Languages},
@@ -30,6 +43,11 @@ pub fn report_languages() {
 /// https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.availablerecognizerlanguages
 fn languages() -> Option<Languages> {
     let _runtime = Runtime::enter().ok()?;
+    installed()
+}
+
+/// Call with the runtime entered.
+fn installed() -> Option<Languages> {
     let mut list = Vec::new();
     for language in OcrEngine::AvailableRecognizerLanguages().ok()? {
         list.try_reserve(1).ok()?;

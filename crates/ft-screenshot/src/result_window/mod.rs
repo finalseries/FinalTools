@@ -1,0 +1,101 @@
+//! Windows with recognised text (SC-REQ-810–824). The text stays in this
+//! process, in the window and its document, and goes when the window closes.
+mod confirm;
+mod copy;
+mod focus;
+#[cfg(test)]
+mod tests;
+mod window;
+
+#[cfg(feature = "shot-test-actions")]
+pub use copy::adapter;
+pub use copy::Commit;
+
+use ft_shot_core::{notice::Notice, region::Point, wire::State};
+use std::sync::Mutex;
+use window::ResultWindow;
+use windows::{
+    core::PCWSTR,
+    Win32::{Foundation::HWND, UI::WindowsAndMessaging::*},
+};
+
+struct Class(Mutex<bool>);
+
+impl Class {
+    const fn new() -> Self {
+        Self(Mutex::new(false))
+    }
+    fn register(&self, name: PCWSTR, proc: WNDPROC) -> Result<(), Notice> {
+        let mut registered = self.0.lock().map_err(|_| Notice::OutOfMemory)?;
+        if !*registered {
+            crate::register(name, proc).map_err(|_| Notice::OutOfMemory)?;
+            *registered = true;
+        }
+        Ok(())
+    }
+}
+
+struct Window(HWND);
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+/// Where a result comes from and where the focus goes.
+pub struct Origin {
+    /// Centre of the picture on the desktop.
+    pub center: Point,
+    /// The capture or the pin. The result takes the focus only from this
+    /// window. In any other one the user is busy.
+    pub from: HWND,
+    /// Gets the focus back when the result closes in the foreground.
+    pub back: HWND,
+}
+
+pub struct Results {
+    windows: Vec<ResultWindow>,
+    commit: Commit,
+}
+
+impl Results {
+    pub fn new(commit: Commit) -> Self {
+        Self {
+            windows: Vec::new(),
+            commit,
+        }
+    }
+
+    /// Nothing is visible if this fails.
+    pub fn open(&mut self, text: Vec<u16>, origin: &Origin) -> Result<(), Notice> {
+        self.windows
+            .try_reserve(1)
+            .map_err(|_| Notice::OutOfMemory)?;
+        let window = ResultWindow::new(text, origin)?;
+        window.show(origin.from);
+        self.windows.push(window);
+        Ok(())
+    }
+
+    /// Call before translating a message. True if a prompt used it.
+    pub fn prompt_message(&self, msg: &MSG) -> bool {
+        self.windows.iter().any(|w| w.prompt_message(msg))
+    }
+
+    /// Call after every dispatch. True while a copy waits for the clipboard.
+    pub fn poll(&mut self, now: u64, notify: &mut dyn FnMut(Notice)) -> bool {
+        let commit = &mut self.commit;
+        self.windows.retain_mut(|w| w.poll(now, commit, notify));
+        self.windows.iter().any(ResultWindow::copying)
+    }
+
+    pub fn merge_state(&self, mut state: State) -> State {
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        state.results += count(self.windows.len());
+        state.dirty_results += count(self.windows.iter().filter(|w| w.dirty()).count());
+        state
+    }
+}

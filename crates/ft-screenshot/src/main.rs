@@ -11,6 +11,10 @@ mod overlay;
 pub mod pin_window;
 mod platform;
 mod protocol;
+// Unit tests never show a window, so there they leave that part unused.
+#[cfg(any(test, feature = "shot-test-actions"))]
+#[cfg_attr(not(feature = "shot-test-actions"), allow(dead_code))]
+mod result_window;
 pub mod save;
 mod session;
 
@@ -115,10 +119,17 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     session.observe(now(), State::default());
     #[cfg(feature = "shot-test-actions")]
     let mut screen = acceptance::Screen::default();
+    #[cfg(feature = "shot-test-actions")]
+    screen.install(control);
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         let run = msg.hwnd == control && msg.message == RUN;
+        #[cfg(feature = "shot-test-actions")]
+        let prompt = !run && screen.prompt_message(&msg);
+        #[cfg(not(feature = "shot-test-actions"))]
+        let prompt = false;
         if !run
+            && !prompt
             && !capture
                 .as_ref()
                 .and_then(|o| o.confirm_hwnd())
@@ -184,7 +195,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     }
                 } else {
                     #[cfg(feature = "shot-test-actions")]
-                    screen.run(action, trigger_window, &mut session);
+                    screen.run(action, trigger_window, &settings, &mut session);
                 }
             }
         }
@@ -213,7 +224,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             }
         }
         output.after_dispatch();
-        if board.poll_copies(time) {
+        let copying = board.poll_copies(time);
+        #[cfg(feature = "shot-test-actions")]
+        let copying = screen.poll(time) || copying;
+        if copying {
             unsafe {
                 SetTimer(Some(control), COPY_TIMER, USER_TIMER_MINIMUM, None);
             }

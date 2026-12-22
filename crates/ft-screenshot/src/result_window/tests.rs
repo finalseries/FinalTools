@@ -1,0 +1,643 @@
+use super::{
+    confirm::{Confirm, DISCARD},
+    copy::write,
+    focus::takes,
+    window::{place, screen},
+    *,
+};
+use crate::{overlay::pick::clipboard::Clipboard, pin_window::NATIVE_TEST};
+use ft_screenshot::output::copy::Attempt;
+use ft_shot_core::region::DesktopRect;
+use std::{cell::RefCell, rc::Rc, sync::MutexGuard};
+use windows::Win32::{
+    Foundation::{LPARAM, RECT, WPARAM},
+    UI::{
+        Controls::{EM_GETLIMITTEXT, EM_GETSEL, EM_REPLACESEL, EM_SETSEL, EM_UNDO},
+        Input::KeyboardAndMouse::*,
+    },
+};
+
+fn native() -> MutexGuard<'static, ()> {
+    NATIVE_TEST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the stand-in clipboard answers next, and every text it accepted.
+#[derive(Default)]
+struct Board {
+    next: Vec<Attempt<()>>,
+    taken: Vec<String>,
+}
+
+/// Never shown and never in the foreground.
+struct Desk {
+    results: Results,
+    board: Rc<RefCell<Board>>,
+    notices: Vec<Notice>,
+    now: u64,
+}
+
+impl Desk {
+    fn new(text: &str) -> Self {
+        let board = Rc::new(RefCell::new(Board::default()));
+        let seen = board.clone();
+        let commit: Commit = Box::new(move |text| {
+            let mut board = seen.borrow_mut();
+            let answer = board.next.pop().unwrap_or(Attempt::Committed);
+            if matches!(answer, Attempt::Committed) {
+                board.taken.push(String::from_utf16(text).unwrap());
+            }
+            answer
+        });
+        let mut desk = Self {
+            results: Results::new(commit),
+            board,
+            notices: Vec::new(),
+            now: 0,
+        };
+        desk.add(text);
+        desk
+    }
+
+    fn add(&mut self, text: &str) {
+        let origin = Origin {
+            center: Point { x: 10, y: 10 },
+            from: HWND::default(),
+            back: HWND::default(),
+        };
+        let window = ResultWindow::new(text.encode_utf16().collect(), &origin).unwrap();
+        self.results.windows.push(window);
+    }
+
+    fn poll(&mut self) -> bool {
+        self.now += 10;
+        let notices = &mut self.notices;
+        self.results.poll(self.now, &mut |n| notices.push(n))
+    }
+
+    fn frame(&self, i: usize) -> HWND {
+        self.results.windows[i].hwnd()
+    }
+    fn child(&self, i: usize, class: PCWSTR) -> HWND {
+        unsafe { FindWindowExW(Some(self.frame(i)), None, class, None) }.unwrap()
+    }
+    fn edit(&self) -> HWND {
+        self.child(0, windows::core::w!("EDIT"))
+    }
+    fn button(&self) -> HWND {
+        self.child(0, windows::core::w!("BUTTON"))
+    }
+
+    fn press_copy(&mut self) {
+        let button = self.button();
+        let id = unsafe { GetDlgCtrlID(button) } as usize;
+        let w = id | (BN_CLICKED as usize) << 16;
+        send(self.frame(0), WM_COMMAND, w, button.0 as isize);
+    }
+
+    fn dirty(&self) -> (u32, u32) {
+        let state = self.results.merge_state(State::default());
+        (state.results, state.dirty_results)
+    }
+
+    fn taken(&self) -> Vec<String> {
+        std::mem::take(&mut self.board.borrow_mut().taken)
+    }
+    fn notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
+    }
+}
+
+fn send(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    unsafe { SendMessageW(h, m, Some(WPARAM(w)), Some(LPARAM(l))) }.0
+}
+
+fn text(h: HWND) -> String {
+    unsafe {
+        let mut units = vec![0; GetWindowTextLengthW(h) as usize + 1];
+        let n = GetWindowTextW(h, &mut units);
+        String::from_utf16(&units[..n as usize]).unwrap()
+    }
+}
+
+fn select(h: HWND, start: usize, end: isize) {
+    send(h, EM_SETSEL, start, end);
+}
+
+fn selection(h: HWND) -> (u32, u32) {
+    let (mut start, mut end) = (0u32, 0u32);
+    let w = std::ptr::from_mut(&mut start) as usize;
+    send(h, EM_GETSEL, w, std::ptr::from_mut(&mut end) as isize);
+    (start, end)
+}
+
+fn type_(h: HWND, text: &str) {
+    for unit in text.encode_utf16() {
+        send(h, WM_CHAR, unit.into(), 1);
+    }
+}
+
+// Only this test thread's keyboard queue is changed. No system input.
+// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setkeyboardstate
+fn key_with(h: HWND, vk: VIRTUAL_KEY, held: &[VIRTUAL_KEY], l: isize) {
+    unsafe {
+        let mut saved = [0; 256];
+        GetKeyboardState(&mut saved).unwrap();
+        let mut state = [0; 256];
+        for key in held {
+            state[key.0 as usize] = 128;
+        }
+        SetKeyboardState(&state).unwrap();
+        send(h, WM_KEYDOWN, vk.0 as usize, l);
+        SetKeyboardState(&saved).unwrap();
+    }
+}
+
+fn key(h: HWND, vk: VIRTUAL_KEY, held: &[VIRTUAL_KEY]) {
+    key_with(h, vk, held, 1);
+}
+
+const CTRL: &[VIRTUAL_KEY] = &[VK_CONTROL];
+
+#[test]
+fn a_result_opens_unselected_unlimited_and_in_nobodys_way() {
+    let _guard = native();
+    let mut desk = Desk::new("Clean Room\r\n離线");
+    let (frame, edit) = (desk.frame(0), desk.edit());
+    assert!(text(edit) == "Clean Room\r\n離线");
+    assert_eq!(selection(edit), (0, 0));
+    assert!(send(edit, EM_GETLIMITTEXT, 0, 0) > 1 << 30);
+    // The title and the label say nothing about the content.
+    assert!(text(frame) == "文字识别结果");
+    assert!(text(desk.child(0, windows::core::w!("STATIC"))) == "识别出的文字");
+    unsafe {
+        let ex = GetWindowLongW(frame, GWL_EXSTYLE) as u32;
+        assert_eq!(ex & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW).0, 0);
+        assert!(GetWindow(frame, GW_OWNER).is_err());
+        assert!(!IsWindowVisible(frame).as_bool());
+    }
+    assert!(!desk.poll());
+    assert_eq!(desk.dirty(), (1, 0));
+    assert!(desk.notices().is_empty() && desk.taken().is_empty());
+}
+
+#[test]
+fn long_texts_are_complete_and_stay_editable() {
+    let _guard = native();
+    let long = "一二三四五六七八\r\n".repeat(10_000);
+    let mut desk = Desk::new(&long);
+    let edit = desk.edit();
+    assert!(text(edit) == long);
+    type_(edit, "字");
+    assert!(text(edit).starts_with("字一二"));
+    assert_eq!(desk.dirty(), (1, 1));
+    desk.press_copy();
+    desk.poll();
+    assert!(desk.taken() == ["字".to_owned() + &long]);
+    assert_eq!(desk.dirty(), (1, 0));
+}
+
+#[test]
+fn the_button_copies_everything_and_ctrl_c_the_selection() {
+    let _guard = native();
+    let mut desk = Desk::new("AB\r\nCD");
+    let edit = desk.edit();
+    // Without a selection the clipboard is not even asked.
+    key(edit, VK_C, CTRL);
+    send(edit, WM_CHAR, 3, 1);
+    desk.poll();
+    assert!(desk.taken().is_empty() && desk.notices().is_empty());
+
+    select(edit, 1, 5);
+    key(edit, VK_C, CTRL);
+    // Held down, it does not copy again.
+    key_with(edit, VK_C, CTRL, 1 << 30 | 1);
+    desk.poll();
+    desk.poll();
+    assert_eq!(desk.taken(), ["B\r\nC"]);
+    send(edit, WM_COPY, 0, 0);
+    desk.poll();
+    assert_eq!(desk.taken(), ["B\r\nC"]);
+
+    // A selection makes no difference to the button.
+    desk.press_copy();
+    desk.poll();
+    key(desk.button(), VK_RETURN, &[]);
+    desk.poll();
+    assert_eq!(desk.taken(), ["AB\r\nCD", "AB\r\nCD"]);
+    assert_eq!(desk.notices(), vec![Notice::Copied; 4]);
+
+    select(edit, 0, -1);
+    send(edit, WM_CLEAR, 0, 0);
+    desk.press_copy();
+    desk.poll();
+    assert!(desk.taken().is_empty());
+    assert_eq!(desk.notices(), [Notice::OcrNothingToCopy]);
+}
+
+#[test]
+fn only_a_full_copy_makes_an_edited_text_safe_to_close() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    let edit = desk.edit();
+    type_(edit, "x");
+    assert_eq!(desk.dirty(), (1, 1));
+    select(edit, 0, 2);
+    key(edit, VK_C, CTRL);
+    desk.poll();
+    assert_eq!(desk.dirty(), (1, 1));
+    // Selecting everything first is a full copy too.
+    key(edit, VK_A, CTRL);
+    assert_eq!(selection(edit), (0, 3));
+    key(edit, VK_C, CTRL);
+    desk.poll();
+    assert_eq!(desk.taken(), ["xA", "xAB"]);
+    assert_eq!(desk.dirty(), (1, 0));
+    // Back at the original text, which is no longer what was copied last.
+    key(edit, VK_Z, CTRL);
+    assert!(text(edit) == "AB");
+    assert_eq!(desk.dirty(), (1, 1));
+    key(edit, VK_Y, CTRL);
+    assert_eq!(desk.dirty(), (1, 0));
+}
+
+#[test]
+fn a_busy_clipboard_is_retried_with_the_text_of_the_request() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    let edit = desk.edit();
+    desk.board.borrow_mut().next = vec![Attempt::Busy(()), Attempt::Busy(())];
+    desk.press_copy();
+    assert!(desk.poll());
+    type_(edit, "x");
+    // A second request while the first one waits starts nothing.
+    desk.press_copy();
+    assert!(desk.poll());
+    assert!(!desk.poll());
+    assert!(!desk.poll());
+    assert_eq!(desk.taken(), ["AB"]);
+    assert_eq!(desk.notices(), [Notice::Copied]);
+    assert_eq!(desk.dirty(), (1, 1));
+
+    for (answer, notice) in [
+        (Attempt::Failed, Notice::CopyFailed),
+        (Attempt::Cleared, Notice::CopyFailedCleared),
+        (Attempt::OutOfMemory, Notice::OutOfMemory),
+    ] {
+        desk.board.borrow_mut().next = vec![answer];
+        desk.press_copy();
+        assert!(!desk.poll());
+        assert_eq!(desk.notices(), [notice]);
+        assert_eq!(desk.dirty(), (1, 1));
+    }
+
+    desk.board.borrow_mut().next = (0..200).map(|_| Attempt::Busy(())).collect();
+    desk.press_copy();
+    let start = desk.now;
+    while desk.poll() {}
+    assert_eq!(desk.notices(), [Notice::CopyFailed]);
+    assert!((1_000..=1_020).contains(&(desk.now - start)));
+    assert!(desk.taken().is_empty() && text(edit) == "xAB");
+}
+
+#[test]
+fn a_cut_deletes_only_after_the_clipboard_has_the_text() {
+    let _guard = native();
+    let mut desk = Desk::new("ABCD");
+    let edit = desk.edit();
+    desk.board.borrow_mut().next = vec![Attempt::Failed];
+    select(edit, 1, 3);
+    key(edit, VK_X, CTRL);
+    send(edit, WM_CHAR, 24, 1);
+    desk.poll();
+    assert!(text(edit) == "ABCD");
+    assert_eq!(desk.notices(), [Notice::CopyFailed]);
+
+    key(edit, VK_DELETE, &[VK_SHIFT]);
+    assert!(text(edit) == "ABCD");
+    desk.poll();
+    assert!(text(edit) == "AD");
+    assert_eq!(desk.taken(), ["BC"]);
+    assert_eq!(desk.dirty(), (1, 1));
+    key(edit, VK_Z, CTRL);
+    assert!(text(edit) == "ABCD");
+    assert_eq!(desk.dirty(), (1, 0));
+
+    // An edit during the retries leaves nothing to delete safely.
+    desk.board.borrow_mut().next = vec![Attempt::Busy(())];
+    select(edit, 1, 3);
+    send(edit, WM_CUT, 0, 0);
+    desk.poll();
+    select(edit, 0, 0);
+    type_(edit, "x");
+    desk.poll();
+    assert!(text(edit) == "xABCD");
+    assert_eq!(desk.taken(), ["BC"]);
+
+    // Cutting everything is an edit, not a copy of the current text.
+    select(edit, 0, -1);
+    send(edit, WM_CUT, 0, 0);
+    desk.poll();
+    assert!(text(edit).is_empty());
+    assert_eq!(desk.dirty(), (1, 1));
+}
+
+#[test]
+fn undo_goes_back_over_many_edits() {
+    let _guard = native();
+    let mut desk = Desk::new("一\r\n二");
+    let edit = desk.edit();
+    type_(edit, "ab");
+    send(edit, WM_CHAR, 13, 1);
+    // Replacing a selection is one step, however many messages it takes.
+    select(edit, 0, 2);
+    type_(edit, "三");
+    assert!(text(edit) == "三\r\n一\r\n二");
+    key(edit, VK_Z, CTRL);
+    assert!(text(edit) == "ab\r\n一\r\n二");
+    send(edit, EM_UNDO, 0, 0);
+    assert!(text(edit) == "ab一\r\n二");
+    send(edit, WM_UNDO, 0, 0);
+    assert!(text(edit) == "一\r\n二");
+    assert_eq!(desk.dirty(), (1, 0));
+    key(edit, VK_Z, CTRL);
+    for _ in 0..2 {
+        key(edit, VK_Y, CTRL);
+    }
+    key(edit, VK_Z, &[VK_CONTROL, VK_SHIFT]);
+    assert!(text(edit) == "三\r\n一\r\n二");
+    // A tool that sets the whole text is an edit like any other.
+    unsafe { SetWindowTextW(edit, windows::core::w!("新")) }.unwrap();
+    key(edit, VK_Z, CTRL);
+    assert!(text(edit) == "三\r\n一\r\n二");
+    let new: Vec<u16> = "四\0".encode_utf16().collect();
+    send(edit, EM_REPLACESEL, 1, new.as_ptr() as isize);
+    assert_eq!(desk.dirty(), (1, 1));
+    desk.poll();
+    assert!(desk.notices().is_empty());
+}
+
+#[test]
+fn control_characters_and_altgr_do_not_disturb_the_text() {
+    let _guard = native();
+    let mut desk = Desk::new("");
+    let edit = desk.edit();
+    for unit in (1..32).filter(|c| ![8, 13, 22].contains(c)).chain([127]) {
+        send(edit, WM_CHAR, unit, 1);
+    }
+    assert!(text(edit).is_empty());
+    for (vk, letter) in [(VK_A, "ą"), (VK_Z, "ż"), (VK_C, "ć"), (VK_X, "ź")] {
+        key(edit, vk, &[VK_CONTROL, VK_MENU]);
+        type_(edit, letter);
+    }
+    assert!(text(edit) == "ążćź");
+    desk.poll();
+    assert!(desk.taken().is_empty());
+}
+
+#[test]
+fn an_input_method_keeps_its_keys_while_composing() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    let edit = desk.edit();
+    send(edit, WM_IME_STARTCOMPOSITION, 0, 0);
+    for vk in [VK_ESCAPE, VK_TAB, VK_PROCESSKEY] {
+        key(edit, vk, &[]);
+    }
+    desk.poll();
+    assert_eq!(desk.dirty(), (1, 0));
+    // Committed text counts once the composition is over.
+    type_(edit, "字");
+    assert_eq!(desk.dirty(), (1, 0));
+    send(edit, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert_eq!(desk.dirty(), (1, 1));
+
+    // Closing in the middle of one does not lose what was typed before.
+    let mut desk = Desk::new("AB");
+    let edit = desk.edit();
+    send(edit, WM_IME_STARTCOMPOSITION, 0, 0);
+    type_(edit, "字");
+    send(desk.frame(0), WM_CLOSE, 0, 0);
+    desk.poll();
+    assert_eq!(desk.dirty(), (1, 1));
+}
+
+#[test]
+fn tab_moves_between_text_and_button() {
+    let _guard = native();
+    let desk = Desk::new("AB");
+    let (edit, button) = (desk.edit(), desk.button());
+    let focus = || unsafe { GetFocus() };
+    unsafe { SetFocus(Some(desk.frame(0))) }.unwrap();
+    assert_eq!(focus(), edit);
+    key(edit, VK_TAB, &[]);
+    send(edit, WM_CHAR, 9, 1);
+    assert_eq!(focus(), button);
+    key(button, VK_TAB, &[VK_SHIFT]);
+    assert_eq!(focus(), edit);
+    assert!(text(edit) == "AB");
+}
+
+#[test]
+fn closing_asks_only_when_an_edit_would_be_lost() {
+    let _guard = native();
+    // Escape, from either control, and the close button.
+    for how in 0..3 {
+        let mut desk = Desk::new("AB");
+        let (frame, edit, button) = (desk.frame(0), desk.edit(), desk.button());
+        match how {
+            0 => key(edit, VK_ESCAPE, &[]),
+            1 => key(button, VK_ESCAPE, &[]),
+            _ => _ = send(frame, WM_CLOSE, 0, 0),
+        }
+        assert!(unsafe { IsWindow(Some(frame)) }.as_bool());
+        desk.poll();
+        assert_eq!(desk.dirty(), (0, 0));
+        assert!(!unsafe { IsWindow(Some(frame)) }.as_bool());
+    }
+
+    let mut desk = Desk::new("AB");
+    desk.add("CD");
+    let (frame, edit) = (desk.frame(0), desk.edit());
+    type_(edit, "x");
+    let enabled = |h| unsafe { IsWindowEnabled(h) }.as_bool();
+    let prompt = |desk: &Desk| desk.results.windows[0].prompt();
+    for discard in [false, true] {
+        send(frame, WM_CLOSE, 0, 0);
+        desk.poll();
+        let shown = prompt(&desk).unwrap();
+        // Only this window is locked. Asking again opens no second prompt.
+        assert!(!enabled(frame) && enabled(desk.frame(1)));
+        send(frame, WM_CLOSE, 0, 0);
+        desk.poll();
+        assert_eq!(prompt(&desk), Some(shown));
+        if discard {
+            send(shown, WM_COMMAND, DISCARD, 0);
+            desk.poll();
+        } else {
+            // Enter means the default, and that is to keep the text.
+            let msg = MSG {
+                hwnd: unsafe { GetFocus() },
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_RETURN.0 as usize),
+                ..Default::default()
+            };
+            assert!(desk.results.prompt_message(&msg));
+            desk.poll();
+            assert!(prompt(&desk).is_none() && enabled(frame));
+            assert!(text(edit) == "xAB");
+            assert_eq!(desk.dirty(), (2, 1));
+        }
+    }
+    assert!(!unsafe { IsWindow(Some(frame)) }.as_bool());
+    assert_eq!(desk.dirty(), (1, 0));
+    assert!(desk.taken().is_empty());
+}
+
+#[test]
+fn escape_and_the_close_box_of_the_prompt_cancel() {
+    let _guard = native();
+    let desk = Desk::new("AB");
+    for (m, w) in [(WM_COMMAND, 2), (WM_CLOSE, 0)] {
+        let confirm = Confirm::open(desk.frame(0), false).unwrap();
+        assert_eq!(confirm.choice(), None);
+        send(confirm.hwnd(), m, w, 0);
+        assert_eq!(confirm.choice(), Some(ft_shot_core::watch::Choice::Cancel));
+    }
+}
+
+#[test]
+fn closing_a_window_ends_its_retries() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    desk.board.borrow_mut().next = (0..9).map(|_| Attempt::Busy(())).collect();
+    desk.press_copy();
+    assert!(desk.poll());
+    send(desk.frame(0), WM_CLOSE, 0, 0);
+    assert!(!desk.poll());
+    desk.board.borrow_mut().next.clear();
+    desk.poll();
+    assert!(desk.taken().is_empty() && desk.notices().is_empty());
+}
+
+#[test]
+fn windows_keep_separate_texts() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    desk.add("CD");
+    type_(desk.child(1, windows::core::w!("EDIT")), "x");
+    assert_eq!(desk.dirty(), (2, 1));
+    assert!(text(desk.edit()) == "AB");
+    send(desk.frame(0), WM_CLOSE, 0, 0);
+    desk.poll();
+    assert_eq!(desk.dirty(), (1, 1));
+    assert!(text(desk.edit()) == "xCD");
+}
+
+#[test]
+fn placement_is_centred_and_never_larger_than_the_work_area() {
+    let work = DesktopRect {
+        left: -1920,
+        top: 40,
+        right: 0,
+        bottom: 1080,
+    };
+    for (dpi, width, height) in [(96, 560, 400), (144, 840, 600), (192, 1120, 800)] {
+        let r = place(work, dpi);
+        assert_eq!((r.width(), r.height()), (width, height));
+        assert_eq!((r.left - work.left, r.top - work.top), {
+            ((1920 - width) / 2, (1040 - height) / 2)
+        });
+    }
+    let small = DesktopRect {
+        left: 5,
+        top: 5,
+        right: 300,
+        bottom: 200,
+    };
+    assert_eq!(place(small, 192), small);
+}
+
+#[test]
+fn a_centre_outside_every_screen_means_the_primary_one() {
+    let far = Point {
+        x: -1_000_000,
+        y: -1_000_000,
+    };
+    let (work, dpi) = screen(far).unwrap();
+    // The primary screen starts at the origin of the desktop.
+    let primary = screen(Point { x: 0, y: 0 }).unwrap();
+    assert!((work, dpi) == primary && dpi != 0);
+}
+
+#[test]
+fn the_window_shrinks_no_further_than_its_controls_need() {
+    let _guard = native();
+    let desk = Desk::new("AB");
+    let (frame, edit, button) = (desk.frame(0), desk.edit(), desk.button());
+    let rect = |h| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r) }.unwrap();
+        r
+    };
+    let mut limits = MINMAXINFO::default();
+    let l = std::ptr::from_mut(&mut limits) as isize;
+    send(frame, WM_GETMINMAXINFO, 0, l);
+    let (width, height) = (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y);
+    assert!(width >= 320 && height >= 200);
+    for (w, h) in [(width, height), (width * 3, height * 2)] {
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        unsafe { SetWindowPos(frame, None, 0, 0, w, h, flags) }.unwrap();
+        let (outer, text, copy) = (rect(frame), rect(edit), rect(button));
+        assert!(text.bottom > text.top && text.bottom <= copy.top);
+        assert!(copy.bottom <= outer.bottom && copy.right <= outer.right);
+        assert!(copy.left > outer.left && text.right <= outer.right);
+    }
+}
+
+#[test]
+fn only_the_starting_window_gives_up_the_focus() {
+    let window = |n: usize| HWND(n as *mut _);
+    assert!(takes(window(1), window(1)));
+    assert!(!takes(window(2), window(1)));
+    assert!(takes(HWND::default(), window(1)));
+}
+
+#[test]
+fn the_old_clipboard_goes_only_after_the_text_is_ready() {
+    struct Fake(&'static str, Vec<&'static str>);
+    impl Fake {
+        fn step(&mut self, name: &'static str) -> bool {
+            self.1.push(name);
+            self.0 != name
+        }
+    }
+    impl Clipboard for Fake {
+        type Block = ();
+        fn prepare(&mut self, _: &str) -> Option<()> {
+            unreachable!()
+        }
+        fn open(&mut self) -> bool {
+            self.step("open")
+        }
+        fn empty(&mut self) -> bool {
+            self.step("empty")
+        }
+        fn set(&mut self, _: ()) -> bool {
+            self.step("set")
+        }
+        fn close(&mut self) {
+            self.step("close");
+        }
+    }
+    let run = |refuse, block| {
+        let mut fake = Fake(refuse, Vec::new());
+        (write(&mut fake, block), fake.1)
+    };
+    assert!(matches!(run("", None), (Attempt::OutOfMemory, s) if s.is_empty()));
+    assert!(matches!(run("open", Some(())), (Attempt::Busy(()), s) if s == ["open"]));
+    let (outcome, steps) = run("empty", Some(()));
+    assert!(matches!(outcome, Attempt::Failed) && steps == ["open", "empty", "close"]);
+    let all = ["open", "empty", "set", "close"];
+    assert!(matches!(run("set", Some(())), (Attempt::Cleared, s) if s == all));
+    assert!(matches!(run("", Some(())), (Attempt::Committed, s) if s == all));
+}

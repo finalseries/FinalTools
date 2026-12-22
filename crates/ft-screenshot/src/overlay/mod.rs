@@ -7,7 +7,7 @@ mod frame;
 mod interaction;
 mod loupe;
 mod output;
-mod pick;
+pub(crate) mod pick;
 mod toolbar;
 use ft_screenshot::output::capture::Capture;
 use ft_shot_core::{settings::Settings, wire::SaveOptions};
