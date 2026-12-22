@@ -232,9 +232,10 @@ fn probe(rects: &[DesktopRect]) -> Option<()> {
 /// them: two plain ones, a framed one, one that clicks pass through, one with
 /// zero opacity, then `count` more.
 fn detection_windows(class: &WNDCLASSW, count: usize) -> Option<Vec<Pattern>> {
+    let count = count.checked_add(5)?;
     let mut windows = Vec::new();
-    windows.try_reserve_exact(5 + count).ok()?;
-    for i in 0..5 + count {
+    windows.try_reserve_exact(count).ok()?;
+    for i in 0..count {
         let (extra, style) = match i {
             2 => (WINDOW_EX_STYLE(0), WS_OVERLAPPEDWINDOW),
             3 => (WS_EX_LAYERED | WS_EX_TRANSPARENT, WS_POPUP),
@@ -260,7 +261,9 @@ fn detection_windows(class: &WNDCLASSW, count: usize) -> Option<Vec<Pattern>> {
             .ok()?;
             windows.push(Pattern(hwnd));
             if extra.contains(WS_EX_LAYERED) {
-                SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).ok()?;
+                // Opaque when clicks pass through, so each has one reason only.
+                let alpha = if i == 3 { 255 } else { 0 };
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).ok()?;
             }
         }
     }

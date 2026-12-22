@@ -143,15 +143,20 @@ impl Stage {
     /// because it could be one of the user's windows.
     fn hover(&self, h: HWND, at: [i32; 2], expected: Option<Area>) -> f64 {
         for _ in 0..10 {
+            // Only a position that arrives now shows that the mark is new.
+            if cursor(h) == at {
+                self.at(h, WM_MOUSEMOVE, 0, [at[0] + 1, at[1]]);
+                until("another position", || cursor(h) != at);
+            }
             let start = Instant::now();
             self.at(h, WM_MOUSEMOVE, 0, at);
             while ms(start) < 200. {
-                if marked(h) == expected {
+                if cursor(h) == at && marked(h) == expected {
                     return ms(start);
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            let seen = [38, 39].map(|i| read(h, i) as i32);
+            let seen = cursor(h);
             assert_ne!(seen, at, "a wrong mark for this position");
             let mut real = POINT::default();
             unsafe { GetCursorPos(&mut real) }.unwrap();
@@ -183,8 +188,32 @@ fn marked(h: HWND) -> Option<Area> {
     (read(h, 33) == 1).then(|| rect(h, 34))
 }
 
+/// Where the last mouse message was that the helper has handled.
+fn cursor(h: HWND) -> [i32; 2] {
+    [38, 39].map(|i| read(h, i) as i32)
+}
+
 fn selection(h: HWND) -> Option<Area> {
     (read(h, 0) == 1).then(|| rect(h, 1))
+}
+
+/// The shared check prints both rectangles when they differ, and a wrong one
+/// could be a window of the user. So this compares them first.
+fn picked(stage: &Stage, host: &Host, action: isize, expected: Area) {
+    let window = || {
+        find_window(host, w!("FinalTools.Screenshot.Result"))
+            .filter(|&h| unsafe { IsWindowVisible(h) }.as_bool())
+    };
+    until("a result", || window().is_some());
+    let h = window().unwrap();
+    let mut r = RECT::default();
+    unsafe { GetClientRect(h, &mut r) }.unwrap();
+    let [x, y] = origin(h);
+    assert!(
+        [x, y, x + r.right, y + r.bottom] == expected,
+        "the result has another place or size"
+    );
+    result(host, &stage.pattern, action, expected, 0);
 }
 
 fn candidates(stage: &Stage, host: &mut Host) {
@@ -270,12 +299,12 @@ fn clicks(stage: &Stage, host: &mut Host) {
     let h = stage.capture(host, Toolbar, true, false);
     stage.hover(h, at, Some(a));
     double(h, at);
-    result(host, &stage.pattern, 1, a, 0);
+    picked(stage, host, 1, a);
     for (action, id) in [(Copy, 1), (Save, 2), (Pin, 3)] {
         let h = stage.capture(host, action, true, false);
         stage.hover(h, at, Some(a));
         stage.click(h, at);
-        result(host, &stage.pattern, id, a, 0);
+        picked(stage, host, id, a);
     }
 
     // On the desktop the toolbar comes up inside the selection.
@@ -288,7 +317,7 @@ fn clicks(stage: &Stage, host: &mut Host) {
     stage.cancel(host, h);
     let h = stage.capture(host, Toolbar, true, false);
     double(h, [bar[2] - 5, bar[1].midpoint(bar[3])]);
-    result(host, &stage.pattern, 1, stage.screen, 0);
+    picked(stage, host, 1, stage.screen);
 
     // Exactly three logical pixels are still a click, one more is a drag.
     let limit = 3 * stage.dpi / 96;

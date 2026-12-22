@@ -38,13 +38,17 @@ fn open(host: &mut Host, settings: Settings) -> HWND {
 }
 
 fn own_window(host: &Host, class: windows::core::PCWSTR) -> HWND {
+    find_window(host, class).expect("expected helper window")
+}
+
+fn find_window(host: &Host, class: windows::core::PCWSTR) -> Option<HWND> {
     let mut after = None;
     loop {
-        let h = unsafe { FindWindowExW(None, after, class, None) }.expect("expected helper window");
+        let h = unsafe { FindWindowExW(None, after, class, None) }.ok()?;
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
         if pid == host.child.id() {
-            return h;
+            return Some(h);
         }
         after = Some(h);
     }
