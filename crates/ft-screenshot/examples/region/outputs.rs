@@ -5,8 +5,10 @@ use ft_shot_core::{
 };
 use windows::core::w;
 
+mod detect;
 mod real_pins;
 mod saves;
+pub(crate) use detect::verify as windows;
 
 fn capture(host: &mut Host, selection: Selection, hide_pins: bool) -> HWND {
     capture_with(host, selection, hide_pins, true)
@@ -17,9 +19,14 @@ fn capture_with(host: &mut Host, selection: Selection, hide_pins: bool, topmost:
         pictures: r"C:\Pictures",
         installed: &|_| false,
     });
+    settings.detect_windows = false;
     settings.selection = selection;
     settings.hide_pins = hide_pins;
     settings.topmost = topmost;
+    open(host, settings)
+}
+
+fn open(host: &mut Host, settings: Settings) -> HWND {
     let trigger = unsafe { GetForegroundWindow() };
     let _ = unsafe { AllowSetForegroundWindow(host.child.id()) };
     host.send(ToHelper::Run {
@@ -31,13 +38,17 @@ fn capture_with(host: &mut Host, selection: Selection, hide_pins: bool, topmost:
 }
 
 fn own_window(host: &Host, class: windows::core::PCWSTR) -> HWND {
+    find_window(host, class).expect("expected helper window")
+}
+
+fn find_window(host: &Host, class: windows::core::PCWSTR) -> Option<HWND> {
     let mut after = None;
     loop {
-        let h = unsafe { FindWindowExW(None, after, class, None) }.expect("expected helper window");
+        let h = unsafe { FindWindowExW(None, after, class, None) }.ok()?;
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
         if pid == host.child.id() {
-            return h;
+            return Some(h);
         }
         after = Some(h);
     }

@@ -30,6 +30,7 @@ fn start(
         pictures: folder.to_str().unwrap(),
         installed: &|_| false,
     });
+    settings.detect_windows = false;
     settings.selection = selection;
     settings.format = format;
     settings.quality = 93;

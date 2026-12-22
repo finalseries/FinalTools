@@ -2,7 +2,7 @@
 mod outputs;
 use super::{ms, Action, Child, Command, Duration, FromHelper, Host, Instant, Stdio};
 use ft_shot_core::{notice::Notice, wire::State};
-pub(super) use outputs::verify;
+pub(super) use outputs::{verify, windows};
 use std::{
     io::{BufRead, BufReader},
     sync::mpsc,
@@ -31,11 +31,16 @@ impl Drop for Fixture {
 }
 
 fn fixture() -> Fixture {
+    launch(&["--fixture"]).0
+}
+
+/// The pattern program prints the windows that it made in one line.
+fn launch(args: &[&str]) -> (Fixture, Vec<HWND>) {
     let exe = std::env::current_exe()
         .unwrap()
         .with_file_name("shot-pattern.exe");
     let mut child = Command::new(exe)
-        .arg("--fixture")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -51,9 +56,15 @@ fn fixture() -> Fixture {
         .unwrap()
         .expect("pattern unavailable")
         .unwrap();
-    guard.1 = HWND(line.parse::<usize>().unwrap() as *mut _);
-    check_owner(guard.1, guard.0.id());
-    guard
+    let windows: Vec<_> = line
+        .split(' ')
+        .map(|n| HWND(n.parse::<usize>().unwrap() as *mut _))
+        .collect();
+    for &h in &windows {
+        check_owner(h, guard.0.id());
+    }
+    guard.1 = windows[0];
+    (guard, windows)
 }
 
 fn check_owner(h: HWND, pid: u32) {
