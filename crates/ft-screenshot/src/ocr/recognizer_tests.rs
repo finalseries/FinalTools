@@ -155,6 +155,26 @@ fn the_time_of_finishing_counts_and_not_the_time_of_polling() {
 }
 
 #[test]
+fn no_timeout_slips_in_while_a_result_is_being_stored() {
+    let (tx, reading) = mpsc::channel();
+    let engine = Arc::new(Fake::default());
+    let clock = move || {
+        tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        TIMEOUT
+    };
+    let mut recognizer = Recognizer::new(engine, clock, || ());
+    let ready = recognizer.prepare(None, &mut |_| ()).unwrap();
+    recognizer
+        .start(Source::Capture, ready, small(), 0)
+        .unwrap();
+    reading.recv_timeout(PATIENCE).unwrap();
+    // The engine finished in time, but its result is not stored yet.
+    let (_, result) = recognizer.poll(TIMEOUT + 1).unwrap();
+    assert!(result.is_ok());
+}
+
+#[test]
 fn a_picture_over_the_limit_never_reaches_the_engine() {
     let mut rig = Rig::new(Fake {
         max: 8,

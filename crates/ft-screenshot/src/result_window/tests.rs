@@ -8,12 +8,16 @@ use super::{
 use crate::{overlay::pick::clipboard::Clipboard, pin_window::NATIVE_TEST};
 use ft_screenshot::output::copy::Attempt;
 use ft_shot_core::region::DesktopRect;
-use std::{cell::RefCell, rc::Rc, sync::MutexGuard};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::MutexGuard,
+};
 use windows::Win32::{
     Foundation::{LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
     UI::{
-        Controls::{EM_GETLIMITTEXT, EM_GETSEL, EM_REPLACESEL, EM_SETSEL, EM_UNDO},
+        Controls::{EM_GETHANDLE, EM_GETLIMITTEXT, EM_GETSEL, EM_REPLACESEL, EM_SETSEL, EM_UNDO},
         Input::KeyboardAndMouse::*,
     },
 };
@@ -373,29 +377,76 @@ fn a_copy_or_cut_takes_what_was_there_at_the_request() {
     assert_eq!(desk.notices(), vec![Notice::Copied; 3]);
 }
 
-/// What the control does when it has no memory for the new text.
+/// Runs `f` while the control refuses one message: new text for lack of memory,
+/// or a look at the text it has.
 /// https://learn.microsoft.com/en-us/windows/win32/controls/en-errspace
-#[test]
-fn a_refused_undo_does_not_make_an_edit_look_saved() {
-    thread_local!(static NEXT: std::cell::Cell<WNDPROC> = const { std::cell::Cell::new(None) });
+fn without_memory(edit: HWND, refused: u32, f: impl FnOnce()) {
+    thread_local!(static NEXT: Cell<(u32, WNDPROC)> = const { Cell::new((0, None)) });
     unsafe extern "system" fn refuse(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        let (refused, next) = NEXT.get();
+        if m != refused {
+            return CallWindowProcW(next, h, m, w, l);
+        }
         if m == EM_REPLACESEL {
             let w = (EN_ERRSPACE as usize) << 16;
             send(GetParent(h).unwrap(), WM_COMMAND, w, h.0 as isize);
-            return LRESULT(0);
         }
-        CallWindowProcW(NEXT.get(), h, m, w, l)
+        LRESULT(0)
     }
+    unsafe {
+        let old = SetWindowLongPtrW(edit, GWLP_WNDPROC, refuse as *const () as isize);
+        NEXT.set((refused, std::mem::transmute::<isize, WNDPROC>(old)));
+        f();
+        SetWindowLongPtrW(edit, GWLP_WNDPROC, old);
+    }
+}
+
+#[test]
+fn a_cut_spares_text_that_could_not_be_read_since() {
+    let _guard = native();
+    let mut desk = Desk::new("ABCD");
+    let edit = desk.edit();
+    desk.board.borrow_mut().next = vec![Attempt::Busy(())];
+    select(edit, 1, 3);
+    send(edit, WM_CUT, 0, 0);
+    assert!(desk.poll());
+    without_memory(edit, EM_GETHANDLE, || {
+        select(edit, 0, 0);
+        type_(edit, "x");
+        desk.poll();
+    });
+    assert_eq!(desk.taken(), ["BC"]);
+    assert!(text(edit) == "xABCD");
+    assert_eq!(desk.dirty(), (1, 1));
+}
+
+#[test]
+fn the_clipboard_ends_up_with_the_last_request_of_all_windows() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    desk.add("CD");
+    let (first, second) = (desk.edit(), desk.child(1, windows::core::w!("EDIT")));
+    // The second window asks first, and the clipboard is busy for a while.
+    desk.board.borrow_mut().next = vec![Attempt::Busy(()), Attempt::Busy(())];
+    for edit in [second, first] {
+        select(edit, 0, 1);
+        send(edit, WM_CUT, 0, 0);
+        assert!(desk.poll());
+        assert!(desk.taken().is_empty());
+    }
+    assert!(!desk.poll());
+    assert_eq!(desk.taken(), ["C", "A"]);
+    assert!(text(first) == "B" && text(second) == "D");
+    assert_eq!(desk.notices(), [Notice::Copied, Notice::Copied]);
+}
+
+#[test]
+fn a_refused_undo_does_not_make_an_edit_look_saved() {
     let _guard = native();
     let mut desk = Desk::new("AB");
     let edit = desk.edit();
     type_(edit, "x");
-    unsafe {
-        let old = SetWindowLongPtrW(edit, GWLP_WNDPROC, refuse as *const () as isize);
-        NEXT.set(std::mem::transmute::<isize, WNDPROC>(old));
-        key(edit, VK_Z, CTRL);
-        SetWindowLongPtrW(edit, GWLP_WNDPROC, old);
-    }
+    without_memory(edit, EM_REPLACESEL, || key(edit, VK_Z, CTRL));
     assert!(text(edit) == "xAB");
     assert_eq!(desk.dirty(), (1, 1));
     send(desk.frame(0), WM_CLOSE, 0, 0);

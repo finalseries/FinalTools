@@ -314,8 +314,9 @@ impl ResultWindow {
         self.state.dirty.get()
     }
 
-    pub fn copying(&self) -> bool {
-        self.writing.is_some()
+    /// None if nothing waits for the clipboard.
+    pub fn turn(&self) -> Option<u64> {
+        self.writing.as_ref().map(|w| w.turn)
     }
 
     pub fn prompt_message(&self, msg: &MSG) -> bool {
@@ -325,7 +326,7 @@ impl ResultWindow {
     }
 
     /// False once the window should go.
-    pub fn poll(&mut self, now: u64, commit: &mut Commit, notify: &mut dyn FnMut(Notice)) -> bool {
+    pub fn poll(&mut self, notify: &mut dyn FnMut(Notice)) -> bool {
         loop {
             // The borrow ends before the event is handled.
             let event = self.state.events.borrow_mut().pop_front();
@@ -347,28 +348,38 @@ impl ResultWindow {
                 return false;
             }
         }
-        if let Some(writing) = self.writing.take() {
-            match writing.poll(now, commit) {
-                Ok(waiting) => self.writing = Some(waiting),
-                Err((copy, cut, notice)) => {
-                    self.state.copying.set(false);
-                    if notice == Notice::Copied {
-                        if cut {
-                            let range = self.state.document.borrow().cut(&copy);
-                            let composing = self.state.composing.get();
-                            if let Some(range) = range.filter(|_| !composing) {
-                                self.state.replace(range, &[0]);
-                            }
-                        } else {
-                            self.state.document.borrow_mut().copied(copy);
-                            self.state.judge();
-                        }
-                    }
-                    notify(notice);
+        true
+    }
+
+    /// One attempt. True if another one is due.
+    pub fn write(&mut self, now: u64, commit: &mut Commit, notify: &mut dyn FnMut(Notice)) -> bool {
+        let Some(writing) = self.writing.take() else {
+            return false;
+        };
+        let (copy, cut, notice) = match writing.poll(now, commit) {
+            Ok(waiting) => {
+                self.writing = Some(waiting);
+                return true;
+            }
+            Err(finished) => finished,
+        };
+        let s = &self.state;
+        s.copying.set(false);
+        if notice == Notice::Copied {
+            if cut {
+                // The range fits only the text that the document knows.
+                s.sync();
+                let range = s.document.borrow().cut(&copy);
+                if let Some(range) = range.filter(|_| !s.composing.get() && !s.touched.get()) {
+                    s.replace(range, &[0]);
                 }
+            } else {
+                s.document.borrow_mut().copied(copy);
+                s.judge();
             }
         }
-        true
+        notify(notice);
+        false
     }
 
     /// True if nothing would be lost.
@@ -431,7 +442,8 @@ impl State {
     }
 
     fn judge(&self) {
-        self.dirty.set(self.document.borrow().dirty());
+        let dirty = self.touched.get() || self.document.borrow().dirty();
+        self.dirty.set(dirty);
     }
 
     fn send(&self, m: u32, w: usize, l: isize) -> isize {

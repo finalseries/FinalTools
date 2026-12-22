@@ -87,9 +87,20 @@ impl Results {
 
     /// Call after every dispatch. True while a copy waits for the clipboard.
     pub fn poll(&mut self, now: u64, notify: &mut dyn FnMut(Notice)) -> bool {
-        let commit = &mut self.commit;
-        self.windows.retain_mut(|w| w.poll(now, commit, notify));
-        self.windows.iter().any(ResultWindow::copying)
+        self.windows.retain_mut(|w| w.poll(notify));
+        // In the order of the requests, so that the clipboard ends up with
+        // the last one. The others wait while an earlier one is retried.
+        while let Some((_, window)) = self
+            .windows
+            .iter_mut()
+            .filter_map(|w| Some((w.turn()?, w)))
+            .min_by_key(|(turn, _)| *turn)
+        {
+            if window.write(now, &mut self.commit, notify) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn merge_state(&self, mut state: State) -> State {

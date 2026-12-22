@@ -59,8 +59,9 @@ pub(crate) fn put<C: Clipboard>(clipboard: &mut C, block: C::Block) -> Attempt<(
 /// The units and a terminating zero, or None without memory. No buffer in
 /// between: a failed Vec allocation would end the process.
 pub(crate) fn block(text: impl Iterator<Item = u16> + Clone) -> Option<Owned<HGLOBAL>> {
-    let units = text.chain([0]);
-    let bytes = units.clone().count() * size_of::<u16>();
+    let mut units = text.chain([0]);
+    let len = units.clone().count();
+    let bytes = len.checked_mul(size_of::<u16>())?;
     // SAFETY: a private block with room for every unit, locked only while
     // it is filled. Owned frees it unless the clipboard takes it over.
     unsafe {
@@ -69,11 +70,11 @@ pub(crate) fn block(text: impl Iterator<Item = u16> + Clone) -> Option<Owned<HGL
         if at.is_null() {
             return None;
         }
-        for (i, unit) in units.enumerate() {
-            at.add(i).write(unit);
-        }
+        // A clone need not repeat what the original yields.
+        let filled = (0..len).all(|i| units.next().map(|unit| at.add(i).write(unit)).is_some())
+            && units.next().is_none();
         let _ = GlobalUnlock(*block);
-        Some(block)
+        filled.then_some(block)
     }
 }
 
@@ -186,6 +187,20 @@ mod tests {
         let (outcome, steps) = run("set");
         assert!(matches!(outcome, Outcome::Cleared));
         assert_eq!(steps, ["prepare", "open", "empty", "set", "close"]);
+    }
+
+    #[test]
+    fn a_text_of_changing_length_never_leaves_its_block() {
+        // Counted as one unit, then two or none at all.
+        for units in [&[Some(1), None, Some(1), Some(2), None][..], &[Some(1)]] {
+            let at = std::cell::Cell::new(0);
+            let text = std::iter::from_fn(|| {
+                let unit = units.get(at.get()).copied().flatten();
+                at.set(at.get() + 1);
+                unit
+            });
+            assert!(block(text).is_none());
+        }
     }
 
     #[test]

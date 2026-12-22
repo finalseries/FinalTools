@@ -6,10 +6,10 @@ use ft_shot_core::{
     ocr::{choose, JobId, Jobs, Source, TIMEOUT},
 };
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
-        Arc,
+        mpsc, Arc, Mutex, MutexGuard,
     },
     thread,
     time::Duration,
@@ -41,6 +41,18 @@ struct Finished {
     result: Result<Vec<u16>, Failure>,
 }
 
+/// The time of finishing is taken and the result stored under one lock.
+/// Otherwise `poll` could declare a timeout between the two.
+#[derive(Clone, Default)]
+struct Outbox(Arc<Mutex<VecDeque<Finished>>>);
+
+impl Outbox {
+    // Held for a moment only, never while an engine runs.
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Finished>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Recognizer {
@@ -50,8 +62,7 @@ pub struct Recognizer {
     jobs: Jobs,
     /// One entry per thread that has not reported back, wanted or not.
     threads: Vec<(JobId, Arc<Stop>)>,
-    tx: Sender<Finished>,
-    rx: Receiver<Finished>,
+    outbox: Outbox,
     looking: Arc<AtomicBool>,
 }
 
@@ -63,15 +74,13 @@ impl Recognizer {
         clock: impl Fn() -> u64 + Send + Sync + 'static,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let (tx, rx) = mpsc::channel();
         Self {
             engine,
             clock: Arc::new(clock),
             wake: Arc::new(wake),
             jobs: Jobs::default(),
             threads: Vec::new(),
-            tx,
-            rx,
+            outbox: Outbox::default(),
             looking: Arc::default(),
         }
     }
@@ -140,14 +149,17 @@ impl Recognizer {
             return Ok(false);
         };
         let stop = Arc::new(Stop::default());
-        let (engine, tx, wake) = (self.engine.clone(), self.tx.clone(), self.wake.clone());
+        let (engine, wake) = (self.engine.clone(), self.wake.clone());
         let (asked, clock) = (stop.clone(), self.clock.clone());
+        let outbox = self.outbox.clone();
         let spawned = thread::Builder::new()
             .name("shot-recognition".into())
             .spawn(move || {
                 let result = engine.recognize(&ready.language, picture, &asked);
+                let mut finished = outbox.lock();
                 let late = clock().saturating_sub(now) > TIMEOUT;
-                let _ = tx.send(Finished { id, late, result });
+                finished.push_back(Finished { id, late, result });
+                drop(finished);
                 wake();
             });
         if spawned.is_err() {
@@ -177,7 +189,9 @@ impl Recognizer {
     /// never empty.
     pub fn poll(&mut self, now: u64) -> Option<(Source, Result<Vec<u16>, Notice>)> {
         // A result that came in time wins, even if this call comes late.
-        while let Ok(Finished { id, late, result }) = self.rx.try_recv() {
+        let outbox = self.outbox.clone();
+        let mut finished = outbox.lock();
+        while let Some(Finished { id, late, result }) = finished.pop_front() {
             self.threads.retain(|(job, _)| *job != id);
             let Some(source) = self.jobs.finish(id) else {
                 continue;
