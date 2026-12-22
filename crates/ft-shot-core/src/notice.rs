@@ -49,6 +49,11 @@ pub enum Notice {
     SaveFailed { reason: SaveError },
     OcrNoText,
     OcrNoLanguage,
+    OcrLanguageInvalid,
+    OcrTooLarge { max: u32 },
+    OcrTimeout,
+    OcrFailed,
+    OcrNothingToCopy,
     OutOfMemory,
     DisplayChanged { discarded_marks: bool },
     CaptureFailed,
@@ -75,6 +80,11 @@ impl Notice {
             },
             Self::OcrNoText => "图中找不到可识别的文字",
             Self::OcrNoLanguage => "没有可用的识别语言，请在 Windows 设置中安装或在设置中心选择已安装的语言",
+            Self::OcrLanguageInvalid => "所选识别语言不可用，已改用系统语言",
+            Self::OcrTooLarge { max } => return format!("图片超过识别上限（最大边长 {max} 像素）"),
+            Self::OcrTimeout => "识别超时，请重试",
+            Self::OcrFailed => "识别失败，请重试",
+            Self::OcrNothingToCopy => "没有可复制的文字",
             Self::OutOfMemory => "内存不足，无法完成截图或创建贴图",
             Self::DisplayChanged { discarded_marks } => {
                 if *discarded_marks {

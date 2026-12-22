@@ -173,3 +173,63 @@ fn a_copy_that_cleared_the_clipboard_has_its_own_notice() {
     let message = FromHelper::Notice(notice);
     assert_eq!(FromHelper::decode(&message.encode().unwrap()), Ok(message));
 }
+
+#[test]
+fn language_messages_round_trip_within_their_limits() {
+    let ask = ToHelper::Languages {};
+    assert_eq!(ToHelper::decode(&ask.encode().unwrap()), Ok(ask));
+    let list = |n: usize, tag: &str, name: &str| {
+        let one = serde_json::json!({ "tag": tag, "name": name });
+        frame(
+            &serde_json::to_vec(&serde_json::json!({ "type": "languages", "list": vec![one; n] }))
+                .unwrap(),
+        )
+    };
+    for bytes in [
+        list(0, "ja", "日语"),
+        list(64, "ja", "日语"),
+        list(1, &"a".repeat(128), &"b".repeat(512)),
+        FromHelper::Languages { list: None }.encode().unwrap(),
+    ] {
+        let decoded = FromHelper::decode(&bytes).unwrap();
+        assert_eq!(FromHelper::decode(&decoded.encode().unwrap()), Ok(decoded));
+    }
+    for bytes in [
+        list(65, "ja", "日语"),
+        list(1, "", "日语"),
+        list(1, "ja", ""),
+        list(1, &"a".repeat(129), "日语"),
+        list(1, "ja", &"b".repeat(513)),
+        list(1, "ja", "a\nb"),
+        frame(br#"{"type":"languages","list":[{"tag":"ja","name":"a","text":"secret"}]}"#),
+    ] {
+        assert_eq!(FromHelper::decode(&bytes), Err(Error::InvalidMessage));
+    }
+}
+
+#[test]
+fn recognition_notices_carry_no_text_and_only_the_limit() {
+    for (notice, json) in [
+        (
+            Notice::OcrLanguageInvalid,
+            r#"{"code":"ocr_language_invalid"}"#,
+        ),
+        (
+            Notice::OcrTooLarge { max: 10_000 },
+            r#"{"code":"ocr_too_large","args":{"max":10000}}"#,
+        ),
+        (Notice::OcrTimeout, r#"{"code":"ocr_timeout"}"#),
+        (Notice::OcrFailed, r#"{"code":"ocr_failed"}"#),
+        (
+            Notice::OcrNothingToCopy,
+            r#"{"code":"ocr_nothing_to_copy"}"#,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&notice).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Notice>(json).unwrap(), notice);
+    }
+    assert_eq!(
+        Notice::OcrTooLarge { max: 10_000 }.text(),
+        "图片超过识别上限（最大边长 10000 像素）"
+    );
+}

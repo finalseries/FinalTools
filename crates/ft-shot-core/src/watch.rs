@@ -3,6 +3,7 @@
 use crate::{
     annotate::AnnotatePrefs,
     notice::{HostNotice, Notice},
+    ocr::Languages,
     wire::{Error, FromHelper, QuitReason, SaveFolder, State, ToHelper, VERSION},
 };
 
@@ -13,6 +14,7 @@ pub const QUIT_GRACE: u64 = 1_000;
 pub const EXIT_WAIT: u64 = 1_500;
 pub const EARLY_CRASH: u64 = 10_000;
 pub const IDLE: u64 = 30_000;
+pub const LANGUAGES_TIMEOUT: u64 = 5_000;
 
 /// Helper-side timer. Call on every state change and tick. An expiry means send
 /// idle_exit and exit. Repeated idle reports must not postpone it.
@@ -80,6 +82,11 @@ pub enum Event {
     /// Responsiveness of other helper windows, e.g. a pin.
     OtherHung(bool),
     Invoke,
+    /// The settings page wants the installed languages. Always answered by
+    /// Effect::Languages. Requests made before the answer share it.
+    QueryLanguages,
+    /// The process asked for by StartHelper or StartForQuery could not be created.
+    LaunchFailed,
     EndPlugin,
     Request(EventSource),
     Answer(Choice),
@@ -101,9 +108,14 @@ pub enum Effect {
     Notify(HostNotice),
     /// Launch on demand and retain the triggering action until Ready.
     StartHelper,
-    /// Retain this invocation for StartHelper after Exited. Discard it if
-    /// the plugin is disabled or the host exits before the restart.
+    /// Launch without an action. One retained for an earlier process is void.
+    StartForQuery,
+    /// Retain this invocation for StartHelper after Exited, or for Ready if
+    /// the helper is starting for a query. Discard it if the plugin is
+    /// disabled or the host exits before the restart.
     DeferAction,
+    /// None if the languages could not be read.
+    Languages(Option<Languages>),
     Ready,
     Allow,
     Confirm {
@@ -143,6 +155,12 @@ impl Stop {
 struct Live {
     started: u64,
     ready: bool,
+    /// Started for a query, so no action waits for Ready yet.
+    spare: bool,
+    /// A list was requested and has not come back. Nothing else is requested
+    /// until then, so a stuck system call holds one helper thread at most and
+    /// a late reply is never taken for the answer to a newer query.
+    owes_list: bool,
     last_ping: u64,
     unanswered_since: Option<u64>,
     poll: u64,
@@ -155,6 +173,23 @@ impl Live {
         self.unanswered_since
             .is_some_and(|sent| now.saturating_sub(sent) >= HEARTBEAT_TIMEOUT)
     }
+
+    fn request_list(&mut self, query: &mut Query, out: &mut Vec<Effect>) {
+        if self.ready && !self.owes_list {
+            self.owes_list = true;
+            query.sent = true;
+            out.push(Effect::Send(ToHelper::Languages {}));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Query {
+    since: u64,
+    /// The outstanding request was made for this query, not for an older one.
+    sent: bool,
+    /// Asked while the previous process was going away. The next one answers.
+    next: bool,
 }
 
 #[derive(Debug)]
@@ -187,6 +222,9 @@ pub struct Monitor {
     crashes: u8,
     confirmation: Option<EventSource>,
     deferred_action: bool,
+    query: Option<Query>,
+    /// The process about to start has no action to run.
+    spare: bool,
 }
 
 impl Monitor {
@@ -203,6 +241,8 @@ impl Monitor {
             crashes: 0,
             confirmation: None,
             deferred_action: false,
+            query: None,
+            spare: false,
         }
     }
 
@@ -240,6 +280,8 @@ impl Monitor {
                 self.process = Process::Live(Live {
                     started: now,
                     ready: false,
+                    spare: std::mem::take(&mut self.spare),
+                    owes_list: false,
                     last_ping: now,
                     unanswered_since: None,
                     poll: now,
@@ -248,7 +290,7 @@ impl Monitor {
                 });
                 out.push(Effect::Send(ToHelper::Hello { version: VERSION }));
             }
-            Event::Invoke => match (&self.status, &self.process) {
+            Event::Invoke => match (&self.status, &mut self.process) {
                 (Status::Paused, _) => out.push(Effect::Notify(HostNotice::Paused)),
                 (Status::Enabled, Process::Absent) => out.push(Effect::StartHelper),
                 (Status::Enabled, Process::Quitting { .. } | Process::Killing { .. })
@@ -260,8 +302,17 @@ impl Monitor {
                 (Status::Enabled, Process::Live(live)) if live.ready && !live.state.overlay => {
                     out.push(Effect::Allow)
                 }
+                (Status::Enabled, Process::Live(live)) if !live.ready && live.spare => {
+                    live.spare = false;
+                    out.push(Effect::DeferAction);
+                }
                 _ => {}
             },
+            Event::QueryLanguages => self.query(now, &mut out),
+            Event::LaunchFailed => {
+                self.spare = false;
+                self.answer(None, &mut out);
+            }
             Event::Tick => self.tick(now, &mut out),
             Event::Message(msg) => self.message(now, msg, &mut out),
             Event::Exited => self.exited(now, &mut out),
@@ -320,6 +371,36 @@ impl Monitor {
         out
     }
 
+    fn query(&mut self, now: u64, out: &mut Vec<Effect>) {
+        if self.status != Status::Enabled {
+            out.push(Effect::Languages(None));
+            return;
+        }
+        if self.query.is_some() {
+            return;
+        }
+        let mut query = Query {
+            since: now,
+            sent: false,
+            next: false,
+        };
+        match &mut self.process {
+            Process::Absent => {
+                self.spare = true;
+                out.push(Effect::StartForQuery);
+            }
+            Process::Live(live) => live.request_list(&mut query, out),
+            Process::Quitting { .. } | Process::Killing { .. } => query.next = true,
+        }
+        self.query = Some(query);
+    }
+
+    fn answer(&mut self, list: Option<Languages>, out: &mut Vec<Effect>) {
+        if self.query.take().is_some() {
+            out.push(Effect::Languages(list));
+        }
+    }
+
     fn message(&mut self, now: u64, msg: Result<FromHelper, Error>, out: &mut Vec<Effect>) {
         let Process::Live(live) = &mut self.process else {
             return;
@@ -333,6 +414,17 @@ impl Monitor {
                     out.push(Effect::Send(ToHelper::AnnotatePrefs(prefs)));
                 }
                 out.push(Effect::Ready);
+                if let Some(query) = &mut self.query {
+                    live.request_list(query, out);
+                }
+            }
+            Ok(FromHelper::Languages { list }) if live.ready => {
+                live.owes_list = false;
+                match &mut self.query {
+                    // Read before this query was made. Ask again.
+                    Some(query) if !query.sent => live.request_list(query, out),
+                    _ => self.answer(list, out),
+                }
             }
             Ok(FromHelper::AnnotatePrefs(prefs)) if live.ready => {
                 self.annotate_prefs = Some(prefs);
@@ -381,6 +473,9 @@ impl Monitor {
     }
 
     fn tick(&mut self, now: u64, out: &mut Vec<Effect>) {
+        if (self.query.as_ref()).is_some_and(|q| now.saturating_sub(q.since) >= LANGUAGES_TIMEOUT) {
+            self.answer(None, out);
+        }
         match &mut self.process {
             Process::Live(live) if !live.ready => {
                 if now.saturating_sub(live.started) >= STARTUP_TIMEOUT {
@@ -492,8 +587,22 @@ impl Monitor {
                 out.push(Effect::Notify(HostNotice::Paused));
             }
         }
-        if std::mem::take(&mut self.deferred_action) && self.status == Status::Enabled {
+        let enabled = self.status == Status::Enabled;
+        // An idle exit may cross a request that was already sent.
+        let again = |q: &Query| enabled && (q.next || matches!(stop, Stop::Normal));
+        let again = self.query.as_ref().is_some_and(again);
+        if again {
+            self.query
+                .iter_mut()
+                .for_each(|q| (q.sent, q.next) = (false, false));
+        } else {
+            self.answer(None, out);
+        }
+        if std::mem::take(&mut self.deferred_action) && enabled {
             out.push(Effect::StartHelper);
+        } else if again {
+            self.spare = true;
+            out.push(Effect::StartForQuery);
         }
     }
 }
