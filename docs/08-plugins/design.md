@@ -91,7 +91,7 @@ sandbox's whole surface is this list and the engine's enforcement of it.
 | `read { request, file }` | Read a file the person handed over | |
 | `write { request, name, beside? }` | Write the payload as a file of that name (rules below), next to the dropped file `beside` names, or in the person's Downloads folder | The file |
 | `reveal { file }` | 打开所在文件夹: open the folder of a file this plug-in wrote, by the number `written` gave, with the file selected. Only while handling an `event` (something the person did), at most one per host message; outside an event, a second one, a dropped file's number or any other stops the plug-in. No answer | |
-| `http { request, method, url, headers, wait?, after? }` | `GET`, `POST` or `PUT` to an `https` address of a listed host (rules below); `wait`, how many seconds the server may be silent; `after`, how many the host holds the request first | The body (`GET`: none) |
+| `http { request, method, url, headers, wait?, after? }` | `GET`, `POST` or `PUT` to an `https` address of a listed host (rules below); `wait`, how many seconds the server has for its whole headers and again for each part of the body; `after`, how many the host holds the request first | The body (`GET`: none) |
 | `save { request }` | Keep the payload as this plug-in's record, replacing the one before; none forgets it. Only to a host whose `open` carried `record` | The record |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |

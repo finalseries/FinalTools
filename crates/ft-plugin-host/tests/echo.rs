@@ -234,15 +234,19 @@ fn an_answer_closes_only_a_request_of_its_own_kind() {
 #[test]
 fn a_record_nobody_could_read_is_not_written_over() {
     let engine = Engine::new();
-    let (failed, actions) = Session::open_with_record(&engine, echo_plugin(), echo_wasm(), Limits::default(), Stop::new(), Record::Failed).unwrap();
+    let (mut s, actions) = Session::open_with_record(&engine, echo_plugin(), echo_wasm(), Limits::default(), Stop::new(), Record::Failed).unwrap();
     assert_eq!(typed(&actions), "record: Failed");
-    let (unsupported, _) = open(&engine, echo_plugin(), Limits::default());
-    for mut s in [failed, unsupported] {
-        for (n, line) in ["!save x ;", "!save-large ;"].into_iter().enumerate() {
-            let actions = s.input(line).unwrap();
-            assert!(!actions.iter().any(|a| matches!(a, Action::Save { .. })), "{actions:?}");
-            assert_eq!(typed(&actions), format!("saved #{n}: Failed"), "whatever its length");
-        }
+    for (n, line) in ["!save x ;", "!save-large ;"].into_iter().enumerate() {
+        let actions = s.input(line).unwrap();
+        assert!(!actions.iter().any(|a| matches!(a, Action::Save { .. })), "{actions:?}");
+        assert_eq!(typed(&actions), format!("saved #{n}: Failed"), "whatever its length");
+    }
+    // A caller that keeps no records says so at `Open` by leaving `record` out, and the plug-in sends nothing.
+    let (mut s, _) = open(&engine, echo_plugin(), Limits::default());
+    for line in ["!save x ;", "!save-large ;", "!forget ;"] {
+        let actions = s.input(line).unwrap();
+        assert!(!actions.iter().any(|a| matches!(a, Action::Save { .. })), "{actions:?}");
+        assert_eq!(typed(&actions), "this host keeps no records; nothing sent");
     }
 }
 

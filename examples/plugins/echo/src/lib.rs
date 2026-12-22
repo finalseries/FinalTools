@@ -25,6 +25,8 @@ use ft_plugin_guest::{Host, Plugin};
 #[derive(Default)]
 pub struct Echo {
     typed: String,
+    /// The host keeps records (`Open` carried `record`): one that does not would stop a plug-in that sends a `Save`.
+    keeps: bool,
     files: Vec<Entry>,
     next_request: u32,
     /// `!grow` keeps its memory here.
@@ -57,11 +59,14 @@ impl Plugin for Echo {
             }
         }
         match message {
-            ToPlugin::Open { record, .. } => match record {
-                None | Some(RecordOutcome::Empty) => {}
-                Some(RecordOutcome::Data { size }) => self.typed = format!("record of {size}: {}", String::from_utf8_lossy(payload)),
-                Some(other) => self.typed = format!("record: {other:?}"),
-            },
+            ToPlugin::Open { record, .. } => {
+                self.keeps = record.is_some();
+                match record {
+                    None | Some(RecordOutcome::Empty) => {}
+                    Some(RecordOutcome::Data { size }) => self.typed = format!("record of {size}: {}", String::from_utf8_lossy(payload)),
+                    Some(other) => self.typed = format!("record: {other:?}"),
+                }
+            }
             ToPlugin::Input { text } => {
                 if let Some(command) = text.strip_prefix('!') {
                     if !self.command(command, host) {
@@ -206,6 +211,7 @@ impl Echo {
                 let (wait, after) = if verb == "wait" { (Some(seconds), None) } else { (None, Some(seconds)) };
                 host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait, after }, &[]);
             }
+            "save" | "forget" | "save-large" if !self.keeps => self.typed = "this host keeps no records; nothing sent".into(),
             "save" if arg.trim().is_empty() => self.typed = "nothing to save; !forget ; forgets the record".into(),
             "save" | "forget" => {
                 let request = self.request();
@@ -313,6 +319,19 @@ mod tests {
         match &out.last().unwrap().0 {
             FromPlugin::Ui { tree } => tree,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn nothing_is_saved_with_a_host_that_keeps_no_records() {
+        for (record, sends) in [(None, false), (Some(RecordOutcome::Empty), true)] {
+            let mut echo = Echo::default();
+            deliver(&mut echo, ToPlugin::Open { api: 1, record }, &[]);
+            sent();
+            for line in ["!save x ;", "!forget ;", "!save-large ;"] {
+                deliver(&mut echo, ToPlugin::Input { text: line.into() }, &[]);
+                assert_eq!(sent().iter().any(|(m, _)| matches!(m, FromPlugin::Save { .. })), sends, "{line}");
+            }
         }
     }
 

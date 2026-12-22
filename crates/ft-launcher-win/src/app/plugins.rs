@@ -423,7 +423,7 @@ pub struct HttpJob {
     pub target: Url,
     pub headers: Vec<Header>,
     pub body: Vec<u8>,
-    /// How long the server may be silent.
+    /// How long the server has for its headers, and for each part of the body.
     pub wait: Duration,
     /// How long the request is held before it is sent ([`held_back`]).
     pub after: Duration,

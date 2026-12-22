@@ -266,6 +266,39 @@ fn a_silent_server_is_waited_for_as_long_as_the_request_says() {
     assert_eq!(long.body, b"late");
 }
 
+/// A request without a body has the same wait as one with: WinHTTP takes its waiting for the answer for sending.
+#[test]
+fn a_silent_server_is_waited_for_as_long_without_a_body() {
+    let server = silent(Duration::from_millis(1_500));
+    let ask = |patience: u64| plugin_request(&server.url("/"), Method::Get, &[], &[], UA, Duration::from_millis(patience), &upto(LIMIT), &never());
+    let t = Instant::now();
+    let short = ask(500);
+    assert!(matches!(short, Err(FetchError::Receive(_))), "out of patience: {short:?}");
+    assert!(t.elapsed() < Duration::from_millis(1_400), "it did not wait for the answer: {:?}", t.elapsed());
+    assert_eq!(ask(15_000).expect("an answer in time").body, b"late");
+}
+
+/// The wait is for the headers whole: sent piece by piece they do not make it longer. Each round of the body has it
+/// anew.
+#[test]
+fn headers_in_pieces_have_one_wait_and_each_part_of_the_body_its_own() {
+    let slowly = |parts: &'static [&'static str]| {
+        Server::start(Arc::new(move |_: &Seen, s: &mut TcpStream| {
+            for part in parts {
+                if s.write_all(part.as_bytes()).and_then(|_| s.flush()).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(600));
+            }
+        }))
+    };
+    let ask = |server: &Server| plugin_request(&server.url("/"), Method::Get, &[], &[], UA, Duration::from_secs(1), &upto(LIMIT), &never());
+    let headers = slowly(&["HTTP/1.1 200 OK\r\n", "X-A: 1\r\n", "X-B: 2\r\n", "Content-Length: 0\r\n\r\n"]);
+    assert!(matches!(ask(&headers), Err(FetchError::Receive(_))));
+    let body = slowly(&["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na", "b", "c", "d"]);
+    assert_eq!(ask(&body).expect("never silent for a second").body, b"abcd");
+}
+
 #[test]
 fn a_request_waiting_for_a_silent_server_ends_at_once_when_cancelled() {
     let (closed, closed_rx) = mpsc::channel::<()>();

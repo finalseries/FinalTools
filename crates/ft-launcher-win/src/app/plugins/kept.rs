@@ -4,9 +4,10 @@
 //!
 //! The file is encrypted for the person's Windows account (DPAPI, with the plug-in's id mixed in): it may hold a key
 //! the person typed. Inside, the bytes follow the mark of the installation that saved them
-//! ([`ft_plugin_store::install::MARK`], which every update carries over). A record of another installation is not
-//! handed over: a plug-in removed and installed again starts with nothing, even if the removal could not take the
-//! file away. A removal deletes the file, and a start deletes those of plug-ins that are gone ([`sweep`]).
+//! ([`ft_plugin_store::install::MARK`], which every update carries over; a folder put there by hand has none, and its
+//! first save gives it one of this module's, [`OWN_MARK`]). A record of another installation is not handed over: a
+//! plug-in removed and installed again starts with nothing, even if the removal could not take the file away. A
+//! removal deletes the file, and a start deletes those of plug-ins that are gone ([`sweep`]).
 //!
 //! What cannot be read is never taken for "nothing kept" ([`Record::Failed`]): the session answers every `Save` with
 //! `failed` then, so the file stays as it is.
@@ -17,7 +18,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ft_plugin_core::protocol::{SaveOutcome, MAX_RECORD};
 use ft_plugin_host::Record;
-use ft_plugin_store::install::{Fs as _, StdFs};
+use ft_plugin_store::install::{self, Fs as _, StdFs};
 use windows::core::{w, Error, HRESULT};
 use windows::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, HLOCAL, NTE_BAD_KEY_STATE};
 use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
@@ -28,6 +29,11 @@ use crate::util::log;
 pub const FOLDER: &str = "plugin-data";
 /// The longest file read: the longest record, with room for its mark and what the encryption adds.
 const MAX_FILE: usize = MAX_RECORD + (64 << 10);
+
+/// The file in a plug-in's folder that names it when the installer did not: [`OWN`], then the time it was made in 32
+/// hexadecimal digits. An installer's mark is decimal digits alone, so the two are never taken for each other.
+const OWN_MARK: &str = ".kept";
+const OWN: &str = "kept-";
 
 /// One read, write or removal at a time: a plug-in opened again reads after a write its last panel had begun, and a
 /// removal leaves no write behind it.
@@ -42,6 +48,8 @@ fn disk() -> MutexGuard<'static, ()> {
 pub struct Keeper {
     file: PathBuf,
     id: String,
+    /// The plug-in's own folder.
+    folder: PathBuf,
     /// The mark of the plug-in's folder, empty when it has none (a folder not made by the installer). `None` when it
     /// could not be read: nothing is handed over or saved then, since a record saved under no mark would be taken for
     /// another installation's once the mark is read again.
@@ -54,16 +62,49 @@ fn file_of(data_dir: &Path, id: &str) -> PathBuf {
 
 impl Keeper {
     pub fn new(data_dir: &Path, id: &str, mark: Option<&str>) -> Keeper {
-        Keeper { file: file_of(data_dir, id), id: id.to_string(), mark: mark.map(str::to_string) }
+        let folder = install::plugin_dir(&install::folder(data_dir), id);
+        Keeper { file: file_of(data_dir, id), id: id.to_string(), folder, mark: mark.map(str::to_string) }
+    }
+
+    /// The mark records are kept under: the installer's, or this module's where there is none; `None` when neither
+    /// was made yet. An error when that cannot be told.
+    fn installation(&self) -> io::Result<Option<String>> {
+        let mark = self.mark.as_ref().ok_or_else(|| io::Error::other("its mark could not be read"))?;
+        if !mark.is_empty() {
+            return Ok(Some(mark.clone()));
+        }
+        let longest = OWN.len() + 32;
+        match StdFs.read(&self.folder.join(OWN_MARK), longest) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .ok()
+                .filter(|m| m.len() == longest && m.strip_prefix(OWN).is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit())))
+                .map(Some)
+                .ok_or_else(|| io::Error::other(format!("{OWN_MARK} in its folder is not a mark"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A mark of this module's, put in the plug-in's folder whole.
+    fn mark_folder(&self) -> io::Result<String> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
+        let mark = format!("{OWN}{:032x}", now.as_nanos());
+        let (file, temp) = (self.folder.join(OWN_MARK), self.folder.join(format!("{OWN_MARK}.tmp")));
+        std::fs::write(&temp, &mark)?;
+        std::fs::rename(&temp, &file)?;
+        Ok(mark)
     }
 
     /// The record as last saved.
     pub fn load(&self) -> Record {
-        let Some(own) = &self.mark else {
-            log(&format!("plugin {}: which installation it is could not be read; its record is left as it is", self.id));
-            return Record::Failed;
-        };
         let _disk = disk();
+        let own = match self.installation() {
+            Ok(own) => own,
+            Err(e) => {
+                log(&format!("plugin {}: which installation it is could not be told ({e}); its record is left as it is", self.id));
+                return Record::Failed;
+            }
+        };
         let sealed = match StdFs.read(&self.file, MAX_FILE) {
             Ok(bytes) if bytes.len() <= MAX_FILE => bytes,
             Ok(_) => {
@@ -87,9 +128,9 @@ impl Keeper {
             log(&format!("plugin {}: its record is damaged", self.id));
             return Record::Unreadable;
         };
-        if mark == own.as_bytes() {
+        if own.as_ref().is_some_and(|own| mark == own.as_bytes()) {
             Record::Data(bytes.to_vec())
-        } else if own.is_empty() {
+        } else if own.is_none() && !mark.is_empty() && mark.iter().all(u8::is_ascii_digit) {
             // Whether it is this installation's cannot be told: neither handed over nor written over.
             log(&format!("plugin {}: its folder names no installation and its record does; kept as it is", self.id));
             Record::Failed
@@ -120,7 +161,10 @@ impl Keeper {
     }
 
     fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        let mark = self.mark.as_ref().ok_or_else(|| io::Error::other("which installation it is could not be read"))?;
+        let mark = match self.installation()? {
+            Some(mark) => mark,
+            None => self.mark_folder()?,
+        };
         let mut plain = Vec::with_capacity(1 + mark.len() + bytes.len());
         plain.push(u8::try_from(mark.len()).map_err(|_| io::Error::other("the mark is too long"))?);
         plain.extend_from_slice(mark.as_bytes());
@@ -303,6 +347,35 @@ mod tests {
         let other = Keeper::new(&dir, "q", Some("17"));
         std::fs::copy(&first.file, &other.file).unwrap();
         assert_eq!(other.load(), Record::Unreadable, "another plug-in's file under its name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two folders put there by hand, one after the other, are two installations: neither has a mark of the
+    /// installer's, and what the first left is not the second's.
+    #[test]
+    fn a_folder_without_a_mark_is_given_one_with_its_first_record() {
+        let dir = data("by-hand");
+        let folder = install::plugin_dir(&install::folder(&dir), "p");
+        let k = Keeper::new(&dir, "p", Some(""));
+        assert_eq!(k.save(b"key", &always), SaveOutcome::Failed, "no folder to mark, nothing kept");
+        assert!(!k.file.exists());
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(k.load(), Record::Empty);
+        assert_eq!(k.save(b"key", &always), SaveOutcome::Saved);
+        let mark = std::fs::read(folder.join(OWN_MARK)).unwrap();
+        assert_eq!(k.save(b"newer", &always), SaveOutcome::Saved);
+        assert_eq!(std::fs::read(folder.join(OWN_MARK)).unwrap(), mark, "marked once");
+        assert_eq!(Keeper::new(&dir, "p", Some("")).load(), Record::Data(b"newer".to_vec()));
+        // The folder is replaced by hand and the record stayed behind.
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(k.load(), Record::Empty);
+        assert_eq!(k.save(b"mine", &always), SaveOutcome::Saved);
+        assert_ne!(std::fs::read(folder.join(OWN_MARK)).unwrap(), mark);
+        assert_eq!(k.load(), Record::Data(b"mine".to_vec()));
+        // A mark that is none: nothing handed over, nothing written over.
+        std::fs::write(folder.join(OWN_MARK), "kept-1").unwrap();
+        assert_eq!((k.load(), k.save(b"x", &always)), (Record::Failed, SaveOutcome::Failed));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

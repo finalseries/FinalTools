@@ -4,24 +4,27 @@
 //! panel closes. In the synchronous mode the other requests of this module use, such a wait cannot be ended: closing a
 //! handle another thread is inside is not allowed there.
 //!
-//! What the callback writes is [`Shared`], and WinHTTP reads the request's body and writes the answer's bytes in
-//! buffers of this module's. All of them must outlive the last callback, `HANDLE_CLOSING`, which WinHTTP gives after
-//! every other callback of the handle: [`Request`]'s drop closes the handle and waits for it, so the buffers, which
-//! are made before the request, go only after.
+//! What the callback writes is [`Shared`], and WinHTTP reads the request's headers and body from, and writes the
+//! answer's bytes to, buffers of this module's ([`Buffers`]). All of them must outlive the last callback,
+//! `HANDLE_CLOSING`, which WinHTTP gives after every other callback of the handle. So the [`Request`] owns them: its
+//! drop closes the handle, waits for that callback and only then lets them go; should the handle not close, they are
+//! never let go.
 
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::mem::ManuallyDrop;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{Header, Method};
 use ft_plugin_core::url::Url;
 use windows::core::{w, Error, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetStatusCallback, WinHttpSetTimeouts, WinHttpWriteData,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ASYNC_RESULT, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
-    WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
-    WINHTTP_CALLBACK_STATUS_READ_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,
+    WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+    WINHTTP_CALLBACK_STATUS_READ_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR, WINHTTP_CALLBACK_STATUS_REQUEST_SENT,
+    WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,
     WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
     WINHTTP_FLAG_ASYNC, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_OPTION_CONTEXT_VALUE,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
@@ -41,16 +44,25 @@ enum Said {
     Sent,
     Written(u32),
     Headers,
+    /// Bytes of the answer's body there to be read; none at its end.
+    Available(u32),
     Read(u32),
     Failed(u32),
 }
 
 #[derive(Default)]
 struct State {
-    said: Option<Said>,
+    /// And when.
+    said: Option<(Said, Instant)>,
+    /// When the request went out, or its last part. Of one without a body WinHTTP says [`Said::Sent`] only once the
+    /// answer's headers are there, so the server's time is counted from here.
+    went: Option<Instant>,
     /// `HANDLE_CLOSING` came: no callback comes after it.
     closed: bool,
 }
+
+/// The start of a wait, its length, and the error that passing it is.
+type Limit = (Instant, Duration, fn(String) -> FetchError);
 
 /// What the callback and the waiting thread share, at an address that stays while the request's handle lives.
 #[derive(Default)]
@@ -65,12 +77,22 @@ impl Shared {
     }
 
     /// Waits for the step under way, at most `patience`, `cancelled` asked before each look; its failure goes through
-    /// `error`.
+    /// `error`. A step done only after `patience` is as one not done, whenever it is looked at.
     fn wait(&self, patience: Duration, cancelled: &dyn Fn() -> bool, error: fn(String) -> FetchError) -> Result<Said, FetchError> {
         let began = Instant::now();
+        self.wait_until(&|_| (began, patience, error), cancelled)
+    }
+
+    /// [`Shared::wait`] with a limit that may change meanwhile: from when, how long, and what passing it is.
+    fn wait_until(&self, limit: &dyn Fn(&State) -> Limit, cancelled: &dyn Fn() -> bool) -> Result<Said, FetchError> {
+        let late = |patience: Duration, error: fn(String) -> FetchError| Err(error(format!("nothing within {} s", patience.as_secs_f32())));
         let mut state = self.lock();
         loop {
-            if let Some(said) = state.said.take() {
+            let (began, patience, error) = limit(&state);
+            if let Some((said, at)) = state.said.take() {
+                if at.saturating_duration_since(began) > patience {
+                    return late(patience, error);
+                }
                 return match said {
                     Said::Failed(code) => Err(error(message(code))),
                     said => Ok(said),
@@ -80,12 +102,14 @@ impl Shared {
             if cancelled() {
                 return Err(FetchError::Cancelled);
             }
-            if began.elapsed() >= patience {
-                return Err(error(format!("nothing within {} s", patience.as_secs_f32())));
-            }
             state = self.lock();
             if state.said.is_none() {
-                state = self.changed.wait_timeout(state, LOOK).unwrap_or_else(PoisonError::into_inner).0;
+                let (began, patience, error) = limit(&state);
+                let left = patience.saturating_sub(began.elapsed());
+                if left.is_zero() {
+                    return late(patience, error);
+                }
+                state = self.changed.wait_timeout(state, LOOK.min(left)).unwrap_or_else(PoisonError::into_inner).0;
             }
         }
     }
@@ -102,13 +126,20 @@ unsafe extern "system" fn said(_: *mut c_void, context: usize, status: u32, info
     if context == 0 {
         return;
     }
-    // SAFETY: the context is the request's `Shared`, which outlives `HANDLE_CLOSING` ([`Request`]'s drop waits for it).
+    // SAFETY: the context is the request's `Shared`, which the [`Request`] lets go only after `HANDLE_CLOSING`.
     let shared = unsafe { &*(context as *const Shared) };
     let said = match status {
         WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => Said::Sent,
         // SAFETY: for this status `info` points at the count of bytes written, a DWORD.
         WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE => Said::Written(unsafe { info.cast::<u32>().read_unaligned() }),
         WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => Said::Headers,
+        // SAFETY: for this status `info` points at the count of bytes there, a DWORD.
+        WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE => Said::Available(unsafe { info.cast::<u32>().read_unaligned() }),
+        // Told for each part sent, a proxy's among them: the last one counts.
+        WINHTTP_CALLBACK_STATUS_SENDING_REQUEST | WINHTTP_CALLBACK_STATUS_REQUEST_SENT => {
+            shared.lock().went = (status == WINHTTP_CALLBACK_STATUS_REQUEST_SENT).then(Instant::now);
+            return;
+        }
         // `len` is the count of bytes read into the buffer `WinHttpReadData` was given.
         WINHTTP_CALLBACK_STATUS_READ_COMPLETE => Said::Read(len),
         // SAFETY: for this status `info` points at a `WINHTTP_ASYNC_RESULT`.
@@ -124,23 +155,35 @@ unsafe extern "system" fn said(_: *mut c_void, context: usize, status: u32, info
         _ => return,
     };
     let mut state = shared.lock();
-    state.said = Some(said);
+    state.said = Some((said, Instant::now()));
     shared.changed.notify_all();
 }
 
-/// The request's handle with its callback set. Dropped, it is closed (which ends a step under way) and the last
-/// callback waited for.
-struct Request<'a> {
-    handle: *mut c_void,
-    shared: &'a Shared,
+/// What WinHTTP and the callback may touch until the last callback.
+struct Buffers {
+    shared: Arc<Shared>,
+    /// The headers sent.
+    headers: Vec<u16>,
+    /// The round of the body being sent.
+    out: Vec<u8>,
+    /// The round of the answer being read.
+    got: Vec<u8>,
 }
 
-impl<'a> Request<'a> {
+/// The request's handle with its callback set. Dropped, it is closed (which ends a step under way), the last callback
+/// waited for and the buffers let go.
+struct Request {
+    handle: *mut c_void,
+    buffers: ManuallyDrop<Buffers>,
+}
+
+impl Request {
     /// Takes the handle over: the context first, then the callback, so every callback finds its `Shared`. When either
     /// cannot be set no callback will come, and the handle is closed as any other.
-    fn new(handle: Handle, shared: &'a Shared) -> Result<Request<'a>, FetchError> {
-        let context = shared as *const Shared as usize;
-        // SAFETY: an open request handle; `shared` outlives the `Request` this makes, whose drop waits for the last callback.
+    fn new(handle: Handle, headers: Vec<u16>) -> Result<Request, FetchError> {
+        let shared = Arc::new(Shared::default());
+        let context = Arc::as_ptr(&shared) as usize;
+        // SAFETY: an open request handle; the `Request` this makes keeps `shared` until the last callback.
         unsafe {
             WinHttpSetOption(Some(handle.0), WINHTTP_OPTION_CONTEXT_VALUE, Some(&context.to_ne_bytes())).map_err(|e| FetchError::Session(e.message()))?;
             let before = WinHttpSetStatusCallback(handle.0, Some(said), WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0);
@@ -151,20 +194,33 @@ impl<'a> Request<'a> {
         }
         let raw = handle.0;
         std::mem::forget(handle);
-        Ok(Request { handle: raw, shared })
+        let buffers = Buffers { shared, headers, out: Vec::new(), got: vec![0; CHUNK as usize] };
+        Ok(Request { handle: raw, buffers: ManuallyDrop::new(buffers) })
+    }
+
+    fn context(&self) -> usize {
+        Arc::as_ptr(&self.buffers.shared) as usize
+    }
+
+    fn wait(&self, patience: Duration, cancelled: &dyn Fn() -> bool, error: fn(String) -> FetchError) -> Result<Said, FetchError> {
+        self.buffers.shared.wait(patience, cancelled, error)
     }
 }
 
-impl Drop for Request<'_> {
+impl Drop for Request {
     fn drop(&mut self) {
         // SAFETY: the handle is this value's alone and closed once.
         if unsafe { WinHttpCloseHandle(self.handle) }.is_err() {
+            // Still open, so WinHTTP may still use the buffers: they stay for as long as the program runs.
             return;
         }
-        let mut state = self.shared.lock();
+        let mut state = self.buffers.shared.lock();
         while !state.closed {
-            state = self.shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state = self.buffers.shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
+        drop(state);
+        // SAFETY: dropped once, here, and used no more; the last callback has come.
+        unsafe { ManuallyDrop::drop(&mut self.buffers) };
     }
 }
 
@@ -178,7 +234,7 @@ impl Drop for Request<'_> {
 /// response's body, whatever its status, is read in rounds; `keep` is asked before each is kept, with the bytes the
 /// body would have then: `false`, the request ends with [`FetchError::TooLarge`], nothing kept.
 ///
-/// `patience` is how long the server may take over its answer, and over each round of it, before the request ends
+/// `patience` is how long the server may take over its answer's headers, whole, and over each round of its body, before the request ends
 /// with [`FetchError::Receive`] or [`FetchError::Read`]; the name, the connection and each round sent have [`TIMEOUT_MS`]. `cancelled` is
 /// asked before the connection and every [`LOOK`] during every wait: true, the request ends with
 /// [`FetchError::Cancelled`] and its connection is closed.
@@ -208,12 +264,8 @@ pub fn plugin_request(
     // one on the headers is an option of its own (90 seconds unless set), apart from the four of `WinHttpSetTimeouts`.
     let past = i32::try_from((patience + Duration::from_secs(5)).as_millis()).unwrap_or(i32::MAX);
     let lines: String = headers.iter().map(|h| format!("{}: {}\r\n", h.name, h.value)).collect();
-    let wide: Vec<u16> = lines.encode_utf16().collect();
-    // Made before the request, so they go after its last callback.
-    let shared = Shared::default();
-    let mut chunk = vec![0u8; CHUNK as usize];
-    // SAFETY: each call gets handles this function made and strings and buffers that outlive the request: `Request`'s
-    // drop, which runs before theirs, waits until WinHTTP is done with them.
+    // SAFETY: each call gets handles this function made, strings it only reads during the call, and the buffers of the
+    // `Request`, which keeps them until WinHTTP is done with them; one is changed only with no step under way.
     unsafe {
         let session = WinHttpOpen(&agent, access, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC);
         if session.is_null() {
@@ -233,27 +285,35 @@ pub fn plugin_request(
         if request.is_null() {
             return Err(FetchError::Session(last_error()));
         }
-        let request = Request::new(Handle(request), &shared)?;
+        let mut request = Request::new(Handle(request), lines.encode_utf16().collect())?;
         let off = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
         WinHttpSetOption(Some(request.handle), WINHTTP_OPTION_DISABLE_FEATURE, Some(&off.to_ne_bytes())).map_err(|e| FetchError::Session(e.message()))?;
         WinHttpSetOption(Some(request.handle), WINHTTP_OPTION_AUTOLOGON_POLICY, Some(&WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH.to_ne_bytes()))
             .map_err(|e| FetchError::Session(e.message()))?;
         WinHttpSetOption(Some(request.handle), WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, Some(&past.to_ne_bytes())).map_err(|e| FetchError::Session(e.message()))?;
-        let context = &shared as *const Shared as usize;
-        WinHttpSendRequest(request.handle, (!wide.is_empty()).then_some(&wide[..]), None, 0, total, context).map_err(|e| FetchError::Send(e.message()))?;
-        shared.wait(SENDING, cancelled, FetchError::Send)?;
+        let lines = &request.buffers.headers;
+        WinHttpSendRequest(request.handle, (!lines.is_empty()).then_some(&lines[..]), None, 0, total, request.context()).map_err(|e| FetchError::Send(e.message()))?;
+        let began = Instant::now();
+        let shared = request.buffers.shared.clone();
+        let answering = |s: &State| s.went.filter(|_| body.is_empty()).map(|at| (at, patience, FetchError::Receive as fn(String) -> FetchError));
+        shared.wait_until(&|s| answering(s).unwrap_or((began, SENDING, FetchError::Send)), cancelled)?;
         for part in body.chunks(CHUNK as usize) {
             // A round already done is taken without a look at `cancelled` ([`Shared::wait`]).
             if cancelled() {
                 return Err(FetchError::Cancelled);
             }
-            WinHttpWriteData(request.handle, Some(part.as_ptr().cast()), part.len() as u32, std::ptr::null_mut()).map_err(|e| FetchError::Send(e.message()))?;
-            if shared.wait(SENDING, cancelled, FetchError::Send)? != Said::Written(part.len() as u32) {
+            let out = &mut request.buffers.out;
+            out.clear();
+            out.extend_from_slice(part);
+            let from = out.as_ptr().cast();
+            WinHttpWriteData(request.handle, Some(from), part.len() as u32, std::ptr::null_mut()).map_err(|e| FetchError::Send(e.message()))?;
+            if request.wait(SENDING, cancelled, FetchError::Send)? != Said::Written(part.len() as u32) {
                 return Err(FetchError::Send("the body was not sent whole".into()));
             }
         }
         WinHttpReceiveResponse(request.handle, std::ptr::null_mut()).map_err(|e| FetchError::Receive(e.message()))?;
-        shared.wait(patience, cancelled, FetchError::Receive)?;
+        let began = Instant::now();
+        shared.wait_until(&|s| answering(s).unwrap_or((began, patience, FetchError::Receive)), cancelled)?;
         let mut status = 0u32;
         let mut len = std::mem::size_of::<u32>() as u32;
         let mut index = 0u32;
@@ -266,8 +326,18 @@ pub fn plugin_request(
             if cancelled() {
                 return Err(FetchError::Cancelled);
             }
-            WinHttpReadData(request.handle, chunk.as_mut_ptr().cast(), CHUNK, std::ptr::null_mut()).map_err(|e| FetchError::Read(e.message()))?;
-            let n = match shared.wait(patience, cancelled, FetchError::Read)? {
+            // Asked first how much is there: a read alone is done only once its buffer is full, however long that takes.
+            WinHttpQueryDataAvailable(request.handle, std::ptr::null_mut()).map_err(|e| FetchError::Read(e.message()))?;
+            let there = match request.wait(patience, cancelled, FetchError::Read)? {
+                Said::Available(n) => n.min(CHUNK),
+                other => return Err(FetchError::Read(format!("an answer out of turn: {other:?}"))),
+            };
+            if there == 0 {
+                return Ok(PluginResponse { status, headers, body: got });
+            }
+            let to = request.buffers.got.as_mut_ptr().cast();
+            WinHttpReadData(request.handle, to, there, std::ptr::null_mut()).map_err(|e| FetchError::Read(e.message()))?;
+            let n = match request.wait(patience, cancelled, FetchError::Read)? {
                 Said::Read(n) => n as usize,
                 other => return Err(FetchError::Read(format!("an answer out of turn: {other:?}"))),
             };
@@ -277,7 +347,50 @@ pub fn plugin_request(
             if !keep(got.len() + n) {
                 return Err(FetchError::TooLarge);
             }
-            got.extend_from_slice(&chunk[..n]);
+            got.extend_from_slice(&request.buffers.got[..n]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn never() -> bool {
+        false
+    }
+
+    #[test]
+    fn a_step_done_after_the_wait_is_as_one_not_done() {
+        let patience = Duration::from_millis(20);
+        let shared = Shared::default();
+        shared.lock().said = Some((Said::Headers, Instant::now() + Duration::from_millis(30)));
+        assert!(matches!(shared.wait(patience, &never, FetchError::Receive), Err(FetchError::Receive(_))));
+        shared.lock().said = Some((Said::Headers, Instant::now()));
+        assert_eq!(shared.wait(patience, &never, FetchError::Receive), Ok(Said::Headers));
+    }
+
+    /// Told a little after a wait shorter than [`LOOK`] is over: the wait is over by then, and not at its next look.
+    #[test]
+    fn a_wait_shorter_than_a_look_ends_in_time() {
+        let shared = Arc::new(Shared::default());
+        let other = shared.clone();
+        let teller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            other.lock().said = Some((Said::Headers, Instant::now()));
+            other.changed.notify_all();
+        });
+        assert!(shared.wait(Duration::from_millis(5), &never, FetchError::Receive).is_err());
+        teller.join().unwrap();
+    }
+
+    /// A handle that does not close may still be used by WinHTTP, and so may the buffers.
+    #[test]
+    fn the_buffers_of_a_handle_that_does_not_close_are_never_let_go() {
+        let shared = Arc::new(Shared::default());
+        let held = Arc::downgrade(&shared);
+        let buffers = Buffers { shared, headers: Vec::new(), out: Vec::new(), got: Vec::new() };
+        drop(Request { handle: std::ptr::null_mut(), buffers: ManuallyDrop::new(buffers) });
+        assert!(held.upgrade().is_some());
     }
 }
