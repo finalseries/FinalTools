@@ -15,17 +15,21 @@ use std::{
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, RECT, WPARAM},
         System::DataExchange::GetClipboardSequenceNumber,
         UI::{
             HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-            Input::KeyboardAndMouse::VK_ESCAPE,
+            Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN},
             WindowsAndMessaging::*,
         },
     },
 };
 
 const RESULT: PCWSTR = w!("FinalTools.Screenshot.OcrResult");
+const PIN: PCWSTR = w!("FinalTools.Screenshot.PinWindow");
+const HINT: PCWSTR = w!("FinalTools.Screenshot.OcrHint");
+/// https://learn.microsoft.com/en-us/windows/win32/winmsg/about-window-classes#system-classes
+const MENU: PCWSTR = w!("#32768");
 const CONFIRM: PCWSTR = w!("FinalTools.Screenshot.OcrConfirm");
 /// `acceptance::ocr::CANCEL`
 const CANCEL: u32 = WM_APP + 60;
@@ -89,19 +93,23 @@ impl Host {
 
     /// As the host does it: this process has the foreground right and passes it on.
     fn recognize(&mut self, language: Option<&str>) -> Instant {
+        let trigger = unsafe {
+            let _ = AllowSetForegroundWindow(self.child.id());
+            GetForegroundWindow()
+        };
+        self.run(Action::Ocr, trigger, language)
+    }
+
+    fn run(&mut self, action: Action, trigger: HWND, language: Option<&str>) -> Instant {
         let mut settings = Settings::defaults(&Context {
             pictures: r"C:\Pictures",
             installed: &|_| true,
         });
         settings.language = language.map(str::to_owned);
-        let trigger_window = unsafe {
-            let _ = AllowSetForegroundWindow(self.child.id());
-            GetForegroundWindow().0 as u64
-        };
         let start = Instant::now();
         self.send(ToHelper::Run {
-            action: Action::Ocr,
-            trigger_window,
+            action,
+            trigger_window: trigger.0 as u64,
             settings: Box::new(settings),
         });
         start
@@ -124,6 +132,40 @@ impl Host {
     /// Reports before it may be missing: two changes can share one report.
     fn opened(&self, results: u32) {
         while !matches!(self.next(), FromHelper::State(s) if s.results == results) {}
+    }
+
+    /// Reports before it may be missing: two changes can share one report.
+    fn pinned(&self, pins: u32, recognizing: bool, results: u32) {
+        loop {
+            let FromHelper::State(s) = self.next() else {
+                panic!("state")
+            };
+            if (s.pins, s.recognizing, s.results) == (pins, recognizing, results) {
+                return;
+            }
+        }
+    }
+
+    /// "识别文字" is the third item of the real menu.
+    fn choose(&self, pin: HWND) {
+        let post = |m, w: usize, l| unsafe {
+            PostMessageW(Some(pin), m, WPARAM(w), LPARAM(l)).unwrap();
+        };
+        let _ = unsafe { AllowSetForegroundWindow(self.child.id()) };
+        post(WM_CONTEXTMENU, pin.0 as usize, -1);
+        wait("menu", || self.windows(MENU).iter().any(|h| visible(*h)));
+        for _ in 0..3 {
+            post(WM_KEYDOWN, VK_DOWN.0 as usize, 1);
+        }
+        post(WM_KEYDOWN, VK_RETURN.0 as usize, 1);
+        wait("menu closed", || {
+            !self.windows(MENU).iter().any(|h| visible(*h))
+        });
+    }
+
+    fn hint(&self) -> HWND {
+        wait("hint", || self.windows(HINT).iter().any(|h| visible(*h)));
+        self.windows(HINT)[0]
     }
 
     /// The helper's own windows only.
@@ -153,12 +195,31 @@ fn front() -> HWND {
     unsafe { GetForegroundWindow() }
 }
 
+fn visible(h: HWND) -> bool {
+    unsafe { IsWindowVisible(h) }.as_bool()
+}
+
+#[track_caller]
+fn wait(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        pump();
+        assert!(start.elapsed() < Duration::from_secs(2), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// The foreground changes a moment after the request.
+#[track_caller]
 fn wait_front(h: HWND) {
     let start = Instant::now();
     while front() != h {
         pump();
-        assert!(start.elapsed() < Duration::from_secs(2), "foreground");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "foreground is {:?}",
+            front()
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -199,6 +260,7 @@ fn program(title: PCWSTR, x: i32) -> HWND {
     }
 }
 
+#[track_caller]
 fn activate(h: HWND) {
     let _ = unsafe { SetForegroundWindow(h) };
     wait_front(h);
@@ -418,6 +480,133 @@ fn real(user: HWND) {
     }
 }
 
+fn rect(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(h, &mut r) }.unwrap();
+    r
+}
+
+fn pin(user: HWND, other: HWND) {
+    let mut host = Host::new(&["--ocr=late", "--ocr-pins=text"]);
+    host.pinned(1, false, 0);
+    let pin = host.windows(PIN)[0];
+    let place = rect(pin);
+    activate(user);
+    host.choose(pin);
+    let hint = host.hint();
+    host.pinned(1, true, 0);
+    wait_front(pin);
+    assert!(above(hint, pin) && rect(hint).top >= place.bottom);
+    // The item is disabled now, so a second try changes nothing.
+    host.choose(pin);
+    host.quiet(200);
+    assert_eq!(host.windows(HINT), [hint]);
+    host.pinned(1, false, 1);
+    let result = host.windows(RESULT)[0];
+    wait_front(result);
+    assert!(host.windows(HINT).is_empty());
+    assert_eq!(rect(pin), place);
+    send(result, WM_CLOSE, 0);
+    host.pinned(1, false, 0);
+    wait_front(pin);
+
+    // The user hides the pin and moves on. The result waits behind.
+    host.choose(pin);
+    let hint = host.hint();
+    host.pinned(1, true, 0);
+    host.run(Action::TogglePins, user, None);
+    wait("hint hidden", || !visible(hint) && !visible(pin));
+    wait_front(user);
+    activate(other);
+    host.pinned(1, false, 1);
+    let result = host.windows(RESULT)[0];
+    assert!(visible(result) && front() == other);
+    assert!(above(other, result) && above(result, user));
+    send(result, WM_CLOSE, 0);
+    host.pinned(1, false, 0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(front(), other);
+    host.run(Action::TogglePins, other, None);
+    wait("pin back", || visible(pin));
+
+    // Cancelling leaves the foreground alone, and the late text opens nothing.
+    host.choose(pin);
+    let hint = host.hint();
+    host.pinned(1, true, 0);
+    wait_front(pin);
+    let r = rect(hint);
+    // Inside the button at any scale.
+    let middle = (r.bottom - r.top) / 2;
+    let at = (r.right - r.left - middle) | (middle << 16);
+    let start = Instant::now();
+    for m in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        unsafe { SendMessageW(hint, m, Some(WPARAM(1)), Some(LPARAM(at as isize))) };
+    }
+    host.pinned(1, false, 0);
+    let cancelled = ms(start);
+    assert!(host.windows(HINT).is_empty() && visible(pin));
+    assert_eq!(front(), pin);
+    host.quiet(2_500);
+    host.choose(pin);
+    host.hint();
+    host.pinned(1, true, 0);
+    send(pin, WM_CLOSE, 0);
+    host.pinned(0, false, 0);
+    host.quiet(2_500);
+    assert!(host.windows(RESULT).is_empty() && host.windows(HINT).is_empty());
+    println!("pin: result, focus, one at a time, cancel after {cancelled:.1} ms, close");
+
+    // The language arrives by itself, with no Run before it.
+    let mut host = Host::new(&["--ocr=none", "--ocr-pins=text"]);
+    host.pinned(1, false, 0);
+    let pin = host.windows(PIN)[0];
+    activate(user);
+    for (tag, invalid) in [(Some("ja"), true), (None, false)] {
+        let tag = tag.map(str::to_owned);
+        host.send(ToHelper::Language { tag });
+        // A message from the host closes an open menu, so let it arrive first.
+        host.quiet(200);
+        host.choose(pin);
+        if invalid {
+            host.notice(Notice::OcrLanguageInvalid);
+        }
+        host.notice(Notice::OcrNoLanguage);
+    }
+    println!("pin: a changed language counts at once");
+}
+
+/// The installed engine and its real limit, from the menu of a pin.
+fn pin_real(user: HWND) {
+    let mut host = Host::new(&["--ocr=real", "--ocr-pins=text"]);
+    host.send(ToHelper::Languages {});
+    let installed = loop {
+        if let FromHelper::Languages { list } = host.next() {
+            break list.expect("languages");
+        }
+    };
+    if installed.iter().next().is_none() {
+        println!("pin-real: NOT RUN, no recognition language");
+        return;
+    }
+    wait("pin", || !host.windows(PIN).is_empty());
+    let pin = host.windows(PIN)[0];
+    activate(user);
+    host.choose(pin);
+    host.pinned(1, false, 1);
+    wait_front(host.windows(RESULT)[0]);
+    drop(host);
+    let host = Host::new(&["--ocr=real", "--ocr-pins=over"]);
+    host.pinned(1, false, 0);
+    activate(user);
+    host.choose(host.windows(PIN)[0]);
+    let FromHelper::Notice(Notice::OcrTooLarge { max }) = host.next() else {
+        panic!("limit")
+    };
+    assert!(host.windows(HINT).is_empty());
+    host.quiet(300);
+    println!("pin-real: text, and one pixel over {max} refused");
+}
+
 fn main() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.unwrap();
     let clipboard = unsafe { GetClipboardSequenceNumber() };
@@ -431,7 +620,9 @@ fn main() {
             "faults" => faults(user),
             "measure" => measure(user),
             "real" => real(user),
-            _ => panic!("expected focus, edits, faults, measure or real"),
+            "pin" => pin(user, other),
+            "pin-real" => pin_real(user),
+            _ => panic!("expected focus, edits, faults, measure, real, pin or pin-real"),
         }
     }
     let after = unsafe { GetClipboardSequenceNumber() };

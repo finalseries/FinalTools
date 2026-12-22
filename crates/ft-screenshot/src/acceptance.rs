@@ -7,6 +7,7 @@ use ft_shot_core::{
     settings::Settings,
     wire::{Action, FromHelper, State},
 };
+pub use ocr::pins;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
     core::{w, PCWSTR},

@@ -170,11 +170,15 @@ pub(super) fn imported(next: Settings) {
         a.table.load_plugins([], &mut crate::hotkeys::System { hwnd: handles().hwnd });
         a.screenshot.values = next;
         super::shot::update_save_options(&a.screenshot.values);
+        super::shot::update_language(&a.screenshot.values);
     });
 }
 
 pub(super) fn install() {
-    with(|a| super::shot::update_save_options(&a.screenshot.values));
+    with(|a| {
+        super::shot::update_save_options(&a.screenshot.values);
+        super::shot::update_language(&a.screenshot.values);
+    });
     centre::screenshot::install(current, apply);
     centre::screenshot::install_languages(ask_languages);
     register();
@@ -301,6 +305,7 @@ fn apply(edit: Edit) -> Result<(), String> {
         // Update only this field in the running snapshot, as on disk.
         file.values.copy_from(key, &next);
         super::shot::update_save_options(&file.values);
+        super::shot::update_language(&file.values);
         Ok(())
     })
     .unwrap_or_else(|| Err(centre::general::text::NOT_SAVED.into()));

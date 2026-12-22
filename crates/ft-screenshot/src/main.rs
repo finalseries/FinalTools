@@ -11,9 +11,6 @@ mod overlay;
 pub mod pin_window;
 mod platform;
 mod protocol;
-// Unit tests never show a window, so there they leave that part unused.
-#[cfg(any(test, feature = "shot-test-actions"))]
-#[cfg_attr(not(feature = "shot-test-actions"), allow(dead_code))]
 mod result_window;
 pub mod save;
 mod session;
@@ -88,7 +85,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
                 save::receive(id, previous, options);
             }
             ToHelper::Languages {} => ocr::report_languages(),
-            ToHelper::Run { .. } | ToHelper::AnnotatePrefs(_) => {
+            ToHelper::Run { .. } | ToHelper::AnnotatePrefs(_) | ToHelper::Language { .. } => {
                 if tx.send(message).is_err()
                     || unsafe {
                         PostMessageW(Some(HWND(control as *mut _)), RUN, WPARAM(0), LPARAM(0))
@@ -110,6 +107,16 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut board = PinBoard::default();
     #[cfg(not(feature = "shot-test-actions"))]
     board.set_clipboard(image_clipboard::adapter(control));
+    #[cfg(not(feature = "shot-test-actions"))]
+    let mut pins = {
+        let engine = std::sync::Arc::new(ocr::winrt::System);
+        let pins = ocr::pins::Pins::new(engine, result_window::adapter(control), control);
+        board.set_menu_provider(pins.provider());
+        pins
+    };
+    #[cfg(feature = "shot-test-actions")]
+    let mut pins = acceptance::pins(control, &mut board);
+    let mut language = None;
     let mut capture: Option<std::rc::Rc<overlay::Overlay>> = None;
     let mut annotate_prefs = AnnotatePrefs::default();
     let mut custom_colors = [0u32; 16];
@@ -124,10 +131,9 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         let run = msg.hwnd == control && msg.message == RUN;
+        let prompt = !run && pins.prompt_message(&msg);
         #[cfg(feature = "shot-test-actions")]
-        let prompt = !run && screen.prompt_message(&msg);
-        #[cfg(not(feature = "shot-test-actions"))]
-        let prompt = false;
+        let prompt = prompt || !run && screen.prompt_message(&msg);
         if !run
             && !prompt
             && !capture
@@ -147,17 +153,21 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         }
         if NESTED_RUN.replace(false) || run {
             while let Ok(command) = rx.try_recv() {
-                if let ToHelper::AnnotatePrefs(prefs) = command {
-                    annotate_prefs = prefs;
-                    continue;
-                }
-                let ToHelper::Run {
-                    action,
-                    trigger_window,
-                    settings,
-                } = command
-                else {
-                    continue;
+                let (action, trigger_window, settings) = match command {
+                    ToHelper::AnnotatePrefs(prefs) => {
+                        annotate_prefs = prefs;
+                        continue;
+                    }
+                    ToHelper::Language { tag } => {
+                        language = tag;
+                        continue;
+                    }
+                    ToHelper::Run {
+                        action,
+                        trigger_window,
+                        settings,
+                    } => (action, trigger_window, settings),
+                    _ => continue,
                 };
                 #[cfg(feature = "shot-test-actions")]
                 let testing = screen.state().overlay;
@@ -177,12 +187,14 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     output.reset();
                     if settings.hide_pins {
                         hidden = Some(board.hide_visible_for_capture());
+                        pins.follow(&board);
                         #[cfg(feature = "shot-test-actions")]
                         screen.hide_for_capture();
                     }
                     // Empty if the pins were just hidden for this capture.
-                    let pins = board.visible_content_rects();
-                    match overlay::Overlay::open(trigger_window, &settings, annotate_prefs, &pins) {
+                    let shown = board.visible_content_rects();
+                    match overlay::Overlay::open(trigger_window, &settings, annotate_prefs, &shown)
+                    {
                         Ok(opened) => capture = opened,
                         Err(n) => report(FromHelper::Notice(n)),
                     }
@@ -225,6 +237,8 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         }
         output.after_dispatch();
         let copying = board.poll_copies(time);
+        let mut notify = |notice| report(FromHelper::Notice(notice));
+        let copying = pins.poll(&board, language.as_deref(), time, &mut notify) || copying;
         #[cfg(feature = "shot-test-actions")]
         let copying = screen.poll(time) || copying;
         if copying {
@@ -240,6 +254,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = screen.state();
         #[cfg(not(feature = "shot-test-actions"))]
         let state = State::default();
+        let state = pins.merge_state(state);
         let state = capture
             .as_ref()
             .map_or(state, |active| active.merge_state(state));

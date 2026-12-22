@@ -189,6 +189,15 @@ impl<C: Child> Supervisor<C> {
         // Snapshot the wait first. When it is signalled, all the child's
         // writes precede this drain. Otherwise check again next iteration.
         let exited = self.child.as_ref().is_some_and(Child::exited);
+        // Before a Ready in the pipe, which passes the language on and then
+        // the pending Run.
+        let command = match command {
+            Some(Command::Control(event @ Event::Language(_))) => {
+                self.handle(now, event, None);
+                None
+            }
+            other => other,
+        };
         while let Some(msg) = self.child.as_mut().and_then(|c| self.input.next(c)) {
             #[cfg(feature = "shot-test-actions")]
             if let Ok(FromHelper::State(state)) = &msg {
@@ -810,6 +819,11 @@ pub(super) fn update_save_options(settings: &ft_shot_core::settings::Settings) {
     });
 }
 
+/// Not part of `update_save_options`: the helper cannot ask for this one.
+pub(super) fn update_language(settings: &ft_shot_core::settings::Settings) {
+    submit(Command::Control(Event::Language(settings.language.clone())));
+}
+
 pub(super) fn stop() {
     MAIL.with(|m| m.take());
 }
@@ -1170,6 +1184,43 @@ mod tests {
         assert_eq!(s.peer().recv(), run(2));
         assert!(replies.try_recv().is_err());
         host().0.ready(0);
+    }
+
+    #[test]
+    fn a_language_changed_during_startup_arrives_before_the_first_run() {
+        let (mut s, _replies) = host();
+        let set = |tag: Option<&str>| Command::Control(Event::Language(tag.map(str::to_owned)));
+        let told = |tag: Option<&str>| ToHelper::Language {
+            tag: tag.map(str::to_owned),
+        };
+        s.step(0, Some(set(None)));
+        assert!(s.child.is_none());
+        s.step(1, Some(Command::Run(run(1))));
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.step(2, Some(set(Some("ja"))));
+        s.peer().say(FromHelper::Ready {});
+        s.step(3, None);
+        assert_eq!(s.peer().recv(), told(Some("ja")));
+        assert_eq!(s.peer().recv(), run(1));
+        // An unrelated setting was saved in between.
+        s.step(4, Some(set(Some("ja"))));
+        s.step(5, Some(set(None)));
+        assert_eq!(s.peer().recv(), told(None));
+    }
+
+    #[test]
+    fn a_language_changed_as_the_helper_gets_ready_is_the_only_one_sent() {
+        let (mut s, _replies) = host();
+        let set = |tag: &str| Command::Control(Event::Language(Some(tag.to_owned())));
+        s.step(0, Some(set("en-US")));
+        s.step(1, Some(Command::Run(run(1))));
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        // Both wait for the same turn of the worker.
+        s.peer().say(FromHelper::Ready {});
+        s.step(2, Some(set("ja")));
+        let tag = Some("ja".to_owned());
+        assert_eq!(s.peer().recv(), ToHelper::Language { tag });
+        assert_eq!(s.peer().recv(), run(1));
     }
 
     #[test]
