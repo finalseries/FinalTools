@@ -3648,8 +3648,8 @@ mod panel_tests {
         }
     }
 
-    /// A plug-in that saves what is typed.
-    fn saving(keeper: Option<Keeper>) -> (Plugins, Rc<RefCell<Vec<Task>>>, Seen) {
+    /// A plug-in that saves what is typed, to be opened once.
+    fn saver(keeper: Option<Keeper>) -> (Box<dyn Runtime>, Seen) {
         let script: Script = Box::new(|got, _| {
             Ok(match got {
                 Got::Open => vec![ui(node("t", Kind::Divider))],
@@ -3659,10 +3659,15 @@ mod panel_tests {
         });
         let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
         let once = Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures);
-        let runtime: Box<dyn Runtime> = match keeper {
-            Some(k) => Box::new(Kept(once, k)),
-            None => Box::new(once),
-        };
+        match keeper {
+            Some(k) => (Box::new(Kept(once, k)), seen),
+            None => (Box::new(once), seen),
+        }
+    }
+
+    /// The same, opened.
+    fn saving(keeper: Option<Keeper>) -> (Plugins, Rc<RefCell<Vec<Task>>>, Seen) {
+        let (runtime, seen) = saver(keeper);
         let (mut p, tasks) = Plugins::stepped(runtime, loopback_system(), None);
         assert!(p.open_row(0, "p").is_some());
         run_dry(&mut p, &tasks, &mut |_, _| {});
@@ -3718,6 +3723,7 @@ mod panel_tests {
         let (first, newest) = (p.open.as_ref().unwrap().gen, p.newest["p"].clone());
         p.close();
         assert_eq!(newest.load(Ordering::SeqCst), first, "closed, and still the newest: its save would be done");
+        p.runtime = saver(Some(keeper.clone())).0;
         assert!(p.open_row(0, "p").is_some());
         p.input("newer");
         run_dry(&mut p, &tasks, &mut |_, _| {});

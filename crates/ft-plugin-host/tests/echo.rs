@@ -213,7 +213,9 @@ fn a_record_is_handed_over_at_open_and_saved_through_the_program() {
 /// An answer that comes twice does not close a request of another kind that has its number by then.
 #[test]
 fn an_answer_closes_only_a_request_of_its_own_kind() {
-    let (mut s, _) = Session::open_with_record(&Engine::new(), echo_plugin(), echo_wasm(), Limits::default(), Stop::new(), Record::Empty).unwrap();
+    let mut all = echo_plugin().to_manifest();
+    all.permissions.files.push(manifest::FileAccess::Write);
+    let (mut s, _) = Session::open_with_record(&Engine::new(), manifest::check(&all).unwrap(), echo_wasm(), Limits::default(), Stop::new(), Record::Empty).unwrap();
     s.input("!save x ;").unwrap();
     assert!(s.http(RequestId(0), HttpOutcome::Unreachable, vec![]).unwrap().is_empty());
     assert!(s.file_read(RequestId(0), FileOutcome::Failed, vec![]).unwrap().is_empty());
