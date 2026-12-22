@@ -6,7 +6,7 @@ use super::{
 };
 use ft_screenshot::loupe::draw;
 use ft_shot_core::{
-    loupe::{block_side, coordinates, place, ColorCode, Conditions, CELLS},
+    loupe::{block_side, coordinates, place, ColorCode, Conditions, COLUMNS, ROWS},
     region::Placement,
     settings::ColorFormat,
 };
@@ -144,14 +144,14 @@ impl Surface {
             {
                 return Err(Notice::OutOfMemory);
             }
-            let (mut width, mut line) = (CELLS * block_side(dpi), 0);
+            let (mut width, mut line) = (COLUMNS * block_side(dpi), 0);
             let pad = px(dpi, 6);
             for text in LONGEST {
                 let size = extent(dc.0, text).ok_or(Notice::OutOfMemory)?;
                 width = width.max(size.cx + 2 * pad);
                 line = line.max(size.cy);
             }
-            let height = CELLS * block_side(dpi) + 2 * line + 2 * pad;
+            let height = ROWS * block_side(dpi) + 2 * line + 2 * pad;
             let len = width as usize * height as usize * 4;
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -207,7 +207,7 @@ impl Surface {
             };
             ok &= SetDCBrushColor(self.dc.0, COLORREF(PANEL)).0 != u32::MAX
                 && FillRect(self.dc.0, &all, brush) != 0;
-            let mut y = CELLS * side + pad;
+            let mut y = ROWS * side + pad;
             for text in lines {
                 let text: Vec<_> = text.encode_utf16().collect();
                 ok &= TextOutW(self.dc.0, pad, y, &text).as_bool();

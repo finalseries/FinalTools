@@ -16,7 +16,10 @@ fn clipped_mosaic_averages_every_edge_block_and_black_gap() {
             w as u32,
             h as u32,
             &base,
-            &[Mark::Mosaic { bounds }],
+            &[Mark::Mosaic {
+                bounds,
+                size: Thickness::MEDIUM,
+            }],
             None,
             &Font,
         )
@@ -57,6 +60,7 @@ fn clipped_mosaic_averages_every_edge_block_and_black_gap() {
         5,
         &mut buf,
         &Mark::Mosaic {
+            size: Thickness::MEDIUM,
             bounds: rect(-7, -7, 20, 20),
         },
         &Font,
@@ -77,7 +81,10 @@ fn blur_matches_clamped_convolution_and_preserves_exterior() {
             pitch as u32,
             (h + 4) as u32,
             &mut output,
-            &Mark::Blur { bounds },
+            &Mark::Blur {
+                bounds,
+                size: Thickness::MEDIUM,
+            },
             &Font,
         )
         .unwrap();
@@ -165,6 +172,7 @@ fn blur_suppresses_all_three_text_sizes() {
         H as u32,
         &mut buf,
         &Mark::Blur {
+            size: Thickness::MEDIUM,
             bounds: rect(4, 4, 348, 180),
         },
         &Font,
@@ -189,7 +197,16 @@ fn redactions_read_prior_marks_and_draft_is_last() {
         color,
     };
     let bounds = rect(0, 0, 96, 96);
-    for mask in [Mark::Mosaic { bounds }, Mark::Blur { bounds }] {
+    for mask in [
+        Mark::Mosaic {
+            bounds,
+            size: Thickness::MEDIUM,
+        },
+        Mark::Blur {
+            bounds,
+            size: Thickness::MEDIUM,
+        },
+    ] {
         let marks = [line(48, Color::RED), mask];
         let draft = line(50, Color::BLUE);
         let base = WHITE.repeat(96 * 96);

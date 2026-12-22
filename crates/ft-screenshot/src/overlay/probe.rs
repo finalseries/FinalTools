@@ -40,8 +40,8 @@ pub(super) fn handle(overlay: &Overlay, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             overlay
                 .toolbar
                 .get()
-                .and_then(|bar| toolbar::slots(bar).nth(l.0 as usize))
-                .map(|slot| slot.2),
+                .and_then(|bar| toolbar::slots(bar).get(l.0 as usize).copied())
+                .map(|(_, slot)| slot),
             w.0 - 23,
         ),
         27..=30 => coordinate(shown(overlay).map(|v| v.at.rect), w.0 - 27),

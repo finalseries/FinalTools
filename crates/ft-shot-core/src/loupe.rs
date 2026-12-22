@@ -7,22 +7,23 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Physical pixels shown on each side of the target pixel.
-pub const RADIUS: i32 = 7;
-pub const CELLS: i32 = 2 * RADIUS + 1;
+/// Physical pixels shown, with the target in the middle of both.
+pub const COLUMNS: i32 = 15;
+pub const ROWS: i32 = 9;
 
-/// SC-REQ-605. Ten logical pixels, rounded down at the loupe's own monitor.
+/// Sixteen logical pixels, so that each one can be told from the next.
+/// Rounded down at the loupe's own monitor.
 pub fn block_side(dpi: u32) -> i32 {
-    (u64::from(dpi) * 10 / 96) as i32
+    (u64::from(dpi) * 16 / 96) as i32
 }
 
 /// Row-major desktop coordinates. The range never shifts at a desktop edge,
 /// so the target is always the middle one (SC-REQ-607, 608).
 pub fn samples(target: Point) -> impl Iterator<Item = Point> {
-    (-RADIUS..=RADIUS).flat_map(move |dy| {
-        (-RADIUS..=RADIUS).map(move |dx| Point {
-            x: target.x + dx,
-            y: target.y + dy,
+    (0..ROWS).flat_map(move |row| {
+        (0..COLUMNS).map(move |column| Point {
+            x: target.x - COLUMNS / 2 + column,
+            y: target.y - ROWS / 2 + row,
         })
     })
 }

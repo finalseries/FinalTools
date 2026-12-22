@@ -1,120 +1,474 @@
-//! Physical hit targets and painting share the same half-open rectangles.
-use super::{
-    frame::{local, px},
-    *,
-};
-use crate::annotate_win::color_picker::color_to_colorref;
+//! Where everything on the glass is. Painting and hit tests share the same
+//! half-open rectangles, in physical pixels.
+//!
+//! The main row holds the tools and what happens to the picture. The second
+//! row adjusts the tool or the layer at hand, and is there only for one. The
+//! palette opens from the one colour button in it.
+use super::*;
 use ft_shot_core::{
     annotate::{Color, Thickness, Tool},
     region::Item,
 };
-use windows::Win32::Foundation::COLORREF;
+
+mod paint;
+pub(super) use paint::{paint, Cache};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Button {
+    /// No tool: takes hold of the layers and of the selection.
+    Pointer,
     Tool(Tool),
     Undo,
     Redo,
-    Weight(Thickness),
-    Swatch(Color),
-    Current,
-    More,
+    Recognize,
     Output(Selection),
     SaveAs,
     Cancel,
-}
-
-use Button::{Cancel, Output, SaveAs};
-type Entry = (Button, &'static str);
-const TOOLS: [Entry; 11] = [
-    (Button::Tool(Tool::Rect), "矩形"),
-    (Button::Tool(Tool::Ellipse), "椭圆"),
-    (Button::Tool(Tool::Arrow), "箭头"),
-    (Button::Tool(Tool::Line), "直线"),
-    (Button::Tool(Tool::Freehand), "画笔"),
-    (Button::Tool(Tool::Text), "文字"),
-    (Button::Tool(Tool::Number), "编号"),
-    (Button::Tool(Tool::Mosaic), "马赛克"),
-    (Button::Tool(Tool::Blur), "模糊"),
-    (Button::Undo, "撤销"),
-    (Button::Redo, "重做"),
-];
-
-const STYLE: [Entry; 11] = [
-    (Button::Weight(Thickness::Thin), "细"),
-    (Button::Weight(Thickness::Medium), "中"),
-    (Button::Weight(Thickness::Thick), "粗"),
-    (Button::Swatch(Color::RED), ""),
-    (Button::Swatch(Color::YELLOW), ""),
-    (Button::Swatch(Color::GREEN), ""),
-    (Button::Swatch(Color::BLUE), ""),
-    (Button::Swatch(Color::BLACK), ""),
-    (Button::Swatch(Color::WHITE), ""),
-    (Button::Current, "当前"),
-    (Button::More, "更多颜色…"),
-];
-const BUTTONS: [(Button, &str); 4] = [
-    (Output(Selection::Copy), "复制"),
-    (Output(Selection::Save), "保存"),
-    (Output(Selection::Pin), "贴图"),
-    (Cancel, "取消"),
-];
-
-const RECOVERY: [(Button, &str); 5] = [
-    BUTTONS[0],
-    BUTTONS[1],
-    (SaveAs, "另存为…"),
-    BUTTONS[2],
-    BUTTONS[3],
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Bar {
-    pub rect: DesktopRect,
-    pub monitor: Monitor,
-    buttons: &'static [Entry],
-    expanded: bool,
-}
-
-impl Bar {
-    pub fn grip(self) -> Option<DesktopRect> {
-        self.expanded.then(|| DesktopRect {
-            right: self.rect.left + px(self.monitor.dpi, 16).min(self.rect.width() / 4),
-            ..self.rect
-        })
-    }
-
-    pub fn at(mut self, origin: Point) -> Self {
-        let screen = self.monitor.rect;
-        let (w, h) = (self.rect.width(), self.rect.height());
-        let left = origin.x.clamp(screen.left, screen.right - w);
-        let top = origin.y.clamp(screen.top, screen.bottom - h);
-        self.rect = DesktopRect {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        };
-        self
-    }
+    Size,
+    /// Opens and closes the palette.
+    Color,
+    LayerUp,
+    LayerDown,
+    LayerDelete,
+    /// Saturation and value.
+    Shade,
+    Hue,
+    Swatch(Color),
+    More,
 }
 
 impl Button {
     pub fn enabled(self) -> bool {
         match self {
-            Button::Current => false,
-            Output(action) => super::output::available(action),
+            Button::Output(action) => super::output::available(action),
             _ => true,
         }
     }
 
     pub fn active(self, busy: bool) -> bool {
-        self.enabled() && (!busy || self == Cancel)
+        self.enabled() && (!busy || self == Button::Cancel)
+    }
+
+    /// Follows the pointer from the press on, instead of acting on release.
+    pub fn slides(self) -> bool {
+        matches!(self, Button::Size | Button::Shade | Button::Hue)
+    }
+
+    /// Changes how the text that is being typed looks.
+    pub fn styles(self) -> bool {
+        self.slides() || matches!(self, Button::Color | Button::Swatch(_) | Button::More)
+    }
+
+    fn name(self, mask: bool) -> &'static str {
+        match self {
+            Button::Pointer => "选择与移动",
+            Button::Tool(tool) => match tool {
+                Tool::Rect => "矩形",
+                Tool::Ellipse => "椭圆",
+                Tool::Arrow => "箭头",
+                Tool::Line => "直线",
+                Tool::Freehand => "画笔",
+                Tool::Text => "文字",
+                Tool::Number => "编号",
+                Tool::Mosaic => "马赛克",
+                Tool::Blur => "模糊",
+            },
+            Button::Undo => "撤销 Ctrl+Z",
+            Button::Redo => "重做 Ctrl+Y",
+            Button::Recognize => "识别文字",
+            Button::Output(Selection::Copy) => "复制到剪贴板 Enter",
+            Button::Output(Selection::Pin) => "贴图",
+            Button::Output(_) => "保存",
+            Button::SaveAs => "另存为…",
+            Button::Cancel => "放弃截图 Esc",
+            Button::Size if mask => "强度",
+            Button::Size => "粗细",
+            Button::Color => "颜色",
+            Button::LayerUp => "上移一层",
+            Button::LayerDown => "下移一层",
+            Button::LayerDelete => "删除图层 Delete",
+            Button::Shade | Button::Hue | Button::Swatch(_) | Button::More => "",
+        }
     }
 }
 
-pub(super) fn place(layout: &Layout, selection: DesktopRect, recovery: bool) -> Option<Bar> {
-    place_rows(layout, selection, recovery, false)
+/// One piece of a row, from left to right.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Piece {
+    Button(Button),
+    Space,
+    Rule,
+    Grip,
+    /// Which layer is selected.
+    Layer,
+}
+
+// Logical pixels.
+const MAIN: i32 = 52;
+const SUB: i32 = 44;
+const GAP: i32 = 8;
+const BUTTON: i32 = 38;
+const TIP: i32 = 28;
+const PALETTE: (i32, i32) = (232, 258);
+/// How far shadows and the light of the glass reach.
+const SHADOW: i32 = 20;
+/// The first tool, and with it the second row, start here.
+const TOOLS: i32 = 150;
+/// The track in the size control, from its left edge.
+const TRACK: (i32, i32) = (24, 146);
+
+fn at(dpi: u32, n: i32) -> i32 {
+    (dpi as i32 * n + 48) / 96
+}
+
+fn main_row(recovery: bool) -> impl Iterator<Item = (Piece, i32)> {
+    let button = |b| (Piece::Button(b), BUTTON);
+    let tools = [
+        Button::Pointer,
+        Button::Tool(Tool::Rect),
+        Button::Tool(Tool::Ellipse),
+        Button::Tool(Tool::Arrow),
+        Button::Tool(Tool::Line),
+        Button::Tool(Tool::Freehand),
+        Button::Tool(Tool::Text),
+        Button::Tool(Tool::Number),
+        Button::Tool(Tool::Mosaic),
+        Button::Tool(Tool::Blur),
+    ];
+    let rule = (Piece::Rule, 13);
+    [
+        (Piece::Space, 8),
+        (Piece::Button(Button::Output(Selection::Copy)), 112),
+        (Piece::Space, 8),
+        (Piece::Grip, 14),
+        (Piece::Space, 8),
+    ]
+    .into_iter()
+    .chain(tools.map(button))
+    .chain([rule, button(Button::Undo), button(Button::Redo), rule])
+    .chain(
+        [
+            Button::Recognize,
+            Button::Output(Selection::Pin),
+            Button::Output(Selection::Save),
+        ]
+        .map(button),
+    )
+    .chain(recovery.then_some(button(Button::SaveAs)))
+    .chain([rule, button(Button::Cancel), (Piece::Space, 8)])
+}
+
+fn sub_row(sub: Sub) -> impl Iterator<Item = (Piece, i32)> {
+    let rule = (Piece::Rule, 13);
+    [(Piece::Space, 8), (Piece::Button(Button::Size), 206)]
+        .into_iter()
+        .chain(
+            (!sub.mask)
+                .then_some([rule, (Piece::Button(Button::Color), 56)])
+                .into_iter()
+                .flatten(),
+        )
+        .chain(
+            sub.layer
+                .then_some([
+                    rule,
+                    (Piece::Layer, 76),
+                    (Piece::Button(Button::LayerUp), 36),
+                    (Piece::Button(Button::LayerDown), 36),
+                    (Piece::Button(Button::LayerDelete), 36),
+                ])
+                .into_iter()
+                .flatten(),
+        )
+        .chain([(Piece::Space, 8)])
+}
+
+fn width(row: impl Iterator<Item = (Piece, i32)>) -> i32 {
+    row.map(|(_, w)| w).sum()
+}
+
+fn lay(
+    pane: DesktopRect,
+    dpi: u32,
+    row: impl Iterator<Item = (Piece, i32)>,
+) -> impl Iterator<Item = (Piece, DesktopRect)> {
+    let mut x = 0;
+    row.map(move |(piece, w)| {
+        let left = pane.left + at(dpi, x);
+        x += w;
+        let right = pane.left + at(dpi, x);
+        (
+            piece,
+            DesktopRect {
+                left,
+                right,
+                ..pane
+            },
+        )
+    })
+}
+
+/// What the second row is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Sub {
+    pub mask: bool,
+    pub layer: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Bar {
+    /// The main row.
+    pub rect: DesktopRect,
+    pub monitor: Monitor,
+    /// That of the monitor, or less where the row would not fit.
+    dpi: u32,
+    recovery: bool,
+    /// The second row is above the main one.
+    above: bool,
+    pub sub: Option<Sub>,
+    pub palette: bool,
+    pub hover: Option<Button>,
+}
+
+fn inside(r: DesktopRect, screen: DesktopRect) -> DesktopRect {
+    let left = r.left.min(screen.right - r.width()).max(screen.left);
+    let top = r.top.min(screen.bottom - r.height()).max(screen.top);
+    DesktopRect {
+        left,
+        top,
+        right: left + r.width(),
+        bottom: top + r.height(),
+    }
+}
+
+fn grown(r: DesktopRect, by: i32) -> DesktopRect {
+    DesktopRect {
+        left: r.left - by,
+        top: r.top - by,
+        right: r.right + by,
+        bottom: r.bottom + by,
+    }
+}
+
+impl Bar {
+    fn px(self, n: i32) -> i32 {
+        at(self.dpi, n)
+    }
+
+    pub fn at(mut self, origin: Point) -> Self {
+        let (w, h) = (self.rect.width(), self.rect.height());
+        let moved = DesktopRect {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + w,
+            bottom: origin.y + h,
+        };
+        self.rect = inside(moved, self.monitor.rect);
+        self.above = self.rect.bottom + self.px(GAP + SUB) > self.monitor.rect.bottom;
+        self
+    }
+
+    /// A pane beside `of`, on the side that is asked for if it fits there.
+    fn beside(self, of: DesktopRect, left: i32, (w, h): (i32, i32), above: bool) -> DesktopRect {
+        let screen = self.monitor.rect;
+        let gap = self.px(GAP);
+        let (over, under) = (of.top - gap - h, of.bottom + gap);
+        let fits = |top: i32| top >= screen.top && top + h <= screen.bottom;
+        let order = if above { [over, under] } else { [under, over] };
+        let top = order.into_iter().find(|&t| fits(t)).unwrap_or(order[0]);
+        let r = DesktopRect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        inside(r, screen)
+    }
+
+    fn sub_rect(self) -> Option<DesktopRect> {
+        let w = self.px(width(sub_row(self.sub?)));
+        let left = self.rect.left + self.px(TOOLS);
+        Some(self.beside(self.rect, left, (w, self.px(SUB)), self.above))
+    }
+
+    /// Both rows together.
+    fn rows(self) -> DesktopRect {
+        self.sub_rect().map_or(self.rect, |s| DesktopRect {
+            left: self.rect.left.min(s.left),
+            top: self.rect.top.min(s.top),
+            right: self.rect.right.max(s.right),
+            bottom: self.rect.bottom.max(s.bottom),
+        })
+    }
+
+    fn palette_rect(self) -> Option<DesktopRect> {
+        let button = self
+            .sub_slots()
+            .find(|(b, _)| self.palette && *b == Button::Color)?
+            .1;
+        let size = (self.px(PALETTE.0), self.px(PALETTE.1));
+        let left = button.left - self.px(12);
+        Some(self.beside(self.rows(), left, size, self.above))
+    }
+
+    fn mask(self) -> bool {
+        self.sub.is_some_and(|s| s.mask)
+    }
+
+    /// The name of the button under the pointer, on the far side of its row.
+    fn tip(self) -> Option<(&'static str, DesktopRect)> {
+        let button = self.hover.filter(|_| !self.palette)?;
+        let text = button.name(self.mask());
+        let (_, slot) = slots(self).into_iter().find(|(b, _)| *b == button)?;
+        // Wide enough for every one of them in the font it is written in.
+        let em: i32 = text
+            .chars()
+            .map(|c| if c.is_ascii() { 8 } else { 14 })
+            .sum();
+        let size = (self.px(em + 20), self.px(TIP));
+        let left = slot.left.midpoint(slot.right) - size.0 / 2;
+        let main = slot.top == self.rect.top;
+        let of = if main && self.sub.is_none() {
+            self.rect
+        } else {
+            self.rows()
+        };
+        (!text.is_empty()).then(|| (text, self.beside(of, left, size, main != self.above)))
+    }
+
+    fn panes(self) -> impl Iterator<Item = DesktopRect> {
+        [self.palette_rect(), self.sub_rect(), Some(self.rect)]
+            .into_iter()
+            .flatten()
+    }
+
+    /// Everything that is painted, with the shadows.
+    pub fn area(self) -> DesktopRect {
+        let tip = self.tip().map(|(_, r)| r);
+        let all = self.panes().chain(tip).reduce(|a, b| DesktopRect {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        });
+        let all = grown(all.unwrap_or(self.rect), self.px(SHADOW) + 1);
+        all.intersection(self.monitor.rect).unwrap_or(self.rect)
+    }
+
+    fn main_pieces(self) -> impl Iterator<Item = (Piece, DesktopRect)> {
+        lay(self.rect, self.dpi, main_row(self.recovery))
+    }
+
+    fn main_slots(self) -> impl Iterator<Item = (Button, DesktopRect)> {
+        self.main_pieces().filter_map(button_of)
+    }
+
+    fn sub_pieces(self) -> impl Iterator<Item = (Piece, DesktopRect)> {
+        let row = self.sub_rect().zip(self.sub);
+        row.into_iter()
+            .flat_map(move |(r, sub)| lay(r, self.dpi, sub_row(sub)))
+    }
+
+    fn sub_slots(self) -> impl Iterator<Item = (Button, DesktopRect)> {
+        self.sub_pieces().filter_map(button_of)
+    }
+
+    fn palette_slots(self) -> Vec<(Button, DesktopRect)> {
+        let Some(r) = self.palette_rect() else {
+            return Vec::new();
+        };
+        let part = |x, y, w, h| DesktopRect {
+            left: r.left + self.px(x),
+            top: r.top + self.px(y),
+            right: r.left + self.px(x + w),
+            bottom: r.top + self.px(y + h),
+        };
+        let mut slots = vec![
+            (Button::Shade, part(12, 12, 208, 132)),
+            (Button::Hue, part(12, 154, 208, 16)),
+        ];
+        slots.extend(
+            (0..)
+                .zip(Color::PALETTE)
+                .map(|(i, color)| (Button::Swatch(color), part(12 + 35 * i, 180, 33, 32))),
+        );
+        slots.push((Button::More, part(112, 218, 108, 30)));
+        slots
+    }
+
+    fn slot(self, button: Button) -> Option<DesktopRect> {
+        let mut slots = slots(self).into_iter();
+        slots.find(|(b, _)| *b == button).map(|(_, r)| r)
+    }
+
+    fn sizes(self) -> (i32, i32) {
+        let least = if self.mask() {
+            Thickness::MEDIUM
+        } else {
+            Thickness::MIN
+        };
+        let of = |t| i32::from(u8::from(t));
+        (of(least), of(Thickness::MAX))
+    }
+
+    fn track(self) -> Option<(i32, i32)> {
+        let slot = self.slot(Button::Size)?;
+        Some((slot.left + self.px(TRACK.0), slot.left + self.px(TRACK.1)))
+    }
+
+    /// What to call a size. Redactions start at the least one that is safe.
+    fn number(self, size: Thickness) -> i32 {
+        i32::from(u8::from(size)) - self.sizes().0 + 1
+    }
+
+    /// The size for a pointer at this place of the control.
+    pub fn size_at(self, x: i32) -> Option<Thickness> {
+        let ((lo, hi), (from, to)) = (self.sizes(), self.track()?);
+        let along = (x.clamp(from, to) - from) * (hi - lo);
+        Some(Thickness::clamped(
+            lo + (along + (to - from) / 2) / (to - from),
+        ))
+    }
+
+    fn knob(self, size: Thickness) -> Option<i32> {
+        let ((lo, hi), (from, to)) = (self.sizes(), self.track()?);
+        let n = i32::from(u8::from(size)).clamp(lo, hi);
+        Some(from + (to - from) * (n - lo) / (hi - lo))
+    }
+
+    /// Where in one of the fields of the palette a point is, from 0 to 1.
+    pub fn place_in(self, button: Button, p: Point) -> Option<(f32, f32)> {
+        let r = self.slot(button)?;
+        let part = |p: i32, lo: i32, hi: i32| {
+            (p.clamp(lo, hi - 1) - lo) as f32 / (hi - 1 - lo).max(1) as f32
+        };
+        Some((part(p.x, r.left, r.right), part(p.y, r.top, r.bottom)))
+    }
+
+    /// Blank glass moves the whole bar.
+    pub fn grips(self, p: Point) -> bool {
+        self.panes().any(|r| r.contains(p)) && hit(self, p).is_none()
+    }
+
+    #[cfg(test)]
+    pub fn grip(self) -> Point {
+        let r = self
+            .main_pieces()
+            .find(|(piece, _)| *piece == Piece::Grip)
+            .unwrap()
+            .1;
+        Point {
+            x: r.left.midpoint(r.right),
+            y: r.top.midpoint(r.bottom),
+        }
+    }
+}
+
+fn button_of((piece, r): (Piece, DesktopRect)) -> Option<(Button, DesktopRect)> {
+    match piece {
+        Piece::Button(b) => Some((b, r)),
+        _ => None,
+    }
 }
 
 pub(super) fn for_purpose(
@@ -126,50 +480,37 @@ pub(super) fn for_purpose(
     if purpose == Purpose::Ocr {
         return None;
     }
-    place_rows(layout, selection, recovery, true).or_else(|| place(layout, selection, recovery))
-}
-
-fn place_rows(
-    layout: &Layout,
-    selection: DesktopRect,
-    recovery: bool,
-    expanded: bool,
-) -> Option<Bar> {
     // Measure on the monitor chosen by Layout, including when the anchor is in a gap.
-    let screen = layout
-        .place(selection, Item::Toolbar, |_| (1, 1))?
-        .monitor
-        .rect;
-    let width = match (expanded, recovery) {
-        (true, true) => 840,
-        (true, false) => 760,
-        (false, true) => 350,
-        (false, false) => 248,
-    };
-    let mut p = layout.place(selection, Item::Toolbar, |dpi| {
-        (
-            px(dpi, width).min(screen.width()),
-            px(dpi, if expanded { 82 } else { 44 }),
-        )
-    })?;
-    let gap = px(p.monitor.dpi, 6);
-    let r = &mut p.rect;
-    if r.top >= selection.bottom {
-        r.top += gap;
-    } else {
+    let monitor = layout.place(selection, Item::Toolbar, |_| (1, 1))?.monitor;
+    let screen = monitor.rect;
+    let w = width(main_row(recovery));
+    let rows = MAIN + GAP + SUB;
+    let fit = |size: i32, n: i32| (i64::from(size) * 96 / i64::from(n)) as u32;
+    let dpi = monitor
+        .dpi
+        .min(fit(screen.width(), w))
+        .min(fit(screen.height(), rows + 8))
+        .max(1);
+    let gap = at(dpi, 8);
+    let size = (at(dpi, w).max(1), at(dpi, rows).max(1) + gap);
+    // Room for both rows, so that the second one never moves the first.
+    let mut r = layout.place(selection, Item::Toolbar, |_| size)?.rect;
+    let above = r.top < selection.bottom;
+    if above {
         r.bottom -= gap;
+    } else {
+        r.top += gap;
     }
     // Both controls can go above a narrow selection. Stack them if space
     // allows, or move the bar to the inside edge.
     if let Some(label) =
-        frame::dimensions(layout, selection).filter(|label| label.rect.intersection(*r).is_some())
+        frame::dimensions(layout, selection).filter(|label| label.rect.intersection(r).is_some())
     {
-        let screen = p.monitor.rect;
         let height = r.height();
-        let above = label.rect.top - height;
+        let over = label.rect.top - height;
         let inside = selection.bottom.min(screen.bottom) - height - gap;
         let below = label.rect.bottom + gap;
-        r.top = [above, inside, below, screen.top, screen.bottom - height]
+        r.top = [over, inside, below, screen.top, screen.bottom - height]
             .into_iter()
             .find(|&y| {
                 y >= screen.top
@@ -179,165 +520,59 @@ fn place_rows(
             .unwrap_or(r.top);
         r.bottom = r.top + height;
     }
+    if r.intersection(selection).is_some() {
+        // Over the picture: away from the edge, with room for a name below.
+        let up = at(dpi, TIP + 2 * GAP) - gap;
+        let left = at(dpi, 12).min((r.left - screen.left).max(0));
+        if r.top - up >= screen.top && r.bottom >= screen.bottom - gap {
+            (r.top, r.bottom) = (r.top - up, r.bottom - up);
+        }
+        if r.right > screen.right - left {
+            (r.left, r.right) = (r.left - left, r.right - left);
+        }
+    }
+    let main = at(dpi, MAIN).max(1);
+    let rect = if above {
+        DesktopRect {
+            top: r.bottom - main,
+            ..r
+        }
+    } else {
+        DesktopRect {
+            bottom: r.top + main,
+            ..r
+        }
+    };
     Some(Bar {
-        rect: p.rect,
-        monitor: p.monitor,
-        expanded,
-        buttons: if recovery { &RECOVERY } else { &BUTTONS },
+        rect,
+        monitor,
+        dpi,
+        recovery,
+        above,
+        sub: None,
+        palette: false,
+        hover: None,
     })
 }
 
-// Weighted columns keep the longer labels readable on narrower monitors.
-pub(super) fn slots(p: Bar) -> impl Iterator<Item = (Button, &'static str, DesktopRect)> {
-    let mut r = p.rect;
-    if let Some(grip) = p.grip() {
-        r.left = grip.right;
-    }
-    let split = if p.expanded {
-        r.top.midpoint(r.bottom)
-    } else {
-        r.bottom
-    };
-    let tools = if p.expanded { &TOOLS[..] } else { &[] };
-    let style = if p.expanded { &STYLE[..] } else { &[] };
-    fn row(
-        r: DesktopRect,
-        entries: impl Iterator<Item = Entry> + Clone,
-        top: i32,
-        bottom: i32,
-    ) -> impl Iterator<Item = (Button, &'static str, DesktopRect)> {
-        let weight = |b| match b {
-            Button::More => 5,
-            Button::Current | SaveAs => 4,
-            Button::Tool(Tool::Mosaic) => 3,
-            _ => 2,
-        };
-        let total: i32 = entries.clone().map(|(b, _)| weight(b)).sum();
-        let mut column = 0;
-        entries.map(move |(b, label)| {
-            let edge = |i| r.left + r.width() * i / total;
-            let left = edge(column);
-            column += weight(b);
-            (
-                b,
-                label,
-                DesktopRect {
-                    left,
-                    right: edge(column),
-                    top,
-                    bottom,
-                },
-            )
-        })
-    }
-    row(r, tools.iter().chain(p.buttons).copied(), r.top, split).chain(row(
-        r,
-        style.iter().copied(),
-        split,
-        r.bottom,
-    ))
+/// Main row, second row, palette.
+pub(super) fn slots(p: Bar) -> Vec<(Button, DesktopRect)> {
+    p.main_slots()
+        .chain(p.sub_slots())
+        .chain(p.palette_slots())
+        .collect()
 }
 
+/// The gaps between the panes belong to the picture behind them.
 pub(super) fn hit(p: Bar, at: Point) -> Option<Button> {
-    if !p.rect.contains(at) {
-        return None;
-    }
-    slots(p).find_map(|(button, _, rect)| rect.contains(at).then_some(button))
-}
-
-pub(super) fn paint(dc: HDC, p: Bar, font: HFONT, down: Option<Button>, overlay: &Overlay) -> bool {
-    // Paint after the frozen back buffer, clipped by BeginPaint.
-    unsafe {
-        let saved = SaveDC(dc);
-        if saved == 0 {
-            return false;
-        }
-        let mut ok = !SelectObject(dc, font.into()).is_invalid() && SetBkMode(dc, TRANSPARENT) != 0;
-        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-        let screen = p.monitor.rect;
-        let fill = |r: &windows::Win32::Foundation::RECT, color| {
-            SetDCBrushColor(dc, COLORREF(color)).0 != u32::MAX && FillRect(dc, r, brush) != 0
-        };
-        ok &= fill(&local(p.rect, screen), 0x30221b);
-        if let Some(grip) = p.grip() {
-            let dot = px(p.monitor.dpi, 3).min(grip.width() / 4);
-            let cx = grip.left.midpoint(grip.right);
-            let cy = grip.top.midpoint(grip.bottom);
-            for x in [cx - 2 * dot, cx + dot] {
-                for y in [cy - 2 * dot, cy, cy + 2 * dot] {
-                    let top = y - dot / 2;
-                    let r = DesktopRect {
-                        left: x,
-                        right: x + dot,
-                        top,
-                        bottom: top + dot,
-                    };
-                    ok &= fill(&local(r, screen), 0xded5cc);
-                }
-            }
-        }
-        let pad = px(p.monitor.dpi, 3).min((p.rect.width() / 260).max(1));
-        let session = overlay.annotate.borrow();
-        let prefs = session.prefs();
-        for (button, label, slot) in slots(p) {
-            let mut rect = local(slot, screen);
-            rect.left += pad;
-            rect.top += pad;
-            rect.right -= pad;
-            rect.bottom -= pad;
-            let enabled = overlay.enabled(button);
-            let selected = match button {
-                Button::Tool(tool) => session.selected_tool() == Some(tool),
-                Button::Weight(weight) => prefs.thickness == weight,
-                Button::Swatch(color) => prefs.color == color,
-                _ => false,
-            };
-            let color = if !enabled {
-                0x42352c
-            } else if down == Some(button) {
-                0x876027
-            } else if selected {
-                0xc9670b
-            } else if button == Cancel {
-                0x68503d
-            } else {
-                0x795224
-            };
-            ok &= fill(&rect, color);
-            if matches!(button, Button::Swatch(_) | Button::Current) {
-                let swatch = match button {
-                    Button::Swatch(c) => c,
-                    _ => prefs.color,
-                };
-                let mut sample = rect;
-                let side = (rect.bottom - rect.top).min(rect.right - rect.left) * 2 / 3;
-                sample.left = if button == Button::Current {
-                    rect.right - side - pad
-                } else {
-                    (rect.left + rect.right - side) / 2
-                };
-                sample.right = sample.left + side;
-                sample.top = (rect.top + rect.bottom - side) / 2;
-                sample.bottom = sample.top + side;
-                ok &= fill(&sample, color_to_colorref(swatch));
-                if button != Button::Current {
-                    continue;
-                }
-                rect.right = sample.left;
-            }
-            let mut text = [0; 5];
-            for (dest, ch) in text.iter_mut().zip(label.encode_utf16()) {
-                *dest = ch;
-            }
-            ok &= SetTextColor(dc, COLORREF(if enabled { 0xffffff } else { 0xb5aaa0 })).0
-                != u32::MAX
-                && DrawTextW(
-                    dc,
-                    &mut text[..label.encode_utf16().count()],
-                    &mut rect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                ) != 0;
-        }
-        RestoreDC(dc, saved).as_bool() && ok
-    }
+    let over = |pane: Option<DesktopRect>| pane.is_some_and(|r| r.contains(at));
+    let slots: Vec<_> = if over(p.palette_rect()) {
+        p.palette_slots()
+    } else if over(p.sub_rect()) {
+        p.sub_slots().collect()
+    } else {
+        p.main_slots().collect()
+    };
+    let slot = slots.into_iter().find(|(_, r)| r.contains(at));
+    slot.map(|(button, _)| button)
 }

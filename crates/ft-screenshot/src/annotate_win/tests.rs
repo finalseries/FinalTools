@@ -90,7 +90,7 @@ fn compose_text_and_number_in_selection() {
             center: LocalPoint { x: 25, y: 25 },
             value: 1,
             color: Color::BLUE,
-            thickness: Thickness::Medium,
+            thickness: Thickness::MEDIUM,
         },
     ];
     let white = vec![255; 100 * 50 * 4];

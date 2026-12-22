@@ -11,13 +11,14 @@ fn prefs() -> AnnotatePrefs {
             g: 128,
             b: 255,
         },
-        thickness: Thickness::Thick,
+        thickness: Thickness::THICK,
+        mask: Thickness::MIN,
     }
 }
 
 #[test]
 fn v4_only_accepts_rgb_and_known_thickness_in_both_directions() {
-    assert_eq!(VERSION, 10);
+    assert_eq!(VERSION, 11);
     for version in 1..=3 {
         assert_eq!(handshake(version), FromHelper::Mismatch {});
     }
@@ -31,6 +32,8 @@ fn v4_only_accepts_rgb_and_known_thickness_in_both_directions() {
         ("/color", serde_json::json!({"r":1,"g":2,"b":3,"pixels":[]})),
         ("/thickness", serde_json::json!("huge")),
         ("/thickness", serde_json::Value::Null),
+        ("/thickness", serde_json::json!(0)),
+        ("/mask", serde_json::json!(25)),
     ] {
         let mut json = serde_json::to_value(FromHelper::AnnotatePrefs(prefs())).unwrap();
         *json.pointer_mut(key).unwrap() = value;

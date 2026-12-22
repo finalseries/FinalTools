@@ -41,7 +41,8 @@ window did: the history preview's info line, and with it the room a picture is f
 | Notice | Rounded by the system |
 
 Not changed: the menus, the prompts and the small tools (Win32, `docs/07-gpui`, section 3) and the screenshot
-helper's own windows. They follow the theme's colours as before.
+helper's own windows. They follow the theme's colours as before. The capture screen has since got a glass of its own:
+`docs/10-screenshot-overlay`.
 
 ## 3. Readable over anything
 

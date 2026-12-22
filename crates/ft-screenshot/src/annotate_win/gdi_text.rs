@@ -13,6 +13,10 @@ pub struct GdiTextRasterizer;
 // Negative height selects character height in physical pixels in MM_TEXT.
 // https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createfontw
 pub(super) fn font(px: u32) -> Result<Owned<HFONT>, Notice> {
+    weighted(px, FW_NORMAL)
+}
+
+fn weighted(px: u32, weight: FONT_WEIGHT) -> Result<Owned<HFONT>, Notice> {
     let height = i32::try_from(px).map_err(|_| Notice::CaptureFailed)?;
     unsafe {
         let font = CreateFontW(
@@ -20,7 +24,7 @@ pub(super) fn font(px: u32) -> Result<Owned<HFONT>, Notice> {
             0,
             0,
             0,
-            FW_NORMAL.0 as i32,
+            weight.0 as i32,
             0,
             0,
             0,
@@ -214,6 +218,27 @@ impl Dc {
 
 pub(super) fn measure(font: HFONT, text: &[u16], limit: SIZE) -> Result<SIZE, Notice> {
     Dc::new(font)?.measure(text, limit)
+}
+
+/// How much room a text takes. Nothing if it cannot be told.
+pub fn extent(text: &str, px: u32) -> (u32, u32) {
+    let text: Vec<_> = text.encode_utf16().collect();
+    let limit = SIZE {
+        cx: i32::MAX,
+        cy: i32::MAX,
+    };
+    let size = font(px).and_then(|font| measure(*font, &text, limit));
+    size.map_or((0, 0), |s| (s.cx as u32, s.cy as u32))
+}
+
+/// One short line of the interface.
+pub fn label(text: &str, px: u32, bold: bool) -> Result<GlyphMask, Notice> {
+    let text: Vec<_> = text.encode_utf16().collect();
+    let font = weighted(px, if bold { FW_SEMIBOLD } else { FW_NORMAL })?;
+    let dc = Dc::new(*font)?;
+    let limit = SIZE { cx: 4096, cy: 4096 };
+    let size = dc.measure(&text, limit)?;
+    dc.draw(&text, size)
 }
 
 impl TextRasterizer for GdiTextRasterizer {

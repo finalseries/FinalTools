@@ -1,5 +1,6 @@
-//! Marks what a click would select: the window under the cursor, or else the
-//! whole monitor. Drawn into the frames like a selection, never a window.
+//! Marks what a click would select: the smallest box under the cursor, the
+//! window, or the whole monitor. Drawn into the frames like a selection, never
+//! a window.
 use super::*;
 use ft_shot_core::region::TopLevel;
 
@@ -10,6 +11,9 @@ pub(super) struct Detect {
     pub shown: Cell<Option<DesktopRect>>,
     /// The last input picked a candidate, and the toolbar followed.
     pub picked: Cell<bool>,
+    /// Monitors that have not been searched for boxes yet.
+    pub unread: Cell<usize>,
+    boxes: RefCell<Vec<DesktopRect>>,
 }
 
 impl<F: Background> Overlay<F> {
@@ -21,12 +25,42 @@ impl<F: Background> Overlay<F> {
         Ok(())
     }
 
+    /// Boxes in the picture of one more monitor: buttons, fields, pictures.
+    /// Only the frozen pixels are looked at, never the other programs. The
+    /// overlay is on screen by now, so this delays nothing that is seen.
+    pub(super) fn read_boxes(&self) {
+        let Some(at) = self.detect.unread.get().checked_sub(1) else {
+            return;
+        };
+        self.detect.unread.set(at);
+        let region = self.region.borrow();
+        if !region.detects() || region.rect().is_some() {
+            self.detect.unread.set(0);
+            return;
+        }
+        let Some((rect, pixels)) = self.frozen.screens().nth(at) else {
+            return;
+        };
+        let dpi = region.layout().monitors()[at].dpi;
+        drop(region);
+        // Without them the windows are still found.
+        if let Ok(found) = ft_shot_core::region::boxes(rect, pixels, dpi) {
+            let mut boxes = self.detect.boxes.borrow_mut();
+            boxes.extend(found);
+            self.region.borrow_mut().set_boxes(boxes.clone());
+        }
+        self.wake();
+    }
+
     pub(super) fn candidate(&self) -> Option<DesktopRect> {
         self.region.borrow().candidate(self.detect.cursor.get()?)
     }
 
     /// Compare what should be marked with what is, after any message.
     pub(super) fn update_candidate(&self) {
+        if let Some(at) = self.detect.cursor.get() {
+            self.region.borrow_mut().hover(at);
+        }
         if self.candidate() != self.detect.shown.get() {
             self.redraw(self.region.borrow().rect());
         }

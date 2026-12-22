@@ -5,7 +5,11 @@ use crate::annotate_win::{
     color_picker::ColorPickerResult,
     text_edit::{Event, FinishReason},
 };
-use ft_shot_core::watch::Choice;
+use ft_screenshot::glass::{to_hsv, to_rgb};
+use ft_shot_core::{
+    annotate::{Color, Thickness},
+    watch::Choice,
+};
 
 impl<F: Background> Overlay<F> {
     pub fn prefs(&self) -> AnnotatePrefs {
@@ -32,6 +36,8 @@ impl<F: Background> Overlay<F> {
         match button {
             Button::Undo => editing || session.can_undo(),
             Button::Redo => !editing && session.can_redo(),
+            Button::LayerUp => session.can_reorder(true),
+            Button::LayerDown => session.can_reorder(false),
             _ => true,
         }
     }
@@ -45,6 +51,177 @@ impl<F: Background> Overlay<F> {
         if changed {
             self.redraw(self.region.borrow().rect());
         }
+    }
+
+    /// The right button: a step back from the palette, else out of here.
+    pub(super) fn dismiss(&self) {
+        if self.close_palette() {
+            return;
+        }
+        if self.pressed.take().is_some() {
+            self.annotate.borrow_mut().end_change();
+            self.release();
+        }
+        self.cancel();
+    }
+
+    /// True if it was open.
+    pub(super) fn close_palette(&self) -> bool {
+        let open = self.palette.replace(false);
+        self.sync_bar();
+        open
+    }
+
+    /// The second row, the palette and the highlight follow from the state.
+    pub(super) fn sync_bar(&self) {
+        let Some(mut bar) = self.toolbar.get() else {
+            self.palette.set(false);
+            return;
+        };
+        let session = self.annotate.borrow();
+        let style = session.style();
+        if style.is_none_or(|s| s.color.is_none()) {
+            self.palette.set(false);
+        }
+        bar.sub = style.map(|s| toolbar::Sub {
+            mask: s.mask,
+            layer: session.selected().is_some(),
+        });
+        bar.palette = self.palette.get();
+        self.set_bar(Some(bar));
+    }
+
+    pub(super) fn hover(&self, at: Point) {
+        if let Some(mut bar) = self.toolbar.get() {
+            bar.hover = self.button(at).filter(|_| !self.busy());
+            self.set_bar(Some(bar));
+        }
+    }
+
+    pub(super) fn color_now(&self) -> Color {
+        let style = self.annotate.borrow().style().and_then(|s| s.color);
+        style.unwrap_or(self.prefs().color)
+    }
+
+    /// As on the palette. More than one of these can stand for a colour.
+    pub(super) fn hsv_now(&self) -> Hsv {
+        let Color { r, g, b } = self.color_now();
+        let hsv = self.hsv.get();
+        if to_rgb(hsv) == [r, g, b] {
+            hsv
+        } else {
+            to_hsv([r, g, b])
+        }
+    }
+
+    /// One of the controls that follow the pointer.
+    pub(super) fn slide(&self, button: Button, at: Point) {
+        let Some(bar) = self.toolbar.get() else {
+            return;
+        };
+        if button == Button::Size {
+            if let Some(size) = bar.size_at(at.x) {
+                self.set_size(size);
+            }
+        } else if let Some((x, y)) = bar.place_in(button, at) {
+            let [h, s, v] = self.hsv_now();
+            let hsv = match button {
+                // The last one would be red again.
+                Button::Hue => [x.min(0.999), s, v],
+                _ => [h, x, 1. - y],
+            };
+            self.hsv.set(hsv);
+            let [r, g, b] = to_rgb(hsv);
+            self.set_color(Color { r, g, b });
+        }
+    }
+
+    fn set_size(&self, size: Thickness) {
+        self.restyle(|session| session.set_size(size));
+    }
+
+    fn set_color(&self, color: Color) {
+        self.restyle(|session| session.set_color(color));
+    }
+
+    fn restyle(&self, change: impl FnOnce(&mut AnnotateSession)) {
+        let (before, after) = {
+            let mut session = self.annotate.borrow_mut();
+            let before = session.revision();
+            change(&mut session);
+            (before, session.revision())
+        };
+        if before != after {
+            self.redraw(self.region.borrow().rect());
+        }
+        self.repaint_bar(self.toolbar.get());
+    }
+
+    /// Before there is a selection the wheel goes from the box under the
+    /// cursor out to the window and the screen. Later it sets the size.
+    // https://learn.microsoft.com/windows/win32/inputdev/wm-mousewheel
+    pub(super) fn turn_wheel(&self, delta: i32) {
+        let turned = self.wheel.get() + delta;
+        let steps = turned / 120;
+        self.wheel.set(turned % 120);
+        if steps == 0 || self.busy() || self.pressed.get().is_some() {
+            return;
+        }
+        if self.region.borrow().rect().is_none() {
+            if let Some(at) = self.detect.cursor.get() {
+                let mut region = self.region.borrow_mut();
+                for _ in 0..steps.abs() {
+                    region.change_level(at, steps > 0);
+                }
+            }
+            return;
+        }
+        let style = {
+            let session = self.annotate.borrow();
+            let still = !session.dragging() && session.text_editor().is_none();
+            session.style().filter(|_| still)
+        };
+        if let Some(style) = style {
+            let least = if style.mask {
+                Thickness::MEDIUM
+            } else {
+                Thickness::MIN
+            };
+            let size = Thickness::clamped(i32::from(u8::from(style.size)) + steps);
+            self.set_size(size.max(least));
+        }
+    }
+
+    /// Arrows and Delete belong to the selected layer.
+    pub(super) fn layer_key(&self, key: VIRTUAL_KEY, shift: bool) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let by = if shift { 10 } else { 1 };
+        let used = {
+            let mut session = self.annotate.borrow_mut();
+            match key {
+                VK_LEFT => session.nudge(-by, 0),
+                VK_RIGHT => session.nudge(by, 0),
+                VK_UP => session.nudge(0, -by),
+                VK_DOWN => session.nudge(0, by),
+                VK_DELETE | VK_BACK => session.delete_selected(),
+                _ => false,
+            }
+        };
+        if used {
+            self.redraw(self.region.borrow().rect());
+            self.sync_bar();
+        }
+        used
+    }
+
+    /// What a press on the picture would take hold of.
+    pub(super) fn layer_grip(&self, at: Point) -> Option<Grip> {
+        let rect = self.region.borrow().rect().filter(|r| r.contains(at))?;
+        let Point { x, y } = rect.local(at);
+        let session = self.annotate.borrow();
+        session.grip_at(LocalPoint { x, y }).map(|(_, grip)| grip)
     }
 
     pub(super) fn cancel(&self) {
@@ -64,7 +241,9 @@ impl<F: Background> Overlay<F> {
             return false;
         };
         let mut session = self.annotate.borrow_mut();
-        if self.purpose == Purpose::Ocr || !session.marks().tool_selected {
+        let tool = session.marks().tool_selected;
+        // Without a tool the layers come first, and then the selection.
+        if self.purpose == Purpose::Ocr || !(tool || session.active_count() > 0) {
             return false;
         }
         let local = |p| {
@@ -72,32 +251,41 @@ impl<F: Background> Overlay<F> {
             LocalPoint { x, y }
         };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let size = (rect.width() as u32, rect.height() as u32);
         let release = match input {
-            Input::Down(p) | Input::DoubleClick(p) => {
+            Input::Down(p) | Input::DoubleClick(p) if tool => {
                 if session.text_editor().is_some() {
                     self.finish_edit.set(true);
                 } else {
-                    session.pointer_down(
-                        local(p),
-                        (rect.width() as u32, rect.height() as u32),
-                        shift,
-                    );
+                    session.pointer_down(local(p), size, shift);
                 }
-                session.draft().is_none()
+                !session.dragging()
             }
-            Input::Move(p) if session.draft().is_some() => {
+            Input::Down(p) => {
+                let selected = session.selected();
+                let used = session.pointer_down(local(p), size, shift);
+                if !used {
+                    if selected.is_some() {
+                        drop(session);
+                        self.redraw(Some(rect));
+                    }
+                    return false;
+                }
+                !session.dragging()
+            }
+            Input::Move(p) if session.dragging() => {
                 session.pointer_move(local(p), shift);
                 false
             }
-            Input::Up(p) if session.draft().is_some() => {
+            Input::Up(p) if session.dragging() => {
                 session.pointer_up(local(p), shift);
                 true
             }
-            Input::CaptureLost if session.draft().is_some() => {
+            Input::CaptureLost if session.dragging() => {
                 session.cancel_drag();
                 true
             }
-            Input::Move(_) | Input::Up(_) | Input::CaptureLost => return true,
+            Input::Move(_) | Input::Up(_) | Input::CaptureLost if tool => return true,
             _ => return false,
         };
         drop(session);
@@ -147,7 +335,14 @@ impl<F: Background> Overlay<F> {
                     let mut session = self.annotate.borrow_mut();
                     session.ime_end_composition();
                     session.set_text(text);
-                    session.commit_text_edit();
+                    // Pressing a control for its looks is still about it.
+                    let styled = [self.pressed.get(), self.pending.get()]
+                        .into_iter()
+                        .flatten()
+                        .any(Button::styles);
+                    if session.commit_text_edit() && styled {
+                        session.select_last();
+                    }
                 }
                 self.redraw(self.region.borrow().rect());
                 if reason == FinishReason::Commit {
@@ -187,7 +382,11 @@ impl<F: Background> Overlay<F> {
             .and_then(DiscardConfirm::choice);
         if let Some(choice) = choice {
             self.confirm.take();
-            if choice == Choice::Confirm {
+            let recognition = self.confirm_recognition.replace(false);
+            if choice == Choice::Confirm && recognition {
+                self.focus();
+                self.recognize();
+            } else if choice == Choice::Confirm {
                 self.close.set(true);
             } else {
                 self.focus();
@@ -207,7 +406,8 @@ impl<F: Background> Overlay<F> {
                     color,
                     custom_colors,
                 } => {
-                    self.annotate.borrow_mut().set_color(color);
+                    self.set_color(color);
+                    self.annotate.borrow_mut().end_change();
                     custom_colors
                 }
                 ColorPickerResult::Cancelled { custom_colors } => custom_colors,
@@ -219,19 +419,49 @@ impl<F: Background> Overlay<F> {
             match button {
                 Button::Output(_) | Button::SaveAs => self.pending.set(Some(button)),
                 Button::Cancel => self.input(Input::Cancel),
-                Button::Tool(tool) => {
-                    self.annotate.borrow_mut().select_tool(tool);
-                    self.refresh_stale_view();
+                Button::Pointer | Button::Tool(_) => {
+                    let rect = self.region.borrow().rect();
+                    {
+                        let mut session = self.annotate.borrow_mut();
+                        match button {
+                            Button::Tool(tool) => session.select_tool(tool),
+                            _ => session.set_tool(None),
+                        }
+                    }
+                    self.redraw(rect);
                 }
                 Button::Undo | Button::Redo => self.history(button),
-                Button::Weight(weight) => self.annotate.borrow_mut().set_thickness(weight),
-                Button::Swatch(color) => self.annotate.borrow_mut().set_color(color),
+                Button::Recognize if self.annotate.borrow().marks().unexported => {
+                    // The result takes the place of the capture.
+                    self.confirm_recognition.set(true);
+                    self.confirm_requested.set(true);
+                }
+                Button::Recognize => self.recognize(),
+                Button::Color => self.palette.set(!self.palette.get()),
+                Button::Swatch(color) => {
+                    self.set_color(color);
+                    self.annotate.borrow_mut().end_change();
+                }
                 Button::More => {
-                    let picker = ColorPickerJob::open(self.primary, self.prefs().color, *colors)?;
+                    let picker = ColorPickerJob::open(self.primary, self.color_now(), *colors)?;
                     self.picker.replace(Some(picker));
                 }
-                Button::Current => (),
+                Button::LayerUp | Button::LayerDown | Button::LayerDelete => {
+                    let changed = {
+                        let mut session = self.annotate.borrow_mut();
+                        match button {
+                            Button::LayerDelete => session.delete_selected(),
+                            _ => session.reorder(button == Button::LayerUp),
+                        }
+                    };
+                    if changed {
+                        self.redraw(self.region.borrow().rect());
+                    }
+                }
+                // These act while they are held down.
+                Button::Size | Button::Shade | Button::Hue => (),
             }
+            self.sync_bar();
             self.repaint_bar(self.toolbar.get());
         }
         if self.confirm_requested.replace(false) {

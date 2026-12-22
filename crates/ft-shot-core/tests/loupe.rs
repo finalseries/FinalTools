@@ -37,21 +37,22 @@ fn layout(monitors: &[Monitor]) -> Layout {
 
 /// A plausible loupe: the magnified blocks above a two-line text row.
 fn size(dpi: u32) -> (i32, i32) {
-    let side = CELLS * block_side(dpi);
-    (side, side + (dpi * 40 / 96) as i32)
+    let side = block_side(dpi);
+    (COLUMNS * side, ROWS * side + (dpi * 40 / 96) as i32)
 }
 
 #[test]
 fn block_side_rounds_down_at_each_scale() {
     for (dpi, side) in [
-        (96, 10),
-        (120, 12),
-        (144, 15),
-        (168, 17),
-        (192, 20),
-        (240, 25),
-        (288, 30),
-        (480, 50),
+        (96, 16),
+        (106, 17),
+        (120, 20),
+        (144, 24),
+        (168, 28),
+        (192, 32),
+        (240, 40),
+        (288, 48),
+        (480, 80),
     ] {
         assert_eq!(block_side(dpi), side, "{dpi}");
     }
@@ -61,11 +62,11 @@ fn block_side_rounds_down_at_each_scale() {
 fn samples_are_row_major_around_the_target() {
     for target in [p(500, 400), p(0, 0), p(1919, 500), p(-1920, -40)] {
         let points: Vec<_> = samples(target).collect();
-        assert_eq!(points.len(), 225);
-        assert_eq!(points[112], target);
+        assert_eq!(points.len(), 135);
+        assert_eq!(points[67], target);
         for (i, at) in points.into_iter().enumerate() {
             let (column, row) = (i as i32 % 15, i as i32 / 15);
-            assert_eq!(at, p(target.x - 7 + column, target.y - 7 + row));
+            assert_eq!(at, p(target.x - 7 + column, target.y - 4 + row));
         }
     }
 }
@@ -77,12 +78,12 @@ fn samples_cross_a_mixed_dpi_seam_and_leave_gaps_unowned() {
         monitor(1920, 0, 3840, 2160, 192),
     ]);
     let right = samples(p(1919, 500)).filter(|at| pair.at(*at).unwrap().dpi == 192);
-    assert_eq!(right.count(), 7 * 15);
+    assert_eq!(right.count(), 7 * 9);
 
     let single = layout(&[monitor(0, 0, 1920, 1080, 96)]);
     let outside: Vec<_> = samples(p(0, 0)).map(|at| single.at(at).is_none()).collect();
     for (i, outside) in outside.into_iter().enumerate() {
-        assert_eq!(outside, i % 15 < 7 || i / 15 < 7);
+        assert_eq!(outside, i % 15 < 7 || i / 15 < 4);
     }
 
     // The gap above a lowered right monitor is inside the desktop bounds.
@@ -91,7 +92,7 @@ fn samples_cross_a_mixed_dpi_seam_and_leave_gaps_unowned() {
         monitor(1920, 300, 1920, 1080, 96),
     ]);
     let gaps = samples(p(1919, 299)).filter(|at| staggered.at(*at).is_none());
-    assert_eq!(gaps.count(), 7 * 8);
+    assert_eq!(gaps.count(), 7 * 5);
 }
 
 #[test]
@@ -140,7 +141,7 @@ fn stays_on_the_cursor_monitor_at_its_own_scale() {
         let placed = place(&l, at, size).unwrap();
         assert_eq!(placed.monitor, owner);
         assert_eq!(placed.rect.intersection(owner.rect), Some(placed.rect));
-        assert_eq!(placed.rect.width(), CELLS * block_side(owner.dpi));
+        assert_eq!(placed.rect.width(), COLUMNS * block_side(owner.dpi));
     }
     assert!(place(&l, p(100, 1500), size).is_none());
 }
@@ -149,10 +150,10 @@ fn stays_on_the_cursor_monitor_at_its_own_scale() {
 fn every_position_is_on_screen_and_clear_of_the_target() {
     for (width, height, dpi) in [
         (640, 480, 96),
-        (640, 480, 192),
-        (500, 360, 144),
-        (360, 200, 96),
-        (170, 480, 96),
+        (1000, 480, 192),
+        (740, 360, 144),
+        (500, 200, 96),
+        (250, 480, 96),
     ] {
         let m = monitor(-300, -200, width, height, dpi);
         let l = layout(&[m]);
@@ -177,12 +178,12 @@ fn every_position_is_on_screen_and_clear_of_the_target() {
 
 #[test]
 fn hides_when_no_position_can_avoid_the_target() {
-    let l = layout(&[monitor(0, 0, 200, 220, 96)]);
-    assert!(place(&l, p(100, 110), size).is_none());
+    let l = layout(&[monitor(0, 0, 300, 220, 96)]);
+    assert!(place(&l, p(150, 110), size).is_none());
     // Near a corner the same loupe still clears it.
     let r = place(&l, p(10, 10), size).unwrap().rect;
     assert!(!r.contains(p(10, 10)));
-    for too_big in [(201, 10), (10, 221), (0, 10), (10, 0)] {
+    for too_big in [(301, 10), (10, 221), (0, 10), (10, 0)] {
         assert!(place(&l, p(10, 10), |_| too_big).is_none());
     }
 }

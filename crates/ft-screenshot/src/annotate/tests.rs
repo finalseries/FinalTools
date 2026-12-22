@@ -85,9 +85,9 @@ impl TextRasterizer for Font {
 #[test]
 fn axis_lines_are_exact_opaque_bands() {
     for (thickness, size) in [
-        (Thickness::Thin, 3),
-        (Thickness::Medium, 6),
-        (Thickness::Thick, 12),
+        (Thickness::THIN, 3),
+        (Thickness::MEDIUM, 6),
+        (Thickness::THICK, 12),
     ] {
         for vertical in [false, true] {
             let point = |x| if vertical { p(48, x) } else { p(x, 48) };
@@ -211,9 +211,9 @@ fn diagonals_arrow_tips_and_round_pen() {
 #[test]
 fn badges_center_digits_and_choose_contrast() {
     for (value, thickness) in [
-        (1, Thickness::Thin),
-        (23, Thickness::Medium),
-        (123, Thickness::Thick),
+        (1, Thickness::THIN),
+        (23, Thickness::MEDIUM),
+        (123, Thickness::THICK),
     ] {
         for (color, ink) in [
             (Color::RED, WHITE),
@@ -298,7 +298,7 @@ fn clip_without_moving_geometry_or_wrapping_text() {
             center: point,
             value: 1,
             color: Color::BLACK,
-            thickness: Thickness::Thin,
+            thickness: Thickness::THIN,
         });
         assert!(buf.len() == 96 * 96 * 4 && buf.as_chunks::<4>().0.contains(&BLACK));
         let buf = one(Mark::Line {
@@ -329,6 +329,7 @@ fn clip_without_moving_geometry_or_wrapping_text() {
 #[test]
 fn invalid_inputs_and_failed_reservations_are_atomic() {
     let blur = Mark::Blur {
+        size: Thickness::MEDIUM,
         bounds: rect(-1, 1, 2, 9),
     };
     for (w, h) in [(0, 0), (0, 1), (1, 0), (1, 2), (u32::MAX, u32::MAX)] {
@@ -371,7 +372,7 @@ fn invalid_inputs_and_failed_reservations_are_atomic() {
             center: p(2, 2),
             value: 1,
             color: Color::RED,
-            thickness: Thickness::Thin,
+            thickness: Thickness::THIN,
         },
         Mark::Text {
             origin: p(0, 0),

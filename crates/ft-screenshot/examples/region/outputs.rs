@@ -101,14 +101,14 @@ fn draw(h: HWND, width: i32) {
     mouse(h, WM_LBUTTONUP, 100 + width, 150);
 }
 
-fn button(h: HWND, index: i32) {
-    let [left, top, right, bottom] = rect(h, 13);
+/// Copy, save, pin and cancel, by their place in the main row.
+fn button(h: HWND, which: usize) {
+    let index = [0, 15, 14, 16][which];
+    let [left, top, right, bottom] =
+        std::array::from_fn(|i| send(h, WM_APP + 40, 23 + i, index) as i32);
     assert!(right > left && bottom > top);
     let [x, y] = origin(h);
-    let (x, y) = (
-        left + (right - left) * (index * 2 + 1) / 8 - x,
-        top.midpoint(bottom) - y,
-    );
+    let (x, y) = (left.midpoint(right) - x, top.midpoint(bottom) - y);
     mouse(h, WM_LBUTTONDOWN, x, y);
     mouse(h, WM_LBUTTONUP, x, y);
 }
@@ -185,14 +185,29 @@ fn pins(host: &mut Host, pattern: &Fixture) {
     }
 }
 
+// Logical pixels from the left edge of the toolbar to the middle of a button.
+const PIN: i32 = 689;
+const SAVE: i32 = 727;
+const CANCEL: i32 = 778;
+/// Only after a failed save, when the bar is wider.
+const SAVE_AS: i32 = 765;
+
+/// Where a button of the main row is below a selection that ends here, on a
+/// screen that is wide enough. A release helper does not answer questions.
+fn below(h: HWND, right: i32, bottom: i32, offset: i32) -> (i32, i32) {
+    let dpi = unsafe { GetDpiForWindow(h) } as i32;
+    let px = |n: i32| (n * dpi + 48) / 96;
+    (
+        (right - px(805)).max(0) + px(offset),
+        bottom + px(8) + px(26),
+    )
+}
+
 /// Never triggers Copy: a release helper would replace the user's clipboard.
 fn release_checks(host: &mut Host) {
     let h = capture(host, Selection::Toolbar, false);
     draw(h, 400);
-    let dpi = unsafe { GetDpiForWindow(h) } as i32;
-    let px = |n: i32| (n * dpi + 48) / 96;
-    let y = 150 + px(25);
-    let x = 500 - px(217 - 3 * 62);
+    let (x, y) = below(h, 500, 150, CANCEL);
     check_owner(h, host.child.id());
     mouse(h, WM_LBUTTONDOWN, x, y);
     mouse(h, WM_LBUTTONUP, x, y);
@@ -219,7 +234,7 @@ fn run_checks(host: &mut Host, pattern: &Fixture) {
         let bar = rect(h, 13);
         assert!(bar[2] > bar[0]);
         match case {
-            0..=2 => button(h, case),
+            0..=2 => button(h, case as usize),
             3 => mouse(h, WM_LBUTTONDBLCLK, 150, 125),
             4 => {
                 send(h, WM_KEYDOWN, VK_RETURN.0 as usize, 0);

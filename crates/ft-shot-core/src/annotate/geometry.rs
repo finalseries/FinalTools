@@ -38,22 +38,20 @@ impl LocalRect {
     }
 
     /// Iterate over the clipped target in row order, including partial edge blocks.
-    pub fn mosaic_blocks(self) -> impl Iterator<Item = Self> {
-        const BLOCK: usize = 12;
+    pub fn mosaic_blocks(self, block: u32) -> impl Iterator<Item = Self> {
+        let step = block.max(1) as usize;
         let bottom = if self.left < self.right {
             self.bottom
         } else {
             self.top
         };
-        (self.top..bottom).step_by(BLOCK).flat_map(move |top| {
-            (self.left..self.right)
-                .step_by(BLOCK)
-                .map(move |left| Self {
-                    left,
-                    top,
-                    right: left.saturating_add(BLOCK as i32).min(self.right),
-                    bottom: top.saturating_add(BLOCK as i32).min(self.bottom),
-                })
+        (self.top..bottom).step_by(step).flat_map(move |top| {
+            (self.left..self.right).step_by(step).map(move |left| Self {
+                left,
+                top,
+                right: left.saturating_add_unsigned(block).min(self.right),
+                bottom: top.saturating_add_unsigned(block).min(self.bottom),
+            })
         })
     }
 }
