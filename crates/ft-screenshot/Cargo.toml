@@ -52,6 +52,10 @@ features = [
 ]
 
 [[example]]
+name = "shot-clipboard"
+required-features = ["shot-test-actions"]
+
+[[example]]
 name = "shot-measure"
 required-features = ["shot-test-actions"]
 

@@ -5,7 +5,7 @@ use ft_shot_core::{
     notice::{HostNotice, Notice},
     ocr::Languages,
     watch::{Choice, Effect, Event, EventSource, Monitor, Status},
-    wire::{body_len, Error, FromHelper, SaveOptions, ToHelper},
+    wire::{body_len, Action, Error, FromHelper, SaveOptions, ToHelper},
 };
 use std::{
     cell::RefCell,
@@ -156,13 +156,37 @@ impl Input {
     }
 }
 
+/// Every press asks for a pin of its own (SC-EDGE-913). A repeat of any other
+/// action before the helper has answered is dropped.
+fn counts_each(run: &ToHelper) -> bool {
+    matches!(
+        run,
+        ToHelper::Run {
+            action: Action::PinClipboard,
+            ..
+        }
+    )
+}
+
+fn invocation(run: &ToHelper) -> Event {
+    if counts_each(run) {
+        Event::InvokeEach
+    } else {
+        Event::Invoke
+    }
+}
+
+/// Runs kept for a helper that is not ready. They are sent in one go, together
+/// with up to three other messages, and the writer holds eight.
+const PENDING: usize = 5;
+
 struct Supervisor<C> {
     save_options: Arc<Mutex<Option<SaveOptions>>>,
     monitor: Monitor,
     child: Option<C>,
     input: Input,
-    pending: Option<ToHelper>,
-    awaiting_state: Vec<ft_shot_core::wire::Action>,
+    pending: Vec<ToHelper>,
+    awaiting_state: Vec<Action>,
     options: Options,
     reply: Box<dyn Fn(Reply)>,
     log: fn(&'static str),
@@ -176,7 +200,7 @@ impl<C: Child> Supervisor<C> {
             save_options: Arc::default(),
             child: None,
             input: Input::default(),
-            pending: None,
+            pending: Vec::new(),
             awaiting_state: Vec::new(),
             options: Options::default(),
             reply: Box::new(reply),
@@ -214,16 +238,12 @@ impl<C: Child> Supervisor<C> {
         }
         match command {
             Some(Command::Launcher { ticket, run }) => {
-                let event = if run.is_some() {
-                    Event::Invoke
-                } else {
-                    Event::EndPlugin
-                };
+                let event = run.as_ref().map_or(Event::EndPlugin, invocation);
                 let accepted = self.handle(now, event, run);
                 (self.reply)(Reply::Dispatched(ticket, accepted));
             }
             Some(Command::Run(run)) => {
-                self.handle(now, Event::Invoke, Some(run));
+                self.handle(now, invocation(&run), Some(run));
             }
             Some(Command::Control(event)) => {
                 // One snapshot for a manual close, disable or shutdown query.
@@ -285,20 +305,24 @@ impl<C: Child> Supervisor<C> {
             self.input = Input::default();
         }
         if self.monitor.status() != Status::Enabled {
-            self.pending = None;
+            self.pending.clear();
         }
         for effect in effects {
             match effect {
                 Effect::DeferAction => {
-                    self.pending = run.take();
+                    self.pending = run.take().into_iter().collect();
                     accepted = true;
                 }
+                Effect::DeferAnother => {
+                    if self.pending.len() < PENDING {
+                        self.pending.extend(run.take());
+                        accepted = true;
+                    }
+                }
                 Effect::StartHelper | Effect::StartForQuery => {
-                    self.pending = if effect == Effect::StartHelper {
-                        run.take().or_else(|| self.pending.take())
-                    } else {
-                        None
-                    };
+                    if effect == Effect::StartForQuery || run.is_some() {
+                        self.pending = run.take().into_iter().collect();
+                    }
                     match C::launch(&self.options) {
                         Ok(child) => {
                             accepted = true;
@@ -308,7 +332,7 @@ impl<C: Child> Supervisor<C> {
                             self.handle(now, Event::Started, None);
                         }
                         Err(_) => {
-                            self.pending = None;
+                            self.pending.clear();
                             (self.log)("shot.launch_failed");
                             (self.reply)(Reply::Notice(HostNotice::StartupFailed));
                             self.handle(now, Event::LaunchFailed, None);
@@ -327,7 +351,7 @@ impl<C: Child> Supervisor<C> {
                     });
                 }
                 Effect::Ready => {
-                    if let Some(msg) = self.pending.take() {
+                    for msg in std::mem::take(&mut self.pending) {
                         self.send(msg);
                     }
                 }
@@ -371,7 +395,11 @@ impl<C: Child> Supervisor<C> {
 
     fn send(&mut self, msg: ToHelper) -> bool {
         let action = match &msg {
-            ToHelper::Run { action, .. } if self.awaiting_state.contains(action) => return false,
+            ToHelper::Run { action, .. }
+                if self.awaiting_state.contains(action) && !counts_each(&msg) =>
+            {
+                return false
+            }
             ToHelper::Run { action, .. } => Some(*action),
             _ => None,
         };
@@ -993,7 +1021,7 @@ mod tests {
     use ft_shot_core::{
         settings::{Context, Settings},
         watch::{HEARTBEAT_TIMEOUT, POLL, QUIT_GRACE},
-        wire::{Action, QuitReason, State, VERSION},
+        wire::{QuitReason, State, VERSION},
     };
     use std::io::{Read, Write};
     use std::sync::mpsc::{channel, Receiver};
@@ -1492,6 +1520,72 @@ mod tests {
         s.peer().say(FromHelper::State(State::default()));
         s.step(11, Some(Command::Run(run(11))));
         assert_eq!(s.peer().recv(), run(11));
+    }
+
+    fn clipboard(window: u64) -> ToHelper {
+        let mut msg = run(window);
+        if let ToHelper::Run { action, .. } = &mut msg {
+            *action = Action::PinClipboard;
+        }
+        msg
+    }
+
+    #[test]
+    fn every_clipboard_press_reaches_the_helper_in_order() {
+        let (mut s, replies) = host();
+        // While it starts.
+        for i in 1..=3 {
+            s.step(i, Some(Command::Run(clipboard(i))));
+        }
+        s.step(4, Some(Command::Run(run(4))));
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.peer().say(FromHelper::Ready {});
+        s.step(5, None);
+        for i in 1..=3 {
+            assert_eq!(s.peer().recv(), clipboard(i));
+        }
+        // Before it has answered.
+        for i in 6..=7 {
+            s.step(i, Some(Command::Run(clipboard(i))));
+            assert_eq!(s.peer().recv(), clipboard(i));
+        }
+        // While it goes away.
+        s.peer().say(FromHelper::IdleExit {});
+        for i in 8..=9 {
+            s.step(i, Some(Command::Run(clipboard(i))));
+        }
+        s.finish(10);
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.peer().say(FromHelper::Ready {});
+        s.step(11, None);
+        for i in 8..=9 {
+            assert_eq!(s.peer().recv(), clipboard(i));
+        }
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn presses_kept_during_startup_fit_the_writer_and_end_with_the_plugin() {
+        let (mut s, replies) = host();
+        let press = |ticket| {
+            Some(Command::Launcher {
+                ticket,
+                run: Some(clipboard(ticket)),
+            })
+        };
+        for ticket in 0..8 {
+            s.step(ticket, press(ticket));
+            let kept = ticket < PENDING as u64;
+            assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(ticket, kept)));
+        }
+        s.step(9, Some(Command::Control(Event::EndPlugin)));
+        s.finish(10);
+        assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Ended)));
+        // Nothing left over runs in the next helper.
+        s.ready(11);
+        s.peer().say(FromHelper::State(State::default()));
+        s.step(12, Some(Command::Run(run(12))));
+        assert_eq!(s.peer().recv(), run(12));
     }
 
     #[test]

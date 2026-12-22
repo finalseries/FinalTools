@@ -14,6 +14,7 @@ mod protocol;
 mod result_window;
 pub mod save;
 mod session;
+mod source;
 
 use ft_shot_core::annotate::AnnotatePrefs;
 use ft_shot_core::region::Purpose;
@@ -45,6 +46,10 @@ thread_local! {
 }
 
 fn main() {
+    #[cfg(not(feature = "shot-test-actions"))]
+    if source::reader::requested() {
+        return source::reader::run();
+    }
     let Some((mut input, mut output)) = platform::install() else {
         return;
     };
@@ -123,6 +128,11 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut custom_colors = [0u32; 16];
     let mut hidden = None;
     let mut output = overlay::Output::default();
+    #[cfg(not(feature = "shot-test-actions"))]
+    let clipboard = source::system();
+    #[cfg(feature = "shot-test-actions")]
+    let clipboard = acceptance::clipboard();
+    let mut desk = source::Desk::new(clipboard, ocr::wake(control));
     let mut last_tick = now();
     session.observe(now(), State::default());
     #[cfg(feature = "shot-test-actions")]
@@ -171,6 +181,8 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     } => (action, trigger_window, settings),
                     _ => continue,
                 };
+                // Also when nothing comes of it, or not yet.
+                unanswered |= matches!(action, Action::PinClipboard | Action::PinFile);
                 #[cfg(feature = "shot-test-actions")]
                 let testing = screen.state().overlay;
                 #[cfg(not(feature = "shot-test-actions"))]
@@ -238,6 +250,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         #[cfg(feature = "shot-test-actions")]
                         screen.restore_after_capture();
                     }
+                } else if action == Action::PinClipboard {
+                    if let Err(n) = desk.pin_clipboard(settings.topmost, now()) {
+                        report(FromHelper::Notice(n));
+                    }
                 } else {
                     #[cfg(feature = "shot-test-actions")]
                     screen.run(action, trigger_window, &settings, &mut session);
@@ -274,6 +290,12 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             }
         }
         output.after_dispatch();
+        // The answer to a press goes out before anything that comes of it.
+        if unanswered {
+            desk.poll_again();
+        } else {
+            desk.poll(&mut board, capture.is_some(), &mut notify);
+        }
         let copying = board.poll_copies(time);
         let copying = recognition.poll(&board, language.as_deref(), time, &mut notify) || copying;
         #[cfg(feature = "shot-test-actions")]
@@ -291,13 +313,13 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = screen.state();
         #[cfg(not(feature = "shot-test-actions"))]
         let state = State::default();
-        let state = recognition.merge_state(state);
+        let state = desk.merge_state(recognition.merge_state(state));
         let state = capture
             .as_ref()
             .map_or(state, |active| active.merge_state(state));
         let state = output.merge_state(board.merge_state(state));
         // Until the host hears of a state, it takes every further press of the
-        // key for a repeat. Nothing changed if no capture opened.
+        // key for a repeat. Nothing changed if no capture opened, for example.
         let answer = unanswered.then_some(FromHelper::State(state));
         if let Some(message) = session.observe(now(), state).or(answer) {
             let done = matches!(message, FromHelper::IdleExit {});

@@ -35,6 +35,20 @@ pub enum SaveError {
     JpegSize,
 }
 
+/// Why there is no pin from the clipboard or a file (SC-REQ-918).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinError {
+    NoImage,
+    ClipboardUnreadable,
+    Unsupported,
+    Damaged,
+    NotFound,
+    Unreadable,
+    PathTooLong,
+    WebAddress,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", content = "args", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Notice {
@@ -57,6 +71,8 @@ pub enum Notice {
     OutOfMemory,
     DisplayChanged { discarded_marks: bool },
     CaptureFailed,
+    PinFailed { reason: PinError },
+    PinReducedDepth,
 }
 
 impl Notice {
@@ -94,6 +110,17 @@ impl Notice {
                 }
             }
             Self::CaptureFailed => "无法截图",
+            Self::PinFailed { reason } => match reason {
+                PinError::NoImage => "剪贴板中没有可用的图片",
+                PinError::ClipboardUnreadable => "无法读取剪贴板，请重试",
+                PinError::Unsupported => "不支持此图片格式",
+                PinError::Damaged => "图片文件已损坏",
+                PinError::NotFound => "找不到图片文件",
+                PinError::Unreadable => "无法读取图片文件",
+                PinError::PathTooLong => "无法打开图片，路径过长",
+                PinError::WebAddress => "不支持从网址打开图片",
+            },
+            Self::PinReducedDepth => "贴图已创建，图片已转换为每通道 8 位",
         }
         .to_owned()
     }

@@ -606,3 +606,82 @@ fn a_waiting_copy_asks_for_wakeups_and_a_cleared_clipboard_keeps_the_pin() {
     assert_eq!(b.pins.get(id), Some(&before));
     assert!(rx.try_recv().is_err());
 }
+
+/// SC-REQ-913. From a bitmap with alpha to every way out of the pin.
+#[test]
+fn a_transparent_clipboard_picture_keeps_its_alpha_on_every_way_out() {
+    use ft_shot_core::source::dib::{from_clipboard, Alpha};
+    let (_guard, mut b, rx) = setup();
+    let (width, height) = (24, 18);
+    let bgra: Vec<_> = (0..width * height)
+        .flat_map(|i| [i as u8, 90, 200, [0, 1, 128, 254, 255][i as usize % 5]])
+        .collect();
+    let source = ft_screenshot::output::Image {
+        width,
+        height,
+        bgra: &bgra,
+    };
+    let mut dib = Vec::new();
+    let Progress::Finished(Notice::Copied) = copy::prepare(&source).unwrap().poll(0, |d| {
+        dib = d.as_bytes().to_vec();
+        Attempt::Committed
+    }) else {
+        panic!("not copied")
+    };
+    let pixels = from_clipboard(&dib, Alpha::AsDeclared).unwrap();
+    let pinned = PinImage::from_vec(width, height, pixels.into_bgra()).unwrap();
+    let id = b.create_centered(pinned, true).unwrap();
+    assert!(b.pin_image(id).unwrap().0[..] == bgra);
+
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let sink = copied.clone();
+    b.clipboard = Some(Box::new(move |dib| {
+        sink.replace(dib.as_bytes().to_vec());
+        Attempt::Committed
+    }));
+    b.refresh_menu(id);
+    command(&mut b, id, Command::Copy);
+    b.tick(1);
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::Copied));
+    assert!(*copied.borrow() == dib);
+
+    let path = std::env::temp_dir().join(format!("ft-alpha-{}-{}", std::process::id(), now()));
+    fs::create_dir(&path).unwrap();
+    let dir = Sandbox(path);
+    for format in [Format::Png, Format::Jpeg] {
+        command(&mut b, id, Command::Save);
+        save::receive(
+            context_id(&rx),
+            None,
+            Some(SaveOptions {
+                save_mode: SaveMode::Automatic,
+                folder: dir.0.to_str().unwrap().to_owned(),
+                format,
+                quality: 100,
+            }),
+        );
+        assert!(matches!(receive(&rx), FromHelper::Saved { .. }));
+        let start = Instant::now();
+        while b.entries[&id].save.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            b.tick(now());
+        }
+    }
+    let saved = |extension: &str| {
+        let file = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == extension));
+        image::open(file.unwrap()).unwrap()
+    };
+    let png = saved("png").into_rgba8();
+    let straight = |p: &[u8; 4]| [p[2], p[1], p[0], p[3]];
+    assert!(png
+        .pixels()
+        .map(|p| p.0)
+        .eq(bgra.as_chunks::<4>().0.iter().map(straight)));
+    // Only the size here. The colours are compared where nothing is lossy.
+    let jpeg = saved("jpg");
+    assert_eq!((jpeg.width(), jpeg.height()), (width, height));
+    assert!(!jpeg.color().has_alpha());
+}
