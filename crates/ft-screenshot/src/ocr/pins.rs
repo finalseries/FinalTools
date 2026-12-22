@@ -1,9 +1,9 @@
 //! "识别文字" in the menu of a pin (SC-REQ-808, 809). Owns the running
-//! recognitions, their hints and the results.
+//! recognitions, their hints and the results, also those of `capture`.
 use super::{
     engine::{Engine, Picture},
     hint::{Hint, Place},
-    recognizer::Recognizer,
+    recognizer::{Ready, Recognizer},
 };
 use crate::{
     pin_window::{MenuProvider, PinBoard},
@@ -59,19 +59,29 @@ impl MenuProvider for Rc<Menu> {
     }
 }
 
-pub struct Pins {
-    recognizer: Recognizer,
-    results: Results,
+type Outcome = Result<Vec<u16>, Notice>;
+
+/// Both ways to a recognition, from a pin and from a capture.
+pub struct Entries {
+    pub(super) recognizer: Recognizer,
+    pub(super) results: Results,
     menu: Rc<Menu>,
+    ended: Vec<(PinId, Outcome)>,
+    /// Checked at the start of a capture, for every selection in it.
+    pub(super) ready: Option<Ready>,
+    pub(super) captured: Option<Outcome>,
 }
 
-impl Pins {
+impl Entries {
     /// `control` receives a message whenever `poll` has something to do.
     pub fn new(engine: Arc<dyn Engine>, commit: Commit, control: HWND) -> Self {
         Self {
             recognizer: Recognizer::new(engine, crate::now, super::wake(control)),
             results: Results::new(commit),
             menu: Rc::default(),
+            ended: Vec::new(),
+            ready: None,
+            captured: None,
         }
     }
 
@@ -96,6 +106,16 @@ impl Pins {
         }
     }
 
+    /// Sorts what has ended by its entry.
+    pub(super) fn collect(&mut self, now: u64) {
+        while let Some((source, result)) = self.recognizer.poll(now) {
+            match source {
+                Source::Capture => self.captured = Some(result),
+                Source::Pin(id) => self.ended.push((id, result)),
+            }
+        }
+    }
+
     /// Call after every dispatch. True while a copy waits for the clipboard.
     pub fn poll(
         &mut self,
@@ -113,6 +133,7 @@ impl Pins {
             .collect();
         for id in ids {
             self.recognizer.cancel(Source::Pin(id));
+            self.ended.retain(|(pin, _)| *pin != id);
             self.end(board, id);
         }
         for id in self.menu.asked.take() {
@@ -120,8 +141,8 @@ impl Pins {
                 notify(notice);
             }
         }
-        while let Some((source, result)) = self.recognizer.poll(now) {
-            let Source::Pin(id) = source else { continue };
+        self.collect(now);
+        for (id, result) in std::mem::take(&mut self.ended) {
             self.end(board, id);
             let Some(pin) = board.place(id) else { continue };
             if let Err(notice) = result.and_then(|text| self.open(text, &pin)) {

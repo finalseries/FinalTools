@@ -8,6 +8,7 @@ mod interaction;
 mod loupe;
 mod output;
 pub(crate) mod pick;
+mod recognize;
 mod toolbar;
 use ft_screenshot::output::capture::Capture;
 use ft_shot_core::{settings::Settings, wire::SaveOptions};
@@ -35,6 +36,7 @@ use ft_shot_core::{
     settings::Selection,
     wire::State,
 };
+use recognize::Recognition;
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -119,6 +121,10 @@ pub(crate) struct Overlay<F = Frozen> {
     bar_drag: Cell<Option<Point>>,
     pressed: Cell<Option<Button>>,
     pending: Cell<Option<Button>>,
+    recognition: Cell<Recognition>,
+    paused: Cell<bool>,
+    #[cfg(test)]
+    away: Cell<bool>,
     topmost: bool,
     controller: RefCell<Capture<crate::save::Job>>,
     recovery: Cell<bool>,
@@ -179,6 +185,7 @@ fn changed(marks: Marks) -> Notice {
 impl Overlay {
     pub fn open(
         trigger: u64,
+        purpose: Purpose,
         settings: &Settings,
         prefs: AnnotatePrefs,
         pins: &[(HWND, DesktopRect)],
@@ -251,7 +258,6 @@ impl Overlay {
         // https://learn.microsoft.com/windows/win32/api/wtsapi32/nf-wtsapi32-wtsregistersessionnotification
         unsafe { WTSRegisterSessionNotification(primary, NOTIFY_FOR_THIS_SESSION) }
             .map_err(|_| Notice::CaptureFailed)?;
-        let purpose = Purpose::Capture(settings.selection);
         let loupe = loupe::Loupe::new(settings, &layout)?;
         let mut overlay = Self::new(layout, purpose, frozen, primary, settings, prefs);
         overlay.loupe = loupe;
@@ -345,6 +351,10 @@ impl<F: Background> Overlay<F> {
             bar_drag: Cell::default(),
             pressed: Cell::new(None),
             pending: Cell::new(None),
+            recognition: Cell::default(),
+            paused: Cell::default(),
+            #[cfg(test)]
+            away: Cell::default(),
             topmost: settings.topmost,
             #[cfg(feature = "shot-test-actions")]
             fail_output: Cell::new(false),
@@ -358,17 +368,20 @@ impl<F: Background> Overlay<F> {
         }
     }
 
-    pub fn merge_state(&self, mut state: State) -> State {
+    /// The window in the foreground, or else the one that was there first.
+    fn front(&self) -> HWND {
         let fg = unsafe { GetForegroundWindow() };
-        let active = self
-            .panes
+        self.panes
             .iter()
             .find(|p| p.window.0 == fg)
-            .map_or(self.primary, |p| p.window.0);
+            .map_or(self.primary, |p| p.window.0)
+    }
+
+    pub fn merge_state(&self, mut state: State) -> State {
         state.unexported_marks = self.annotate.borrow().marks().unexported;
         state.dialog |= self.dialog_open();
         state.overlay = true;
-        state.overlay_window = Some(active.0 as u64);
+        state.overlay_window = Some(self.front().0 as u64);
         state
     }
 
@@ -402,8 +415,14 @@ impl<F: Background> Overlay<F> {
         if let Some(n) = self.error.take() {
             return Err(n);
         }
-        if self.check_layout.replace(false) || tick || self.pending.get().is_some() {
-            if !capture::input_desktop() {
+        if self.check_layout.replace(false)
+            || tick
+            || self.pending.get().is_some()
+            || self.recognizing()
+        {
+            // Until this turn has seen both the desktop and the same screens.
+            self.paused.set(true);
+            if !self.on_input_desktop() {
                 self.pending.take();
                 return Ok(false);
             }
@@ -412,7 +431,7 @@ impl<F: Background> Overlay<F> {
                 // Enumeration can straddle a topology change. The next
                 // timer compares a fresh snapshot, never a partial one.
                 Err(Notice::CaptureFailed) => return Ok(false),
-                Ok(false) => (),
+                Ok(false) => self.paused.set(false),
                 Err(n) => {
                     crate::report(crate::FromHelper::Notice(n));
                     return Ok(false);
@@ -504,9 +523,13 @@ impl<F: Background> Overlay<F> {
             // The outer pump owns allocation and publication, including for
             // synchronous messages dispatched inside GetMessage.
             self.pending.set(Some(request));
-            unsafe {
-                let _ = PostMessageW(Some(self.primary), WM_NULL, WPARAM(0), LPARAM(0));
-            }
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(self.primary), WM_NULL, WPARAM(0), LPARAM(0));
         }
     }
 
@@ -565,7 +588,10 @@ impl<F: Background> Overlay<F> {
         } else if self.toolbar.get().is_some() && old != new {
             self.select_bar_for(new);
         }
-        if old != new {
+        if effect == Effect::Recognize {
+            self.ask_recognition();
+        }
+        if old != new || effect == Effect::Recognize {
             self.redraw(old);
         }
         // Last, because losing the mouse capture above is an input as well.
@@ -624,6 +650,7 @@ impl<F: Background> Overlay<F> {
         };
         let outline = match selection {
             None => Outline::Candidate,
+            _ if self.recognizing() => Outline::Recognizing,
             _ if session.marks().locked => Outline::Locked,
             _ => Outline::Selection,
         };
@@ -876,6 +903,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 _ if overlay.grip_at(p).is_some() && !overlay.busy() => IDC_SIZEALL,
                 Some(button) if overlay.enabled(button) => IDC_HAND,
                 Some(_) => IDC_ARROW,
+                None if overlay.recognizing() => IDC_ARROW,
                 None if overlay.annotate.borrow().marks().tool_selected
                     || overlay.annotate.borrow().marks().locked =>
                 {

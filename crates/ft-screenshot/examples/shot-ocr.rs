@@ -25,6 +25,8 @@ use windows::{
     },
 };
 
+mod ocr_capture;
+
 const RESULT: PCWSTR = w!("FinalTools.Screenshot.OcrResult");
 const PIN: PCWSTR = w!("FinalTools.Screenshot.PinWindow");
 const HINT: PCWSTR = w!("FinalTools.Screenshot.OcrHint");
@@ -51,7 +53,9 @@ impl Host {
     fn new(args: &[&str]) -> Self {
         let exe = std::env::current_exe().unwrap();
         let folder = exe.parent().unwrap().parent().unwrap();
-        let mut child = Command::new(folder.join("ft-screenshot.exe"))
+        let helper = std::env::var_os("SHOT_HELPER")
+            .map_or_else(|| folder.join("ft-screenshot.exe"), Into::into);
+        let mut child = Command::new(helper)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -106,6 +110,8 @@ impl Host {
             installed: &|_| true,
         });
         settings.language = language.map(str::to_owned);
+        // Exact coordinates must not depend on other windows.
+        settings.detect_windows = false;
         let start = Instant::now();
         self.send(ToHelper::Run {
             action,
@@ -613,6 +619,13 @@ fn main() {
     let user = program(w!("shot-ocr user"), 80);
     let other = program(w!("shot-ocr other"), 560);
     let walks = std::env::args().skip(1).collect::<Vec<_>>();
+    // A release helper knows neither the stand-ins nor the probes.
+    let release = std::env::var_os("SHOT_HELPER").is_some();
+    let fits = |walk: &String| matches!(walk.as_str(), "capture-measure" | "capture-real");
+    assert!(
+        !release || walks.iter().all(fits),
+        "not for a release helper"
+    );
     for walk in walks {
         match walk.as_str() {
             "focus" => focus(user, other),
@@ -622,7 +635,12 @@ fn main() {
             "real" => real(user),
             "pin" => pin(user, other),
             "pin-real" => pin_real(user),
-            _ => panic!("expected focus, edits, faults, measure, real, pin or pin-real"),
+            "capture" => ocr_capture::run(),
+            "capture-timeout" => ocr_capture::timeout(),
+            "capture-measure" => ocr_capture::measure(),
+            "capture-real" => ocr_capture::real(),
+            "capture-memory" => ocr_capture::memory(),
+            _ => panic!("unknown walk"),
         }
     }
     let after = unsafe { GetClipboardSequenceNumber() };

@@ -22,6 +22,7 @@ const LOOKUP: Duration = Duration::from_millis(300);
 const STUCK: usize = 4;
 
 /// What one recognition uses. A later change of the settings has no effect on it.
+#[derive(Clone)]
 pub struct Ready {
     language: String,
     max: u32,

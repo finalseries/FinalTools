@@ -1,7 +1,7 @@
 use super::{
     engine::{Engine, Failure, Installed, Picture, Stop},
     fake::Fake,
-    pins::Pins,
+    pins::Entries,
 };
 use crate::pin_window::{MenuProvider, PinBoard, NATIVE_TEST};
 use ft_screenshot::{output::copy::Attempt, pin::PinImage};
@@ -59,7 +59,7 @@ struct Desk {
     engine: Arc<Probe>,
     go: Sender<&'static str>,
     board: PinBoard,
-    pins: Pins,
+    pins: Entries,
     menu: Box<dyn MenuProvider>,
     notices: Vec<Notice>,
     late: u64,
@@ -76,7 +76,7 @@ impl Desk {
             go: Mutex::new(wait),
         });
         let commit = Box::new(|_: &[u16]| Attempt::Failed);
-        let pins = Pins::new(engine.clone(), commit, HWND::default());
+        let pins = Entries::new(engine.clone(), commit, HWND::default());
         let mut board = PinBoard::default();
         board.set_menu_provider(pins.provider());
         Self {
