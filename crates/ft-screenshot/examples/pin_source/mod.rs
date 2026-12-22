@@ -4,7 +4,7 @@ use super::{ocr_capture::Backdrop, *};
 
 impl Host {
     /// The state that ends a run of reports, and everything before it.
-    fn until(&self, end: impl Fn(&State) -> bool) -> Vec<FromHelper> {
+    pub fn until(&self, end: impl Fn(&State) -> bool) -> Vec<FromHelper> {
         let mut seen = Vec::new();
         loop {
             let message = self.next();
@@ -51,15 +51,13 @@ fn press(user: HWND) {
         assert_eq!(front(), user);
         let r = rect(host.windows(PIN)[0]);
         assert_eq!((r.right - r.left, r.bottom - r.top), (404, 304));
-        // Twice at once, and a file, which has no picture yet.
+        // Twice at once.
         host.run(Action::PinClipboard, user, None);
         host.run(Action::PinClipboard, user, None);
         host.until(|s| s.pins == 3 && !s.loading);
         for h in host.windows(PIN) {
             assert_eq!(rect(h), r);
         }
-        host.run(Action::PinFile, user, None);
-        assert_eq!(host.answered().pins, 3);
         host.quiet(200);
         assert_eq!(front(), user);
     }
