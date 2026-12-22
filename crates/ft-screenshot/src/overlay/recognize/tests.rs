@@ -95,6 +95,25 @@ impl Desk {
         }
     }
 
+    /// An ordinary capture with a selection and its toolbar.
+    fn capture(&mut self) -> DesktopRect {
+        let settings = Settings::defaults(&Context {
+            pictures: r"C:\Pictures",
+            installed: &|_| true,
+        });
+        self.overlay = Some(Overlay::new(
+            snapshot().unwrap(),
+            Purpose::Capture(Selection::Toolbar),
+            Pattern,
+            HWND::default(),
+            &settings,
+            AnnotatePrefs::default(),
+        ));
+        let r = self.drag();
+        assert!(self.overlay().toolbar.get().is_some());
+        r
+    }
+
     fn open(&mut self, selection: Selection) -> bool {
         let mut settings = Settings::defaults(&Context {
             pictures: r"C:\Pictures",
@@ -129,7 +148,7 @@ impl Desk {
             let mut output = Output::default();
             let mut result = overlay.finished(false, &mut output, &mut self.board, &mut [0; 16]);
             if result == Ok(false) && !overlay.paused() {
-                result = self.entries.capture(overlay, now, &mut notify);
+                result = self.entries.capture(overlay, None, now, &mut notify);
             }
             if result != Ok(false) {
                 self.overlay = None;
@@ -551,7 +570,7 @@ fn the_hint_is_drawn_whole_and_leaves_nothing_behind() {
                 let (x, y) = (i as i32 % 1000, i as i32 / 1000);
                 if !hint.contains(Point { x, y }) {
                     assert_eq!(now, before, "{dpi} {x} {y}");
-                } else if *now != [0x30, 0x22, 0x1b] {
+                } else if now.iter().all(|c| *c > 150) {
                     text += 1;
                     // Room on both sides, so no character is cut off.
                     assert!((hint.left + margin..hint.right - margin).contains(&x));
@@ -564,5 +583,85 @@ fn the_hint_is_drawn_whole_and_leaves_nothing_behind() {
             let (_, gone) = draw(Some(r), None, Outline::Candidate);
             assert!(gone == untouched, "{dpi}");
         }
+    }
+}
+
+/// What a redaction covers must not come back as text.
+#[test]
+fn the_toolbar_recognizes_the_picture_with_its_marks() {
+    use ft_shot_core::annotate::Tool;
+    let mut d = Desk::new(fake(TEXT));
+    let r = d.capture();
+    let o = d.overlay();
+    o.annotate.borrow_mut().set_tool(Some(Tool::Mosaic));
+    o.input(Input::Down(Point {
+        x: r.left + 10,
+        y: r.top + 10,
+    }));
+    o.input(Input::Up(Point {
+        x: r.right - 10,
+        y: r.bottom - 10,
+    }));
+    let expected = o.flatten(r).unwrap().bgra;
+    assert!(expected != Pattern.copy_rect(r).unwrap().bgra);
+    // The marks end with the capture, so this asks first.
+    o.queue(Button::Recognize);
+    d.turn();
+    let o = d.overlay();
+    assert!(!o.recognizing() && o.dialog_open());
+    let confirm = o.confirm_hwnd().unwrap();
+    unsafe { SendMessageW(confirm, WM_COMMAND, Some(WPARAM(101)), None) };
+    d.until(|d| d.overlay.is_none());
+    assert_eq!(d.state(), (false, 1));
+    assert_eq!(d.calls(), 1);
+    assert!(d.engine.1.lock().unwrap()[0].2 == expected);
+    assert!(d.notices.is_empty());
+}
+
+#[test]
+fn a_toolbar_recognition_that_ends_without_text_goes_back_to_the_marks() {
+    for (engine, notice) in [
+        (fake(Outcome::Text("")), Some(Notice::OcrNoText)),
+        (
+            fake(Outcome::Fail(Failure::Failed)),
+            Some(Notice::OcrFailed),
+        ),
+        (
+            Fake {
+                tags: Some(&[]),
+                preferred: None,
+                ..Fake::default()
+            },
+            Some(Notice::OcrNoLanguage),
+        ),
+        (fake(Outcome::Never), None),
+    ] {
+        let mut d = Desk::new(engine);
+        let r = d.capture();
+        let bar = d.overlay().toolbar.get();
+        d.overlay().queue(Button::Recognize);
+        d.turn();
+        if notice.is_none() {
+            // Nothing else works until it ends, and Escape ends only this.
+            d.until(|d| d.calls() == 1);
+            let o = d.overlay();
+            assert!(o.recognizing() && o.toolbar.get().is_none());
+            o.key(VK_RETURN, false, false);
+            o.input(Input::SelectAll(Point {
+                x: r.left,
+                y: r.top,
+            }));
+            assert!(o.pending.get().is_none());
+            o.dismiss();
+        }
+        d.until(|d| !d.overlay().recognizing());
+        d.turn();
+        assert_eq!(d.notices, Vec::from_iter(notice));
+        assert_eq!(d.state(), (false, 0));
+        let o = d.overlay();
+        assert_eq!(o.region.borrow().rect(), Some(r));
+        assert_eq!(o.toolbar.get(), bar);
+        o.dismiss();
+        assert!(o.close.get());
     }
 }

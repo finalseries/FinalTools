@@ -27,7 +27,9 @@ fn selected(tool: Tool) -> AnnotateSession {
     s
 }
 
+/// A new mark, even where the last one can be taken hold of.
 fn drag(s: &mut AnnotateSession, end: LocalPoint, shift: bool) {
+    s.deselect();
     s.pointer_down(START, SIZE, shift);
     s.pointer_up(end, shift);
 }
@@ -70,7 +72,6 @@ fn tools_toggle_and_only_start_inside() {
 
 #[test]
 fn prefs_are_captured_per_mark() {
-    use Thickness::*;
     assert_eq!(
         Color::PALETTE,
         [
@@ -83,9 +84,9 @@ fn prefs_are_captured_per_mark() {
         ]
     );
     for (t, stroke, font, badge, digit) in [
-        (Thin, 3, 18, 26, 16),
-        (Medium, 6, 28, 36, 22),
-        (Thick, 12, 40, 48, 30),
+        (Thickness::THIN, 3, 18, 26, 16),
+        (Thickness::MEDIUM, 6, 28, 36, 22),
+        (Thickness::THICK, 12, 40, 48, 30),
     ] {
         assert_eq!(
             (
@@ -105,8 +106,9 @@ fn prefs_are_captured_per_mark() {
         g: 100,
         b: 13,
     };
+    s.deselect();
     s.set_color(color);
-    s.set_thickness(Thick);
+    s.set_size(Thickness::THICK);
     drag(&mut s, end, false);
     assert_eq!(
         s.active_marks(),
@@ -129,7 +131,8 @@ fn prefs_are_captured_per_mark() {
         AnnotateSession::new(s.prefs()).prefs(),
         AnnotatePrefs {
             color,
-            thickness: Thick
+            thickness: Thickness::THICK,
+            mask: Thickness::MEDIUM,
         }
     );
 }
@@ -224,7 +227,7 @@ fn clip_and_projection_handle_extreme_coordinates() {
         Some(rect(4, 7, 100, 100))
     );
     assert_eq!(
-        rect(hi - 13, hi - 5, hi, hi).mosaic_blocks().last(),
+        rect(hi - 13, hi - 5, hi, hi).mosaic_blocks(12).last(),
         Some(rect(hi - 1, hi - 5, hi, hi))
     );
     for x in [lo, -1, 0, hi - 1, hi] {
@@ -260,10 +263,19 @@ fn redaction_grid_has_partial_right_and_bottom_edges() {
     let bounds = rect(70, 80, 100, 100);
     assert_eq!(
         s.active_marks(),
-        [Mark::Mosaic { bounds }, Mark::Blur { bounds }]
+        [
+            Mark::Mosaic {
+                bounds,
+                size: Thickness::MEDIUM
+            },
+            Mark::Blur {
+                bounds,
+                size: Thickness::MEDIUM
+            }
+        ]
     );
     assert_eq!(
-        bounds.mosaic_blocks().collect::<Vec<_>>(),
+        bounds.mosaic_blocks(12).collect::<Vec<_>>(),
         [
             rect(70, 80, 82, 92),
             rect(82, 80, 94, 92),
@@ -274,8 +286,8 @@ fn redaction_grid_has_partial_right_and_bottom_edges() {
         ]
     );
     let small = rect(5, 6, 13, 11);
-    assert_eq!(small.mosaic_blocks().collect::<Vec<_>>(), [small]);
-    assert_eq!(rect(1, 2, 9, 26).mosaic_blocks().count(), 2);
+    assert_eq!(small.mosaic_blocks(12).collect::<Vec<_>>(), [small]);
+    assert_eq!(rect(1, 2, 9, 26).mosaic_blocks(12).count(), 2);
 }
 
 #[test]
@@ -406,7 +418,7 @@ fn text_freezes_style_and_hides_content_from_debug() {
     let mut s = editing();
     assert!(s.marks().text_editing && !s.marks().locked && !s.marks().unexported);
     s.set_color(Color::BLUE);
-    s.set_thickness(Thickness::Thick);
+    s.set_size(Thickness::THICK);
     s.insert_text("AB");
     assert_eq!(s.key(Key::Enter), KeyRoute::Handled);
     s.insert_text("CD");

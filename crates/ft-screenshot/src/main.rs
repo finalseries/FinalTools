@@ -278,7 +278,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         if let Some(active) = &capture {
             let mut result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
             if result == Ok(false) && !active.paused() {
-                result = recognition.capture(active, time, &mut notify);
+                result = recognition.capture(active, language.as_deref(), time, &mut notify);
             }
             let prefs = active.prefs();
             if prefs != annotate_prefs {

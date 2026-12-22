@@ -59,6 +59,8 @@ pub struct TopLevel {
 pub(super) struct Windows {
     // Front to back.
     list: Vec<(DesktopRect, Kind)>,
+    // What can be seen inside them, the smallest first.
+    boxes: Vec<DesktopRect>,
     // Grid lines, sorted and unique.
     xs: Vec<i32>,
     ys: Vec<i32>,
@@ -95,16 +97,51 @@ impl Windows {
         };
         let xs = lines(|r| [r.left, r.right])?;
         let ys = lines(|r| [r.top, r.bottom])?;
-        Ok(Self { list, xs, ys })
+        Ok(Self {
+            list,
+            boxes: Vec::new(),
+            xs,
+            ys,
+        })
     }
 
-    /// The front window under a point, or else the whole monitor.
-    pub(super) fn at(&self, layout: &Layout, p: Point) -> Option<DesktopRect> {
-        let monitor = layout.at(p)?;
-        match self.list.iter().find(|(r, _)| r.contains(p)) {
-            Some(&(rect, Kind::Window { .. })) => Some(rect),
-            _ => Some(monitor.rect),
+    /// Found later than the windows, which are there from the first frame on.
+    pub(super) fn set_boxes(&mut self, smallest_first: Vec<DesktopRect>) {
+        self.boxes = smallest_first;
+    }
+
+    /// Everything a click here can mean, from the smallest box in the front
+    /// window to the window itself and the whole monitor.
+    pub(super) fn levels(&self, layout: &Layout, p: Point) -> Vec<DesktopRect> {
+        let Some(monitor) = layout.at(p) else {
+            return Vec::new();
+        };
+        let front = self.list.iter().find(|(r, _)| r.contains(p));
+        let mut levels = Vec::new();
+        // The wallpaper is a picture, not an interface.
+        if let Some(&(window, Kind::Window { .. })) = front {
+            // The frame of a window is not one more level.
+            let edge = reach(layout, p);
+            let same = |r: DesktopRect| {
+                [
+                    (r.left, window.left),
+                    (r.top, window.top),
+                    (r.right, window.right),
+                    (r.bottom, window.bottom),
+                ]
+                .into_iter()
+                .all(|(a, b)| (a - b).abs() <= edge)
+            };
+            let boxes = self.boxes.iter().copied();
+            levels.extend(
+                boxes.filter(|r| r.contains(p) && r.intersection(window) == Some(*r) && !same(*r)),
+            );
+            levels.push(window);
         }
+        if levels.last() != Some(&monitor.rect) {
+            levels.push(monitor.rect);
+        }
+        levels
     }
 
     /// Align the edges that `moving` marks. Every other edge stays put.

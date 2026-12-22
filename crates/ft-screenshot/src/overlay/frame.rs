@@ -1,8 +1,9 @@
 //! Each monitor has a private back buffer. The frozen BGRA slices are
 //! read-only, including during drag, repaint and display cancellation.
+use ft_screenshot::glass::{self, Canvas, EDGE, WHITE};
 use ft_shot_core::{
     notice::Notice,
-    region::{DesktopRect as Rect, Item, Layout, Monitor, Placement},
+    region::{DesktopRect as Rect, Item, Layout, Monitor, Placement, Point},
 };
 use std::ptr::NonNull;
 use windows::{
@@ -66,8 +67,11 @@ fn union(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// How far a handle reaches past the point it is on, with its edge.
+const REACH: i32 = 7;
+
 fn damage(layout: &Layout, screen: Monitor, r: Rect) -> Option<Rect> {
-    let pad = px(screen.dpi, 4);
+    let pad = px(screen.dpi, REACH);
     let area = Rect {
         left: r.left - pad,
         top: r.top - pad,
@@ -192,39 +196,106 @@ fn border(layout: &Layout, r: Rect, thick: impl Fn(u32) -> i32, mut fill: impl F
     }
 }
 
-fn handles(r: Rect, dpi: u32, mut fill: impl FnMut(Rect)) {
-    let Rect {
-        left,
-        top,
-        right,
-        bottom,
-    } = r;
-    let s = px(dpi, 4);
-    let mid_x = left.midpoint(right);
-    let mid_y = top.midpoint(bottom);
-    for x in [left - s, right] {
-        for y in [top - s, bottom] {
-            fill(Rect {
-                left: x,
-                top: y,
-                right: x + s,
-                bottom: y + s,
-            });
-        }
-        fill(Rect {
-            left: x,
-            top: mid_y - s,
-            right: x + s,
-            bottom: mid_y + s,
-        });
+/// The corners and the middle of each edge.
+fn corners(r: Rect) -> impl Iterator<Item = Point> {
+    let xs = [r.left, r.left.midpoint(r.right), r.right];
+    let ys = [r.top, r.top.midpoint(r.bottom), r.bottom];
+    (0..9).filter(|i| *i != 4).map(move |i| Point {
+        x: xs[i % 3],
+        y: ys[i / 3],
+    })
+}
+
+/// The layer at hand: a border while a mark is drawn or changed, and what a
+/// press can take hold of. Only on screen, never in a result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Focus {
+    /// None for lines, which are their own border.
+    pub bounds: Option<Rect>,
+    pub handles: Vec<Point>,
+}
+
+/// The parts of the frame that need more than whole pixels.
+struct Paint<'a> {
+    canvas: Canvas<'a>,
+    screen: Rect,
+    scale: f32,
+}
+
+impl Paint<'_> {
+    fn rect(&self, r: Rect) -> glass::Rect {
+        glass::Rect::new(
+            (r.left - self.screen.left) as f32,
+            (r.top - self.screen.top) as f32,
+            r.width() as f32,
+            r.height() as f32,
+        )
     }
-    for y in [top - s, bottom] {
-        fill(Rect {
-            left: mid_x - s,
-            top: y,
-            right: mid_x + s,
-            bottom: y + s,
-        });
+
+    fn handle(&mut self, p: Point) {
+        let at = (
+            (p.x - self.screen.left) as f32,
+            (p.y - self.screen.top) as f32,
+        );
+        self.canvas.knob(at, 4.5 * self.scale, None, self.scale);
+    }
+
+    /// A dark line around a bright one, for any picture below them. Nothing
+    /// leaves the selection, where the next frame would not clean it up.
+    fn focus(&mut self, focus: &Focus, selection: Rect) {
+        let line = (1.5 * self.scale).round().max(1.) as i32;
+        if let Some(r) = focus.bounds {
+            for (out, color, alpha) in [(line, [0; 3], 0.45), (0, EDGE, 1.)] {
+                let outer = Rect {
+                    left: r.left - out,
+                    top: r.top - out,
+                    right: r.right + out,
+                    bottom: r.bottom + out,
+                };
+                let (x, y) = (line.min(outer.width()), line.min(outer.height()));
+                let edges = [
+                    Rect {
+                        bottom: outer.top + y,
+                        ..outer
+                    },
+                    Rect {
+                        top: outer.bottom - y,
+                        ..outer
+                    },
+                    Rect {
+                        top: outer.top + y,
+                        bottom: outer.bottom - y,
+                        right: outer.left + x,
+                        ..outer
+                    },
+                    Rect {
+                        top: outer.top + y,
+                        bottom: outer.bottom - y,
+                        left: outer.right - x,
+                        ..outer
+                    },
+                ];
+                for edge in edges.iter().filter_map(|e| e.intersection(selection)) {
+                    let edge = self.rect(edge);
+                    self.canvas.fill(edge, 0., color, alpha);
+                }
+            }
+        }
+        for &p in &focus.handles {
+            let inside = (selection.left..=selection.right).contains(&p.x)
+                && (selection.top..=selection.bottom).contains(&p.y);
+            if inside {
+                self.handle(p);
+            }
+        }
+    }
+
+    /// A small plate of dark glass for a line of text.
+    fn plate(&mut self, r: Rect) {
+        let r = self.rect(r).inset(self.scale);
+        let radius = 7. * self.scale;
+        self.canvas.fill(r, radius, [22, 27, 38], 0.86);
+        self.canvas.outline(r, radius, self.scale, WHITE, 0.22);
     }
 }
 
@@ -242,12 +313,14 @@ pub(super) struct Frame {
     dc: MemoryDc,
     _bitmap: Owned<HBITMAP>,
     _font: Owned<HFONT>,
-    pub(super) toolbar_font: Owned<HFONT>,
+    hint_font: Owned<HFONT>,
     bits: NonNull<u8>,
     len: usize,
     monitor: Monitor,
     /// Where the hint is, until something else is drawn.
     hint: Option<Rect>,
+    /// Drawn with the next frame, over the selection.
+    pub(super) focus: Option<Focus>,
 }
 
 impl Frame {
@@ -301,11 +374,8 @@ impl Frame {
                 return Err(Notice::OutOfMemory);
             }
             let font = Owned::new(font);
-            // The full toolbar also fits on portrait displays at high scaling.
-            // Keep the dimension label at the monitor's normal UI font size.
-            let toolbar_px = px(monitor.dpi, 15).min((width / 42).max(1));
-            let toolbar_font = CreateFontW(
-                -toolbar_px,
+            let hint_font = CreateFontW(
+                -px(monitor.dpi, 15),
                 0,
                 0,
                 0,
@@ -320,10 +390,10 @@ impl Frame {
                 0,
                 w!("Microsoft YaHei UI"),
             );
-            if toolbar_font.is_invalid() {
+            if hint_font.is_invalid() {
                 return Err(Notice::OutOfMemory);
             }
-            let toolbar_font = Owned::new(toolbar_font);
+            let hint_font = Owned::new(hint_font);
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
                 return Err(Notice::OutOfMemory);
@@ -340,11 +410,12 @@ impl Frame {
                 dc,
                 _bitmap: bitmap,
                 _font: font,
-                toolbar_font,
+                hint_font,
                 bits,
                 len,
                 monitor,
                 hint: None,
+                focus: None,
             })
         }
     }
@@ -401,6 +472,7 @@ impl Frame {
             );
         }
         if let Some(r) = new {
+            let label = dimensions(layout, r).filter(|p| p.monitor == self.monitor);
             let dc = self.dc.0;
             let mut ok = true;
             let fill = |rect: Rect, color| {
@@ -430,22 +502,38 @@ impl Frame {
                         .as_bool()
                 }
             };
-            if let Some(label) = dimensions(layout, r).filter(|p| p.monitor == self.monitor) {
-                ok &= fill(label.rect, 0x30221b) && write(label.rect, &r.dimensions());
-            }
             let thick = |dpi| match outline {
                 Outline::Candidate => px(dpi, 3),
                 _ => 1,
             };
             border(layout, r, thick, |rect| ok &= fill(rect, 0xf0c828));
-            if outline == Outline::Selection {
-                handles(r, self.monitor.dpi, |rect| ok &= fill(rect, 0xffffff));
+            // SAFETY: as above. The canvas is gone before the next GDI call.
+            let bytes = unsafe {
+                ok &= GdiFlush().as_bool();
+                std::slice::from_raw_parts_mut(self.bits.as_ptr(), self.len)
+            };
+            let (w, h) = (screen.width() as usize, screen.height() as usize);
+            let mut paint = Paint {
+                canvas: Canvas::new(w, h, bytes).ok_or(Notice::CaptureFailed)?,
+                screen,
+                scale: self.monitor.dpi as f32 / 96.,
+            };
+            if let Some(focus) = &self.focus {
+                paint.focus(focus, r);
             }
-            // Last, so that the border does not cross it.
+            if outline == Outline::Selection {
+                corners(r).for_each(|p| paint.handle(p));
+            }
+            // Last, so that the border does not cross them.
+            let plates = label.iter().map(|p| p.rect).chain(hint);
+            plates.for_each(|r| paint.plate(r));
+            if let Some(label) = label {
+                ok &= write(label.rect, &r.dimensions());
+            }
             if let Some(hint) = hint {
                 // The other font has no Chinese characters of its own.
-                let font = unsafe { SelectObject(dc, (*self.toolbar_font).into()) };
-                ok &= !font.is_invalid() && fill(hint, 0x30221b) && write(hint, HINT);
+                let font = unsafe { SelectObject(dc, (*self.hint_font).into()) };
+                ok &= !font.is_invalid() && write(hint, HINT);
                 unsafe { SelectObject(dc, font) };
             }
             if !ok {
@@ -453,6 +541,30 @@ impl Frame {
             }
         }
         Ok(Some(local(area, screen)))
+    }
+
+    /// Adds the pixels of an area of this monitor as they are on screen.
+    pub fn copy(&self, area: Rect, out: &mut Vec<u8>) -> Result<(), Notice> {
+        let screen = self.monitor.rect;
+        if area.intersection(screen) != Some(area) {
+            return Err(Notice::CaptureFailed);
+        }
+        let len = area.width() as usize * area.height() as usize * 4;
+        out.try_reserve_exact(len)
+            .map_err(|_| Notice::OutOfMemory)?;
+        // SAFETY: GDI has finished its writes, and none starts in between.
+        let bits = unsafe {
+            if !GdiFlush().as_bool() {
+                return Err(Notice::CaptureFailed);
+            }
+            std::slice::from_raw_parts(self.bits.as_ptr(), self.len)
+        };
+        for y in area.top..area.bottom {
+            let row = (y - screen.top) as usize * screen.width() as usize;
+            let from = (row + (area.left - screen.left) as usize) * 4;
+            out.extend_from_slice(&bits[from..from + area.width() as usize * 4]);
+        }
+        Ok(())
     }
 
     pub fn present(&self, dc: HDC, r: RECT) -> bool {

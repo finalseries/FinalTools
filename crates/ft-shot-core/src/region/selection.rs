@@ -128,6 +128,8 @@ pub struct Region {
     layout: Layout,
     purpose: Purpose,
     windows: Option<Windows>,
+    /// Chosen with the wheel instead of the smallest level under the cursor.
+    level: Option<DesktopRect>,
     phase: Phase,
     rect: Option<DesktopRect>,
     locked: bool,
@@ -139,6 +141,7 @@ impl Region {
             layout,
             purpose,
             windows: None,
+            level: None,
             phase: Phase::Empty,
             rect: None,
             locked: false,
@@ -176,13 +179,53 @@ impl Region {
     /// The area to mark, which a click would select. Never a selection yet.
     pub fn candidate(&self, cursor: Point) -> Option<DesktopRect> {
         match self.phase {
-            Phase::Empty => self.windows.as_ref()?.at(&self.layout, cursor),
+            Phase::Empty => self.under(cursor),
             Phase::Pressed { candidate, .. } => Some(candidate),
             _ => None,
         }
     }
 
+    fn under(&self, p: Point) -> Option<DesktopRect> {
+        let levels = self.windows.as_ref()?.levels(&self.layout, p);
+        let chosen = levels.iter().find(|r| Some(**r) == self.level);
+        chosen.or(levels.first()).copied()
+    }
+
+    /// Whether windows, and what is in them, can be picked.
+    pub fn detects(&self) -> bool {
+        self.windows.is_some()
+    }
+
+    /// The boxes that were found in the picture, the smallest first.
+    pub fn set_boxes(&mut self, smallest_first: Vec<DesktopRect>) {
+        if let Some(windows) = &mut self.windows {
+            windows.set_boxes(smallest_first);
+        }
+    }
+
+    /// One level out or in, for as long as the cursor stays inside of it.
+    pub fn change_level(&mut self, cursor: Point, out: bool) {
+        if !matches!(self.phase, Phase::Empty) {
+            return;
+        }
+        let (Some(windows), Some(now)) = (&self.windows, self.under(cursor)) else {
+            return;
+        };
+        let levels = windows.levels(&self.layout, cursor);
+        let at = levels.iter().position(|r| *r == now).unwrap_or(0);
+        let next = if out { at + 1 } else { at.saturating_sub(1) };
+        self.level = levels.get(next).copied().or(Some(now));
+    }
+
+    /// The cursor is here now. A chosen level ends where its box does.
+    pub fn hover(&mut self, cursor: Point) {
+        if self.level.is_some_and(|r| !r.contains(cursor)) {
+            self.level = None;
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.level = None;
         self.phase = Phase::Empty;
         self.rect = None;
         self.locked = false;
@@ -250,14 +293,12 @@ impl Region {
                 self.phase = match (self.rect, self.hit(p)) {
                     (None, _) | (_, Hit::Outside) => {
                         self.rect = None;
-                        let windows = self.windows.as_ref();
-                        windows.and_then(|w| w.at(&self.layout, p)).map_or(
-                            Phase::Drawing(p),
-                            |candidate| Phase::Pressed {
+                        self.hover(p);
+                        self.under(p)
+                            .map_or(Phase::Drawing(p), |candidate| Phase::Pressed {
                                 start: p,
                                 candidate,
-                            },
-                        )
+                            })
                     }
                     (Some(original), hit) => Phase::Adjusting {
                         start: p,

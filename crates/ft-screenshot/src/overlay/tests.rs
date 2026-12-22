@@ -108,12 +108,16 @@ fn moving_selection_erases_label_and_handles_on_previous_monitor() {
     assert_eq!(old.dimensions(), "100 × 80");
     let label = frame::dimensions(&layout, old).unwrap();
     assert_eq!(label.rect.bottom, old.top);
-    assert_eq!(pixel(&frame, 242, label.rect.top + 1), 0x30221b);
+    let plate = |frame: &Frame| {
+        let x = label.rect.left.midpoint(label.rect.right) + 640;
+        pixel(frame, x, label.rect.top + 4)
+    };
+    assert_ne!(plate(&frame), 0x7f7f7f);
     assert_eq!(pixel(&frame, 238, 160), 0xffffff);
     frame
         .update(&pixels, &layout, Some(old), Some(b.rect))
         .unwrap();
-    assert_eq!(pixel(&frame, 242, label.rect.top + 1), 0x7f7f7f);
+    assert_eq!(plate(&frame), 0x7f7f7f);
     assert_eq!(pixel(&frame, 238, 160), 0x7f7f7f);
     let inside = frame::dimensions(&layout, b.rect).unwrap();
     assert_eq!(inside.monitor, b);
@@ -146,6 +150,11 @@ fn rejects_incomplete_frame_before_upload() {
         Frame::new(monitor(0, 0, 96), &[0; 4]),
         Err(Notice::CaptureFailed)
     ));
+}
+
+fn bar_for(layout: &Layout, selection: DesktopRect, recovery: bool) -> toolbar::Bar {
+    let purpose = Purpose::Capture(Selection::Toolbar);
+    toolbar::for_purpose(layout, selection, recovery, purpose).unwrap()
 }
 
 #[test]
@@ -184,102 +193,20 @@ fn toolbar_follows_physical_edges_and_separates_the_label() {
             ),
             (b.rect, b),
         ] {
-            let p = toolbar::place(&layout, selection, false).unwrap();
+            let mut p = bar_for(&layout, selection, false);
             assert_eq!(p.monitor, expected);
-            assert_eq!(p.rect.intersection(expected.rect), Some(p.rect));
-            assert_eq!(p.rect.width(), frame::px(expected.dpi, 248));
-            assert!(p
-                .rect
-                .intersection(frame::dimensions(&layout, selection).unwrap().rect)
-                .is_none());
-            if selection == b.rect {
-                assert_eq!(p.rect.intersection(selection), Some(p.rect));
-            } else {
-                assert_eq!(p.rect.intersection(selection), None);
+            for sub in [None, Some(false), Some(true)] {
+                p.sub = sub.map(|layer| toolbar::Sub { mask: false, layer });
+                for (_, r) in toolbar::slots(p) {
+                    assert_eq!(r.intersection(expected.rect), Some(r));
+                    let label = frame::dimensions(&layout, selection).unwrap();
+                    assert!(r.intersection(label.rect).is_none());
+                    let covered = r.intersection(selection);
+                    assert_eq!(covered, (selection == b.rect).then_some(r));
+                }
             }
         }
     }
-}
-
-#[test]
-fn recovery_adds_save_as_between_save_and_pin() {
-    let m = monitor(-640, 0, 144);
-    let p = toolbar::place(&Layout::new(vec![m]).unwrap(), m.rect, true).unwrap();
-    for (i, button) in [
-        Button::Output(Selection::Copy),
-        Button::Output(Selection::Save),
-        Button::SaveAs,
-        Button::Output(Selection::Pin),
-        Button::Cancel,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let x = p.rect.left + (2 * i as i32 + 1) * p.rect.width() / 10;
-        assert_eq!(toolbar::hit(p, Point { x, y: p.rect.top }), Some(button));
-        assert_eq!(button.active(true), button == Button::Cancel);
-    }
-    assert!(Button::SaveAs.active(false));
-    let m = monitor(0, 0, 192);
-    let p = toolbar::place(&Layout::new(vec![m]).unwrap(), m.rect, true).unwrap();
-    assert_eq!(p.rect.intersection(m.rect), Some(p.rect));
-    assert_eq!(
-        toolbar::hit(
-            p,
-            Point {
-                x: p.rect.left + p.rect.width() / 2,
-                y: p.rect.top
-            }
-        ),
-        Some(Button::SaveAs)
-    );
-    assert_eq!(
-        toolbar::hit(
-            p,
-            Point {
-                x: p.rect.right - 1,
-                y: p.rect.top
-            }
-        ),
-        Some(Button::Cancel)
-    );
-}
-
-#[test]
-fn toolbar_hit_boundaries_and_output_availability() {
-    let m = monitor(-640, 0, 144);
-    let p = toolbar::place(&Layout::new(vec![m]).unwrap(), m.rect, false).unwrap();
-    let r = p.rect;
-    let at = |x| toolbar::hit(p, Point { x, y: r.top });
-    assert_eq!(at(r.left - 1), None);
-    assert_eq!(at(r.right), None);
-    for (i, button) in [
-        Button::Output(Selection::Copy),
-        Button::Output(Selection::Save),
-        Button::Output(Selection::Pin),
-        Button::Cancel,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(at(r.left + (i as i32) * r.width() / 4), Some(button));
-        assert_eq!(
-            at(r.left + (i as i32 + 1) * r.width() / 4 - 1),
-            Some(button)
-        );
-        assert!(button.enabled());
-        assert_eq!(button.active(true), button == Button::Cancel);
-    }
-    assert_eq!(
-        toolbar::hit(
-            p,
-            Point {
-                x: r.left,
-                y: r.bottom
-            }
-        ),
-        None
-    );
 }
 
 #[cfg(feature = "shot-test-actions")]
@@ -311,17 +238,21 @@ fn result_validation_checks_alpha_and_global_coordinates() {
     assert_eq!(probe::count_errors(origin, gap, &[2, 40, 128, 255]), 1);
 }
 
-use ft_shot_core::annotate::{Color, Mark, Thickness, Tool};
+use ft_shot_core::annotate::{Color, Mark, Tool};
 
+/// From the largest button on the left to the bin on the right, with the
+/// adjustments of the tool in a row of their own.
 #[test]
-fn two_rows_share_hit_targets_and_avoid_dimensions_at_each_dpi() {
+fn rows_share_hit_targets_and_stay_on_screen_at_each_dpi() {
     for dpi in [96, 144, 192] {
         let mut m = monitor(-640, -40, dpi);
         m.rect.right = m.rect.left + frame::px(dpi, 1000);
         m.rect.bottom = m.rect.top + frame::px(dpi, 700);
         let layout = Layout::new(vec![m]).unwrap();
         for recovery in [false, true] {
-            let mut first = vec![
+            let mut main = vec![
+                Button::Output(Selection::Copy),
+                Button::Pointer,
                 Button::Tool(Tool::Rect),
                 Button::Tool(Tool::Ellipse),
                 Button::Tool(Tool::Arrow),
@@ -333,65 +264,111 @@ fn two_rows_share_hit_targets_and_avoid_dimensions_at_each_dpi() {
                 Button::Tool(Tool::Blur),
                 Button::Undo,
                 Button::Redo,
-                Button::Output(Selection::Copy),
+                Button::Recognize,
+                Button::Output(Selection::Pin),
                 Button::Output(Selection::Save),
             ];
             if recovery {
-                first.push(Button::SaveAs);
+                main.push(Button::SaveAs);
             }
-            first.extend([Button::Output(Selection::Pin), Button::Cancel]);
-            let mut second = vec![
-                Button::Weight(Thickness::Thin),
-                Button::Weight(Thickness::Medium),
-                Button::Weight(Thickness::Thick),
-            ];
-            second.extend(Color::PALETTE.map(Button::Swatch));
-            second.extend([Button::Current, Button::More]);
-            for rect in [
-                m.rect,
-                DesktopRect {
-                    bottom: 250,
-                    ..m.rect
-                },
-                DesktopRect {
-                    top: 310,
-                    left: -80,
-                    right: 40,
-                    ..m.rect
-                },
+            main.push(Button::Cancel);
+            let layer = [Button::LayerUp, Button::LayerDown, Button::LayerDelete];
+            let mut palette = vec![Button::Shade, Button::Hue];
+            palette.extend(Color::PALETTE.map(Button::Swatch));
+            palette.push(Button::More);
+            for (sub, open, extra) in [
+                (None, false, vec![]),
+                (
+                    Some((false, false)),
+                    false,
+                    vec![Button::Size, Button::Color],
+                ),
+                (Some((true, false)), false, vec![Button::Size]),
+                (
+                    Some((true, true)),
+                    false,
+                    [&[Button::Size][..], &layer].concat(),
+                ),
+                (
+                    Some((false, true)),
+                    true,
+                    [&[Button::Size, Button::Color][..], &layer, &palette].concat(),
+                ),
             ] {
-                let bar = toolbar::for_purpose(
-                    &layout,
-                    rect,
-                    recovery,
-                    Purpose::Capture(Selection::Toolbar),
-                )
-                .unwrap();
-                assert_eq!(bar.rect.intersection(m.rect), Some(bar.rect));
-                assert!(bar
-                    .rect
-                    .intersection(frame::dimensions(&layout, rect).unwrap().rect)
-                    .is_none());
-                if rect != m.rect {
-                    assert!(bar.rect.intersection(rect).is_none());
-                }
-                let slots: Vec<_> = toolbar::slots(bar).collect();
-                assert_eq!(slots.len(), first.len() + second.len());
-                for (i, (&button, &(actual, _, target))) in
-                    first.iter().chain(&second).zip(&slots).enumerate()
-                {
-                    assert_eq!(actual, button);
-                    assert_eq!(target.top == bar.rect.top, i < first.len());
-                    assert_eq!(target.intersection(bar.rect), Some(target));
-                    for (x, y) in [
-                        (target.left, target.top),
-                        (target.right - 1, target.bottom - 1),
-                    ] {
-                        assert_eq!(toolbar::hit(bar, Point { x, y }), Some(button));
+                for rect in [
+                    m.rect,
+                    DesktopRect {
+                        bottom: 250,
+                        ..m.rect
+                    },
+                    DesktopRect {
+                        top: 310,
+                        left: -80,
+                        right: 40,
+                        ..m.rect
+                    },
+                ] {
+                    let mut bar = bar_for(&layout, rect, recovery);
+                    let place = bar.rect;
+                    bar.sub = sub.map(|(mask, layer)| toolbar::Sub { mask, layer });
+                    bar.palette = open;
+                    assert_eq!(bar.rect, place);
+                    let slots = toolbar::slots(bar);
+                    let buttons: Vec<_> = slots.iter().map(|(b, _)| *b).collect();
+                    assert_eq!(buttons, [&main[..], &extra].concat());
+                    let widest = slots.iter().take(main.len()).max_by_key(|(_, r)| r.width());
+                    assert_eq!(widest.unwrap().0, Button::Output(Selection::Copy));
+                    for (i, &(button, r)) in slots.iter().enumerate() {
+                        assert_eq!(r.top == bar.rect.top, i < main.len());
+                        assert_eq!(r.intersection(bar.area()), Some(r));
+                        assert_eq!(r.intersection(m.rect), Some(r));
+                        for (x, y) in [(r.left, r.top), (r.right - 1, r.bottom - 1)] {
+                            let p = Point { x, y };
+                            assert_eq!(toolbar::hit(bar, p), Some(button), "{button:?}");
+                            assert!(!bar.grips(p));
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn the_gap_between_the_rows_belongs_to_the_picture() {
+    let layout = Layout::new(vec![monitor(0, 0, 96)]).unwrap();
+    let selection = DesktopRect {
+        left: 100,
+        top: 60,
+        right: 600,
+        bottom: 200,
+    };
+    let mut bar = bar_for(&layout, selection, false);
+    bar.sub = Some(toolbar::Sub {
+        mask: false,
+        layer: true,
+    });
+    let slots = toolbar::slots(bar);
+    let size = slots.iter().find(|(b, _)| *b == Button::Size).unwrap().1;
+    assert!(size.top > bar.rect.bottom);
+    let between = Point {
+        x: size.left + 5,
+        y: size.top - 1,
+    };
+    assert!(!bar.grips(between) && toolbar::hit(bar, between).is_none());
+    assert!(bar.grips(bar.grip()));
+}
+
+#[test]
+fn the_size_control_reaches_every_size_and_keeps_masks_unreadable() {
+    let layout = Layout::new(vec![monitor(0, 0, 96)]).unwrap();
+    for (mask, least) in [(false, 1), (true, 6)] {
+        let mut bar = bar_for(&layout, monitor(0, 0, 96).rect, false);
+        bar.sub = Some(toolbar::Sub { mask, layer: false });
+        let sizes: Vec<u8> = (0..640).map(|x| bar.size_at(x).unwrap().into()).collect();
+        let mut seen = sizes.clone();
+        seen.dedup();
+        assert_eq!(seen, (least..=24).collect::<Vec<u8>>());
     }
 }
 
@@ -464,15 +441,14 @@ fn full_screen_grip_frees_the_covered_canvas_and_stays_on_screen() {
     let screen = o.region.borrow().layout().bounds();
     o.input(Input::SelectAll(Point { x: 100, y: 100 }));
     let bar = o.toolbar.get().unwrap();
-    assert_eq!(bar.rect.right, screen.right);
-    assert_eq!(bar.rect.bottom, screen.bottom - 6);
-    let covered = Point { x: 560, y: 420 };
-    assert!(o.button(covered).is_some());
-    let grip = Point {
-        x: bar.rect.left + 8,
-        y: bar.rect.top + 12,
+    assert!(bar.rect.right <= screen.right && bar.rect.bottom < screen.bottom - 20);
+    let covered = Point {
+        x: 560,
+        y: bar.rect.bottom - 5,
     };
-    assert!(o.grip_at(grip).is_some());
+    assert!(o.button(covered).is_some());
+    let grip = bar.grip();
+    assert!(o.grips(grip));
     assert_eq!(o.button(grip), None);
     click(&o, Button::Tool(Tool::Number));
     o.confirm_requested.set(true);
@@ -484,16 +460,17 @@ fn full_screen_grip_frees_the_covered_canvas_and_stays_on_screen() {
     assert!(o.bar_drag.get().is_none());
     o.input(Input::Down(grip));
     o.input(Input::Move(Point { x: 80, y: 180 }));
-    assert_eq!(o.toolbar.get().unwrap().rect.top, 168);
+    let top = 180 - (grip.y - bar.rect.top);
+    assert_eq!(o.toolbar.get().unwrap().rect.top, top);
     o.input(Input::Up(Point { x: -50, y: -10 }));
     let moved = o.toolbar.get().unwrap();
     assert_eq!((moved.rect.left, moved.rect.top), (0, 0));
     assert_eq!(moved.rect.intersection(screen), Some(moved.rect));
     assert_eq!(o.button(covered), None);
-    assert!(o.grip_at(covered).is_none());
+    assert!(!o.grips(covered));
     assert_eq!(
-        o.button(Point { x: 16, y: 5 }),
-        Some(Button::Tool(Tool::Rect))
+        o.button(Point { x: 30, y: 5 }),
+        Some(Button::Output(Selection::Copy))
     );
     assert!(o.bar_drag.get().is_none() && o.pending.get().is_none());
     assert_eq!(o.annotate.borrow().active_count(), 0);
@@ -521,7 +498,7 @@ fn full_screen_grip_frees_the_covered_canvas_and_stays_on_screen() {
         matches!(session.active_marks(), [Mark::Number { center, .. }, Mark::Rect { .. }] if *center == at)
     );
     assert_eq!(session.text_editor().unwrap().origin, at);
-    assert_eq!(o.toolbar.get(), Some(moved));
+    assert_eq!(o.toolbar.get().unwrap().rect, moved.rect);
 }
 
 #[test]
@@ -536,21 +513,20 @@ fn moved_bar_clamps_on_save_as_and_resets_when_selection_changes() {
         .replace(Region::new(Layout::new(vec![m]).unwrap(), o.purpose));
     o.input(Input::SelectAll(Point { x: -20, y: 0 }));
     let bar = o.toolbar.get().unwrap();
-    o.input(Input::DoubleClick(Point {
-        x: bar.rect.left + 5,
-        y: bar.rect.top + 5,
+    let grip = bar.grip();
+    o.input(Input::DoubleClick(grip));
+    o.input(Input::Move(Point {
+        x: 200,
+        y: 50 + grip.y - bar.rect.top,
     }));
-    o.input(Input::Move(Point { x: 200, y: 55 }));
     o.input(Input::CaptureLost);
     assert!(o.bar_drag.get().is_none());
     o.recover(true);
     let wider = o.toolbar.get().unwrap();
-    assert_eq!(
-        (wider.rect.left, wider.rect.top, wider.rect.right),
-        (-840, 50, 0)
-    );
+    assert_eq!((wider.rect.top, wider.rect.right), (50, 0));
+    assert!(wider.rect.width() > bar.rect.width());
     o.recover(false);
-    assert_eq!(o.toolbar.get().unwrap().rect.left, -840);
+    assert_eq!(o.toolbar.get().unwrap().rect.left, wider.rect.left);
     o.key(VK_LEFT, false, true);
     let region = o.region.borrow();
     assert_ne!(region.rect(), Some(m.rect));
@@ -600,7 +576,7 @@ fn double_click_numbers_lock_and_nudge_clears_redo_after_unlock() {
     click(&o, Button::Tool(Tool::Number));
     o.key(VK_RIGHT, false, false);
     o.input(Input::SelectAll(p));
-    o.input(Input::Down(p));
+    o.input(Input::Down(Point { x: 200, y: 160 }));
     o.input(Input::Up(Point { x: 230, y: 190 }));
     assert_eq!(o.region.borrow().rect(), before);
     o.key(VK_Z, true, false);
@@ -636,6 +612,8 @@ fn cached_preview_and_output_match_replay_and_locked_frame() {
     for i in 0..198 {
         session.pointer_down(LocalPoint { x: i, y: 40 }, (200, 120), false);
         session.pointer_up(LocalPoint { x: i, y: 90 }, false);
+        // The next one starts on the line that was just drawn.
+        session.deselect();
     }
     drop(session);
     for tool in [Tool::Mosaic, Tool::Blur] {
@@ -811,11 +789,7 @@ fn editor_commits_before_outputs_styles_and_discard_confirmation() {
         (o, popup)
     };
     let (o, popup) = editing();
-    let grip = o.toolbar.get().unwrap().grip().unwrap();
-    o.input(Input::Down(Point {
-        x: grip.left,
-        y: grip.top,
-    }));
+    o.input(Input::Down(o.toolbar.get().unwrap().grip()));
     o.after_input(&mut [0; 16]).unwrap();
     assert!(!unsafe { IsWindow(Some(popup)) }.as_bool());
     assert!(
@@ -843,7 +817,6 @@ fn editor_commits_before_outputs_styles_and_discard_confirmation() {
         Button::Output(Selection::Pin),
         #[cfg(feature = "shot-test-actions")]
         Button::Output(Selection::Copy),
-        Button::Weight(Thickness::Thick),
         Button::Swatch(Color::BLUE),
         Button::Undo,
         Button::Cancel,
@@ -856,8 +829,13 @@ fn editor_commits_before_outputs_styles_and_discard_confirmation() {
             assert!(o.enabled(Button::Redo));
             click(&o, Button::Redo);
         }
+        // The colour is still about the text that was being typed.
+        let expected = match button {
+            Button::Swatch(color) => color,
+            _ => Color::RED,
+        };
         assert!(
-            matches!(o.annotate.borrow().active_marks(),[Mark::Text{text,color:Color::RED,font_px:28,..}] if text=="XY")
+            matches!(o.annotate.borrow().active_marks(),[Mark::Text{text,color,font_px:28,..}] if text=="XY" && *color == expected)
         );
         match button {
             Button::Cancel => {
@@ -888,7 +866,6 @@ fn editor_commits_before_outputs_styles_and_discard_confirmation() {
                 let shot = o.flatten(o.region.borrow().rect().unwrap()).unwrap();
                 assert!(shot.bgra.as_chunks::<4>().0.iter().any(|p| p[2] > 160));
             }
-            Button::Weight(weight) => assert_eq!(o.prefs().thickness, weight),
             Button::Swatch(color) => assert_eq!(o.prefs().color, color),
             _ => (),
         }
@@ -1111,6 +1088,9 @@ impl Paint {
         unsafe {
             let saved = SaveDC(self.dc);
             assert!(o.paint_loupe(self.dc, monitor));
+            if let Some(bar) = o.toolbar.get() {
+                assert!(toolbar::paint(self.dc, bar, frame, o));
+            }
             assert!(frame.present(self.dc, frame::local(monitor.rect, monitor.rect)));
             assert!(RestoreDC(self.dc, saved).as_bool());
         }
@@ -1157,7 +1137,7 @@ fn loupe_paints_unshaded_blocks_only_on_the_monitor_under_the_cursor() {
         o.point_at(Some(target));
         let view = visible(&o).unwrap();
         assert_eq!((view.target, view.at.monitor), (target, screen));
-        let side = if screen == a { 10 } else { 20 };
+        let side = if screen == a { 16 } else { 32 };
         for (m, frame, paint) in &panes {
             paint.run(&o, *m, frame);
             // The frozen background stays dark around the loupe, and comes
@@ -1177,9 +1157,13 @@ fn loupe_paints_unshaded_blocks_only_on_the_monitor_under_the_cursor() {
                 continue;
             }
             for (i, at) in ft_shot_core::loupe::samples(target).enumerate() {
-                let [b, g, r2, _] = o.frozen.pixel(at).unwrap_or([0, 0, 0, 255]);
-                let x = r.left + i as i32 % 15 * side + side / 2;
-                let y = r.top + i as i32 / 15 * side + side / 2;
+                let [b, g, r2, _] = o.frozen.pixel(at).unwrap_or([96, 96, 96, 255]);
+                let (column, row) = (i as i32 % 15, i as i32 / 15);
+                if (column == 7) != (row == 4) {
+                    continue;
+                }
+                let x = r.left + column * side + side / 2;
+                let y = r.top + row * side + side / 2;
                 assert_eq!(paint.at(x, y), [b, g, r2], "{target:?} block {i}");
             }
             // The information row is opaque, not the darkened background.
@@ -1329,7 +1313,7 @@ fn loupe_information_row_fits_every_scale() {
         let paint = Paint::new(m.rect);
         paint.run(&o, m, &frame.unwrap());
         let r = frame::local(rect, m.rect);
-        let blocks = r.top + 15 * ft_shot_core::loupe::block_side(dpi);
+        let blocks = r.top + 9 * ft_shot_core::loupe::block_side(dpi);
         let pad = frame::px(dpi, 6);
         let mut text = 0;
         for y in blocks..r.bottom {
@@ -1814,19 +1798,11 @@ fn a_double_click_on_a_candidate_copies_even_under_the_new_toolbar() {
     };
     // On the desktop the toolbar lands inside the full-screen selection.
     let bar = pick(20, 20).toolbar.get().unwrap();
-    let grip = bar.grip().unwrap();
     let button = Point {
-        x: bar.rect.right - 3,
+        x: bar.rect.right - 20,
         y: bar.rect.top + 3,
     };
-    for at in [
-        button,
-        Point {
-            x: grip.left + 1,
-            y: grip.top + 1,
-        },
-        Point { x: 200, y: 100 },
-    ] {
+    for at in [button, bar.grip(), Point { x: 200, y: 100 }] {
         let o = pick(at.x, at.y);
         assert!(o.toolbar.get().is_some());
         assert!(o.double_click());
@@ -2046,4 +2022,264 @@ fn measure_candidate_update() {
             times[199]
         );
     }
+}
+
+/// Down, move and up over the toolbar, as the window procedure does it.
+fn slide(o: &Overlay<impl Background>, button: Button, at: Point) {
+    assert!(o.enabled(button) && button.slides());
+    o.pressed.set(Some(button));
+    o.slide(button, at);
+}
+
+fn slot(o: &Overlay<impl Background>, button: Button) -> DesktopRect {
+    let slots = toolbar::slots(o.toolbar.get().unwrap());
+    let found = slots.into_iter().find(|(b, _)| *b == button);
+    found.unwrap().1
+}
+
+fn middle(r: DesktopRect) -> Point {
+    Point {
+        x: r.left.midpoint(r.right),
+        y: r.top.midpoint(r.bottom),
+    }
+}
+
+fn has(o: &Overlay<impl Background>, button: Button) -> bool {
+    let slots = toolbar::slots(o.toolbar.get().unwrap());
+    slots.iter().any(|(b, _)| *b == button)
+}
+
+#[test]
+fn the_second_row_is_about_the_tool_or_the_selected_layer() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = ready();
+    assert!(!has(&o, Button::Size));
+    click(&o, Button::Tool(Tool::Mosaic));
+    assert!(has(&o, Button::Size) && !has(&o, Button::Color) && !has(&o, Button::LayerUp));
+    o.input(Input::Down(Point { x: 120, y: 120 }));
+    o.input(Input::Up(Point { x: 180, y: 160 }));
+    assert!(has(&o, Button::LayerDelete));
+    click(&o, Button::Tool(Tool::Rect));
+    assert!(has(&o, Button::Color) && !has(&o, Button::LayerDelete));
+    o.input(Input::Down(Point { x: 200, y: 120 }));
+    o.input(Input::Up(Point { x: 280, y: 200 }));
+    assert!(!o.enabled(Button::LayerUp) && o.enabled(Button::LayerDown));
+    click(&o, Button::LayerDown);
+    let first = |o: &Overlay<Solid>| o.annotate.borrow().active_marks()[0].is_mask();
+    assert!(!first(&o) && o.enabled(Button::LayerUp));
+    click(&o, Button::LayerUp);
+    assert!(first(&o));
+
+    // With the pointer a press takes hold of a layer, and beside them of
+    // nothing: marks keep the selection in place.
+    click(&o, Button::Pointer);
+    assert!(!has(&o, Button::Size));
+    let rect = o.region.borrow().rect();
+    o.input(Input::Down(Point { x: 150, y: 140 }));
+    o.input(Input::Up(Point { x: 160, y: 145 }));
+    assert_eq!(o.annotate.borrow().selected(), Some(0));
+    assert!(has(&o, Button::Size) && !has(&o, Button::Color));
+    let bounds = |o: &Overlay<Solid>| {
+        let session = o.annotate.borrow();
+        let r = session.active_marks()[0].bounds(session.measure);
+        (r.left, r.top, r.right, r.bottom)
+    };
+    assert_eq!(bounds(&o), (30, 25, 90, 65));
+    o.key(VK_RIGHT, false, true);
+    assert_eq!(bounds(&o), (40, 25, 100, 65));
+    o.input(Input::Down(Point { x: 190, y: 210 }));
+    o.input(Input::Up(Point { x: 195, y: 215 }));
+    assert!(!has(&o, Button::Size));
+    assert_eq!(o.region.borrow().rect(), rect);
+    o.input(Input::Down(Point { x: 150, y: 140 }));
+    o.input(Input::Up(Point { x: 150, y: 140 }));
+    o.key(VK_DELETE, false, false);
+    assert_eq!(o.annotate.borrow().active_count(), 1);
+    click(&o, Button::Undo);
+    assert_eq!(o.annotate.borrow().active_count(), 2);
+}
+
+#[test]
+fn dragging_a_control_is_one_step_and_the_palette_closes_before_the_capture() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = ready();
+    click(&o, Button::Tool(Tool::Rect));
+    o.input(Input::Down(Point { x: 120, y: 120 }));
+    o.input(Input::Up(Point { x: 180, y: 160 }));
+    let size = slot(&o, Button::Size);
+    for x in (size.left..size.right).step_by(5) {
+        slide(&o, Button::Size, Point { x, y: size.top });
+    }
+    o.pressed.take();
+    o.annotate.borrow_mut().end_change();
+    assert_eq!(u8::from(o.prefs().thickness), 24);
+    click(&o, Button::Color);
+    let hue = slot(&o, Button::Hue);
+    let shade = slot(&o, Button::Shade);
+    slide(&o, Button::Hue, middle(hue));
+    // Black has no hue of its own, but the palette keeps the one it had.
+    let dark = Point {
+        x: shade.left,
+        y: shade.bottom,
+    };
+    slide(&o, Button::Shade, dark);
+    assert_eq!(o.color_now(), Color::BLACK);
+    let bright = Point {
+        x: shade.right,
+        y: shade.top,
+    };
+    slide(&o, Button::Shade, bright);
+    let Color { r, g, b } = o.color_now();
+    assert!(r == 0 && g > 240 && b > 240, "{r} {g} {b}");
+    o.pressed.take();
+    o.annotate.borrow_mut().end_change();
+    assert!(
+        matches!(o.annotate.borrow().active_marks(), [Mark::Rect { color, stroke: 24, .. }] if *color == o.color_now())
+    );
+    click(&o, Button::Undo);
+    assert!(
+        matches!(o.annotate.borrow().active_marks(), [Mark::Rect { color, stroke: 24, .. }] if *color == Color::RED)
+    );
+    click(&o, Button::Undo);
+    assert!(matches!(
+        o.annotate.borrow().active_marks(),
+        [Mark::Rect { stroke: 6, .. }]
+    ));
+    assert!(has(&o, Button::Hue));
+    o.key(VK_ESCAPE, false, false);
+    assert!(!has(&o, Button::Hue) && !o.confirm_requested.get());
+    click(&o, Button::Color);
+    o.dismiss();
+    assert!(!has(&o, Button::Hue) && !o.confirm_requested.get());
+    // Marks would be lost, so the next one asks.
+    o.dismiss();
+    assert!(o.confirm_requested.get() && !o.close.get());
+
+    for selected in [false, true] {
+        let o = if selected {
+            ready()
+        } else {
+            fixture(Purpose::Capture(Selection::Toolbar))
+        };
+        o.dismiss();
+        assert!(o.close.get());
+    }
+}
+
+#[test]
+fn the_wheel_chooses_a_box_before_the_selection_and_a_size_after() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = detecting(Purpose::Capture(Selection::Toolbar), &[WINDOW]);
+    let inner = DesktopRect {
+        left: 220,
+        top: 120,
+        right: 320,
+        bottom: 160,
+    };
+    o.region.borrow_mut().set_boxes(vec![inner]);
+    mouse(&o, None, 230, 130);
+    assert_eq!(o.detect.shown.get(), Some(inner));
+    let screen = monitor(0, 0, 96).rect;
+    for (delta, expected) in [
+        (60, inner),
+        (60, WINDOW),
+        (120, screen),
+        (120, screen),
+        (-240, inner),
+        (120, WINDOW),
+    ] {
+        o.turn_wheel(delta);
+        o.update_candidate();
+        assert_eq!(o.detect.shown.get(), Some(expected), "{delta}");
+    }
+    mouse(&o, Some(Input::Down), 230, 130);
+    mouse(&o, Some(Input::Up), 230, 130);
+    assert_eq!(o.region.borrow().rect(), Some(WINDOW));
+    o.turn_wheel(120);
+    assert_eq!(u8::from(o.prefs().thickness), 6);
+    click(&o, Button::Tool(Tool::Line));
+    o.turn_wheel(360);
+    assert_eq!(u8::from(o.prefs().thickness), 9);
+    click(&o, Button::Tool(Tool::Blur));
+    o.turn_wheel(-360);
+    assert_eq!(u8::from(o.prefs().mask), 6);
+}
+
+#[test]
+fn a_redaction_has_a_border_while_it_is_stretched_but_not_in_the_result() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = ready();
+    let rect = o.region.borrow().rect().unwrap();
+    for tool in [Tool::Mosaic, Tool::Blur] {
+        click(&o, Button::Tool(tool));
+        o.input(Input::Down(Point { x: 120, y: 120 }));
+        o.input(Input::Move(Point { x: 180, y: 160 }));
+        let border = DesktopRect {
+            left: 120,
+            top: 120,
+            right: 180,
+            bottom: 160,
+        };
+        let shown = focus(rect, &o.annotate.borrow()).unwrap();
+        assert_eq!((shown.bounds, shown.handles.len()), (Some(border), 0));
+        o.input(Input::Up(Point { x: 180, y: 160 }));
+        let shown = focus(rect, &o.annotate.borrow()).unwrap();
+        assert_eq!((shown.bounds, shown.handles.len()), (Some(border), 8));
+
+        let m = monitor(0, 0, 96);
+        let src = [44, 80, 160, 255].repeat(640 * 480);
+        let mut frame = Frame::new(m, &src).unwrap();
+        frame.focus = Some(shown);
+        let region = o.region.borrow();
+        let shot = o.flatten(rect).unwrap();
+        let mut draw = |old, new, focus| {
+            frame.focus = focus;
+            let image = Some(&shot.bgra[..]);
+            frame
+                .render(&src, region.layout(), old, new, image, Outline::Locked)
+                .unwrap();
+            [pixel(&frame, 130, 120), pixel(&frame, 180, 160)]
+        };
+        let focus = focus(rect, &o.annotate.borrow());
+        let [edge, handle] = draw(None, Some(rect), focus);
+        assert_eq!((edge, handle), (0xf0c828, 0xffffff));
+        let plain = [0x2c50a0; 2];
+        assert_eq!(draw(Some(rect), Some(rect), None), plain);
+        drop(region);
+        click(&o, Button::Undo);
+    }
+}
+
+/// Everything the painter shows, from a tool without a layer to the palette.
+#[test]
+fn glass_is_painted_over_the_picture_and_follows_it() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = ready();
+    let m = monitor(0, 0, 96);
+    let paint = Paint::new(m.rect);
+    let shown = |src: [u8; 4], x: i32, y: i32| {
+        let frame = Frame::new(m, &src.repeat(640 * 480)).unwrap();
+        paint.run(&o, m, &frame);
+        paint.at(x, y)
+    };
+    let bar = o.toolbar.get().unwrap();
+    // Between two icons, far from the light at the rim.
+    let undo = slot(&o, Button::Undo);
+    let glass = (undo.right, bar.rect.top.midpoint(bar.rect.bottom));
+    let blue = shown([255, 0, 0, 255], glass.0, glass.1);
+    let red = shown([0, 0, 255, 255], glass.0, glass.1);
+    assert!(blue[0] > blue[2] && red[2] > red[0], "{blue:?} {red:?}");
+    // The whole area belongs to the bar, and nothing beyond it.
+    let area = bar.area();
+    assert_eq!(shown([200; 4], area.left.max(1) - 1, 1), [100; 3]);
 }

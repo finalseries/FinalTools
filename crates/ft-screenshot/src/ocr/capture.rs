@@ -24,16 +24,33 @@ impl Entries {
     pub fn capture<F: Background>(
         &mut self,
         overlay: &Overlay<F>,
+        language: Option<&str>,
         now: u64,
         notify: &mut dyn FnMut(Notice),
     ) -> Result<bool, Notice> {
+        if !overlay.recognizing() {
+            // Also after a cancelled one, from which the overlay goes on.
+            self.recognizer.cancel(Source::Capture);
+            self.captured = None;
+            return Ok(false);
+        }
         let selection = overlay.take_selection();
+        if selection.is_some() && self.ready.is_none() {
+            // An ordinary capture does not need a language before this.
+            self.ready = self.recognizer.prepare(language, notify);
+            if self.ready.is_none() {
+                overlay.start_over();
+                return Ok(false);
+            }
+        }
         let started = selection.map_or(Ok(()), |shot| self.start_capture(shot?, now));
         self.collect(now);
         let ended = match (started, self.captured.take()) {
             (Err(notice), _) => Err(notice),
             (Ok(()), None) => return Ok(false),
-            (Ok(()), Some(Err(Notice::OcrNoText))) => return Err(Notice::OcrNoText),
+            (Ok(()), Some(Err(Notice::OcrNoText))) if overlay.only_text() => {
+                return Err(Notice::OcrNoText)
+            }
             // The window is there before the overlay goes. If there is none,
             // the overlay stays for another try.
             (Ok(()), Some(result)) => {

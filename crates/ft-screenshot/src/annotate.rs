@@ -159,8 +159,8 @@ impl<'a> Canvas<'a> {
                 color,
                 thickness,
             } => self.number(center, value, color, thickness, raster)?,
-            Mark::Mosaic { bounds } => self.mosaic(bounds),
-            Mark::Blur { bounds } => self.blur(bounds, allocate)?,
+            Mark::Mosaic { bounds, size } => self.mosaic(bounds, size.mosaic_px()),
+            Mark::Blur { bounds, size } => self.blur(bounds, size.blur_px(), allocate)?,
         }
         Ok(())
     }

@@ -49,7 +49,7 @@ fn start(
     mouse(h, WM_LBUTTONDOWN, 300, 100);
     mouse(h, WM_LBUTTONUP, 500, 250);
     if selection == Selection::Toolbar {
-        click(h, 248, 93);
+        click(h, SAVE);
     }
     let FromHelper::RequestSaveContext { id } = host.next() else {
         panic!("missing save request")
@@ -57,11 +57,8 @@ fn start(
     (h, id)
 }
 
-fn click(h: HWND, width: i32, offset: i32) {
-    let dpi = unsafe { GetDpiForWindow(h) } as i32;
-    let px = |n: i32| (n * dpi + 48) / 96;
-    let x = (500 - px(width)).max(0) + px(offset);
-    let y = 250 + px(25);
+fn click(h: HWND, offset: i32) {
+    let (x, y) = below(h, 500, 250, offset);
     mouse(h, WM_LBUTTONDOWN, x, y);
     mouse(h, WM_LBUTTONUP, x, y);
 }
@@ -163,11 +160,11 @@ fn cancel_picker(host: &Host, owner: HWND) {
 
 // Completion is reported from the worker before the UI consumes it. Until
 // the toolbar is enabled, requests are ignored and cannot change the crop.
-fn retry_request(host: &Host, h: HWND, width: i32, offset: i32) -> u64 {
+fn retry_request(host: &Host, h: HWND, offset: i32) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         check_owner(h, host.child.id());
-        click(h, width, offset);
+        click(h, offset);
         match host.replies.recv_timeout(Duration::from_millis(100)) {
             Ok(FromHelper::RequestSaveContext { id }) => return id,
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
@@ -192,7 +189,7 @@ pub(super) fn verify(host: &mut Host, pattern: &Fixture) {
         Automatic,
     );
     let pos = origin(h);
-    click(h, 248, 93);
+    click(h, SAVE);
     draw(h, 50);
     host.send(ToHelper::Ping {});
     assert_eq!(host.next(), FromHelper::Pong {});
@@ -216,7 +213,7 @@ pub(super) fn verify(host: &mut Host, pattern: &Fixture) {
     let (h, id) = start(host, pattern, &cancelled, Selection::Save, Format::Png, Ask);
     reply(host, root, id);
     cancel_picker(host, h);
-    let id = retry_request(host, h, 248, 93);
+    let id = retry_request(host, h, SAVE);
     reply(host, root, id);
     cancel_picker(host, h);
     send(h, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
@@ -253,12 +250,12 @@ pub(super) fn verify(host: &mut Host, pattern: &Fixture) {
         })
     );
     assert!(fs::read(&retry).unwrap() == b"occupied");
-    let id = retry_request(host, h, 350, 175);
+    let id = retry_request(host, h, SAVE_AS);
     reply(host, root, id);
     cancel_picker(host, h);
     assert!(fs::read(&retry).unwrap() == b"occupied");
     fs::remove_file(&retry).unwrap();
-    let id = retry_request(host, h, 350, 105);
+    let id = retry_request(host, h, SAVE);
     reply(host, root, id);
     saved(host, pattern, &retry, h, image::ImageFormat::Png, pos);
     assert!(!cancelled.exists());

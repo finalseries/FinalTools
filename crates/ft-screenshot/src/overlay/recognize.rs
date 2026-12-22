@@ -16,13 +16,23 @@ pub(super) enum Recognition {
 }
 
 impl<F: Background> Overlay<F> {
-    pub(super) fn recognizing(&self) -> bool {
+    pub fn recognizing(&self) -> bool {
         self.recognition.get() != Recognition::None
     }
 
     pub(super) fn ask_recognition(&self) {
         self.recognition.set(Recognition::Asked);
         self.wake();
+    }
+
+    /// The button on the toolbar. The hint takes its place while it runs.
+    pub(super) fn recognize(&self) {
+        // The next turn looks at the desktop before anything starts.
+        self.paused.set(true);
+        self.ask_recognition();
+        self.palette.set(false);
+        self.set_bar(None);
+        self.redraw(self.region.borrow().rect());
     }
 
     /// `finished` could not tell if this is still the user's desktop with the
@@ -39,21 +49,33 @@ impl<F: Background> Overlay<F> {
         capture::input_desktop()
     }
 
-    /// The frozen pixels of a finished selection, once. Call only after
-    /// `finished`, which checks for cancellation and display changes.
+    /// The pixels of a finished selection, once, as they would be exported:
+    /// what a redaction covers is not read. Call only after `finished`, which
+    /// checks for cancellation and display changes.
     pub fn take_selection(&self) -> Option<Result<capture::Shot, Notice>> {
         if self.recognition.get() != Recognition::Asked {
             return None;
         }
         self.recognition.set(Recognition::Running);
         let rect = self.region.borrow().rect()?;
-        Some(self.frozen.copy_rect(rect))
+        Some(self.flatten(rect))
     }
 
-    /// Back to no selection, for another try (SC-EDGE-802, 804, 805).
+    /// Whether nothing but the text was wanted.
+    pub fn only_text(&self) -> bool {
+        self.purpose == Purpose::Ocr
+    }
+
+    /// For another try (SC-EDGE-802, 804, 805): back to no selection, or to
+    /// the toolbar with everything as it was.
     pub fn start_over(&self) {
         self.recognition.set(Recognition::None);
         let old = self.region.borrow().rect();
+        if !self.only_text() {
+            self.redraw(old);
+            self.select_bar_for(old);
+            return;
+        }
         self.region.borrow_mut().reset();
         self.redraw(old);
     }

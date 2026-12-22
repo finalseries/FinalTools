@@ -1,7 +1,9 @@
 //! Physical desktop geometry shared by the overlay and the frozen image.
 //! Coordinates are signed Win32 virtual-screen coordinates. DPI scales UI only.
+mod boxes;
 mod detect;
 mod selection;
+pub use boxes::boxes;
 pub use detect::{detectable, Kind, TopLevel, Traits};
 pub use selection::{Direction, Effect, Hit, Input, Marks, Purpose, Region};
 

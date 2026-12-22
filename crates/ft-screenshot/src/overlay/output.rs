@@ -62,7 +62,7 @@ impl Output {
         let shot = overlay.flatten(rect)?;
         // Coordinate validation applies to the original pattern. Marks deliberately
         // change it, so compare the annotated output to an independent replay.
-        let errors = if overlay.annotate.borrow().can_undo() {
+        let errors = if overlay.annotate.borrow().active_count() > 0 {
             let base = overlay.frozen.copy_rect(rect)?;
             let replay = ft_screenshot::annotate::compose(
                 rect.width() as u32,
@@ -156,7 +156,7 @@ impl<F: Background> Overlay<F> {
                 Button::SaveAs => controller.save_as(&region, crop),
                 _ => unreachable!("only output requests reach the controller"),
             }
-        } else if self.busy() {
+        } else if self.controller.borrow().busy() {
             self.controller.borrow_mut().poll(crate::platform::now())
         } else {
             return Ok(false);

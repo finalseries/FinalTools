@@ -1,0 +1,95 @@
+# 10-screenshot-overlay: the capture screen (2026-12-23)
+
+The owner's request: the glass of `docs/09-glass` for the capture screen, tools and their adjustments apart, one
+control for colour and one for size, layers, text recognition on the bar, a better box detection, a pixel grid in the
+loupe, and the right button as a way out. This document says what the screen does now and where each part lives.
+
+## 1. The two rows
+
+| Row | Contents, from left to right |
+| --- | --- |
+| Main, always there | **Capture**, a grip, pointer, the nine tools, undo and redo, text recognition, pin, save, the bin |
+| Second, only for a tool or a layer at hand | Size; colour; which layer is selected, one up, one down, delete |
+
+- **Capture** is the one wide, filled button. It copies the picture and closes, as Enter does.
+- **The bin** gives the capture up, as Esc does. With marks that were not exported it asks first.
+- **Size** is one slider with its number. For a redaction it is the strength and starts at the least one that is safe.
+- **Colour** is one button in the colour at hand. It opens the palette: a field for saturation and value, a strip for
+  the hue, the six preset colours, and the system's dialog under the last button. A redaction has no colour, so the
+  button is not there.
+- A name shows beside the button under the pointer. Icons have no other text.
+- The bar is placed with room for both rows, so the second one never moves the first. It can be dragged by any blank
+  glass. Where the monitor is too narrow for it, all of it is scaled down.
+
+## 2. The way out
+
+The right button acts when it is let go, and only if it was pressed on this screen too. It closes the palette if that
+is open, and otherwise does what Esc does. Both cancel no more than a running recognition that began on the bar.
+
+## 3. Layers
+
+Every mark is a layer, in the order it was drawn. With the pointer tool a press takes hold of the topmost one there;
+the last mark drawn stays selected, so it can be corrected at once.
+
+- A selected layer has a border and handles. So does a mark while it is being drawn, redactions above all: what a
+  mosaic covers has to be plain while its edges are still moving.
+- Arrow keys move the layer by one pixel, with Shift by ten. Delete removes it. The second row changes its size and
+  colour, and puts it above or below its neighbour. Each of these is one step of undo; one drag of a slider is one.
+- A redaction works on what is below it. Moving a layer above one shows that layer, and nothing of what is covered.
+
+The border and the handles are never part of a copied, pinned, saved or recognised picture.
+
+## 4. Finding boxes
+
+A click takes the smallest box under the cursor. Turning the wheel away goes out from there: the box around it, the
+window, the monitor. Turning it back goes in again.
+
+The boxes come from the frozen picture alone (`ft_shot_core::region::boxes`): areas of one colour or a slow gradient,
+and whatever lies between those. An area is a box if it reaches most of the way along all four sides of the rectangle
+around it. The search runs once for each monitor, after the first frame is up.
+
+- **Nothing is asked of other programs.** Their accessibility trees would name controls more exactly, but reading them
+  is outside what this plug-in may do.
+- **Limits.** A control without a visible edge or ground of its own is not found, and a decoration that looks like a
+  panel is. The window and the monitor are always there as the next levels.
+- The wallpaper has no boxes: a click on it takes the monitor. The setting that turns detection off turns off both.
+
+## 5. The loupe
+
+15 by 9 pixels of the screen, each a block of 16 logical pixels with a line between it and the next. The row and the
+column of the cursor are tinted, and the pixel itself has a black and white frame that shows on every colour. Blocks
+beyond the edge of the desktop are grey.
+
+## 6. Recognition on the bar
+
+The button reads the picture as it would be exported, so text under a redaction stays unread. The result opens in the
+window it always had, and the capture closes. If nothing is found, or it fails or is cancelled, the bar comes back
+with every mark. If there are marks that were not exported, it asks before it starts.
+
+## 7. The glass
+
+The helper draws this glass itself (`ft-screenshot`, `glass.rs`), because it has the picture that lies behind: the
+blur is real and the rim bends what is behind it. White text has at least 4.5:1 on it over any picture; the tests in
+`glass.rs` check that over the hardest ones. The bar is dark in both themes, since it lies on a picture and not on a
+window of the theme.
+
+The questions before a loss and the system's colour dialog are still Win32 windows.
+
+## 8. Where it lives
+
+| Part | Place |
+| --- | --- |
+| Layers, undo, size, style | `ft-shot-core`, `annotate.rs` and `annotate/` |
+| Boxes; levels | `ft-shot-core`, `region/boxes.rs`; `region/detect.rs` and `region/selection.rs` |
+| Rows, palette, hit test; their painting | `ft-screenshot`, `overlay/toolbar.rs`; `overlay/toolbar/paint.rs` |
+| Glass and icons | `ft-screenshot`, `glass.rs` and `glass/icon.rs` |
+| Border, handles, the labels for size and hints | `ft-screenshot`, `overlay/frame.rs` |
+| Mouse, wheel and keys on the bar and the layers | `ft-screenshot`, `overlay/interaction.rs` |
+
+The preferences that go between the host and the helper gained a strength for redactions, so the protocol's version is
+11 (`ft-shot-core`, `wire.rs`). Host and helper of different versions do not work together. No dependency was added.
+
+## 9. Looking at it
+
+`cargo run --release -p ft-screenshot --example shot-boxes -- <in.png> <out.png> [dpi]` draws the boxes found in a
+picture into a copy of it and prints how long the search took.

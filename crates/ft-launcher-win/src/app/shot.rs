@@ -1199,7 +1199,8 @@ mod tests {
         s.ready(0);
         let prefs = AnnotatePrefs {
             color: Color::BLUE,
-            thickness: Thickness::Thick,
+            thickness: Thickness::THICK,
+            mask: Thickness::MIN,
         };
         s.peer().say(FromHelper::AnnotatePrefs(prefs));
         s.peer().say(FromHelper::IdleExit {});
