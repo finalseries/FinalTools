@@ -31,9 +31,9 @@ pub const FOLDER: &str = "plugin-data";
 /// The longest file read: the longest record, with room for its mark and what the encryption adds.
 const MAX_FILE: usize = MAX_RECORD + (64 << 10);
 
-/// The file in a plug-in's folder that names it when the installer did not: [`OWN`], then the time it was made in 32
+/// The file in a plug-in's folder that names it when the installer did not ([`install::KEPT`]): [`OWN`], then the time it was made in 32
 /// hexadecimal digits. An installer's mark is decimal digits alone, so the two are never taken for each other.
-const OWN_MARK: &str = ".kept";
+const OWN_MARK: &str = install::KEPT;
 const OWN: &str = "kept-";
 
 /// One read, write or removal at a time: a plug-in opened again reads after a write its last panel had begun, and a
@@ -67,13 +67,10 @@ impl Keeper {
         Keeper { file: file_of(data_dir, id), id: id.to_string(), folder, opened: None }
     }
 
-    /// The mark the folder has now: the installer's, or this module's where there is none; `None` when neither was
-    /// made yet. An error when that cannot be told: a record saved under no mark would be taken for another
+    /// The mark the folder has now: this module's, which an update leaves beside the installer's it adds, or else the
+    /// installer's; `None` when neither was made yet. An error when that cannot be told: a record saved under no mark would be taken for another
     /// installation's once the mark is read again.
     fn installation(&self) -> io::Result<Option<String>> {
-        if let Some(mark) = install::read_mark(&StdFs, &self.folder)? {
-            return Ok(Some(mark));
-        }
         let longest = OWN.len() + 32;
         match StdFs.read(&self.folder.join(OWN_MARK), longest) {
             Ok(bytes) => String::from_utf8(bytes)
@@ -81,7 +78,7 @@ impl Keeper {
                 .filter(|m| m.len() == longest && m.strip_prefix(OWN).is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit())))
                 .map(Some)
                 .ok_or_else(|| io::Error::other(format!("{OWN_MARK} in its folder is not a mark"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => install::read_mark(&StdFs, &self.folder),
             Err(e) => Err(e),
         }
     }
@@ -248,27 +245,22 @@ fn delete(file: &Path) -> io::Result<()> {
     }
 }
 
-/// The plug-in was removed: its record goes. One that will not go now goes at the next start ([`sweep`]). It waits for
-/// another plug-in's read or write to end, so not on the window's thread. The plug-in may be installed again by then: a
-/// record that installation saved stays, and so does one of which that cannot be told.
-pub fn remove(data_dir: &Path, id: &str) {
+/// The mark of plug-in `id`'s folder, for [`remove`], asked before the folder goes; `None` when it has none or that
+/// cannot be told.
+pub fn mark_of(data_dir: &Path, id: &str) -> Option<String> {
+    Keeper::new(data_dir, id).installation().ok().flatten()
+}
+
+/// The installation `mark` of the plug-in was removed: the record it saved goes, and no other, since the plug-in may be
+/// installed again by now. One that will not go now, or of which it cannot be told whose it is, is left to the next
+/// start ([`sweep`]). It waits for another plug-in's read or write to end, so not on the window's thread.
+pub fn remove(data_dir: &Path, id: &str, mark: &str) {
     let _disk = disk();
-    let now = Keeper::new(data_dir, id);
     let file = file_of(data_dir, id);
-    match now.installation() {
-        Ok(None) => {}
-        Ok(Some(mark)) => match now.read(Some(&mark)) {
-            // Damaged or not to be decrypted, it may be this installation's all the same.
-            Record::Data(_) | Record::Failed | Record::Unreadable => return,
-            Record::Empty => {}
-        },
-        Err(e) => {
-            log(&format!("plugins: the record of {id} was left: which installation is there now could not be told ({e})"));
-            return;
-        }
-    }
+    // Nothing is being written now, so a copy there is what a cut write left.
+    let ours = matches!(Keeper::new(data_dir, id).read(Some(mark)), Record::Data(_));
     // Both are tried: one that will not go keeps the other from nothing.
-    for path in [temp_of(&file), file] {
+    for path in std::iter::once(temp_of(&file)).chain(ours.then_some(file)) {
         if let Err(e) = delete(&path) {
             log(&format!("plugins: the record of {id} could not be deleted ({e}); tried again at the next start"));
         }
@@ -527,7 +519,7 @@ mod tests {
             std::fs::write(temp_of(&k.file), b"key").unwrap();
             if by_removal {
                 take_out(&dir, "p");
-                remove(&dir, "p");
+                remove(&dir, "p", "17");
             } else {
                 assert_eq!(k.save(b"", &always), SaveOutcome::Saved);
             }
@@ -536,24 +528,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The removal comes after the plug-in was installed again: that installation's record stays, an earlier one's goes.
+    /// The removal comes after the plug-in was installed again, or while an update has its folder away: that
+    /// installation's record stays, the removed one's goes.
     #[test]
     fn a_late_removal_leaves_the_record_of_the_plugin_installed_since() {
         let dir = data("removed-late");
         opened(&dir, "p", "17").save(b"first", &always);
+        assert_eq!(mark_of(&dir, "p").as_deref(), Some("17"));
         put(&dir, "p", "18");
-        remove(&dir, "p");
+        remove(&dir, "p", "17");
         assert!(!file_of(&dir, "p").exists(), "of the installation before");
         let mut again = opened(&dir, "p", "18");
         assert_eq!(again.save(b"second", &always), SaveOutcome::Saved);
-        remove(&dir, "p");
+        remove(&dir, "p", "17");
         assert_eq!(again.load(), Record::Data(b"second".to_vec()));
+        take_out(&dir, "p");
+        assert_eq!(mark_of(&dir, "p"), None);
+        remove(&dir, "p", "17");
+        put(&dir, "p", "18");
+        assert_eq!(again.load(), Record::Data(b"second".to_vec()), "with its folder away for a moment");
         let mut bytes = std::fs::read(&again.file).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(&again.file, bytes).unwrap();
-        assert_eq!(again.load(), Record::Unreadable);
-        remove(&dir, "p");
-        assert!(again.file.exists(), "whose it is cannot be told");
+        remove(&dir, "p", "18");
+        assert!(again.file.exists(), "whose it is cannot be told: the next start's");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -568,7 +566,7 @@ mod tests {
         assert_eq!(k.save(b"", &always), SaveOutcome::Failed);
         assert_eq!(k.load(), Record::Data(b"key".to_vec()));
         take_out(&dir, "p");
-        remove(&dir, "p");
+        remove(&dir, "p", "17");
         assert!(!k.file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -596,7 +594,7 @@ mod tests {
         assert_eq!(Keeper::new(&dir, "gone").load(), Record::Empty);
         assert!(!cut.exists());
         take_out(&dir, "here");
-        remove(&dir, "here");
+        remove(&dir, "here", "17");
         assert_eq!(std::fs::read_dir(dir.join(FOLDER)).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

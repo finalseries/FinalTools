@@ -19,7 +19,7 @@
 //! `!forget ;` forgets it.
 
 use ft_plugin_guest::core::manifest::plugin_url;
-use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD};
+use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
@@ -208,7 +208,12 @@ impl Echo {
                     self.typed = format!("{seconds:?} is not a number of seconds; nothing sent");
                     return true;
                 };
-                // A request without an address the host could ask stops the plug-in.
+                // A request with a time out of the protocol's range, or without an address the host could ask, stops the
+                // plug-in.
+                if seconds > MAX_WAIT || verb == "wait" && seconds == 0 {
+                    self.typed = format!("{seconds} seconds is not from {} to {MAX_WAIT}; nothing sent", u32::from(verb == "wait"));
+                    return true;
+                }
                 if plugin_url(url).is_none() {
                     self.typed = format!("{url:?} is not an address; nothing sent (!{verb} <seconds> <url> ;)");
                     return true;
