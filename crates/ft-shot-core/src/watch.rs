@@ -86,6 +86,8 @@ pub enum Event {
     /// Effect::Languages. Requests made before the answer share it.
     QueryLanguages,
     /// The stored recognition language, at startup and after every change.
+    /// Handle it before any message already in the pipe: a Ready among them
+    /// passes the language on, followed by the pending Run.
     Language(Option<String>),
     /// The process asked for by StartHelper or StartForQuery could not be created.
     LaunchFailed,
@@ -213,10 +215,8 @@ enum Process {
 
 /// Supply monotonic milliseconds excluding sleep and hibernation (for example,
 /// QueryUnbiasedInterruptTime on Windows). Drain messages already in the pipe
-/// before evaluating a tick or checking responsiveness. Handle a changed
-/// language before those messages: a Ready among them passes the language on,
-/// followed by the pending Run. Send each ping when issued so its timestamp
-/// represents an actual request to the helper.
+/// before evaluating a tick or checking responsiveness. Send each ping when
+/// issued so its timestamp represents an actual request to the helper.
 #[derive(Debug)]
 pub struct Monitor {
     annotate_prefs: Option<AnnotatePrefs>,

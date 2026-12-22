@@ -106,9 +106,8 @@ impl Pins {
     ) -> bool {
         // Before the results: neither a closed pin nor a cancelled hint may
         // still open one.
-        let unwanted = |(id, hint): &(PinId, Hint)| {
-            (hint.cancelled() || board.place(*id).is_none()).then_some(*id)
-        };
+        let unwanted =
+            |(id, hint): &(PinId, Hint)| (hint.cancelled() || !board.contains(*id)).then_some(*id);
         let ids: Vec<_> = (self.menu.running.borrow().iter())
             .filter_map(unwanted)
             .collect();

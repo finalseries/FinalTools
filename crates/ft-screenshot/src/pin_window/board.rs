@@ -289,6 +289,11 @@ impl PinBoard {
         *self.pins.get(id).unwrap()
     }
 
+    /// False once the pin is closed.
+    pub fn contains(&self, id: PinId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
     /// None once the pin is closed.
     pub fn place(&self, id: PinId) -> Option<Place> {
         let view = self.pins.get(id)?;
