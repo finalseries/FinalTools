@@ -713,7 +713,7 @@ impl Panel {
                     b = b.track_focus(h);
                 }
                 b = if enabled {
-                    b.cursor_pointer().text_color(t.text).hover(|s| s.bg(look.raised_hover)).on_click(cx.listener(move |this, _, window, cx| {
+                    b.cursor_pointer().text_color(t.text).hover(|s| glass::lit(s, t, look.raised_hover)).on_click(cx.listener(move |this, _, window, cx| {
                         this.panel.focus(&id, window, cx);
                         host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id: id.clone() })));
                         cx.notify();
@@ -915,7 +915,7 @@ impl Panel {
                             .cursor_pointer()
                             .rounded(px(glass::ROW_RADIUS))
                             .when(chosen, |d| d.child(glass::row_mark(&t)))
-                            .when(!chosen, |d| d.hover(|s| s.bg(look.hover)))
+                            .when(!chosen, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
                             .on_click(move |_, window, cx| {
                                 let (list, row) = (list_id.clone(), row_id.clone());
                                 view.update(cx, |this, cx| {

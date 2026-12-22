@@ -31,8 +31,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
 };
 
-/// The backdrop's title, by which its native window is found, and its place and size in logical units.
-const BACKDROP: &str = "FinalTools glass gallery backdrop";
+/// The backdrop's title, by which its native window is found: this process's own, whatever else runs the example.
+fn backdrop_title() -> String {
+    format!("FinalTools glass gallery backdrop {}", std::process::id())
+}
+/// Its place and size in logical units.
 const PLACE: (f32, f32) = (60.0, 40.0);
 const SIZE: (f32, f32) = (1000.0, 720.0);
 /// Its outermost strip, left out of the rectangle printed: the system keeps an unseen frame and round corners there.
@@ -499,7 +502,7 @@ fn show(hwnd: isize, wide: f32, high: f32, palette: &Palette) {
     let hwnd = HWND(hwnd as *mut _);
     // SAFETY: placing and showing this example's own windows, from local values.
     unsafe {
-        let Ok(backdrop) = FindWindowW(w!("Zed::Window"), &HSTRING::from(BACKDROP)) else {
+        let Ok(backdrop) = FindWindowW(w!("Zed::Window"), &HSTRING::from(backdrop_title())) else {
             return;
         };
         let scale = GetDpiForWindow(backdrop).max(96) as f32 / 96.0;
@@ -573,7 +576,7 @@ fn backdrop(cx: &mut App, next: impl FnOnce(&mut App) + 'static) {
         ..Default::default()
     };
     let opening = cx.open_window(options, |window, cx| {
-        window.set_window_title(BACKDROP);
+        window.set_window_title(&backdrop_title());
         cx.new(|_| Backdrop)
     });
     cx.spawn(async move |cx| {

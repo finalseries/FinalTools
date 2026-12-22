@@ -567,7 +567,7 @@ impl Centre {
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .when(r.selected, |d| d.accented(&t).text_color(look.on_accent))
-                .when(!r.selected, |d| d.text_color(t.secondary).hover(|s| s.bg(look.hover)))
+                .when(!r.selected, |d| d.text_color(t.secondary).hover(|s| glass::lit(s, &t, look.hover)))
                 .child(div().font_family(GLYPH_FONT).text_size(px(20.0)).line_height(px(24.0)).child(SharedString::from(r.glyph.to_string())))
                 .child(div().text_size(px(11.0)).line_height(px(14.0)).whitespace_nowrap().child(shared(&r.label)))
         });
@@ -604,7 +604,7 @@ impl Centre {
                     .justify_center()
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .hover(|s| s.bg(look.hover))
+                    .hover(|s| glass::lit(s, &t, look.hover))
                     .child(match avatar {
                         Some(p) => img(ImageSource::Render(p.0.clone())).size(px(AVATAR)).rounded_full().into_any_element(),
                         None => div().size(px(AVATAR)).rounded_full().bg(t.blank).into_any_element(),
@@ -630,7 +630,7 @@ impl Centre {
                 .border_color(gpui::transparent_black())
                 .whitespace_nowrap()
                 .when(tab.selected, |d| d.accented(&t).text_color(look.on_accent))
-                .when(!tab.selected, |d| d.text_color(t.text).hover(|s| s.bg(look.hover)))
+                .when(!tab.selected, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.hover)))
                 .child(shared(&tab.label))
         });
         Some(div().w(px(TABS)).h_full().flex_none().flex().flex_col().gap(px(2.0)).p(px(8.0)).children(rows))
@@ -688,7 +688,7 @@ impl Centre {
                     .rounded(px(glass::ROW_RADIUS))
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .hover(|s| s.bg(look.hover))
+                    .hover(|s| glass::lit(s, &t, look.hover))
                     .child(track)
                     .child(div().text_color(t.text).child(shared(label)))
                     .into_any_element()
@@ -709,7 +709,7 @@ impl Centre {
                         .rounded_full()
                         .whitespace_nowrap()
                         .when(chosen, |d| d.accented(&t).text_color(look.on_accent))
-                        .when(!chosen, |d| d.raised(&t).text_color(t.text).hover(|s| s.bg(look.raised_hover)))
+                        .when(!chosen, |d| d.raised(&t).text_color(t.text).hover(|s| glass::lit(s, &t, look.raised_hover)))
                         .children(o.swatch.map(|(r, g, b)| {
                             // The chosen one lies on a pill of its own colour: a ring with a dot in it.
                             div()
@@ -800,7 +800,7 @@ impl Centre {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .when(*recording, |d| d.border_color(look.accent).text_color(t.secondary))
-                            .when(!*recording, |d| d.text_color(t.text).hover(|s| s.bg(look.raised_hover)))
+                            .when(!*recording, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.raised_hover)))
                             .child(shared(text)),
                     )
                     .into_any_element()
@@ -824,7 +824,7 @@ impl Centre {
                             .raised(&t)
                             .when(named, |d| d.border_color(look.accent))
                             .text_color(t.text)
-                            .hover(|s| s.bg(look.raised_hover))
+                            .hover(|s| glass::lit(s, &t, look.raised_hover))
                             .child(shared(&b.label))
                     } else {
                         base(div().id(("ft-button", id as usize))).border_color(t.line).text_color(t.disabled).child(shared(&b.label))
@@ -903,8 +903,8 @@ impl Centre {
                                     .cursor_pointer()
                                     .rounded(px(glass::ROW_RADIUS))
                                     .when(chosen, |d| d.child(glass::row_mark(&look.t)))
-                                    .when(!chosen && !taken, |d| d.hover(|s| s.bg(look.hover)))
-                                    .when(taken, |d| d.bg(look.hover))
+                                    .when(!chosen && !taken, |d| d.hover(|s| glass::lit(s, &look.t, look.hover)))
+                                    .when(taken, |d| glass::lit(d, &look.t, look.hover))
                                     .on_click(move |_, _, _| host.event(Event::Select(id, r)))
                                     .when(sortable, |d| {
                                         // The picture that follows the pointer is made the moment GPUI makes the

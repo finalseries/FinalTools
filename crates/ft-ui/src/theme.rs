@@ -79,7 +79,7 @@ impl From<Palette> for Theme {
     fn from(p: Palette) -> Theme {
         let dark = p.look == Look::Shaded(Shade::Dark);
         // Only the system's colours, and the shapes' borders at full strength, until a surface says otherwise.
-        let (text, border, none) = (Hsla::from(rgba(p.text)), Hsla::from(rgba(p.border)), gpui::transparent_black());
+        let (border, none) = (Hsla::from(rgba(p.border)), gpui::transparent_black());
         let plain = Theme {
             dark,
             high_contrast: p.look == Look::HighContrast,
@@ -95,9 +95,9 @@ impl From<Palette> for Theme {
             ground: rgba(p.background).into(),
             light: (none, none),
             raised: none,
-            hover: text.opacity(0.08),
-            raised_hover: text.opacity(0.08),
-            selection: Hsla::from(rgba(p.selected_background)).opacity(0.45),
+            hover: none,
+            raised_hover: none,
+            selection: rgba(p.selected_background).into(),
             edge: border,
             glint: none,
             line: border,
@@ -146,7 +146,9 @@ impl Theme {
 
     /// The colours of a text field.
     pub(crate) fn field(&self) -> FieldColours {
-        FieldColours { text: self.text.into(), placeholder: self.secondary.into(), selection: self.selection, caret: self.text.into() }
+        // The system's highlight is opaque and has a text colour of its own.
+        let selected_text = if self.high_contrast { self.selected_text } else { self.text };
+        FieldColours { text: self.text.into(), placeholder: self.secondary.into(), selection: self.selection, selected_text: selected_text.into(), caret: self.text.into() }
     }
 }
 
@@ -160,12 +162,15 @@ pub(crate) fn install(cx: &mut App) {
 /// Puts `palette` in force and draws every window again.
 pub fn set(cx: &mut App, palette: Palette) {
     let theme = Theme::from(palette);
-    if cx.try_global::<Theme>() != Some(&theme) {
+    let was = cx.try_global::<Theme>().copied();
+    if was != Some(theme) {
         cx.set_global(theme);
         // A hidden window draws no frame until it is shown: it is told of the material now, so that it does not come
         // up in the old one. A window that is being updated is told as it draws ([`crate::glass::Backdrop`]).
-        for window in cx.windows() {
-            let _ = window.update(cx, |_, window, _| crate::glass::let_through(&theme, window));
+        if was.is_none_or(|t| t.glass != theme.glass) {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| crate::glass::let_through(&theme, window));
+            }
         }
         cx.refresh_windows();
     }
@@ -249,6 +254,8 @@ mod tests {
         assert_eq!(t.ground, Hsla::from(rgba(c.window)));
         assert_eq!((t.edge, t.line), (Hsla::from(rgba(c.window_text)), Hsla::from(rgba(c.window_text))));
         assert_eq!(t.accent, (Hsla::from(rgba(c.highlight)), Hsla::from(rgba(c.highlight))));
-        assert!([t.light.0, t.light.1, t.raised, t.glint, t.shadow].iter().all(|l| l.a == 0.0));
+        assert!([t.light.0, t.light.1, t.raised, t.hover, t.raised_hover, t.glint, t.shadow].iter().all(|l| l.a == 0.0));
+        let field = t.field();
+        assert_eq!((field.selection, field.selected_text), (Hsla::from(rgba(c.highlight)), Hsla::from(rgba(c.highlight_text))));
     }
 }

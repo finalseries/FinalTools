@@ -48,6 +48,22 @@ impl Backdrop {
     }
 }
 
+/// A shape under the pointer: `layer` is what the theme lays there. Under high contrast nothing is laid under a text, and
+/// a line of the system's highlight inside the shape's edge says it instead.
+pub(crate) fn lit<S: Styled>(shape: S, t: &Theme, layer: Hsla) -> S {
+    if t.high_contrast {
+        shape.shadow(vec![BoxShadow::new(
+            px(0.0),
+            px(0.0),
+            t.selected_background.into(),
+        )
+        .spread_radius(px(1.0))
+        .inset()])
+    } else {
+        shape.bg(layer)
+    }
+}
+
 /// Has the system blur what is behind the window, or hide it, as the theme says.
 pub(crate) fn let_through(t: &Theme, window: &Window) {
     window.set_background_appearance(if t.glass {

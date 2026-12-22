@@ -728,7 +728,7 @@ impl Render for HistoryWindow {
                         .rounded_full()
                         .text_color(if *on { t.selected_text } else { t.secondary })
                         .when(*on, |d| d.accented(&t))
-                        .when(!*on, |d| d.hover(|s| s.bg(t.hover)))
+                        .when(!*on, |d| d.hover(|s| glass::lit(s, &t, t.hover)))
                         .child(SharedString::from(*label)),
                 )
             }));

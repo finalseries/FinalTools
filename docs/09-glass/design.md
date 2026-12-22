@@ -70,7 +70,7 @@ Two rules in `ft_ui::glass` keep the windows inside what is checked:
 | --- | --- |
 | The system's transparency effects are off (read with the mode, again at `WM_SETTINGCHANGE`) | The theme's opaque background; the shapes stay. On the light one a raised pane is a shade darker than the ground, since white on white would not show |
 | Windows 10 | The same: a window blurred behind lags the pointer that drags it there |
-| High contrast | The system's window colour; borders at full strength, no light, no shadow |
+| High contrast | The system's window colour; borders at full strength, no light, no shadow, no hover layer: a line of the system's highlight inside the shape says where the pointer is. Selected text in a field is the system's highlight pair |
 
 A hidden window is told of a change of material at once, not at its next frame, so it does not come up in the old one.
 GPUI turns the management centre's title bar with the system's mode; the bar is put back to the palette's after it.
