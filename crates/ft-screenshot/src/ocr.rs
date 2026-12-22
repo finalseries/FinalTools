@@ -2,14 +2,31 @@
 //! on this computer. Languages are installed by the user in Windows Settings,
 //! never from here.
 //! https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine
+// Nothing in a release build starts a recognition yet.
+#[cfg(any(test, feature = "shot-test-actions"))]
+pub mod engine;
+#[cfg(any(test, feature = "shot-test-actions"))]
+#[cfg_attr(not(feature = "shot-test-actions"), allow(dead_code))]
+pub mod fake;
+#[cfg(any(test, feature = "shot-test-actions"))]
+pub mod recognizer;
+#[cfg(test)]
+mod recognizer_tests;
+#[cfg(any(test, feature = "shot-test-actions"))]
+pub mod winrt;
+
 use crate::platform::report;
 use ft_shot_core::{
     ocr::{Language, Languages},
     wire::FromHelper,
 };
+use std::sync::Mutex;
 use windows::{
     Media::Ocr::OcrEngine,
-    Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    Win32::System::{
+        Com::CoIncrementMTAUsage,
+        WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    },
 };
 
 /// Answers from a thread of its own, so that a slow system call holds up
@@ -26,6 +43,11 @@ pub fn report_languages() {
 /// https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.availablerecognizerlanguages
 fn languages() -> Option<Languages> {
     let _runtime = Runtime::enter().ok()?;
+    installed()
+}
+
+/// Call with the runtime entered.
+fn installed() -> Option<Languages> {
     let installed = OcrEngine::AvailableRecognizerLanguages().ok()?;
     let mut list = Vec::new();
     // By index: the view's iterator ends at an element it could not read, and
@@ -57,6 +79,17 @@ struct Runtime;
 
 impl Runtime {
     fn enter() -> windows::core::Result<Self> {
+        static KEPT: Mutex<bool> = Mutex::new(false);
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if !*kept {
+            // The `windows` crate keeps class factories for the whole process.
+            // Without this, the last thread to leave unloads the DLLs behind
+            // them, and the next use of a factory crashes. Never undone.
+            // https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coincrementmtausage
+            unsafe { CoIncrementMTAUsage()? };
+            *kept = true;
+        }
+        drop(kept);
         // SAFETY: balanced by Drop on the same thread, which owns no other COM state.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
         Ok(Self)
@@ -73,6 +106,16 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::{languages, text};
+
+    /// Whatever is installed. Each call used to unload what the next one needed.
+    #[test]
+    fn asking_again_from_another_thread_works() {
+        let ask = || std::thread::spawn(languages).join().unwrap();
+        let first = ask();
+        for _ in 0..5 {
+            assert!(ask() == first);
+        }
+    }
 
     /// None would be a failed read: a computer without any language has an
     /// empty list.

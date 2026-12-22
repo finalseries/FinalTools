@@ -157,6 +157,19 @@ fn the_split_into_words_does_not_change_wide_text() {
 }
 
 #[test]
+fn a_long_text_with_many_quotes_is_joined_without_rereading_it() {
+    // Used to read everything before each quote again.
+    let mut text = Text::default();
+    for _ in 0..100_000 {
+        for word in ["a", "“", "好"] {
+            text.word(&units(word)).unwrap();
+        }
+    }
+    let text = string(&text.finish());
+    assert!(text == vec!["a “好"; 100_000].join(" "));
+}
+
+#[test]
 fn a_mark_reported_alone_stays_with_its_character() {
     assert_eq!(line(&["か", "\u{3099}", "く"]), "か\u{3099}く");
     assert_eq!(line(&["e", "\u{0301}", "a"]), "e\u{0301} a");
@@ -333,6 +346,16 @@ fn a_cut_deletes_only_what_was_selected_when_it_was_asked_for() {
     // The same text again is still a different moment.
     doc.edited(&units("one two")).unwrap();
     assert_eq!(doc.cut(&cut), None);
+}
+
+#[test]
+fn an_untouched_text_offers_no_undo() {
+    let mut doc = document("a");
+    assert!(!doc.can_undo());
+    doc.edited(&units("ab")).unwrap();
+    assert!(doc.can_undo());
+    doc.undo().unwrap();
+    assert!(!doc.can_undo());
 }
 
 #[test]

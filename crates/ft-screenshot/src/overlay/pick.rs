@@ -1,7 +1,7 @@
 //! Ctrl+Shift+C in the aiming phase (06). Decide, retry and report here, on
 //! the overlay's own message loop. The key is never a global hotkey.
 #[cfg_attr(feature = "shot-test-actions", allow(dead_code))]
-mod clipboard;
+pub(crate) mod clipboard;
 
 use super::*;
 use ft_screenshot::output::copy::{Attempt, Pending, Progress};
