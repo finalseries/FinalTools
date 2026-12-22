@@ -3,6 +3,7 @@
 pub mod annotate;
 pub mod loupe;
 pub mod notice;
+pub mod ocr;
 pub mod output;
 pub mod pin;
 pub mod region;
