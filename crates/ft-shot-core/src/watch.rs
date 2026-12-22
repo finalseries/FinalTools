@@ -157,6 +157,10 @@ struct Live {
     ready: bool,
     /// Started for a query, so no action waits for Ready yet.
     spare: bool,
+    /// A list was requested and has not come back. Nothing else is requested
+    /// until then, so a stuck system call holds one helper thread at most and
+    /// a late reply is never taken for the answer to a newer query.
+    owes_list: bool,
     last_ping: u64,
     unanswered_since: Option<u64>,
     poll: u64,
@@ -169,11 +173,20 @@ impl Live {
         self.unanswered_since
             .is_some_and(|sent| now.saturating_sub(sent) >= HEARTBEAT_TIMEOUT)
     }
+
+    fn request_list(&mut self, query: &mut Query, out: &mut Vec<Effect>) {
+        if self.ready && !self.owes_list {
+            self.owes_list = true;
+            query.sent = true;
+            out.push(Effect::Send(ToHelper::Languages {}));
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Query {
     since: u64,
+    /// The outstanding request was made for this query, not for an older one.
     sent: bool,
     /// Asked while the previous process was going away. The next one answers.
     next: bool,
@@ -268,6 +281,7 @@ impl Monitor {
                     started: now,
                     ready: false,
                     spare: std::mem::take(&mut self.spare),
+                    owes_list: false,
                     last_ping: now,
                     unanswered_since: None,
                     poll: now,
@@ -370,16 +384,12 @@ impl Monitor {
             sent: false,
             next: false,
         };
-        match &self.process {
+        match &mut self.process {
             Process::Absent => {
                 self.spare = true;
                 out.push(Effect::StartForQuery);
             }
-            Process::Live(live) if live.ready => {
-                query.sent = true;
-                out.push(Effect::Send(ToHelper::Languages {}));
-            }
-            Process::Live(_) => {}
+            Process::Live(live) => live.request_list(&mut query, out),
             Process::Quitting { .. } | Process::Killing { .. } => query.next = true,
         }
         self.query = Some(query);
@@ -405,12 +415,17 @@ impl Monitor {
                 }
                 out.push(Effect::Ready);
                 if let Some(query) = &mut self.query {
-                    query.sent = true;
-                    out.push(Effect::Send(ToHelper::Languages {}));
+                    live.request_list(query, out);
                 }
             }
-            // A reply may still arrive after its request timed out.
-            Ok(FromHelper::Languages { list }) if live.ready => self.answer(list, out),
+            Ok(FromHelper::Languages { list }) if live.ready => {
+                live.owes_list = false;
+                match &mut self.query {
+                    // Read before this query was made. Ask again.
+                    Some(query) if !query.sent => live.request_list(query, out),
+                    _ => self.answer(list, out),
+                }
+            }
             Ok(FromHelper::AnnotatePrefs(prefs)) if live.ready => {
                 self.annotate_prefs = Some(prefs);
             }

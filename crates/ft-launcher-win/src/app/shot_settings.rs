@@ -95,8 +95,8 @@ pub(super) struct FileSettings {
     pub(super) values: Settings,
     enabled: bool,
     notice: Option<String>,
-    /// The removed language the user already heard about in this session.
-    told: Option<String>,
+    /// Removed languages the user already heard about in this session.
+    told: std::collections::HashSet<String>,
 }
 
 impl FileSettings {
@@ -130,7 +130,7 @@ impl FileSettings {
             values,
             enabled: super::shot::launcher::status().actions_and_hotkeys(),
             notice,
-            told: None,
+            told: Default::default(),
         }
     }
 
@@ -205,12 +205,8 @@ pub(super) fn tell_language_invalid() -> bool {
     .unwrap_or(false)
 }
 
-fn first_time(told: &mut Option<String>, language: Option<&str>) -> bool {
-    let first = language.is_some() && told.as_deref() != language;
-    if first {
-        *told = language.map(str::to_owned);
-    }
-    first
+fn first_time(told: &mut std::collections::HashSet<String>, language: Option<&str>) -> bool {
+    language.is_some_and(|tag| told.insert(tag.to_ascii_lowercase()))
 }
 
 pub(super) fn enabled(on: bool) {
@@ -436,12 +432,14 @@ mod tests {
     }
     #[test]
     fn a_removed_language_is_reported_once_per_session() {
-        let mut told = None;
+        let mut told = Default::default();
         assert!(!first_time(&mut told, None));
         assert!(first_time(&mut told, Some("en-GB")));
         assert!(!first_time(&mut told, Some("en-GB")));
         assert!(!first_time(&mut told, None));
         assert!(!first_time(&mut told, Some("en-GB")));
         assert!(first_time(&mut told, Some("ja")));
+        assert!(!first_time(&mut told, Some("en-gb")));
+        assert!(!first_time(&mut told, Some("ja")));
     }
 }

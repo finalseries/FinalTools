@@ -537,6 +537,32 @@ fn a_query_gets_an_answer_even_if_the_helper_never_gives_one() {
 }
 
 #[test]
+fn a_late_list_never_answers_a_newer_query_or_piles_up_requests() {
+    let mut m = live();
+    assert_eq!(m.handle(0, QueryLanguages), [ASK]);
+    let mut now = 0;
+    // The first request stays stuck. Later visits send nothing and time out.
+    for _ in 0..3 {
+        now += LANGUAGES_TIMEOUT;
+        assert!(m.handle(now, Tick).contains(&Effect::Languages(None)));
+        m.handle(now, msg(FromHelper::Pong {}));
+        assert!(m.handle(now, QueryLanguages).is_empty());
+    }
+    assert_eq!(m.handle(now + 1, listed(&["old"])), [ASK]);
+    assert_eq!(
+        m.handle(now + 2, listed(&["new"])),
+        [Effect::Languages(Some(languages(&["new"])))]
+    );
+    // Without a newer query the late list only frees the helper.
+    m.handle(now + 3, QueryLanguages);
+    m.handle(now + 3 + LANGUAGES_TIMEOUT, Tick);
+    assert!(m
+        .handle(now + 4 + LANGUAGES_TIMEOUT, listed(&["old"]))
+        .is_empty());
+    assert_eq!(m.handle(now + 5 + LANGUAGES_TIMEOUT, QueryLanguages), [ASK]);
+}
+
+#[test]
 fn a_query_that_meets_an_ending_helper_goes_to_the_next_one() {
     // Already sent when the idle exit arrives, or asked just after it.
     for before in [true, false] {

@@ -13,7 +13,8 @@ use windows::{
 };
 
 /// Answers from a thread of its own, so that a slow system call holds up
-/// neither the heartbeat nor any window.
+/// neither the heartbeat nor any window. The host never asks again before the
+/// answer, so there is one such thread at most.
 pub fn report_languages() {
     let answer = |list| report(FromHelper::Languages { list });
     let worker = std::thread::Builder::new().name("shot-languages".into());
