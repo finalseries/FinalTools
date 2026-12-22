@@ -203,6 +203,10 @@ impl Document {
         Ok(())
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
     pub fn undo(&mut self) -> Result<Option<Change<'_>>, OutOfMemory> {
         let Some(step) = self.undo.back() else {
             return Ok(None);

@@ -138,11 +138,15 @@ impl Text {
 
     /// The ambiguous run turned out to be full-width, so its own gaps go too.
     fn close_run(&mut self) {
-        let (mut at, run) = (0, self.run);
-        self.out.retain(|&unit| {
-            at += 1;
-            at <= run || unit != SPACE
-        });
+        // Only the run is read, so many runs in one long text stay cheap.
+        let mut end = self.run;
+        for at in self.run..self.out.len() {
+            if self.out[at] != SPACE {
+                self.out[end] = self.out[at];
+                end += 1;
+            }
+        }
+        self.out.truncate(end);
     }
 }
 

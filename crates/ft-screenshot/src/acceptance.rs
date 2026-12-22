@@ -1,7 +1,10 @@
 //! Only compiled into the acceptance helper. All images are synthetic.
+mod ocr;
+
 use crate::{now, register, report, session_message, Session};
 use ft_shot_core::{
     notice::Notice,
+    settings::Settings,
     wire::{Action, FromHelper, State},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +50,7 @@ pub struct Screen {
     unexported_marks: bool,
     pins: Vec<(HWND, bool)>,
     capture_hidden: Vec<HWND>,
+    ocr: Option<ocr::Walk>,
 }
 
 impl Screen {
@@ -71,19 +75,37 @@ impl Screen {
         }
     }
 
+    /// Recognition runs on the synthetic picture named on the command line.
+    pub fn install(&mut self, control: HWND) {
+        self.ocr = Some(ocr::Walk::new(control));
+    }
+
+    pub fn prompt_message(&self, msg: &MSG) -> bool {
+        self.ocr.as_ref().is_some_and(|o| o.prompt_message(msg))
+    }
+
+    pub fn poll(&mut self, now: u64) -> bool {
+        self.ocr.as_mut().is_some_and(|o| o.poll(now))
+    }
+
     pub fn state(&self) -> State {
-        State {
+        let state = State {
             overlay: self.overlay.is_some(),
             unexported_marks: self.unexported_marks,
             overlay_window: self.overlay.map(|(h, _)| h.0 as u64),
             pins: self.pins.len() as u32,
             hidden_pins: self.pins.iter().filter(|(_, hidden)| *hidden).count() as u32,
             ..State::default()
-        }
+        };
+        self.ocr.as_ref().map_or(state, |o| o.merge_state(state))
     }
 
-    pub fn run(&mut self, action: Action, origin: u64, session: &mut Session) {
+    pub fn run(&mut self, action: Action, origin: u64, settings: &Settings, session: &mut Session) {
         if self.overlay.is_some() {
+            return;
+        }
+        if let (Action::Ocr, Some(ocr)) = (action, &mut self.ocr) {
+            ocr.run(origin, settings);
             return;
         }
         match action {
@@ -116,6 +138,10 @@ impl Screen {
     }
 
     pub fn event(&mut self, msg: &MSG) {
+        if let (ocr::CANCEL, Some(ocr)) = (msg.message, &mut self.ocr) {
+            ocr.cancel();
+            return;
+        }
         // In the synthetic overlay a right click stands for one unsaved annotation (SC-REQ-120 A).
         if msg.message == WM_RBUTTONUP && self.overlay.is_some_and(|(h, _)| h == msg.hwnd) {
             self.unexported_marks = true;
