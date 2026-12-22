@@ -201,7 +201,7 @@ fn a_record_is_handed_over_at_open_and_saved_through_the_program() {
             assert!(matches!(s.input(&line[..end]).unwrap()[..], [Action::Ui(_)]), "typed so far: {:?}", &line[..end]);
         }
     }
-    for other in ["!forget abc ;", "!forget", "!save ;", "!save-large x ;"] {
+    for other in ["!forget abc ;", "!forget", "!save ;", "!save  ;", "!save   ;", "!save-large x ;"] {
         assert!(matches!(s.input(other).unwrap()[..], [Action::Ui(_)]), "{other:?}");
     }
     let actions = s.input("!forget ;").unwrap();

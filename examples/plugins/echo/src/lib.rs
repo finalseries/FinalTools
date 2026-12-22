@@ -206,6 +206,7 @@ impl Echo {
                 let (wait, after) = if verb == "wait" { (Some(seconds), None) } else { (None, Some(seconds)) };
                 host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait, after }, &[]);
             }
+            "save" if arg.trim().is_empty() => self.typed = "nothing to save; !forget ; forgets the record".into(),
             "save" | "forget" => {
                 let request = self.request();
                 host.save(request, if verb == "save" { arg.as_bytes() } else { &[] });
