@@ -457,3 +457,121 @@ fn disabled_actions_are_hidden_until_enabled() {
     assert!(m.status().actions_and_hotkeys());
     assert_eq!(m.handle(0, Invoke), [StartHelper]);
 }
+
+fn languages(tags: &[&str]) -> ft_shot_core::ocr::Languages {
+    let list = tags.iter().map(|tag| ft_shot_core::ocr::Language {
+        tag: (*tag).into(),
+        name: (*tag).into(),
+    });
+    list.collect::<Vec<_>>().try_into().unwrap()
+}
+fn listed(tags: &[&str]) -> Event {
+    msg(FromHelper::Languages {
+        list: Some(languages(tags)),
+    })
+}
+const ASK: Effect = Send(ToHelper::Languages {});
+
+#[test]
+fn a_query_starts_the_helper_without_an_action_and_never_swallows_one() {
+    let mut m = Monitor::new(true);
+    assert_eq!(m.handle(0, QueryLanguages), [Effect::StartForQuery]);
+    assert_eq!(m.handle(0, Started).len(), 1);
+    assert!(m.handle(1, QueryLanguages).is_empty());
+    // The first action is kept for Ready, repeats are dropped as usual.
+    assert_eq!(m.handle(2, Invoke), [Effect::DeferAction]);
+    assert!(m.handle(3, Invoke).is_empty());
+    assert_eq!(m.handle(4, msg(FromHelper::Ready {})), [Effect::Ready, ASK]);
+    assert_eq!(
+        m.handle(5, listed(&["ja"])),
+        [Effect::Languages(Some(languages(&["ja"])))]
+    );
+    // An action starts the helper as before.
+    let mut m = Monitor::new(true);
+    assert_eq!(m.handle(0, Invoke), [StartHelper]);
+    m.handle(0, Started);
+    assert!(m.handle(0, QueryLanguages).is_empty());
+    assert!(m.handle(0, Invoke).is_empty());
+    assert_eq!(m.handle(1, msg(FromHelper::Ready {})), [Effect::Ready, ASK]);
+}
+
+#[test]
+fn a_running_helper_answers_each_query_once() {
+    let mut m = live();
+    assert_eq!(m.handle(0, QueryLanguages), [ASK]);
+    assert!(m.handle(0, QueryLanguages).is_empty());
+    assert_eq!(
+        m.handle(1, msg(FromHelper::Languages { list: None })),
+        [Effect::Languages(None)]
+    );
+    assert!(m.handle(2, listed(&["ja"])).is_empty());
+    assert_eq!(m.handle(3, QueryLanguages), [ASK]);
+}
+
+#[test]
+fn a_query_gets_an_answer_even_if_the_helper_never_gives_one() {
+    let mut m = live();
+    m.handle(0, QueryLanguages);
+    for now in (250..LANGUAGES_TIMEOUT).step_by(250) {
+        assert_eq!(m.handle(now, Tick), [Send(ToHelper::Ping {})]);
+        m.handle(now, msg(FromHelper::Pong {}));
+    }
+    assert_eq!(
+        m.handle(LANGUAGES_TIMEOUT, Tick),
+        [Effect::Languages(None), Send(ToHelper::Ping {})]
+    );
+    assert!(m.handle(LANGUAGES_TIMEOUT, listed(&["ja"])).is_empty());
+    assert_eq!(m.crashes(), 0);
+
+    m.handle(6000, QueryLanguages);
+    m.handle(6001, msg(FromHelper::Crashing {}));
+    assert_eq!(
+        m.handle(6002, Exited),
+        [Notify(N::Crashed), Effect::Languages(None)]
+    );
+
+    let mut m = Monitor::new(true);
+    m.handle(0, QueryLanguages);
+    assert_eq!(m.handle(0, LaunchFailed), [Effect::Languages(None)]);
+    assert_eq!(m.handle(1, QueryLanguages), [Effect::StartForQuery]);
+}
+
+#[test]
+fn a_query_that_meets_an_ending_helper_goes_to_the_next_one() {
+    // Already sent when the idle exit arrives, or asked just after it.
+    for before in [true, false] {
+        let mut m = live();
+        if before {
+            assert_eq!(m.handle(30_000, QueryLanguages), [ASK]);
+        }
+        m.handle(30_000, msg(FromHelper::IdleExit {}));
+        assert!(m.handle(30_001, QueryLanguages).is_empty());
+        assert_eq!(m.handle(30_002, Exited), [Effect::StartForQuery]);
+        m.handle(30_002, Started);
+        assert_eq!(
+            m.handle(30_003, msg(FromHelper::Ready {})),
+            [Effect::Ready, ASK]
+        );
+    }
+    let mut m = live();
+    m.handle(30_000, msg(FromHelper::IdleExit {}));
+    m.handle(30_001, QueryLanguages);
+    assert_eq!(m.handle(30_001, Invoke), [Effect::DeferAction]);
+    assert_eq!(m.handle(30_002, Exited), [StartHelper]);
+    m.handle(30_002, Started);
+    assert_eq!(
+        m.handle(30_003, msg(FromHelper::Ready {})),
+        [Effect::Ready, ASK]
+    );
+}
+
+#[test]
+fn a_disabled_or_paused_plugin_is_never_started_for_a_query() {
+    let mut m = Monitor::new(false);
+    assert_eq!(m.handle(0, QueryLanguages), [Effect::Languages(None)]);
+    let mut m = live();
+    m.handle(0, QueryLanguages);
+    m.handle(0, Request(EventSource::Disable));
+    assert_eq!(m.handle(1, Exited), [Effect::Languages(None)]);
+    assert_eq!(m.status(), Status::Disabled);
+}

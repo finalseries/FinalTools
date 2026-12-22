@@ -1,6 +1,45 @@
 //! SC-REQ-803/804, SC-EDGE-806. Whether two tags mean the same language is the
 //! system's decision. The caller resolves each preferred language first.
 
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Language {
+    /// BCP-47, as the system reports it. This is what the setting stores.
+    pub tag: String,
+    /// The system's display name for the user.
+    pub name: String,
+}
+
+/// The installed recognition languages in the system's order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Language>")]
+pub struct Languages(Vec<Language>);
+
+impl Languages {
+    pub fn iter(&self) -> std::slice::Iter<'_, Language> {
+        self.0.iter()
+    }
+}
+
+impl TryFrom<Vec<Language>> for Languages {
+    type Error = &'static str;
+
+    fn try_from(list: Vec<Language>) -> Result<Self, Self::Error> {
+        let short = |s: &str, max| !s.is_empty() && s.len() <= max && !s.contains(char::is_control);
+        if list.len() <= 64
+            && list
+                .iter()
+                .all(|l| short(&l.tag, 128) && short(&l.name, 512))
+        {
+            Ok(Self(list))
+        } else {
+            Err("invalid language list")
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Choice {
     /// Position in the available list. None means there is nothing to use.
