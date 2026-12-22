@@ -249,7 +249,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let mut notify = |notice| report(FromHelper::Notice(notice));
         if let Some(active) = &capture {
             let mut result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
-            if result == Ok(false) {
+            if result == Ok(false) && !active.paused() {
                 result = recognition.capture(active, time, &mut notify);
             }
             let prefs = active.prefs();

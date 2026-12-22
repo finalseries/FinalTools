@@ -19,8 +19,8 @@ impl Entries {
         self.ready.is_some()
     }
 
-    /// Call after `Overlay::finished` left the overlay open. The answer means
-    /// the same as there.
+    /// Call after `Overlay::finished` left the overlay open, unless it is
+    /// paused. The answer means the same as there.
     pub fn capture<F: Background>(
         &mut self,
         overlay: &Overlay<F>,

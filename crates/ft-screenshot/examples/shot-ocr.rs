@@ -619,6 +619,13 @@ fn main() {
     let user = program(w!("shot-ocr user"), 80);
     let other = program(w!("shot-ocr other"), 560);
     let walks = std::env::args().skip(1).collect::<Vec<_>>();
+    // A release helper knows neither the stand-ins nor the probes.
+    let release = std::env::var_os("SHOT_HELPER").is_some();
+    let fits = |walk: &String| matches!(walk.as_str(), "capture-measure" | "capture-real");
+    assert!(
+        !release || walks.iter().all(fits),
+        "not for a release helper"
+    );
     for walk in walks {
         match walk.as_str() {
             "focus" => focus(user, other),

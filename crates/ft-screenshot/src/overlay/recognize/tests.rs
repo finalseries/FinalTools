@@ -128,7 +128,7 @@ impl Desk {
         if let Some(overlay) = &self.overlay {
             let mut output = Output::default();
             let mut result = overlay.finished(false, &mut output, &mut self.board, &mut [0; 16]);
-            if result == Ok(false) {
+            if result == Ok(false) && !overlay.paused() {
                 result = self.entries.capture(overlay, now, &mut notify);
             }
             if result != Ok(false) {
@@ -387,6 +387,32 @@ fn escape_and_a_display_change_cancel_for_good() {
         };
         assert_eq!(d.notices, if change { vec![changed] } else { vec![] });
     }
+}
+
+/// Such as a prompt for administrator rights.
+#[test]
+fn another_desktop_holds_back_the_start_and_the_result() {
+    let mut d = Desk::new(fake(TEXT));
+    d.open(Selection::Toolbar);
+    let r = d.drag();
+    d.overlay().away.set(true);
+    let turns = |d: &mut Desk| {
+        let until = Instant::now() + Duration::from_millis(100);
+        d.until(|_| Instant::now() > until);
+    };
+    turns(&mut d);
+    assert_eq!((d.calls(), d.state()), (0, (false, 0)));
+    d.overlay().away.set(false);
+    d.turn();
+    d.overlay().away.set(true);
+    d.until(|d| d.state() == (false, 0) && d.calls() == 1);
+    turns(&mut d);
+    assert_eq!(d.state(), (false, 0));
+    assert_eq!(d.overlay().region.borrow().rect(), Some(r));
+    d.overlay().away.set(false);
+    d.turn();
+    assert!(d.overlay.is_none() && d.notices.is_empty());
+    assert_eq!(d.state(), (false, 1));
 }
 
 #[test]

@@ -1,11 +1,14 @@
 //! "文字识别" on the real capture. Synthetic windows cover every screen before
-//! each one, so nothing of the user's desktop gets into a picture. Except for
-//! `run` these walks also fit the release helper named in `SHOT_HELPER`.
+//! each one, so nothing of the user's desktop gets into a picture. Only
+//! `measure` and `real` fit a release helper. The others need its probes.
 use super::*;
 use windows::core::BOOL;
 use windows::Win32::{
     Foundation::{COLORREF, LRESULT, POINT},
-    Graphics::{Dwm::DwmFlush, Gdi::*},
+    Graphics::{
+        Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED},
+        Gdi::*,
+    },
     System::LibraryLoader::GetModuleHandleW,
     UI::Input::KeyboardAndMouse::VK_A,
 };
@@ -114,9 +117,30 @@ impl Backdrop {
     }
 }
 
+/// Nothing that could show may lie over any part of this window.
 #[track_caller]
 fn covers(h: HWND) {
     let r = rect(h);
+    let mut above = unsafe { GetWindow(h, GW_HWNDPREV) }.ok();
+    while let Some(other) = above {
+        above = unsafe { GetWindow(other, GW_HWNDPREV) }.ok();
+        let mut cloaked = 0u32;
+        let size = size_of::<u32>() as u32;
+        // https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
+        let known = unsafe {
+            let value = std::ptr::from_mut(&mut cloaked).cast();
+            DwmGetWindowAttribute(other, DWMWA_CLOAKED, value, size)
+        };
+        if !visible(other) || known.is_ok() && cloaked != 0 {
+            continue;
+        }
+        let (mut o, mut common) = (RECT::default(), RECT::default());
+        // One that went away in the meantime covers nothing.
+        if unsafe { GetWindowRect(other, &mut o) }.is_ok() {
+            let meets = unsafe { IntersectRect(&mut common, &o, &r) }.as_bool();
+            assert!(!meets, "another window is over the backdrop at {common:?}");
+        }
+    }
     let (x, y) = (r.left.midpoint(r.right), r.top.midpoint(r.bottom));
     for (x, y) in [
         (r.left, r.top),

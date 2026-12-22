@@ -25,6 +25,20 @@ impl<F: Background> Overlay<F> {
         self.wake();
     }
 
+    /// `finished` could not tell if this is still the user's desktop with the
+    /// same screens. A recognition neither starts nor opens a result until then.
+    pub fn paused(&self) -> bool {
+        self.paused.get()
+    }
+
+    pub(super) fn on_input_desktop(&self) -> bool {
+        #[cfg(test)]
+        if self.away.get() {
+            return false;
+        }
+        capture::input_desktop()
+    }
+
     /// The frozen pixels of a finished selection, once. Call only after
     /// `finished`, which checks for cancellation and display changes.
     pub fn take_selection(&self) -> Option<Result<capture::Shot, Notice>> {
