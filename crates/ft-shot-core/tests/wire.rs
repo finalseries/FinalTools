@@ -165,3 +165,11 @@ fn reject_invalid_settings_on_the_wire() {
     let bytes = frame(&serde_json::to_vec(&run).unwrap());
     assert_eq!(ToHelper::decode(&bytes), Err(Error::InvalidMessage));
 }
+
+#[test]
+fn a_copy_that_cleared_the_clipboard_has_its_own_notice() {
+    let notice = Notice::CopyFailedCleared;
+    assert_eq!(notice.text(), "复制失败，剪贴板原内容可能已清空");
+    let message = FromHelper::Notice(notice);
+    assert_eq!(FromHelper::decode(&message.encode().unwrap()), Ok(message));
+}

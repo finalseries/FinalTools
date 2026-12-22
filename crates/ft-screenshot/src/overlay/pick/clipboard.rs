@@ -1,4 +1,4 @@
-//! The only clipboard write in this program: one colour code as Unicode text.
+//! The only text this program writes to the clipboard: one colour code.
 use super::Outcome;
 use ft_screenshot::output::copy::Attempt;
 use ft_shot_core::loupe::ColorCode;

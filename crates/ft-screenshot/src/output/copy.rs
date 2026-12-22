@@ -1,5 +1,5 @@
 //! Image copy preparation and nonblocking clipboard retries (SC-REQ-301–303).
-//! No system adapter until failure can preserve all prior clipboard contents.
+//! The adapter is supplied by the caller. Nothing here can reach the system.
 use super::Image;
 use ft_shot_core::notice::Notice;
 
@@ -73,12 +73,14 @@ fn pack(
     Ok(DibV5(bytes))
 }
 
-/// The adapter must leave the clipboard unchanged on every non-success.
+/// The adapter must leave the clipboard unchanged on every non-success except
+/// Cleared: the old contents were gone when the system refused the new ones.
 /// Busy returns the original payload, with no clipboard lock held.
 pub enum Attempt<T> {
     Committed,
     Busy(T),
     Failed,
+    Cleared,
     OutOfMemory,
 }
 
@@ -119,6 +121,7 @@ impl<T> Pending<T> {
             match commit(self.payload) {
                 Attempt::Committed => return Progress::Finished(Notice::Copied),
                 Attempt::Failed => return Progress::Finished(Notice::CopyFailed),
+                Attempt::Cleared => return Progress::Finished(Notice::CopyFailedCleared),
                 Attempt::OutOfMemory => return Progress::Finished(Notice::OutOfMemory),
                 Attempt::Busy(payload) => {
                     self.payload = payload;

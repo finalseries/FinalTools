@@ -247,6 +247,12 @@ impl Overlay {
         let mut overlay = Self::new(layout, purpose, frozen, primary, settings, prefs);
         overlay.loupe = loupe;
         overlay.pick.get_mut().commit = Some(pick::adapter(primary));
+        #[cfg(not(feature = "shot-test-actions"))]
+        {
+            let clipboard = crate::image_clipboard::adapter(primary);
+            let options = SaveOptions::from(settings);
+            overlay.controller = RefCell::new(Capture::new(primary, options, Some(clipboard)));
+        }
         overlay.trigger = trigger;
         overlay.panes = panes;
         #[cfg(feature = "shot-test-actions")]
@@ -697,9 +703,6 @@ impl<F: Background> Overlay<F> {
             return;
         }
         if self.annotate.borrow().draft().is_some() && key == VK_RETURN {
-            if !output::available(Selection::Copy) {
-                return;
-            }
             let Some(at) = cursor() else {
                 return;
             };
@@ -914,6 +917,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             if !overlay.picking() {
                 let _ = KillTimer(Some(h), pick::TIMER);
             }
+        }
+        WM_TIMER if w.0 == output::TIMER => {
+            let _ = KillTimer(Some(h), output::TIMER);
         }
         WM_KEYDOWN => overlay.key(
             VIRTUAL_KEY(w.0 as u16),

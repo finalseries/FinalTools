@@ -174,27 +174,17 @@ fn pins(host: &mut Host, pattern: &Fixture) {
     }
 }
 
+/// Never triggers Copy: a release helper would replace the user's clipboard.
 fn release_checks(host: &mut Host) {
     let h = capture(host, Selection::Toolbar, false);
     draw(h, 400);
     let dpi = unsafe { GetDpiForWindow(h) } as i32;
     let px = |n: i32| (n * dpi + 48) / 96;
     let y = 150 + px(25);
-    send(h, WM_KEYDOWN, VK_RETURN.0 as usize, 0);
-    mouse(h, WM_LBUTTONDBLCLK, 250, 125);
-    for i in [0, 3] {
-        let x = 500 - px(217 - i * 62);
-        check_owner(h, host.child.id());
-        mouse(h, WM_LBUTTONDOWN, x, y);
-        mouse(h, WM_LBUTTONUP, x, y);
-        if i < 3 {
-            assert!(unsafe { IsWindowVisible(h) }.as_bool());
-        }
-    }
-    state(host, 0, 0, 0);
-    let h = capture(host, Selection::Copy, false);
-    draw(h, 120);
-    send(h, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+    let x = 500 - px(217 - 3 * 62);
+    check_owner(h, host.child.id());
+    mouse(h, WM_LBUTTONDOWN, x, y);
+    mouse(h, WM_LBUTTONUP, x, y);
     state(host, 0, 0, 0);
 }
 

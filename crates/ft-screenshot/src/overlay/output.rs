@@ -7,9 +7,11 @@ use ft_screenshot::output::capture::Update;
 mod preview;
 
 pub(super) fn available(action: Selection) -> bool {
-    matches!(action, Selection::Save | Selection::Pin)
-        || (cfg!(feature = "shot-test-actions") && action != Selection::Toolbar)
+    action != Selection::Toolbar
 }
+
+/// Wakes the outer pump for the next copy attempt, one shot at a time.
+pub(super) const TIMER: usize = 2;
 
 #[derive(Default)]
 pub(crate) struct Output {
@@ -99,6 +101,13 @@ impl<F: Background> Overlay<F> {
         self.repaint_bar(self.toolbar.get());
     }
 
+    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-settimer
+    fn wake_for_copy(&self) {
+        unsafe {
+            SetTimer(Some(self.primary), TIMER, USER_TIMER_MINIMUM, None);
+        }
+    }
+
     /// Run only after cancellation and display changes have been checked.
     pub(super) fn dispatch_output(
         &self,
@@ -167,7 +176,14 @@ impl<F: Background> Overlay<F> {
                     return Err(n);
                 }
             }
-            Update::Poll if request.is_some() => self.repaint_bar(self.toolbar.get()),
+            Update::Poll if request.is_some() => {
+                self.repaint_bar(self.toolbar.get());
+                // A save worker wakes the pump by itself.
+                if request == Some(Button::Output(Selection::Copy)) {
+                    self.wake_for_copy();
+                }
+            }
+            Update::RetryAt(_) => self.wake_for_copy(),
             _ => {}
         }
         Ok(false)

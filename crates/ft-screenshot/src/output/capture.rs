@@ -33,7 +33,7 @@ pub trait SaveJob: Sized {
     fn poll(&self) -> Result<Result<(), Error>, TryRecvError>;
 }
 
-/// No system implementation until failure preserves all previous formats.
+/// One attempt to publish the image. Without it, Copy is unavailable.
 pub type Clipboard = Box<dyn FnMut(DibV5) -> Attempt<DibV5>>;
 
 #[must_use]

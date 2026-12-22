@@ -380,3 +380,42 @@ fn interrupted_save_workers_allow_another_attempt_without_duplicate_notices() {
     assert!(!capture.busy());
     assert_eq!(dir.count(), 0);
 }
+
+#[test]
+fn a_cleared_clipboard_keeps_the_source_for_another_copy() {
+    let dir = Sandbox::new();
+    let (region, effect) = select(Purpose::Capture(Selection::Copy));
+    let before = region.rect();
+    let calls = Rc::new(Cell::new(0));
+    let counter = Rc::clone(&calls);
+    let (mut capture, _) = overlay(
+        &dir,
+        SaveMode::Ask,
+        Some(Box::new(move |_| {
+            counter.set(counter.get() + 1);
+            if counter.get() == 1 {
+                Attempt::Cleared
+            } else {
+                Attempt::Committed
+            }
+        })),
+    );
+    assert_eq!(capture.handle(effect, &region, render), Update::Poll);
+    assert_eq!(
+        capture.poll(0),
+        Update::Recover {
+            save_as: false,
+            notice: Some(Notice::CopyFailedCleared)
+        }
+    );
+    // Only the user can start another copy.
+    assert_eq!(capture.poll(10), Update::Ignored);
+    assert_eq!((calls.get(), region.rect()), (1, before));
+    assert_eq!(capture.handle(COPY, &region, render), Update::Poll);
+    assert_eq!(
+        capture.poll(20),
+        Update::Finish {
+            notice: Some(Notice::Copied)
+        }
+    );
+}

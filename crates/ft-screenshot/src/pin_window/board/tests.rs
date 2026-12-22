@@ -569,3 +569,40 @@ fn unplug_updates_both_origins_without_showing_hidden_windows() {
     let v = b.pins.get(c).unwrap();
     assert_eq!((v.scale, v.opacity_percent), (1.5625, 70));
 }
+
+#[test]
+fn a_waiting_copy_asks_for_wakeups_and_a_cleared_clipboard_keeps_the_pin() {
+    let (_guard, mut b, rx) = setup();
+    let calls = Rc::new(Cell::new(0));
+    b.clipboard = Some(Box::new({
+        let n = calls.clone();
+        move |dib| {
+            n.set(n.get() + 1);
+            match n.get() {
+                1 | 2 => Attempt::Busy(dib),
+                3 => Attempt::Cleared,
+                _ => Attempt::Committed,
+            }
+        }
+    }));
+    let id = b.create_centered(image(32, 32), true).unwrap();
+    assert!(b.entries[&id].window.menu_options().copy_available);
+    let before = *b.pins.get(id).unwrap();
+    assert!(!b.poll_copies(0));
+    command(&mut b, id, Command::Copy);
+    assert!(b.poll_copies(100));
+    // The regular tick shares the retry clock.
+    b.tick(105);
+    assert_eq!(calls.get(), 1);
+    assert!(b.poll_copies(110));
+    assert!(!b.poll_copies(120));
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::CopyFailedCleared));
+    assert_eq!(b.pins.get(id), Some(&before));
+    assert!(!b.poll_copies(130));
+    assert_eq!(calls.get(), 3);
+    command(&mut b, id, Command::Copy);
+    assert!(!b.poll_copies(140));
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::Copied));
+    assert_eq!(b.pins.get(id), Some(&before));
+    assert!(rx.try_recv().is_err());
+}
