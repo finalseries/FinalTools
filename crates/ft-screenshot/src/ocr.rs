@@ -7,9 +7,13 @@ use ft_shot_core::{
     ocr::{Language, Languages},
     wire::FromHelper,
 };
+use std::sync::Mutex;
 use windows::{
     Media::Ocr::OcrEngine,
-    Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    Win32::System::{
+        Com::CoIncrementMTAUsage,
+        WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    },
 };
 
 /// Answers from a thread of its own, so that a slow system call holds up
@@ -53,6 +57,17 @@ struct Runtime;
 
 impl Runtime {
     fn enter() -> windows::core::Result<Self> {
+        static KEPT: Mutex<bool> = Mutex::new(false);
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if !*kept {
+            // The `windows` crate keeps class factories for the whole process.
+            // Without this, the last thread to leave unloads the DLLs behind
+            // them, and the next use of a factory crashes. Never undone.
+            // https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coincrementmtausage
+            unsafe { CoIncrementMTAUsage()? };
+            *kept = true;
+        }
+        drop(kept);
         // SAFETY: balanced by Drop on the same thread, which owns no other COM state.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
         Ok(Self)
@@ -68,7 +83,17 @@ impl Drop for Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::text;
+    use super::{languages, text};
+
+    /// Whatever is installed. Each call used to unload what the next one needed.
+    #[test]
+    fn asking_again_from_another_thread_works() {
+        let ask = || std::thread::spawn(languages).join().unwrap();
+        let first = ask();
+        for _ in 0..5 {
+            assert!(ask() == first);
+        }
+    }
 
     #[test]
     fn system_names_survive_the_conversion() {
