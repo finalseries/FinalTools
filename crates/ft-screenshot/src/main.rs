@@ -167,7 +167,9 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         #[cfg(feature = "shot-test-actions")]
                         screen.hide_for_capture();
                     }
-                    match overlay::Overlay::open(trigger_window, &settings, annotate_prefs) {
+                    // Empty if the pins were just hidden for this capture.
+                    let pins = board.visible_content_rects();
+                    match overlay::Overlay::open(trigger_window, &settings, annotate_prefs, &pins) {
                         Ok(opened) => capture = opened,
                         Err(n) => report(FromHelper::Notice(n)),
                     }

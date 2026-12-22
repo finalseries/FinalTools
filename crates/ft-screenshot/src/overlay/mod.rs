@@ -2,6 +2,7 @@
 //! WndProc never destroys the windows. The outer message loop owns the
 //! last strong reference and consumes cancellation after dispatch.
 mod canvas;
+mod detect;
 mod frame;
 mod interaction;
 mod loupe;
@@ -24,7 +25,7 @@ use crate::{
     capture::{self, Frozen},
     pin_window::{enumerate_displays, PinBoard},
 };
-use frame::Frame;
+use frame::{Frame, Outline};
 use ft_shot_core::{
     annotate::{AnnotatePrefs, AnnotateSession, LocalPoint},
     notice::Notice,
@@ -102,6 +103,7 @@ pub(crate) struct Overlay<F = Frozen> {
     region: RefCell<Region>,
     purpose: Purpose,
     loupe: Option<loupe::Loupe>,
+    detect: detect::Detect,
     pick: RefCell<pick::Pick>,
     annotate: RefCell<AnnotateSession>,
     canvas: RefCell<canvas::Canvas>,
@@ -180,12 +182,20 @@ impl Overlay {
         trigger: u64,
         settings: &Settings,
         prefs: AnnotatePrefs,
+        pins: &[(HWND, DesktopRect)],
     ) -> Result<Option<Rc<Self>>, Notice> {
         if !capture::input_desktop() {
             return Ok(None);
         }
         let layout = snapshot()?;
-        let Some(frozen) = capture::freeze()? else {
+        let mut windows = None;
+        let read_windows = || {
+            if settings.detect_windows {
+                windows = capture::windows::snapshot(&layout, pins)?;
+            }
+            Ok(())
+        };
+        let Some(frozen) = capture::freeze_after(read_windows)? else {
             return Ok(None);
         };
         #[cfg(feature = "shot-test-actions")]
@@ -246,6 +256,9 @@ impl Overlay {
         let loupe = loupe::Loupe::new(settings, &layout)?;
         let mut overlay = Self::new(layout, purpose, frozen, primary, settings, prefs);
         overlay.loupe = loupe;
+        if let Some(windows) = windows {
+            overlay.detect_windows(&windows)?;
+        }
         overlay.pick.get_mut().commit = Some(pick::adapter(primary));
         #[cfg(not(feature = "shot-test-actions"))]
         {
@@ -266,8 +279,14 @@ impl Overlay {
         if overlay.layout_changed()? {
             return Err(changed(Marks::default()));
         }
-        // The first frame already has the loupe, before any mouse message.
-        overlay.point_at(cursor());
+        // The first frame already has both, before any mouse message.
+        let at = cursor();
+        overlay.detect.cursor.set(at);
+        overlay.update_candidate();
+        if let Some(n) = overlay.render_error.take() {
+            return Err(n);
+        }
+        overlay.point_at(at);
         overlay.update_loupe()?;
         ACTIVE.with_borrow_mut(|slot| *slot = Rc::downgrade(&overlay));
         unsafe {
@@ -309,6 +328,7 @@ impl<F: Background> Overlay<F> {
             region: RefCell::new(Region::new(layout, purpose)),
             purpose,
             loupe: None,
+            detect: detect::Detect::default(),
             pick: RefCell::default(),
             annotate: RefCell::new(AnnotateSession::new(prefs)),
             canvas: RefCell::default(),
@@ -404,6 +424,7 @@ impl<F: Background> Overlay<F> {
                 }
             }
         }
+        self.update_candidate();
         if let Some(n) = self.render_error.take() {
             crate::report(crate::FromHelper::Notice(n));
         }
@@ -495,9 +516,13 @@ impl<F: Background> Overlay<F> {
     }
 
     fn input(&self, input: Input) {
-        if self.bar_input(input) {
-            return;
+        self.detect.picked.set(false);
+        if !self.bar_input(input) {
+            self.canvas_input(input);
         }
+    }
+
+    fn canvas_input(&self, input: Input) {
         if self.close.get()
             || self.dialog_open()
             || (self.busy() && !matches!(input, Input::Cancel | Input::Escape | Input::CaptureLost))
@@ -507,11 +532,17 @@ impl<F: Background> Overlay<F> {
         if self.tool_input(input) {
             return;
         }
-        let (old, new, effect, dragging) = {
+        let (old, new, effect, dragging, picked) = {
             let mut region = self.region.borrow_mut();
             let old = region.rect();
+            let candidate = match input {
+                Input::Up(at) => region.candidate(at),
+                _ => None,
+            };
             let effect = region.input(input, self.annotate.borrow().marks());
-            (old, region.rect(), effect, region.dragging())
+            let new = region.rect();
+            let picked = candidate.is_some() && candidate == new;
+            (old, new, effect, region.dragging(), picked)
         };
         if old != new {
             self.bar_origin.take();
@@ -542,6 +573,9 @@ impl<F: Background> Overlay<F> {
         if old != new {
             self.redraw(old);
         }
+        // Last, because losing the mouse capture above is an input as well.
+        let toolbar = effect == Effect::Selected(Selection::Toolbar);
+        self.detect.picked.set(picked && toolbar);
     }
 
     fn release(&self) {
@@ -573,13 +607,16 @@ impl<F: Background> Overlay<F> {
         let old = if retry {
             Some(self.region.borrow().layout().bounds())
         } else {
-            old
+            // Never both. Only one of them is on screen at a time.
+            old.or(self.detect.shown.get())
         };
         self.repaint_bar(self.toolbar.get());
-        let new = self.region.borrow().rect();
+        let selection = self.region.borrow().rect();
+        let candidate = self.candidate();
+        let new = selection.or(candidate);
         let mut canvas = self.canvas.borrow_mut();
         let session = self.annotate.borrow();
-        let image = if let Some(rect) = new {
+        let image = if let Some(rect) = selection {
             match canvas.render(rect, &session, |r| self.frozen.copy_rect(r)) {
                 Ok(image) => image,
                 Err(n) => {
@@ -590,6 +627,11 @@ impl<F: Background> Overlay<F> {
         } else {
             None
         };
+        let outline = match selection {
+            None => Outline::Candidate,
+            _ if session.marks().locked => Outline::Locked,
+            _ => Outline::Selection,
+        };
         for (pane, (_, src)) in self.panes.iter().zip(self.frozen.screens()) {
             let update = pane.frame.borrow_mut().render(
                 src,
@@ -597,7 +639,7 @@ impl<F: Background> Overlay<F> {
                 old,
                 new,
                 image,
-                session.marks().locked,
+                outline,
             );
             match update {
                 Ok(Some(rect)) => unsafe {
@@ -628,6 +670,7 @@ impl<F: Background> Overlay<F> {
             return;
         }
         self.view_stale.set(false);
+        self.detect.shown.set(candidate);
     }
 
     fn select_bar_for(&self, rect: Option<DesktopRect>) {
@@ -802,12 +845,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         return crate::session_message(h, m, w, l);
     };
     let at = || point(pane.monitor.rect, l);
-    // Hovering only moves the loupe. The selection still needs a held button.
+    // Hovering only moves the loupe and the candidate. The selection still
+    // needs a held button.
     if matches!(
         m,
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
     ) {
         overlay.point_at(Some(at()));
+        overlay.detect.cursor.set(Some(at()));
+    }
+    // A press on the toolbar never gets to input().
+    if m == WM_LBUTTONDOWN {
+        overlay.detect.picked.set(false);
     }
     match m {
         WM_ERASEBKGND => return LRESULT(1),
@@ -854,6 +903,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_MOUSEACTIVATE if overlay.annotate.borrow().marks().text_editing => {
             return LRESULT(MA_NOACTIVATE as isize);
         }
+        WM_LBUTTONDBLCLK if overlay.double_click() => (),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if overlay.button(at()).is_some() => {
             if !overlay.button(at()).is_some_and(|b| overlay.enabled(b)) {
                 overlay.finish_edit.set(true);

@@ -3,6 +3,7 @@
 mod native;
 #[cfg(test)]
 mod tests;
+pub mod windows;
 
 use ft_shot_core::{
     notice::Notice,
@@ -46,7 +47,16 @@ fn dimensions(rect: DesktopRect) -> Result<(i32, i32, usize), Notice> {
 
 /// None means skip this trigger silently. Never queue a retry on unlock.
 pub fn freeze() -> Result<Option<Frozen>, Notice> {
-    acquire(input_desktop, native::flush, monitors, native::read)
+    freeze_after(|| Ok(()))
+}
+
+/// `before_read` sees the desktop as close to the pixels as possible, once
+/// everything hidden for this capture has left the screen.
+pub fn freeze_after(
+    before_read: impl FnOnce() -> Result<(), Notice>,
+) -> Result<Option<Frozen>, Notice> {
+    let flush = || native::flush().and_then(|()| before_read());
+    acquire(input_desktop, flush, monitors, native::read)
 }
 
 fn acquire<P: AsRef<[u8]>>(

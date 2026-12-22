@@ -47,6 +47,8 @@ pub(super) fn handle(overlay: &Overlay, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         27..=30 => coordinate(shown(overlay).map(|v| v.at.rect), w.0 - 27),
         31 => shown(overlay).map_or(0, |v| v.target.x as isize),
         32 => shown(overlay).map_or(0, |v| v.target.y as isize),
+        33 => overlay.detect.shown.get().is_some() as isize,
+        34..=37 => coordinate(overlay.detect.shown.get(), w.0 - 34),
         9 => differences(&overlay.frozen, r.layout()),
         10 => overlay.panes.len() as isize,
         12 => overlay.frozen_at as isize,

@@ -682,7 +682,7 @@ fn cached_preview_and_output_match_replay_and_locked_frame() {
             None,
             Some(rect),
             Some(&shot.bgra),
-            true,
+            Outline::Locked,
         )
         .unwrap();
     assert_eq!(pixel(&frame, 98, 160), 0x162850);
@@ -696,7 +696,14 @@ fn cached_preview_and_output_match_replay_and_locked_frame() {
         );
     }
     frame
-        .render(&src, region.layout(), Some(rect), Some(rect), None, false)
+        .render(
+            &src,
+            region.layout(),
+            Some(rect),
+            Some(rect),
+            None,
+            Outline::Selection,
+        )
         .unwrap();
     assert_eq!(pixel(&frame, 98, 160), 0xffffff);
 }
@@ -1622,5 +1629,390 @@ fn a_failed_copy_keeps_the_selection_and_the_toolbar_for_another_try() {
             assert!(o.toolbar.get().is_some());
         }
         assert_eq!(calls.get(), 3);
+    }
+}
+
+/// Window detection on, over one monitor of 640 × 480.
+fn detecting(purpose: Purpose, windows: &[DesktopRect]) -> Overlay<Solid> {
+    use ft_shot_core::region::{Kind, TopLevel};
+    let mut o = fixture(purpose);
+    let kind = Kind::Window { maximized: false };
+    let list: Vec<_> = windows
+        .iter()
+        .map(|&frame| TopLevel { frame, kind })
+        .collect();
+    o.detect_windows(&list).unwrap();
+    o
+}
+
+const WINDOW: DesktopRect = DesktopRect {
+    left: 200,
+    top: 100,
+    right: 400,
+    bottom: 300,
+};
+
+/// The same steps as the window procedure and the outer loop.
+fn mouse(o: &Overlay<Solid>, message: Option<fn(Point) -> Input>, x: i32, y: i32) {
+    let at = Point { x, y };
+    o.point_at(Some(at));
+    o.detect.cursor.set(Some(at));
+    if let Some(message) = message {
+        o.input(message(at));
+    }
+    o.update_candidate();
+}
+
+#[test]
+fn the_candidate_follows_the_cursor_until_a_selection_exists() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolbar = Purpose::Capture(Selection::Toolbar);
+    let screen = monitor(0, 0, 96).rect;
+    let o = detecting(toolbar, &[WINDOW]);
+    o.update_candidate();
+    assert_eq!(o.detect.shown.get(), None, "no cursor position yet");
+    type Message = Option<fn(Point) -> Input>;
+    let steps: [(&str, Message, i32, i32, Option<DesktopRect>); 13] = [
+        ("window", None, 210, 110, Some(WINDOW)),
+        ("desktop", None, 199, 110, Some(screen)),
+        ("press", Some(Input::Down), 210, 110, Some(WINDOW)),
+        ("still a click", Some(Input::Move), 213, 107, Some(WINDOW)),
+        ("a drag", Some(Input::Move), 214, 110, None),
+        ("back again", Some(Input::Move), 210, 110, None),
+        ("nothing drawn", Some(Input::Up), 210, 110, Some(WINDOW)),
+        ("press again", Some(Input::Down), 210, 110, Some(WINDOW)),
+        ("picked", Some(Input::Up), 211, 111, None),
+        ("selected", None, 20, 20, None),
+        ("press outside", Some(Input::Down), 20, 20, Some(screen)),
+        ("lost", Some(|_| Input::CaptureLost), 20, 20, Some(screen)),
+        ("window again", None, 300, 200, Some(WINDOW)),
+    ];
+    for (name, message, x, y, expected) in steps {
+        mouse(&o, message, x, y);
+        assert_eq!(o.detect.shown.get(), expected, "{name}");
+        let picked = (name == "picked" || name == "selected").then_some(WINDOW);
+        assert_eq!(o.region.borrow().rect(), picked, "{name}");
+        assert_eq!(o.toolbar.get().is_some(), picked.is_some(), "{name}");
+    }
+
+    let off = fixture(toolbar);
+    mouse(&off, None, 210, 110);
+    mouse(&off, Some(Input::Down), 210, 110);
+    mouse(&off, Some(Input::Up), 210, 110);
+    assert_eq!(off.detect.shown.get(), None);
+    assert_eq!(off.region.borrow().rect(), None);
+}
+
+#[test]
+fn marks_keep_candidates_away_and_the_output_has_none_of_it() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = detecting(Purpose::Capture(Selection::Toolbar), &[WINDOW]);
+    mouse(&o, None, 210, 110);
+    assert_eq!(o.detect.shown.get(), Some(WINDOW));
+    mouse(&o, Some(Input::Down), 210, 110);
+    mouse(&o, Some(Input::Up), 210, 110);
+    let shot = o.flatten(WINDOW).unwrap();
+    assert_eq!(shot.rect, WINDOW);
+    let source = [44, 80, 160, 255];
+    assert!(shot.bgra.as_chunks::<4>().0.iter().all(|p| *p == source));
+
+    click(&o, Button::Tool(Tool::Number));
+    mouse(&o, Some(Input::Down), 250, 150);
+    mouse(&o, Some(Input::Up), 250, 150);
+    click(&o, Button::Tool(Tool::Number));
+    for (message, x, y) in [
+        (Input::Down as fn(Point) -> Input, 20, 20),
+        (Input::Up, 20, 20),
+        (Input::Down, 400, 300),
+        (Input::Move, 420, 320),
+        (Input::Up, 420, 320),
+    ] {
+        mouse(&o, Some(message), x, y);
+        assert_eq!(o.detect.shown.get(), None);
+        assert_eq!(o.region.borrow().rect(), Some(WINDOW));
+    }
+    // Undone, a corner moves and snaps again. The screen ends at 480.
+    click(&o, Button::Undo);
+    mouse(&o, Some(Input::Down), 400, 300);
+    mouse(&o, Some(Input::Up), 420, 476);
+    let snapped = DesktopRect {
+        right: 420,
+        bottom: 480,
+        ..WINDOW
+    };
+    assert_eq!(o.region.borrow().rect(), Some(snapped));
+}
+
+#[test]
+fn a_direct_action_runs_once_for_one_click_and_ignores_a_second() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for action in [Selection::Copy, Selection::Save, Selection::Pin] {
+        let o = detecting(Purpose::Capture(action), &[WINDOW]);
+        mouse(&o, Some(Input::Down), 210, 110);
+        assert_eq!(o.pending.get(), None);
+        mouse(&o, Some(Input::Up), 210, 110);
+        assert_eq!(o.pending.get(), Some(Button::Output(action)));
+        assert_eq!(o.region.borrow().rect(), Some(WINDOW));
+        assert!(!o.double_click());
+        mouse(&o, Some(Input::DoubleClick), 210, 110);
+        assert_eq!(o.pending.get(), Some(Button::Output(action)));
+    }
+}
+
+#[test]
+fn a_double_click_on_a_candidate_copies_even_under_the_new_toolbar() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let toolbar = Purpose::Capture(Selection::Toolbar);
+    let copy = Some(Button::Output(Selection::Copy));
+    let pick = |x, y| {
+        let o = detecting(toolbar, &[WINDOW]);
+        mouse(&o, None, x, y);
+        assert!(o.button(Point { x, y }).is_none());
+        mouse(&o, Some(Input::Down), x, y);
+        mouse(&o, Some(Input::Up), x, y);
+        assert_eq!(o.pending.get(), None);
+        o
+    };
+    // On the desktop the toolbar lands inside the full-screen selection.
+    let bar = pick(20, 20).toolbar.get().unwrap();
+    let grip = bar.grip().unwrap();
+    let button = Point {
+        x: bar.rect.right - 3,
+        y: bar.rect.top + 3,
+    };
+    for at in [
+        button,
+        Point {
+            x: grip.left + 1,
+            y: grip.top + 1,
+        },
+        Point { x: 200, y: 100 },
+    ] {
+        let o = pick(at.x, at.y);
+        assert!(o.toolbar.get().is_some());
+        assert!(o.double_click());
+        assert_eq!(o.pending.get(), copy);
+        assert!(o.bar_drag.get().is_none() && o.pressed.get().is_none());
+        // Only the click right after the pick.
+        assert!(!o.double_click());
+    }
+    // Anything in between ends it, and so does a selection by dragging.
+    let o = pick(button.x, button.y);
+    o.input(Input::Arrow {
+        direction: Direction::Left,
+        shift: false,
+    });
+    assert!(!o.double_click());
+    assert_eq!(o.pending.get(), None);
+    let o = detecting(toolbar, &[WINDOW]);
+    mouse(&o, Some(Input::Down), 20, 20);
+    mouse(&o, Some(Input::Move), 90, 90);
+    mouse(&o, Some(Input::Up), 90, 90);
+    assert!(o.toolbar.get().is_some());
+    assert!(!o.double_click());
+}
+
+#[test]
+fn the_candidate_border_is_thicker_and_leaves_nothing_behind() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let pixels = [44, 80, 160, 255].repeat(640 * 480);
+    let (bright, dark, edge) = (0x2c50a0, 0x162850, 0xf0c828);
+    for (dpi, thick) in [(96, 3), (144, 5), (192, 6)] {
+        let m = monitor(0, 0, dpi);
+        let layout = Layout::new(vec![m]).unwrap();
+        let mut frame = Frame::new(m, &pixels).unwrap();
+        let draw = |frame: &mut Frame, old, new, outline| {
+            frame
+                .render(&pixels, &layout, old, new, None, outline)
+                .unwrap();
+        };
+        draw(&mut frame, None, Some(WINDOW), Outline::Candidate);
+        for y in [150, 299] {
+            assert_eq!(pixel(&frame, 199, y), dark);
+            assert_eq!(pixel(&frame, 200, y), edge);
+            assert_eq!(pixel(&frame, 200 + thick - 1, y), edge);
+        }
+        let expect = |frame: &Frame, points: &[(i32, i32, u32)]| {
+            for &(x, y, color) in points {
+                assert_eq!(pixel(frame, x, y), color, "{dpi} dpi at {x}, {y}");
+            }
+        };
+        expect(
+            &frame,
+            &[
+                (200 + thick, 150, bright),
+                (399, 150, edge),
+                (400 - thick, 150, edge),
+                (400 - thick - 1, 150, bright),
+                (400, 150, dark),
+                (250, 300 - thick, edge),
+                (250, 300 - thick - 1, bright),
+                // No handles, neither at a corner nor along an edge.
+                (198, 98, dark),
+                (401, 200, dark),
+                (300, 301, dark),
+            ],
+        );
+        // Picked: the thick border turns into the usual one with handles.
+        draw(&mut frame, Some(WINDOW), Some(WINDOW), Outline::Selection);
+        expect(
+            &frame,
+            &[
+                (200, 150, edge),
+                (201, 150, bright),
+                (398, 150, bright),
+                (401, 200, 0xffffff),
+            ],
+        );
+        draw(&mut frame, Some(WINDOW), Some(m.rect), Outline::Candidate);
+        expect(
+            &frame,
+            &[
+                (200, 150, bright),
+                (401, 200, bright),
+                (0, 200, edge),
+                (639, 200, edge),
+            ],
+        );
+        draw(&mut frame, Some(m.rect), None, Outline::Candidate);
+        for y in (0..480).step_by(7) {
+            for x in (0..640).step_by(7) {
+                assert_eq!(pixel(&frame, x, y), dark);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_candidate_border_has_no_gap_at_a_seam_between_scales() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let pixels = [44, 80, 160, 255].repeat(640 * 480);
+    let (bright, dark, edge) = (0x2c50a0, 0x162850, 0xf0c828);
+    let screens = [monitor(-640, 0, 96), monitor(0, 0, 192)];
+    let layout = Layout::new(screens.to_vec()).unwrap();
+    // One side of the window lies just before or after the seam at zero.
+    for (left, right, border) in [
+        (-5, 300, -5..-2),
+        (-3, 300, -3..0),
+        (-2, 300, -2..1),
+        (0, 300, 0..6),
+        (-300, 2, -4..2),
+        (-300, 0, -3..0),
+    ] {
+        let window = DesktopRect {
+            left,
+            right,
+            ..WINDOW
+        };
+        let frames = screens.map(|m| {
+            let mut frame = Frame::new(m, &pixels).unwrap();
+            frame
+                .render(
+                    &pixels,
+                    &layout,
+                    None,
+                    Some(window),
+                    None,
+                    Outline::Candidate,
+                )
+                .unwrap();
+            frame
+        });
+        let at = |x: i32, y| match x {
+            ..0 => pixel(&frames[0], x + 640, y),
+            _ => pixel(&frames[1], x, y),
+        };
+        for x in -20..20 {
+            let expected = if border.contains(&x) {
+                edge
+            } else if (left..right).contains(&x) {
+                bright
+            } else {
+                dark
+            };
+            assert_eq!(at(x, 200), expected, "{left}..{right} at {x}");
+        }
+        // Along the top, each monitor uses its own scale.
+        for (x, thick) in [(left.max(-20), 3), (right.min(20) - 1, 6)] {
+            if (x < 0) == (thick == 3) && !border.contains(&x) {
+                assert_eq!(at(x, 100 + thick - 1), edge);
+                assert_eq!(at(x, 100 + thick), bright);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual release timing, no machine-dependent threshold"]
+fn measure_candidate_update() {
+    use ft_shot_core::region::{Kind, TopLevel};
+    use std::time::Instant;
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for dpi in [96, 192] {
+        let mut m = monitor(0, 0, dpi);
+        m.rect.right = 3840;
+        m.rect.bottom = 2160;
+        let layout = Layout::new(vec![m]).unwrap();
+        // 1,000 windows, with the one that is hit at the very back.
+        let kind = Kind::Window { maximized: false };
+        let mut list = vec![
+            TopLevel {
+                frame: DesktopRect {
+                    right: 9,
+                    bottom: 9,
+                    ..m.rect
+                },
+                kind
+            };
+            999
+        ];
+        let back = DesktopRect {
+            left: 20,
+            top: 20,
+            ..m.rect
+        };
+        list.push(TopLevel { frame: back, kind });
+        let purpose = Purpose::Capture(Selection::Toolbar);
+        let region = Region::with_windows(layout.clone(), purpose, &list).unwrap();
+        let src = [200, 200, 200, 255].repeat(3840 * 2160);
+        let mut frame = Frame::new(m, &src).unwrap();
+        let paint = Paint::new(m.rect);
+        let mut times = Vec::new();
+        let mut old = None;
+        // The worst case: nearly the whole screen, then the whole screen.
+        for i in 0..200 {
+            let at = 10 + 90 * (i % 2);
+            let start = Instant::now();
+            let new = region.candidate(Point { x: at, y: at });
+            assert!(new.is_some() && new != old);
+            let dirty = frame
+                .render(&src, &layout, old, new, None, Outline::Candidate)
+                .unwrap()
+                .unwrap();
+            assert!(frame.present(paint.dc, dirty));
+            assert!(unsafe { GdiFlush() }.as_bool());
+            times.push(start.elapsed());
+            old = new;
+        }
+        times.sort_unstable();
+        println!(
+            "{dpi} dpi, 3840x2160, n=200: median {:?}, max {:?}",
+            (times[99] + times[100]) / 2,
+            times[199]
+        );
     }
 }

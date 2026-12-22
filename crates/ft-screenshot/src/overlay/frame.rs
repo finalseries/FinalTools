@@ -101,69 +101,95 @@ fn compose(
     }
 }
 
+/// What the bright area is. All look the same except for the edges.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outline {
+    Selection,
+    /// Marks keep the selection in place, so it has no handles.
+    Locked,
+    /// Not a selection yet: a thicker border and no handles.
+    Candidate,
+}
+
 // Form the edges before clipping. A monitor seam is never a selection edge.
-fn decorations(r: Rect, dpi: u32, mut fill: impl FnMut(Rect, bool)) {
+// The monitor that shows a stretch of an edge sets its thickness, also where
+// it reaches into the next monitor. Every monitor draws the same rectangles.
+fn border(layout: &Layout, r: Rect, thick: impl Fn(u32) -> i32, mut fill: impl FnMut(Rect)) {
+    for m in layout.monitors() {
+        let thick = thick(m.dpi);
+        let (x, y) = (thick.min(r.width()), thick.min(r.height()));
+        let line = |edge: Rect| edge.intersection(m.rect);
+        let left = line(Rect {
+            right: r.left + 1,
+            ..r
+        });
+        let right = line(Rect {
+            left: r.right - 1,
+            ..r
+        });
+        let top = line(Rect {
+            bottom: r.top + 1,
+            ..r
+        });
+        let bottom = line(Rect {
+            top: r.bottom - 1,
+            ..r
+        });
+        let edges = [
+            left.map(|e| Rect {
+                right: r.left + x,
+                ..e
+            }),
+            right.map(|e| Rect {
+                left: r.right - x,
+                ..e
+            }),
+            top.map(|e| Rect {
+                bottom: r.top + y,
+                ..e
+            }),
+            bottom.map(|e| Rect {
+                top: r.bottom - y,
+                ..e
+            }),
+        ];
+        edges.into_iter().flatten().for_each(&mut fill);
+    }
+}
+
+fn handles(r: Rect, dpi: u32, mut fill: impl FnMut(Rect)) {
     let Rect {
         left,
         top,
         right,
         bottom,
     } = r;
-    for x in [left, right - 1] {
-        fill(
-            Rect {
-                left: x,
-                right: x + 1,
-                ..r
-            },
-            false,
-        );
-    }
-    for y in [top, bottom - 1] {
-        fill(
-            Rect {
-                top: y,
-                bottom: y + 1,
-                ..r
-            },
-            false,
-        );
-    }
     let s = px(dpi, 4);
     let mid_x = left.midpoint(right);
     let mid_y = top.midpoint(bottom);
     for x in [left - s, right] {
         for y in [top - s, bottom] {
-            fill(
-                Rect {
-                    left: x,
-                    top: y,
-                    right: x + s,
-                    bottom: y + s,
-                },
-                true,
-            );
-        }
-        fill(
-            Rect {
+            fill(Rect {
                 left: x,
-                top: mid_y - s,
+                top: y,
                 right: x + s,
-                bottom: mid_y + s,
-            },
-            true,
-        );
+                bottom: y + s,
+            });
+        }
+        fill(Rect {
+            left: x,
+            top: mid_y - s,
+            right: x + s,
+            bottom: mid_y + s,
+        });
     }
     for y in [top - s, bottom] {
-        fill(
-            Rect {
-                left: mid_x - s,
-                top: y,
-                right: mid_x + s,
-                bottom: y + s,
-            },
-            true,
-        );
+        fill(Rect {
+            left: mid_x - s,
+            top: y,
+            right: mid_x + s,
+            bottom: y + s,
+        });
     }
 }
 
@@ -293,7 +319,7 @@ impl Frame {
         old: Option<Rect>,
         new: Option<Rect>,
     ) -> Result<Option<RECT>, Notice> {
-        self.render(src, layout, old, new, None, false)
+        self.render(src, layout, old, new, None, Outline::Selection)
     }
 
     pub fn render(
@@ -303,7 +329,7 @@ impl Frame {
         old: Option<Rect>,
         new: Option<Rect>,
         image: Option<&[u8]>,
-        locked: bool,
+        outline: Outline,
     ) -> Result<Option<RECT>, Notice> {
         let screen = self.monitor.rect;
         let Some(area) = [old, new]
@@ -360,11 +386,14 @@ impl Frame {
                         .as_bool();
                 }
             }
-            decorations(r, self.monitor.dpi, |rect, handle| {
-                if !handle || !locked {
-                    ok &= fill(rect, if handle { 0xffffff } else { 0xf0c828 });
-                }
-            });
+            let thick = |dpi| match outline {
+                Outline::Candidate => px(dpi, 3),
+                _ => 1,
+            };
+            border(layout, r, thick, |rect| ok &= fill(rect, 0xf0c828));
+            if outline == Outline::Selection {
+                handles(r, self.monitor.dpi, |rect| ok &= fill(rect, 0xffffff));
+            }
             if !ok {
                 return Err(Notice::CaptureFailed);
             }
