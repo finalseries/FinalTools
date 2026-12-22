@@ -11,17 +11,18 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
     FontWeight, Focusable, Hsla, ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
+use crate::glass::{self, Backdrop, Glassy};
 use crate::picture::Picture;
-use crate::text_field::{FieldColours, TextField, TextFieldEvent};
+use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
 /// The rail's width and the height of one of its icons, in logical units.
-pub const RAIL: f32 = 64.0;
+pub const RAIL: f32 = 76.0;
 pub const RAIL_ITEM: f32 = 60.0;
 /// The column of a function's pages: its width and a row's height.
 pub const TABS: f32 = 148.0;
@@ -41,6 +42,10 @@ const CONTROL: f32 = 30.0;
 const ROW: f32 = 30.0;
 const ROW_TWO: f32 = 46.0;
 const FIELD_WIDTH: f32 = 240.0;
+/// The rail's own piece of glass stands off the window's edges by this much, inside the rail's width.
+const RAIL_INSET: f32 = 6.0;
+/// The corners of a field: a card's would be a capsule's at its height.
+const FIELD_RADIUS: f32 = 9.0;
 
 /// What names a control of a page to the host.
 pub type Id = u32;
@@ -270,7 +275,7 @@ impl Render for Ghost {
             .px(px(10.0))
             .flex()
             .items_center()
-            .rounded(px(4.0))
+            .rounded(px(glass::ROW_RADIUS))
             .border_1()
             .border_color(self.look.accent)
             .bg(t.background)
@@ -297,6 +302,7 @@ pub struct Centre {
     avatar: Option<(u32, Picture)>,
     /// A row of a sortable list being dragged.
     drag: Option<Dragging>,
+    backdrop: Backdrop,
     /// The window's activation watched: a drag ends when it goes.
     _activation: Subscription,
 }
@@ -384,18 +390,12 @@ struct Look {
     accent: Hsla,
     on_accent: Hsla,
     hover: Hsla,
-    panel: Hsla,
+    raised_hover: Hsla,
 }
 
 impl Look {
     fn of(t: Theme) -> Look {
-        Look {
-            t,
-            accent: t.selected_background.into(),
-            on_accent: t.selected_text.into(),
-            hover: Hsla::from(t.text).opacity(0.08),
-            panel: Hsla::from(t.text).opacity(0.04),
-        }
+        Look { t, accent: t.selected_background.into(), on_accent: t.selected_text.into(), hover: t.hover, raised_hover: t.raised_hover }
     }
 }
 
@@ -407,6 +407,16 @@ fn shared(text: &str) -> SharedString {
 fn pressable(id: (&'static str, usize), look: &Look, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
     let accent = look.accent;
     div().id(id).tab_index(0).cursor_pointer().focus_visible(move |s| s.border_color(accent)).on_click(move |_, _, cx| act(cx))
+}
+
+/// [`pressable`] for one of several of which one is selected. The selected one is filled with the accent, on which a
+/// border of the accent shows nothing: the keyboard on it shows as a line in its text's colour, inside a ring of the
+/// accent around it.
+fn option(id: (&'static str, usize), look: &Look, selected: bool, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+    let (accent, on_accent) = (look.accent, look.on_accent);
+    pressable(id, look, act).when(selected, |d| {
+        d.focus_visible(move |s| s.border_color(on_accent).shadow(vec![BoxShadow::new(px(0.0), px(0.0), accent).spread_radius(px(2.0))]))
+    })
 }
 
 /// The keyboard's place for a button: a Tab stop, as every pressable is.
@@ -432,6 +442,7 @@ impl Centre {
             scroll: ScrollHandle::new(),
             avatar: None,
             drag: None,
+            backdrop: Backdrop::default(),
             _activation: activation,
         }
     }
@@ -542,47 +553,61 @@ impl Centre {
         let host = self.host.clone();
         let icons = scene.rail.iter().enumerate().map(|(i, r)| {
             let host = self.host.clone();
-            pressable(("ft-rail", i), look, move |_| host.event(Event::Rail(i)))
-                .w_full()
-                .h(px(RAIL_ITEM))
+            option(("ft-rail", i), look, r.selected, move |_| host.event(Event::Rail(i)))
+                .mx(px(3.0))
+                .my(px(2.0))
+                .h(px(RAIL_ITEM - 4.0))
                 .flex_none()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .gap(px(2.0))
+                .rounded(px(glass::CARD_RADIUS))
                 .border_1()
                 .border_color(gpui::transparent_black())
-                .when(r.selected, |d| d.bg(look.accent).text_color(look.on_accent))
-                .when(!r.selected, |d| d.text_color(t.secondary).hover(|s| s.bg(look.hover)))
+                .when(r.selected, |d| d.accented(&t).text_color(look.on_accent))
+                .when(!r.selected, |d| d.text_color(t.secondary).hover(|s| glass::lit(s, &t, look.hover)))
                 .child(div().font_family(GLYPH_FONT).text_size(px(20.0)).line_height(px(24.0)).child(SharedString::from(r.glyph.to_string())))
                 .child(div().text_size(px(11.0)).line_height(px(14.0)).whitespace_nowrap().child(shared(&r.label)))
         });
         div()
+            .relative()
             .w(px(RAIL))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
-            .bg(look.panel)
-            .border_r_1()
-            .border_color(t.border)
+            .p(px(RAIL_INSET))
+            .pr_0()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(RAIL_INSET))
+                    .bottom(px(RAIL_INSET))
+                    .left(px(RAIL_INSET))
+                    .right_0()
+                    .rounded(px(glass::CARD_RADIUS + 3.0))
+                    .raised(&t),
+            )
             .children(icons)
             .child(div().flex_1())
             .child(
                 pressable(("ft-avatar", 0), look, move |_| host.event(Event::Avatar))
-                    .w_full()
-                    .h(px(RAIL_ITEM))
+                    .mx(px(3.0))
+                    .my(px(2.0))
+                    .h(px(RAIL_ITEM - 4.0))
+                    .rounded(px(glass::CARD_RADIUS))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .hover(|s| s.bg(look.hover))
+                    .hover(|s| glass::lit(s, &t, look.hover))
                     .child(match avatar {
                         Some(p) => img(ImageSource::Render(p.0.clone())).size(px(AVATAR)).rounded_full().into_any_element(),
-                        None => div().size(px(AVATAR)).rounded_full().bg(t.placeholder).into_any_element(),
+                        None => div().size(px(AVATAR)).rounded_full().bg(t.blank).into_any_element(),
                     }),
             )
     }
@@ -594,21 +619,21 @@ impl Centre {
         let t = look.t;
         let rows = scene.tabs.iter().enumerate().map(|(i, tab)| {
             let host = self.host.clone();
-            pressable(("ft-tab", i), look, move |_| host.event(Event::Tab(i)))
+            option(("ft-tab", i), look, tab.selected, move |_| host.event(Event::Tab(i)))
                 .h(px(TAB_ITEM))
                 .flex_none()
                 .flex()
                 .items_center()
                 .px(px(12.0))
-                .rounded(px(4.0))
+                .rounded(px(glass::ROW_RADIUS))
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .whitespace_nowrap()
-                .when(tab.selected, |d| d.bg(look.accent).text_color(look.on_accent))
-                .when(!tab.selected, |d| d.text_color(t.text).hover(|s| s.bg(look.hover)))
+                .when(tab.selected, |d| d.accented(&t).text_color(look.on_accent))
+                .when(!tab.selected, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.hover)))
                 .child(shared(&tab.label))
         });
-        Some(div().w(px(TABS)).h_full().flex_none().flex().flex_col().gap(px(2.0)).p(px(8.0)).border_r_1().border_color(t.border).children(rows))
+        Some(div().w(px(TABS)).h_full().flex_none().flex().flex_col().gap(px(2.0)).p(px(8.0)).children(rows))
     }
 
     fn label(text: &str, look: &Look) -> Option<Div> {
@@ -634,19 +659,22 @@ impl Centre {
             Item::Gap => div().h(px(10.0)).flex_none().into_any_element(),
             Item::Switch { id, label, on } => {
                 let (id, on) = (*id, *on);
-                let knob = div().size(px(14.0)).rounded_full().bg(if on { look.on_accent } else { Hsla::from(t.background) });
+                // On, the pair of a selected row, which reads in every accent. Off, an empty track: under high contrast
+                // an outline alone, in the system's colours.
+                let bead = if on { look.on_accent } else if t.high_contrast { t.text.into() } else { gpui::white() };
+                let knob = div().w(px(20.0)).h(px(16.0)).rounded_full().bg(bead).shadow(vec![BoxShadow::new(px(0.0), px(1.0), t.shadow).blur_radius(px(2.0))]);
                 let track = div()
-                    .w(px(36.0))
-                    .h(px(20.0))
+                    .w(px(40.0))
+                    .h(px(22.0))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .px(px(3.0))
+                    .px(px(2.0))
                     .rounded_full()
                     .border_1()
-                    .border_color(if on { look.accent } else { Hsla::from(t.secondary) })
-                    .bg(if on { look.accent } else { Hsla::from(t.secondary) })
-                    .when(on, |d| d.justify_end())
+                    .border_color(t.edge)
+                    .when(!on && !t.high_contrast, |d| d.bg(t.blank))
+                    .when(on, |d| d.accented(&t).justify_end())
                     .child(knob);
                 pressable(("ft-switch", id as usize), look, move |_| host.event(Event::Click(id)))
                     .min_h(px(CONTROL))
@@ -654,9 +682,13 @@ impl Centre {
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .rounded(px(4.0))
+                    // Room for the keyboard's border around the track, which stays in line with the page's edge.
+                    .px(px(6.0))
+                    .ml(px(-7.0))
+                    .rounded(px(glass::ROW_RADIUS))
                     .border_1()
                     .border_color(gpui::transparent_black())
+                    .hover(|s| glass::lit(s, &t, look.hover))
                     .child(track)
                     .child(div().text_color(t.text).child(shared(label)))
                     .into_any_element()
@@ -666,7 +698,7 @@ impl Centre {
                 let pills = options.iter().enumerate().map(|(i, o)| {
                     let host = host.clone();
                     let chosen = *selected == Some(i);
-                    pressable(("ft-choice", (id as usize) << 8 | i), look, move |_| host.event(Event::Choose(id, i)))
+                    option(("ft-choice", (id as usize) << 8 | i), look, chosen, move |_| host.event(Event::Choose(id, i)))
                         .h(px(CONTROL))
                         .flex_none()
                         .flex()
@@ -674,13 +706,23 @@ impl Centre {
                         .items_center()
                         .gap(px(6.0))
                         .px(px(12.0))
-                        .rounded(px(4.0))
-                        .border_1()
+                        .rounded_full()
                         .whitespace_nowrap()
-                        .when(chosen, |d| d.bg(look.accent).border_color(look.accent).text_color(look.on_accent))
-                        .when(!chosen, |d| d.border_color(t.border).text_color(t.text).hover(|s| s.bg(look.hover)))
+                        .when(chosen, |d| d.accented(&t).text_color(look.on_accent))
+                        .when(!chosen, |d| d.raised(&t).text_color(t.text).hover(|s| glass::lit(s, &t, look.raised_hover)))
                         .children(o.swatch.map(|(r, g, b)| {
-                            div().size(px(12.0)).flex_none().rounded_full().border_1().border_color(t.border).bg(gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)))
+                            // The chosen one lies on a pill of its own colour: a ring with a dot in it.
+                            div()
+                                .size(px(12.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if chosen { look.on_accent } else { t.edge })
+                                .bg(gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)))
+                                .when(chosen, |d| d.child(div().size(px(6.0)).rounded_full().bg(look.on_accent)))
                         }))
                         .child(shared(&o.label))
                 });
@@ -696,8 +738,6 @@ impl Centre {
                 let id = *id;
                 let slot = self.fields.get(&id)?;
                 let field = slot.field.clone();
-                let colours =
-                    FieldColours { text: t.text.into(), placeholder: t.secondary.into(), selection: look.accent.opacity(0.45), caret: t.text.into() };
                 let focused = field.focus_handle(cx).is_focused(window);
                 let keys = field.clone();
                 let boxed = div()
@@ -705,10 +745,9 @@ impl Centre {
                     .flex()
                     .items_center()
                     .px(px(8.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(if focused { look.accent } else { Hsla::from(t.border) })
-                    .bg(t.background)
+                    .rounded(px(FIELD_RADIUS))
+                    .raised(&t)
+                    .when(focused, |d| d.border_color(look.accent))
                     .text_size(px(FONT))
                     .line_height(px(20.0))
                     .when(*wide, |d| d.w_full())
@@ -725,7 +764,7 @@ impl Centre {
                         }
                         cx.stop_propagation();
                     })
-                    .child(TextField::element(&field, colours, cx));
+                    .child(TextField::element(&field, t.field(), cx));
                 div()
                     .flex()
                     .flex_col()
@@ -756,13 +795,12 @@ impl Centre {
                             .flex()
                             .items_center()
                             .px(px(8.0))
-                            .rounded(px(4.0))
-                            .border_1()
+                            .rounded(px(FIELD_RADIUS))
+                            .raised(&t)
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .bg(t.background)
                             .when(*recording, |d| d.border_color(look.accent).text_color(t.secondary))
-                            .when(!*recording, |d| d.border_color(t.border).text_color(t.text).hover(|s| s.bg(look.hover)))
+                            .when(!*recording, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.raised_hover)))
                             .child(shared(text)),
                     )
                     .into_any_element()
@@ -773,7 +811,7 @@ impl Centre {
                     let host = host.clone();
                     let id = b.id;
                     let base = |d: Stateful<Div>| {
-                        d.h(px(CONTROL)).flex_none().flex().items_center().justify_center().px(px(14.0)).rounded(px(4.0)).border_1().whitespace_nowrap()
+                        d.h(px(CONTROL)).flex_none().flex().items_center().justify_center().px(px(14.0)).rounded_full().border_1().border_color(t.edge).whitespace_nowrap()
                     };
                     made.push(if b.enabled {
                         // Its own focus handle, a Tab stop as every pressable is: the host can name the button.
@@ -783,12 +821,13 @@ impl Centre {
                         let named = self.focus_given.is_some_and(|(given, _)| given == id) && focus.is_focused(window);
                         base(pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id))))
                             .track_focus(&focus)
-                            .border_color(if named { look.accent } else { t.border.into() })
+                            .raised(&t)
+                            .when(named, |d| d.border_color(look.accent))
                             .text_color(t.text)
-                            .hover(|s| s.bg(look.hover))
+                            .hover(|s| glass::lit(s, &t, look.raised_hover))
                             .child(shared(&b.label))
                     } else {
-                        base(div().id(("ft-button", id as usize))).border_color(t.border).text_color(t.disabled).child(shared(&b.label))
+                        base(div().id(("ft-button", id as usize))).border_color(t.line).text_color(t.disabled).child(shared(&b.label))
                     });
                 }
                 div().flex().flex_row().flex_wrap().gap(px(8.0)).children(made).into_any_element()
@@ -797,7 +836,7 @@ impl Centre {
                 let (id, selected, two_lines, sortable) = (*id, *selected, *two_lines, *sortable);
                 let row_height = if two_lines { ROW_TWO } else { ROW };
                 let height = row_height * f32::from((*visible).max(1)) + 2.0;
-                let frame = |d: Stateful<Div>| d.w_full().h(px(height)).flex_none().rounded(px(4.0)).border_1().border_color(t.border).bg(t.background).overflow_hidden();
+                let frame = |d: Stateful<Div>| d.w_full().h(px(height)).flex_none().rounded(px(glass::CARD_RADIUS)).raised(&t).overflow_hidden();
                 if rows.is_empty() {
                     return Some(
                         frame(div().id(("ft-list-empty", id as usize)))
@@ -860,11 +899,12 @@ impl Centre {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .px(px(10.0))
+                                    .px(px(14.0))
                                     .cursor_pointer()
-                                    .when(chosen, |d| d.bg(look.accent))
-                                    .when(!chosen && !taken, |d| d.hover(|s| s.bg(look.hover)))
-                                    .when(taken, |d| d.bg(look.hover))
+                                    .rounded(px(glass::ROW_RADIUS))
+                                    .when(chosen, |d| d.child(glass::row_mark(&look.t)))
+                                    .when(!chosen && !taken, |d| d.hover(|s| glass::lit(s, &look.t, look.hover)))
+                                    .when(taken, |d| glass::lit(d, &look.t, look.hover))
                                     .on_click(move |_, _, _| host.event(Event::Select(id, r)))
                                     .when(sortable, |d| {
                                         // The picture that follows the pointer is made the moment GPUI makes the
@@ -928,9 +968,8 @@ impl Centre {
                 .h(px(LINE * f32::from((*rows).max(1)) + 14.0))
                 .flex_none()
                 .p(px(6.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(t.border)
+                .rounded(px(FIELD_RADIUS))
+                .raised(&t)
                 .overflow_y_scroll()
                 .text_size(px(SMALL))
                 .line_height(px(18.0))
@@ -946,6 +985,7 @@ impl Render for Centre {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::of(Theme::of(cx));
         let t = look.t;
+        self.backdrop.follow(&t, window);
         let scene = self.host.scene();
         // A drag that ended with nothing dropped (let go outside the list, or GPUI ended it) is over; so is one whose
         // rows are no longer those it began on (the host refreshed the list: a drop would move another row).
@@ -1014,11 +1054,11 @@ impl Render for Centre {
         div()
             .id("ft-centre")
             .key_context("FtCentre")
+            .relative()
             .size_full()
             .flex()
             .flex_row()
             .overflow_hidden()
-            .bg(t.background)
             .font_family(UI_FONT)
             .text_size(px(FONT))
             .line_height(px(LINE))
@@ -1045,6 +1085,9 @@ impl Render for Centre {
                     cx.stop_propagation();
                 }
             }))
+            .child(glass::ground(&t))
+            // Where the title bar, which nothing shows through, meets the glass.
+            .child(glass::hairline(&t, 0.0).top_0())
             .child(rail)
             .children(tabs)
             .child(page)
@@ -1497,7 +1540,7 @@ mod tests {
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         }
         for dark in [false, true] {
-            let system = ft_prefs_core::palette::System { dark, high_contrast: None };
+            let system = ft_prefs_core::palette::System { dark, high_contrast: None, transparency: false };
             let prefs = ft_prefs_core::prefs::Prefs::default();
             let t = Theme::from(ft_prefs_core::palette::Palette::resolve(prefs.theme, prefs.accent, system));
             assert_eq!(t.dark, dark, "the theme follows the system");

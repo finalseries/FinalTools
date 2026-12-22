@@ -686,12 +686,27 @@ fn utf8_in(text: &str, offset16: usize) -> usize {
     text.len()
 }
 
+/// The line cut where the composition or the selection begins or ends, each piece with whether it lies in the one and in
+/// the other. An empty line is one empty piece.
+fn pieces(len: usize, marked: Option<&Range<usize>>, selected: Option<&Range<usize>>) -> Vec<(Range<usize>, bool, bool)> {
+    let mut cuts: Vec<usize> = [Some(0..len), marked.cloned(), selected.cloned()].into_iter().flatten().flat_map(|r| [r.start.min(len), r.end.min(len)]).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    if len == 0 {
+        return vec![(0..0, false, false)];
+    }
+    let within = |r: Option<&Range<usize>>, at: usize| r.is_some_and(|r| r.contains(&at));
+    cuts.windows(2).map(|c| (c[0]..c[1], within(marked, c[0]), within(selected, c[0]))).collect()
+}
+
 /// The field's colours, taken from whoever draws it.
 #[derive(Clone, Copy)]
 pub struct FieldColours {
     pub text: Hsla,
     pub placeholder: Hsla,
     pub selection: Hsla,
+    /// The text over `selection`.
+    pub selected_text: Hsla,
     pub caret: Hsla,
 }
 
@@ -742,21 +757,15 @@ impl Element for Line {
             if field.text.is_empty() { (field.placeholder.clone(), self.colours.placeholder) } else { (field.shown().into(), self.colours.text) };
         let run = TextRun { len: shown.len(), font: style.font(), color: colour, background_color: None, underline: None, strikethrough: None };
         let marked = field.marked.as_ref().filter(|_| !field.text.is_empty()).map(|m| field.shown_at(m.start)..field.shown_at(m.end));
-        let runs = match marked.as_ref() {
-            Some(marked) => [
-                TextRun { len: marked.start, ..run.clone() },
-                TextRun {
-                    len: marked.end - marked.start,
-                    underline: Some(UnderlineStyle { color: Some(colour), thickness: px(1.0), wavy: false }),
-                    ..run.clone()
-                },
-                TextRun { len: shown.len() - marked.end, ..run }
-            ]
+        let selected = (!field.text.is_empty() && !field.selection.is_empty()).then(|| field.shown_at(field.selection.start)..field.shown_at(field.selection.end));
+        let runs: Vec<TextRun> = pieces(shown.len(), marked.as_ref(), selected.as_ref())
             .into_iter()
-            .filter(|r| r.len > 0)
-            .collect(),
-            None => vec![run],
-        };
+            .map(|(piece, marked, selected)| {
+                let color = if selected { self.colours.selected_text } else { colour };
+                let underline = marked.then_some(UnderlineStyle { color: Some(color), thickness: px(1.0), wavy: false });
+                TextRun { len: piece.len(), color, underline, ..run.clone() }
+            })
+            .collect();
         let line = window.text_system().shape_line(shown, field.font_size, &runs, None);
         let caret_x = if field.text.is_empty() { px(0.0) } else { line.x_for_index(field.shown_at(field.caret())) };
         // Keep the caret inside the box: the text moves left as far as it has to, and back when there is room.
@@ -845,6 +854,16 @@ mod tests {
         (word_before(text, text.len()), word_after(text, 0), word_before(text, 0), word_after(text, text.len()))
     }
 
+    /// Every byte is drawn once, with the selection and the composition told apart where they overlap.
+    #[test]
+    fn a_line_is_cut_where_the_selection_and_the_composition_are() {
+        assert_eq!(pieces(6, None, None), [(0..6, false, false)]);
+        assert_eq!(pieces(6, None, Some(&(0..6))), [(0..6, false, true)]);
+        assert_eq!(pieces(6, None, Some(&(2..4))), [(0..2, false, false), (2..4, false, true), (4..6, false, false)]);
+        assert_eq!(pieces(6, Some(&(1..4)), Some(&(3..5))), [(0..1, false, false), (1..3, true, false), (3..4, true, true), (4..5, false, true), (5..6, false, false)]);
+        assert_eq!(pieces(0, None, None), [(0..0, false, false)]);
+    }
+
     #[test]
     fn words_end_at_blanks() {
         assert_eq!(ends("ab cd"), (3, 3, 0, 5));
@@ -874,7 +893,7 @@ mod tests {
 
     impl Render for Harness {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let colours = FieldColours { text: gpui::black(), placeholder: gpui::black(), selection: gpui::black(), caret: gpui::black() };
+            let colours = FieldColours { text: gpui::black(), placeholder: gpui::black(), selection: gpui::black(), selected_text: gpui::white(), caret: gpui::black() };
             div().size_full().text_size(px(16.0)).line_height(px(24.0)).child(TextField::element(&self.field, colours, cx))
         }
     }

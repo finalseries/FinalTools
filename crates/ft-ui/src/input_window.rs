@@ -18,9 +18,10 @@ use gpui::{
     PlatformInput, SharedString, StyledText, Subscription, Window, WindowBounds, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
 };
 
+use crate::glass::{self, Backdrop, Glassy};
 use crate::picture::Picture;
 use crate::plugin_panel::{Panel, PanelEvent, PanelScene, Stroke, Took};
-use crate::text_field::{FieldColours, TextField, TextFieldEvent};
+use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, Theme, GLYPH_FONT, UI_FONT};
 
 /// The input row's height and a result line's, in logical units: 01's placement, which the host sizes the window by.
@@ -48,6 +49,7 @@ const CHIP_PAD: f32 = 8.0;
 const CHIP_CLOSE: f32 = 24.0;
 const CLOSE_GLYPH: &str = "\u{E711}";
 const CLOSE_SIZE: f32 = 10.0;
+const CLOSE_MARK: f32 = 18.0;
 const NAME_FONT: f32 = 15.0;
 const SMALL_FONT: f32 = 12.0;
 const GLYPH_SIZE: f32 = 20.0;
@@ -173,6 +175,8 @@ struct Shared {
     composing: Cell<bool>,
     /// A text the host wants in the box.
     pending_text: RefCell<Option<String>>,
+    /// The system rounds the native window's corners.
+    rounded: Cell<bool>,
     pending_palette: Cell<Option<Palette>>,
 }
 
@@ -191,6 +195,7 @@ pub struct InputWindow {
     panel_tree: Option<Rc<ft_plugin_core::ui::Tree>>,
     /// The panel is not drawn and its state is still held: something covers it.
     panel_kept: bool,
+    backdrop: Backdrop,
     _field_changes: Subscription,
 }
 
@@ -229,6 +234,12 @@ impl InputHandle {
     /// The colours of every GPUI window from now on.
     pub fn set_palette(&self, palette: Palette) {
         self.shared.pending_palette.set(Some(palette));
+        self.refresh();
+    }
+
+    /// Whether the system rounds the native window's corners: the edge drawn inside it goes along.
+    pub fn set_rounded(&self, rounded: bool) {
+        self.shared.rounded.set(rounded);
         self.refresh();
     }
 
@@ -293,7 +304,7 @@ impl InputWindow {
                 this.host.event(InputEvent::TextChanged(text));
             }
         });
-        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, panel_kept: false, _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, panel_kept: false, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -451,7 +462,7 @@ fn texts(name: &Marked, flag: Option<&str>, second: Option<&Marked>, fg: Hsla, s
 }
 
 fn line(line: &Line, t: &Theme) -> AnyElement {
-    let base = || div().w_full().h(px(LINE_HEIGHT)).flex_none().overflow_hidden();
+    let base = || div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().overflow_hidden();
     let colours = |selected: bool| -> (Hsla, Hsla, Hsla) {
         if selected {
             (t.selected_text.into(), t.selected_text.into(), t.selected_text.into())
@@ -459,7 +470,7 @@ fn line(line: &Line, t: &Theme) -> AnyElement {
             (t.text.into(), t.mark.into(), t.secondary.into())
         }
     };
-    let picked = |selected: bool| base().flex().flex_row().items_center().pl(px(MARGIN)).pr(px(MARGIN)).when(selected, |d| d.bg(t.selected_background));
+    let picked = |selected: bool| base().flex().flex_row().items_center().pl(px(MARGIN)).pr(px(MARGIN)).when(selected, |d| d.child(glass::row_mark(t)));
     match line {
         Line::Header(text) => base()
             .flex()
@@ -486,7 +497,7 @@ fn line(line: &Line, t: &Theme) -> AnyElement {
             let (fg, mark, sec) = colours(*selected);
             let picture = match icon {
                 Some(p) => img(ImageSource::Render(p.0.clone())).size(px(ICON)).flex_none().into_any_element(),
-                None => div().size(px(ICON)).flex_none().bg(t.placeholder).into_any_element(),
+                None => div().size(px(ICON)).flex_none().rounded(px(8.0)).bg(t.blank).into_any_element(),
             };
             picked(*selected)
                 .child(picture)
@@ -519,6 +530,7 @@ fn line(line: &Line, t: &Theme) -> AnyElement {
 impl Render for InputWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
+        self.backdrop.follow(&t, window);
         let scale = window.scale_factor();
         let client = window.viewport_size();
         let to_px = move |v: Pixels| (f32::from(v) * scale).round() as i32;
@@ -600,13 +612,12 @@ impl Render for InputWindow {
         .absolute()
         .size_full();
 
-        let field_colours =
-            FieldColours { text: t.text.into(), placeholder: t.secondary.into(), selection: Hsla::from(t.selected_background).opacity(0.45), caret: t.text.into() };
         let logo_host = self.host.clone();
         let chip_host = self.host.clone();
         let close = scene.chip_close.then(|| {
             div()
                 .id("ft-chip-close")
+                .group("ft-chip-close")
                 .debug_selector(|| "ft-chip-close".into())
                 .flex_none()
                 .w(px(CHIP_CLOSE))
@@ -615,11 +626,20 @@ impl Render for InputWindow {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .font_family(GLYPH_FONT)
-                .text_size(px(CLOSE_SIZE))
-                .hover(|s| s.bg(t.selected_background).text_color(t.selected_text))
                 .on_click(move |_, _, _| chip_host.event(InputEvent::ChipClosed))
-                .child(CLOSE_GLYPH)
+                // The whole end of the capsule takes the click; what shows it is a circle inside that end.
+                .child(
+                    div()
+                        .size(px(CLOSE_MARK))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .font_family(GLYPH_FONT)
+                        .text_size(px(CLOSE_SIZE))
+                        .group_hover("ft-chip-close", |s| s.bg(t.selected_background).text_color(t.selected_text))
+                        .child(CLOSE_GLYPH),
+                )
         });
         let input_row = div()
             .relative()
@@ -631,8 +651,8 @@ impl Render for InputWindow {
             .items_center()
             .pl(px(MARGIN))
             .pr(px(MARGIN))
-            .border_b_1()
-            .border_color(t.border)
+            // Nothing under the row in a window that is the row alone.
+            .when(!lines.is_empty() || panel.is_some(), |d| d.child(glass::hairline(&t, MARGIN).bottom_0()))
             // The row outside the box, the chip and the logo moves the window (REQ-11).
             .child(div().absolute().top_0().left_0().size_full().window_control_area(WindowControlArea::Drag))
             .children(logo.map(|p| {
@@ -656,9 +676,8 @@ impl Render for InputWindow {
                     .when(close.is_none(), |c| c.pr(px(CHIP_PAD)))
                     .flex()
                     .items_center()
-                    .bg(t.placeholder)
-                    .border_1()
-                    .border_color(t.border)
+                    .rounded_full()
+                    .raised(&t)
                     .text_size(px(SMALL_FONT))
                     .text_color(t.text)
                     .whitespace_nowrap()
@@ -676,7 +695,7 @@ impl Render for InputWindow {
                     .occlude()
                     .text_size(px(FIELD_FONT))
                     .line_height(px(FIELD_HEIGHT - 4.0))
-                    .child(TextField::element(&self.field, field_colours, cx)),
+                    .child(TextField::element(&self.field, t.field(), cx)),
             );
 
         div()
@@ -687,10 +706,10 @@ impl Render for InputWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(t.background)
             .font_family(UI_FONT)
             .text_color(t.text)
             .capture_key_down(cx.listener(Self::on_key))
+            .child(glass::ground(&t))
             .child(mouse)
             .child(input_row)
             .children(panel)
@@ -708,7 +727,7 @@ impl Render for InputWindow {
             }))
             // The window's edge is drawn over the picture and takes no room: the input row and the lines are where
             // 01's placement puts them, whole.
-            .child(div().absolute().top_0().left_0().size_full().border_1().border_color(t.border))
+            .child(glass::rim(&t, glass::window_radius(self.shared.rounded.get())))
     }
 }
 

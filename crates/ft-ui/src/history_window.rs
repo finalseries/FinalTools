@@ -25,18 +25,23 @@ use image::{Frame, RgbaImage};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub use crate::input_window::Marked;
+use crate::glass::{self, Backdrop, Glassy};
 use crate::picture::Picture;
-use crate::text_field::{FieldColours, TextField, TextFieldEvent};
+use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, UI_FONT};
 
 /// The preview pane's margin, and the height of its line of source, time and size, in logical units. The host
 /// sizes a preview picture by them.
 pub const PREVIEW_MARGIN: f32 = 8.0;
-pub const PREVIEW_INFO: f32 = 24.0;
+pub const PREVIEW_INFO: f32 = 36.0;
+/// How far the preview's card starts under the input row's line, and how much further in than a picture its text is:
+/// clear of the card's round corners.
+const CARD_TOP: f32 = 6.0;
+const CARD_TEXT: f32 = 8.0;
 /// The space left and right of the search box, the list's texts and the status line.
 const MARGIN: f32 = 16.0;
 /// A row: where its type mark and its texts start, and the gap after a thumbnail.
-const KIND_LEFT: f32 = 10.0;
+const KIND_LEFT: f32 = 14.0;
 const ROW_TEXT_LEFT: f32 = 52.0;
 const THUMB_GAP: f32 = 8.0;
 /// The search box: its height and font, as the input window's.
@@ -165,6 +170,8 @@ struct Shared {
     composing: Cell<bool>,
     /// A text the host wants in the box.
     pending_text: RefCell<Option<String>>,
+    /// The system rounds the native window's corners.
+    rounded: Cell<bool>,
 }
 
 pub struct HistoryWindow {
@@ -173,6 +180,7 @@ pub struct HistoryWindow {
     field: Entity<TextField>,
     /// The preview's text now shown: its token and where it is scrolled to.
     lines: Option<(u64, ListState)>,
+    backdrop: Backdrop,
     _field_changes: Subscription,
 }
 
@@ -205,6 +213,12 @@ impl HistoryHandle {
     pub fn set_text(&self, text: &str) {
         *self.shared.text.borrow_mut() = text.to_string();
         *self.shared.pending_text.borrow_mut() = Some(text.to_string());
+        self.refresh();
+    }
+
+    /// Whether the system rounds the native window's corners: the edge drawn inside it goes along.
+    pub fn set_rounded(&self, rounded: bool) {
+        self.shared.rounded.set(rounded);
         self.refresh();
     }
 
@@ -270,7 +284,7 @@ impl HistoryWindow {
                 this.host.event(HistoryEvent::TextChanged(text));
             }
         });
-        HistoryWindow { host, shared, field, lines: None, _field_changes: changes }
+        HistoryWindow { host, shared, field, lines: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again. The keyboard stays in the search box
@@ -506,6 +520,7 @@ fn row(r: &Row, t: &Theme, window: &Window, text_width: f32) -> AnyElement {
     let detail = if r.pinned { format!("置顶  ·  {}", r.detail) } else { r.detail.clone() };
     let small = || div().text_size(px(SMALL_FONT)).line_height(px(17.0)).text_color(sec).whitespace_nowrap().overflow_hidden();
     div()
+        .relative()
         .w_full()
         .h(px(ROW_DIP as f32))
         .flex_none()
@@ -514,8 +529,8 @@ fn row(r: &Row, t: &Theme, window: &Window, text_width: f32) -> AnyElement {
         .items_center()
         .overflow_hidden()
         .pr(px(MARGIN))
-        .when(r.selected, |d| d.bg(t.selected_background))
-        .when(r.rule_above, |d| d.border_t_1().border_color(t.border))
+        .when(r.rule_above, |d| d.child(glass::hairline(t, MARGIN).top_0()))
+        .when(r.selected, |d| d.child(glass::row_mark(t)))
         .child(div().w(px(ROW_TEXT_LEFT - KIND_LEFT)).ml(px(KIND_LEFT)).flex_none().child(small().child(SharedString::from(r.kind))))
         .children(r.thumb.as_ref().map(|(p, w, h)| {
             div()
@@ -565,6 +580,7 @@ impl HistoryWindow {
                         .into_any_element()
                 })
                 .size_full()
+                .px(px(CARD_TEXT))
                 .into_any_element()
             }
             PreviewBody::Picture(picture, w, h) => div()
@@ -577,6 +593,7 @@ impl HistoryWindow {
             PreviewBody::Waiting => div().into_any_element(),
             PreviewBody::Unavailable(text) => div()
                 .h(px(32.0))
+                .px(px(CARD_TEXT))
                 .flex()
                 .items_center()
                 .text_size(px(NAME_FONT))
@@ -585,6 +602,7 @@ impl HistoryWindow {
                 .into_any_element(),
         };
         div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -593,9 +611,14 @@ impl HistoryWindow {
             .overflow_hidden()
             .px(px(PREVIEW_MARGIN))
             .pb(px(PREVIEW_MARGIN))
+            // The card is behind the pane's content and takes no room: the pane keeps the size the host fits its
+            // picture to.
+            .child(div().absolute().top(px(CARD_TOP)).bottom_0().left_0().right(px(PREVIEW_MARGIN / 2.0)).rounded(px(glass::CARD_RADIUS)).raised(t))
             .child(
                 div()
                     .h(px(PREVIEW_INFO))
+                    .pt(px(CARD_TOP))
+                    .px(px(CARD_TEXT))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -613,6 +636,7 @@ impl HistoryWindow {
 impl Render for HistoryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
+        self.backdrop.follow(&t, window);
         let scale = window.scale_factor();
         let client = window.viewport_size();
         let to_px = move |v: Pixels| (f32::from(v) * scale).round() as i32;
@@ -665,8 +689,6 @@ impl Render for HistoryWindow {
         .absolute()
         .size_full();
 
-        let field_colours =
-            FieldColours { text: t.text.into(), placeholder: t.secondary.into(), selection: Hsla::from(t.selected_background).opacity(0.45), caret: t.text.into() };
         let input_row = div()
             .relative()
             .w_full()
@@ -676,8 +698,7 @@ impl Render for HistoryWindow {
             .flex_row()
             .items_center()
             .pl(px(MARGIN))
-            .border_b_1()
-            .border_color(t.border)
+            .child(glass::hairline(&t, MARGIN).bottom_0())
             // The row outside the search box and the chips moves the window (REQ-257).
             .child(div().absolute().top_0().left_0().size_full().window_control_area(WindowControlArea::Drag))
             .child(
@@ -691,19 +712,23 @@ impl Render for HistoryWindow {
                     .occlude()
                     .text_size(px(FIELD_FONT))
                     .line_height(px(FIELD_HEIGHT - 4.0))
-                    .child(TextField::element(&self.field, field_colours, cx)),
+                    .child(TextField::element(&self.field, t.field(), cx)),
             )
-            .children(scene.chips.iter().map(|(label, on)| {
+            .children(scene.chips.iter().enumerate().map(|(i, (label, on))| {
                 div().w(px(CHIP_DIP as f32)).h_full().flex_none().occlude().flex().items_center().justify_center().child(
                     div()
+                        .id(("ft-filter", i))
+                        .cursor_pointer()
                         .w(px(CHIP_DIP as f32 - 4.0))
                         .h(px(INPUT_ROW_DIP as f32 - 24.0))
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(SMALL_FONT))
+                        .rounded_full()
                         .text_color(if *on { t.selected_text } else { t.secondary })
-                        .when(*on, |d| d.bg(t.selected_background))
+                        .when(*on, |d| d.accented(&t))
+                        .when(!*on, |d| d.hover(|s| glass::lit(s, &t, t.hover)))
                         .child(SharedString::from(*label)),
                 )
             }));
@@ -714,8 +739,7 @@ impl Render for HistoryWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // The rule between the list and the pane is the list's: the pane keeps the width the host sized its picture by.
-            .map(|d| if scene.preview.is_some() { d.w(px(LIST_DIP as f32)).border_r_1().border_color(t.border) } else { d.w_full() })
+            .map(|d| if scene.preview.is_some() { d.w(px(LIST_DIP as f32)) } else { d.w_full() })
             .children(scene.rows.iter().map(|r| row(r, &t, window, f32::from(list_width) - ROW_TEXT_LEFT - MARGIN)))
             .children(scene.empty.as_ref().map(|text| {
                 div()
@@ -740,10 +764,10 @@ impl Render for HistoryWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(t.background)
             .font_family(UI_FONT)
             .text_color(t.text)
             .capture_key_down(cx.listener(Self::on_key))
+            .child(glass::ground(&t))
             .child(mouse)
             .child(input_row)
             .child(div().flex_1().min_h_0().w_full().flex().flex_row().overflow_hidden().child(rows).children(preview))
@@ -755,8 +779,6 @@ impl Render for HistoryWindow {
                     .flex()
                     .items_center()
                     .px(px(MARGIN))
-                    .border_t_1()
-                    .border_color(t.border)
                     .text_size(px(SMALL_FONT))
                     .text_color(t.secondary)
                     .whitespace_nowrap()
@@ -764,7 +786,7 @@ impl Render for HistoryWindow {
                     .child(SharedString::from(scene.status.clone())),
             )
             // The window's edge, drawn over its parts so that none of them loses a unit to it.
-            .child(div().absolute().top_0().left_0().size_full().border_1().border_color(t.border))
+            .child(glass::rim(&t, glass::window_radius(self.shared.rounded.get())))
     }
 }
 
