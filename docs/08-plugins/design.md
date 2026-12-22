@@ -76,12 +76,13 @@ sandbox's whole surface is this list and the engine's enforcement of it.
 
 | Host to plug-in (`ToPlugin`) | When | Payload |
 | --- | --- | --- |
-| `open { api }` | The person summoned the plug-in. The plug-in answers with its first tree | |
+| `open { api, record? }` | The person summoned the plug-in. The plug-in answers with its first tree. `record` says what is kept for it (below): `data { size }`, `empty`, `unreadable`, `failed` | The record (`data`) |
 | `input { text }` | What is typed after the keyword, whole, after each change | |
 | `event { event }` | A component was used (section 4) | |
 | `file { request, outcome }` | Answer to `read`: `data { size }` with the bytes, or `refused`, `missing`, `too_large { size }`, `failed` | The file |
 | `written { request, outcome }` | Answer to `write`: `written { file, name }` (the file's number, like a dropped file's, and its name as written), or `refused`, `declined`, `too_large`, `failed` | |
 | `http { request, outcome }` | Answer to `http`: `response { status, headers }` with the body, or `refused`, `unreachable`, `too_large` | The body |
+| `saved { request, outcome }` | Answer to `save`: `saved`, `too_large`, `failed` | |
 | `close` | The panel is closing; the plug-in is unloaded after it | |
 
 | Plug-in to host (`FromPlugin`) | What | Payload |
@@ -90,7 +91,8 @@ sandbox's whole surface is this list and the engine's enforcement of it.
 | `read { request, file }` | Read a file the person handed over | |
 | `write { request, name, beside? }` | Write the payload as a file of that name (rules below), next to the dropped file `beside` names, or in the person's Downloads folder | The file |
 | `reveal { file }` | 打开所在文件夹: open the folder of a file this plug-in wrote, by the number `written` gave, with the file selected. Only while handling an `event` (something the person did), at most one per host message; outside an event, a second one, a dropped file's number or any other stops the plug-in. No answer | |
-| `http { request, method, url, headers }` | `GET`, `POST` or `PUT` to an `https` address of a listed host (rules below) | The body (`GET`: none) |
+| `http { request, method, url, headers, wait?, after? }` | `GET`, `POST` or `PUT` to an `https` address of a listed host (rules below); `wait`, how many seconds the server has for its whole headers and again for each part of the body; `after`, how many the host holds the request first | The body (`GET`: none) |
+| `save { request }` | Keep the payload as this plug-in's record, replacing the one before; none forgets it. Only to a host whose `open` carried `record` | The record |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
 | `close` | The plug-in is done; the host closes the panel and unloads it | |
@@ -117,6 +119,28 @@ folder `FOLDERID_Downloads`); there is no setting. Nothing is ever written over:
 free, otherwise `name (1).ext`, `name (2).ext`..., so the dropped file itself is never overwritten. A blocked list is never complete, so every file the host writes for a plug-in also carries the mark
 of the web (a `Zone.Identifier` stream with `ZoneId=3`), which puts SmartScreen and Office's protected view in front of
 it whatever its extension; the Windows side writes it (PR 2).
+
+**A request's wait** (`wait`, whole seconds, 1 to 300, 15 when left out) is how long the server may be silent, before its
+answer and between two pieces of it. It is for a service that works for minutes before its first byte (a picture being
+generated). `after` (0 to 300 seconds, none when left out) holds the request before it is sent, for a service that said
+to come back later: a plug-in has no timer of its own. A request ends at once when its panel closes, however long it may
+still wait. Up to 8 requests of a plug-in, held ones among them, are on their way side by side; a plug-in with more to
+ask sends the next one as an answer comes.
+
+**A plug-in's record** is what it asks the host to keep: one piece of bytes, at most 8 MiB, the plug-in's own format,
+replaced whole by each `save` and handed back as the payload of the next `open`. It is for settings, a key the person
+typed and a short list of what was done; files go to the person's folders with `write`. `open` says what the host has:
+
+- `data`: the payload is the record.
+- `empty`: nothing was saved.
+- `unreadable`: there is one that cannot be opened (damaged, or another Windows account's); the next `save` replaces it.
+- `failed`: it could not be read just now. Every `save` is answered `failed` until the next `open`, so what is there is
+  not lost to a plug-in that never saw it.
+
+An `open` without `record` is a host from before records: a plug-in sends it no `save`, which it would not know and
+would stop the plug-in for. A host from before `wait` and `after` ignores both: it sends at once and gives up after 15
+seconds. A plug-in saves when something changes and not at its `close`, where nothing but its own `close` is heard any
+more. How the record is kept on disk: `panel.md`, section 6.
 
 **An address** is read by `ft_plugin_core::url::parse`, the one parser in the program (the update module sends its own
 requests through it), and must be `https://`, a host by the manifest's rules in lower case, no port written, no
@@ -274,10 +298,11 @@ program carries out and takes the program's answers back as messages, so all of 
 | --- | --- |
 | `open(engine, plugin, wasm, limits)` | Checks the manifest again (`Fault::Manifest`), loads the module under it, checks the exports and `ft_api`, sends `Open`; the actions are the first tree |
 | `open_with(engine, plugin, wasm, limits, stop)` | The same under a `Stop` the program already holds, so `ft_api` and `Open` can be ended too (`Fault::Trap(Trap::Cancelled)`) |
+| `open_with_record(..., record)` | The same from a program that keeps records: `Open` carries what is kept, and a `save` comes back as an action (without it, or when the record could not be read, the session answers `failed`) |
 | `stop_handle()` | A clone of the session's `Stop`, for the interface thread |
 | `input(text)`, `event(event)` | What the person typed after the keyword; a component used |
 | `drop_files(zone, files)` | Files dropped on a drop zone of the last tree: the zone's `accept` and `multiple` are applied here, the files taken are numbered, the paths kept in the session, and the `dropped` event sent with the numbers |
-| `file_read`, `written`, `http` | The program's answers, by request number; an answer to a request that is not open is ignored; a payload over the limit becomes `too_large`. `written` takes the path of the file as written (the session numbers it and tells the plug-in the number and the name) or the outcome that says why not |
+| `file_read`, `written`, `http`, `saved` | The program's answers, by request number; an answer to a request that is not open is ignored; a payload over the limit becomes `too_large`. `written` takes the path of the file as written (the session numbers it and tells the plug-in the number and the name) or the outcome that says why not |
 | `close()` | `Close` to the plug-in; the session is closed whatever it answers, and the program drops it, which drops the instance and its memory |
 | `tree()`, `picture(id)`, `file(id)`, `memory_bytes()` | What the drawing side needs |
 
@@ -286,7 +311,8 @@ program carries out and takes the program's answers back as messages, so all of 
 | `Ui(tree)` | Draws it |
 | `Read { request, file, path }` | Reads the file and answers `file_read` |
 | `Write { request, name, bytes, beside }` | Writes next to `beside` or in Downloads, never over a file (section 3), with the mark of the web, and answers `written` |
-| `Http { request, method, url, target, headers, body }` | Sends it through the system HTTP the update module uses, to `target` (the address as `ft_plugin_core::url::parse` read it, its host already passed against the manifest's `net`), with automatic redirects off, and answers `http` |
+| `Http { request, method, url, target, headers, body, wait, after }` | Sends it through the system HTTP the update module uses, to `target` (the address as `ft_plugin_core::url::parse` read it, its host already passed against the manifest's `net`), with automatic redirects off, once `after` is over, gives the server `wait` to answer, and answers `http` |
+| `Save { request, bytes }` | Keeps them as the plug-in's record, or forgets the record when there are none, and answers `saved` |
 | `Picture(id)` | Decodes the bytes `picture(id)` holds and shows them where the tree says |
 | `Reveal { path }` | Opens the file's folder with the file selected (`SHOpenFolderAndSelectItems`, or `explorer /select,`), never the file itself (no `ShellExecute` on it); the file is one the plug-in wrote through `Write`, and the session lets at most one through per program call, only in answer to an event |
 | `Notify { text, level }` | Shows the line |
@@ -382,8 +408,6 @@ script will run against the program once PR 2 lands.
   (`panel.md`), and the HTTP action through the update module's WinHTTP (`panel.md`, section 6). The file dialogs:
   still to come.
 - The store, installation into the data folder, the installed page, changing a plug-in's keywords: PR 3.
-- A plug-in's settings of its own (an API key for a cloud service): the first official plug-in's pull request says
-  how; the manifest has no field for it yet.
 - A plug-in kept loaded between summons, or running in the background: the ruling is one instance per panel, dropped
   when the panel closes.
 - The component model and WASI: not needed by the ABI; a plug-in links no system interface.
