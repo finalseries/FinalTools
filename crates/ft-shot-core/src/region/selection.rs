@@ -1,5 +1,9 @@
-use super::{DesktopRect, Layout, Point};
+use super::{
+    detect::{beyond_click, Edge, Edges, TopLevel, Windows},
+    DesktopRect, Layout, Point,
+};
 use crate::settings::Selection;
+use std::collections::TryReserveError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
@@ -105,6 +109,12 @@ fn hit_test(r: DesktopRect, p: Point, dpi: u32) -> Hit {
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Empty,
+    /// The button is down, but this can still become a click. Holds what was
+    /// marked at the press, whatever lies under the cursor by now.
+    Pressed {
+        start: Point,
+        candidate: DesktopRect,
+    },
     Drawing(Point),
     Ready,
     Adjusting {
@@ -117,6 +127,7 @@ enum Phase {
 pub struct Region {
     layout: Layout,
     purpose: Purpose,
+    windows: Option<Windows>,
     phase: Phase,
     rect: Option<DesktopRect>,
     locked: bool,
@@ -127,10 +138,26 @@ impl Region {
         Self {
             layout,
             purpose,
+            windows: None,
             phase: Phase::Empty,
             rect: None,
             locked: false,
         }
+    }
+
+    /// Window detection is on for this capture: clicks pick a window and
+    /// dragged edges snap. `front_to_back` holds detectable windows and
+    /// backdrops only.
+    pub fn with_windows(
+        layout: Layout,
+        purpose: Purpose,
+        front_to_back: &[TopLevel],
+    ) -> Result<Self, TryReserveError> {
+        let windows = Windows::new(&layout, front_to_back)?;
+        Ok(Self {
+            windows: Some(windows),
+            ..Self::new(layout, purpose)
+        })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -140,7 +167,19 @@ impl Region {
         self.rect
     }
     pub fn dragging(&self) -> bool {
-        matches!(self.phase, Phase::Drawing(_) | Phase::Adjusting { .. })
+        matches!(
+            self.phase,
+            Phase::Pressed { .. } | Phase::Drawing(_) | Phase::Adjusting { .. }
+        )
+    }
+
+    /// The area to mark, which a click would select. Never a selection yet.
+    pub fn candidate(&self, cursor: Point) -> Option<DesktopRect> {
+        match self.phase {
+            Phase::Empty => self.windows.as_ref()?.at(&self.layout, cursor),
+            Phase::Pressed { candidate, .. } => Some(candidate),
+            _ => None,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -211,7 +250,14 @@ impl Region {
                 self.phase = match (self.rect, self.hit(p)) {
                     (None, _) | (_, Hit::Outside) => {
                         self.rect = None;
-                        Phase::Drawing(p)
+                        let windows = self.windows.as_ref();
+                        windows.and_then(|w| w.at(&self.layout, p)).map_or(
+                            Phase::Drawing(p),
+                            |candidate| Phase::Pressed {
+                                start: p,
+                                candidate,
+                            },
+                        )
                     }
                     (Some(original), hit) => Phase::Adjusting {
                         start: p,
@@ -225,6 +271,10 @@ impl Region {
                 if let Input::Up(p) = input {
                     if movable {
                         self.drag(p);
+                        if let Phase::Pressed { candidate, .. } = self.phase {
+                            self.rect = Some(candidate);
+                            return self.complete();
+                        }
                     }
                 }
                 if self.rect.is_none() {
@@ -260,8 +310,14 @@ impl Region {
     }
 
     fn drag(&mut self, p: Point) {
+        if let Phase::Pressed { start, .. } = self.phase {
+            if !beyond_click(&self.layout, start, p) {
+                return;
+            }
+            self.phase = Phase::Drawing(start);
+        }
         let bounds = self.layout.bounds();
-        self.rect = match self.phase {
+        let rect = match self.phase {
             // Crossing the end of a shared seam can change grid snapping
             // on the stationary axis. A straight line still has zero area.
             Phase::Drawing(start) if start.x == p.x || start.y == p.y => None,
@@ -296,6 +352,46 @@ impl Region {
             } => Some(resize(original, &self.layout, hit, start, p)),
             _ => return,
         };
+        self.rect = rect.map(|r| self.snap(r, p));
+    }
+
+    /// Starts from the unsnapped rectangle every time, so nothing sticks. An
+    /// axis without any travel since the press has no moving edge.
+    fn snap(&self, r: DesktopRect, p: Point) -> DesktopRect {
+        let Some(windows) = &self.windows else {
+            return r;
+        };
+        let (start, fixed) = match self.phase {
+            Phase::Drawing(start) => {
+                let a = self.layout.grid(start);
+                (start, (Some(a.x), Some(a.y)))
+            }
+            Phase::Adjusting {
+                start,
+                hit: Hit::Interior,
+                ..
+            } => {
+                let axes = (p.x != start.x, p.y != start.y);
+                let (dx, dy) = windows.snap_move(&self.layout, p, r, axes);
+                return translate(r, self.layout.bounds(), dx, dy);
+            }
+            Phase::Adjusting {
+                start,
+                original,
+                hit,
+            } => (start, fixed_edges(original, hit)),
+            _ => return r,
+        };
+        let moving = |travel, fixed: Option<i32>, low| match fixed {
+            Some(fixed) if travel && low == fixed => Edge::High,
+            Some(_) if travel => Edge::Low,
+            _ => Edge::None,
+        };
+        let edges = Edges {
+            x: moving(p.x != start.x, fixed.0, r.left),
+            y: moving(p.y != start.y, fixed.1, r.top),
+        };
+        windows.snap_edges(&self.layout, p, r, edges)
     }
 }
 
@@ -328,6 +424,22 @@ fn nudge(
     r.right = (r.right + dx).clamp(r.left + 1, bounds.right);
     r.bottom = (r.bottom + dy).clamp(r.top + 1, bounds.bottom);
     r
+}
+
+/// The edges opposite the grabbed ones. They stay put through a flip.
+fn fixed_edges(r: DesktopRect, hit: Hit) -> (Option<i32>, Option<i32>) {
+    use Hit::*;
+    let x = match hit {
+        TopLeft | Left | BottomLeft => Some(r.right),
+        TopRight | Right | BottomRight => Some(r.left),
+        _ => None,
+    };
+    let y = match hit {
+        TopLeft | Top | TopRight => Some(r.bottom),
+        BottomLeft | Bottom | BottomRight => Some(r.top),
+        _ => None,
+    };
+    (x, y)
 }
 
 // Track the original moving edge so grabbing anywhere on a handle doesn't
