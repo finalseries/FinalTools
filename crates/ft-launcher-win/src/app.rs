@@ -5074,14 +5074,14 @@ fn panel_shows(a: &App) -> bool {
 /// What the box is given as a confirm step comes over an open panel or goes from it: empty while the step shows, as D8
 /// has it, then the plug-in's input back, which `kept` holds meanwhile. `None` when the box keeps what it has. A panel
 /// that closed under the step has no input to come back.
-fn cover_panel(kept: &mut Option<String>, open: bool, step: bool, boxed: &str) -> Option<String> {
+fn cover_panel(kept: &mut Option<String>, open: bool, step: bool, boxed: impl FnOnce() -> String) -> Option<String> {
     if !open {
         *kept = None;
         return None;
     }
     match (step, kept.is_some()) {
         (true, false) => {
-            *kept = Some(boxed.to_string());
+            *kept = Some(boxed());
             Some(String::new())
         }
         (false, true) => kept.take(),
@@ -5093,10 +5093,9 @@ fn cover_panel(kept: &mut Option<String>, open: bool, step: bool, boxed: &str) -
 /// window holds) takes the window and its keys; the panel and its plug-in go on under it, and are what the window
 /// shows again when the step goes.
 fn cover_with_step() {
-    let boxed = gui::box_text();
     let text = with(|a| {
         let (open, step) = (a.plugins.is_open(), a.session.confirm().is_some());
-        cover_panel(&mut a.covered_input, open, step, &boxed)
+        cover_panel(&mut a.covered_input, open, step, gui::box_text)
     });
     if let Some(text) = text.flatten() {
         gui::set_text(&text);
@@ -7565,7 +7564,7 @@ mod tests {
     /// One event with a panel perhaps open, as `dispatch` carries it to the box: the step's cover, then the effects.
     fn told(s: &mut Session, p: &plugins::Plugins, kept: &mut Option<String>, shown: &mut String, now: u64, event: Event) -> Vec<Effect> {
         let effects = s.handle(now, event);
-        if let Some(text) = cover_panel(kept, p.is_open(), s.confirm().is_some(), shown) {
+        if let Some(text) = cover_panel(kept, p.is_open(), s.confirm().is_some(), || shown.clone()) {
             *shown = text;
         }
         boxed(shown, &effects, p.is_open());

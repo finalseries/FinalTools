@@ -13,8 +13,9 @@
 //!
 //! **Panel.** While a panel is open the input box is the plug-in's (the chip shows the plug-in's name, every change
 //! of the text is sent as `Input`), the session is left as it was, and Esc or Backspace on an empty box closes the
-//! panel, and nothing but the person, the plug-in or the store closes it (a hide keeps it). Closing tells the plug-in (`Close`) when it is idle and stops it
-//! ([`Stop`]) when it is at work, and a plug-in that does not finish its `Close` in [`CLOSE_GRACE`] is stopped then:
+//! panel; nothing but the person, the plug-in or the store closes it (a hide keeps it). Closing tells the plug-in
+//! (`Close`) when it is idle and stops it ([`Stop`]) when it is at work, and a plug-in that does not finish its
+//! `Close` in [`CLOSE_GRACE`] is stopped then:
 //! the plug-in's thread always ends within a fuel slice of that. A plug-in that runs out of time
 //! (`Trap::Time`) leaves its panel up with 插件处理超时，已停止 until the person closes it; any other fault stops
 //! it and closes the panel, as the design says. The panel's events are checked against the tree on screen before
@@ -234,10 +235,7 @@ impl Installed {
         }
         found.sort_by(|a, b| a.0.id.cmp(&b.0.id));
         let mut installed = Installed { engine: Arc::new(Engine::new()), limits, plugins: Vec::new(), folders: Vec::new(), data_dir: data_dir.to_path_buf() };
-        for (plugin, folder) in found {
-            installed.plugins.push(plugin);
-            installed.folders.push(folder);
-        }
+        (installed.plugins, installed.folders) = found.into_iter().unzip();
         installed
     }
 
@@ -3754,15 +3752,19 @@ mod panel_tests {
     /// A mark the disk does not give is not taken for none: nothing is kept under it.
     #[test]
     fn a_mark_that_cannot_be_read_keeps_nothing() {
-        let data = temp_dir("saved-mark");
-        install(&data, "spin");
-        let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("listed");
-        assert_eq!(keeper().load(), ft_plugin_host::Record::Empty, "a folder not made by the installer has none");
-        std::fs::create_dir(data.join("plugins").join("spin").join(ft_plugin_store::install::MARK)).unwrap();
-        let mut keeper = keeper();
-        assert_eq!(keeper.load(), ft_plugin_host::Record::Failed);
-        assert_eq!(keeper.save(b"x", &|| true), SaveOutcome::Failed);
-        let _ = std::fs::remove_dir_all(&data);
+        for mark in [ft_plugin_store::install::MARK, ft_plugin_store::install::KEPT] {
+            let data = temp_dir("saved-mark");
+            install(&data, "spin");
+            let file = data.join("plugins").join("spin").join(mark);
+            std::fs::create_dir(&file).unwrap();
+            let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("listed");
+            let mut unread = keeper();
+            assert_eq!(unread.load(), ft_plugin_host::Record::Failed, "{mark}");
+            assert_eq!(unread.save(b"x", &|| true), SaveOutcome::Failed, "{mark}");
+            std::fs::remove_dir(&file).unwrap();
+            assert_eq!(keeper().load(), ft_plugin_host::Record::Empty, "a folder not made by the installer has none");
+            let _ = std::fs::remove_dir_all(&data);
+        }
     }
 
     /// Each panel has its own word on which installation it is of: one opened late does not change another's.
@@ -3780,6 +3782,31 @@ mod panel_tests {
         assert_eq!(other.save(b"y", &|| true), SaveOutcome::Saved);
         assert!(!one.in_place() && other.in_place());
         assert!(installed.keeper("none").is_none());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The store's update of a plug-in put in its folder by hand gives it a mark; its record stays its own, and goes
+    /// with it.
+    #[test]
+    fn a_record_of_a_folder_put_by_hand_stays_through_an_update() {
+        let data = temp_dir("saved-hand");
+        store_over(&data);
+        install(&data, "spin");
+        let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("installed");
+        let mut first = keeper();
+        assert_eq!(first.load(), ft_plugin_host::Record::Empty);
+        assert_eq!(first.save(b"key", &|| true), SaveOutcome::Saved);
+        for version in ["0.2.0", "0.3.0"] {
+            install_package(&spinning_package("spin", version, "Spin"), "Spin");
+            assert_eq!(keeper().load(), ft_plugin_host::Record::Data(b"key".to_vec()), "{version}");
+        }
+        act(PluginsAct::Remove("spin".into()));
+        let until = Instant::now() + Duration::from_secs(20);
+        while std::fs::read_dir(data.join(kept::FOLDER)).unwrap().count() > 0 {
+            assert!(Instant::now() < until, "deleted on a thread of its own");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -6095,12 +6122,14 @@ fn remove(id: &str) {
             return None;
         }
         let name = l.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
-        Some((install::remove_recorded(&StdFs, &l.plugins_dir, &mut l.record, id, &nonce()), name))
+        // Asked while the folder is there: what is kept goes only if this installation saved it.
+        let kept = l.plugins_dir.parent().map(Path::to_path_buf).and_then(|data_dir| Some((kept::mark_of(&data_dir, id)?, data_dir)));
+        Some((install::remove_recorded(&StdFs, &l.plugins_dir, &mut l.record, id, &nonce()), name, kept))
     })
     .flatten() else {
         return;
     };
-    let (result, name) = result;
+    let (result, name, kept) = result;
     match result {
         Ok(how) => {
             log(&format!(
@@ -6112,10 +6141,10 @@ fn remove(id: &str) {
                 }
             ));
             with_live(|l| {
-                if let Some(data_dir) = l.plugins_dir.parent().map(Path::to_path_buf) {
+                if let Some((mark, data_dir)) = kept {
                     // Not waited for: one that does not come to it is left to the next start's sweep.
                     let of = id.to_string();
-                    if let Err(e) = std::thread::Builder::new().name("ft-plugins-record".into()).spawn(move || kept::remove(&data_dir, &of)) {
+                    if let Err(e) = std::thread::Builder::new().name("ft-plugins-record".into()).spawn(move || kept::remove(&data_dir, &of, &mark)) {
                         log(&format!("plugins: the record of {id} is left to the next start ({e})"));
                     }
                 }

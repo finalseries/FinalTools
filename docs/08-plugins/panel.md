@@ -264,10 +264,11 @@ the plug-in's id mixed in, since it may hold a service key; another account, ano
 does not open it. That keeps it from other people and from a copy of the folder, not from a program running as the same
 person. Inside, the bytes follow the mark of the installation that saved them (`store.md`): an update keeps the mark
 and so the record, and a plug-in removed and installed again starts with nothing. A folder put there by hand has no such
-mark and is given one, the file `.kept`, when it is first opened; nothing else in it is touched. A panel saves only while
+mark and is given one, the file `.kept`, when it is first opened; nothing else in it is touched, and an update from the
+store carries it over, so the record stays. A panel saves only while
 its plug-in's folder has the mark it was opened with, so one replaced by hand under an open panel gets nothing of it. The file is written whole beside the
 old one and renamed over it. Removing the plug-in deletes it (on a
-thread of its own, and not a record the plug-in has saved since it was installed again), a start deletes those of plug-ins that are gone (only when
+thread of its own, and only a record saved by the installation removed; one that cannot be read is left to the next start), a start deletes those of plug-ins that are gone (only when
 the start could read every plug-in there is), and uninstalling FinalTools deletes it with the data folder.
 A save is done on the plug-in's thread before its answer is handed to the window, so a panel closed right after loses
 nothing. It is not done once the plug-in was stopped or opened again (whether or not that panel is still open), nor
