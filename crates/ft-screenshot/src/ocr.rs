@@ -26,8 +26,12 @@ pub fn report_languages() {
 /// https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.availablerecognizerlanguages
 fn languages() -> Option<Languages> {
     let _runtime = Runtime::enter().ok()?;
+    let installed = OcrEngine::AvailableRecognizerLanguages().ok()?;
     let mut list = Vec::new();
-    for language in OcrEngine::AvailableRecognizerLanguages().ok()? {
+    // By index: the view's iterator ends at an element it could not read, and
+    // a list cut short would pass for one with languages missing.
+    for index in 0..installed.Size().ok()? {
+        let language = installed.GetAt(index).ok()?;
         list.try_reserve(1).ok()?;
         list.push(Language {
             tag: text(&language.LanguageTag().ok()?)?,
@@ -68,7 +72,14 @@ impl Drop for Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::text;
+    use super::{languages, text};
+
+    /// None would be a failed read: a computer without any language has an
+    /// empty list.
+    #[test]
+    fn the_languages_of_this_computer_are_read() {
+        assert!(languages().is_some());
+    }
 
     #[test]
     fn system_names_survive_the_conversion() {
