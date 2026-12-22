@@ -35,6 +35,11 @@ fn move_file(from: &Path, to: &Path, flags: MOVE_FILE_FLAGS) -> io::Result<()> {
     unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) }.map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
 
+/// Moves `from` to `to`, which must not exist: one that does is left as it is and the move fails.
+pub(crate) fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    move_file(from, to, MOVEFILE_WRITE_THROUGH)
+}
+
 /// Creates `path`, which must not exist, writes `bytes` and forces them to disk.
 fn create_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -67,7 +72,7 @@ impl Disk for FolderDisk {
     }
 
     fn rename_new(&mut self, from: &str, to: &str) -> io::Result<()> {
-        move_file(&self.dir.join(from), &self.dir.join(to), MOVEFILE_WRITE_THROUGH)
+        move_new(&self.dir.join(from), &self.dir.join(to))
     }
 
     fn exists(&self, name: &str) -> io::Result<bool> {

@@ -23,6 +23,7 @@ use windows::core::{w, Error, HRESULT};
 use windows::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, HLOCAL, NTE_BAD_KEY_STATE};
 use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
+use crate::backup_disk::move_new;
 use crate::util::log;
 
 /// The folder of the records, in the data folder.
@@ -90,15 +91,16 @@ impl Keeper {
     }
 
     /// A mark of this module's, put in the plug-in's folder whole. The folder is not this program's, so nothing that
-    /// is there is written over: the name written first is a new one, and only that file is taken away again.
+    /// is there is written over, whenever it came: the file is made under a name of its own, moved to a free one, and
+    /// taken away again where that fails.
     fn mark_folder(&self) -> io::Result<String> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
         let mark = format!("{OWN}{:032x}", now.as_nanos());
         let temp = self.folder.join(format!(".{mark}.tmp"));
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        let written = file.write_all(mark.as_bytes());
+        let written = file.write_all(mark.as_bytes()).and_then(|()| file.sync_all());
         drop(file);
-        if let Err(e) = written.and_then(|()| std::fs::rename(&temp, self.folder.join(OWN_MARK))) {
+        if let Err(e) = written.and_then(|()| move_new(&temp, &self.folder.join(OWN_MARK))) {
             if let Err(e) = delete(&temp) {
                 log(&format!("plugin {}: what a failed mark left could not be deleted ({e})", self.id));
             }
@@ -428,6 +430,10 @@ mod tests {
         let next = Keeper::new(&dir, "p");
         assert_eq!(next.load(), Record::Data(b"key".to_vec()));
         assert_eq!(std::fs::read(folder.join(OWN_MARK)).unwrap(), mark, "marked once");
+        // One that came between the look for a mark and the making of it stays.
+        assert!(next.mark_folder().is_err());
+        assert_eq!(std::fs::read(folder.join(OWN_MARK)).unwrap(), mark);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3, "and no copy is left");
         // A mark that is none: nothing handed over, nothing written over.
         std::fs::write(folder.join(OWN_MARK), "kept-1").unwrap();
         assert_eq!((k.load(), k.save(b"x", &always)), (Record::Failed, SaveOutcome::Failed));
