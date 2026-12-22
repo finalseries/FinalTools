@@ -237,11 +237,12 @@ impl View {
         // The picks on the lines shown are neighbours: `first` is the first of them, `end` one past the last.
         let first = at.partition_point(|l| *l < shown.start);
         let end = at.partition_point(|l| *l < shown.end);
-        self.selected = Some(if s < first { first.min(at.len() - 1) } else { end.saturating_sub(1) });
         if first == end {
             // Headings alone: on to the next pick the way the lines went.
             self.selected = Some(if down { first.min(at.len() - 1) } else { first.saturating_sub(1) });
             self.reveal(visible);
+        } else {
+            self.selected = Some(if s < first { first } else { end - 1 });
         }
     }
 }

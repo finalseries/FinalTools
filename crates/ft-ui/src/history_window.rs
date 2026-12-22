@@ -186,6 +186,15 @@ struct Shared {
     /// The system rounds the native window's corners.
     rounded: Cell<bool>,
     pointer: Pointer,
+    wheel: Wheel,
+}
+
+impl Shared {
+    /// The window comes up now: nothing of how the pointer and the wheel were left counts in this showing.
+    fn comes_up(&self) {
+        self.pointer.comes_up();
+        self.wheel.comes_up();
+    }
 }
 
 pub struct HistoryWindow {
@@ -194,7 +203,6 @@ pub struct HistoryWindow {
     field: Entity<TextField>,
     /// The preview's text now shown: its token and where it is scrolled to.
     lines: Option<(u64, ListState)>,
-    wheel: Rc<Wheel>,
     backdrop: Backdrop,
     _field_changes: Subscription,
 }
@@ -233,7 +241,7 @@ impl HistoryHandle {
 
     /// The window comes up now: no row lights up under the pointer until the person moves it.
     pub fn comes_up(&self) {
-        self.shared.pointer.rest();
+        self.shared.comes_up();
         self.refresh();
     }
 
@@ -299,13 +307,16 @@ impl HistoryWindow {
                 (f.committed(), f.composing())
             };
             this.shared.composing.set(composing);
+            if this.shared.pointer.rest() {
+                cx.notify();
+            }
             let changed = *this.shared.text.borrow() != text;
             if changed {
                 *this.shared.text.borrow_mut() = text.clone();
                 this.host.event(HistoryEvent::TextChanged(text));
             }
         });
-        HistoryWindow { host, shared, field, lines: None, wheel: Rc::default(), backdrop: Backdrop::default(), _field_changes: changes }
+        HistoryWindow { host, shared, field, lines: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again. The keyboard stays in the search box
@@ -322,6 +333,9 @@ impl HistoryWindow {
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let composing = self.field.read(cx).composing();
         self.shared.composing.set(composing);
+        if self.shared.pointer.rest() {
+            cx.notify();
+        }
         let m = event.keystroke.modifiers;
         if event.keystroke.key.as_str() == "f4" && m.alt {
             self.host.event(HistoryEvent::CloseKey);
@@ -688,7 +702,7 @@ impl Render for HistoryWindow {
         // The rows of this frame: a press is on what was drawn, not on what the host's list holds when it is told.
         let drawn: Rc<[u64]> = scene.rows.iter().map(|r| r.id).collect();
         let list_width = if scene.preview.is_some() { px(LIST_DIP as f32) } else { client.width };
-        let (extent, previewed, wheel, shared) = (scene.extent, scene.preview.is_some(), self.wheel.clone(), self.shared.clone());
+        let (extent, previewed, for_wheel, shared) = (scene.extent, scene.preview.is_some(), self.shared.clone(), self.shared.clone());
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -712,9 +726,11 @@ impl Render for HistoryWindow {
                 });
                 let host = mouse_host.clone();
                 window.on_mouse_event(move |e: &ScrollEvent, phase, _, _| {
-                    let over_preview = previewed && e.position.x >= list_width && f32::from(e.position.y) >= INPUT_ROW_DIP as f32;
+                    // The preview lies between the input row and the status line, which goes over the whole width.
+                    let pane = px(INPUT_ROW_DIP as f32)..client.height - px(STATUS_DIP as f32);
+                    let over_preview = previewed && e.position.x >= list_width && pane.contains(&e.position.y);
                     if phase == DispatchPhase::Capture && extent.scrolls() && !over_preview {
-                        let rows = wheel.rows(e.delta, ROW_DIP as f32, extent.shown);
+                        let rows = for_wheel.wheel.rows(e.delta, ROW_DIP as f32, extent.shown);
                         if rows != 0 {
                             host.event(HistoryEvent::Scrolled(rows));
                         }
@@ -930,7 +946,11 @@ mod tests {
         cx.simulate_event(wheel(100.0, 100.0, -3.0));
         cx.simulate_event(wheel(600.0, 200.0, -3.0));
         cx.simulate_event(wheel(100.0, 20.0, 1.0));
-        assert_eq!(std::mem::take(&mut *host.events.borrow_mut()), [HistoryEvent::Scrolled(3), HistoryEvent::Scrolled(-1)]);
+        // The status line under the preview is not the preview.
+        let bottom = cx.update(|window, _| f32::from(window.viewport_size().height));
+        cx.simulate_event(wheel(600.0, bottom - STATUS_DIP as f32 / 2.0, -2.0));
+        cx.simulate_event(wheel(600.0, bottom - STATUS_DIP as f32 - 1.0, -2.0));
+        assert_eq!(std::mem::take(&mut *host.events.borrow_mut()), [HistoryEvent::Scrolled(3), HistoryEvent::Scrolled(-1), HistoryEvent::Scrolled(2)]);
         let bar = cx.debug_bounds("ft-bar").expect("the bar is drawn");
         assert_eq!(f32::from(bar.origin.y), INPUT_ROW_DIP as f32, "the list is at its start");
         assert!(f32::from(bar.right()) <= LIST_DIP as f32, "inside the list, not on the preview");
@@ -949,9 +969,22 @@ mod tests {
         assert!(!shared.pointer.moved());
         to(&mut cx, 52.0);
         assert!(shared.pointer.moved());
-        shared.pointer.rest();
+        // Typing puts it at rest where it is, and so does what an input method commits without a key press.
+        cx.simulate_keystrokes("a");
         to(&mut cx, 52.0);
         assert!(!shared.pointer.moved());
+        to(&mut cx, 54.0);
+        assert!(shared.pointer.moved());
+        // The field's own word that its text changed, with no key press before it.
+        window.update(&mut cx, |w, _, cx| w.field.update(cx, |_, cx| cx.emit(TextFieldEvent::Changed))).unwrap();
+        cx.run_until_parked();
+        assert!(!shared.pointer.moved());
+        to(&mut cx, 56.0);
+        shared.wheel.rows(gpui::ScrollDelta::Lines(point(0.0, -0.75)), 44.0, 9);
+        shared.comes_up();
+        to(&mut cx, 56.0);
+        assert!(!shared.pointer.moved());
+        assert_eq!(shared.wheel.rows(gpui::ScrollDelta::Lines(point(0.0, -0.25)), 44.0, 9), 0, "nor is a part of a row kept");
     }
 
     /// Without a display: the window draws a full scene, the keys of REQ-274 to REQ-277 go to the host and not into

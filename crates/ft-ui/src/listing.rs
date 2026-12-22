@@ -149,6 +149,11 @@ pub(crate) fn bar_of_lines(state: ListState, t: &Theme) -> impl IntoElement {
 pub(crate) struct Wheel(Cell<f32>);
 
 impl Wheel {
+    /// The window comes up: a part of a row turned in an earlier showing does not count in this one.
+    pub(crate) fn comes_up(&self) {
+        self.0.set(0.0);
+    }
+
     /// The rows to move by, down when above 0, for rows `row` high: a screen of `page` rows at the most, which is also
     /// what a wheel set to turn whole screens comes to.
     pub(crate) fn rows(&self, delta: ScrollDelta, row: f32, page: usize) -> i32 {
@@ -169,32 +174,33 @@ impl Wheel {
     }
 }
 
-/// Whether the pointer was moved since the window came up. A window that comes up under a pointer at rest must not
-/// light a row the person did not point at, beside the highlighted one that Enter takes.
+/// Whether the pointer was moved since the window came up, and since the person last used the keyboard. A row under a
+/// pointer at rest must not light up beside the highlighted one that Enter takes: the person did not point at it, the
+/// window came up there or its rows changed under it. GPUI holds hovers back after a key press of its own, but not
+/// after what an input method commits, nor once the system tells the same place again.
 #[derive(Default)]
 pub(crate) struct Pointer {
-    rest: Cell<Option<Point<Pixels>>>,
+    last: Cell<Option<Point<Pixels>>>,
     moved: Cell<bool>,
 }
 
 impl Pointer {
     /// The window comes up: wherever the pointer is, it was not put there for this showing.
-    pub(crate) fn rest(&self) {
-        self.rest.set(None);
+    pub(crate) fn comes_up(&self) {
+        self.last.set(None);
         self.moved.set(false);
     }
 
-    /// The system tells the pointer is at `p`, which it also does for a window that came up under it. True when this
-    /// is the first the person moved it.
+    /// The person typed or pressed a key: the pointer counts as at rest where it is. True when a row could be lit.
+    pub(crate) fn rest(&self) -> bool {
+        self.moved.replace(false)
+    }
+
+    /// The system tells the pointer is at `p`, which it also does for a pointer that did not move. True when this is
+    /// the first move since the rest.
     pub(crate) fn at(&self, p: Point<Pixels>) -> bool {
-        let rest = self.rest.get();
-        if rest.is_none() {
-            self.rest.set(Some(p));
-        }
-        !self.moved.get() && rest.is_some_and(|r| r != p) && {
-            self.moved.set(true);
-            true
-        }
+        let last = self.last.replace(Some(p));
+        last.is_some_and(|l| l != p) && !self.moved.replace(true)
     }
 
     pub(crate) fn moved(&self) -> bool {
@@ -303,10 +309,34 @@ mod tests {
         assert!(!pointer.at(p) && !pointer.at(p) && !pointer.moved());
         assert!(pointer.at(q) && pointer.moved());
         assert!(!pointer.at(p), "told once");
-        pointer.rest();
+        pointer.comes_up();
         assert!(
             !pointer.at(q) && !pointer.moved(),
             "the next showing starts over"
         );
+    }
+
+    #[test]
+    fn a_key_puts_the_pointer_at_rest_until_it_moves_again() {
+        let (p, q) = (point(px(10.0), px(10.0)), point(px(11.0), px(10.0)));
+        let pointer = Pointer::default();
+        assert!(!pointer.rest(), "nothing was lit");
+        pointer.at(p);
+        assert!(pointer.at(q));
+        assert!(pointer.rest() && !pointer.moved());
+        assert!(
+            !pointer.at(q) && !pointer.moved(),
+            "the same place told again is no move"
+        );
+        assert!(pointer.at(p) && pointer.moved());
+    }
+
+    #[test]
+    fn a_part_of_a_row_does_not_outlive_the_showing() {
+        let w = Wheel::default();
+        assert_eq!(w.rows(lines(-0.75), 44.0, 9), 0);
+        w.comes_up();
+        assert_eq!(w.rows(lines(-0.25), 44.0, 9), 0);
+        assert_eq!(w.rows(lines(-0.75), 44.0, 9), 1);
     }
 }

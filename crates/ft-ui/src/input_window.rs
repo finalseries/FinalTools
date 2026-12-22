@@ -186,7 +186,16 @@ struct Shared {
     /// The system rounds the native window's corners.
     rounded: Cell<bool>,
     pointer: Pointer,
+    wheel: Wheel,
     pending_palette: Cell<Option<Palette>>,
+}
+
+impl Shared {
+    /// The window comes up now: nothing of how the pointer and the wheel were left counts in this showing.
+    fn comes_up(&self) {
+        self.pointer.comes_up();
+        self.wheel.comes_up();
+    }
 }
 
 pub struct InputWindow {
@@ -204,7 +213,6 @@ pub struct InputWindow {
     panel_tree: Option<Rc<ft_plugin_core::ui::Tree>>,
     /// The panel is not drawn and its state is still held: something covers it.
     panel_kept: bool,
-    wheel: Rc<Wheel>,
     backdrop: Backdrop,
     _field_changes: Subscription,
 }
@@ -249,7 +257,7 @@ impl InputHandle {
 
     /// The window comes up now: no row lights up under the pointer until the person moves it.
     pub fn comes_up(&self) {
-        self.shared.pointer.rest();
+        self.shared.comes_up();
         self.refresh();
     }
 
@@ -314,13 +322,16 @@ impl InputWindow {
                 (f.committed(), f.composing())
             };
             this.shared.composing.set(composing);
+            if this.shared.pointer.rest() {
+                cx.notify();
+            }
             let changed = *this.shared.text.borrow() != text;
             if changed {
                 *this.shared.text.borrow_mut() = text.clone();
                 this.host.event(InputEvent::TextChanged(text));
             }
         });
-        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, panel_kept: false, wheel: Rc::default(), backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, panel_kept: false, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -342,6 +353,9 @@ impl InputWindow {
             (f.composing(), f.text().is_empty())
         };
         self.shared.composing.set(composing);
+        if self.shared.pointer.rest() {
+            cx.notify();
+        }
         let m = event.keystroke.modifiers;
         let held = event.is_held;
         if let Some(tree) = self.panel_tree.clone() {
@@ -595,7 +609,7 @@ impl Render for InputWindow {
         let line_at = move |p: gpui::Point<Pixels>| frames.borrow().iter().position(|b| b.contains(&p));
         let mouse_host = self.host.clone();
         let extent = if scene.panel.is_some() { Extent::default() } else { scene.extent };
-        let (wheel, shared) = (self.wheel.clone(), self.shared.clone());
+        let (for_wheel, shared) = (self.shared.clone(), self.shared.clone());
         let lights = self.shared.pointer.moved();
         let mouse = canvas(
             |_, _, _| (),
@@ -609,7 +623,7 @@ impl Render for InputWindow {
                 let host = mouse_host.clone();
                 window.on_mouse_event(move |e: &ScrollEvent, phase, _, _| {
                     if phase == DispatchPhase::Capture && extent.scrolls() {
-                        let lines = wheel.rows(e.delta, LINE_HEIGHT, extent.shown);
+                        let lines = for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown);
                         if lines != 0 {
                             host.event(InputEvent::Scrolled(lines));
                         }
@@ -966,6 +980,25 @@ mod tests {
         cx.simulate_keystrokes("enter");
         let asked = host.asked();
         assert!(asked.iter().any(|e| matches!(e, Effect::Launch { request: LaunchRequest::Open(LaunchTarget::ShellFile { file, .. }), .. } if file.contains(&first[3]))), "{asked:?}");
+    }
+
+    /// A row lights up only under a pointer the person moved since they last typed.
+    #[gpui::test]
+    fn typing_puts_the_pointer_at_rest(cx: &mut TestAppContext) {
+        let host = SessionHost::summoned(&[r"C:\Tools\notes.exe", r"C:\Tools\notebook.exe"]);
+        let (shared, _view, window) = window(cx, host);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let to = |cx: &mut gpui::VisualTestContext, x: f32| cx.simulate_mouse_move(point(px(x), px(120.0)), None, gpui::Modifiers::default());
+        to(cx, 50.0);
+        assert!(!shared.pointer.moved(), "the window came up under it");
+        for typed in ["n", "器"] {
+            to(cx, 52.0);
+            to(cx, 54.0);
+            assert!(shared.pointer.moved());
+            cx.simulate_input(typed);
+            to(cx, 54.0);
+            assert!(!shared.pointer.moved(), "{typed}");
+        }
     }
 
     /// The empty box says what it searches while it is the launcher's own, and nothing while it is a plug-in's.
