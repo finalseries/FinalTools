@@ -13,7 +13,7 @@
 //!
 //! **Panel.** While a panel is open the input box is the plug-in's (the chip shows the plug-in's name, every change
 //! of the text is sent as `Input`), the session is left as it was, and Esc or Backspace on an empty box closes the
-//! panel; the window's hide closes it too. Closing tells the plug-in (`Close`) when it is idle and stops it
+//! panel, and nothing but the person, the plug-in or the store closes it (a hide keeps it). Closing tells the plug-in (`Close`) when it is idle and stops it
 //! ([`Stop`]) when it is at work, and a plug-in that does not finish its `Close` in [`CLOSE_GRACE`] is stopped then:
 //! the plug-in's thread always ends within a fuel slice of that. A plug-in that runs out of time
 //! (`Trap::Time`) leaves its panel up with 插件处理超时，已停止 until the person closes it; any other fault stops

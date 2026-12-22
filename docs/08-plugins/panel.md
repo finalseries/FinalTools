@@ -16,7 +16,7 @@ stands where a session stands (the mock), so the panel is tested and walked with
 | `ft-ui::picture` | `Picture::from_encoded`: PNG, JPEG, GIF, BMP and WebP (the kinds a plug-in may send), scaled down to 1,024 pixels a side |
 | `ft-launcher-win::app::plugins` | The installed plug-ins (`Installed`), the plug-in rows and their selection against the session's picks, the plug-in's thread around its session (`Running`), the open panel's state (the pictures, the reads on their way, the notice), the session's actions carried out (reads, writes, pictures, 打开所在文件夹) and the person's input, events and drops handed to it |
 | `ft-launcher-win::app::plugins::mock` | The mock plug-in (`desktop-tests` and the unit tests): echoes its input, lists the files dropped on it and reads the first back, shows a preview, sends a picture of its own, has a masked field, writes a file and shows its folder, runs out of time on 超时, works until stopped on 忙, closes itself |
-| `ft-launcher-win::app::gui`, `app.rs` | The rows in the scene, the keys the plug-ins take before the session, the window's height for a panel, the close on hide, the state file's lines |
+| `ft-launcher-win::app::gui`, `app.rs` | The rows in the scene, the keys the plug-ins take before the session, the window's height for a panel, the confirm step over a panel, the state file's lines |
 
 `ft-ui` and `ft-launcher-win` now depend on `ft-plugin-core`, and `ft-launcher-win` on `ft-plugin-host` (paths, in
 the workspace; `wasmi` was in the lockfile already). `ft-ui`'s `image` dependency names the five decoder features;
