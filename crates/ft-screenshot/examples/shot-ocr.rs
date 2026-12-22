@@ -535,7 +535,9 @@ fn pin(user: HWND, other: HWND) {
     host.pinned(1, true, 0);
     wait_front(pin);
     let r = rect(hint);
-    let at = (r.right - r.left - 20) | (((r.bottom - r.top) / 2) << 16);
+    // Inside the button at any scale.
+    let middle = (r.bottom - r.top) / 2;
+    let at = (r.right - r.left - middle) | (middle << 16);
     let start = Instant::now();
     for m in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
         unsafe { SendMessageW(hint, m, Some(WPARAM(1)), Some(LPARAM(at as isize))) };

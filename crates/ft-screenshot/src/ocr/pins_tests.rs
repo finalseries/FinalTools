@@ -192,11 +192,13 @@ fn wheel(pin: HWND, notches: i32, ctrl: bool) {
     send(pin, WM_MOUSEWHEEL, w, at as isize);
 }
 
-/// The button is at the right end.
+/// The button is at the right end. Half the height from there is inside it at
+/// any scale.
 fn click(hint: HWND, release_on_button: bool) {
     let r = rect(hint);
-    let at = |x: i32| (x | ((r.bottom - r.top) / 2) << 16) as isize;
-    let button = at(r.right - r.left - 20);
+    let middle = (r.bottom - r.top) / 2;
+    let at = |x: i32| (x | middle << 16) as isize;
+    let button = at(r.right - r.left - middle);
     send(hint, WM_LBUTTONDOWN, 1, button);
     send(
         hint,
