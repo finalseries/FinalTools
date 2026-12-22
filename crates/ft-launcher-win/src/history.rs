@@ -21,11 +21,13 @@ use ft_clip_core::search::{Caps, Cost, FastIndex, NameSource};
 use ft_clip_core::search::names::RowText;
 use ft_clip_core::search::{Filter, Item};
 use ft_clip_core::session::layout::{Layout, PREVIEW_PAD_DIP};
-use ft_clip_core::session::{Hit, ItemInfo, Request, Session, Status, View};
+use ft_clip_core::session::{Hit, ItemInfo, MenuItem, Request, Session, Status, View};
+use ft_clip_core::settings::TakeMode;
 use ft_clip_win::engine::{Engine, Preview, RowSummary};
 use ft_common::matcher::Matcher;
 use ft_common::text::Query;
 use ft_ui::history_window::{Lines, Marked, Preview as PreviewScene, PreviewBody, Row, Scene, PREVIEW_INFO};
+use ft_ui::listing::Extent;
 use ft_ui::picture::Picture;
 
 use crate::util::{guarded, log};
@@ -106,6 +108,8 @@ pub struct HistoryMode {
     pub readouts: Readouts,
     /// Preview texts handed to the window so far: each gets a number of its own, so the window starts it at its top.
     texts: u64,
+    /// What the status line says of the rows shown, as of the last answer.
+    counted: String,
 }
 
 impl HistoryMode {
@@ -123,6 +127,7 @@ impl HistoryMode {
             hold: false,
             readouts: Readouts::default(),
             texts: 0,
+            counted: String::new(),
         }
     }
 
@@ -368,10 +373,16 @@ impl HistoryMode {
             Some((_, at, doc @ Doc::Picture { .. })) if Some(*at) != pane => PreviewScene { info: doc.info().to_string(), body: PreviewBody::Waiting },
             Some((_, _, doc)) => PreviewScene { info: doc.info().to_string(), body: paint_body(doc, dpi) },
         });
-        let pinned = self.items.iter().filter(|i| i.zone == Zone::Pinned).count();
-        let status = if pinned > 0 { format!("共 {} 条，置顶 {pinned} 条", self.items.len()) } else { format!("共 {} 条", self.items.len()) };
+        // Until the answer to a new query comes the rows are the last one's, and so is what is said of them.
+        if !self.session.searching() {
+            let pinned = self.items.iter().filter(|i| i.zone == Zone::Pinned).count();
+            let narrowed = view.filter != Filter::All || Query::parse(self.session.text()).is_some();
+            self.counted = count_text(self.items.len(), pinned, narrowed.then_some(view.rows.len()));
+        }
+        let hints = hints(self.session.settings().take, view.selected.and_then(|s| view.rows.get(s)).map(|r| r.zone), self.items.is_empty());
+        let extent = Extent { top: view.top, shown: on_screen.len(), total: view.rows.len() };
         let chips = Filter::ORDER.iter().map(|f| (filter_label(*f), *f == view.filter)).collect();
-        Some(Scene { chips, rows, empty, preview, status })
+        Some(Scene { chips, rows, extent, empty, preview, status: self.counted.clone(), hints })
     }
 
     /// Test builds only: the history's lines of the state file the desktop tests read.
@@ -598,6 +609,37 @@ pub fn status_text(s: Status) -> &'static str {
     }
 }
 
+/// What the status line says of the history: `found` is how many rows a query or a type filter left.
+fn count_text(all: usize, pinned: usize, found: Option<usize>) -> String {
+    match (found, pinned) {
+        (Some(n), _) => format!("找到 {n} 条，共 {all} 条"),
+        (None, 0) => format!("共 {all} 条"),
+        (None, _) => format!("共 {all} 条，置顶 {pinned} 条"),
+    }
+}
+
+/// The keys the status line names, the most used first: what Enter does by the preferences and the other way to take,
+/// then what acts on the highlighted item, which is in `zone`. Without an item there is only the filter to change, and
+/// with an empty history nothing.
+fn hints(take: TakeMode, zone: Option<Zone>, empty: bool) -> Vec<(&'static str, &'static str)> {
+    let mut hints = Vec::new();
+    if let Some(zone) = zone {
+        hints.extend(match take {
+            TakeMode::Paste => [("Enter", "粘贴"), (MenuItem::CopyOnly.key_label(), "仅复制")],
+            TakeMode::CopyOnly => [("Enter", "仅复制"), (MenuItem::Paste.key_label(), "粘贴")],
+        });
+        hints.push(match zone {
+            Zone::Pinned => (MenuItem::Unpin.key_label(), "取消置顶"),
+            Zone::Normal => (MenuItem::Pin.key_label(), "置顶"),
+        });
+        hints.push((MenuItem::Delete.key_label(), "删除"));
+    }
+    if !empty {
+        hints.push(("Tab", "切换类型"));
+    }
+    hints
+}
+
 // ------------------------------------------------------------------------------------------------ worker
 
 pub enum Job {
@@ -767,6 +809,29 @@ mod tests {
         assert_eq!(ago(t(3_000), t(1_560)), "1 天前");
         // A time ahead of the clock (the clock was set back) reads as now.
         assert_eq!(ago(t(1), t(5)), "刚刚");
+    }
+
+    #[test]
+    fn the_status_line_counts_what_was_found() {
+        assert_eq!(count_text(128, 0, None), "共 128 条");
+        assert_eq!(count_text(128, 2, None), "共 128 条，置顶 2 条");
+        assert_eq!(count_text(128, 2, Some(0)), "找到 0 条，共 128 条");
+    }
+
+    /// The status line names the keys that do something now, and Enter by what the preferences make it do (REQ-278).
+    #[test]
+    fn req_277_the_status_line_names_the_keys_that_act_now() {
+        let keys = |h: &[(&'static str, &'static str)]| h.iter().map(|(k, d)| format!("{k} {d}")).collect::<Vec<_>>();
+        assert_eq!(
+            keys(&hints(TakeMode::Paste, Some(Zone::Normal), false)),
+            ["Enter 粘贴", "Shift+Enter 仅复制", "Ctrl+P 置顶", "Ctrl+D 删除", "Tab 切换类型"]
+        );
+        assert_eq!(
+            keys(&hints(TakeMode::CopyOnly, Some(Zone::Pinned), false)),
+            ["Enter 仅复制", "Ctrl+Enter 粘贴", "Ctrl+P 取消置顶", "Ctrl+D 删除", "Tab 切换类型"]
+        );
+        assert_eq!(keys(&hints(TakeMode::Paste, None, false)), ["Tab 切换类型"]);
+        assert!(hints(TakeMode::Paste, None, true).is_empty());
     }
 
     #[test]

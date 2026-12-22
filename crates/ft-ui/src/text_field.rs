@@ -211,6 +211,11 @@ impl TextField {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
     /// Replaces the text, caret at its end, and forgets the undo history: what the holder puts in the field is a new
     /// beginning. No [`TextFieldEvent::Changed`] is sent.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {

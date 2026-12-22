@@ -84,6 +84,7 @@ GPUI turns the management centre's title bar with the system's mode; the bar is 
 | Reading the system's switch | `ft-launcher-win`, `theme.rs`, the one reader of the system's look |
 | The theme's colours for GPUI | `ft-ui`, `theme.rs` |
 | Ground, edge, raised, accent, row mark; telling the system to blur | `ft-ui`, `glass.rs` |
+| The bar that says where a list is, the light under the pointer in the two lists | `ft-ui`, `listing.rs` |
 
 The blur is GPUI's own `WindowBackgroundAppearance::Blurred`; no dependency and no feature was added.
 
@@ -94,9 +95,9 @@ The blur is GPUI's own `WindowBackgroundAppearance::Blurred`; no dependency and 
   instead would mean capturing whatever the person has open at every summon, and a picture that goes stale.
 - **It does not move.** There is no motion between states, as `docs/07-gpui`, section 6 set aside. A selection that
   slides would also leave its text for a moment on neither ground it was checked on.
-
-- **The rows of the input and history windows do not light up under the pointer.** Those windows come up under a pointer
-  that is standing still, and a second marked row beside the selected one would say something nobody asked.
+- **A pointer at rest lights nothing in the input and history windows.** They come up under wherever the pointer is
+  standing, and a second marked row beside the selected one would say something nobody asked. Their rows light up once
+  the person has moved the pointer in this showing, and not while they type (`ft-ui`, `listing::Pointer`).
 
 ## 7. Looking at it
 

@@ -15,6 +15,7 @@ use ft_ui::gpui::{
     self, div, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, size, App, Bounds,
     Context, Render, Window, WindowBounds, WindowKind, WindowOptions,
 };
+use ft_ui::listing::Extent;
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{Notice, PanelScene};
 use ft_ui::{centre, history_window as history, input_window as input, theme};
@@ -190,8 +191,15 @@ impl input::InputHost for Input {
                 glyph: '\u{E72E}',
             },
         ];
+        // The lines the bar is for: the seven shown of a longer list.
+        let extent = Extent {
+            top: 2,
+            shown: lines.len(),
+            total: 14,
+        };
         input::Scene {
             lines,
+            extent,
             chip: Some("3 个文件".into()),
             ..Default::default()
         }
@@ -358,7 +366,44 @@ impl history::HistoryHost for History {
                     false,
                     false,
                 ),
+                row(
+                    6,
+                    "文本",
+                    input::Marked::plain("cargo test --locked -p ft-ui"),
+                    "终端  ·  3 小时前",
+                    false,
+                    false,
+                ),
+                row(
+                    7,
+                    "文本",
+                    input::Marked::plain("会议纪要：下周三前确认图标"),
+                    "记事本  ·  昨天",
+                    false,
+                    false,
+                ),
+                row(
+                    8,
+                    "文件",
+                    input::Marked::plain("报价单.xlsx"),
+                    "资源管理器  ·  2 天前",
+                    false,
+                    false,
+                ),
+                row(
+                    9,
+                    "文本",
+                    input::Marked::plain("#5B5BD6"),
+                    "浏览器  ·  2 天前",
+                    false,
+                    false,
+                ),
             ],
+            extent: Extent {
+                top: 0,
+                shown: 9,
+                total: 128,
+            },
             empty: None,
             preview: Some(history::Preview {
                 info: "记事本  ·  今天 14:20  ·  96 字".into(),
@@ -368,7 +413,14 @@ impl history::HistoryHost for History {
                     pieces: pieces.into(),
                 }),
             }),
-            status: "共 128 条  ·  Enter 粘贴  ·  Ctrl+P 置顶  ·  Ctrl+D 删除".into(),
+            status: "共 128 条，置顶 1 条".into(),
+            hints: vec![
+                ("Enter", "粘贴"),
+                ("Shift+Enter", "仅复制"),
+                ("Ctrl+P", "置顶"),
+                ("Ctrl+D", "删除"),
+                ("Tab", "切换类型"),
+            ],
         }
     }
 
@@ -624,7 +676,7 @@ fn main() {
             "history" => history::open(cx, Rc::new(History), move |h| {
                 let h = h.expect("the window");
                 h.set_rounded(true);
-                show(h.hwnd(), 760.0, 436.0, &palette);
+                show(h.hwnd(), 760.0, 480.0, &palette);
             }),
             "centre" => centre::open(
                 cx,

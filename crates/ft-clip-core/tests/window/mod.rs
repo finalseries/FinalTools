@@ -239,6 +239,14 @@ pub fn five() -> W {
     w
 }
 
+/// `n` texts, the window shown over them.
+pub fn numbered(n: usize) -> W {
+    let labels: Vec<String> = (1..=n).map(|i| format!("item {i}")).collect();
+    let mut w = W::plain(texts(&labels.iter().map(String::as_str).collect::<Vec<_>>()));
+    w.summon();
+    w
+}
+
 pub fn shown(fx: &[Effect]) -> Option<ft_common::placement::Placement> {
     fx.iter().find_map(|e| match e {
         Effect::Show { placement, .. } => Some(*placement),

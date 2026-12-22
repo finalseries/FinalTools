@@ -17,6 +17,7 @@ use gpui::{
 };
 
 use crate::glass::{self, Backdrop, Glassy};
+use crate::listing;
 use crate::picture::Picture;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
@@ -936,6 +937,7 @@ impl Centre {
                 })
                 .track_scroll(&handle)
                 .size_full();
+                let scrolled = handle.0.borrow().base_handle.clone();
                 frame(pressable(("ft-list", id as usize), &look, |_| {}))
                     .cursor_default()
                     .when(sortable, |d| {
@@ -960,6 +962,7 @@ impl Centre {
                         }
                     })
                     .child(list)
+                    .child(listing::bar_of_scroll(scrolled, &t))
                     .into_any_element()
             }
             Item::Box { text, rows } => div()
@@ -1091,6 +1094,7 @@ impl Render for Centre {
             .child(rail)
             .children(tabs)
             .child(page)
+            .child(listing::bar_of_scroll(self.scroll.clone(), &t))
     }
 }
 

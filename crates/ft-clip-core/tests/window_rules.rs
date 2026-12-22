@@ -330,3 +330,58 @@ fn a_take_answered_after_the_window_was_hidden_pastes_nothing() {
     s.handle(Event::Replaced);
     assert_eq!(s.handle(Event::TakeDone(Err(Refusal::ClipboardBusy))), vec![Effect::Notify(Notice::Refused(Refusal::ClipboardBusy))]);
 }
+
+/// The wheel moves the list and stops at its ends; the one highlighted row is always one of the rows on the screen
+/// (REQ-273), so Enter takes what is seen.
+#[test]
+fn the_wheel_moves_the_list_and_the_highlight_stays_in_sight() {
+    let mut w = numbered(20);
+    let visible = w.s.layout().unwrap().rows as usize;
+    assert_eq!(visible, 9);
+    let at = |w: &W| (w.s.view().top, w.s.view().selected.unwrap());
+    // At the top there is nowhere further up, and nothing to draw again.
+    assert!(w.ev(Event::Scrolled(-3)).is_empty());
+    // The highlighted row leaves by the top: the first row on the screen has it.
+    assert_eq!(w.ev(Event::Scrolled(3)), [Effect::Redraw]);
+    assert_eq!(at(&w), (3, 3));
+    // A row still on the screen keeps it.
+    w.key(Key::Down);
+    w.key(Key::Down);
+    w.ev(Event::Scrolled(1));
+    assert_eq!(at(&w), (4, 5));
+    // Past the end is the end, by any distance.
+    w.ev(Event::Scrolled(i32::MAX));
+    assert_eq!(at(&w), (11, 11));
+    assert!(w.ev(Event::Scrolled(1)).is_empty());
+    // And up again: the last row on the screen has it.
+    w.ev(Event::Scrolled(-6));
+    assert_eq!(at(&w), (5, 11));
+    w.ev(Event::Scrolled(i32::MIN));
+    assert_eq!(at(&w), (0, 8));
+    let id = w.s.view().rows[8].id;
+    assert_eq!(w.s.handle(Event::Key { key: Key::Enter, mods: Mods::NONE, composing: false }), [Effect::Take { id, mode: ft_clip_core::settings::TakeMode::Paste }]);
+}
+
+#[test]
+fn a_list_that_fits_or_is_empty_or_hidden_does_not_move() {
+    let mut w = five();
+    assert!(w.ev(Event::Scrolled(2)).is_empty());
+    assert_eq!((w.s.view().top, w.s.view().selected), (0, Some(0)));
+    w.type_text("zzz");
+    assert!(w.rows().is_empty());
+    assert!(w.ev(Event::Scrolled(2)).is_empty());
+    let mut w = numbered(20);
+    w.key(Key::Escape);
+    assert!(w.ev(Event::Scrolled(2)).is_empty());
+}
+
+/// Deleting at the end of a scrolled list leaves no empty rows under it while others are above.
+#[test]
+fn a_list_that_got_shorter_fills_the_screen() {
+    let mut w = numbered(12);
+    w.ev(Event::Scrolled(i32::MAX));
+    w.key(Key::Down);
+    assert_eq!((w.s.view().top, w.s.view().selected), (3, Some(4)));
+    w.chord(Key::D, Mods::CTRL);
+    assert_eq!((w.s.view().top, w.s.view().selected, w.s.view().rows.len()), (2, Some(4), 11));
+}

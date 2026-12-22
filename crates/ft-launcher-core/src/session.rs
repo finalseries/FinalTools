@@ -216,6 +216,35 @@ impl View {
             self.top = l + 1 - visible;
         }
     }
+
+    /// Moves the lines by `lines`, down when above 0, and no further than their ends. A selected pick that would leave
+    /// the `visible` lines gives the selection to the nearest pick on them: the one selected pick is always one that is
+    /// seen (REQ-67, REQ-69), so Enter never opens a row off the screen.
+    fn scroll(&mut self, lines: i32, visible: usize) {
+        let visible = visible.max(1);
+        let Some(s) = self.selected else { return };
+        let top = self.top.saturating_add_signed(lines as isize).min(self.lines.len().saturating_sub(visible));
+        if top == self.top {
+            return;
+        }
+        let down = top > self.top;
+        self.top = top;
+        let at: Vec<usize> = self.picks().map(|(l, _)| l).collect();
+        let shown = top..top + visible;
+        if at.get(s).is_some_and(|l| shown.contains(l)) {
+            return;
+        }
+        // The picks on the lines shown are neighbours: `first` is the first of them, `end` one past the last.
+        let first = at.partition_point(|l| *l < shown.start);
+        let end = at.partition_point(|l| *l < shown.end);
+        if first == end {
+            // Headings alone: on to the next pick the way the lines went.
+            self.selected = Some(if down { first.min(at.len() - 1) } else { first.saturating_sub(1) });
+            self.reveal(visible);
+        } else {
+            self.selected = Some(if s < first { first } else { end - 1 });
+        }
+    }
 }
 
 /// The item menu of one entry (REQ-71, REQ-31 to REQ-34).
@@ -429,6 +458,9 @@ pub enum Event {
     RowClicked(usize),
     /// The item menu of pick `n`; an action has none.
     RowMenu(usize),
+    /// The wheel asked for the result lines to move this many lines, down when above 0. It does nothing in a confirm
+    /// step, whose lines all show.
+    Scrolled(i32),
     /// A choice from the item menu shown for this entry; it does nothing once the entry is gone.
     MenuChosen { key: EntryKey, item: MenuItem },
     WindowMenu,
@@ -1047,6 +1079,17 @@ impl Session {
                 if self.visible && n < self.view.pick_count() && self.may_open(n, made) {
                     self.view.selected = Some(n);
                     self.open(now_ms, n, &mut out);
+                }
+            }
+            Event::Scrolled(lines) => {
+                if self.visible && self.asking.is_none() {
+                    let was = (self.view.top, self.view.selected);
+                    self.view.scroll(lines, self.visible_lines());
+                    if was != (self.view.top, self.view.selected) {
+                        // A press made on what was there before opens nothing that came under the pointer since.
+                        self.last_press = None;
+                        out.push(Effect::Redraw);
+                    }
                 }
             }
             Event::RowMenu(n) => {
@@ -2108,6 +2151,8 @@ fn to_confirm(e: &Event) -> ToConfirm {
         }
         // The rows behind the step change; the step stays.
         Event::Front(_) | Event::FrontShown { .. } => ToConfirm::Keeps,
+        // The step has no line to scroll to; a wheel that still turns does not close it.
+        Event::Scrolled(_) => ToConfirm::Keeps,
         Event::CatalogReady(_)
         | Event::UserItemsChecked(_)
         | Event::LaunchFinished { .. }
