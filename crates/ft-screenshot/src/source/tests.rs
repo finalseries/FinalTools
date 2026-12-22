@@ -453,6 +453,8 @@ fn a_press_while_the_dialog_goes_away_opens_the_next_one() {
     // Not on top of a capture.
     b.poll(true);
     assert!(b.dialog() && fakes.opened.try_recv().is_err());
+    // Still the same request.
+    b.desk.pin_file(false, HWND(40 as *mut _)).unwrap();
     b.poll(false);
     assert_eq!(opened(), 20);
     assert!(b.dialog());
@@ -489,4 +491,26 @@ fn the_time_limit_counts_from_the_arrival_and_not_from_when_it_is_heard_of() {
         b.wait();
         assert_eq!(b.pins().len(), 1);
     }
+}
+
+#[test]
+fn files_that_load_together_do_not_end_each_others_time() {
+    let mut b = Bench::new();
+    let mut start = |now| {
+        let request = Request {
+            topmost: true,
+            _loading: None,
+        };
+        b.desk.jobs.start(request, Stage::Loading, now).unwrap()
+    };
+    let (first, second) = (start(0), start(1_000));
+    // The first one was in time, but the second one was quicker to say so.
+    for (id, at) in [(second, 30_001), (first, 29_999)] {
+        let entered = Event::Entered(id, Stage::Loading, at);
+        b.desk.events.0.send(entered).unwrap();
+    }
+    b.pass(30_001);
+    b.poll(false);
+    assert!(b.notices.is_empty());
+    assert!(b.desk.jobs.finish(first).is_some() && b.desk.jobs.finish(second).is_some());
 }

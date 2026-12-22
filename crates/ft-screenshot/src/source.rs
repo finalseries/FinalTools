@@ -35,6 +35,10 @@ use windows::Win32::{
     System::IO::CancelSynchronousIo,
 };
 
+const STALLED: Notice = Notice::PinFailed {
+    reason: PinError::Unreadable,
+};
+
 /// Reads one picture and blocks until then. Called on other threads.
 pub type Reader = Arc<dyn Fn() -> Result<Pixels, Notice> + Send + Sync>;
 
@@ -115,6 +119,8 @@ enum Event {
     Refused,
     /// At this time, however late it is heard of.
     Entered(JobId, Stage, u64),
+    /// More arrived, but only after the time limit.
+    Late(JobId),
     Finished(JobId, Result<Picture, Notice>),
 }
 
@@ -194,9 +200,12 @@ impl Desk {
     /// Opens the dialog, or brings the open one to the front. `back` is where
     /// the user was before (SC-REQ-910).
     pub fn pin_file(&mut self, topmost: bool, back: HWND) -> Result<(), Notice> {
+        if self.again.is_some() {
+            return Ok(());
+        }
         if let Some((window, _)) = &self.dialog {
             if window.closed() {
-                self.again.get_or_insert((topmost, back));
+                self.again = Some((topmost, back));
             } else {
                 window.to_front();
             }
@@ -265,7 +274,18 @@ impl Desk {
         let started = std::thread::Builder::new()
             .name("shot-source".into())
             .spawn(move || {
-                let read = read(&mut |stage| report(Event::Entered(id, stage, clock())));
+                // Kept here as well: the UI thread may hear of all this at once.
+                let (mut stage, mut entered) = (stage, now);
+                let read = read(&mut |next| {
+                    let at = clock();
+                    let limit = stage.limit().unwrap_or(u64::MAX);
+                    if at.saturating_sub(entered) >= limit {
+                        report(Event::Late(id));
+                    } else {
+                        report(Event::Entered(id, next, at));
+                    }
+                    (stage, entered) = (next, at);
+                });
                 report(Event::Finished(id, read.and_then(Picture::new)));
             });
         started.map_err(|_| {
@@ -304,11 +324,13 @@ impl Desk {
                     reason: PinError::WebAddress,
                 }),
                 Event::Entered(id, stage, at) => {
-                    // This may be heard of long after it came too late.
-                    self.expire(at, notify);
                     self.jobs.enter(id, stage, at);
                     Ok(())
                 }
+                Event::Late(id) => match self.jobs.finish(id) {
+                    Some(_) => Err(STALLED),
+                    None => Ok(()),
+                },
                 Event::Finished(id, result) => match self.jobs.finish(id) {
                     Some(request) => result.and_then(|picture| self.keep(picture, request.topmost)),
                     // Given up before.
@@ -319,7 +341,10 @@ impl Desk {
                 notify(notice);
             }
         }
-        self.expire(now, notify);
+        // Only a file that stopped arriving has a limit here (SC-EDGE-908).
+        while self.jobs.expire(now).is_some() {
+            notify(STALLED);
+        }
         if !capturing && self.dialog.is_none() && !board.dialog_open() {
             if let Some((topmost, back)) = self.again.take() {
                 if let Err(notice) = self.open(topmost, back) {
@@ -338,15 +363,6 @@ impl Desk {
             if board.create_centered(picture.image, topmost).is_ok() && picture.reduced {
                 notify(Notice::PinReducedDepth);
             }
-        }
-    }
-
-    /// Only a file that stopped arriving has a limit here (SC-EDGE-908).
-    fn expire(&mut self, now: u64, notify: &mut dyn FnMut(Notice)) {
-        while self.jobs.expire(now).is_some() {
-            notify(Notice::PinFailed {
-                reason: PinError::Unreadable,
-            });
         }
     }
 
