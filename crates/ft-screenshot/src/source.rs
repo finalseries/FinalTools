@@ -117,6 +117,11 @@ impl Desk {
         Ok(())
     }
 
+    /// Instead of `poll`, to have it called after the next dispatch.
+    pub fn poll_again(&self) {
+        (self.wake)();
+    }
+
     /// Call after every dispatch, once a finished capture has brought the pins
     /// it had hidden back. `capturing` holds new pins up, but no failure.
     pub fn poll(&mut self, board: &mut PinBoard, capturing: bool, notify: &mut dyn FnMut(Notice)) {

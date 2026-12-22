@@ -290,7 +290,12 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             }
         }
         output.after_dispatch();
-        desk.poll(&mut board, capture.is_some(), &mut notify);
+        // The answer to a press goes out before anything that comes of it.
+        if unanswered {
+            desk.poll_again();
+        } else {
+            desk.poll(&mut board, capture.is_some(), &mut notify);
+        }
         let copying = board.poll_copies(time);
         let copying = recognition.poll(&board, language.as_deref(), time, &mut notify) || copying;
         #[cfg(feature = "shot-test-actions")]

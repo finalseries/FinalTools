@@ -33,10 +33,16 @@ const WIDTH: usize = 400;
 const HEIGHT: usize = 300;
 static DELAY: AtomicU64 = AtomicU64::new(0);
 
+/// Ends the program unless Enter was really pressed.
 fn ask(prompt: &str) {
     print!("{prompt}，按 Enter 繼續…");
     let _ = std::io::stdout().flush();
-    let _ = std::io::stdin().read_line(&mut String::new());
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    if read.is_err() || !line.ends_with('\n') {
+        println!("沒有確認，已取消");
+        std::process::exit(1);
+    }
 }
 
 /// Every pixel tells where it belongs: a gradient within four coloured corners.

@@ -12,17 +12,18 @@ use std::{
     fs::File,
     io::{self, Write},
     os::windows::io::AsHandle,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 use windows::{
     core::w,
     Win32::{
-        Foundation::{HGLOBAL, HWND},
+        Foundation::{GetLastError, SetLastError, ERROR_SUCCESS, HGLOBAL, HWND},
         System::{
             DataExchange::{CloseClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard},
             Diagnostics::Debug::{SetErrorMode, SEM_NOGPFAULTERRORBOX},
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-            Threading::ExitProcess,
+            Threading::{ExitProcess, GetCurrentProcess, TerminateProcess},
         },
         UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE},
     },
@@ -34,8 +35,9 @@ const RETRY: Duration = Duration::from_millis(10);
 /// The Windows calls, so that tests need no clipboard.
 trait Clipboard {
     fn open(&mut self) -> bool;
-    /// The picture formats, in the order of the clipboard.
-    fn formats(&self) -> Vec<u32>;
+    /// The picture formats, in the order of the clipboard. `Error::Damaged`
+    /// if they cannot be listed.
+    fn formats(&self) -> Result<Vec<u32>, Error>;
     /// `Error::Damaged` if the source does not deliver.
     fn copy(&mut self, format: u32) -> Result<Vec<u8>, Error>;
     fn close(&mut self);
@@ -70,16 +72,20 @@ fn serve(clipboard: &mut impl Clipboard, pipe: &mut impl Write, limit: Duration)
     }
     say(Tag::Opened)?;
     let listed = clipboard.formats();
-    let copies = format::plan(&listed).map(|plan| copy(clipboard, plan, &listed));
+    let copies = listed.and_then(|listed| {
+        format::plan(&listed)
+            .map(|plan| copy(clipboard, plan, &listed))
+            .transpose()
+    });
     clipboard.close();
-    let Some(copies) = copies else {
+    if matches!(copies, Ok(None)) {
         return say(Tag::NoImage);
-    };
+    }
     say(Tag::Copied)?;
-    match copies.and_then(decode) {
+    match copies.and_then(|copies| decode(copies.ok_or(Error::Damaged)?)) {
         Ok(pixels) => send(pipe, &pixels),
         Err(Error::OutOfMemory) => say(Tag::OutOfMemory),
-        // There is a picture format, so this is not "no picture".
+        // This is not known to be "no picture".
         Err(Error::Unsupported | Error::Damaged) => say(Tag::Unreadable),
     }
 }
@@ -117,7 +123,27 @@ fn decode(copies: Copies) -> Result<Pixels, Error> {
     }
 }
 
-struct System(HWND);
+struct System {
+    window: HWND,
+    /// Dropped when the clipboard is closed.
+    open: Option<mpsc::Sender<()>>,
+}
+
+/// Ends the process if the clipboard is still open at the limit. The program
+/// that started it does so as well, unless it has ended itself by then.
+fn guard(limit: Duration) -> io::Result<mpsc::Sender<()>> {
+    let (open, closed) = mpsc::channel::<()>();
+    std::thread::Builder::new().spawn(move || {
+        if closed.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // SAFETY: only this process, whose end releases the clipboard. The
+            // other thread is stuck in a system call.
+            unsafe {
+                let _ = TerminateProcess(GetCurrentProcess(), 1);
+            }
+        }
+    })?;
+    Ok(open)
+}
 
 impl System {
     /// With a null window, another program can open the clipboard at the same
@@ -141,21 +167,40 @@ impl System {
                 None,
             )?
         };
-        Ok(Self(window))
+        Ok(Self { window, open: None })
     }
 }
 
 impl Clipboard for System {
     fn open(&mut self) -> bool {
-        unsafe { OpenClipboard(Some(self.0)) }.is_ok()
+        if unsafe { OpenClipboard(Some(self.window)) }.is_err() {
+            return false;
+        }
+        let limit = Duration::from_millis(Stage::Reading.limit().unwrap_or(0));
+        self.open = guard(limit).ok();
+        if self.open.is_none() {
+            self.close();
+        }
+        self.open.is_some()
     }
 
     /// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumclipboardformats
-    fn formats(&self) -> Vec<u32> {
-        let next = |after| Some(unsafe { EnumClipboardFormats(after) }).filter(|&f| f != 0);
-        std::iter::successors(next(0), |&format| next(format))
-            .filter(|f| [format::BITMAP, format::DIB, format::V5].contains(f))
-            .collect()
+    fn formats(&self) -> Result<Vec<u32>, Error> {
+        let (mut listed, mut at) = (Vec::new(), 0);
+        loop {
+            // SAFETY: plain calls. Zero means the end, or a failure.
+            let error = unsafe {
+                SetLastError(ERROR_SUCCESS);
+                at = EnumClipboardFormats(at);
+                GetLastError()
+            };
+            match at {
+                0 if error == ERROR_SUCCESS => return Ok(listed),
+                0 => return Err(Error::Damaged),
+                format::BITMAP | format::DIB | format::V5 => listed.push(at),
+                _ => {}
+            }
+        }
     }
 
     /// The contents come from another program. Only their length is trusted,
@@ -184,6 +229,7 @@ impl Clipboard for System {
         unsafe {
             let _ = CloseClipboard();
         }
+        self.open = None;
     }
 }
 
@@ -197,6 +243,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         busy: usize,
+        unlisted: bool,
         blocks: Vec<(u32, Result<Vec<u8>, Error>)>,
         steps: Vec<String>,
     }
@@ -208,8 +255,11 @@ mod tests {
             self.busy = self.busy.saturating_sub(1);
             free
         }
-        fn formats(&self) -> Vec<u32> {
-            self.blocks.iter().map(|(f, _)| *f).collect()
+        fn formats(&self) -> Result<Vec<u32>, Error> {
+            if self.unlisted {
+                return Err(Error::Damaged);
+            }
+            Ok(self.blocks.iter().map(|(f, _)| *f).collect())
         }
         fn copy(&mut self, format: u32) -> Result<Vec<u8>, Error> {
             self.steps.push(format!("copy {format}"));
@@ -330,6 +380,12 @@ mod tests {
             assert_eq!(said.last(), Some(&(tag as u8)));
             assert_eq!(steps.last().unwrap(), "close");
         }
+        let (said, steps) = run(Fake {
+            unlisted: true,
+            ..Fake::default()
+        });
+        assert_eq!(said.last(), Some(&(Tag::Unreadable as u8)));
+        assert_eq!(steps, ["open", "close"]);
     }
 
     #[test]

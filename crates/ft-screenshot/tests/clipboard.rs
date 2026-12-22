@@ -622,6 +622,17 @@ mod on_station {
             helper.waits(Duration::from_millis(1_800));
             helper.end();
         }
+        // Nobody is left to end the reading process, so it does that itself.
+        {
+            let _source = Source::new(vec![Block::Late(format::V5, Duration::from_secs(4))]);
+            let start = Instant::now();
+            // It got as far as opening the clipboard.
+            assert_eq!(read().err(), Some(2));
+            let taken = start.elapsed().as_millis();
+            assert!((3_000..3_600).contains(&taken), "{taken}");
+            assert!(unsafe { OpenClipboard(None) }.is_ok());
+            unsafe { CloseClipboard() }.unwrap();
+        }
         let mut helper = Helper::new();
         let source = Source::new(vec![Block::Late(format::V5, Duration::from_secs(4))]);
         let start = Instant::now();
