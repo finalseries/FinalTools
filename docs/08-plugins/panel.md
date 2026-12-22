@@ -124,16 +124,26 @@ after keystrokes.
 - **Opening.** What followed the keyword on the line goes into the box and to the plug-in as its first `input`
   (`关键字 文字`). The chip shows the plug-in's name; every change of the box is sent as `input`, whole. The session
   is left as it was (it still holds the typed line, hidden under the panel).
-- **Closing.** Esc, Backspace on the empty box (REQ-330's gesture, on the chip), the plug-in's own `close`, a fault
-  of its, and the window's hide each close the panel. A plug-in at work then (a call on its thread not answered
+- **Closing.** Only what the person does to the panel, or the plug-in itself, closes it: the × beside the plug-in's
+  name in the box's row (`InputEvent::ChipClosed`; the chip of an attachment has none), Backspace on the empty box
+  (REQ-330's gesture, on the chip), Esc, the plug-in's own `close`, a fault of its, and the store changing, removing or
+  switching off the plug-in. A plug-in at work then (a call on its thread not answered
   yet) is stopped at once with its session's `Stop`; an idle one is told `close`, and stopped if it has not finished
   in two seconds (`plugins::CLOSE_GRACE`). Either way its thread ends within a fuel slice of the stop (a few
   hundredths of a second in a release build) and the session, the module and its memory go with it; the window
   never waits for it. The box is emptied,
   the session is told the empty text (so the next Esc hides the window, REQ-04 as before), and the window takes the
-  lines' height again. Hiding (a deactivation, a launch, Esc on the empty box) closes the panel before the hide.
+  lines' height again.
   Alt+F4, `SC_CLOSE` and `WM_CLOSE` act as Esc (D10), so with a panel open they close the panel the same way; a
   held Alt+F4 closes nothing more.
+- **A hide keeps the panel** (the owner's ruling of 2026-12-22, for every plug-in). The hotkey, a launch, a tool or
+  the settings opening hide the window and leave the panel open: the plug-in goes on with what it is doing, its
+  requests, reads and writes are answered, and its new trees are kept. The next summon shows the panel as it is then,
+  with the box holding the plug-in's input, however long the window was hidden (01's input retention is about the
+  session's text, which is not in the box). A plug-in that closes itself while the window is hidden leaves the
+  launcher's empty box for the next summon. The panel's memory is held until it closes, and so is the update's idle
+  install (`Plugins::busy`): a restart would close the panel. The install at 退出 and at the next start is as before,
+  and ending the program ends the plug-in.
 - **The window stays while a panel is open** (a change of 01's hide on deactivation, the coordinator's ruling of
   2026-12-19): the person opens the panel and then drags a picture in from File Explorer, whose press takes the
   activation. So while a panel is open, losing the activation to another program's window does not hide the input
@@ -141,12 +151,13 @@ after keystrokes.
   as before. Once the panel is closed the next deactivation hides again, and a panel that closes while another
   window has the activation (the plug-in's own `close`, a fault) hides the window then, as that deactivation would
   have.
-- **A confirm step comes first.** A command hotkey whose action asks first can be pressed while a panel is open; the
-  session goes into its confirm step, and at the end of that event the panel yields: it closes (the plug-in is told),
-  the box shows empty while the step shows (D8: the session emptied it as the step opened and keeps its text), and
-  the step is drawn and takes the keys as it does over the result lines. A cancel (取消, Esc, a click elsewhere,
-  typing) shows the query again, the session's text the panel opened with, by the session's own showing. The scene
-  also draws a confirm step before a panel, and the plug-in keys leave every key to the step.
+- **A confirm step comes first.** A command hotkey whose action asks first can be pressed while a panel is open, the
+  window shown or hidden. The step is drawn and takes the keys, the presses and the typing as it does over the result
+  lines, and the box shows empty (D8). The panel stays open under it (`cover_with_step`), and what the person typed and
+  chose in it is kept (`Scene::covered`). When the step goes (取消, Esc, a click elsewhere, typing, a summon) the panel
+  and the plug-in's input are back, or the window hides again if it was hidden. Losing the activation hides the window
+  with the step, as it does without a panel. A panel that closes under a step leaves the step standing, and the
+  session's query comes back after it.
 - **A summon while a panel is open keeps the box.** The hotkey pressed while the window shows a panel but another
   program is in front brings the window forward with the panel and the box as they are: the session's showing
   carries its text (the query the panel opened with), which would put back the line the plug-in no longer has, so
@@ -257,7 +268,7 @@ unanswered.
 
 **Generations.** Each open panel's session has a generation, a number the window gives it when it opens; the
 plug-in's thread and the I/O and HTTP threads share the live one. It ends (no generation is live) when the panel
-closes (Esc, the hide, a confirm step, the plug-in's own close, a fault that closes it), when the plug-in runs out of
+closes (Esc, the ×, the plug-in's own close, a fault that closes it), when the plug-in runs out of
 time or is stopped while the panel stays (`Time`, `Cancelled`; the plug-in's thread ends it itself, before the window
 hears of the fault), and when a rescan finds the plug-in removed, switched off or updated. A rescan that finds it
 still installed as it was keeps the generation: its session goes on, and the answers it waits for are its own. Every piece of work
@@ -374,8 +385,8 @@ all of them at once); a piece past it is refused as one past its own limit is.
   round 1: an exact keyword first (`tiny` before `tinyimg`), the
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures
-  decoded off the thread a few at a time within the limit and let go with the tree, a confirm step closing an open
-  panel (`app.rs`, with the real session), a deactivation hiding the window only while no panel is open, Alt+F4 closing a panel and Shift+F10 on a plug-in row (`gui.rs`); and in
+  decoded off the thread a few at a time within the limit and let go with the tree, a confirm step over an open
+  panel keeping it (`app.rs`, with the real session), a deactivation hiding the window only while no panel is open, Alt+F4 closing a panel and Shift+F10 on a plug-in row (`gui.rs`); and in
   `ft-launcher-core`, reserved lines keeping the session's selection inside the lines left. Fix round 2: two clicks
   queued with no settle between them, only the first reaching the plug-in, and every stale event and drop behind it
   dropped by the plug-in's thread; a drop filtered on the I/O thread before the one file is taken (a gone or
@@ -385,14 +396,15 @@ all of them at once); a piece past it is refused as one past its own limit is.
   than the reads' limit waiting; HTTP answers waiting for the session bounded and one past the bytes told
   `too_large`; the same picture three times in a batch decoded once and a second batch's decode counted beside the
   first's; a small PNG that says 5,000 pixels a side not decoded; an unreadable `disabled.txt` keeping the last list;
-  the box empty during a confirm step over a panel and the query back after Esc, and a summon while a panel is open
+  the box empty during a confirm step over a panel and the plug-in's input back after Esc, typing or a summon, and a summon while a panel is open
   keeping the plug-in's input (`app.rs`, through the session's own effects). Fix round 3: answers counted from the
   moment the HTTP thread has them, before the window polls (three answers of 10 bytes waiting in the channel to
   the window are 30 bytes counted); with most of what may wait already waiting, request after request finishing
   while the window takes nothing, the answers waiting never past their limit, each request keeping its place from
   body to answer and the ones past it told `too_large`; writes and a sent picture counted while their batch waits for
-  the window, a write past the writes' limit holding nothing; the confirm step's box taking what the panel's yield
-  gives it (`app.rs`, the same effects `yield_to_confirm` applies). Fix round 4: exactly 512 MiB held across three
+  the window, a write past the writes' limit holding nothing; a hide keeping the panel and its input, for a day and
+  with a confirm step shown from hidden in between (`app.rs`); in `ft-ui`, the × told once and drawn for a plug-in's
+  chip only, and a covered panel coming back with what was typed in it. Fix round 4: exactly 512 MiB held across three
   kinds, one byte more of any kind refused and an answer one byte past it told `too_large`, and what was let go held
   again; three reads one after another, each asked for in answer to the last and each counted as just over half the
   reads' limit, all answered; a request asked for in answer to each of the first answers while every request's

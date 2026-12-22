@@ -1619,7 +1619,8 @@ impl Plugins {
         self.open.is_some()
     }
 
-    /// Closing a panel may leave its thread or I/O running beyond the last visible frame.
+    /// Whether the program must not restart on its own now. An open panel counts with the window hidden too: only the
+    /// person closes it, at work or not. Closing one may leave its thread or I/O running beyond the last visible frame.
     pub(super) fn busy(&self) -> bool {
         self.is_open() || self.pending != 0 || self.alive.load(Ordering::Acquire) != 0
             || LIVE.with(|live| live.try_borrow().map_or(true, |state| state.as_ref().is_some_and(|s| s.job.is_some())))
@@ -1831,7 +1832,7 @@ impl Plugins {
         Outcome::default()
     }
 
-    /// The person closes the panel (Esc, the window's hide, Alt+F4, a confirm step): the session's generation ends at
+    /// The person closes the panel (Esc, Backspace on the empty box, the ×, Alt+F4): the session's generation ends at
     /// once (nothing queued for it is carried out), a plug-in at work is stopped at once, and an idle one is told
     /// `Close` and stopped if it is not done in [`CLOSE_GRACE`] (at once when the grace's thread cannot start). Its
     /// thread ends within a fuel slice of the stop, and the session goes with it. What the panel held goes now.
@@ -2977,7 +2978,7 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #61, Stop: closing the panel (Esc, the window's hide) while the plug-in is at work stops it at once; its
+    /// #61, Stop: closing the panel (Esc, the ×) while the plug-in is at work stops it at once; its
     /// thread ends within moments, not when the work would have.
     #[test]
     fn closing_a_plugin_at_work_stops_it() {

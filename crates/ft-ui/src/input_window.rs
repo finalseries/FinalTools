@@ -44,6 +44,10 @@ const LOGO_MIN_FIELD: f32 = 10.0 * FIELD_FONT;
 /// The chip: its widest box and the space inside it left and right of its label.
 const CHIP_MAX: f32 = 160.0;
 const CHIP_PAD: f32 = 8.0;
+/// The × of a plug-in's chip: the width of the box that takes the click, and its glyph in [`GLYPH_FONT`].
+const CHIP_CLOSE: f32 = 24.0;
+const CLOSE_GLYPH: &str = "\u{E711}";
+const CLOSE_SIZE: f32 = 10.0;
 const NAME_FONT: f32 = 15.0;
 const SMALL_FONT: f32 = 12.0;
 const GLYPH_SIZE: f32 = 20.0;
@@ -97,9 +101,14 @@ pub struct Scene {
     pub lines: Vec<Line>,
     /// The label of what is attached (03's REQ-329), or the open plug-in's name.
     pub chip: Option<String>,
+    /// The chip has a × that closes what it names: the open plug-in's.
+    pub chip_close: bool,
     pub shown: Shown,
     /// A plug-in's panel, drawn in the lines' place; the lines are not drawn then.
     pub panel: Option<PanelScene>,
+    /// A panel is open under these lines (a confirm step's) and comes back after them: what the person typed and
+    /// chose in it is kept.
+    pub covered: bool,
 }
 
 /// A key the window hands to the host instead of the input box.
@@ -135,6 +144,8 @@ pub enum InputEvent {
     RightUp { line: Option<usize> },
     /// A click on the brand logo.
     LogoClicked,
+    /// A click on the chip's ×.
+    ChipClosed,
     /// A frame that drew these was put on the screen.
     Presented(Shown),
     /// The person did something in the plug-in's panel.
@@ -178,6 +189,8 @@ pub struct InputWindow {
     pub(crate) panel: Panel,
     /// The tree drawn last, for the keys; `None` while no panel is open.
     panel_tree: Option<Rc<ft_plugin_core::ui::Tree>>,
+    /// The panel is not drawn and its state is still held: something covers it.
+    panel_kept: bool,
     _field_changes: Subscription,
 }
 
@@ -280,7 +293,7 @@ impl InputWindow {
                 this.host.event(InputEvent::TextChanged(text));
             }
         });
-        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, panel_kept: false, _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -522,8 +535,12 @@ impl Render for InputWindow {
             }
             None => {
                 if self.panel_tree.take().is_some() {
-                    self.panel.clear(window);
+                    self.panel_kept = true;
                     window.focus(&self.field.focus_handle(cx), cx);
+                }
+                if self.panel_kept && !scene.covered {
+                    self.panel_kept = false;
+                    self.panel.clear(window);
                 }
             }
         }
@@ -586,6 +603,24 @@ impl Render for InputWindow {
         let field_colours =
             FieldColours { text: t.text.into(), placeholder: t.secondary.into(), selection: Hsla::from(t.selected_background).opacity(0.45), caret: t.text.into() };
         let logo_host = self.host.clone();
+        let chip_host = self.host.clone();
+        let close = scene.chip_close.then(|| {
+            div()
+                .id("ft-chip-close")
+                .debug_selector(|| "ft-chip-close".into())
+                .flex_none()
+                .w(px(CHIP_CLOSE))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .font_family(GLYPH_FONT)
+                .text_size(px(CLOSE_SIZE))
+                .hover(|s| s.bg(t.selected_background).text_color(t.selected_text))
+                .on_click(move |_, _, _| chip_host.event(InputEvent::ChipClosed))
+                .child(CLOSE_GLYPH)
+        });
         let input_row = div()
             .relative()
             .w_full()
@@ -617,7 +652,8 @@ impl Render for InputWindow {
                     .occlude()
                     .h(px(FIELD_HEIGHT - 8.0))
                     .max_w(px(CHIP_MAX))
-                    .px(px(CHIP_PAD))
+                    .pl(px(CHIP_PAD))
+                    .when(close.is_none(), |c| c.pr(px(CHIP_PAD)))
                     .flex()
                     .items_center()
                     .bg(t.placeholder)
@@ -627,7 +663,8 @@ impl Render for InputWindow {
                     .text_color(t.text)
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .child(SharedString::from(label.clone()))
+                    .child(div().min_w_0().overflow_hidden().child(SharedString::from(label.clone())))
+                    .children(close)
             }))
             .child(
                 div()
@@ -753,7 +790,7 @@ mod tests {
                 },
                 other => Line::Status(format!("{other:?}")),
             });
-            Scene { lines: lines.collect(), chip: None, shown: Shown::default(), panel: None }
+            Scene { lines: lines.collect(), ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -862,7 +899,7 @@ mod tests {
     impl InputHost for StepHost {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
             let choice = |text: &str, selected: bool| Line::Action { selected, name: Marked::plain(text), second: None, glyph: '\u{E711}' };
-            Scene { lines: vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)], chip: None, shown: Shown::default(), panel: None }
+            Scene { lines: vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)], ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -929,12 +966,14 @@ mod tests {
     /// window told it.
     struct PanelHost {
         tree: RefCell<Option<Rc<Tree>>>,
+        /// A confirm step shows over the panel.
+        covered: Cell<bool>,
         events: RefCell<Vec<InputEvent>>,
     }
 
     impl PanelHost {
         fn open(tree: Tree) -> Rc<PanelHost> {
-            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), events: RefCell::new(Vec::new()) })
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), covered: Cell::new(false), events: RefCell::new(Vec::new()) })
         }
 
         /// The panel's events told since the last call.
@@ -949,11 +988,14 @@ mod tests {
 
     impl InputHost for PanelHost {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
-            let tree = self.tree.borrow().clone();
+            let covered = self.covered.get();
+            let tree = self.tree.borrow().clone().filter(|_| !covered);
             Scene {
                 lines: vec![Line::Status("no panel".into())],
                 chip: tree.as_ref().map(|_| "插件".to_string()),
+                chip_close: tree.is_some(),
                 shown: Shown::default(),
+                covered,
                 panel: tree.map(|tree| PanelScene { tree, pictures: Vec::new(), notice: None }),
             }
         }
@@ -1073,6 +1115,53 @@ mod tests {
         cx.simulate_click(remove, Modifiers::none());
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: "f1".into(), button: "remove".into() })], "the button, not the row too");
         assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("files")), Some("f1".into()), "the click selected its row");
+    }
+
+    /// The × beside the plug-in's name closes the plug-in: a click on it is told once, with the box's text kept for the
+    /// host to clear; with no plug-in there is no ×.
+    #[gpui::test]
+    fn the_plugin_chips_close_is_told(cx: &mut TestAppContext) {
+        let host = PanelHost::open(every_kind("开始", "", true));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let vcx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let close = vcx.debug_bounds("ft-chip-close").expect("a × on the plug-in's chip");
+        assert!(close.bottom() < px(INPUT_HEIGHT), "in the input row: {close:?}");
+        host.events.borrow_mut().clear();
+        vcx.simulate_click(close.center(), Modifiers::none());
+        let told = std::mem::take(&mut *host.events.borrow_mut());
+        assert_eq!(told, [InputEvent::LeftDown { line: None, double: false }, InputEvent::LeftUp { line: None }, InputEvent::ChipClosed]);
+        *host.tree.borrow_mut() = None;
+        redraw(vcx, &view, window);
+        assert!(vcx.debug_bounds("ft-chip-close").is_none());
+    }
+
+    /// A confirm step over an open panel hides the panel and keeps what the person typed in it; a panel that closed
+    /// leaves nothing behind, under a step or not.
+    #[gpui::test]
+    fn a_covered_panel_comes_back_as_it_was(cx: &mut TestAppContext) {
+        let host = PanelHost::open(every_kind("开始", "", true));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let name = centre_of(cx, &view, "name");
+        let vcx = &mut gpui::VisualTestContext::from_window(window, cx);
+        vcx.simulate_click(name, Modifiers::none());
+        vcx.simulate_keystrokes("a b");
+        let typed = |vcx: &mut gpui::VisualTestContext| view.read_with(vcx, |v, cx| v.panel.field_text("name", cx));
+        host.covered.set(true);
+        redraw(vcx, &view, window);
+        assert!(box_focused(vcx, &view, window), "the step's keys are the box's");
+        host.keys();
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(host.keys(), [Key::Enter], "told to the host, not to the panel");
+        redraw(vcx, &view, window);
+        host.covered.set(false);
+        redraw(vcx, &view, window);
+        assert_eq!(typed(vcx), Some("ab".into()));
+        host.covered.set(true);
+        redraw(vcx, &view, window);
+        *host.tree.borrow_mut() = None;
+        host.covered.set(false);
+        redraw(vcx, &view, window);
+        assert_eq!(typed(vcx), None, "closed under the step");
     }
 
     /// Typing in a panel text field tells each change and Enter the submission, and leaves the input box alone.

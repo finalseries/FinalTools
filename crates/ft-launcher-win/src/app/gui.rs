@@ -225,8 +225,7 @@ pub(super) fn set_text(text: &str) {
     }
 }
 
-/// Test builds: what the input box shows, for the state file.
-#[cfg(feature = "desktop-tests")]
+/// What the input box shows.
 pub(super) fn box_text() -> String {
     input().map(|i| i.text()).unwrap_or_default()
 }
@@ -456,7 +455,7 @@ enum CloseAs {
     Escape,
 }
 
-/// A confirm step comes first (it takes every key, and closes a panel the moment it opens); then an open panel,
+/// A confirm step comes first (it takes every key, a panel open under it or not); then an open panel,
 /// which Esc closes before anything of the session's.
 fn close_as(held: bool, confirm: bool, panel_open: bool) -> CloseAs {
     match (confirm, panel_open, held) {
@@ -553,9 +552,19 @@ fn open_plugin_row(row: usize) {
     write_test_state();
 }
 
-/// The panel closes: the plug-in is told, the box is emptied, and the session searches for nothing again.
-pub(super) fn leave_panel() {
-    with(|a| a.plugins.close());
+/// The panel closes: the plug-in is told, the box is emptied, and the session searches for nothing again. Under a
+/// confirm step (the plug-in closed itself, or the store took it away) the box and the keys are the step's: it stands,
+/// and the session's query is what shows after it.
+fn leave_panel() {
+    let step = with(|a| {
+        a.plugins.close();
+        a.covered_input = None;
+        a.session.confirm().is_some()
+    });
+    if step == Some(true) {
+        gui::refresh();
+        return;
+    }
     set_text("");
     dispatch(Event::TextChanged(String::new()));
     plugin_resize();
@@ -652,9 +661,10 @@ pub(super) fn drain() {
 }
 
 fn on_event(event: InputEvent, at: u32) {
-    // 08-plugins: while a panel is open the menus and the paste of files are not offered.
-    let panel_open = with(|a| a.plugins.is_open()).unwrap_or(false);
-    if panel_open && matches!(event, InputEvent::RowMenuKey | InputEvent::RightUp { .. } | InputEvent::PasteKey { files: true }) {
+    // 08-plugins: while a panel is open the menus and the paste of files are not offered. What the person does while a
+    // confirm step shows over the panel is the step's.
+    let (open, panel_open) = with(|a| (a.plugins.is_open(), panel_shows(a))).unwrap_or((false, false));
+    if panel_open && matches!(event, InputEvent::RowMenuKey | InputEvent::RightUp { .. }) || open && matches!(event, InputEvent::PasteKey { files: true }) {
         return;
     }
     // What the window tells belongs to the launcher's session; the history has its own window.
@@ -727,6 +737,14 @@ fn on_event(event: InputEvent, at: u32) {
             }
         }
         InputEvent::LogoClicked => logo_clicked(),
+        // 08-plugins: the × beside the plug-in's name. A click told after the panel went closes nothing else.
+        InputEvent::ChipClosed => {
+            if panel_open {
+                log("input window: the plug-in's × clicked; its panel closes");
+                leave_panel();
+                write_test_state();
+            }
+        }
         InputEvent::Presented(shown) => presented(shown, at),
         // 08-plugins: what the person did in the panel goes to the plug-in.
         InputEvent::Panel(e) => plugin_step(|a| a.plugins.panel_event(e)),
