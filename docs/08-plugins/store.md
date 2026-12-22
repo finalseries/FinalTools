@@ -146,7 +146,8 @@ backups are retired, then the plug-in is renamed to `.gone` (the commit: a renam
 held open, changes nothing, keeps the settings and is said on the page); after it its settings go, its id leaves
 `disabled.txt`, and `.gone` is
 removed, or left for the next start if part of it cannot be removed now. Nothing is ever deleted in place under the
-plug-in's name.
+plug-in's name. What the plug-in had saved (`plugin-data/<id>.bin`, `panel.md`, section 6) is deleted after the commit,
+and by the next start if it could not be then.
 
 `install::start` at start, with `plugins.json` as read (or none, when it could not be read): `clean_staging` first
 asks the staging listing and, for each id with a backup, whether its folder is there, then puts the latest backup
