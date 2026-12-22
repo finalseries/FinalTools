@@ -93,13 +93,17 @@ impl Host {
     }
 
     fn run(&mut self, action: Action) -> Instant {
+        let mut settings = Settings::defaults(&Context {
+            pictures: r"C:\Pictures",
+            installed: &|_| false,
+        });
+        // Exact coordinates must not depend on other windows. The windows
+        // walk is the one that turns this on.
+        settings.detect_windows = false;
         let request = ToHelper::Run {
             action,
             trigger_window: unsafe { GetForegroundWindow() }.0 as u64,
-            settings: Box::new(Settings::defaults(&Context {
-                pictures: r"C:\Pictures",
-                installed: &|_| false,
-            })),
+            settings: Box::new(settings),
         };
         let _ = unsafe { AllowSetForegroundWindow(self.child.id()) };
         let bytes = request.encode().unwrap();
@@ -253,6 +257,8 @@ fn main() {
         Some("region-release") => region::measure(true),
         Some("outputs") => region::verify(false),
         Some("outputs-release") => region::verify(true),
+        Some("windows") => region::windows(false),
+        Some("windows-release") => region::windows(true),
         Some("measure") => measure(),
         Some("lifecycle") => lifecycle(),
         Some("idle") => {

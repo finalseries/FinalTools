@@ -13,7 +13,7 @@ use std::{
 use windows::{
     core::w,
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, Input::KeyboardAndMouse::VK_ESCAPE, WindowsAndMessaging::*},
@@ -37,11 +37,16 @@ fn color(x: u32, y: u32) -> [u8; 4] {
 
 fn paint(hwnd: HWND, dc: HDC) -> Option<()> {
     let mut rect = RECT::default();
-    // SAFETY: our own borderless window, in physical pixels.
-    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    let mut at = POINT::default();
+    // SAFETY: our own window, in physical pixels. Only one has a frame.
+    unsafe {
+        GetClientRect(hwnd, &mut rect).ok()?;
+        ClientToScreen(hwnd, &mut at).ok().ok()?;
+    }
     let (left, top) = ORIGIN.get();
-    let x0 = rect.left.checked_sub(left)? as u32;
-    let y0 = rect.top.checked_sub(top)? as u32;
+    // Wraps for a window that starts outside the desktop.
+    let x0 = at.x.wrapping_sub(left) as u32;
+    let y0 = at.y.wrapping_sub(top) as u32;
     let width = rect.right.checked_sub(rect.left)?;
     let height = rect.bottom.checked_sub(rect.top)?;
     if width <= 0 || height <= 0 {
@@ -222,6 +227,74 @@ fn probe(rects: &[DesktopRect]) -> Option<()> {
     (mismatches == 0 && cursor_ok).then_some(())
 }
 
+/// Hidden windows for the detection walk, which places and shows them. Apart
+/// from the frame of the third one they look exactly like the pattern behind
+/// them: two plain ones, a framed one, one that clicks pass through, one with
+/// zero opacity, then `count` more.
+fn detection_windows(class: &WNDCLASSW, count: usize) -> Option<Vec<Pattern>> {
+    let count = count.checked_add(5)?;
+    let mut windows = Vec::new();
+    windows.try_reserve_exact(count).ok()?;
+    for i in 0..count {
+        let (extra, style) = match i {
+            2 => (WINDOW_EX_STYLE(0), WS_OVERLAPPEDWINDOW),
+            3 => (WS_EX_LAYERED | WS_EX_TRANSPARENT, WS_POPUP),
+            4 => (WS_EX_LAYERED, WS_POPUP),
+            _ => (WINDOW_EX_STYLE(0), WS_POPUP),
+        };
+        // SAFETY: the class is registered. All windows stay on this thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                extra | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.lpszClassName,
+                w!("FT-SHOT-TEST-ACTIONS"),
+                style,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(class.hInstance),
+                None,
+            )
+            .ok()?;
+            windows.push(Pattern(hwnd));
+            if extra.contains(WS_EX_LAYERED) {
+                // Opaque when clicks pass through, so each has one reason only.
+                let alpha = if i == 3 { 255 } else { 0 };
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).ok()?;
+            }
+        }
+    }
+    Some(windows)
+}
+
+/// The host owns stdin. EOF ends this program even when the host stops
+/// without an orderly shutdown.
+fn close_on_eof(hwnd: HWND) {
+    let hwnd = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let _ = std::io::stdin().read_line(&mut String::new());
+        // SAFETY: a stale handle only makes this fail.
+        let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    });
+}
+
+fn pump() -> Option<()> {
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: only messages of windows on this thread.
+        match unsafe { GetMessageW(&mut message, None, 0, 0) }.0 {
+            -1 => return None,
+            0 => return (!FAILED.get()).then_some(()),
+            _ => {
+                unsafe { DispatchMessageW(&message) };
+            }
+        }
+    }
+}
+
 fn run(auto: bool) -> Option<()> {
     // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setprocessdpiawarenesscontext
     // SAFETY: this example has no helper manifest. Set PMv2 before creating UI.
@@ -248,6 +321,14 @@ fn run(auto: bool) -> Option<()> {
         };
         if RegisterClassW(&class) == 0 {
             return None;
+        }
+        let mut args = std::env::args().skip_while(|arg| arg != "--windows");
+        if args.next().is_some() {
+            let list = detection_windows(&class, args.next()?.parse().ok()?)?;
+            close_on_eof(list[0].0);
+            let handles: Vec<_> = list.iter().map(|w| (w.0 .0 as usize).to_string()).collect();
+            println!("{}", handles.join(" "));
+            return pump();
         }
         for &r in &rects {
             let hwnd = CreateWindowExW(
@@ -292,27 +373,12 @@ fn run(auto: bool) -> Option<()> {
             return probe(&rects);
         }
         if std::env::args_os().any(|arg| arg == "--fixture") {
-            // The measurement host owns stdin. EOF tears down the fixture
-            // even when that host terminates without an orderly shutdown.
             let _ = SetForegroundWindow(windows[0].0);
-            let hwnd = (windows[0].0).0 as usize;
-            std::thread::spawn(move || {
-                let _ = std::io::stdin().read_line(&mut String::new());
-                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
-            });
+            close_on_eof(windows[0].0);
             wait_for_pattern(&windows, &rects)?;
-            println!("{hwnd}");
+            println!("{}", (windows[0].0).0 as usize);
         }
-        let mut message = MSG::default();
-        loop {
-            match GetMessageW(&mut message, None, 0, 0).0 {
-                -1 => return None,
-                0 => return (!FAILED.get()).then_some(()),
-                _ => {
-                    DispatchMessageW(&message);
-                }
-            }
-        }
+        pump()
     }
 }
 
