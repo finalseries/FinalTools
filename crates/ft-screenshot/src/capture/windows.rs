@@ -86,14 +86,17 @@ fn settle(
     mut walk: impl FnMut() -> Result<Option<Vec<HWND>>, Notice>,
 ) -> Result<Option<Vec<HWND>>, Notice> {
     let mut last = None;
+    let mut in_a_row = false;
     for _ in 0..TRIES {
         let list = walk()?;
-        if list.is_some() {
-            if list == last {
+        let complete = list.is_some();
+        if complete {
+            if in_a_row && list == last {
                 break;
             }
             last = list;
         }
+        in_a_row = complete;
     }
     Ok(last)
 }

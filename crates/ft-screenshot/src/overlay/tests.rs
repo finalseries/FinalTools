@@ -1894,6 +1894,67 @@ fn the_candidate_border_is_thicker_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_candidate_border_has_no_gap_at_a_seam_between_scales() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let pixels = [44, 80, 160, 255].repeat(640 * 480);
+    let (bright, dark, edge) = (0x2c50a0, 0x162850, 0xf0c828);
+    let screens = [monitor(-640, 0, 96), monitor(0, 0, 192)];
+    let layout = Layout::new(screens.to_vec()).unwrap();
+    // One side of the window lies just before or after the seam at zero.
+    for (left, right, border) in [
+        (-5, 300, -5..-2),
+        (-3, 300, -3..0),
+        (-2, 300, -2..1),
+        (0, 300, 0..6),
+        (-300, 2, -4..2),
+        (-300, 0, -3..0),
+    ] {
+        let window = DesktopRect {
+            left,
+            right,
+            ..WINDOW
+        };
+        let frames = screens.map(|m| {
+            let mut frame = Frame::new(m, &pixels).unwrap();
+            frame
+                .render(
+                    &pixels,
+                    &layout,
+                    None,
+                    Some(window),
+                    None,
+                    Outline::Candidate,
+                )
+                .unwrap();
+            frame
+        });
+        let at = |x: i32, y| match x {
+            ..0 => pixel(&frames[0], x + 640, y),
+            _ => pixel(&frames[1], x, y),
+        };
+        for x in -20..20 {
+            let expected = if border.contains(&x) {
+                edge
+            } else if (left..right).contains(&x) {
+                bright
+            } else {
+                dark
+            };
+            assert_eq!(at(x, 200), expected, "{left}..{right} at {x}");
+        }
+        // Along the top, each monitor uses its own scale.
+        for (x, thick) in [(left.max(-20), 3), (right.min(20) - 1, 6)] {
+            if (x < 0) == (thick == 3) && !border.contains(&x) {
+                assert_eq!(at(x, 100 + thick - 1), edge);
+                assert_eq!(at(x, 100 + thick), bright);
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "manual release timing, no machine-dependent threshold"]
 fn measure_candidate_update() {
     use ft_shot_core::region::{Kind, TopLevel};

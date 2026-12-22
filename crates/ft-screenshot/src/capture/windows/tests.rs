@@ -161,6 +161,9 @@ fn an_order_counts_once_two_walks_agree() {
         (vec![list(1), list(1)], list(1), 2),
         (vec![list(1), list(2), list(2)], list(2), 3),
         (vec![None, list(1), list(1)], list(1), 3),
+        // A failed walk in between proves nothing about the order.
+        (vec![list(1), None, list(1), list(2)], list(2), 4),
+        (vec![list(1), None, list(1), list(1)], list(1), 4),
         // Still changing: the last complete one.
         (vec![list(1), list(2), list(3), list(4)], list(4), 4),
         (vec![list(1), list(2), None, None], list(2), 4),
@@ -280,15 +283,20 @@ fn own_windows_never_show_up_except_the_picture_of_a_pin() {
     let r = at(100, 50, 300, 200);
     let [pin, other] = [(); 2].map(|()| Window::popup(WS_EX_LAYERED, r));
     let picture = at(102, 52, 296, 196);
+    let own = |pins| Desktop {
+        pins,
+        process: unsafe { GetCurrentProcessId() },
+        ..outside(&layout)
+    };
     let pins = [(pin.0, picture)];
-    let desktop = Desktop::new(&layout, &pins);
+    let desktop = own(&pins);
     assert!(desktop.look(pin.0).unwrap().frame == picture);
     assert!(desktop.look(other.0).is_none());
     pin.show(SW_HIDE);
     assert!(desktop.look(pin.0).is_none());
     pin.show(SW_SHOWNOACTIVATE);
     let pins = [(pin.0, at(102, 52, 2, 196))];
-    assert!(Desktop::new(&layout, &pins).look(pin.0).is_none());
+    assert!(own(&pins).look(pin.0).is_none());
 }
 
 #[test]

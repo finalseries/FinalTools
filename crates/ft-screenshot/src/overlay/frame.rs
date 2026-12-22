@@ -112,21 +112,48 @@ pub(super) enum Outline {
 }
 
 // Form the edges before clipping. A monitor seam is never a selection edge.
-fn border(r: Rect, thick: i32, mut fill: impl FnMut(Rect)) {
-    let (x, y) = (thick.min(r.width()), thick.min(r.height()));
-    for left in [r.left, r.right - x] {
-        fill(Rect {
-            left,
-            right: left + x,
+// The monitor that shows a stretch of an edge sets its thickness, also where
+// it reaches into the next monitor. Every monitor draws the same rectangles.
+fn border(layout: &Layout, r: Rect, thick: impl Fn(u32) -> i32, mut fill: impl FnMut(Rect)) {
+    for m in layout.monitors() {
+        let thick = thick(m.dpi);
+        let (x, y) = (thick.min(r.width()), thick.min(r.height()));
+        let line = |edge: Rect| edge.intersection(m.rect);
+        let left = line(Rect {
+            right: r.left + 1,
             ..r
         });
-    }
-    for top in [r.top, r.bottom - y] {
-        fill(Rect {
-            top,
-            bottom: top + y,
+        let right = line(Rect {
+            left: r.right - 1,
             ..r
         });
+        let top = line(Rect {
+            bottom: r.top + 1,
+            ..r
+        });
+        let bottom = line(Rect {
+            top: r.bottom - 1,
+            ..r
+        });
+        let edges = [
+            left.map(|e| Rect {
+                right: r.left + x,
+                ..e
+            }),
+            right.map(|e| Rect {
+                left: r.right - x,
+                ..e
+            }),
+            top.map(|e| Rect {
+                bottom: r.top + y,
+                ..e
+            }),
+            bottom.map(|e| Rect {
+                top: r.bottom - y,
+                ..e
+            }),
+        ];
+        edges.into_iter().flatten().for_each(&mut fill);
     }
 }
 
@@ -359,14 +386,13 @@ impl Frame {
                         .as_bool();
                 }
             }
-            let dpi = self.monitor.dpi;
-            let thick = match outline {
+            let thick = |dpi| match outline {
                 Outline::Candidate => px(dpi, 3),
                 _ => 1,
             };
-            border(r, thick, |rect| ok &= fill(rect, 0xf0c828));
+            border(layout, r, thick, |rect| ok &= fill(rect, 0xf0c828));
             if outline == Outline::Selection {
-                handles(r, dpi, |rect| ok &= fill(rect, 0xffffff));
+                handles(r, self.monitor.dpi, |rect| ok &= fill(rect, 0xffffff));
             }
             if !ok {
                 return Err(Notice::CaptureFailed);
