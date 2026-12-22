@@ -155,8 +155,9 @@ impl Running for Session {
 }
 
 /// What starts a plug-in, run on the plug-in's own thread (the module is read and compiled there, never on the
-/// window's): under the [`Stop`] the window keeps, it gives the running plug-in and the actions of its `Open`.
-pub type Opener = Box<dyn FnOnce(Stop) -> Result<(Box<dyn Running>, Vec<Action>), Fault> + Send>;
+/// window's): under the [`Stop`] the window keeps, and with the record its panel's [`Keeper`] reads, it gives the running
+/// plug-in and the actions of its `Open`.
+pub type Opener = Box<dyn FnOnce(Stop, Option<&mut Keeper>) -> Result<(Box<dyn Running>, Vec<Action>), Fault> + Send>;
 
 /// The plug-ins there are to run. `Send`: a rescan reads them on a thread of its own ([`Plugins::rescan`]).
 pub trait Runtime: Send {
@@ -166,7 +167,7 @@ pub trait Runtime: Send {
     fn icon(&self, id: &str) -> Option<Vec<u8>>;
     /// How to start the plug-in with this id, or none when there is no such plug-in.
     fn opener(&self, id: &str) -> Option<Opener>;
-    /// Where the plug-in with this id has its record kept; none when nothing is kept for it.
+    /// Where the plug-in with this id has its record kept, for one panel of its own; none when nothing is kept for it.
     fn keeper(&self, _id: &str) -> Option<Keeper> {
         None
     }
@@ -189,7 +190,7 @@ pub struct Installed {
     limits: Limits,
     plugins: Vec<Plugin>,
     folders: Vec<PathBuf>,
-    keepers: Vec<Keeper>,
+    data_dir: PathBuf,
 }
 
 impl Installed {
@@ -218,7 +219,7 @@ impl Installed {
                 Vec::new()
             }
         };
-        let mut found: Vec<(Plugin, PathBuf, Keeper)> = Vec::new();
+        let mut found: Vec<(Plugin, PathBuf)> = Vec::new();
         for f in listed {
             match f.plugin {
                 Err(why) => log(&format!("plugins: {}: {why}; not loaded", f.id)),
@@ -227,16 +228,15 @@ impl Installed {
                     if let Some(k) = record.as_ref().and_then(|r| chosen_keywords(r, &f.id, f.mark.as_deref())) {
                         p.keywords = k;
                     }
-                    found.push((p, install::plugin_dir(&root, &f.id), Keeper::new(data_dir, &f.id)));
+                    found.push((p, install::plugin_dir(&root, &f.id)));
                 }
             }
         }
         found.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-        let mut installed = Installed { engine: Arc::new(Engine::new()), limits, plugins: Vec::new(), folders: Vec::new(), keepers: Vec::new() };
-        for (plugin, folder, keeper) in found {
+        let mut installed = Installed { engine: Arc::new(Engine::new()), limits, plugins: Vec::new(), folders: Vec::new(), data_dir: data_dir.to_path_buf() };
+        for (plugin, folder) in found {
             installed.plugins.push(plugin);
             installed.folders.push(folder);
-            installed.keepers.push(keeper);
         }
         installed
     }
@@ -317,11 +317,12 @@ impl Runtime for Installed {
     fn opener(&self, id: &str) -> Option<Opener> {
         let (plugin, folder) = self.folder(id)?;
         let (plugin, wasm, engine, limits) = (plugin.clone(), folder.join(&plugin.entry), self.engine.clone(), self.limits);
-        let keeper = self.keeper(id)?;
-        Some(Box::new(move |stop: Stop| {
+        Some(Box::new(move |stop: Stop, mut keeper: Option<&mut Keeper>| {
             if stop.is_stopped() {
                 return Err(Fault::Trap(Trap::Cancelled));
             }
+            // The record first, and with it which installation this is: the module read after it is that one's.
+            let record = keeper.as_mut().map(|k| k.load());
             let bytes = read_bounded(&wasm, limits.wasm_bytes as u64).map_err(|e| match std::fs::metadata(&wasm) {
                 Ok(m) if m.len() > limits.wasm_bytes as u64 => Fault::Load(LoadError::TooLarge(m.len() as usize)),
                 _ => Fault::Load(LoadError::Invalid(format!("the module could not be read: {e}"))),
@@ -330,13 +331,19 @@ impl Runtime for Installed {
             if stop.is_stopped() {
                 return Err(Fault::Trap(Trap::Cancelled));
             }
-            let (session, actions) = Session::open_with_record(&engine, plugin, &bytes, limits, stop, keeper.load())?;
+            if keeper.is_some_and(|k| !k.in_place()) {
+                return Err(Fault::Load(LoadError::Invalid("its folder was replaced while it was opened".into())));
+            }
+            let (session, actions) = match record {
+                Some(record) => Session::open_with_record(&engine, plugin, &bytes, limits, stop, record)?,
+                None => Session::open_with(&engine, plugin, &bytes, limits, stop)?,
+            };
             Ok((Box::new(session) as Box<dyn Running>, actions))
         }))
     }
 
     fn keeper(&self, id: &str) -> Option<Keeper> {
-        self.plugins.iter().zip(&self.keepers).find(|(p, _)| p.id == id).map(|(_, k)| k.clone())
+        self.folder(id).map(|(p, _)| Keeper::new(&self.data_dir, &p.id))
     }
 }
 
@@ -1115,7 +1122,7 @@ impl PluginLoop {
             if self.live.load(Ordering::Acquire) != self.gen {
                 return self.finish();
             }
-            return match opener(self.stop.clone()) {
+            return match opener(self.stop.clone(), self.keeper.as_mut()) {
                 Ok((running, actions)) => {
                     let s = steps(&*running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
                     let ends = s.iter().any(|s| matches!(s, Step::Close));
@@ -2557,7 +2564,7 @@ mod panel_tests {
         fn opener(&self, _: &str) -> Option<Opener> {
             let script = self.1.borrow_mut().take()?;
             let (seen, files, pictures) = (self.2.clone(), self.3.clone(), self.4.clone());
-            Some(Box::new(move |stop: Stop| {
+            Some(Box::new(move |stop: Stop, _| {
                 let mut s = Scripted { script, seen, files, next_file: 0, pictures, stop };
                 let first = s.got(Got::Open)?;
                 Ok((Box::new(s) as Box<dyn Running>, first))
@@ -3651,7 +3658,7 @@ mod panel_tests {
     /// The place of plug-in `p`'s record, read once as at an `Open`, which the scripted plug-in has none of.
     fn opened(data: &Path) -> Keeper {
         kept::put(data, "p", "1");
-        let keeper = Keeper::new(data, "p");
+        let mut keeper = Keeper::new(data, "p");
         assert_eq!(keeper.load(), ft_plugin_host::Record::Empty);
         keeper
     }
@@ -3687,7 +3694,7 @@ mod panel_tests {
     #[test]
     fn a_plugins_record_is_saved_and_answered() {
         let data = temp_dir("saved");
-        let keeper = opened(&data);
+        let mut keeper = opened(&data);
         for (k, outcome, kept) in [(Some(keeper.clone()), SaveOutcome::Saved, ft_plugin_host::Record::Data(b"abc".to_vec())), (None, SaveOutcome::Failed, ft_plugin_host::Record::Empty)] {
             let _ = std::fs::remove_dir_all(data.join(kept::FOLDER));
             let (mut p, tasks, seen) = saving(k);
@@ -3704,7 +3711,7 @@ mod panel_tests {
     #[test]
     fn a_record_outlives_a_panel_closed_at_once_and_nothing_is_saved_after_a_stop() {
         let data = temp_dir("saved-late");
-        let keeper = opened(&data);
+        let mut keeper = opened(&data);
         let (mut p, tasks, _) = saving(Some(keeper.clone()));
         p.input("kept");
         assert_eq!(turn_at(&tasks, 0), Turn::Did);
@@ -3726,7 +3733,7 @@ mod panel_tests {
     #[test]
     fn a_late_save_of_an_earlier_panel_does_not_replace_a_newer_record() {
         let data = temp_dir("saved-twice");
-        let keeper = opened(&data);
+        let mut keeper = opened(&data);
         let (mut p, tasks, _) = saving(Some(keeper.clone()));
         let (first, newest) = (p.open.as_ref().unwrap().gen, p.newest["p"].clone());
         p.close();
@@ -3751,9 +3758,27 @@ mod panel_tests {
         let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("listed");
         assert_eq!(keeper().load(), ft_plugin_host::Record::Empty, "a folder not made by the installer has none");
         std::fs::create_dir(data.join("plugins").join("spin").join(ft_plugin_store::install::MARK)).unwrap();
-        let keeper = keeper();
+        let mut keeper = keeper();
         assert_eq!(keeper.load(), ft_plugin_host::Record::Failed);
         assert_eq!(keeper.save(b"x", &|| true), SaveOutcome::Failed);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Each panel has its own word on which installation it is of: one opened late does not change another's.
+    #[test]
+    fn each_panel_has_a_keeper_of_its_own() {
+        let data = temp_dir("saved-own");
+        install(&data, "spin");
+        kept::put(&data, "spin", "17");
+        let installed = Installed::scan(&data, Limits::default());
+        let (mut one, mut other) = (installed.keeper("spin").unwrap(), installed.keeper("spin").unwrap());
+        assert_eq!(one.load(), ft_plugin_host::Record::Empty);
+        kept::put(&data, "spin", "18");
+        assert_eq!(other.load(), ft_plugin_host::Record::Empty);
+        assert_eq!(one.save(b"x", &|| true), SaveOutcome::Failed);
+        assert_eq!(other.save(b"y", &|| true), SaveOutcome::Saved);
+        assert!(!one.in_place() && other.in_place());
+        assert!(installed.keeper("none").is_none());
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -3764,13 +3789,17 @@ mod panel_tests {
         store_over(&data);
         let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("installed");
         install_package(&spinning_package("spin", "0.1.0", "Spin"), "Spin");
-        let first = keeper();
+        let mut first = keeper();
         assert_eq!(first.load(), ft_plugin_host::Record::Empty);
         assert_eq!(first.save(b"key", &|| true), SaveOutcome::Saved);
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
         assert_eq!(keeper().load(), ft_plugin_host::Record::Data(b"key".to_vec()));
         act(PluginsAct::Remove("spin".into()));
-        assert_eq!(std::fs::read_dir(data.join(kept::FOLDER)).unwrap().count(), 0);
+        let until = Instant::now() + Duration::from_secs(20);
+        while std::fs::read_dir(data.join(kept::FOLDER)).unwrap().count() > 0 {
+            assert!(Instant::now() < until, "deleted on a thread of its own");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
         assert_eq!(keeper().load(), ft_plugin_host::Record::Empty);
         LIVE.with(|l| *l.borrow_mut() = None);
@@ -4170,8 +4199,8 @@ mod panel_tests {
         fn opener(&self, id: &str) -> Option<Opener> {
             let inner = self.0.opener(id)?;
             let seen = self.1.clone();
-            Some(Box::new(move |stop: Stop| {
-                let r = inner(stop);
+            Some(Box::new(move |stop: Stop, keeper| {
+                let r = inner(stop, keeper);
                 seen.lock().unwrap().push(match &r {
                     Ok(_) => "opened",
                     Err(Fault::Trap(Trap::Cancelled)) => "cancelled",
@@ -5150,7 +5179,7 @@ mod panel_tests {
         fn opener(&self, _: &str) -> Option<Opener> {
             let session = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
             let (world, seed) = (self.world.clone(), self.seed);
-            Some(Box::new(move |_: Stop| {
+            Some(Box::new(move |_: Stop, _| {
                 let mut png = Vec::new();
                 image_png(&mut png);
                 let mut f = Fuzzed {
@@ -6082,8 +6111,12 @@ fn remove(id: &str) {
                 }
             ));
             with_live(|l| {
-                if let Some(data_dir) = l.plugins_dir.parent() {
-                    kept::remove(data_dir, id);
+                if let Some(data_dir) = l.plugins_dir.parent().map(Path::to_path_buf) {
+                    // Not waited for: one that does not come to it is left to the next start's sweep.
+                    let of = id.to_string();
+                    if let Err(e) = std::thread::Builder::new().name("ft-plugins-record".into()).spawn(move || kept::remove(&data_dir, &of)) {
+                        log(&format!("plugins: the record of {id} is left to the next start ({e})"));
+                    }
                 }
                 l.line = text::removed(&name);
             });

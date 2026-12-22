@@ -18,6 +18,7 @@
 //! `!save <text> ;` keeps the text as the record (the next `Open` shows it), `!save-large ;` one byte too many, and
 //! `!forget ;` forgets it.
 
+use ft_plugin_guest::core::manifest::plugin_url;
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
@@ -207,6 +208,11 @@ impl Echo {
                     self.typed = format!("{seconds:?} is not a number of seconds; nothing sent");
                     return true;
                 };
+                // A request without an address the host could ask stops the plug-in.
+                if plugin_url(url).is_none() {
+                    self.typed = format!("{url:?} is not an address; nothing sent (!{verb} <seconds> <url> ;)");
+                    return true;
+                }
                 let request = self.request();
                 let (wait, after) = if verb == "wait" { (Some(seconds), None) } else { (None, Some(seconds)) };
                 host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait, after }, &[]);

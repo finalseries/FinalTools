@@ -176,7 +176,7 @@ fn a_request_waits_and_is_held_as_long_as_it_says() {
     for (end, _) in line.char_indices() {
         assert!(matches!(s.input(&line[..end]).unwrap()[..], [Action::Ui(_)]), "{:?}", &line[..end]);
     }
-    for bad in ["!after abc https://api.example.com/x ;", "!wait -1 https://api.example.com/x ;"] {
+    for bad in ["!after abc https://api.example.com/x ;", "!wait -1 https://api.example.com/x ;", "!wait 5 ;", "!after 5 ;", "!wait 5  ;", "!after 5 api.example.com ;"] {
         assert!(matches!(s.input(bad).unwrap()[..], [Action::Ui(_)]), "{bad:?}");
     }
     let actions = s.input("!wait 301 https://api.example.com/x ;");

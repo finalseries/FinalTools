@@ -17,7 +17,7 @@ use ft_plugin_core::version::Version;
 use ft_plugin_core::API;
 use ft_plugin_host::{Action, Dropped, Fault, Stop, Trap};
 
-use super::{Opener, Running, Runtime};
+use super::{Keeper, Opener, Running, Runtime};
 
 pub const ID: &str = "mock-echo";
 /// Typed in the input window to summon it: an ASCII word and a Chinese one (an input method passes the Chinese one
@@ -70,7 +70,7 @@ impl Runtime for MockRuntime {
 
     fn opener(&self, id: &str) -> Option<Opener> {
         (id == ID).then(|| {
-            Box::new(|stop: Stop| {
+            Box::new(|stop: Stop, _: Option<&mut Keeper>| {
                 let mock = Mock { stop, ..Mock::default() };
                 let first = vec![Action::Ui(mock.tree())];
                 Ok((Box::new(mock) as Box<dyn Running>, first))
