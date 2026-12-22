@@ -54,7 +54,7 @@ unsafe extern "system" fn paint(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
 }
 
 /// One window for each screen. The first one is on the primary screen.
-struct Backdrop(Vec<HWND>);
+pub struct Backdrop(Vec<HWND>);
 
 impl Drop for Backdrop {
     fn drop(&mut self) {
@@ -65,7 +65,7 @@ impl Drop for Backdrop {
 }
 
 impl Backdrop {
-    fn new() -> Self {
+    pub fn new() -> Self {
         unsafe extern "system" fn add(_: HMONITOR, _: HDC, r: *mut RECT, list: LPARAM) -> BOOL {
             // SAFETY: both pointers are valid during the enumeration below.
             unsafe { (*(list.0 as *mut Vec<RECT>)).push(*r) };

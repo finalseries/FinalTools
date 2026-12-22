@@ -82,6 +82,8 @@ pub enum Event {
     /// Responsiveness of other helper windows, e.g. a pin.
     OtherHung(bool),
     Invoke,
+    /// Like Invoke, for an action where each press counts (SC-EDGE-913).
+    InvokeEach,
     /// The settings page wants the installed languages. Always answered by
     /// Effect::Languages. Requests made before the answer share it.
     QueryLanguages,
@@ -118,6 +120,8 @@ pub enum Effect {
     /// the helper is starting for a query. Discard it if the plugin is
     /// disabled or the host exits before the restart.
     DeferAction,
+    /// Retain this invocation as well, behind those already retained.
+    DeferAnother,
     /// None if the languages could not be read.
     Languages(Option<Languages>),
     Ready,
@@ -297,7 +301,7 @@ impl Monitor {
                 });
                 out.push(Effect::Send(ToHelper::Hello { version: VERSION }));
             }
-            Event::Invoke => match (&self.status, &mut self.process) {
+            Event::Invoke | Event::InvokeEach => match (&self.status, &mut self.process) {
                 (Status::Paused, _) => out.push(Effect::Notify(HostNotice::Paused)),
                 (Status::Enabled, Process::Absent) => out.push(Effect::StartHelper),
                 (Status::Enabled, Process::Quitting { .. } | Process::Killing { .. })
@@ -313,6 +317,12 @@ impl Monitor {
                     live.spare = false;
                     out.push(Effect::DeferAction);
                 }
+                (
+                    Status::Enabled,
+                    Process::Live(Live { ready: false, .. })
+                    | Process::Quitting { .. }
+                    | Process::Killing { .. },
+                ) if matches!(event, Event::InvokeEach) => out.push(Effect::DeferAnother),
                 _ => {}
             },
             Event::QueryLanguages => self.query(now, &mut out),

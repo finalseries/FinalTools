@@ -14,7 +14,7 @@ use crate::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -167,6 +167,8 @@ pub struct State {
     pub dirty_results: u32,
     pub dialog: bool,
     pub recognizing: bool,
+    /// A picture is on its way to a pin, from the clipboard or a file.
+    pub loading: bool,
 }
 
 impl State {
@@ -179,6 +181,7 @@ impl State {
             && self.results == 0
             && !self.dialog
             && !self.recognizing
+            && !self.loading
     }
 }
 

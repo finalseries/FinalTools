@@ -98,19 +98,44 @@ fn bitmap(picture: Picture) -> Result<SoftwareBitmap, Failure> {
     let access: IBufferByteAccess = buffer.cast()?;
     // SAFETY: the buffer has room for `len` bytes and nobody else has it yet.
     // https://learn.microsoft.com/en-us/windows/win32/api/robuffer/nf-robuffer-ibufferbyteaccess-buffer
-    unsafe {
-        access
-            .Buffer()?
-            .copy_from_nonoverlapping(pixels.as_ptr(), pixels.len())
+    let copy = unsafe {
+        let at = access.Buffer()?;
+        at.copy_from_nonoverlapping(pixels.as_ptr(), pixels.len());
+        std::slice::from_raw_parts_mut(at, pixels.len())
     };
+    on_white(copy);
     Ok(SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
         side(width)?,
         side(height)?,
-        // The fourth byte of a capture has no meaning.
         BitmapAlphaMode::Ignore,
     )?)
+}
+
+/// The engine sees no transparency. Dark text usually lies on transparent
+/// black, where nothing could be read. As for a JPEG file (SC-REQ-913).
+fn on_white(bgra: &mut [u8]) {
+    for [colour @ .., alpha] in bgra.as_chunks_mut::<4>().0 {
+        if *alpha != 255 {
+            for c in colour {
+                let dark = u16::from(255 - *c) * u16::from(*alpha);
+                *c = 255 - ((dark + 127) / 255) as u8;
+            }
+            *alpha = 255;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn transparency_becomes_white_and_an_opaque_picture_stays_as_it_is() {
+    let mut picture = [0, 0, 0, 0, 0, 127, 255, 128, 7, 8, 9, 255];
+    on_white(&mut picture);
+    assert_eq!(
+        picture,
+        [255, 255, 255, 255, 127, 191, 255, 255, 7, 8, 9, 255]
+    );
 }
 
 /// https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.recognizeasync

@@ -233,3 +233,40 @@ fn recognition_notices_carry_no_text_and_only_the_limit() {
         "图片超过识别上限（最大边长 10000 像素）"
     );
 }
+
+#[test]
+fn a_failed_pin_names_its_reason_and_nothing_else() {
+    for (reason, code, text) in [
+        (PinError::NoImage, "no_image", "剪贴板中没有可用的图片"),
+        (
+            PinError::ClipboardUnreadable,
+            "clipboard_unreadable",
+            "无法读取剪贴板，请重试",
+        ),
+        (PinError::Unsupported, "unsupported", "不支持此图片格式"),
+        (PinError::Damaged, "damaged", "图片文件已损坏"),
+        (PinError::NotFound, "not_found", "找不到图片文件"),
+        (PinError::Unreadable, "unreadable", "无法读取图片文件"),
+        (
+            PinError::PathTooLong,
+            "path_too_long",
+            "无法打开图片，路径过长",
+        ),
+        (PinError::WebAddress, "web_address", "不支持从网址打开图片"),
+    ] {
+        let notice = Notice::PinFailed { reason };
+        assert_eq!(notice.text(), text);
+        let json = format!(r#"{{"code":"pin_failed","args":{{"reason":"{code}"}}}}"#);
+        assert_eq!(serde_json::to_string(&notice).unwrap(), json);
+        let message = FromHelper::Notice(notice);
+        assert_eq!(FromHelper::decode(&message.encode().unwrap()), Ok(message));
+    }
+    let reduced = Notice::PinReducedDepth;
+    assert_eq!(reduced.text(), "贴图已创建，图片已转换为每通道 8 位");
+    for body in [
+        br#"{"type":"notice","code":"pin_failed","args":{"reason":"C:\\a.png"}}"#.as_slice(),
+        br#"{"type":"notice","code":"pin_failed","args":{"reason":"damaged","path":"a"}}"#,
+    ] {
+        assert_eq!(FromHelper::decode(&frame(body)), Err(Error::InvalidMessage));
+    }
+}

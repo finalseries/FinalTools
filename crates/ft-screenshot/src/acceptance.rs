@@ -44,6 +44,34 @@ pub fn init() -> windows::core::Result<()> {
     register(PIN, Some(pin_proc))
 }
 
+/// Takes the place of the clipboard: a synthetic picture with a transparent
+/// half, or the fault named with `--clipboard=`.
+pub fn clipboard() -> crate::source::Reader {
+    use ft_shot_core::{notice::PinError, source::Pixels};
+    use std::{sync::Arc, time::Duration};
+    let failed = |reason| Err(Notice::PinFailed { reason });
+    let fault = std::env::args().find_map(|a| a.strip_prefix("--clipboard=").map(str::to_owned));
+    Arc::new(move || {
+        match fault.as_deref() {
+            Some("slow") => std::thread::sleep(Duration::from_secs(2)),
+            Some("none") => return failed(PinError::NoImage),
+            Some("busy") => return failed(PinError::ClipboardUnreadable),
+            _ => {}
+        }
+        let pixel = |i: usize| {
+            [
+                i as u8,
+                (i / 400) as u8,
+                90,
+                if i % 400 < 200 { 0 } else { 255 },
+            ]
+        };
+        let bgra = (0..400 * 300).flat_map(pixel).collect();
+        let reduced = fault.as_deref() == Some("deep");
+        Pixels::new(400, 300, bgra, reduced).map_err(|_| Notice::OutOfMemory)
+    })
+}
+
 #[derive(Default)]
 pub struct Screen {
     overlay: Option<(HWND, HWND)>,

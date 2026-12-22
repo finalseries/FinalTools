@@ -601,3 +601,44 @@ fn a_disabled_or_paused_plugin_is_never_started_for_a_query() {
     assert_eq!(m.handle(1, Exited), [Effect::Languages(None)]);
     assert_eq!(m.status(), Status::Disabled);
 }
+
+#[test]
+fn each_clipboard_press_survives_a_start_or_a_restart() {
+    let mut m = Monitor::new(true);
+    assert_eq!(m.handle(0, InvokeEach), [StartHelper]);
+    m.handle(0, Started);
+    assert_eq!(m.handle(1, InvokeEach), [Effect::DeferAnother]);
+    assert!(m.handle(2, Invoke).is_empty());
+    assert_eq!(m.handle(3, msg(FromHelper::Ready {})), [Effect::Ready]);
+    assert_eq!(m.handle(4, InvokeEach), [Allow]);
+    m.handle(5, msg(FromHelper::IdleExit {}));
+    assert_eq!(m.handle(6, InvokeEach), [Effect::DeferAction]);
+    assert_eq!(m.handle(7, InvokeEach), [Effect::DeferAnother]);
+    assert!(m.handle(8, Invoke).is_empty());
+    assert_eq!(m.handle(9, Exited), [StartHelper]);
+}
+
+#[test]
+fn each_clipboard_press_still_obeys_the_overlay_the_breaker_and_disable() {
+    let mut m = live();
+    m.handle(1, msg(FromHelper::State(overlay())));
+    assert!(m.handle(2, InvokeEach).is_empty());
+    let mut m = Monitor::new(false);
+    assert!(m.handle(0, InvokeEach).is_empty());
+    // Started to list the languages. The first press takes that process over.
+    let mut m = Monitor::new(true);
+    assert_eq!(m.handle(0, QueryLanguages), [Effect::StartForQuery]);
+    m.handle(0, Started);
+    assert_eq!(m.handle(1, InvokeEach), [Effect::DeferAction]);
+    assert_eq!(m.handle(2, InvokeEach), [Effect::DeferAnother]);
+}
+
+#[test]
+fn loading_a_picture_is_not_idle_and_needs_no_confirmation() {
+    let loading = State {
+        loading: true,
+        ..State::default()
+    };
+    assert!(!loading.idle());
+    assert!(!loading.needs_confirmation());
+}
