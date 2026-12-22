@@ -34,6 +34,7 @@ use gpui::{
 };
 
 use crate::input_window::{InputEvent, InputHost, InputWindow, MARGIN};
+use crate::listing;
 use crate::picture::Picture;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::glass::{self, Glassy};
@@ -652,6 +653,7 @@ impl Panel {
                     .flex_col()
                     .child(body),
             )
+            .child(listing::bar_of_scroll(self.scroll.clone(), t))
             .children(notice)
             .into_any_element()
     }
@@ -944,6 +946,7 @@ impl Panel {
         .track_scroll(&scroll)
         .w_full()
         .h(px(shown as f32 * ROW_HEIGHT));
+        let scrolled = scroll.0.borrow().base_handle.clone();
         let mut frame = div()
             .id(ElementId::Name(SharedString::from(format!("ft-plugin-list-frame-{id}"))))
             .w_full()
@@ -955,7 +958,7 @@ impl Panel {
         if let Some(h) = &handle {
             frame = frame.track_focus(h);
         }
-        frame.child(body).into_any_element()
+        frame.child(body).child(listing::bar_of_scroll(scrolled, &t)).into_any_element()
     }
 
     /// A row or a row button was clicked: the list takes the focus, the row the selection, `target` the choice.

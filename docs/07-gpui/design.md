@@ -27,6 +27,7 @@ clusters). The `gpui_platform` selector and `gpui-component` are not used: they 
 | `picture` | A picture from BGRA pixels (icons, thumbnails, the logo) |
 | `input_window` | The input window: the input row with the logo and the attached-content chip, the result rows, the confirm steps |
 | `history_window` | The clipboard history window: the search row with the filter chips, the list, the preview pane, the status line |
+| `listing` | What the lists share: the bar that says where a list is, the wheel's rows, the light under a pointer that was moved |
 | `centre` | The management centre: the rail of functions on the left, the pages under each, the avatar at the bottom that opens 关于. A sortable list (`Item::List` with `sortable`) lets a row be dragged to another place through GPUI's drag and drop: a line between the rows shows the slot, the drop is `Event::Dragged` with the row's new index and the rows as they stood when the drag began, and a press and release without a move stays a selection. The drag goes on record the moment GPUI makes it (in the constructor of the picture that follows the pointer, since GPUI makes the drag in the bubble phase of the move past its threshold, after the capture-phase listeners); the slot is read from the pointer and the list's layout and scroll offset whenever it is drawn or dropped, so a list scrolled under a still pointer moves it; the marker is the text's colour between two hairlines of the page's, in sight on the selected row too. Nothing drops on Esc, on a release outside the list, when the rows change under the drag (the host refreshed the list; the window ends the drag at its next draw and checks again at the drop), when the window goes inactive, when the pointer is seen moving with its button up (a release the window never got), and, from the host's side, on `WM_KILLFOCUS`, `WM_CAPTURECHANGED` and deactivation, each carried out after the message in hand |
 | `native` | A window's native handle (`raw-window-handle`), for showing, hiding and moving through Win32 |
 
@@ -172,3 +173,19 @@ Three items of section 6 as it first stood, done in one pull request:
   refused whole, not cut to fit (the field goes back to before a composition), and told as `Event::Cut`, which
   marks the typed edit as the old control's `EN_MAXTEXT` did: the commit then refuses it (S6). Deletions and
   replacements that do not grow the text always go through.
+
+## 8. Finding one's way in the lists (2026-12-23)
+
+- **The wheel moves the results and the history.** The window tells whole rows (`Scrolled`); the sessions move the list.
+  What the wheel says in parts of a row, as a touch pad does, adds up; a wheel set to whole screens moves one screen.
+- **The highlighted row stays in sight.** REQ-67 and REQ-273 ask for exactly one highlighted row at any time, and Enter
+  acts on it. A highlight that would scroll out of the list goes along on the nearest row still shown, so Enter never
+  opens or pastes something off the screen. A plug-in row, which does not scroll, keeps the highlight until the list's
+  own has to move.
+- **A press does not outlive a scroll.** In the input window a button held while the wheel turns clicks nothing when it
+  is let go: another row is under the pointer by then. The history names the pressed row by its item.
+- **A bar says there is more.** Lists, the history's preview, a plug-in's panel and the centre's pages draw a thin bar
+  when they hold more than they show. It is a sign, not a control: it takes no press.
+- **The empty boxes say what they search**, except an open plug-in's, which is the plug-in's own.
+- **The history's status line names the keys that act now** (REQ-277's keys, Enter by the preferences' default take) and
+  how many items a query or a type left. Keys that do not fit are left out from the last on.

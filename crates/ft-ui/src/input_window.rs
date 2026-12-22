@@ -15,10 +15,11 @@ use ft_prefs_core::palette::Palette;
 use gpui::{
     canvas, div, img, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight,
     Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, SharedString, StyledText, Subscription, Window, WindowBounds, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
+    PlatformInput, ScrollEvent, SharedString, StyledText, Subscription, Window, WindowBounds, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
 };
 
 use crate::glass::{self, Backdrop, Glassy};
+use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
 use crate::plugin_panel::{Panel, PanelEvent, PanelScene, Stroke, Took};
 use crate::text_field::{TextField, TextFieldEvent};
@@ -53,6 +54,8 @@ const CLOSE_MARK: f32 = 18.0;
 const NAME_FONT: f32 = 15.0;
 const SMALL_FONT: f32 = 12.0;
 const GLYPH_SIZE: f32 = 20.0;
+/// What the empty box says while it is the launcher's own; an open plug-in's box says nothing.
+const PLACEHOLDER: &str = "搜索应用和动作";
 
 /// A text and the characters to mark in it (01's REQ-51), by character index.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -101,6 +104,8 @@ impl Shown {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub lines: Vec<Line>,
+    /// Which lines of the whole list the last `extent.shown` of `lines` are; the lines above those stay.
+    pub extent: Extent,
     /// The label of what is attached (03's REQ-329), or the open plug-in's name.
     pub chip: Option<String>,
     /// The chip has a × that closes what it names: the open plug-in's.
@@ -144,6 +149,9 @@ pub enum InputEvent {
     LeftDown { line: Option<usize>, double: bool },
     LeftUp { line: Option<usize> },
     RightUp { line: Option<usize> },
+    /// The wheel turned: the lines are to move by this many, down when above 0. Told only while there are lines that do
+    /// not show.
+    Scrolled(i32),
     /// A click on the brand logo.
     LogoClicked,
     /// A click on the chip's ×.
@@ -177,6 +185,7 @@ struct Shared {
     pending_text: RefCell<Option<String>>,
     /// The system rounds the native window's corners.
     rounded: Cell<bool>,
+    pointer: Pointer,
     pending_palette: Cell<Option<Palette>>,
 }
 
@@ -195,6 +204,7 @@ pub struct InputWindow {
     panel_tree: Option<Rc<ft_plugin_core::ui::Tree>>,
     /// The panel is not drawn and its state is still held: something covers it.
     panel_kept: bool,
+    wheel: Rc<Wheel>,
     backdrop: Backdrop,
     _field_changes: Subscription,
 }
@@ -234,6 +244,12 @@ impl InputHandle {
     /// The colours of every GPUI window from now on.
     pub fn set_palette(&self, palette: Palette) {
         self.shared.pending_palette.set(Some(palette));
+        self.refresh();
+    }
+
+    /// The window comes up now: no row lights up under the pointer until the person moves it.
+    pub fn comes_up(&self) {
+        self.shared.pointer.rest();
         self.refresh();
     }
 
@@ -290,7 +306,7 @@ pub fn open(cx: &mut App, host: Rc<dyn InputHost>, ready: impl FnOnce(gpui::Resu
 
 impl InputWindow {
     fn new(host: Rc<dyn InputHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> InputWindow {
-        let field = cx.new(|cx| TextField::new("", px(FIELD_FONT), cx));
+        let field = cx.new(|cx| TextField::new(PLACEHOLDER, px(FIELD_FONT), cx));
         window.focus(&field.focus_handle(cx), cx);
         let changes = cx.subscribe(&field, |this: &mut InputWindow, field, _: &TextFieldEvent, cx| {
             let (text, composing) = {
@@ -304,7 +320,7 @@ impl InputWindow {
                 this.host.event(InputEvent::TextChanged(text));
             }
         });
-        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, panel_kept: false, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, panel_kept: false, wheel: Rc::default(), backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -461,7 +477,8 @@ fn texts(name: &Marked, flag: Option<&str>, second: Option<&Marked>, fg: Hsla, s
         .children(second.map(|s| div().text_size(px(SMALL_FONT)).line_height(px(17.0)).text_color(sec).whitespace_nowrap().overflow_hidden().child(marked_text(s, mark))))
 }
 
-fn line(line: &Line, t: &Theme) -> AnyElement {
+/// One result line. `lights`: a line that can be picked lights up under the pointer.
+fn line(line: &Line, t: &Theme, lights: bool) -> AnyElement {
     let base = || div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().overflow_hidden();
     let colours = |selected: bool| -> (Hsla, Hsla, Hsla) {
         if selected {
@@ -470,7 +487,9 @@ fn line(line: &Line, t: &Theme) -> AnyElement {
             (t.text.into(), t.mark.into(), t.secondary.into())
         }
     };
-    let picked = |selected: bool| base().flex().flex_row().items_center().pl(px(MARGIN)).pr(px(MARGIN)).when(selected, |d| d.child(glass::row_mark(t)));
+    let picked = |selected: bool| base().flex().flex_row().items_center().pl(px(MARGIN)).pr(px(MARGIN))
+        .when(selected, |d| d.child(glass::row_mark(t)))
+        .when(lights && !selected, |d| listing::lights_up(d, t));
     match line {
         Line::Header(text) => base()
             .flex()
@@ -536,6 +555,8 @@ impl Render for InputWindow {
         let to_px = move |v: Pixels| (f32::from(v) * scale).round() as i32;
         let scene = self.host.scene(to_px(client.width), to_px(client.height), scale);
         self.chip = scene.chip.is_some();
+        let says = if scene.chip_close || scene.covered { "" } else { PLACEHOLDER };
+        self.field.update(cx, |f, cx| f.set_placeholder(says, cx));
         // The panel's state follows the tree; a control that went takes the focus back to the box, and a panel that
         // closed leaves nothing behind.
         match &scene.panel {
@@ -573,6 +594,9 @@ impl Render for InputWindow {
         let frames = self.frames.clone();
         let line_at = move |p: gpui::Point<Pixels>| frames.borrow().iter().position(|b| b.contains(&p));
         let mouse_host = self.host.clone();
+        let extent = if scene.panel.is_some() { Extent::default() } else { scene.extent };
+        let (wheel, shared) = (self.wheel.clone(), self.shared.clone());
+        let lights = self.shared.pointer.moved();
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -580,6 +604,20 @@ impl Render for InputWindow {
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
                     if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
                         host.event(InputEvent::LeftDown { line: at(e.position), double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
+                    }
+                });
+                let host = mouse_host.clone();
+                window.on_mouse_event(move |e: &ScrollEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture && extent.scrolls() {
+                        let lines = wheel.rows(e.delta, LINE_HEIGHT, extent.shown);
+                        if lines != 0 {
+                            host.event(InputEvent::Scrolled(lines));
+                        }
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
+                    if phase == DispatchPhase::Capture && shared.pointer.at(e.position) {
+                        window.refresh();
                     }
                 });
                 let (host, at) = (mouse_host.clone(), line_at);
@@ -723,8 +761,14 @@ impl Render for InputWindow {
                     },
                     |_, _, _, _| (),
                 );
-                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t)).child(frame.absolute().top_0().left_0().size_full())
+                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t, lights)).child(frame.absolute().top_0().left_0().size_full())
             }))
+            .children(listing::bar(
+                extent,
+                INPUT_HEIGHT + lines.len().saturating_sub(extent.shown) as f32 * LINE_HEIGHT,
+                extent.shown as f32 * LINE_HEIGHT,
+                &t,
+            ))
             // The window's edge is drawn over the picture and takes no room: the input row and the lines are where
             // 01's placement puts them, whole.
             .child(glass::rim(&t, glass::window_radius(self.shared.rounded.get())))
@@ -809,7 +853,10 @@ mod tests {
                 },
                 other => Line::Status(format!("{other:?}")),
             });
-            Scene { lines: lines.collect(), ..Scene::default() }
+            let lines: Vec<Line> = lines.collect();
+            let (top, shown) = (view.top, s.session_lines());
+            let extent = Extent { top, shown: shown.min(lines.len() - top), total: lines.len() };
+            Scene { lines: lines.into_iter().skip(top).take(shown).collect(), extent, ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -825,6 +872,7 @@ mod tests {
                     };
                     self.tell(Event::KeyMade { key, composing, held, made: self.now.get() as u32 });
                 }
+                InputEvent::Scrolled(lines) => self.tell(Event::Scrolled(lines)),
                 _ => {}
             }
         }
@@ -886,6 +934,49 @@ mod tests {
         let LaunchRequest::Open(LaunchTarget::ShellFile { file, .. }) = opened[0] else { panic!("{:?}", opened[0]) };
         assert!(file.to_lowercase().contains(&second.to_lowercase()), "the selected entry is the one opened: {file} for {second}");
         assert_eq!(*shared.text.borrow(), "note", "Enter is not typed into the box");
+    }
+
+    /// The wheel moves the rows and the bar beside them, and the selected row is always one that is drawn (01's REQ-67):
+    /// Enter then opens it.
+    #[gpui::test]
+    fn the_wheel_moves_the_rows_and_enter_opens_one_that_is_drawn(cx: &mut TestAppContext) {
+        let paths: Vec<String> = (10..30).map(|n| format!(r"C:\Tools\note{n}.exe")).collect();
+        let host = SessionHost::summoned(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+        let (_shared, view, window) = window(cx, host.clone());
+        cx.simulate_keystrokes(window, "n o t e");
+        let first = host.rows();
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let redraw = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        redraw(cx);
+        let bar = |cx: &mut gpui::VisualTestContext| f32::from(cx.debug_bounds("ft-bar").expect("the bar is drawn").origin.y);
+        assert_eq!(bar(cx), INPUT_HEIGHT);
+        let wheel = |cx: &mut gpui::VisualTestContext, lines: f32| {
+            cx.simulate_event(ScrollEvent { position: point(px(200.0), px(120.0)), delta: gpui::ScrollDelta::Lines(point(0.0, lines)), ..Default::default() })
+        };
+        wheel(cx, -3.0);
+        redraw(cx);
+        let moved = host.rows();
+        assert_eq!(moved.len(), first.len());
+        assert_eq!(moved[0], format!("[{}]", first[3]), "three rows on, the selected one the first drawn");
+        assert!(bar(cx) > INPUT_HEIGHT);
+        host.asked();
+        cx.simulate_keystrokes("enter");
+        let asked = host.asked();
+        assert!(asked.iter().any(|e| matches!(e, Effect::Launch { request: LaunchRequest::Open(LaunchTarget::ShellFile { file, .. }), .. } if file.contains(&first[3]))), "{asked:?}");
+    }
+
+    /// The empty box says what it searches while it is the launcher's own, and nothing while it is a plug-in's.
+    #[gpui::test]
+    fn the_box_says_what_it_searches_unless_it_is_a_plug_ins(cx: &mut TestAppContext) {
+        let host = SessionHost::summoned(&[]);
+        let (_, view, _) = window(cx, host);
+        assert_eq!(view.read_with(cx, |v, cx| v.field.read(cx).placeholder().to_string()), PLACEHOLDER);
+        let node = Node { id: "t".into(), kind: Kind::Text { text: "一".into(), style: ft_plugin_core::ui::TextStyle::Body } };
+        let (_, view, _) = window(cx, PanelHost::open(Tree { root: node }));
+        assert_eq!(view.read_with(cx, |v, cx| v.field.read(cx).placeholder().to_string()), "");
     }
 
     /// Esc with text clears the box and keeps the window; Esc on an empty box asks to hide it (01's REQ-04).
@@ -1011,6 +1102,7 @@ mod tests {
             let tree = self.tree.borrow().clone().filter(|_| !covered);
             Scene {
                 lines: vec![Line::Status("no panel".into())],
+                extent: Extent::default(),
                 chip: tree.as_ref().map(|_| "插件".to_string()),
                 chip_close: tree.is_some(),
                 shown: Shown::default(),

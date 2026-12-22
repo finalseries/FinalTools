@@ -288,7 +288,9 @@ pub(super) fn show() {
     });
     let taken = TAKEN.with(|t| t.take()).unwrap_or_else(Instant::now);
     SUMMON.with(|s| s.set(Some((n, message_time(), taken))));
-    refresh();
+    if let Some(i) = input() {
+        i.comes_up();
+    }
     // SAFETY: showing and activating our own window; no borrow is held.
     unsafe {
         let _ = ShowWindow(h.input, SW_SHOW);
@@ -436,6 +438,28 @@ fn pick_on(line: usize) -> Option<usize> {
         (line >= k && line < shown_lines(a)).then(|| v.pick_at_line(v.top + line - k)).flatten()
     })
     .flatten()
+}
+
+/// The wheel over the results. What a button still held was pressed on has moved away: letting it go clicks nothing.
+/// The plug-in rows stay where they are; a selected one keeps the selection until the session's own had to move to stay
+/// in sight, which is then the one that shows (08-plugins: one line is selected in all).
+fn scrolled(lines: i32) {
+    if with(|a| a.session.confirm().is_some() || a.plugins.is_open()).unwrap_or(true) {
+        return;
+    }
+    let at = || with(|a| (a.session.view().top, a.session.view().selected)).unwrap_or_default();
+    let was = at();
+    dispatch(Event::Scrolled(lines));
+    let now = at();
+    if now == was {
+        return;
+    }
+    PRESSED.with(|p| p.set(None));
+    if now.1 != was.1 {
+        with(|a| a.plugins.set_selected(None));
+    }
+    gui::refresh();
+    write_test_state();
 }
 
 /// The plug-in row drawn on the `line`-th result line, if that line is one.
@@ -737,6 +761,7 @@ fn on_event(event: InputEvent, at: u32) {
                 None => dispatch(Event::WindowMenu),
             }
         }
+        InputEvent::Scrolled(lines) => scrolled(lines),
         InputEvent::LogoClicked => logo_clicked(),
         // 08-plugins: the × beside the plug-in's name. A click told after the panel went closes nothing else.
         InputEvent::ChipClosed => {

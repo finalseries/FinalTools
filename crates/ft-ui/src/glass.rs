@@ -122,6 +122,11 @@ pub(crate) fn hairline(t: &Theme, inset: f32) -> Div {
 /// The mark of a selected row, behind the row's own content: a pill of the accent, inset from the row's box. The
 /// row's box stays what takes the pointer.
 pub(crate) fn row_mark(t: &Theme) -> Div {
+    row_box().accented(t)
+}
+
+/// The shape behind a row's content, by itself: where the mark lies, and the light under the pointer.
+pub(crate) fn row_box() -> Div {
     div()
         .absolute()
         .left(px(ROW_INSET))
@@ -129,7 +134,6 @@ pub(crate) fn row_mark(t: &Theme) -> Div {
         .top(px(ROW_GAP))
         .bottom(px(ROW_GAP))
         .rounded(px(ROW_RADIUS))
-        .accented(t)
 }
 
 /// The materials of the shapes on a window's ground.

@@ -154,6 +154,16 @@ impl View {
             self.top = s + 1 - visible;
         }
     }
+
+    /// Moves the list `rows` rows, down when above 0, and no further than its ends. A highlight that would leave the
+    /// `visible` rows goes along, on the nearest of them: the one highlighted row is always one that is seen (REQ-273,
+    /// REQ-274), so Enter never takes an item off the screen.
+    fn scroll(&mut self, rows: i32, visible: usize) {
+        let visible = visible.max(1);
+        let Some(s) = self.selected else { return };
+        self.top = self.top.saturating_add_signed(rows as isize).min(self.rows.len().saturating_sub(visible));
+        self.selected = Some(s.clamp(self.top, self.top + visible - 1));
+    }
 }
 
 /// A search for the worker to run: the items `filter` admits that hit the query in the box, in zone order.
@@ -197,6 +207,8 @@ pub enum Event {
     RowClicked(usize),
     RowDoubleClicked(usize),
     RowMenu(usize),
+    /// The wheel asked for the list to move this many rows, down when above 0.
+    Scrolled(i32),
     FilterChosen(Filter),
     /// A choice from the item menu shown for `id`; nothing happens once the item is gone.
     MenuChosen { id: ItemId, item: MenuItem },
@@ -386,6 +398,15 @@ impl Session {
                     self.item_menu(&mut out);
                 }
             }
+            Event::Scrolled(rows) => {
+                if self.visible {
+                    let was = (self.view.top, self.view.selected);
+                    self.view.scroll(rows, self.visible_rows());
+                    if was != (self.view.top, self.view.selected) {
+                        out.push(Effect::Redraw);
+                    }
+                }
+            }
             Event::FilterChosen(filter) => {
                 if self.visible && filter != self.view.filter {
                     self.view.filter = filter;
@@ -570,10 +591,10 @@ impl Session {
         };
         self.view.rows = rows;
         self.view.selected = selected;
-        if self.view.top >= self.view.rows.len() {
-            self.view.top = 0;
-        }
-        self.view.reveal(self.visible_rows());
+        // A list that got shorter fills the rows on screen before it is moved to the highlight.
+        let visible = self.visible_rows();
+        self.view.top = self.view.top.min(self.view.rows.len().saturating_sub(visible));
+        self.view.reveal(visible);
     }
 
     fn key(&mut self, key: Key, mods: Mods, out: &mut Vec<Effect>) {

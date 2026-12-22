@@ -75,6 +75,7 @@ use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::paste_slot::PasteSlot;
 use ft_ui::input_window::{Line as SceneLine, Marked, Scene, Shown};
+use ft_ui::listing::Extent;
 use crate::sources::SourceDirs;
 
 /// The input window drawn by GPUI, and the two message loops of the thread.
@@ -5377,7 +5378,8 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             }
         });
     }
-    Scene { lines, chip, shown, ..Scene::default() }
+    let extent = Extent { top: v.top, shown: n, total: v.lines.len() };
+    Scene { lines, extent, chip, shown, ..Scene::default() }
 }
 
 pub fn status_text(s: Status) -> String {

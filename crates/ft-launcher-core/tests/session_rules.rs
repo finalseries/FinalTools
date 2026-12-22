@@ -610,3 +610,58 @@ fn late_failures_and_successes_of_a_removed_item_teach_the_item_added_back_nothi
         assert!(h.empty_view().1.is_empty(), "{outcomes:?}");
     }
 }
+
+/// The wheel moves the result lines and stops at their ends; the one selected row is always one of the lines on the
+/// screen (REQ-67, REQ-69), so Enter opens what is seen.
+#[test]
+fn the_wheel_moves_the_lines_and_the_selection_stays_in_sight() {
+    let paths: Vec<String> = (10..30).map(|n| format!("D:\\资料\\报表{n}.txt")).collect();
+    let mut h = with_items(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+    h.type_text("报表");
+    let visible = h.s.session_lines();
+    let n = h.s.view().lines.len();
+    assert!(n > visible + 3 && h.s.view().pick_count() == n, "{n} lines of rows, {visible} on the screen");
+    let at = |h: &Harness| (h.s.view().top, h.s.view().selected.unwrap());
+    assert!(h.ev(Event::Scrolled(-3)).is_empty());
+    assert_eq!(h.ev(Event::Scrolled(3)), [Effect::Redraw]);
+    assert_eq!(at(&h), (3, 3));
+    h.ev(Event::Scrolled(i32::MAX));
+    assert_eq!(at(&h), (n - visible, n - visible));
+    assert!(h.ev(Event::Scrolled(1)).is_empty());
+    h.ev(Event::Scrolled(i32::MIN));
+    assert_eq!(at(&h), (0, visible - 1));
+    // A row on the screen keeps the selection.
+    h.ev(Event::Scrolled(1));
+    assert_eq!(at(&h), (1, visible - 1));
+    let name = h.s.view().rows[visible - 1].entry.name.display.to_string();
+    let (_, request) = launch_of(&h.ev(Event::Key { key: Key::Enter, composing: false }));
+    assert!(matches!(&request, LaunchRequest::Open(LaunchTarget::ShellFile { file, .. }) if file.contains(&name)), "{name}: {request:?}");
+    // Hidden, it moves nothing.
+    assert!(h.ev(Event::Scrolled(1)).is_empty());
+}
+
+/// Headings are lines the wheel passes and never selects, whatever fits on the screen.
+#[test]
+fn the_wheel_passes_headings() {
+    let mut h = Harness::cat_a();
+    for id in ["A08", "A03", "A01"] {
+        let key = h.key_of(id);
+        h.ev(Event::Command(Command::Pin(key)));
+    }
+    h.open("jsb", "A05");
+    h.empty_view();
+    let all = h.s.session_lines();
+    for visible in (1..=all).rev() {
+        h.s.set_reserved_lines(all - visible);
+        assert_eq!(h.s.session_lines(), visible);
+        let steps = h.s.view().lines.len() as i32;
+        for by in std::iter::repeat_n(1, steps as usize).chain(std::iter::repeat_n(-1, steps as usize)) {
+            h.ev(Event::Scrolled(by));
+            let v = h.s.view();
+            let line = v.line_of_pick(v.selected.unwrap()).unwrap();
+            assert!((v.top..v.top + visible).contains(&line), "line {line} from {} on {visible}", v.top);
+            assert!(v.top + visible <= v.lines.len().max(visible));
+        }
+        assert!(h.s.view().top <= 1, "back at the start: {}", h.s.view().top);
+    }
+}

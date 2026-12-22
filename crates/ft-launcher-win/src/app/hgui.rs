@@ -153,7 +153,9 @@ pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
 /// other half of a switch (REQ-255).
 pub(super) fn show() {
     let h = handles();
-    refresh();
+    if let Some(w) = window() {
+        w.comes_up();
+    }
     // SAFETY: showing and activating our own window; no borrow is held.
     unsafe {
         let _ = ShowWindow(h.history, SW_SHOW);
@@ -218,6 +220,7 @@ fn on_event(event: HistoryEvent) {
                 }
             }
         }
+        HistoryEvent::Scrolled(rows) => history_dispatch(clip::Event::Scrolled(rows)),
         HistoryEvent::LeftUp { x, y, row } => history_click(x, y, row),
         // A right-click on a row opens its item menu (REQ-276, REQ-278); anywhere else in the window, the window menu.
         HistoryEvent::RightUp { row, .. } => {

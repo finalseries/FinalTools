@@ -8,6 +8,7 @@ pub mod centre;
 mod glass;
 pub mod history_window;
 pub mod input_window;
+pub mod listing;
 mod native;
 pub mod picture;
 pub mod plugin_panel;
