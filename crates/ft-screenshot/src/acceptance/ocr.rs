@@ -4,13 +4,15 @@ use crate::{
     ocr::{
         engine::{Engine, Failure, Picture},
         fake::{blank, picture, Fake, Outcome},
+        pins::Pins,
         recognizer::Recognizer,
-        winrt,
+        wake, winrt,
     },
+    pin_window::PinBoard,
     report,
     result_window::{adapter, Commit, Origin, Results},
 };
-use ft_screenshot::output::copy::Attempt;
+use ft_screenshot::{output::copy::Attempt, pin::PinImage};
 use ft_shot_core::{
     notice::Notice,
     ocr::Source,
@@ -19,10 +21,7 @@ use ft_shot_core::{
     wire::{FromHelper, State},
 };
 use std::{sync::Arc, time::Duration};
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
-    UI::WindowsAndMessaging::*,
-};
+use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 /// Posted to the control window by the acceptance program.
 pub const CANCEL: u32 = WM_APP + 60;
@@ -72,8 +71,8 @@ fn engine() -> Arc<dyn Engine> {
     })
 }
 
-fn source(max: u32) -> Option<Picture> {
-    match option("--ocr-picture").as_str() {
+fn synthetic(name: &str, max: u32) -> Option<Picture> {
+    match name {
         "over" => blank(max + 1, 1),
         "tiny" => blank(1, 1),
         "blank" => blank(300, 300),
@@ -90,18 +89,30 @@ fn commit(control: HWND) -> Commit {
     }
 }
 
+/// The real entry on real pins, one for each picture named in `--ocr-pins`.
+pub fn pins(control: HWND, board: &mut PinBoard) -> Pins {
+    let pins = Pins::new(engine(), commit(control), control);
+    board.set_menu_provider(pins.provider());
+    // Off the UI thread, as in `Recognizer`.
+    let limit = std::thread::spawn(|| engine().installed().map_or(1, |i| i.max));
+    let max = limit.join().expect("limit");
+    for name in option("--ocr-pins").split(',').filter(|n| !n.is_empty()) {
+        let picture = synthetic(name, max).expect("picture");
+        let (width, height) = picture.size();
+        let image = PinImage::from_vec(width, height, picture.bgra().to_vec()).expect("image");
+        board.create_centered(image, true).expect("pin");
+    }
+    pins
+}
+
 fn notify(notice: Notice) {
     report(FromHelper::Notice(notice));
 }
 
 impl Walk {
     pub fn new(control: HWND) -> Self {
-        let address = control.0 as usize;
         Self {
-            recognizer: Recognizer::new(engine(), crate::now, move || unsafe {
-                let control = HWND(address as *mut _);
-                let _ = PostMessageW(Some(control), WM_NULL, WPARAM(0), LPARAM(0));
-            }),
+            recognizer: Recognizer::new(engine(), crate::now, wake(control)),
             results: Results::new(commit(control)),
             origin: HWND::default(),
         }
@@ -112,7 +123,7 @@ impl Walk {
             .recognizer
             .prepare(settings.language.as_deref(), &mut notify);
         let Some(ready) = ready else { return };
-        let Some(picture) = source(ready.max()) else {
+        let Some(picture) = synthetic(&option("--ocr-picture"), ready.max()) else {
             return notify(Notice::OutOfMemory);
         };
         let started = self

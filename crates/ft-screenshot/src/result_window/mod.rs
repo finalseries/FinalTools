@@ -7,9 +7,8 @@ mod focus;
 mod tests;
 mod window;
 
-#[cfg(feature = "shot-test-actions")]
-pub use copy::adapter;
-pub use copy::Commit;
+pub use copy::{adapter, Commit};
+pub use window::message_font;
 
 use ft_shot_core::{notice::Notice, region::Point, wire::State};
 use std::sync::Mutex;
@@ -75,7 +74,10 @@ impl Results {
             .try_reserve(1)
             .map_err(|_| Notice::OutOfMemory)?;
         let window = ResultWindow::new(text, origin)?;
-        window.show(origin.from);
+        // Unit tests must not get in anyone's way. The walks cover this.
+        if !cfg!(test) {
+            window.show(origin.from);
+        }
         self.windows.push(window);
         Ok(())
     }

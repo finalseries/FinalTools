@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     capture::Shot,
+    ocr::Place,
     platform::{now, report},
     save,
 };
@@ -19,8 +20,8 @@ use ft_screenshot::{
 };
 use ft_shot_core::{
     pin::{
-        Command, DisplayLayout, MenuExtension, MenuOptions, PinCollection, PinEffect, PinId,
-        PinInput, PinPlacement,
+        Command, DisplayLayout, DisplayMonitor, MenuExtension, MenuOptions, PinCollection,
+        PinEffect, PinId, PinInput, PinPlacement,
     },
     region::DesktopRect,
     watch::Choice,
@@ -172,8 +173,11 @@ impl PinBoard {
         }
     }
 
-    fn refresh_menu(&self, id: PinId) {
-        let entry = &self.entries[&id];
+    /// Call when the items for this pin have changed.
+    pub fn refresh_menu(&self, id: PinId) {
+        let Some(entry) = self.entries.get(&id) else {
+            return;
+        };
         entry.window.set_menu_options(MenuOptions {
             copy_available: self.clipboard.is_some(),
             save_as_recovery: entry.save_as_recovery,
@@ -273,6 +277,35 @@ impl PinBoard {
             view.image_height,
             view.content_rect(),
         ))
+    }
+
+    #[cfg(test)]
+    pub fn menu_options(&self, id: PinId) -> MenuOptions<'static> {
+        self.entries[&id].window.menu_options()
+    }
+
+    #[cfg(test)]
+    pub fn view(&self, id: PinId) -> ft_shot_core::pin::PinView {
+        *self.pins.get(id).unwrap()
+    }
+
+    /// None once the pin is closed.
+    pub fn place(&self, id: PinId) -> Option<Place> {
+        let view = self.pins.get(id)?;
+        let content = view.content_rect();
+        let shown = |m: &&DisplayMonitor| {
+            m.monitor
+                .intersection(content)
+                .map_or(0, |r| i64::from(r.width()) * i64::from(r.height()))
+        };
+        let screen = self.layout.as_ref()?.monitors().iter().max_by_key(shown)?;
+        Some(Place {
+            window: self.entries.get(&id)?.window.hwnd(),
+            content,
+            visible: view.visible(),
+            area: screen.work,
+            dpi: screen.dpi,
+        })
     }
 
     pub fn visible_content_rects(&self) -> Vec<(HWND, DesktopRect)> {

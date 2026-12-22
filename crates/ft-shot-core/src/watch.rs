@@ -85,6 +85,8 @@ pub enum Event {
     /// The settings page wants the installed languages. Always answered by
     /// Effect::Languages. Requests made before the answer share it.
     QueryLanguages,
+    /// The stored recognition language, at startup and after every change.
+    Language(Option<String>),
     /// The process asked for by StartHelper or StartForQuery could not be created.
     LaunchFailed,
     EndPlugin,
@@ -216,6 +218,8 @@ enum Process {
 #[derive(Debug)]
 pub struct Monitor {
     annotate_prefs: Option<AnnotatePrefs>,
+    /// None until the host has said it.
+    language: Option<Option<String>>,
     previous: Option<SaveFolder>,
     process: Process,
     status: Status,
@@ -231,6 +235,7 @@ impl Monitor {
     pub fn new(enabled: bool) -> Self {
         Self {
             annotate_prefs: None,
+            language: None,
             previous: None,
             process: Process::Absent,
             status: if enabled {
@@ -309,6 +314,13 @@ impl Monitor {
                 _ => {}
             },
             Event::QueryLanguages => self.query(now, &mut out),
+            Event::Language(tag) => {
+                let ready = matches!(&self.process, Process::Live(live) if live.ready);
+                if ready && self.language.as_ref() != Some(&tag) {
+                    out.push(Effect::Send(ToHelper::Language { tag: tag.clone() }));
+                }
+                self.language = Some(tag);
+            }
             Event::LaunchFailed => {
                 self.spare = false;
                 self.answer(None, &mut out);
@@ -412,6 +424,9 @@ impl Monitor {
                 // The supervisor drains these effects in order before the pending Run.
                 if let Some(prefs) = self.annotate_prefs {
                     out.push(Effect::Send(ToHelper::AnnotatePrefs(prefs)));
+                }
+                if let Some(tag) = self.language.clone() {
+                    out.push(Effect::Send(ToHelper::Language { tag }));
                 }
                 out.push(Effect::Ready);
                 if let Some(query) = &mut self.query {

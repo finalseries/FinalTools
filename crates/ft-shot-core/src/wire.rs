@@ -14,7 +14,7 @@ use crate::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -135,6 +135,12 @@ pub enum ToHelper {
         settings: Box<Settings>,
     },
     AnnotatePrefs(AnnotatePrefs),
+    /// The stored recognition language, None for the one of the system. Sent
+    /// after Ready and at every change: the menu of a pin starts recognitions
+    /// without a Run (SC-REQ-825).
+    Language {
+        tag: Option<String>,
+    },
     SaveContext {
         id: u64,
         previous: Option<SaveFolder>,

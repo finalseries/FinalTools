@@ -142,7 +142,7 @@ pub(super) fn work_area(monitor: HMONITOR) -> Option<DesktopRect> {
 
 /// The font Windows uses for text in message boxes.
 /// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfofordpi
-pub(super) fn message_font(dpi: u32) -> Result<Owned<HFONT>, Notice> {
+pub fn message_font(dpi: u32) -> Result<Owned<HFONT>, Notice> {
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()

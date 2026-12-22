@@ -2,18 +2,20 @@
 //! on this computer. Languages are installed by the user in Windows Settings,
 //! never from here.
 //! https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine
-// Nothing in a release build starts a recognition yet.
-#[cfg(any(test, feature = "shot-test-actions"))]
 pub mod engine;
 #[cfg(any(test, feature = "shot-test-actions"))]
 #[cfg_attr(not(feature = "shot-test-actions"), allow(dead_code))]
 pub mod fake;
-#[cfg(any(test, feature = "shot-test-actions"))]
+mod hint;
+pub mod pins;
+#[cfg(test)]
+mod pins_tests;
 pub mod recognizer;
 #[cfg(test)]
 mod recognizer_tests;
-#[cfg(any(test, feature = "shot-test-actions"))]
 pub mod winrt;
+
+pub use hint::Place;
 
 use crate::platform::report;
 use ft_shot_core::{
@@ -23,11 +25,24 @@ use ft_shot_core::{
 use std::sync::Mutex;
 use windows::{
     Media::Ocr::OcrEngine,
-    Win32::System::{
-        Com::CoIncrementMTAUsage,
-        WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        System::{
+            Com::CoIncrementMTAUsage,
+            WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+        },
+        UI::WindowsAndMessaging::{PostMessageW, WM_NULL},
     },
 };
+
+/// Makes the event loop turn once more, from any thread.
+pub fn wake(control: HWND) -> impl Fn() + Send + Sync {
+    let address = control.0 as usize;
+    move || unsafe {
+        let control = HWND(address as *mut _);
+        let _ = PostMessageW(Some(control), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
 
 /// Answers from a thread of its own, so that a slow system call holds up
 /// neither the heartbeat nor any window. The host never asks again before the
