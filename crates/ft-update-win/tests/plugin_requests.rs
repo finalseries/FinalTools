@@ -308,3 +308,24 @@ fn many_requests_wait_side_by_side() {
     }
     assert!(t.elapsed() < Duration::from_millis(800 * 4), "not one after another: {:?}", t.elapsed());
 }
+
+/// An upload whose rounds are done as fast as they are asked for still ends once it is cancelled.
+#[test]
+fn a_cancelled_upload_stops_sending() {
+    const TOTAL: usize = 64 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = parse(&format!("http://127.0.0.1:{}/up", listener.local_addr().unwrap().port())).unwrap();
+    let got = Arc::new(AtomicUsize::new(0));
+    let counted = got.clone();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut chunk = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = stream.read(&mut chunk) {
+            counted.fetch_add(n, Ordering::SeqCst);
+        }
+    });
+    let cancelled = || got.load(Ordering::SeqCst) > 1 << 20;
+    assert_eq!(plugin_request(&url, Method::Post, &[], &vec![0; TOTAL], UA, WAIT, &upto(LIMIT), &cancelled), Err(FetchError::Cancelled));
+    server.join().unwrap();
+    assert!(got.load(Ordering::SeqCst) < TOTAL / 2, "the rest was not sent: {}", got.load(Ordering::SeqCst));
+}

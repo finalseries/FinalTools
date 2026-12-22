@@ -42,9 +42,10 @@ fn disk() -> MutexGuard<'static, ()> {
 pub struct Keeper {
     file: PathBuf,
     id: String,
-    /// The mark of the plug-in's folder; empty when it has none (a folder not made by the installer) or none that could
-    /// be read.
-    mark: String,
+    /// The mark of the plug-in's folder, empty when it has none (a folder not made by the installer). `None` when it
+    /// could not be read: nothing is handed over or saved then, since a record saved under no mark would be taken for
+    /// another installation's once the mark is read again.
+    mark: Option<String>,
 }
 
 fn file_of(data_dir: &Path, id: &str) -> PathBuf {
@@ -53,11 +54,15 @@ fn file_of(data_dir: &Path, id: &str) -> PathBuf {
 
 impl Keeper {
     pub fn new(data_dir: &Path, id: &str, mark: Option<&str>) -> Keeper {
-        Keeper { file: file_of(data_dir, id), id: id.to_string(), mark: mark.unwrap_or_default().to_string() }
+        Keeper { file: file_of(data_dir, id), id: id.to_string(), mark: mark.map(str::to_string) }
     }
 
     /// The record as last saved.
     pub fn load(&self) -> Record {
+        let Some(own) = &self.mark else {
+            log(&format!("plugin {}: which installation it is could not be read; its record is left as it is", self.id));
+            return Record::Failed;
+        };
         let _disk = disk();
         let sealed = match StdFs.read(&self.file, MAX_FILE) {
             Ok(bytes) if bytes.len() <= MAX_FILE => bytes,
@@ -82,9 +87,9 @@ impl Keeper {
             log(&format!("plugin {}: its record is damaged", self.id));
             return Record::Unreadable;
         };
-        if mark == self.mark.as_bytes() {
+        if mark == own.as_bytes() {
             Record::Data(bytes.to_vec())
-        } else if self.mark.is_empty() {
+        } else if own.is_empty() {
             // Whether it is this installation's cannot be told: neither handed over nor written over.
             log(&format!("plugin {}: its folder names no installation and its record does; kept as it is", self.id));
             Record::Failed
@@ -104,7 +109,7 @@ impl Keeper {
         if !wanted() {
             return SaveOutcome::Failed;
         }
-        let done = if bytes.is_empty() { delete(&self.file) } else { self.write(bytes) };
+        let done = if bytes.is_empty() { forget(&self.file) } else { self.write(bytes) };
         match done {
             Ok(()) => SaveOutcome::Saved,
             Err(e) => {
@@ -115,19 +120,35 @@ impl Keeper {
     }
 
     fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        let mut plain = Vec::with_capacity(1 + self.mark.len() + bytes.len());
-        plain.push(u8::try_from(self.mark.len()).map_err(|_| io::Error::other("the mark is too long"))?);
-        plain.extend_from_slice(self.mark.as_bytes());
+        let mark = self.mark.as_ref().ok_or_else(|| io::Error::other("which installation it is could not be read"))?;
+        let mut plain = Vec::with_capacity(1 + mark.len() + bytes.len());
+        plain.push(u8::try_from(mark.len()).map_err(|_| io::Error::other("the mark is too long"))?);
+        plain.extend_from_slice(mark.as_bytes());
         plain.extend_from_slice(bytes);
         let sealed = seal(&plain, &self.id).map_err(|e| io::Error::other(e.message()))?;
-        let temp = self.file.with_extension("tmp");
+        let temp = temp_of(&self.file);
         if let Some(folder) = self.file.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        std::fs::write(&temp, sealed)?;
         // Replaces the record in one step: a cut leaves the one before or the new one, whole.
-        std::fs::rename(&temp, &self.file)
+        let done = std::fs::write(&temp, sealed).and_then(|()| std::fs::rename(&temp, &self.file));
+        if done.is_err() {
+            if let Err(e) = delete(&temp) {
+                log(&format!("plugin {}: what a failed save left could not be deleted ({e})", self.id));
+            }
+        }
+        done
     }
+}
+
+/// Where a record is written before it takes the place of the one before.
+fn temp_of(file: &Path) -> PathBuf {
+    file.with_extension("tmp")
+}
+
+/// The record goes, and what a cut write left of one.
+fn forget(file: &Path) -> io::Result<()> {
+    delete(&temp_of(file)).and(delete(file))
 }
 
 /// The mark and the plug-in's bytes: the mark's length in one byte, the mark, the bytes.
@@ -146,7 +167,7 @@ fn delete(file: &Path) -> io::Result<()> {
 /// The plug-in was removed: its record goes. One that will not go now goes at the next start ([`sweep`]).
 pub fn remove(data_dir: &Path, id: &str) {
     let _disk = disk();
-    if let Err(e) = delete(&file_of(data_dir, id)) {
+    if let Err(e) = forget(&file_of(data_dir, id)) {
         log(&format!("plugins: the record of {id} could not be deleted ({e}); tried again at the next start"));
     }
 }
@@ -270,7 +291,10 @@ mod tests {
         let first = Keeper::new(&dir, "p", Some("17"));
         first.save(b"key", &always);
         assert_eq!(Keeper::new(&dir, "p", Some("18")).load(), Record::Empty, "installed again");
-        assert_eq!(Keeper::new(&dir, "p", None).load(), Record::Failed, "which installation cannot be told");
+        assert_eq!(Keeper::new(&dir, "p", Some("")).load(), Record::Failed, "which installation cannot be told");
+        let unread = Keeper::new(&dir, "new", None);
+        assert_eq!((unread.load(), unread.save(b"x", &always)), (Record::Failed, SaveOutcome::Failed), "nothing kept yet, and still not under no mark");
+        assert!(!unread.file.exists());
         let other = Keeper::new(&dir, "q", Some("17"));
         std::fs::copy(&first.file, &other.file).unwrap();
         assert_eq!(other.load(), Record::Unreadable, "another plug-in's file under its name");
@@ -293,6 +317,24 @@ mod tests {
         std::fs::create_dir(&k.file).unwrap();
         assert_eq!(k.load(), Record::Failed);
         assert_eq!(k.save(b"x", &always), SaveOutcome::Failed);
+        assert!(!temp_of(&k.file).exists(), "a save that could not take the record's place leaves no copy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_cut_write_left_goes_with_the_record() {
+        let dir = data("cut");
+        let k = Keeper::new(&dir, "p", Some("17"));
+        for by_removal in [false, true] {
+            k.save(b"key", &always);
+            std::fs::write(temp_of(&k.file), b"key").unwrap();
+            if by_removal {
+                remove(&dir, "p");
+            } else {
+                assert_eq!(k.save(b"", &always), SaveOutcome::Saved);
+            }
+            assert_eq!(std::fs::read_dir(dir.join(FOLDER)).unwrap().count(), 0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

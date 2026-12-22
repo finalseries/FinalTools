@@ -167,11 +167,19 @@ fn a_request_waits_and_is_held_as_long_as_it_says() {
     let mut all = echo_plugin().to_manifest();
     all.permissions.net = vec!["api.example.com".into()];
     let (mut s, _) = open(&Engine::new(), manifest::check(&all).unwrap(), Limits::default());
-    let actions = s.input("!wait 180 https://api.example.com/x").unwrap();
+    let actions = s.input("!wait 180 https://api.example.com/x ;").unwrap();
     assert!(matches!(&actions[0], Action::Http { wait, .. } if *wait == Duration::from_secs(180)), "{actions:?}");
-    let actions = s.input("!after 20 https://api.example.com/x").unwrap();
+    let actions = s.input("!after 20 https://api.example.com/x ;").unwrap();
     assert!(matches!(&actions[0], Action::Http { after, .. } if *after == Duration::from_secs(20)), "{actions:?}");
-    let actions = s.input("!wait 301 https://api.example.com/x");
+    // Typed key by key, nothing is asked for before the line is whole; nor with something that is no number.
+    let line = "!after 20 https://api.example.com/x ;";
+    for (end, _) in line.char_indices() {
+        assert!(matches!(s.input(&line[..end]).unwrap()[..], [Action::Ui(_)]), "{:?}", &line[..end]);
+    }
+    for bad in ["!after abc https://api.example.com/x ;", "!wait -1 https://api.example.com/x ;"] {
+        assert!(matches!(s.input(bad).unwrap()[..], [Action::Ui(_)]), "{bad:?}");
+    }
+    let actions = s.input("!wait 301 https://api.example.com/x ;");
     assert!(matches!(actions, Err(Fault::Message(ft_plugin_core::protocol::Fault::Wait))), "{actions:?}");
 }
 
@@ -183,19 +191,37 @@ fn a_record_is_handed_over_at_open_and_saved_through_the_program() {
     assert_eq!(typed(&actions), "record of 6: 旧的");
 
     let (mut s, _) = open(Record::Empty);
-    let actions = s.input("!save 新的").unwrap();
+    let actions = s.input("!save 新的 ;").unwrap();
     assert_eq!(actions[0], Action::Save { request: RequestId(0), bytes: "新的".into() });
     assert_eq!(typed(&s.saved(RequestId(0), SaveOutcome::Saved).unwrap()), "saved #0: Saved");
     assert!(s.saved(RequestId(0), SaveOutcome::Saved).unwrap().is_empty(), "an answered request is not open");
-    let actions = s.input("!save").unwrap();
+    let line = "!save-large ;";
+    for (end, _) in line.char_indices() {
+        assert!(matches!(s.input(&line[..end]).unwrap()[..], [Action::Ui(_)]), "typed so far: {:?}", &line[..end]);
+    }
+    let actions = s.input("!forget ;").unwrap();
     assert_eq!(actions[0], Action::Save { request: RequestId(1), bytes: vec![] }, "nothing in it forgets it");
-    let actions = s.input("!save-large").unwrap();
+    let actions = s.input("!save-large ;").unwrap();
     assert!(!actions.iter().any(|a| matches!(a, Action::Save { .. })), "{actions:?}");
     assert_eq!(typed(&actions), "saved #2: TooLarge");
 
     let (mut s, actions) = open(Record::Unreadable);
     assert_eq!(typed(&actions), "record: Unreadable");
-    assert!(matches!(s.input("!save x").unwrap()[0], Action::Save { .. }), "a damaged record can be replaced");
+    assert!(matches!(s.input("!save x ;").unwrap()[0], Action::Save { .. }), "a damaged record can be replaced");
+}
+
+/// An answer that comes twice does not close a request of another kind that has its number by then.
+#[test]
+fn an_answer_closes_only_a_request_of_its_own_kind() {
+    let (mut s, _) = Session::open_with_record(&Engine::new(), echo_plugin(), echo_wasm(), Limits::default(), Stop::new(), Record::Empty).unwrap();
+    s.input("!save x ;").unwrap();
+    assert!(s.http(RequestId(0), HttpOutcome::Unreachable, vec![]).unwrap().is_empty());
+    assert!(s.file_read(RequestId(0), FileOutcome::Failed, vec![]).unwrap().is_empty());
+    assert!(s.written(RequestId(0), Err(WriteOutcome::Failed)).unwrap().is_empty());
+    assert_eq!(typed(&s.saved(RequestId(0), SaveOutcome::Saved).unwrap()), "saved #0: Saved", "still open");
+    s.input("!write a.txt").unwrap();
+    assert!(s.saved(RequestId(1), SaveOutcome::Saved).unwrap().is_empty());
+    assert_eq!(typed(&s.written(RequestId(1), Err(WriteOutcome::Failed)).unwrap()), "written #1: Failed");
 }
 
 #[test]
@@ -205,9 +231,11 @@ fn a_record_nobody_could_read_is_not_written_over() {
     assert_eq!(typed(&actions), "record: Failed");
     let (unsupported, _) = open(&engine, echo_plugin(), Limits::default());
     for mut s in [failed, unsupported] {
-        let actions = s.input("!save x").unwrap();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Save { .. })), "{actions:?}");
-        assert_eq!(typed(&actions), "saved #0: Failed");
+        for (n, line) in ["!save x ;", "!save-large ;"].into_iter().enumerate() {
+            let actions = s.input(line).unwrap();
+            assert!(!actions.iter().any(|a| matches!(a, Action::Save { .. })), "{actions:?}");
+            assert_eq!(typed(&actions), format!("saved #{n}: Failed"), "whatever its length");
+        }
     }
 }
 

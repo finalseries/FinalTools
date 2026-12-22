@@ -256,7 +256,8 @@ and so the record, and a plug-in removed and installed again starts with nothing
 old one and renamed over it. Removing the plug-in deletes it, a start deletes those of plug-ins that are gone (only when
 the start could read every plug-in there is), and uninstalling FinalTools deletes it with the data folder.
 A save is done on the plug-in's thread before its answer is handed to the window, so a panel closed right after loses
-nothing. It is not done once the plug-in was stopped or another panel opened, and reads, saves and removals wait for one
+nothing. It is not done once the plug-in was stopped or opened again (whether or not that panel is still open), nor
+when the folder's mark could not be read (`open` says `failed` then), and reads, saves and removals wait for one
 another, so a new panel never reads a record an old one is still writing.
 
 **Nothing heavy on the window's thread.** Reads, writes, decodes, a drop's look at its paths and 打开所在文件夹 go to

@@ -243,6 +243,10 @@ pub fn plugin_request(
         WinHttpSendRequest(request.handle, (!wide.is_empty()).then_some(&wide[..]), None, 0, total, context).map_err(|e| FetchError::Send(e.message()))?;
         shared.wait(SENDING, cancelled, FetchError::Send)?;
         for part in body.chunks(CHUNK as usize) {
+            // A round already done is taken without a look at `cancelled` ([`Shared::wait`]).
+            if cancelled() {
+                return Err(FetchError::Cancelled);
+            }
             WinHttpWriteData(request.handle, Some(part.as_ptr().cast()), part.len() as u32, std::ptr::null_mut()).map_err(|e| FetchError::Send(e.message()))?;
             if shared.wait(SENDING, cancelled, FetchError::Send)? != Said::Written(part.len() as u32) {
                 return Err(FetchError::Send("the body was not sent whole".into()));

@@ -227,7 +227,7 @@ impl Installed {
                     if let Some(k) = record.as_ref().and_then(|r| chosen_keywords(r, &f.id, f.mark.as_deref())) {
                         p.keywords = k;
                     }
-                    found.push((p, install::plugin_dir(&root, &f.id), Keeper::new(data_dir, &f.id, f.mark.as_deref())));
+                    found.push((p, install::plugin_dir(&root, &f.id), Keeper::new(data_dir, &f.id, f.mark_known.then(|| f.mark.as_deref().unwrap_or_default()))));
                 }
             }
         }
@@ -1095,6 +1095,8 @@ struct PluginLoop {
     back: mpsc::Sender<Back>,
     wake: Wake,
     live: Arc<AtomicU64>,
+    /// The newest generation of this plug-in ([`Plugins::newest`]).
+    newest: Arc<AtomicU64>,
     running: Option<Box<dyn Running>>,
     latest: Latest,
     waiting: VecDeque<Call>,
@@ -1115,7 +1117,7 @@ impl PluginLoop {
             }
             return match opener(self.stop.clone()) {
                 Ok((running, actions)) => {
-                    let s = steps(&*running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.live, self.gen));
+                    let s = steps(&*running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
                     let ends = s.iter().any(|s| matches!(s, Step::Close));
                     self.running = Some(running);
                     self.answer(1, Ok(s), ends)
@@ -1192,7 +1194,7 @@ impl PluginLoop {
         drop(taken);
         match result {
             Ok(actions) => {
-                let s = steps(&**running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.live, self.gen));
+                let s = steps(&**running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
                 let ends = closing || s.iter().any(|s| matches!(s, Step::Close));
                 self.answer(n, Ok(s), ends)
             }
@@ -1239,11 +1241,11 @@ impl PluginLoop {
 }
 
 /// Saves the record of the plug-in of generation `gen`, on its own thread: a panel closed the moment after loses
-/// nothing. Not once the plug-in was stopped (the store may be taking it out) or another panel opened (it may have
-/// read the record already).
-fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, live: &'a AtomicU64, gen: u64) -> impl Fn(&[u8]) -> SaveOutcome + 'a {
+/// nothing. Not once the plug-in was stopped (the store may be taking it out) or opened again, whether or not that
+/// panel is still there: it may have read the record already, and saved one of its own since.
+fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, newest: &'a AtomicU64, gen: u64) -> impl Fn(&[u8]) -> SaveOutcome + 'a {
     move |bytes| {
-        let wanted = || !stop.is_stopped() && [0, gen].contains(&live.load(Ordering::Acquire));
+        let wanted = || !stop.is_stopped() && newest.load(Ordering::Acquire) == gen;
         keeper.as_ref().map_or(SaveOutcome::Failed, |k| k.save(bytes, &wanted))
     }
 }
@@ -1656,6 +1658,8 @@ pub struct Plugins {
     /// thread and the I/O and HTTP threads. The window sets it when a session opens and clears it when the panel
     /// closes or the plug-in stops; the plug-in's thread clears it when its session ends.
     live: Arc<AtomicU64>,
+    /// The newest generation of each plug-in opened so far, by its id; it stays when the panel closes.
+    newest: HashMap<String, Arc<AtomicU64>>,
     /// Generations given out.
     gens: u64,
     /// I/O jobs sent and not come back.
@@ -1703,6 +1707,7 @@ impl Plugins {
             worker: None,
             http: None,
             live: Arc::new(AtomicU64::new(0)),
+            newest: HashMap::new(),
             gens: 0,
             pending: 0,
             alive: Arc::new(AtomicUsize::new(0)),
@@ -1842,6 +1847,9 @@ impl Plugins {
         let keeper = self.runtime.keeper(&id);
         self.gens += 1;
         let gen = self.gens;
+        // Before this panel's plug-in reads its record: a save of an earlier one is on disk by then or not done.
+        let newest = self.newest.entry(id.clone()).or_default().clone();
+        newest.store(gen, Ordering::Release);
         let stop = Stop::new();
         let (calls, rx) = mpsc::channel::<Call>();
         let books = Arc::new(Books::default());
@@ -1857,6 +1865,7 @@ impl Plugins {
             back: self.results_to.clone(),
             wake: self.wake.clone(),
             live: self.live.clone(),
+            newest,
             running: None,
             latest: Latest::default(),
             waiting: VecDeque::new(),
@@ -3689,14 +3698,47 @@ mod panel_tests {
         p.close();
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"kept".to_vec()));
 
-        let (stop, live, some) = (Stop::new(), AtomicU64::new(0), Some(keeper.clone()));
-        assert_eq!(keeping(&some, &stop, &live, 3)(b"closed since"), SaveOutcome::Saved);
-        live.store(4, Ordering::SeqCst);
-        assert_eq!(keeping(&some, &stop, &live, 3)(b"another panel"), SaveOutcome::Failed);
-        live.store(3, Ordering::SeqCst);
+        let (stop, newest, some) = (Stop::new(), AtomicU64::new(3), Some(keeper.clone()));
+        assert_eq!(keeping(&some, &stop, &newest, 3)(b"closed since"), SaveOutcome::Saved);
+        newest.store(4, Ordering::SeqCst);
+        assert_eq!(keeping(&some, &stop, &newest, 3)(b"another panel"), SaveOutcome::Failed);
+        newest.store(3, Ordering::SeqCst);
         stop.stop();
-        assert_eq!(keeping(&some, &stop, &live, 3)(b"stopped"), SaveOutcome::Failed);
+        assert_eq!(keeping(&some, &stop, &newest, 3)(b"stopped"), SaveOutcome::Failed);
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"closed since".to_vec()));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A save that comes late, once the plug-in's next panel saved and closed too, does not write over that one's.
+    #[test]
+    fn a_late_save_of_an_earlier_panel_does_not_replace_a_newer_record() {
+        let data = temp_dir("saved-twice");
+        let keeper = Keeper::new(&data, "p", Some("1"));
+        let (mut p, tasks, _) = saving(Some(keeper.clone()));
+        let (first, newest) = (p.open.as_ref().unwrap().gen, p.newest["p"].clone());
+        p.close();
+        assert_eq!(newest.load(Ordering::SeqCst), first, "closed, and still the newest: its save would be done");
+        assert!(p.open_row(0, "p").is_some());
+        p.input("newer");
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        p.close();
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        assert_eq!(p.live.load(Ordering::SeqCst), 0, "no panel is open");
+        assert_eq!(keeping(&Some(keeper.clone()), &Stop::new(), &newest, first)(b"older"), SaveOutcome::Failed);
+        assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"newer".to_vec()));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A mark the disk does not give is not taken for none: nothing is kept under it.
+    #[test]
+    fn a_mark_that_cannot_be_read_keeps_nothing() {
+        let data = temp_dir("saved-mark");
+        install(&data, "spin");
+        let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("listed");
+        assert_eq!(keeper().load(), ft_plugin_host::Record::Empty, "a folder not made by the installer has none");
+        std::fs::create_dir(data.join("plugins").join("spin").join(ft_plugin_store::install::MARK)).unwrap();
+        assert_eq!(keeper().load(), ft_plugin_host::Record::Failed);
+        assert_eq!(keeper().save(b"x", &|| true), SaveOutcome::Failed);
         let _ = std::fs::remove_dir_all(&data);
     }
 

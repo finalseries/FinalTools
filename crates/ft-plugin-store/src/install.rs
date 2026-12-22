@@ -748,6 +748,8 @@ pub struct Found {
     pub plugin: Result<Plugin, String>,
     /// The folder's [`MARK`], if it holds a readable one.
     pub mark: Option<String>,
+    /// Whether `mark` is the disk's answer: false when the file is there, or may be, and could not be read.
+    pub mark_known: bool,
 }
 
 /// Every folder under `plugins/` whose name is an id, with its manifest checked: the file read, the manifest
@@ -784,7 +786,7 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
                 Ok(m) => (m, Ok(())),
                 Err(e) => (None, Err(format!("{}: {e}", dir.join(MARK).display()))),
             };
-            (Found { id, plugin, mark }, known)
+            (Found { id, plugin, mark, mark_known: known.is_ok() }, known)
         })
         .unzip()
 }

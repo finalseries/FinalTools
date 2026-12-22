@@ -9,10 +9,14 @@
 //! a hash and says so (long, but it ends), `!trap` panics, `!flood` sends a hundred trees, `!bad` sends a tree the
 //! host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`, `!http <url>`, `!write <name>`
 //! (five bytes), `!picture` and `!reveal <file> [n]` (`n` times) make those requests, `!arm <file> [n]` makes each
-//! click on `reveal` send `n` reveals, `!wait <seconds> <url>` and `!after <seconds> <url>` are `!http` with that field, `!save <text>` keeps the text
-//! as the record (none forgets it; the next `Open` shows it), `!save-large` one byte too many, `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and
+//! click on `reveal` send `n` reveals, `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and
 //! `!greedy` makes the plug-in answer every message from then on with a read of file 1, `!greedy <url>` with a
 //! request for that address (the loop a host must bound). What came back is shown where the typed text is.
+//!
+//! The host sends the text at every key, so the commands whose half-typed forms would do harm run only once the line
+//! ends with ` ;`: `!wait <seconds> <url> ;` and `!after <seconds> <url> ;` are `!http` with that field,
+//! `!save <text> ;` keeps the text as the record (the next `Open` shows it), `!save-large ;` one byte too many, and
+//! `!forget ;` forgets it.
 
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
@@ -136,6 +140,16 @@ impl Echo {
     /// A test command; false when nothing more is to be sent.
     fn command(&mut self, command: &str, host: &mut Host) -> bool {
         let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
+        let arg = match verb {
+            "wait" | "after" | "save" | "save-large" | "forget" => match arg.strip_suffix(';') {
+                Some(whole) => whole.trim_end(),
+                None => {
+                    self.typed = format!("!{verb} runs once the line ends with \" ;\"");
+                    return true;
+                }
+            },
+            _ => arg,
+        };
         match verb {
             "grow" => {
                 let mib: usize = arg.parse().unwrap_or(1);
@@ -176,19 +190,20 @@ impl Echo {
                 let request = self.request();
                 host.send(&FromPlugin::Http { request, method: Method::Get, url: arg.to_string(), headers: vec![], wait: None, after: None }, &[]);
             }
-            "wait" => {
+            "wait" | "after" => {
+                let (seconds, url) = arg.split_once(' ').unwrap_or((arg, ""));
+                let Ok(seconds) = seconds.parse::<u32>() else {
+                    self.typed = format!("{seconds:?} is not a number of seconds; nothing sent");
+                    return true;
+                };
                 let request = self.request();
-                let (wait, url) = arg.split_once(' ').unwrap_or((arg, ""));
-                host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait: wait.parse().ok(), after: None }, &[]);
+                let (wait, after) = if verb == "wait" { (Some(seconds), None) } else { (None, Some(seconds)) };
+                host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait, after }, &[]);
             }
-            "after" => {
+            "save" if arg.is_empty() => self.typed = "nothing to save; !forget ; forgets the record".into(),
+            "save" | "forget" => {
                 let request = self.request();
-                let (after, url) = arg.split_once(' ').unwrap_or((arg, ""));
-                host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait: None, after: after.parse().ok() }, &[]);
-            }
-            "save" => {
-                let request = self.request();
-                host.save(request, arg.as_bytes());
+                host.save(request, if verb == "save" { arg.as_bytes() } else { &[] });
             }
             "save-large" => {
                 let request = self.request();

@@ -261,10 +261,20 @@ impl Session {
         self.send(ToPlugin::Event { event: Event::Dropped { id: zone.to_string(), files: told } }, Vec::new())
     }
 
+    /// Closes request `request` if it is open and of this kind. An answer that comes twice, or late, leaves a request
+    /// of another kind that has its number by now as it is.
+    fn answered(&mut self, request: RequestId, kind: Pending) -> bool {
+        let open = self.requests.get(&request) == Some(&kind);
+        if open {
+            self.requests.remove(&request);
+        }
+        open
+    }
+
     /// The program's answer to a `Read`: `bytes` with `Data`, nothing otherwise. An answer to a request that is not
     /// open is ignored.
     pub fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) -> Result<Vec<Action>, Fault> {
-        if self.requests.remove(&request) != Some(Pending::Read) {
+        if !self.answered(request, Pending::Read) {
             return Ok(Vec::new());
         }
         let (outcome, bytes) = match outcome {
@@ -279,7 +289,7 @@ impl Session {
     /// the plug-in is told the name and a number it may `Reveal` the file by), or the outcome that says why not (an
     /// `Err` of `Written` is told as `Failed`: only the session gives a written file its number).
     pub fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault> {
-        if self.requests.remove(&request) != Some(Pending::Write) {
+        if !self.answered(request, Pending::Write) {
             return Ok(Vec::new());
         }
         let outcome = match outcome {
@@ -298,7 +308,7 @@ impl Session {
 
     /// The program's answer to an `Http`: `body` with `Response`, nothing otherwise.
     pub fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault> {
-        if self.requests.remove(&request) != Some(Pending::Http) {
+        if !self.answered(request, Pending::Http) {
             return Ok(Vec::new());
         }
         let (outcome, body) = match outcome {
@@ -311,7 +321,7 @@ impl Session {
 
     /// The program's answer to a `Save`.
     pub fn saved(&mut self, request: RequestId, outcome: SaveOutcome) -> Result<Vec<Action>, Fault> {
-        if self.requests.remove(&request) != Some(Pending::Save) {
+        if !self.answered(request, Pending::Save) {
             return Ok(Vec::new());
         }
         self.send(ToPlugin::Saved { request, outcome }, Vec::new())
@@ -426,10 +436,10 @@ impl Session {
                         None => answer(&mut queue, ToPlugin::Http { request, outcome: HttpOutcome::Refused })?,
                     },
                     FromPlugin::Save { request } => {
-                        if payload.len() > protocol::MAX_RECORD {
-                            answer(&mut queue, ToPlugin::Saved { request, outcome: SaveOutcome::TooLarge })?;
-                        } else if !self.saves {
+                        if !self.saves {
                             answer(&mut queue, ToPlugin::Saved { request, outcome: SaveOutcome::Failed })?;
+                        } else if payload.len() > protocol::MAX_RECORD {
+                            answer(&mut queue, ToPlugin::Saved { request, outcome: SaveOutcome::TooLarge })?;
                         } else {
                             self.begin(request, Pending::Save)?;
                             actions.push(Action::Save { request, bytes: payload.to_vec() });
