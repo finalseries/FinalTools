@@ -12,14 +12,22 @@
 //! click on `reveal` send `n` reveals, `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and
 //! `!greedy` makes the plug-in answer every message from then on with a read of file 1, `!greedy <url>` with a
 //! request for that address (the loop a host must bound). What came back is shown where the typed text is.
+//!
+//! The host sends the text at every key, so the commands whose half-typed forms would do harm run only once the line
+//! ends with ` ;`: `!wait <seconds> <url> ;` and `!after <seconds> <url> ;` are `!http` with that field,
+//! `!save <text> ;` keeps the text as the record (the next `Open` shows it), `!save-large ;` one byte too many, and
+//! `!forget ;` forgets it.
 
-use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RequestId, ToPlugin, WriteOutcome};
+use ft_plugin_guest::core::manifest::plugin_url;
+use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
 #[derive(Default)]
 pub struct Echo {
     typed: String,
+    /// The host keeps records (`Open` carried `record`): one that does not would stop a plug-in that sends a `Save`.
+    keeps: bool,
     files: Vec<Entry>,
     next_request: u32,
     /// `!grow` keeps its memory here.
@@ -48,11 +56,18 @@ impl Plugin for Echo {
             let request = self.request();
             match url.as_str() {
                 "" => host.send(&FromPlugin::Read { request, file: FileId(1) }, &[]),
-                url => host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![] }, &[]),
+                url => host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait: None, after: None }, &[]),
             }
         }
         match message {
-            ToPlugin::Open { .. } => {}
+            ToPlugin::Open { record, .. } => {
+                self.keeps = record.is_some();
+                match record {
+                    None | Some(RecordOutcome::Empty) => {}
+                    Some(RecordOutcome::Data { size }) => self.typed = format!("record of {size}: {}", String::from_utf8_lossy(payload)),
+                    Some(other) => self.typed = format!("record: {other:?}"),
+                }
+            }
             ToPlugin::Input { text } => {
                 if let Some(command) = text.strip_prefix('!') {
                     if !self.command(command, host) {
@@ -111,6 +126,7 @@ impl Plugin for Echo {
                     other => format!("http #{}: {other:?}", request.0),
                 };
             }
+            ToPlugin::Saved { request, outcome } => self.typed = format!("saved #{}: {outcome:?}", request.0),
             ToPlugin::Close => {
                 host.close();
                 return;
@@ -130,6 +146,22 @@ impl Echo {
     /// A test command; false when nothing more is to be sent.
     fn command(&mut self, command: &str, host: &mut Host) -> bool {
         let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
+        let arg = match verb {
+            // The two without an argument are whole with the mark alone; anything before it is no form of theirs.
+            "save-large" | "forget" if arg == ";" => "",
+            "wait" | "after" | "save" => match arg.strip_suffix(" ;") {
+                Some(whole) => whole,
+                None => {
+                    self.typed = format!("!{verb} runs once the line ends with \" ;\"");
+                    return true;
+                }
+            },
+            "save-large" | "forget" => {
+                self.typed = format!("!{verb} takes nothing but \";\"");
+                return true;
+            }
+            _ => arg,
+        };
         match verb {
             "grow" => {
                 let mib: usize = arg.parse().unwrap_or(1);
@@ -168,7 +200,32 @@ impl Echo {
             }
             "http" => {
                 let request = self.request();
-                host.send(&FromPlugin::Http { request, method: Method::Get, url: arg.to_string(), headers: vec![] }, &[]);
+                host.send(&FromPlugin::Http { request, method: Method::Get, url: arg.to_string(), headers: vec![], wait: None, after: None }, &[]);
+            }
+            "wait" | "after" => {
+                let (seconds, url) = arg.split_once(' ').unwrap_or((arg, ""));
+                let Ok(seconds) = seconds.parse::<u32>() else {
+                    self.typed = format!("{seconds:?} is not a number of seconds; nothing sent");
+                    return true;
+                };
+                // A request without an address the host could ask stops the plug-in.
+                if plugin_url(url).is_none() {
+                    self.typed = format!("{url:?} is not an address; nothing sent (!{verb} <seconds> <url> ;)");
+                    return true;
+                }
+                let request = self.request();
+                let (wait, after) = if verb == "wait" { (Some(seconds), None) } else { (None, Some(seconds)) };
+                host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait, after }, &[]);
+            }
+            "save" | "forget" | "save-large" if !self.keeps => self.typed = "this host keeps no records; nothing sent".into(),
+            "save" if arg.trim().is_empty() => self.typed = "nothing to save; !forget ; forgets the record".into(),
+            "save" | "forget" => {
+                let request = self.request();
+                host.save(request, if verb == "save" { arg.as_bytes() } else { &[] });
+            }
+            "save-large" => {
+                let request = self.request();
+                host.save(request, &vec![0; MAX_RECORD + 1]);
             }
             "write" => {
                 let request = self.request();
@@ -272,9 +329,22 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_saved_with_a_host_that_keeps_no_records() {
+        for (record, sends) in [(None, false), (Some(RecordOutcome::Empty), true)] {
+            let mut echo = Echo::default();
+            deliver(&mut echo, ToPlugin::Open { api: 1, record }, &[]);
+            sent();
+            for line in ["!save x ;", "!forget ;", "!save-large ;"] {
+                deliver(&mut echo, ToPlugin::Input { text: line.into() }, &[]);
+                assert_eq!(sent().iter().any(|(m, _)| matches!(m, FromPlugin::Save { .. })), sends, "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn open_shows_the_panel_and_a_drop_asks_to_read_each_file() {
         let mut echo = Echo::default();
-        deliver(&mut echo, ToPlugin::Open { api: 1 }, &[]);
+        deliver(&mut echo, ToPlugin::Open { api: 1, record: None }, &[]);
         let out = sent();
         assert_eq!(out.len(), 1);
         assert!(ui(&out).find("drop").is_some());
@@ -323,7 +393,7 @@ mod tests {
         let mut echo = Echo::default();
         deliver(&mut echo, ToPlugin::Input { text: "!http https://a.b/c".into() }, &[]);
         let out = sent();
-        assert_eq!(out[0].0, FromPlugin::Http { request: RequestId(0), method: Method::Get, url: "https://a.b/c".into(), headers: vec![] });
+        assert_eq!(out[0].0, FromPlugin::Http { request: RequestId(0), method: Method::Get, url: "https://a.b/c".into(), headers: vec![], wait: None, after: None });
         deliver(&mut echo, ToPlugin::Http { request: RequestId(0), outcome: HttpOutcome::Refused }, &[]);
         let out = sent();
         assert_eq!(ui(&out).find("typed").unwrap().kind, Kind::Text { text: "http #0: Refused".into(), style: TextStyle::Hint });

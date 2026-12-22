@@ -237,7 +237,8 @@ window checks each tree again before it is drawn.
 | `Read` | The file is read on the I/O thread and handed to the session (`file_read`): `data` with the bytes, `missing` for a file that went, `too_large` over the payload limit, `failed` otherwise, within the limits below |
 | `Write` | Written on the I/O thread by the rule below and answered (`written`) with the path as written, or `failed` |
 | `Reveal` | 打开所在文件夹: the file's folder in Explorer with the file selected (`SHOpenFolderAndSelectItems`, through `ft-actions-win`), on the I/O thread, which holds a COM apartment; never the file itself. The session lets one through per call, in answer to the person's action, for a file this plug-in wrote |
-| `Http` | Sent on the plug-ins' HTTP thread through the update module's WinHTTP (`ft_update_win::http::plugin_request`, a function for plug-ins beside the update's own, which are unchanged) to the address the session checked (`https`, a host the manifest lists, `ft_plugin_core::url`'s parse), with the plug-in's method, headers and body; automatic redirects, cookies and authentication off and the automatic sign-in at its highest level, so a `3xx` comes back as it is and nothing of the person's goes with it. Answered `response` with the status, the headers and the body whatever the status, `too_large` for a body past the payload limit the host's `Limits` give a frame (not kept past it), `unreachable` for no connection, no name, a TLS failure or a timeout (WinHTTP's four, 15 seconds each, as for the update). A `desktop-tests` build sends nothing and answers `unreachable` (a test build reaches no network, the update's rule 2) |
+| `Http` | Sent on one of the plug-ins' HTTP threads through the update module's WinHTTP (`ft_update_win::http::plugin_request`, a function for plug-ins beside the update's own, which are unchanged) to the address the session checked (`https`, a host the manifest lists, `ft_plugin_core::url`'s parse), with the plug-in's method, headers and body; automatic redirects, cookies and authentication off and the automatic sign-in at its highest level, so a `3xx` comes back as it is and nothing of the person's goes with it. Answered `response` with the status, the headers and the body whatever the status, `too_large` for a body past the payload limit the host's `Limits` give a frame (not kept past it), `unreachable` for no connection, no name, a TLS failure or a timeout (the name, the connection and each round sent 15 seconds each, as for the update; the answer and each round of it the request's own `wait`). A `desktop-tests` build sends nothing and answers `unreachable` (a test build reaches no network, the update's rule 2) |
+| `Save` | Written on the plug-in's own thread as the session asks, by the rule below, and answered (`saved`) |
 | `Picture` | Its header read on the plug-in's thread for its width and height; decoded on the I/O thread (`Picture::from_sent`: at most 4,096 pixels a side and 64 MiB to decode, tighter than a dropped photograph's 16,384 and 512 MiB) and kept by its id for the tree's `picture` components and row icons; one past the limits (below) is not decoded. The same picture sent more than once in one batch is decoded once, with its last bytes. An installed plug-in's icon takes the same tighter limits |
 | `Notify` | Shown under the tree until the next one or the close |
 | `Close` | The panel closes; the plug-in's thread has ended with it |
@@ -257,14 +258,30 @@ the web, a `Zone.Identifier` stream with `ZoneId=3`, so Windows treats it as dow
 protected view) whatever its extension; a file that cannot carry the stream (a drive without streams) is removed
 again and the write is answered `failed`. The plug-in is told the name as written and a number it may reveal it by.
 
+**Records.** What a plug-in saves is one file, `plugin-data/<id>.bin` in the data folder, beside `plugins/` and not in it,
+because an update replaces the plug-in's own folder whole. It is encrypted with DPAPI for the person's Windows account,
+the plug-in's id mixed in, since it may hold a service key; another account, another computer or another plug-in's id
+does not open it. That keeps it from other people and from a copy of the folder, not from a program running as the same
+person. Inside, the bytes follow the mark of the installation that saved them (`store.md`): an update keeps the mark
+and so the record, and a plug-in removed and installed again starts with nothing. A folder put there by hand has no such
+mark and is given one, the file `.kept`, when it is first opened; nothing else in it is touched. A panel saves only while
+its plug-in's folder has the mark it was opened with, so one replaced by hand under an open panel gets nothing of it. The file is written whole beside the
+old one and renamed over it. Removing the plug-in deletes it (on a
+thread of its own, and not a record the plug-in has saved since it was installed again), a start deletes those of plug-ins that are gone (only when
+the start could read every plug-in there is), and uninstalling FinalTools deletes it with the data folder.
+A save is done on the plug-in's thread before its answer is handed to the window, so a panel closed right after loses
+nothing. It is not done once the plug-in was stopped or opened again (whether or not that panel is still open), nor
+when the folder's mark could not be read or made (`open` says `failed` then), and reads, saves and removals wait for one
+another, so a new panel never reads a record an old one is still writing.
+
 **Nothing heavy on the window's thread.** Reads, writes, decodes, a drop's look at its paths and 打开所在文件夹 go to
-one thread of the plug-ins' (`plugin-io`, started with the first job), and HTTP requests to another (`plugin-http`,
-so a slow server holds up no read or write; its requests go out one after another); each posts `WM_UI` after each
+one thread of the plug-ins' (`plugin-io`, started with the first job), and HTTP requests to others (`plugin-http`,
+so a slow server holds up no read or write): one more is started with each request until there are 8, as many as a
+plug-in may have on their way, so no request waits for another; each posts `WM_UI` after each
 result, and the window's thread takes the results in that message: a read's bytes and an answer go to the plug-in,
-a decoded picture is drawn. A request on its way when its generation ends (below) is cancelled: it is looked at
-before the connection, between the body's rounds going out and coming in and before the response is read, and ends
-there with its connection closed; one that waits on a server that sends nothing ends at WinHTTP's timeout,
-unanswered.
+a decoded picture is drawn. A request on its way when its generation ends (below) is cancelled: WinHTTP runs it in
+its asynchronous mode and the thread looks at the generation every 50 ms while it waits, so it ends with its connection
+closed even while a server that says nothing has minutes left.
 
 **Generations.** Each open panel's session has a generation, a number the window gives it when it opens; the
 plug-in's thread and the I/O and HTTP threads share the live one. It ends (no generation is live) when the panel
@@ -314,7 +331,9 @@ all of them at once); a piece past it is refused as one past its own limit is.
 - **HTTP requests**: at most 8 on their way or answered and not yet taken, at most 256 MiB of the bodies on their
   way, and at most 256 MiB of the answers' bodies waiting for the session. A request past the first two is answered
   `unreachable` at once (the protocol has no "busy" answer; `unreachable` is the one that says the request did not
-  get to a server); an answer past the third is told `too_large`, its body let go.
+  get to a server); an answer past the third is told `too_large`, its body let go. The answers still arriving, of all
+  requests together, take at most 256 MiB more: one that would pass it ends there, `too_large`.
+- **Records**: at most 8 MiB, on the plug-in's thread only.
 - **Writes**: at most 16 on their way and 256 MiB of their bytes together; a write past either is answered `failed`
   at once.
 - **Pictures**: at most 64 MiB held by the pictures, decoded (their pixels, at most 1,024 a side) or being decoded:
@@ -429,6 +448,12 @@ all of them at once); a piece past it is refused as one past its own limit is.
   dragged from File Explorer into the zone, the list and the buttons, Alt+F4, Esc twice, a deactivation hiding the
   window once the panel is closed; the masked field, the written file and 打开所在文件夹, 超时 and the panel saying
   so, and Esc while 忙 works.
+- Requests side by side: 8 at the system's HTTP together, and the same loops serving the next 8; answers arriving
+  together sharing one limit. In `ft-update-win`: a silent server waited for as long as the request says and no longer,
+  a wait of minutes ended by a cancel at once, many requests waiting together. Records: back as saved and not readable on
+  disk, the longest one, a damaged one, one of another installation or of another plug-in, one the disk does not give
+  (kept, never written over), saved before the panel closes and not after a stop, kept by an update and gone with a
+  removal, swept at a start.
 - `ft-plugin-host`'s `a_spin_is_ended_by_the_time_limit` gives the session five seconds a message instead of half a
   second: a debug build's `open` under a loaded machine sometimes took longer than the half second and the test
   failed with the time limit in `open`; the spin still runs into the limit, and the test now checks it lasted that

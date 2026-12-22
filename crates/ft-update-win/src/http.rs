@@ -18,7 +18,8 @@
 //!
 //! A plug-in's request ([`plugin_request`], 08-plugins) is a function of its own beside these, which it leaves as they
 //! are: the method, headers and body the plug-in's session checked, automatic redirects, cookies and authentication
-//! off, and the answer whole whatever its status (its headers and its body up to a limit).
+//! off, and the answer whole whatever its status (its headers and its body up to a limit). It is the one request here
+//! that may wait minutes, so it alone runs in WinHTTP's asynchronous mode, where a wait can be ended.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -27,19 +28,19 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{w, HSTRING, PCWSTR};
-use ft_plugin_core::protocol::{Header, Method};
-use ft_plugin_core::url::Url;
+use ft_plugin_core::protocol::Header;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWriteData,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
-    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_OPTION_DISABLE_FEATURE,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_STATUS_CODE,
 };
 
-/// Each of the four WinHTTP timeouts: name resolution, connect, send, receive.
+mod plugin;
+pub use plugin::plugin_request;
+
+/// Each of the four WinHTTP timeouts: name resolution, connect, send, receive (a plug-in's request may be given a
+/// longer one for the last).
 pub const TIMEOUT_MS: i32 = 15_000;
 /// One read at a time, at most.
 const CHUNK: u32 = 64 * 1024;
@@ -328,117 +329,21 @@ pub struct PluginResponse {
     pub body: Vec<u8>,
 }
 
-/// A plug-in's request (08-plugins, design.md section 3), apart from the update's own requests above, which it leaves
-/// as they are. The address, the method and the headers come checked by `ft-plugin-host`'s session: `https`, a host
-/// the plug-in's manifest lists, `ft_plugin_core::url`'s parse, headers of printable ASCII and none of
-/// `protocol::BLOCKED_HEADERS`. This sends exactly that, with WinHTTP's automatic redirects, cookies and
-/// authentication off (`WINHTTP_OPTION_DISABLE_FEATURE`) and the automatic sign-in at its highest level
-/// (`WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH`), so nothing of the person's (a cookie, a Windows sign-in) goes with
-/// it and a `3xx` comes back as it is for the plug-in to ask again. The body goes in rounds of [`CHUNK`], and the
-/// response's body, whatever its status, is read in rounds up to `limit` bytes (more is
-/// [`FetchError::TooLarge`], nothing kept). `cancelled` is asked before the connection, between the rounds and
-/// before the response is read: true, the request ends with [`FetchError::Cancelled`] and its handles are closed.
-/// The four timeouts are [`TIMEOUT_MS`] each, as for the update.
-pub fn plugin_request(
-    url: &Url,
-    method: Method,
-    headers: &[Header],
-    body: &[u8],
-    user_agent: &str,
-    limit: usize,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<PluginResponse, FetchError> {
-    if cancelled() {
-        return Err(FetchError::Cancelled);
-    }
-    let agent = HSTRING::from(user_agent);
-    let access = if loopback(&url.host) { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
-    let verb = match method {
-        Method::Get => w!("GET"),
-        Method::Post => w!("POST"),
-        Method::Put => w!("PUT"),
-    };
-    let total = u32::try_from(body.len()).map_err(|_| FetchError::TooLarge)?;
-    // SAFETY: each call gets handles this function made and strings and buffers that outlive it; every handle is
-    // closed by `Handle`.
-    unsafe {
-        let session = WinHttpOpen(&agent, access, PCWSTR::null(), PCWSTR::null(), 0);
-        if session.is_null() {
-            return Err(FetchError::Session(last_error()));
-        }
-        let session = Handle(session);
-        WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS).map_err(|e| FetchError::Session(e.message()))?;
-        let host = HSTRING::from(url.host.as_str());
-        let connect = WinHttpConnect(session.0, &host, url.port(), 0);
-        if connect.is_null() {
-            return Err(FetchError::Session(last_error()));
-        }
-        let connect = Handle(connect);
-        let path = HSTRING::from(url.path.as_str());
-        let flags = if url.secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
-        let request = WinHttpOpenRequest(connect.0, verb, &path, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags);
-        if request.is_null() {
-            return Err(FetchError::Session(last_error()));
-        }
-        let request = Handle(request);
-        let off = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
-        WinHttpSetOption(Some(request.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&off.to_ne_bytes())).map_err(|e| FetchError::Session(e.message()))?;
-        WinHttpSetOption(Some(request.0), WINHTTP_OPTION_AUTOLOGON_POLICY, Some(&WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH.to_ne_bytes()))
-            .map_err(|e| FetchError::Session(e.message()))?;
-        let lines: String = headers.iter().map(|h| format!("{}: {}\r\n", h.name, h.value)).collect();
-        let wide: Vec<u16> = lines.encode_utf16().collect();
-        WinHttpSendRequest(request.0, (!wide.is_empty()).then_some(&wide[..]), None, 0, total, 0).map_err(|e| FetchError::Send(e.message()))?;
-        for part in body.chunks(CHUNK as usize) {
-            if cancelled() {
-                return Err(FetchError::Cancelled);
-            }
-            let mut written = 0u32;
-            WinHttpWriteData(request.0, Some(part.as_ptr().cast()), part.len() as u32, &mut written).map_err(|e| FetchError::Send(e.message()))?;
-            if written as usize != part.len() {
-                return Err(FetchError::Send("the body was not sent whole".into()));
-            }
-        }
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| FetchError::Receive(e.message()))?;
-        if cancelled() {
-            return Err(FetchError::Cancelled);
-        }
-        let mut status = 0u32;
-        let mut len = std::mem::size_of::<u32>() as u32;
-        let mut index = 0u32;
-        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some((&mut status as *mut u32).cast()), &mut len, &mut index)
-            .map_err(|e| FetchError::Status(e.message()))?;
-        let status = u16::try_from(status).map_err(|_| FetchError::Status(format!("status {status}")))?;
-        let headers = parse_raw_headers(&raw_headers(&request)?);
-        let mut got = Vec::new();
-        read_body(&request, |chunk| {
-            if cancelled() {
-                return Err(FetchError::Cancelled);
-            }
-            if got.len() + chunk.len() > limit {
-                return Err(FetchError::TooLarge);
-            }
-            got.extend_from_slice(chunk);
-            Ok(())
-        })?;
-        Ok(PluginResponse { status, headers, body: got })
-    }
-}
-
 /// The response's headers as WinHTTP received them, its status line first (`WINHTTP_QUERY_RAW_HEADERS_CRLF`): asked
 /// once for the length, then read. WinHTTP bounds them (64 KiB by default).
-fn raw_headers(request: &Handle) -> Result<String, FetchError> {
+fn raw_headers(request: *mut c_void) -> Result<String, FetchError> {
     let mut len = 0u32;
     let mut index = 0u32;
     // SAFETY: the request handle is open; the first call writes only the length, the second at most `len` bytes into
     // a buffer that long.
     unsafe {
-        let _ = WinHttpQueryHeaders(request.0, WINHTTP_QUERY_RAW_HEADERS_CRLF, PCWSTR::null(), None, &mut len, &mut index);
+        let _ = WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, PCWSTR::null(), None, &mut len, &mut index);
         if len == 0 {
             return Ok(String::new());
         }
         let mut buf = vec![0u16; (len as usize).div_ceil(2)];
         let mut index = 0u32;
-        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_RAW_HEADERS_CRLF, PCWSTR::null(), Some(buf.as_mut_ptr().cast()), &mut len, &mut index)
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, PCWSTR::null(), Some(buf.as_mut_ptr().cast()), &mut len, &mut index)
             .map_err(|e| FetchError::Status(e.message()))?;
         buf.truncate(len as usize / 2);
         Ok(String::from_utf16_lossy(&buf))

@@ -11,13 +11,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::manifest::{Files, Plugin};
-use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, WriteOutcome};
+use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, SaveOutcome, WriteOutcome};
 use ft_plugin_core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_core::version::Version;
 use ft_plugin_core::API;
 use ft_plugin_host::{Action, Dropped, Fault, Stop, Trap};
 
-use super::{Opener, Running, Runtime};
+use super::{Keeper, Opener, Running, Runtime};
 
 pub const ID: &str = "mock-echo";
 /// Typed in the input window to summon it: an ASCII word and a Chinese one (an input method passes the Chinese one
@@ -70,7 +70,7 @@ impl Runtime for MockRuntime {
 
     fn opener(&self, id: &str) -> Option<Opener> {
         (id == ID).then(|| {
-            Box::new(|stop: Stop| {
+            Box::new(|stop: Stop, _: Option<&mut Keeper>| {
                 let mock = Mock { stop, ..Mock::default() };
                 let first = vec![Action::Ui(mock.tree())];
                 Ok((Box::new(mock) as Box<dyn Running>, first))
@@ -199,6 +199,10 @@ impl Running for Mock {
     }
 
     fn http(&mut self, _request: RequestId, _outcome: HttpOutcome, _body: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+
+    fn saved(&mut self, _request: RequestId, _outcome: SaveOutcome) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
 
