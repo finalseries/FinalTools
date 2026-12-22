@@ -190,7 +190,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 } else if board.dialog_open() {
                     continue;
                 } else if let Some(purpose) = purpose {
-                    unanswered |= purpose == Purpose::Ocr;
+                    unanswered = true;
                     if !capture::input_desktop() {
                         continue;
                     }
@@ -214,13 +214,16 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     }
                     // Empty if the pins were just hidden for this capture.
                     let shown = board.visible_content_rects();
-                    match overlay::Overlay::open(
+                    let opened = overlay::Overlay::open(
                         trigger_window,
                         purpose,
                         &settings,
                         annotate_prefs,
                         &shown,
-                    ) {
+                    );
+                    #[cfg(feature = "shot-test-actions")]
+                    let opened = screen.opened(opened);
+                    match opened {
                         Ok(opened) => capture = opened,
                         Err(n) => notices.push(n),
                     }
@@ -294,7 +297,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             .map_or(state, |active| active.merge_state(state));
         let state = output.merge_state(board.merge_state(state));
         // Until the host hears of a state, it takes every further press of the
-        // key for a repeat. Nothing changed if there is no language.
+        // key for a repeat. Nothing changed if no capture opened.
         let answer = unanswered.then_some(FromHelper::State(state));
         if let Some(message) = session.observe(now(), state).or(answer) {
             let done = matches!(message, FromHelper::IdleExit {});

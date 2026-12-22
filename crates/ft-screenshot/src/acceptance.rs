@@ -101,6 +101,14 @@ impl Screen {
         self.ocr.as_ref().map_or(state, |o| o.merge_state(state))
     }
 
+    /// With `--capture-fails` no capture opens, as if the screens could not be read.
+    pub fn opened<T>(&self, opened: Result<Option<T>, Notice>) -> Result<Option<T>, Notice> {
+        if std::env::args().any(|arg| arg == "--capture-fails") {
+            return Err(Notice::CaptureFailed);
+        }
+        opened
+    }
+
     /// The walk on synthetic pictures takes the place of the capture.
     pub fn replaces(&self, action: Action) -> bool {
         action == Action::Ocr && !ocr::captures()

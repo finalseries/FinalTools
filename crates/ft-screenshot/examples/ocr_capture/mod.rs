@@ -319,6 +319,24 @@ pub fn run() {
     println!("run: failures start over, no text closes, no language never opens");
 }
 
+/// The host waits for a state before it passes the same key on again, so
+/// every press needs one, also without a capture.
+pub fn refused() {
+    let backdrop = Backdrop::new();
+    let user = backdrop.0[0];
+    let mut host = Host::new(&["--ocr-capture", "--capture-fails"]);
+    for action in [Action::Capture, Action::Ocr] {
+        for _ in 0..2 {
+            backdrop.ready();
+            host.run(action, user, None);
+            host.notice(Notice::CaptureFailed);
+            host.state(false, 0, 0);
+        }
+    }
+    host.quiet(300);
+    println!("refused: every press is answered");
+}
+
 pub fn timeout() {
     let backdrop = Backdrop::new();
     let mut host = Host::new(&["--ocr=stuck", "--ocr-capture"]);
