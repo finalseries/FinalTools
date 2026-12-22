@@ -9,11 +9,12 @@
 use crate::{
     annotate::AnnotatePrefs,
     notice::{FileName, Notice},
+    ocr::Languages,
     settings::{valid_folder, Format, SaveMode, Settings},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -142,6 +143,8 @@ pub enum ToHelper {
     Quit {
         reason: QuitReason,
     },
+    /// The settings page lists what is installed at that moment (SC-REQ-802).
+    Languages {},
     Ping {},
 }
 
@@ -187,6 +190,10 @@ pub enum FromHelper {
     Saved {
         folder: SaveFolder,
         file_name: FileName,
+    },
+    /// None if the system could not be asked.
+    Languages {
+        list: Option<Languages>,
     },
     Notice(Notice),
     Crashing {},

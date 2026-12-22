@@ -2,7 +2,8 @@
 //! The UI sends commands and handles posted replies, including the decision to
 //! resume WM_CLOSE after the child has gone.
 use ft_shot_core::{
-    notice::HostNotice,
+    notice::{HostNotice, Notice},
+    ocr::Languages,
     watch::{Choice, Effect, Event, EventSource, Monitor, Status},
     wire::{body_len, Error, FromHelper, SaveOptions, ToHelper},
 };
@@ -66,6 +67,7 @@ enum Reply {
     Status(Status),
     Dispatched(u64, bool),
     Notice(HostNotice),
+    Languages(Option<Languages>),
     Confirm(EventSource, bool),
     Close,
     #[cfg(feature = "shot-test-actions")]
@@ -282,8 +284,12 @@ impl<C: Child> Supervisor<C> {
                     self.pending = run.take();
                     accepted = true;
                 }
-                Effect::StartHelper => {
-                    self.pending = run.take().or_else(|| self.pending.take());
+                Effect::StartHelper | Effect::StartForQuery => {
+                    self.pending = if effect == Effect::StartHelper {
+                        run.take().or_else(|| self.pending.take())
+                    } else {
+                        None
+                    };
                     match C::launch(&self.options) {
                         Ok(child) => {
                             accepted = true;
@@ -296,6 +302,7 @@ impl<C: Child> Supervisor<C> {
                             self.pending = None;
                             (self.log)("shot.launch_failed");
                             (self.reply)(Reply::Notice(HostNotice::StartupFailed));
+                            self.handle(now, Event::LaunchFailed, None);
                         }
                     }
                 }
@@ -338,6 +345,7 @@ impl<C: Child> Supervisor<C> {
                     Error::Trailing => "shot.trailing",
                     Error::InvalidMessage => "shot.invalid_message",
                 }),
+                Effect::Languages(list) => (self.reply)(Reply::Languages(list)),
                 Effect::Notify(notice) => (self.reply)(Reply::Notice(notice)),
                 Effect::Confirm {
                     source,
@@ -826,6 +834,11 @@ pub(super) fn invoke(
     }));
 }
 
+/// The answer arrives as a reply, also when the helper cannot be started.
+pub(super) fn query_languages() -> bool {
+    submit(Command::Control(Event::QueryLanguages))
+}
+
 pub(super) fn request_close() -> bool {
     submit(Command::Control(Event::Request(EventSource::HostExit)))
 }
@@ -842,7 +855,11 @@ pub(super) fn on_reply() {
     // Do not hold the mailbox borrow across the nested confirmation loop.
     while let Some(reply) = MAIL.with(|m| m.borrow().as_ref()?.replies.try_recv().ok()) {
         match reply {
-            Reply::Status(status) => launcher::changed(status),
+            Reply::Status(status) => {
+                launcher::changed(status);
+                crate::centre::screenshot::ask_languages();
+            }
+            Reply::Languages(list) => crate::centre::screenshot::answer_languages(list),
             Reply::Dispatched(ticket, accepted) => {
                 use ft_launcher_core::session::ActionOutcome;
                 super::action_finished(
@@ -861,6 +878,8 @@ pub(super) fn on_reply() {
                     EXITS.with(|n| n.set(n.get() + 1));
                 }
             }
+            Reply::Notice(HostNotice::Helper(Notice::OcrLanguageInvalid))
+                if !super::shot_settings::tell_language_invalid() => {}
             Reply::Notice(notice) => {
                 // show_notice would log the complete string, including a saved file name.
                 super::place_notice(&notice.text());
@@ -1630,5 +1649,34 @@ mod tests {
             s.finish(now + 1);
             assert!(replies.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn opening_the_settings_page_keeps_an_action_pressed_meanwhile() {
+        let (mut s, replies) = host();
+        s.step(0, Some(Command::Control(Event::QueryLanguages)));
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.step(1, Some(Command::Run(run(7))));
+        s.peer().say(FromHelper::Ready {});
+        s.step(2, None);
+        assert_eq!(s.peer().recv(), run(7));
+        assert_eq!(s.peer().recv(), ToHelper::Languages {});
+        s.peer().say(FromHelper::Languages { list: None });
+        s.step(3, None);
+        assert_eq!(replies.try_recv(), Ok(Reply::Languages(None)));
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_query_never_runs_an_action_left_from_a_failed_start() {
+        let (mut s, replies) = host();
+        s.step(0, Some(Command::Run(run(1))));
+        s.finish(1);
+        assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Crashed)));
+        s.step(2, Some(Command::Control(Event::QueryLanguages)));
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.peer().say(FromHelper::Ready {});
+        s.step(3, None);
+        assert_eq!(s.peer().recv(), ToHelper::Languages {});
     }
 }

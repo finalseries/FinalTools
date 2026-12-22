@@ -6,6 +6,7 @@ use super::{
 use ft_common::summon::Hotkey;
 use ft_prefs_core::table::{Row, Slot, Status};
 use ft_shot_core::{
+    ocr::Languages as Installed,
     settings::{ColorFormat, Format, Key, SaveMode, Selection, Settings},
     wire::Action,
 };
@@ -40,7 +41,20 @@ struct Hooks {
     apply: fn(Edit) -> Result<(), String>,
 }
 
+/// What the page knows about the installed recognition languages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Languages {
+    /// Not asked, because the plugin is off.
+    Unknown,
+    Paused,
+    Reading,
+    Listed(Installed),
+    Failed,
+}
+
 thread_local! {
+    static LANGUAGES: RefCell<Languages> = const { RefCell::new(Languages::Unknown) };
+    static ASK: Cell<Option<fn() -> Languages>> = const { Cell::new(None) };
     static SHOWN: RefCell<Option<View>> = const { RefCell::new(None) };
     static HOOKS: Cell<Option<Hooks>> = const { Cell::new(None) };
     static QUALITY: RefCell<FieldText> = const { RefCell::new(FieldText::new()) };
@@ -54,6 +68,73 @@ const PICK: Id = 8300;
 
 pub fn install(current: fn() -> Option<View>, apply: fn(Edit) -> Result<(), String>) {
     HOOKS.with(|h| h.set(Some(Hooks { current, apply })));
+}
+
+pub fn install_languages(ask: fn() -> Languages) {
+    ASK.with(|a| a.set(Some(ask)));
+}
+
+/// The list is read again each time the page is entered (SC-REQ-802) and when
+/// the plugin becomes available or unavailable while the page is shown.
+pub fn ask_languages() {
+    if super::shows(super::PageId::Screenshot) {
+        read_languages();
+        super::dirty();
+    }
+}
+
+fn read_languages() {
+    if let Some(ask) = ASK.with(Cell::get) {
+        LANGUAGES.with(|l| l.replace(ask()));
+    }
+}
+
+pub fn answer_languages(list: Option<Installed>) {
+    LANGUAGES.with(|l| l.replace(list.map_or(Languages::Failed, Languages::Listed)));
+    if super::shows(super::PageId::Screenshot) {
+        super::dirty();
+    }
+}
+
+/// The options, the selected one, and what to say below them.
+fn language_row(stored: Option<&str>, languages: &Languages) -> (Vec<String>, usize, Option<Item>) {
+    let mut options = vec!["同系统语言".to_owned()];
+    let mut selected = 0;
+    if let Languages::Listed(list) = languages {
+        options.extend(list.iter().map(|l| l.name.clone()));
+        let at = stored.and_then(|tag| list.iter().position(|l| l.tag.eq_ignore_ascii_case(tag)));
+        selected = at.map_or(0, |i| i + 1);
+    }
+    let missing = stored.filter(|_| selected == 0);
+    let listed = matches!(languages, Languages::Listed(_));
+    if let Some(tag) = missing {
+        selected = options.len();
+        options.push(if listed {
+            format!("{tag}（不可用）")
+        } else {
+            tag.to_owned()
+        });
+    }
+    let line = match languages {
+        Languages::Unknown => None,
+        Languages::Paused => Some(kit::note("重新启用插件后可读取语言")),
+        Languages::Reading => Some(kit::note("正在读取可用语言…")),
+        Languages::Failed => Some(kit::warn("无法读取可用语言")),
+        Languages::Listed(list) if list.iter().len() == 0 => {
+            Some(kit::warn("没有可用的识别语言，请在 Windows 设置中安装"))
+        }
+        Languages::Listed(_) => missing.map(|_| kit::warn("所选语言不可用，将使用系统语言")),
+    };
+    (options, selected, line)
+}
+
+/// None for the entry of a stored language that is not in the list.
+fn chosen_language(n: usize, languages: &Languages) -> Option<Option<String>> {
+    match (n.checked_sub(1), languages) {
+        (None, _) => Some(None),
+        (Some(i), Languages::Listed(list)) => Some(Some(list.iter().nth(i)?.tag.clone())),
+        _ => None,
+    }
 }
 
 pub fn installed() -> bool {
@@ -84,6 +165,7 @@ pub fn holds(hk: Hotkey) -> bool {
 
 pub fn enter() {
     pull();
+    read_languages();
     WARNING.with(|w| w.take());
     QUALITY.with(|q| q.replace(FieldText::new()));
 }
@@ -191,7 +273,10 @@ pub fn event(event: &Event) {
                 Key::SaveMode if n < 2 => next.save_mode = [SaveMode::Ask, SaveMode::Automatic][n],
                 Key::Format if n < 2 => next.format = [Format::Png, Format::Jpeg][n],
                 Key::ColorFormat if n < 3 => next.color_format = [ColorFormat::Hex, ColorFormat::Rgb, ColorFormat::Numbers][n],
-                Key::Language if n == 0 => next.language = None,
+                Key::Language => match LANGUAGES.with(|l| chosen_language(n, &l.borrow())) {
+                    Some(language) => next.language = language,
+                    None => return,
+                },
                 _ => return,
             }
             k
@@ -244,6 +329,7 @@ pub fn items(out: &mut Vec<Item>) {
         };
         let mut buttons = Vec::new();
         let mut line = String::new();
+        let mut said_below = None;
         let item = match k {
             Key::Selection => choice(&["显示工具栏", "复制", "保存", "贴图"], s.selection as usize),
             Key::HidePins => switch(s.hide_pins),
@@ -266,10 +352,15 @@ pub fn items(out: &mut Vec<Item>) {
             Key::Loupe => switch(s.loupe),
             Key::ColorFormat => choice(&["十六进制", "RGB", "纯数字"], s.color_format as usize),
             Key::DetectWindows => switch(s.detect_windows),
-            Key::Language => match &s.language {
-                Some(code) => choice(&["同系统语言", code], 1),
-                None => choice(&["同系统语言"], 0),
-            },
+            Key::Language => {
+                let (options, selected, below) =
+                    LANGUAGES.with(|l| language_row(s.language.as_deref(), &l.borrow()));
+                said_below = below.filter(|_| enabled);
+                choice(
+                    &options.iter().map(String::as_str).collect::<Vec<_>>(),
+                    selected,
+                )
+            }
             _ => {
                 buttons.push(kit::button_if(CLEAR + i as Id, "清除", enabled));
                 let slot = Slot::Plugin(i as u8);
@@ -303,6 +394,7 @@ pub fn items(out: &mut Vec<Item>) {
         } else if !line.is_empty() {
             out.push(if line == "已注册" { kit::note(&line) } else { kit::warn(&line) });
         }
+        out.extend(said_below);
     }
 }
 
@@ -365,6 +457,98 @@ mod tests {
                     }
                     event(&Event::Choose(CONTROL + 10, 1));
                 }
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    fn listed(languages: &[(&str, &str)]) -> Languages {
+        let list = languages
+            .iter()
+            .map(|(tag, name)| ft_shot_core::ocr::Language {
+                tag: (*tag).into(),
+                name: (*name).into(),
+            });
+        Languages::Listed(list.collect::<Vec<_>>().try_into().unwrap())
+    }
+
+    #[test]
+    fn the_language_row_follows_what_is_known() {
+        let known = listed(&[("en-US", "英语(美国)"), ("ja", "日语")]);
+        let row = |stored, languages: &Languages| {
+            let (options, selected, line) = language_row(stored, languages);
+            (options.join("|"), selected, line)
+        };
+        assert_eq!(
+            row(None, &known),
+            ("同系统语言|英语(美国)|日语".into(), 0, None)
+        );
+        assert_eq!(
+            row(Some("JA"), &known),
+            ("同系统语言|英语(美国)|日语".into(), 2, None)
+        );
+        assert_eq!(
+            row(Some("fr-FR"), &known),
+            (
+                "同系统语言|英语(美国)|日语|fr-FR（不可用）".into(),
+                3,
+                Some(kit::warn("所选语言不可用，将使用系统语言"))
+            )
+        );
+        assert_eq!(
+            row(None, &listed(&[])),
+            (
+                "同系统语言".into(),
+                0,
+                Some(kit::warn("没有可用的识别语言，请在 Windows 设置中安装"))
+            )
+        );
+        for (state, line) in [
+            (Languages::Unknown, None),
+            (
+                Languages::Paused,
+                Some(kit::note("重新启用插件后可读取语言")),
+            ),
+            (Languages::Reading, Some(kit::note("正在读取可用语言…"))),
+            (Languages::Failed, Some(kit::warn("无法读取可用语言"))),
+        ] {
+            assert_eq!(row(None, &state), ("同系统语言".into(), 0, line.clone()));
+            assert_eq!(row(Some("ja"), &state), ("同系统语言|ja".into(), 1, line));
+        }
+    }
+
+    #[test]
+    fn choosing_a_language_stores_its_tag() {
+        let known = listed(&[("en-US", "英语(美国)"), ("ja", "日语")]);
+        assert_eq!(chosen_language(0, &known), Some(None));
+        assert_eq!(chosen_language(2, &known), Some(Some("ja".into())));
+        // The stored language that is gone, or not yet known to be there.
+        assert_eq!(chosen_language(3, &known), None);
+        assert_eq!(chosen_language(1, &Languages::Reading), None);
+        assert_eq!(chosen_language(0, &Languages::Failed), Some(None));
+    }
+
+    #[test]
+    fn the_page_asks_on_every_visit_and_shows_the_answer() {
+        std::thread::spawn(|| {
+            install(|| Some(view(true)), |_| Ok(()));
+            install_languages(|| Languages::Reading);
+            for answer in [None, Some(vec![].try_into().unwrap())] {
+                enter();
+                let shown = || {
+                    let mut out = Vec::new();
+                    items(&mut out);
+                    out
+                };
+                assert!(shown().contains(&kit::note("正在读取可用语言…")));
+                let line = if answer.is_some() {
+                    "没有可用的识别语言，请在 Windows 设置中安装"
+                } else {
+                    "无法读取可用语言"
+                };
+                answer_languages(answer);
+                assert!(shown().contains(&kit::warn(line)));
             }
         })
         .join()

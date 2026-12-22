@@ -6,6 +6,7 @@ pub mod annotate_win;
 pub mod capture;
 #[cfg(not(feature = "shot-test-actions"))]
 mod image_clipboard;
+mod ocr;
 mod overlay;
 pub mod pin_window;
 mod platform;
@@ -82,6 +83,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
             } => {
                 save::receive(id, previous, options);
             }
+            ToHelper::Languages {} => ocr::report_languages(),
             ToHelper::Run { .. } | ToHelper::AnnotatePrefs(_) => {
                 if tx.send(message).is_err()
                     || unsafe {

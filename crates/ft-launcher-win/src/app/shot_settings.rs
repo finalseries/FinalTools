@@ -3,7 +3,7 @@
 use super::{handles, place_notice, with};
 use crate::centre::{
     self,
-    screenshot::{Edit, View, ACTIONS},
+    screenshot::{Edit, Languages, View, ACTIONS},
 };
 use ft_common::summon::Hotkey;
 use ft_prefs_core::{
@@ -31,7 +31,8 @@ fn pictures() -> Option<String> {
 }
 
 fn context(pictures: &str) -> Context<'_> {
-    // Until module 08 supplies its list, retain an existing language code.
+    // Only the helper knows what is installed. It checks the language when a
+    // recognition starts, so the host never launches it just to validate this.
     Context {
         pictures,
         installed: &|code| !code.is_empty(),
@@ -94,6 +95,8 @@ pub(super) struct FileSettings {
     pub(super) values: Settings,
     enabled: bool,
     notice: Option<String>,
+    /// Removed languages the user already heard about in this session.
+    told: std::collections::HashSet<String>,
 }
 
 impl FileSettings {
@@ -127,6 +130,7 @@ impl FileSettings {
             values,
             enabled: super::shot::launcher::status().actions_and_hotkeys(),
             notice,
+            told: Default::default(),
         }
     }
 
@@ -172,10 +176,37 @@ pub(super) fn imported(next: Settings) {
 pub(super) fn install() {
     with(|a| super::shot::update_save_options(&a.screenshot.values));
     centre::screenshot::install(current, apply);
+    centre::screenshot::install_languages(ask_languages);
     register();
     if let Some(text) = with(|a| a.screenshot.notice.take()).flatten() {
         place_notice(&text);
     }
+}
+
+fn ask_languages() -> Languages {
+    use ft_shot_core::watch::Status;
+    match super::shot::launcher::status() {
+        Status::Enabled if super::shot::query_languages() => Languages::Reading,
+        Status::Enabled => Languages::Failed,
+        Status::Paused => Languages::Paused,
+        Status::Disabled | Status::Exiting => Languages::Unknown,
+    }
+}
+
+/// SC-EDGE-806. Every recognition falls back, but one notice per removed
+/// language is enough until the host restarts.
+pub(super) fn tell_language_invalid() -> bool {
+    with(|a| {
+        first_time(
+            &mut a.screenshot.told,
+            a.screenshot.values.language.as_deref(),
+        )
+    })
+    .unwrap_or(false)
+}
+
+fn first_time(told: &mut std::collections::HashSet<String>, language: Option<&str>) -> bool {
+    language.is_some_and(|tag| told.insert(tag.to_ascii_lowercase()))
 }
 
 pub(super) fn enabled(on: bool) {
@@ -398,5 +429,17 @@ mod tests {
                 assert_eq!(parse(&keyname::text(hk, &OemNames::NONE)), Some(hk));
             }
         }
+    }
+    #[test]
+    fn a_removed_language_is_reported_once_per_session() {
+        let mut told = Default::default();
+        assert!(!first_time(&mut told, None));
+        assert!(first_time(&mut told, Some("en-GB")));
+        assert!(!first_time(&mut told, Some("en-GB")));
+        assert!(!first_time(&mut told, None));
+        assert!(!first_time(&mut told, Some("en-GB")));
+        assert!(first_time(&mut told, Some("ja")));
+        assert!(!first_time(&mut told, Some("en-gb")));
+        assert!(!first_time(&mut told, Some("ja")));
     }
 }

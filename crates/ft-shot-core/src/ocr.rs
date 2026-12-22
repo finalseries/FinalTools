@@ -10,7 +10,7 @@ mod text;
 
 pub use document::{Change, Copy, Document};
 pub use job::{JobId, Jobs, Source, TIMEOUT};
-pub use language::{choose, Choice};
+pub use language::{choose, Choice, Language, Languages};
 pub use text::Text;
 
 /// Carries no sizes or contents. Report it as `Notice::OutOfMemory`.
