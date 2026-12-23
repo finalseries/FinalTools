@@ -505,7 +505,10 @@ mod launcher {
     }
 
     fn check_names(app: &Launcher, enabled: bool) {
-        let state = search(app, "截图");
+        app.summon();
+        let state = app.search("截图");
+        let first = state.actions.first().map(|a| a.name.as_str());
+        assert_eq!(first == Some("FinalTools 截图"), enabled, "always the first: {:?}", state.actions);
         let has = |id: &str, name: &str| state.actions.iter().any(|a| a.kind == id && a.name == name);
         assert_eq!(has("shot|capture", "FinalTools 截图"), enabled);
         assert!(has("screenshot", if enabled { "系统截图工具" } else { "截图" }));
@@ -531,7 +534,7 @@ mod launcher {
             eprintln!("switch on={on} to search results {elapsed:?}");
             dismiss(&app);
             if on {
-                for name in ["文字识别", "从剪贴板贴图", "从文件贴图", "收起或显示所有贴图", "关闭所有贴图"] {
+                for name in ["文字识别", "从剪贴板贴图", "从文件贴图", "收起或显示所有贴图", "贴图管理", "关闭所有贴图"] {
                     let state = search(&app, name);
                     assert!(state.actions.iter().any(|a| a.name == name && a.kind.starts_with("shot|")));
                     dismiss(&app);
@@ -614,6 +617,8 @@ fn screenshot_page_registration_and_lifecycle() {
     };
     use std::fs::{read_to_string, write};
     let _one = serial();
+    // A full-screen program left in front would have the capture's key (REQ-420).
+    let _desk = Desk::new();
     let mut setup = isolated("shot-settings");
     setup.settings.hotkey.virtual_key = 0x80;
     setup.history_hotkey.virtual_key = 0x81;
@@ -671,6 +676,7 @@ fn screenshot_page_registration_and_lifecycle() {
     assert!(wait_until(TWO, || shot(&app, 503) == 1));
     app.quit_clean();
 
+    front_editor_if_needed();
     let app = setup.start_test_build();
     assert!(!app.state().notice.as_deref().unwrap_or_default().contains("保存格式"));
     assert_eq!(shot(&app, 503), 1);
