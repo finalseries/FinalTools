@@ -251,6 +251,7 @@ impl Host {
         }
         self.session.close();
         self.hand_over();
+        self.session.drop_waiting();
         // The writer's queue holds the few frames that may be on their way.
         self.say(wire::encode(&ToProcess::Quit, &[]));
         self.inbox.hush();
@@ -410,6 +411,7 @@ impl Host {
     fn finish(&mut self, end: End) {
         let _ = self.job.end();
         self.inbox.forget();
+        self.session.drop_waiting();
         (self.state, self.handling) = (State::Ending(end, Instant::now() + LAST_WAIT), None);
     }
 }
@@ -493,7 +495,9 @@ impl Inbox {
     /// Waits for room; false when nobody is there to take any more.
     fn put(&self, frame: Vec<u8>) -> bool {
         let mut state = self.state();
-        let came = state.now();
+        // Both as of now: what is handed over while this waits for room is not what it answers.
+        let (came, number) = (state.now(), state.read);
+        state.read += 1;
         while !state.forgotten && !state.hushed && state.full(frame.len()) {
             state.since.get_or_insert_with(Instant::now);
             state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
@@ -509,8 +513,6 @@ impl Inbox {
             return true;
         }
         state.bytes += frame.len();
-        let number = state.read;
-        state.read += 1;
         state.frames.push_back(Frame { bytes: frame, came, number });
         drop(state);
         (self.wake)();
@@ -732,10 +734,13 @@ mod tests {
 
     /// A host whose process is one that says nothing and goes on; what a plug-in would say is put in its inbox.
     fn silent() -> Host {
-        let exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe");
-        let host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false }, Limits::default(), || {}).unwrap();
+        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false }, Limits::default(), || {}).unwrap();
         says(&host, &FromProcess::Ready { api: API });
         host
+    }
+
+    fn host_program() -> PathBuf {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe")
     }
 
     fn says(host: &Host, message: &FromProcess) {
@@ -774,14 +779,49 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_waits_for_room_was_read_before_what_is_handed_over_meanwhile() {
+        let mut host = silent();
+        assert_eq!(host.next(), None, "ready");
+        for _ in 0..MAX_WAITING {
+            says(&host, &FromProcess::Done);
+        }
+        let to = host.inbox.clone();
+        let reader = std::thread::spawn(move || to.put(wire::encode(&protocol::FromPlugin::Close, &[])));
+        while host.inbox.state().since.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        host.open(None);
+        let opened = host.opened.unwrap();
+        host.inbox.state().clear();
+        host.inbox.changed.notify_all();
+        assert!(reader.join().unwrap());
+        let Taken::Frame(frame) = host.inbox.take() else { panic!("the one that waited") };
+        assert!(frame.number < opened);
+        assert_eq!(host.receive(frame), Ok(None));
+        assert!(host.is_open(), "a `Close` from before the panel does not close it");
+    }
+
+    #[test]
     fn a_plug_in_at_work_is_told_to_quit_and_nothing_else() {
         let mut host = opened();
         host.input("a");
+        let handed = host.handed;
+        says(&host, &FromProcess::Done);
         host.quit();
-        assert_eq!(host.session.hand_over(), Some(Outgoing::Message(ToPlugin::Close, Vec::new())), "not handed over");
+        assert_eq!(host.handed, handed, "`Close` is not handed over");
+        assert!(!host.busy(), "nor waited with");
         let mut host = opened();
+        let handed = host.handed;
         host.quit();
-        assert_eq!(host.session.hand_over(), None, "handed over: it was idle");
+        assert!(host.handed > handed, "it was idle");
+        assert!(!host.busy());
+        // Not even ready, with `Open` waiting.
+        let exe = host_program();
+        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false }, Limits::default(), || {}).unwrap();
+        host.open(None);
+        assert!(host.busy());
+        host.quit();
+        assert!(!host.busy());
     }
 
     #[test]

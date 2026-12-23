@@ -185,9 +185,16 @@ impl Session {
 
     /// This was longer than a frame may be: a response is told as too large, and anything else is passed over.
     pub(crate) fn too_long(&mut self, message: ToPlugin) {
+        self.may_reveal = false;
         if let ToPlugin::Http { request, .. } = message {
             self.queue.push_front(Outgoing::Message(ToPlugin::Http { request, outcome: HttpOutcome::TooLarge }, Vec::new()));
         }
+    }
+
+    /// The plug-in ends: nothing more is handed to it, and it waits for nothing.
+    pub(crate) fn drop_waiting(&mut self) {
+        self.queue.clear();
+        self.requests.clear();
     }
 
     fn shut(&mut self, tell: bool) {
@@ -508,7 +515,11 @@ mod tests {
         s.event(click());
         handed(&mut s);
         s.done();
-        assert_eq!(ask(&mut s, reveal), None, "after the event was handled");
+        assert_eq!(ask(&mut s, reveal.clone()), None, "after the event was handled");
+        s.event(click());
+        let passed_over = handed(&mut s);
+        s.too_long(passed_over);
+        assert_eq!(ask(&mut s, reveal), None, "for an event it was not told");
         s.event(click());
         handed(&mut s);
         assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[], Sent::Since), Err(Fault::Reveal(FileId(99))));
