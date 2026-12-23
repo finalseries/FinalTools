@@ -1,16 +1,14 @@
-# 08-plugins: every plug-in is a native process (design, 2026-12-23)
+# 08-plugins: every plug-in is a native process (2026-12-23)
 
-State: design. Built so far: the process code of section 4 (`ft-win-common::child`, which the screenshot helper uses too), and
-the protocol, the SDK and the host of sections 3 and 4 (`ft-plugin-core::process`, `ft-plugin-guest::run`,
-`ft-plugin-host::native`). The program still runs WebAssembly plug-ins.
+State: built, but for background plug-ins, plug-ins without a panel, and what 已安装 shows of a running one (section 8, pull
+request 4). Until then `panel` and `background` are read and shown, and every plug-in runs as a panel one.
 
 The owner's ruling of 2026-12-23: plug-ins stop being WebAssembly modules in a sandbox and become native programs, each in
 a process of its own. There is **one kind** of plug-in: no isolated level beside a trusted one, and no second runtime.
 Safety rests on the store (open source, review, the owner's signature), not on a technical fence.
 
-This replaces `design.md`'s sections 5 to 7 (the module ABI, the engine, the sandbox) and the `permissions` of its sections
-2 and 3. The interface tree (section 4), the panel (`panel.md`) and the store's index, package and install steps
-(`store.md`) stay, with the changes listed here.
+It replaced the module ABI, the engine, the sandbox and the permissions. The interface tree (`design.md`, section 4), the
+panel (`panel.md`) and the store's index, package and install steps (`store.md`) stay, with the changes listed here.
 
 Sources: this repository, measurements of its own plug-ins (section 9), and Microsoft's documentation where named.
 
@@ -111,8 +109,8 @@ FinalTools, and a writer thread with a bounded queue. That code moves to `ft-win
 | Foreground | `AllowSetForegroundWindow` for the plug-in's process before `open` and before an event, as for the screenshot process |
 | Close | `close` (not to one still at work), then `quit`, then two seconds (today's `CLOSE_GRACE`), then the job is ended |
 | Start | No `ready` for 30 seconds: it is ended |
-| Hang | No `done` for 120 seconds (today's limit): 插件没有响应, and it is ended. Closing its panel ends a busy panel plug-in at once, as now |
-| Crash | The pipe closes without `quit`: the panel closes with 插件意外退出. FinalTools goes on |
+| Hang | No `done` for 120 seconds (today's limit): 插件处理超时，已停止, and it is ended; the panel stays to say so. Closing its panel ends a busy panel plug-in at once, as now |
+| Crash | The pipe closes without `quit`: the panel stays to say 插件意外退出, until the person closes it. FinalTools goes on |
 
 Fuel slices, memory and table limits go with the engine. The bounds on what a plug-in can make **the host** hold stay: frame
 sizes, pictures, requests on their way, `Books`. Answers wait for a plug-in that is still at work: they count as requests on
@@ -129,16 +127,17 @@ count from now on; background plug-ins get `quit` before the installer starts.
 
 ## 5. Installing, and what the person is told
 
-- **Package.** `entry` must begin with `MZ` and be a 64-bit Windows program, in place of the `\0asm` check. The limits stay
+- **Package.** `entry` must begin with `MZ` and be a 64-bit Windows program. The limits stay
   (64 MiB a file, 96 MiB in all). Other files may lie beside it, DLLs among them.
 - **Before any change on disk** the process is ended and its exit waited for. `withdraw` stops it today without waiting, which
   was enough while the module was only read into memory. A running program does not stop the folder's rename (tried,
-  section 9), so without the wait the old version would run on, unseen, beside the new one.
+  section 9), so without the wait the old version would run on, unseen, beside the new one. A rename does fail while the virus
+  scanner reads a program just written, so it is tried again for up to two seconds.
 - **What the store says.** 插件在沙盒中运行，只能读取你交给它的文件 is no longer true and goes, here and in both READMEs. In its place,
   before 安装: **插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。** A background plug-in adds: 会在后台持续运行.
 - **An update that becomes a background plug-in** asks first, as an update that added permissions did.
 - **A folder put there by hand** (no `.install` mark from the store) is listed with 不是从商店安装 and is not started until the
-  person allows it once. The answer is kept in `plugins.json` with that folder's mark.
+  person allows it once. The answer is kept in `plugins.json` with that folder's own mark (`.kept`).
 - **已安装** shows for each running plug-in its memory and 结束, and for a background one the switch 在后台运行. The memory is
   read only while the page is open.
 

@@ -5,8 +5,8 @@ The owner's ruling of 2026-12-18 (recorded outside the repository): the store is
 request to that repository, which the owner reviews and merges. This document covers the third pull request: the
 index and the package formats (fixed with the plug-in repository's tooling, PR 4), fetching and verifying them
 through the update module's adapters, installing into the data folder, `plugins.json`, and the management centre's
-插件 function with its two pages. The WebAssembly host (PR 1), the panel (PR 2) and the first official plug-in
-(PR 4) are other documents' matter.
+插件 function with its two pages. The model (`design.md`), the process (`native.md`) and the panel (`panel.md`) are other
+documents' matter.
 
 ## 1. Shape
 
@@ -30,12 +30,13 @@ changes. Not under `releases/latest`: every plug-in has a release of its own, so
 
 `index.json` is UTF-8, at most 1 MiB, at most 500 plug-ins: `{ "v": 1, "generated": <Unix seconds>, "plugins": [ … ] }`.
 Each plug-in: `{ "id", "name", "version": "MAJOR.MINOR.PATCH", "author", "description"?, "api", "keywords": [1..8],
-"permissions": { "files": ["read"|"write"], "net": [host…] }?, "icon"?, "package": { "url", "size", "sha256" } }`.
-The id, name, version, author, description, keywords and permissions follow `plugin.json`'s rules exactly:
+"panel"?, "background"?, "icon"?, "package": { "url", "size", "sha256" } }`.
+The id, name, version, author, description and keywords follow `plugin.json`'s rules exactly:
 `index::decode` runs `ft_plugin_core::manifest::check` over them (with a stand-in entry name), so there is one rule
 set. The id is unique in the index. `api` is the plug-in's host API, per entry, so an older FinalTools can tell which
-entries it may install once the API moves: an entry for another API is listed with 需要更新 FinalTools 才能安装此插件
-and no live button. Unknown fields are ignored.
+entries it may install once the API moves: an entry for a later API is listed with 需要更新 FinalTools 才能安装此插件
+and one for an earlier API with 插件尚未更新，暂时无法安装, neither with a live button. An entry for API 1 may list
+`permissions`, which are not looked at; one for this build's API that lists any is refused. Unknown fields are ignored.
 
 `package.url` must be a release asset of the plug-in repository: `<releases>/download/<tag>/<file>`, exactly two
 segments of 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, neither starting with `.`, no query, no fragment
@@ -81,13 +82,12 @@ descriptor may be present and is not read);
 inflating stops at the announced size and the result must be exactly that long; the CRC-32 must match. Limits: 32
 entries, 64 MiB per entry, 96 MiB together, and a deflated entry over 100 times its compressed size is a bomb.
 
-Inside: `plugin.json` (checked as the host checks it), the `.wasm` it names (first bytes `\0asm`, at most 32 MiB:
-`package::MAX_WASM`, the host's default `Limits::wasm_bytes`, so a plug-in that installs also loads), the `.png` it
-names if any, and anything else at the root (a licence, a readme). The manifest must say what the index entry said,
-field by field: id, version, api, name, author, description, keywords, and the permissions as written, both lists
-in their order (`package::matches`; `["write", "read"]` is not `["read", "write"]`). The
-store page showed the entry's permissions before 安装 was pressed, so a package that asks for more is refused with
-the field named, however good its hash.
+Inside: `plugin.json` (checked as the host checks it), the `.exe` it names (`package::is_program`: `MZ`, then the header
+of a 64-bit Windows program that is not a DLL, so a mistake in packing is told at install), the `.png` it names if any,
+and anything else at the root (a DLL, a licence, a readme). The manifest must say what the index entry said,
+field by field: id, version, api, name, author, description, keywords, `panel` and `background` (`package::matches`). The
+store page showed the entry before 安装 was pressed, so a package that says otherwise (that it runs all the time, say) is
+refused with the field named, however good its hash.
 
 ## 4. Installing, updating, removing
 
@@ -130,8 +130,9 @@ after it fails); a `plugins.json` that cannot be read, or that is there and cann
 strictly; not JSON; not a record; a format this build does not know), leaves the settings unknown: the file is kept byte for byte, the start makes no
 settings, the store does not connect this run, no save writes over it, and the page says 无法读取插件设置文件….
 
-`install::install` over an `Fs` (the real disk is `StdFs`; the tests drive a disk in memory that refuses, or cuts
-the run at, one chosen operation): the `.new` folder is made and the files written, with the mark `.install`; an
+`install::install` over an `Fs` (the real disk is `StdFs`, whose folder renames wait up to two seconds for a file in the
+folder that somebody has open: the virus scanner reads a program just written; the tests drive a disk in memory that
+refuses, or cuts the run at, one chosen operation): the `.new` folder is made and the files written, with the mark `.install`; an
 installed folder (an update) has its older backups retired and is renamed to `.old`; `.new` is renamed to
 `plugins/<id>` (the commit); then the backups are retired and the `.done` folders removed. The mark is the plug-in's
 as it stands (its folder, or the backup that is the plug-in after `Lost`), or the install's own number for a new
@@ -146,8 +147,9 @@ backups are retired, then the plug-in is renamed to `.gone` (the commit: a renam
 held open, changes nothing, keeps the settings and is said on the page); after it its settings go, its id leaves
 `disabled.txt`, and `.gone` is
 removed, or left for the next start if part of it cannot be removed now. Nothing is ever deleted in place under the
-plug-in's name. What the plug-in had saved (`plugin-data/<id>.bin`, `panel.md`, section 6) is deleted after the commit,
-and by the next start if it could not be then.
+plug-in's name. What the plug-in had saved (`plugin-data/<id>.bin`, `panel.md`, section 6) and its own folder (`plugin-data/<id>/`,
+`native.md`, section 6) are deleted after the commit,
+and by the next start if they could not be then.
 
 `install::start` at start, with `plugins.json` as read (or none, when it could not be read): `clean_staging` first
 asks the staging listing and, for each id with a backup, whether its folder is there, then puts the latest backup
@@ -157,7 +159,7 @@ their marks, the settings of a plug-in that is gone are forgotten (not for a bac
 mark the record has no entry for (a first install whose write of `plugins.json` never happened), or only another
 installation's, is given an entry of its own (the defaults, with the folder's mark), an entry that names no
 installation is given the folder's mark (its keywords kept), and the ids that are gone leave `disabled.txt`. The app writes `plugins.json` when an entry was forgotten or made. `scan` lists every folder named
-like an id with its manifest checked (the id must be the folder's, the module must be there). `plugins.json` is
+like an id with its manifest checked (the id must be the folder's, the program must be there). `plugins.json` is
 read and written through the same `Fs` as the steps (`install::read_record`, `install::write_record`:
 `plugins.json.tmp`, then renamed over it in one step).
 
@@ -182,11 +184,12 @@ rules above give then is that every step that cannot ask the disk changes nothin
 it could not settle for the next one.
 
 `plugins.json` in the data folder (`record`, `{ "v": 1, "data": { "store_allowed": true, "plugins": { "<id>": {
-"keywords": […]?, "install": "<mark>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
+"keywords": […]?, "install": "<mark>"?, "allowed": "<mark>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
 keywords the person chose over the manifest's (checked as the manifest checks them: 1 to 8, each 1 to 32
 characters without white space, distinct; the field splits on white space only, so a comma is part of a keyword).
 Keywords saved that are the manifest's own are stored as no choice at all, so they follow the manifest when an update
-changes it. Removing a plug-in removes its entry. Each entry names the installation it belongs to: the mark is the
+changes it. Removing a plug-in removes its entry. `allowed` is the mark of a folder put there by hand (`.kept`, `panel.md`, section 6)
+that the person let run with 允许运行: another folder in its place is asked about again. Each entry names the installation it belongs to: the mark is the
 first install's number, written into the plug-in's folder as `.install` and carried over by every update. An install
 over settings that name another installation (a removal whose write of `plugins.json` never happened) starts from
 the defaults, and so does a start that finds the folder's mark is not the settings' own: a plug-in installed again
@@ -227,32 +230,33 @@ the page under 刷新失败 and the reason; it is never shown as freshly fetched
 
 商店: the source line, a search field (live, on id, name, author, description and keywords), 刷新, the status line
 (fetching, fetched n ago, why not), the list (name; version · author · description; a mark 已安装 / 可更新 / 需要更新
-FinalTools), and for the selected row its details, the keywords, the permissions as a sentence (`text::permissions_line`),
-插件在沙盒中运行，只能读取你交给它的文件, and 安装 or 更新. 已安装: 检查插件更新, the list (a mark 已停用 / 状态未知 / 可更新; the
-folders that do not load after the rest, marked 无法加载 with the reason),
-and for the selected row its details (with an update: the new version's permissions from the index, what it adds
-over the installed version, the source line and the sandbox note, as before a first install), the keywords field
+FinalTools / 插件尚未更新), and for the selected row its details, the keywords, 此插件会在后台持续运行 where it does, the source,
+插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件 (`text::TRUST`), and 安装 or 更新. 已安装: 检查插件更新, the list (a mark
+尚未允许 / 状态未知 / 已停用 / 可更新; the folders that do not load after the rest, marked 无法加载 with the reason, or 需要更新插件),
+and for the selected row its details (with an update: the same lines as before a first install), the keywords field
 with 保存关键字 (Enter saves too; a refusal shows under the
 field, Esc puts the saved text back) and 恢复默认关键字, then 停用/启用, 更新 and 移除…, which asks inline (确定移除…,
-移除 and 取消, the keyboard on 取消). An update (更新 on 已安装, or on an updatable row of 商店) whose new version asks
-for permissions the installed one lacks asks first, inline: the added permissions, the source, the sandbox note,
+移除 and 取消, the keyboard on 取消). An update (更新 on 已安装, or on an updatable row of 商店) whose new version runs
+all the time, as the installed one does not, asks first, inline: that it does, the source, what a plug-in can do,
 确认更新 and 取消 (the keyboard on 取消); the version confirmed is the one installed, and a list that changed under
-the confirm closes it. An update that adds nothing installs on the press. A folder that does not load stands
+the confirm closes it. Any other update installs on the press. A folder that does not load stands
 apart: no version (商店 never offers it an update; its row there is marked 无法加载 and its button is 重新安装), nothing
-to enable, no keywords; its details say why, and offer 重新安装 (the index's version with its permissions, the source
-and the sandbox note) when the index lists a version this build runs, or say why not (no list yet, not listed, a
-later FinalTools needed), and 移除… always. Every enabled button acts or opens a confirm whose buttons act; an
+to enable, no keywords; its details say why, and offer 重新安装 (the index's version, with the lines of a
+first install) when the index lists a version this build runs, or say why not (no list yet, not listed, a
+later FinalTools needed), and 移除… always. One made for an earlier host API is not broken: marked 需要更新插件, it offers 更新,
+and what it saved stays. A folder put there by hand says 不是从商店安装, and is not started until 允许运行 was pressed under
+what a plug-in can do. Every enabled button acts or opens a confirm whose buttons act; an
 install the app cannot start says why (the list changed, 商店列表里没有这个插件。). 常规 gains 允许连接插件商店 under the update's switches, written to `plugins.json`
 before the switch moves.
 
 ## 7. Tests
 
-- `ft-plugin-store` (58): the zip reader's every refusal (device names, local headers that differ from the
+- `ft-plugin-store`: the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
   do not line up); the index's addresses, the asset rule, a good index back to its file, each entry rule and the
   index's own; the signature file; the package without each of its parts and against a differing entry, field by
-  field, and a module over 32 MiB; the record and the keyword rules; the catalogue's search and standings (a folder
+  field, one that is no 64-bit Windows program, and one of API 1; the record and the keyword rules; the catalogue's search and standings (a folder
   that does not load among them); the texts; the installer's first install, update, a device name or a bad name
   refused before anything is written, each failing step's rollback, removal (a refused rename touching nothing, a
   refused delete finished at the next start), a backup put back at start (after a cut between the renames, after
@@ -267,7 +271,7 @@ before the switch moves.
   given the mark by the healthy start), `plugins.json` read and
   written through the disk, the scan, the real disk once in a temporary folder, and the sequences above
   (`every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invariants`); the redirect hosts; the
-  permissions an update adds.
+  update that starts to run all the time; a folder's rename that waits for a file in it somebody reads.
 - `ft-update-win`: `get_guarded` against a loopback server of the test's own (hops followed on the same server, a hop
   elsewhere refused before it is sent, a loop ended at the limit, no `Location`, a stop before the first request, a
   stop that comes while a hop is under way sending no further hop),
@@ -285,8 +289,8 @@ before the switch moves.
   list does not have saying so; the two pages:
   opening 商店 fetches once, search, the details and 安装, the marks, why the page does not connect and that it offers
   nothing then, an update offered and a later host said, 已安装's enable, update, remove after its confirm, the
-  keywords saved on Enter and checked first, a step under way disabling the buttons, an update that adds permissions
-  asking first on either page, 刷新失败 over the old list, leaving the pages telling the app once, the keywords field
+  keywords saved on Enter and checked first, a step under way disabling the buttons, an update that starts to run all
+  the time asking first on either page, one made for an earlier FinalTools offering 更新, a folder made by hand allowed, 刷新失败 over the old list, leaving the pages telling the app once, the keywords field
   following an update unless typed in, a plug-in whose state is unknown marked 状态未知 with nothing to turn on or
   off, a folder that does not load shown apart with 重新安装 or 移除 (and why not),
   every enabled button of both pages coming to something; the centre's rail and tabs.
@@ -295,7 +299,7 @@ before the switch moves.
 ## 8. The walk (by hand, a release build with `desktop-tests`)
 
 `cargo run -p ft-launcher-win --example local_store -- <folder>` writes a key pair, a signed index of one shell
-plug-in (an empty WebAssembly module) and its package into `<folder>` and serves them on a loopback port; its output
+plug-in (a program that does not answer) and its package into `<folder>` and serves them on a loopback port; its output
 names the lines for `store-test.txt`. A release build with the test feature (the only build whose key can be the
 test's) started with `--data-dir` on a folder holding that file: 设置 › 插件 › 商店 lists the plug-in, 安装 puts it
 under `plugins/<id>/`, 已安装 shows it, 停用 and 启用 move the mark, 移除… asks and removes the folder and the entry.

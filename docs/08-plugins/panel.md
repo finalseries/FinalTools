@@ -3,9 +3,11 @@
 The second pull request of the plug-in work (`design.md` is the first: the model crate). It draws a plug-in's
 interface tree as a panel under the input row, in the result lines' place, and ties the plug-ins into the input
 window: a typed keyword brings up the plug-in's row, Enter or a click opens the panel, the box becomes the plug-in's
-input, Esc closes the panel and then the window. The plug-ins run in the first pull request's WebAssembly host
-(`ft-plugin-host`'s `Session`), each on a thread of its own; the test builds add a plug-in written in Rust that
-stands where a session stands (the mock), so the panel is tested and walked without a module.
+input, Esc closes the panel and then the window. Each plug-in is a process of its own (`native.md`, `ft-plugin-host`'s
+`Host`), looked after by a thread of its own here; the test builds add a plug-in written in Rust that stands where the
+host stands (the mock), so the panel is tested and walked without a process.
+
+"The session" below is what stands on that thread for the plug-in: its `Host`, or the mock.
 
 ## 1. Where things are
 
@@ -19,7 +21,7 @@ stands where a session stands (the mock), so the panel is tested and walked with
 | `ft-launcher-win::app::gui`, `app.rs` | The rows in the scene, the keys the plug-ins take before the session, the window's height for a panel, the confirm step over a panel, the state file's lines |
 
 `ft-ui` and `ft-launcher-win` now depend on `ft-plugin-core`, and `ft-launcher-win` on `ft-plugin-host` (paths, in
-the workspace; `wasmi` was in the lockfile already). `ft-ui`'s `image` dependency names the five decoder features;
+the workspace). `ft-ui`'s `image` dependency names the five decoder features;
 GPUI enables every one of them already. No new crate and no new `windows` feature.
 
 ## 2. Drawing
@@ -129,9 +131,9 @@ after keystrokes.
   (REQ-330's gesture, on the chip), Esc, the plug-in's own `close`, a fault of its, and the store changing, removing or
   switching off the plug-in. A plug-in at work then (a call on its thread not answered
   yet) is stopped at once with its session's `Stop`; an idle one is told `close`, and stopped if it has not finished
-  in two seconds (`plugins::CLOSE_GRACE`). Either way its thread ends within a fuel slice of the stop (a few
-  hundredths of a second in a release build) and the session, the module and its memory go with it; the window
-  never waits for it. The box is emptied,
+  in two seconds (`plugins::CLOSE_GRACE`). Either way its process ends, everything it started with it, and then its
+  thread; the window never waits for it. Opened again before that, it starts once the one before is gone, for they share a
+  folder. The box is emptied,
   the session is told the empty text (so the next Esc hides the window, REQ-04 as before), and the window takes the
   lines' height again.
   Alt+F4, `SC_CLOSE` and `WM_CLOSE` act as Esc (D10), so with a panel open they close the panel the same way; a
@@ -171,14 +173,14 @@ after keystrokes.
 **Installed plug-ins.** When the program starts it reads the data folder's `plugins/<id>/` folders
 (`plugins::Installed::scan`) through the store's own scan (`ft_plugin_store::install::scan`): each folder named like
 an id, its `plugin.json` within the manifest's limit (64 KiB, read at most one byte past it, never whole) and checked
-by `manifest::decode`, its id the folder's name, its module there. A folder that fails any of these is one the 已安装 page shows as not loading (`BrokenNow`), and it
+by `manifest::decode`, its id the folder's name, its program there. A folder that fails any of these is one the 已安装 page shows as not loading (`BrokenNow`), and it
 has no row. A plug-in whose id is on the list in `plugins/disabled.txt` (one id a line, which the 已安装 page's
 停用 writes) is left out too, each with a line in the log. The keywords the person saved on the 已安装 page
 (`plugins.json`, written by the store) are the row's keywords in place of the manifest's, when they belong to this
 installation (the settings name the folder's mark, `.install`) and pass the store's check of keywords again
 (`record::check_keywords`); otherwise, or when `plugins.json` cannot be read (or is longer than 1 MiB), the
-manifest's. Known limit: a plug-in put into `plugins/` by hand has no mark, so keywords saved for it on the 已安装 page
-are not used by the input window.
+manifest's. A plug-in put into `plugins/` by hand has no mark of the store's: it is left out until the person
+allows it on the 已安装 page (`store.md`, section 6), and keywords saved for it there are not used by the input window.
 A `disabled.txt` that is there but cannot be read, or is longer than 64 KiB, leaves the last list read in force
 (`plugins::Disabled`), with the reason in the log, rather than switching every plug-in on; before any list was read
 that is none switched off, and a file that is not there is none switched off.
@@ -197,16 +199,15 @@ after the input window first read the folder.
 
 **Before the store changes a plug-in.** An install or update, a removal and 停用 change the plug-in's files or take it
 off the list, and the input window reads the list again only after: in between, the old list's manifest could go
-with the new folder's module. So before each of those steps changes the disk, the store, on the window's thread,
+with the new folder's program, and a program that runs on would do so unseen beside the new one. So before each of those steps changes the disk, the store, on the window's thread,
 withdraws the plug-in from the input window (`gui::withdraw_plugin`, `Plugins::withdraw`): its open panel closes
 there and then and the plug-in is stopped at once (`Stop`); a panel of it closed a moment ago, whose plug-in is
 still in its `Close`'s grace, has that plug-in stopped at once too (the window keeps the `Stop` of each plug-in in
 its grace, by id), and a `Close` not yet begun is not begun; its generation ends, so what is queued for it is dropped
-and an opener not yet run is not run (one already reading the module checks the `Stop` again before it opens a
-session); and its rows are withheld from the list as it was read, neither shown nor opened, from the typed text or by
+and an opener not yet run is not run (one already starting the program checks the `Stop` again and ends it); and its rows are withheld from the list as it was read, neither shown nor opened, from the typed text or by
 their place, until a list read by a rescan started after the withdraw comes (a rescan already on its way may have
-read the folder before the change, and leaves them withheld). The step then goes on, and its `plugins_changed()`
-brings the list that shows the plug-in as it now is. 启用 and saved keywords change no module and withdraw nothing.
+read the folder before the change, and leaves them withheld). The process of each is waited for, two seconds at most; then the step goes on, and its `plugins_changed()`
+brings the list that shows the plug-in as it now is. 启用 and saved keywords change no program and withdraw nothing.
 Known limit: the rescan is not tried again when it cannot be started (its thread fails to start); the rows withheld
 wait for the next rescan that comes back, at the store's next step. Any thread may call it: it sets a flag and posts `WM_UI`, and the window's thread, in that
 message, starts `Plugins::rescan`, which reads the folder and decodes the icons on a thread of its own (`plugin
@@ -216,19 +217,19 @@ once, no restart: the rows for the text in the box are made again, an exact keyw
 does, and take their lines from the session's. The open panel's plug-in, if it is still in the list as it was (the
 same manifest, whatever keywords the person gave it since), keeps its panel. If it was removed, switched off or
 updated (its manifest is another, a new version among it), its panel closes and it is stopped at once (`Stop`), as
-a close of a plug-in at work, and the box is emptied as on any close: the old module does not run on, and the next
+a close of a plug-in at work, and the box is emptied as on any close: the old program does not run on, and the next
 open starts the new one.
 
-**A thread for each open panel.** Opening a panel starts a thread for the plug-in, which reads its module from the
-folder (at most `Limits::wasm_bytes`) and opens the session (`Session::open_with`, under a `Stop` the window keeps),
-so neither reading nor compiling a module happens on the window's thread; the panel shows 正在打开插件… until the
+**A thread for each open panel.** Opening a panel starts a thread for the plug-in, which starts its program and tells it
+`open` (under a `Stop` the window keeps), so neither happens on the window's thread; the panel shows 正在打开插件… until the
 first tree. The window hands the thread its calls in order (the input, each event, each drop, the answers to reads
 and writes), and a newer input replaces one still waiting. An event or a drop carries the number of the tree on
 screen when it was made, and the thread checks it against the latest tree the session gave before the session gets
-it (section "Generations" below). After each call the thread sends back what the session
-asked for and wakes the window (`WM_UI`), which carries it out (`Plugins::poll`); the dropped files a tree's pictures
+it (section "Generations" below). The thread sends back what the plug-in did, asked or
+not, and wakes the window (`WM_UI`), which carries it out (`Plugins::poll`); it sends the next batch only once the window
+took the last, so a plug-in that never stops sending waits for the window and not the other way round; the dropped files a tree's pictures
 name and the bytes of a picture the plug-in sent, which only the session holds, are sent along. The session itself
-checks every message and tree, the permissions, the request numbers and the budgets (`design.md`, section 7); the
+checks every message and tree, the request numbers and the budgets (`design.md`, section 5); the
 window checks each tree again before it is drawn.
 
 | The session's action | Done here |
@@ -236,18 +237,19 @@ window checks each tree again before it is drawn.
 | `Ui` | The tree replaces the last; the dropped files it shows as pictures are decoded on the I/O thread, once each (files up to 64 MiB); the pictures it no longer shows are let go at once |
 | `Read` | The file is read on the I/O thread and handed to the session (`file_read`): `data` with the bytes, `missing` for a file that went, `too_large` over the payload limit, `failed` otherwise, within the limits below |
 | `Write` | Written on the I/O thread by the rule below and answered (`written`) with the path as written, or `failed` |
-| `Reveal` | 打开所在文件夹: the file's folder in Explorer with the file selected (`SHOpenFolderAndSelectItems`, through `ft-actions-win`), on the I/O thread, which holds a COM apartment; never the file itself. The session lets one through per call, in answer to the person's action, for a file this plug-in wrote |
-| `Http` | Sent on one of the plug-ins' HTTP threads through the update module's WinHTTP (`ft_update_win::http::plugin_request`, a function for plug-ins beside the update's own, which are unchanged) to the address the session checked (`https`, a host the manifest lists, `ft_plugin_core::url`'s parse), with the plug-in's method, headers and body; automatic redirects, cookies and authentication off and the automatic sign-in at its highest level, so a `3xx` comes back as it is and nothing of the person's goes with it. Answered `response` with the status, the headers and the body whatever the status, `too_large` for a body past the payload limit the host's `Limits` give a frame (not kept past it), `unreachable` for no connection, no name, a TLS failure or a timeout (the name, the connection and each round sent 15 seconds each, as for the update; the answer and each round of it the request's own `wait`). A `desktop-tests` build sends nothing and answers `unreachable` (a test build reaches no network, the update's rule 2) |
+| `Reveal` | 打开所在文件夹: the file's folder in Explorer with the file selected (`SHOpenFolderAndSelectItems`, through `ft-actions-win`), on the I/O thread, which holds a COM apartment; never the file itself. The session lets one through for each event, in answer to the person's action, for a file this plug-in wrote |
+| `Http` | Sent on one of the plug-ins' HTTP threads through the update module's WinHTTP (`ft_update_win::http::plugin_request`, a function for plug-ins beside the update's own, which are unchanged) to the address the session checked (`https`, `ft_plugin_core::url`'s parse), with the plug-in's method, headers and body; automatic redirects, cookies and authentication off and the automatic sign-in at its highest level, so a `3xx` comes back as it is and nothing of the person's goes with it. Answered `response` with the status, the headers and the body whatever the status, `too_large` for a body past the payload limit the host's `Limits` give a frame (not kept past it), `unreachable` for no connection, no name, a TLS failure or a timeout (the name, the connection and each round sent 15 seconds each, as for the update; the answer and each round of it the request's own `wait`). A `desktop-tests` build sends nothing and answers `unreachable` (a test build reaches no network, the update's rule 2) |
 | `Save` | Written on the plug-in's own thread as the session asks, by the rule below, and answered (`saved`) |
 | `Picture` | Its header read on the plug-in's thread for its width and height; decoded on the I/O thread (`Picture::from_sent`: at most 4,096 pixels a side and 64 MiB to decode, tighter than a dropped photograph's 16,384 and 512 MiB) and kept by its id for the tree's `picture` components and row icons; one past the limits (below) is not decoded. The same picture sent more than once in one batch is decoded once, with its last bytes. An installed plug-in's icon takes the same tighter limits |
 | `Notify` | Shown under the tree until the next one or the close |
 | `Close` | The panel closes; the plug-in's thread has ended with it |
 
-**Faults.** A plug-in that runs past the time for one message (`Fault::Trap(Trap::Time)`, two minutes by default)
+**Faults.** A plug-in that runs past the time for one message (`Fault::Time`, two minutes by default) is ended and
 leaves its panel up with 插件处理超时，已停止 in the notice strip, over the last tree it drew; it takes nothing more,
-and Esc closes the panel as usual. A stop the program made while the panel stays (none does today) says 插件已停止 the
-same way. Any other fault (a bad message, a trap, a budget passed, a module that does not load) stops the plug-in
-and closes the panel, with a line in the log.
+and Esc closes the panel as usual. In the same way the panel says 插件意外退出 of one whose process ended by itself, and
+插件无法启动 of one that did not start or ended before its first answer. A stop the program made while the panel stays (none
+does today) says 插件已停止. Any other fault (a bad message, a budget passed) ends the plug-in and closes the panel, with a
+line in the log.
 
 **Writes.** A file the plug-in writes goes into the folder of the dropped file it names (`beside`), and when it
 names none, into the person's Downloads folder (the known folder `FOLDERID_Downloads`); there is no setting. It is
@@ -368,9 +370,9 @@ all of them at once); a piece past it is refused as one past its own limit is.
   row button, the sent picture, its own close), a fault stopping a plug-in, 正在打开插件… until the first tree, the
   mock's manifest and tree passing their checks and its BMP decoding. The host's part: closing a plug-in at work
   stops it and its thread ends at once; an idle one is told `close` and one that hangs in it is stopped after the
-  grace; a plug-in out of time leaves its panel up saying so and takes nothing more; and through the real host, with
-  a module written byte by byte that spins in `ft_handle`, the time limit ending it with the panel saying so, and a
-  close while it spins stopping it. Writes: beside the dropped file or in Downloads, the next free name, never over
+  grace; a plug-in out of time leaves its panel up saying so and takes nothing more; and through real
+  processes, with the example plug-in: its whole use, the time limit, an exit, a panic and a program that is none each
+  leaving the panel up to say so, a close while it spins ending it at once, and the next one waiting for it to be gone. Writes: beside the dropped file or in Downloads, the next free name, never over
   the dropped file or a folder, the mark of the web on each; the mock's write answered and its folder shown. The
   installed plug-ins read from a data folder (a folder whose manifest names another id, a broken manifest and a
   switched-off plug-in left out, the icon read) and the test builds' list of the installed ones and the mock. HTTP
@@ -390,7 +392,7 @@ all of them at once); a piece past it is refused as one past its own limit is.
   row; 停用 closing the plug-in's open panel with it stopped at once (it spins in the host) and taking its row, 启用
   bringing it back, 移除 while its panel is open doing the same as 停用; an update closing the open panel with the
   old one stopped, the row and the next open the new version's; a folder the 已安装 page shows as not loading (its
-  module missing) having no row; keywords saved on the 已安装 page being the row's keywords with the open panel
+  program missing) having no row; keywords saved on the 已安装 page being the row's keywords with the open panel
   staying, and 恢复默认关键字 bringing the manifest's back. Before the store's change (review of #61 on #60): an update
   of the plug-in whose panel is open has the panel closed and the plug-in stopped while the files on disk are still
   the old version's; between the change and the new list the row is neither shown nor opened, by Enter or by its
@@ -455,10 +457,6 @@ all of them at once); a piece past it is refused as one past its own limit is.
   disk, the longest one, a damaged one, one of another installation or of another plug-in, one the disk does not give
   (kept, never written over), saved before the panel closes and not after a stop, kept by an update and gone with a
   removal, swept at a start.
-- `ft-plugin-host`'s `a_spin_is_ended_by_the_time_limit` gives the session five seconds a message instead of half a
-  second: a debug build's `open` under a loaded machine sometimes took longer than the half second and the test
-  failed with the time limit in `open`; the spin still runs into the limit, and the test now checks it lasted that
-  long.
 
 ## 8. Set aside
 
