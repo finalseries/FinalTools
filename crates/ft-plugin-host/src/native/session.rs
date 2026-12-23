@@ -363,7 +363,9 @@ impl Session {
         self.queue.retain(|o| match o {
             Outgoing::Message(ToPlugin::Event { event: Event::Slid { id, value, .. } }, _) => tree.is_some_and(|t| t.slides_to(id, *value)),
             // Of many lines, for what is a field of one now: it goes whatever was done with it.
-            Outgoing::Message(ToPlugin::Event { event: Event::Changed { id, value } | Event::Submitted { id, value } }, _) => !tree.is_some_and(|t| t.takes_text(id) && !t.takes_value(id, value)),
+            Outgoing::Message(ToPlugin::Event { event: Event::Changed { id, value } | Event::Submitted { id, value } }, _) => {
+                !(value.contains('\n') && tree.is_some_and(|t| matches!(t.find(id).map(|n| &n.kind), Some(Kind::TextField { .. }))))
+            }
             _ => true,
         });
         let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !matches!(typed, Typed::Slider(_)) && !self.shows(typed)).map(|(at, _)| at).collect();
