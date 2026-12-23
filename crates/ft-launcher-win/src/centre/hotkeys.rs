@@ -28,6 +28,8 @@ pub struct HotkeysNow {
     pub take_back: bool,
     /// The hook behind it is in: the summon works although its row says another program holds it.
     pub taking: bool,
+    /// The hook was to go in and could not.
+    pub failed: bool,
 }
 
 impl HotkeysNow {
@@ -279,7 +281,7 @@ pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str
         if slot == Slot::Summon {
             out.push(kit::switch(ID_TAKE_BACK, text::TAKE_BACK, now.take_back));
             out.push(kit::note(text::TAKE_BACK_NOTE));
-            if now.take_back && !now.taking && taken {
+            if now.take_back && now.failed && taken {
                 out.push(kit::warn(text::TAKE_BACK_FAILED));
             }
         }
@@ -398,21 +400,24 @@ mod tests {
     /// hook is in; a hook that did not go in is said.
     #[test]
     fn a_summon_taken_back_is_said_on_its_line() {
-        let page = |take_back, taking, said: Option<(Slot, &str)>| {
+        let page = |take_back, taking, failed, said: Option<(Slot, &str)>| {
             let mut out = Vec::new();
-            items(&HotkeysNow { summon: unavailable(Why::Taken), history: held(), take_back, taking }, None, said, &mut out);
+            items(&HotkeysNow { summon: unavailable(Why::Taken), history: held(), take_back, taking, failed }, None, said, &mut out);
             out
         };
         let name = crate::hotkeys::text(K);
         let taken = kit::warn(&text::unavailable(&name, Why::Taken));
         let back = kit::note(&text::taken_back(&name));
         let failed = kit::warn(text::TAKE_BACK_FAILED);
-        for (take_back, taking, line, has_failed) in [(false, false, &taken, false), (true, true, &back, false), (true, false, &taken, true)] {
-            let out = page(take_back, taking, None);
+        // The third: refused for a cause other than another program, so no hook was tried.
+        for (take_back, taking, line, has_failed) in
+            [(false, false, &taken, false), (true, true, &back, false), (true, false, &taken, false), (true, false, &taken, true)]
+        {
+            let out = page(take_back, taking, has_failed, None);
             assert!(out.contains(line) && out.contains(&kit::switch(ID_TAKE_BACK, text::TAKE_BACK, take_back)));
             assert_eq!(out.contains(&failed), has_failed);
         }
-        assert!(page(true, true, Some((Slot::Summon, "x"))).contains(&kit::warn("x")), "a refusal said now comes first");
+        assert!(page(true, true, false, Some((Slot::Summon, "x"))).contains(&kit::warn("x")), "a refusal said now comes first");
         assert_eq!(said(&Event::Click(ID_TAKE_BACK)), HotkeysSaid::TakeBack);
     }
 

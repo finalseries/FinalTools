@@ -2280,7 +2280,7 @@ mod tests {
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "x".to_string())));
         // Fix 2, S6: the rows shown are set too, so the test fails when their reset is removed.
         let row = ft_prefs_core::table::Row { stored: ft_common::summon::Hotkey::DEFAULT, status: ft_prefs_core::table::Status::Unavailable(ft_prefs_core::table::Why::Taken) };
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: row, history: row, take_back: false, taking: false })));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: row, history: row, take_back: false, taking: false, failed: false })));
         assert!(recording() && swallowing());
         assert!(end_hotkeys_page(), "the recording ended");
         assert!(!recording() && !swallowing(), "nothing records or swallows after the window is gone");
@@ -2299,18 +2299,18 @@ mod tests {
         let k = ft_common::summon::Hotkey::DEFAULT;
         let held = Row { stored: k, status: Status::Registered(HotkeyId::from_message(1).expect("an id")) };
         let lost = Row { stored: k, status: Status::Unavailable(Why::Lost) };
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false })));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false, failed: false })));
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "older refusal".to_string())));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false });
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false, failed: false });
         assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()), "the summon's older refusal is dropped");
         // A row that was already Lost keeps a line said since.
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "said since".to_string())));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false });
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false, failed: false });
         assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(_, t)| t == "said since")));
         // The history's refusal is not the summon's.
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::History, "history's".to_string())));
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false })));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false });
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false, failed: false })));
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false, failed: false });
         assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(slot, _)| *slot == Slot::History)));
         SHOWN_HOTKEYS.with(|s| s.set(None));
         HOTKEY_SAID.with(|s| *s.borrow_mut() = None);

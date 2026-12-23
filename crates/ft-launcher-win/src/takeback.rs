@@ -30,6 +30,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ft_common::summon::Hotkey;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -65,6 +66,11 @@ const AGAIN_MS: u32 = 60_000;
 /// To the hook's thread: take nothing more, and go once the keys kept so far are up.
 const WM_END: u32 = WM_APP + 1;
 const ENDING_MS: u32 = 50;
+/// A kept key that is held repeats sooner than this: the longest delay the keyboard's settings offer is a second
+/// (https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow, SPI_SETKEYBOARDDELAY).
+/// After more, its release was missed (the window in front was an elevated program's, say) and a press is a new one. The
+/// system cannot be asked: for it a kept key was never down.
+const SILENT: Duration = Duration::from_millis(1500);
 
 /// The combination to take, packed; 0 takes nothing. Written by the launcher's thread, read by the hook's.
 static WANTED: AtomicU32 = AtomicU32::new(0);
@@ -73,9 +79,9 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static RELAY: AtomicU32 = AtomicU32::new(0);
 /// The relay key's press was stopped: its release is to be stopped as well.
 static STOPPED: AtomicBool = AtomicBool::new(false);
-/// The main keys that are down; more than one only when the combination changed meanwhile. One list for every hook: one
-/// that is ending and one put in after it see the same press.
-static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+/// The main keys that were kept and are down; more than one only when the combination changed meanwhile. One list for
+/// every hook: one that is ending and one put in after it see the same press.
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The hook's thread was told to end.
@@ -92,11 +98,12 @@ pub fn unpack(v: u32) -> Hotkey {
     Hotkey { ctrl: has(16), alt: has(17), shift: has(18), win: has(19), virtual_key: v as u16 }
 }
 
-/// A main key from its first key-down to its release: all of it goes the way its first key-down went.
+/// A main key from the press that was taken to its release: its repeats and its release are kept as well.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Held {
+struct Kept {
     vk: u16,
-    kept: bool,
+    /// The press or its last repeat.
+    last: Instant,
 }
 
 /// What the procedure does with one key event.
@@ -109,33 +116,30 @@ enum Key {
     Take,
 }
 
-/// One key event against the wanted combination. `pressed` is asked only for the wanted main key's first key-down.
-/// `repeats`, asked only for a key that was passed on: the system has it as down already. Its release may have been
-/// missed (no hook was in, or the window in front was an elevated program's), and then this press is a new one.
-fn judge(wanted: u32, held: &mut Vec<Held>, vk: u16, down: bool, repeats: impl FnOnce() -> bool, pressed: impl FnOnce() -> Hotkey) -> Key {
-    let mut at = held.iter().position(|h| h.vk == vk);
-    if let Some(i) = at.filter(|i| down && !held[*i].kept && !repeats()) {
-        held.swap_remove(i);
-        at = None;
-    }
-    if let Some(i) = at {
-        let kept = held[i].kept;
-        if !down {
-            held.swap_remove(i);
+/// One key event against the wanted combination. `before` and `pressed` are asked only for a key-down of the wanted main
+/// key that no hook of ours kept. `before`: the system has the key as down already, so this is the repeat of a press
+/// that went to the program in front, whose the rest of it is.
+fn judge(wanted: u32, kept: &mut Vec<Kept>, vk: u16, down: bool, now: Instant, before: impl FnOnce() -> bool, pressed: impl FnOnce() -> Hotkey) -> Key {
+    if let Some(i) = kept.iter().position(|k| k.vk == vk) {
+        if down && now.duration_since(kept[i].last) < SILENT {
+            kept[i].last = now;
+            return Key::Keep;
         }
-        return if kept { Key::Keep } else { Key::Pass };
+        kept.swap_remove(i);
+        if !down {
+            return Key::Keep;
+        }
     }
-    if !down || wanted == 0 || unpack(wanted).virtual_key != vk {
+    if !down || wanted == 0 || unpack(wanted).virtual_key != vk || before() || pack(pressed()) != wanted {
         return Key::Pass;
     }
-    let kept = pack(pressed()) == wanted;
-    held.push(Held { vk, kept });
-    if kept { Key::Take } else { Key::Pass }
+    kept.push(Kept { vk, last: now });
+    Key::Take
 }
 
-/// A key that was kept is still down: its repeats and its release are to be kept as well.
-fn any_kept() -> bool {
-    HELD.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|h| h.kept)
+/// A key that was kept is still down, as far as is known.
+fn still_kept(kept: &[Kept], now: Instant) -> bool {
+    kept.iter().any(|k| now.duration_since(k.last) < SILENT)
 }
 
 fn is_down(vk: VIRTUAL_KEY) -> bool {
@@ -188,8 +192,10 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         let wanted = if ENDING.get() { 0 } else { WANTED.load(Ordering::Relaxed) };
         // The state inside the procedure is from before this event (LowLevelKeyboardProc's page).
-        let repeats = || is_down(VIRTUAL_KEY(vk));
-        let key = judge(wanted, &mut HELD.lock().unwrap_or_else(PoisonError::into_inner), vk, down, repeats, || with_modifiers_down(vk));
+        let before = || is_down(VIRTUAL_KEY(vk));
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = judge(wanted, &mut kept, vk, down, Instant::now(), before, || with_modifiers_down(vk));
+        drop(kept);
         if key == Key::Take {
             tell(0);
         }
@@ -222,7 +228,7 @@ fn take_out(hook: HHOOK) {
 }
 
 /// The hook's thread: says its id once the hook is in, then waits for the timer and the end. Told to end, it stays
-/// until every key it kept is up, so that no program gets the rest of a press it never saw begin.
+/// until every key it kept is up (or silent for [`SILENT`]), so that no program gets the rest of a press it never saw begin.
 fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
     let mut hook = match put_in() {
         Ok(h) => h,
@@ -243,7 +249,7 @@ fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
                 SetTimer(None, 0, ENDING_MS, None);
             }
             if ENDING.get() {
-                if !any_kept() {
+                if !still_kept(&KEPT.lock().unwrap_or_else(PoisonError::into_inner), Instant::now()) {
                     break;
                 }
             } else if msg.message == WM_TIMER {
@@ -359,22 +365,64 @@ mod tests {
 
     const ALT_SPACE: Hotkey = Hotkey { ctrl: false, alt: true, shift: false, win: false, virtual_key: 0x20 };
 
-    /// A key-down of a key that is on the list is a repeat.
-    fn step(wanted: u32, held: &mut Vec<Held>, vk: u16, down: bool, pressed: impl FnOnce() -> Hotkey) -> Key {
-        judge(wanted, held, vk, down, || true, pressed)
+    /// The events of one keyboard, a moment apart, and what the system then has as down.
+    struct Keys {
+        kept: Vec<Kept>,
+        down: Vec<u16>,
+        now: Instant,
     }
 
-    /// Space goes down alone and its release is missed: the next press is judged anew. A key that was kept is never
-    /// down for the system, so for it nothing is asked.
+    impl Keys {
+        fn new() -> Keys {
+            Keys { kept: Vec::new(), down: Vec::new(), now: Instant::now() }
+        }
+
+        /// `modifiers`: those that are down.
+        fn step(&mut self, wanted: u32, vk: u16, down: bool, modifiers: Hotkey) -> Key {
+            self.now += Duration::from_millis(30);
+            let before = self.down.contains(&vk);
+            let key = judge(wanted, &mut self.kept, vk, down, self.now, || before, || Hotkey { virtual_key: vk, ..modifiers });
+            if key == Key::Pass {
+                self.down.retain(|k| *k != vk);
+                self.down.extend(down.then_some(vk));
+            }
+            key
+        }
+    }
+
+    const NONE: Hotkey = Hotkey { alt: false, ..ALT_SPACE };
+
+    /// The release is missed: after a silence no repeat leaves, the next press is judged anew, and an ending hook does
+    /// not wait for it.
     #[test]
-    fn a_missed_release_does_not_let_the_next_press_through() {
+    fn a_missed_release_is_forgotten() {
         let wanted = pack(ALT_SPACE);
-        let mut held = Vec::new();
-        assert_eq!(step(wanted, &mut held, 0x20, true, || Hotkey { alt: false, ..ALT_SPACE }), Key::Pass);
-        assert_eq!(judge(wanted, &mut held, 0x20, true, || false, || ALT_SPACE), Key::Take);
-        assert_eq!(judge(wanted, &mut held, 0x20, true, || panic!("kept"), || panic!("a repeat")), Key::Keep);
-        assert_eq!(step(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Keep);
-        assert_eq!(held, []);
+        for (next, says) in [(NONE, Key::Pass), (ALT_SPACE, Key::Take)] {
+            let mut k = Keys::new();
+            assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Take);
+            assert!(still_kept(&k.kept, k.now));
+            k.now += SILENT;
+            assert!(!still_kept(&k.kept, k.now));
+            assert_eq!(k.step(wanted, 0x20, true, next), says);
+            assert_eq!(k.step(wanted, 0x20, false, next), if says == Key::Take { Key::Keep } else { Key::Pass });
+            assert_eq!(k.kept, []);
+        }
+        // A release that comes late all the same is that of the kept press.
+        let mut k = Keys::new();
+        assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Take);
+        k.now += 10 * SILENT;
+        assert_eq!(k.step(wanted, 0x20, false, NONE), Key::Keep);
+    }
+
+    /// Space was down before the hook was in: the program in front has the press, and gets the rest of it.
+    #[test]
+    fn a_key_that_was_down_before_is_not_taken() {
+        let wanted = pack(ALT_SPACE);
+        let mut k = Keys::new();
+        k.down.push(0x20);
+        assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Pass);
+        assert_eq!(k.step(wanted, 0x20, false, ALT_SPACE), Key::Pass);
+        assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Take);
     }
 
     /// The relay key passes with its hotkey's modifiers alone; one that is stopped is stopped whole.
@@ -403,30 +451,33 @@ mod tests {
     #[test]
     fn a_taken_press_is_told_once_and_wholly_kept() {
         let wanted = pack(ALT_SPACE);
-        let mut held = Vec::new();
-        assert_eq!(step(wanted, &mut held, 0x20, true, || ALT_SPACE), Key::Take);
-        assert_eq!(step(wanted, &mut held, 0x20, true, || panic!("a repeat asks nothing")), Key::Keep);
+        let mut k = Keys::new();
+        assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Take);
+        // Held for long, it repeats all the time.
+        for _ in 0..200 {
+            assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Keep);
+        }
         // Another key while it is held passes, and so does the release of Alt.
-        assert_eq!(step(wanted, &mut held, 0x41, true, || panic!("not the main key")), Key::Pass);
-        assert_eq!(step(wanted, &mut held, 0xA4, false, || panic!("a release")), Key::Pass);
-        assert_eq!(step(0, &mut held, 0x20, false, || panic!("a release")), Key::Keep, "kept even when switched off meanwhile");
-        assert_eq!(held, []);
-        assert_eq!(step(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Pass);
+        assert_eq!(k.step(wanted, 0x41, true, ALT_SPACE), Key::Pass);
+        assert_eq!(k.step(wanted, 0xA4, false, ALT_SPACE), Key::Pass);
+        assert_eq!(k.step(0, 0x20, false, NONE), Key::Keep, "kept even when switched off meanwhile");
+        assert_eq!(k.kept, []);
+        assert_eq!(k.step(wanted, 0x20, false, NONE), Key::Pass);
     }
 
     /// Another combination is wanted while the first one's key is down: each key goes its own way to its release.
     #[test]
     fn a_change_of_the_combination_leaves_each_key_its_way() {
         let ctrl_b = Hotkey { ctrl: true, alt: false, shift: false, win: false, virtual_key: 0x42 };
-        let mut held = Vec::new();
-        assert_eq!(step(pack(ALT_SPACE), &mut held, 0x20, true, || ALT_SPACE), Key::Take);
         let wanted = pack(ctrl_b);
-        assert_eq!(step(wanted, &mut held, 0x42, true, || Hotkey { ctrl: false, ..ctrl_b }), Key::Pass);
-        assert_eq!(step(wanted, &mut held, 0x20, true, || panic!("a repeat asks nothing")), Key::Keep);
-        assert_eq!(step(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Keep);
-        assert_eq!(step(wanted, &mut held, 0x42, false, || panic!("a release")), Key::Pass);
-        assert_eq!(held, []);
-        assert_eq!(step(wanted, &mut held, 0x42, true, || ctrl_b), Key::Take);
+        let mut k = Keys::new();
+        assert_eq!(k.step(pack(ALT_SPACE), 0x20, true, ALT_SPACE), Key::Take);
+        assert_eq!(k.step(wanted, 0x42, true, NONE), Key::Pass);
+        assert_eq!(k.step(wanted, 0x20, true, ctrl_b), Key::Keep);
+        assert_eq!(k.step(wanted, 0x20, false, ctrl_b), Key::Keep);
+        assert_eq!(k.step(wanted, 0x42, false, ctrl_b), Key::Pass);
+        assert_eq!(k.kept, []);
+        assert_eq!(k.step(wanted, 0x42, true, ctrl_b), Key::Take);
     }
 
     /// The relay keeps the modifiers, which are still down, and is never the combination it stands in for.
@@ -446,10 +497,13 @@ mod tests {
     fn a_press_outlives_the_hook_that_took_it() {
         let wanted = pack(ALT_SPACE);
         for order in [[0, wanted], [wanted, 0]] {
-            let mut held = Vec::new();
-            assert_eq!(step(wanted, &mut held, 0x20, true, || ALT_SPACE), Key::Take);
+            let mut k = Keys::new();
+            assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Take);
             // The first hook that keeps an event ends its way.
-            let mut both = |down: bool| order.iter().map(|w| step(*w, &mut held, 0x20, down, || ALT_SPACE)).find(|k| *k != Key::Pass);
+            let mut both = |down: bool| {
+                k.now += Duration::from_millis(30);
+                order.iter().map(|w| judge(*w, &mut k.kept, 0x20, down, k.now, || false, || ALT_SPACE)).find(|key| *key != Key::Pass)
+            };
             assert_eq!(both(true), Some(Key::Keep));
             assert_eq!(both(false), Some(Key::Keep));
             assert_eq!(both(true), Some(Key::Take), "the next press is the new hook's");
@@ -459,19 +513,18 @@ mod tests {
     #[test]
     fn every_other_key_and_combination_passes() {
         let wanted = pack(ALT_SPACE);
-        let mut held = Vec::new();
-        let bare = Hotkey { alt: false, ..ALT_SPACE };
-        assert_eq!(step(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Pass);
-        for pressed in [bare, Hotkey { ctrl: true, ..ALT_SPACE }, Hotkey { shift: true, ..ALT_SPACE }, Hotkey { win: true, ..ALT_SPACE }] {
-            assert_eq!(step(wanted, &mut held, 0x20, true, || pressed), Key::Pass, "{pressed:?}");
+        let mut k = Keys::new();
+        assert_eq!(k.step(wanted, 0x20, false, NONE), Key::Pass);
+        for pressed in [NONE, Hotkey { ctrl: true, ..ALT_SPACE }, Hotkey { shift: true, ..ALT_SPACE }, Hotkey { win: true, ..ALT_SPACE }] {
+            assert_eq!(k.step(wanted, 0x20, true, pressed), Key::Pass, "{pressed:?}");
             // Alt goes down while the key repeats: the program in front has the press, so it gets the rest of it.
-            assert_eq!(step(wanted, &mut held, 0x20, true, || panic!("a repeat asks nothing")), Key::Pass);
-            assert_eq!(step(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Pass);
+            assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Pass);
+            assert_eq!(k.step(wanted, 0x20, false, ALT_SPACE), Key::Pass);
         }
-        assert_eq!(step(wanted, &mut held, 0x20, true, || ALT_SPACE), Key::Take, "the next press is a new one");
-        assert_eq!(step(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Keep);
-        assert_eq!(step(0, &mut held, 0x20, true, || panic!("nothing is wanted")), Key::Pass);
-        assert_eq!(step(wanted, &mut held, 0x41, true, || panic!("not the main key")), Key::Pass);
-        assert_eq!(held, []);
+        assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Take, "the next press is a new one");
+        assert_eq!(k.step(wanted, 0x20, false, ALT_SPACE), Key::Keep);
+        assert_eq!(k.step(0, 0x20, true, ALT_SPACE), Key::Pass, "nothing is wanted");
+        assert_eq!(k.step(wanted, 0x41, true, ALT_SPACE), Key::Pass);
+        assert_eq!(k.kept, []);
     }
 }

@@ -9,7 +9,7 @@ use ft_common::summon::Hotkey;
 use ft_prefs_core::{
     backup::{Backup, ImportError, Item, Why},
     keyname::{self, OemNames},
-    table::{Edited, SaveRefused, Slot, Status},
+    table::{Edited, HotkeyTable, Registrar, SaveRefused, Slot, Status},
 };
 use ft_shot_core::settings::{Context, Document, Error, Settings};
 use crate::{
@@ -107,6 +107,24 @@ impl Keys {
     fn suspended_text(&self) -> Option<String> {
         self.suspended.map(|(hk, i)| centre::screenshot::suspended(&crate::hotkeys::text(hk), i as u8))
     }
+}
+
+/// Action `i`'s combination from `before` to `after`. The capture lets go of its own first when this edit gives it to
+/// `i`, and has it back when the edit fails. The second value: it could not be had back as it was.
+fn edit_key(
+    table: &mut HotkeyTable,
+    (before, after): (&Keys, &Keys),
+    i: usize,
+    reg: &mut impl Registrar,
+    save: impl FnOnce() -> Result<(), SaveRefused>,
+) -> (Edited, bool) {
+    let gives = i != 0 && before.suspended.is_none() && after.suspended.is_some();
+    if gives {
+        table.edit_plugin(0, None, reg, || Ok(()));
+    }
+    let result = table.edit_plugin(i as u8, after.hotkeys[i], reg, save);
+    let lost = gives && !matches!(result, Edited::Done) && !matches!(table.edit_plugin(0, before.hotkeys[0], reg, || Ok(())), Edited::Done);
+    (result, lost)
 }
 
 fn stored(s: &Settings) -> [Option<Hotkey>; 6] {
@@ -381,6 +399,8 @@ fn current() -> Option<View> {
 
 fn apply(edit: Edit) -> Result<(), String> {
     super::cmd_hotkeys_publish();
+    // The capture's own combination was taken by another action or given back, or it could not be had back.
+    let mut again = false;
     let result = with(|a| {
         let file = &mut a.screenshot;
         let not_saved = centre::general::text::NOT_SAVED;
@@ -413,13 +433,11 @@ fn apply(edit: Edit) -> Result<(), String> {
         let mut after = file.values.clone();
         after.copy_from(key, &next);
         let chosen = file.standing.chosen;
-        let keys = Keys::of(&after, chosen);
-        let moved = Keys::of(&file.values, chosen).suspended != keys.suspended;
+        let (was, keys) = (Keys::of(&file.values, chosen), Keys::of(&after, chosen));
         if let Some(i) = ACTIONS.iter().position(|(k, _)| *k == key) {
             let hk = keys.hotkeys[i];
-            let result = a
-                .table
-                .edit_plugin(i as u8, hk, &mut crate::hotkeys::System { hwnd: handles().hwnd }, save);
+            let (result, lost) = edit_key(&mut a.table, (&was, &keys), i, &mut crate::hotkeys::System { hwnd: handles().hwnd }, save);
+            again = lost;
             super::log_failed(&a.table.take_failed());
             match result {
                 Edited::Done => {}
@@ -432,15 +450,13 @@ fn apply(edit: Edit) -> Result<(), String> {
         file.values = after;
         super::shot::update_save_options(&file.values);
         super::shot::update_language(&file.values);
-        Ok(moved)
+        again = was.suspended != keys.suspended;
+        Ok(())
     })
     .unwrap_or_else(|| Err(centre::general::text::NOT_SAVED.into()));
-    // Another action took the capture's own combination, or gave it back.
-    let result = result.map(|moved| {
-        if moved {
-            register();
-        }
-    });
+    if again {
+        register();
+    }
     if let Err(reason) = &result {
         place_notice(reason);
     }
@@ -611,6 +627,46 @@ mod tests {
         // A key of the capture's that the person set or cleared is not its own one.
         for data in [r#"{"capture_key":"","ocr_key":"Ctrl+1"}"#, r#"{"capture_key":"Ctrl+Alt+F9","ocr_key":"Ctrl+1"}"#] {
             assert_eq!(Keys::of(&file(data), false).suspended, None);
+        }
+    }
+
+    /// Recording for another action the combination the capture holds as its own: the action gets it. When that fails
+    /// the capture has it as before.
+    #[cfg(not(feature = "desktop-tests"))]
+    #[test]
+    fn an_action_is_given_the_captures_own_key_while_the_capture_holds_it() {
+        use ft_prefs_core::table::{HotkeyId, RegisterError};
+        #[derive(Default)]
+        struct Fake(Vec<(u16, Hotkey)>);
+        impl Registrar for Fake {
+            fn register(&mut self, id: HotkeyId, hk: Hotkey) -> Result<(), RegisterError> {
+                if self.0.iter().any(|(_, other)| *other == hk) {
+                    return Err(RegisterError { code: 1409 });
+                }
+                self.0.push((id.get() as u16, hk));
+                Ok(())
+            }
+            fn unregister(&mut self, id: HotkeyId) -> Result<(), RegisterError> {
+                self.0.retain(|(other, _)| i32::from(*other) != i32::from(id.get() as u16));
+                Ok(())
+            }
+        }
+        for (chosen, own) in [(false, "Ctrl+1"), (true, "Alt+Shift+S")] {
+            let own = parse(own).unwrap();
+            let before = Settings::defaults(&context(""));
+            let mut after = before.clone();
+            set_key(&mut after, 1, Some(own));
+            let keys = (&Keys::of(&before, chosen), &Keys::of(&after, chosen));
+            let mut reg = Fake::default();
+            let mut table = HotkeyTable::start(parse("Ctrl+Alt+F9").unwrap(), parse("Ctrl+Alt+F11").unwrap(), &mut reg);
+            table.load_plugins([(0, own)], &mut reg);
+            assert!(table.row(Slot::Plugin(0)).holds(own));
+            let (result, lost) = edit_key(&mut table, keys, 1, &mut reg, || Err(SaveRefused::Refused));
+            assert!(matches!(result, Edited::Refused(_)) && !lost);
+            assert!(table.row(Slot::Plugin(0)).holds(own) && !table.has(Slot::Plugin(1)));
+            let (result, lost) = edit_key(&mut table, keys, 1, &mut reg, || Ok(()));
+            assert!(matches!(result, Edited::Done) && !lost);
+            assert!(table.row(Slot::Plugin(1)).holds(own) && !table.has(Slot::Plugin(0)));
         }
     }
 

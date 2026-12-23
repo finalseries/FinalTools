@@ -580,7 +580,9 @@ fn the_picture_is_beside_the_text_and_both_sides_can_be_changed() {
     };
     let width = |h| rect(h).right - rect(h).left;
     assert!(rect(pane).right < rect(edit).left && width(pane) > 0);
-    assert!((width(pane) - width(edit)).abs() < 20);
+    // Two halves; the line between them is taken from the right one.
+    let line = rect(edit).left - rect(pane).right;
+    assert!((width(pane) - width(edit) - line).abs() <= 1);
 
     // The line between them follows the pointer, but not to the very edge.
     let at = |x: i32| (20 << 16 | x) as isize;

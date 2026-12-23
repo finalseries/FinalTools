@@ -3613,6 +3613,7 @@ fn hotkeys_current() -> Option<settings::HotkeysNow> {
         history: a.table.row(HotkeySlot::History),
         take_back: a.prefs.take_back_summon,
         taking: a.take_back.is_some(),
+        failed: TAKE_BACK_FAILED.get(),
     })?;
     LAST_HOTKEYS.with(|l| l.set(Some(now)));
     Some(now)
@@ -3623,7 +3624,7 @@ fn hotkeys_current() -> Option<settings::HotkeysNow> {
 fn hotkeys_or_last(base: Hotkey) -> settings::HotkeysNow {
     hotkeys_current().or_else(|| LAST_HOTKEYS.with(|l| l.get())).unwrap_or_else(|| {
         let row = table::Row { stored: base, status: RowStatus::Unavailable(Why::Taken) };
-        settings::HotkeysNow { summon: row, history: row, take_back: false, taking: false }
+        settings::HotkeysNow { summon: row, history: row, take_back: false, taking: false, failed: false }
     })
 }
 

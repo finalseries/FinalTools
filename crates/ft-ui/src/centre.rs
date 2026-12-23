@@ -336,8 +336,8 @@ pub struct Centre {
     focus_given: Option<(Id, u32)>,
     scroll: ScrollHandle,
     nav_scroll: ScrollHandle,
-    /// The page the column last showed as selected.
-    nav_selected: Option<u32>,
+    /// The page the column last showed as selected, and every page it showed.
+    nav_shown: (Option<u32>, Vec<u32>),
     /// The button to bring into sight in the frame being made.
     reveal: Option<Id>,
     logo: Option<(u32, Picture)>,
@@ -659,7 +659,7 @@ impl Centre {
             focus_given: None,
             scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
-            nav_selected: None,
+            nav_shown: (None, Vec::new()),
             reveal: None,
             logo: None,
             search,
@@ -812,9 +812,12 @@ impl Centre {
     /// The column of pages.
     fn nav(&mut self, scene: &Scene, look: &Look) -> impl IntoElement {
         let t = look.t;
-        // A page newly selected is brought into sight; the same one leaves the column where the person scrolled it.
-        let selected = scene.nav.iter().flat_map(|g| &g.pages).find(|p| p.selected).map(|p| p.key);
-        let reveal = std::mem::replace(&mut self.nav_selected, selected) != selected;
+        // A page newly selected is brought into sight, and so is the selected one when a search or its end leaves other
+        // pages around it. Else the column stays where the person scrolled it.
+        let pages = || scene.nav.iter().flat_map(|g| &g.pages);
+        let shown = (pages().find(|p| p.selected).map(|p| p.key), pages().map(|p| p.key).collect());
+        let reveal = self.nav_shown != shown;
+        self.nav_shown = shown;
         let groups = scene.nav.iter().map(|g| {
             let rows = g.pages.iter().map(|p| {
                 let (host, key) = (self.host.clone(), p.key);
@@ -1465,7 +1468,8 @@ mod tests {
                 nav[1].pages.extend((3..90).map(|key| page(key, "更多")));
             }
             if self.found.get() {
-                nav.clear();
+                nav.iter_mut().for_each(|g| g.pages.retain(|p| p.key > 80));
+                nav.retain(|g| !g.pages.is_empty());
             }
             let more = (0..if self.long.get() { 90 } else { 0 }).map(|i| Item::Switch { id: 100 + i, label: "更多".to_string(), on: false });
             let mut items = vec![
@@ -1610,6 +1614,13 @@ mod tests {
         redraw(&view, &mut cx);
         redraw(&view, &mut cx);
         assert!(in_sight(&mut cx, "ft-nav-88"));
+        // A search shows a few pages, the selected one among them; after it that one is far down again.
+        for found in [true, false] {
+            host.found.set(found);
+            redraw(&view, &mut cx);
+            redraw(&view, &mut cx);
+            assert!(in_sight(&mut cx, "ft-nav-88"));
+        }
     }
 
     fn note(text: &str) -> Item {

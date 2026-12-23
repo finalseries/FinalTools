@@ -48,6 +48,10 @@ const THUMB: (i32, i32) = (112, 68);
 const BUTTON: (i32, i32) = (54, 32);
 const WIDE: i32 = 92;
 const GAP: i32 = 6;
+/// From the edge of a row to its text, and the room of the text.
+const TEXT: (i32, i32) = (8 + THUMB.0 + 14, 170);
+/// Between the buttons of a row and its edge.
+const EDGE: i32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
@@ -90,6 +94,13 @@ const ACTS: [Act; 6] = [
     Act::Close,
 ];
 
+/// Where the thumb was taken, and where the list was then.
+#[derive(Clone, Copy, Debug, Default)]
+struct Grab {
+    y: i32,
+    scroll: i32,
+}
+
 /// Where everything is, in physical pixels of the client area.
 #[derive(Clone, Copy, Debug)]
 struct Layout {
@@ -130,27 +141,53 @@ impl Layout {
         r.bottom - r.top
     }
 
+    /// Too narrow for the buttons of a pin beside its text: they lie below it.
+    fn narrow(&self) -> bool {
+        let buttons = ACTS.len() as i32 * (BUTTON.0 + GAP) - GAP;
+        self.width < self.px(2 * SIDE + TEXT.0 + TEXT.1 + buttons + EDGE)
+    }
+
+    /// From one row to the next.
+    fn step(&self) -> i32 {
+        let below = if self.narrow() { BUTTON.1 + 2 * GAP } else { 0 };
+        self.px(ROW + below)
+    }
+
+    /// The part of a row with the picture and the text.
+    fn about(&self, i: usize) -> RECT {
+        let row = self.row(i);
+        RECT {
+            bottom: row.top + self.px(ROW) - self.px(GAP),
+            ..row
+        }
+    }
+
     fn longest(&self) -> i32 {
-        (self.rows as i32 * self.px(ROW) - self.page()).max(0)
+        (self.rows as i32 * self.step() - self.page()).max(0)
     }
 
     fn row(&self, i: usize) -> RECT {
-        let top = self.px(HEAD) - self.scroll + i as i32 * self.px(ROW);
+        let top = self.px(HEAD) - self.scroll + i as i32 * self.step();
         let side = self.px(SIDE);
-        rect(
-            side,
-            top,
-            self.width - 2 * side,
-            self.px(ROW) - self.px(GAP),
-        )
+        rect(side, top, self.width - 2 * side, self.step() - self.px(GAP))
     }
 
     fn act(&self, i: usize, act: Act) -> RECT {
         let row = self.row(i);
-        let (width, height) = (self.px(BUTTON.0), self.px(BUTTON.1));
-        let from_right = ACTS.len() as i32 - act as i32;
-        let left = row.right - self.px(12) - from_right * width - (from_right - 1) * self.px(GAP);
-        rect(left, (row.top + row.bottom - height) / 2, width, height)
+        let (count, gap, edge) = (ACTS.len() as i32, self.px(GAP), self.px(EDGE));
+        let room = row.right - row.left - 2 * edge - (count - 1) * gap;
+        let (width, height) = (
+            self.px(BUTTON.0).min(room / count).max(1),
+            self.px(BUTTON.1),
+        );
+        let from_right = count - act as i32;
+        let left = row.right - edge - from_right * width - (from_right - 1) * gap;
+        let top = if self.narrow() {
+            row.bottom - self.px(8) - height
+        } else {
+            (row.top + row.bottom - height) / 2
+        };
+        rect(left, top, width, height)
     }
 
     fn head(&self, target: Target) -> RECT {
@@ -159,7 +196,9 @@ impl Layout {
             Target::HideAll => 2,
             _ => 1,
         };
-        let (width, height) = (self.px(WIDE), self.px(BUTTON.1));
+        // Room is left for the number of pins.
+        let room = (self.width - self.px(2 * SIDE + 2 * GAP + 90)) / 3;
+        let (width, height) = (self.px(WIDE).min(room).max(1), self.px(BUTTON.1));
         let step = width + self.px(GAP);
         let left = self.width - self.px(SIDE) - from_right * step + self.px(GAP);
         rect(left, (self.px(HEAD) - height) / 2, width, height)
@@ -180,30 +219,36 @@ impl Layout {
         (self.thumb()).is_some_and(|thumb| (thumb.top..thumb.bottom).contains(&y))
     }
 
-    /// How far below its top the thumb is taken. Beside it, on the track, it is
-    /// taken by its middle.
-    fn grab(&self, y: i32) -> i32 {
-        let Some(thumb) = self.thumb() else { return 0 };
-        if self.on_thumb(y) {
-            y - thumb.top
-        } else {
-            (thumb.bottom - thumb.top) / 2
-        }
+    /// How far the thumb can go.
+    fn room(&self, thumb: RECT) -> i32 {
+        (self.page() - (thumb.bottom - thumb.top)).max(1)
+    }
+
+    /// The thumb is taken here. Beside it, on the track, its middle comes here
+    /// first.
+    fn grab(&self, y: i32) -> Grab {
+        let scroll = match self.thumb() {
+            Some(thumb) if !self.on_thumb(y) => {
+                let room = self.room(thumb);
+                let half = (thumb.bottom - thumb.top) / 2;
+                (y - self.list().top - half).clamp(0, room) * self.longest() / room
+            }
+            _ => self.scroll,
+        };
+        Grab { y, scroll }
     }
 
     /// Where the list is when the thumb, taken there, is dragged here.
-    fn dragged(&self, y: i32, grab: i32) -> i32 {
+    fn dragged(&self, y: i32, from: Grab) -> i32 {
         let Some(thumb) = self.thumb() else { return 0 };
-        let room = (self.page() - (thumb.bottom - thumb.top)).max(1);
-        let top = (y - self.list().top - grab).clamp(0, room);
-        // The same rounding as `thumb`, up: no movement leaves the list still.
-        (top * self.longest() + room - 1) / room
+        let by = i64::from(y - from.y) * i64::from(self.longest()) / i64::from(self.room(thumb));
+        (i64::from(from.scroll) + by).clamp(0, i64::from(self.longest())) as i32
     }
 
     /// The least scrolling that brings a whole row into sight.
     fn reach(&self, i: usize) -> i32 {
-        let top = i as i32 * self.px(ROW);
-        let least = (top + self.px(ROW) - self.page()).max(0);
+        let top = i as i32 * self.step();
+        let least = (top + self.step() - self.page()).max(0);
         self.scroll.max(least).min(top)
     }
 
@@ -243,7 +288,7 @@ struct State {
     selected: Cell<usize>,
     hover: Cell<Option<Target>>,
     pressed: Cell<Option<Target>>,
-    grab: Cell<i32>,
+    grab: Cell<Grab>,
     wheel: Cell<i32>,
     events: RefCell<VecDeque<Event>>,
 }
@@ -312,7 +357,7 @@ impl Manager {
                 selected: Cell::new(0),
                 hover: Cell::new(None),
                 pressed: Cell::new(None),
-                grab: Cell::new(0),
+                grab: Cell::default(),
                 wheel: Cell::new(0),
                 events: RefCell::default(),
             });
@@ -499,7 +544,7 @@ impl State {
             self.rows.borrow().len().saturating_sub(1),
         );
         let layout = self.layout();
-        let page = (layout.page() / layout.px(ROW)).max(1) as usize;
+        let page = (layout.page() / layout.step()).max(1) as usize;
         match vk {
             VK_ESCAPE => self.send(Event::Close),
             VK_UP => self.select(at.saturating_sub(1)),
@@ -586,6 +631,7 @@ impl State {
         let count = match (rows.len(), hidden) {
             (0, _) => "贴图".to_owned(),
             (n, 0) => format!("{n} 张贴图"),
+            (n, _) if l.narrow() => format!("{n} 张贴图"),
             (n, hidden) => format!("{n} 张贴图，{hidden} 张已隐藏"),
         };
         let title = rect(l.px(SIDE), 0, l.width, list.top);
@@ -627,10 +673,11 @@ impl State {
         let height = pixels.len() / 4 / width;
         let left = at.left + l.px(8);
         let x = left + (w - *width as i32) / 2;
-        let y = (at.top + at.bottom - height as i32) / 2;
+        let about = l.about(i);
+        let y = (about.top + about.bottom - height as i32) / 2;
         brush.canvas.picture(x, y, *width, pixels, seen);
 
-        let left = left + w + l.px(14);
+        let left = at.left + l.px(TEXT.0);
         let line = |top: i32, height: i32| {
             let top = at.top + l.px(top);
             rect(left, top, l.width, l.px(height))
@@ -798,10 +845,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             s.pressed.set(target);
             match target {
                 Some(Target::Scroll) => {
-                    s.grab.set(layout.grab(at.y));
+                    let grab = layout.grab(at.y);
+                    s.grab.set(grab);
                     // On the thumb itself nothing moves yet.
-                    if !layout.on_thumb(at.y) {
-                        s.scroll_to(layout.dragged(at.y, s.grab.get()));
+                    if grab.scroll != layout.scroll {
+                        s.scroll_to(grab.scroll);
                     }
                 }
                 // Without scrolling: the button is let go where it was pressed.
@@ -844,7 +892,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_MOUSEWHEEL => {
             let layout = s.layout();
             // Fine wheels send less than a full step at a time.
-            let turned = s.wheel.get() + i32::from((w.0 >> 16) as i16) * layout.px(ROW);
+            let turned = s.wheel.get() + i32::from((w.0 >> 16) as i16) * layout.step();
             s.wheel.set(turned % WHEEL_DELTA as i32);
             s.scroll_to(layout.scroll - turned / WHEEL_DELTA as i32);
             let mut at = point(l);
@@ -856,10 +904,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let dpi = GetDpiForWindow(h) as i32;
             let px = |n: i32| (n * dpi + 48) / 96;
             let limits = &mut *(l.0 as *mut MINMAXINFO);
-            limits.ptMinTrackSize = POINT {
-                x: px(LEAST.0),
-                y: px(LEAST.1),
+            let (mut x, mut y) = (px(LEAST.0), px(LEAST.1));
+            // A small screen at a high resolution: no larger than it is.
+            let mut screen = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
             };
+            if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut screen)
+                .as_bool()
+            {
+                let work = screen.rcWork;
+                (x, y) = (x.min(work.right - work.left), y.min(work.bottom - work.top));
+            }
+            limits.ptMinTrackSize = POINT { x, y };
         }
         // https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged
         WM_DPICHANGED => {
@@ -911,7 +968,7 @@ mod tests {
                     let r = l.act(i, act);
                     assert_eq!(l.at(middle(r)), Some(Target::Act(i, act)));
                     // Clear of the text, also in the smallest window.
-                    let text = l.px(SIDE + 8 + THUMB.0 + 14 + 170);
+                    let text = l.px(SIDE + TEXT.0 + TEXT.1);
                     assert!(r.left - (l.width - l.px(LEAST.0 - 16)) >= text);
                 }
                 let r = l.row(i);
@@ -927,24 +984,69 @@ mod tests {
         assert_eq!(l.at(middle(l.head(Target::ShowAll))), None);
     }
 
+    /// An upright screen of 1080 pixels at 200 and 300 percent: nothing lies on anything else.
+    #[test]
+    fn a_narrow_window_has_the_buttons_below_the_text() {
+        for (dpi, width) in [(192, 1064), (288, 1056)] {
+            let l = Layout {
+                dpi,
+                width,
+                height: 1800,
+                ..layout(3, 0)
+            };
+            assert!(l.narrow() && !layout(3, 0).narrow());
+            for i in 0..3 {
+                let (row, about) = (l.row(i), l.about(i));
+                assert!(row.bottom < l.row(i + 1).top);
+                let mut left = row.left;
+                for act in ACTS {
+                    let r = l.act(i, act);
+                    assert!(r.left > left && r.right < row.right);
+                    assert!(r.top >= about.bottom && r.bottom < row.bottom);
+                    assert_eq!(l.at(middle(r)), Some(Target::Act(i, act)));
+                    left = r.right;
+                }
+            }
+            let mut left = l.px(SIDE + 80);
+            for t in [Target::ShowAll, Target::HideAll, Target::CloseAll] {
+                let r = l.head(t);
+                assert!(r.left > left && r.right - r.left >= l.px(56));
+                assert_eq!(l.at(middle(r)), Some(t));
+                left = r.right;
+            }
+        }
+    }
+
     #[test]
     fn a_long_list_scrolls_no_further_than_its_ends() {
         let l = layout(20, 0);
         assert_eq!(layout(3, 0).longest(), 0);
         assert!(layout(3, 0).thumb().is_none());
         assert_eq!(l.longest(), 20 * ROW - l.page());
-        assert_eq!((l.dragged(-99, 0), l.dragged(9999, 0)), (0, l.longest()));
-        // Wherever the thumb is taken, it stays under the pointer.
+        let top = l.grab(l.thumb().unwrap().top);
+        assert_eq!(
+            (l.dragged(-99, top), l.dragged(9999, top)),
+            (0, l.longest())
+        );
+        // Wherever the thumb is taken, nothing moves until the pointer does.
         for scroll in [0, 137, 700, l.longest()] {
             let l = layout(20, scroll);
             let thumb = l.thumb().unwrap();
             for y in [thumb.top, thumb.top + 5, thumb.bottom - 1] {
-                let still = layout(20, l.dragged(y, l.grab(y)));
-                assert_eq!(still.thumb().unwrap().top, thumb.top);
+                let from = l.grab(y);
+                assert_eq!((from.scroll, l.dragged(y, from)), (scroll, scroll));
+                // The thumb goes with the pointer, there and back.
+                let moved = layout(20, l.dragged(y + 40, from));
+                let by = moved.thumb().unwrap().top - thumb.top;
+                let room = l.list().bottom - thumb.bottom;
+                assert!((by - room.min(40)).abs() <= 1, "{by}");
+                assert_eq!(moved.dragged(y, from), scroll);
             }
-            let middle = (thumb.bottom - thumb.top) / 2;
-            assert_eq!(l.grab(thumb.top - 1), middle);
         }
+        // Beside it, on the track, its middle comes to the pointer.
+        let y = l.list().top + 300;
+        let thumb = layout(20, l.grab(y).scroll).thumb().unwrap();
+        assert!(((thumb.top + thumb.bottom) / 2 - y).abs() <= 1);
         // Only as far as is needed for the row to be whole.
         assert_eq!(l.reach(2), 0);
         assert_eq!(l.reach(19), l.longest());
