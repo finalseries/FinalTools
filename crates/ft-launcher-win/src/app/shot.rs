@@ -519,11 +519,11 @@ impl Child for Helper {
         let job = child::job()
             .map_err(|_| super::log("shot.job_unavailable"))
             .ok();
-        let started = child::start(&path, line, job.as_ref())?;
+        let started = child::start(&path, line, job.as_ref(), "shot-writer")?;
         Ok(Self {
             process: Process::new(started.process),
             incoming: started.incoming,
-            outgoing: Writer::start(started.outgoing, "shot-writer")?,
+            outgoing: started.outgoing,
             _job: job,
         })
     }

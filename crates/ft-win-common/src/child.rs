@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -47,24 +48,40 @@ pub struct Started {
     /// What it writes to its standard output.
     pub incoming: File,
     /// What it reads from its standard input.
-    pub outgoing: File,
+    pub outgoing: Writer,
 }
 
 /// Starts `path`, an absolute path that is also passed as lpApplicationName: no
 /// shell, PATH lookup or working-directory search. `line` is its whole command
-/// line, NUL terminated. It is in `job` from its first instruction.
-pub fn start(path: &Path, mut line: Vec<u16>, job: Option<&OwnedHandle>) -> io::Result<Started> {
+/// line, NUL terminated. It is in `job` from its first instruction. `writer`
+/// names the thread that writes to it.
+pub fn start(
+    path: &Path,
+    mut line: Vec<u16>,
+    job: Option<&OwnedHandle>,
+    writer: &str,
+) -> io::Result<Started> {
     use windows::{
         core::{HSTRING, PWSTR},
         Win32::System::Threading::{
             CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
         },
     };
-    if !path.is_absolute() || line.last() != Some(&0) {
+    // Windows stops reading either text at its first NUL: a path with one inside
+    // names another program, and a line with one loses the rest of its arguments.
+    let ends_first = line.iter().position(|&c| c == 0) == line.len().checked_sub(1);
+    if !path.is_absolute()
+        || path.as_os_str().encode_wide().any(|c| c == 0)
+        || line.is_empty()
+        || !ends_first
+    {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let (input, outgoing) = pipe()?;
     let (incoming, output) = pipe()?;
+    // Before the program: nothing below can fail once it runs, so none is left
+    // running with nobody holding it.
+    let outgoing = Writer::start(outgoing, writer)?;
     let process = with_startup(input, output, job, |startup| {
         let mut info = PROCESS_INFORMATION::default();
         // SAFETY: the application is an absolute path, line is mutable and NUL
@@ -274,9 +291,10 @@ mod tests {
 
     #[test]
     fn a_started_program_reads_and_writes_the_two_pipes() {
-        let (path, line) = cmd("/d /q /c set /p x=& call echo got %x%");
-        let mut started = start(&path, line, None).unwrap();
-        started.outgoing.write_all(b"hello\r\n").unwrap();
+        // Expanded after the line is read, whatever x is in this environment.
+        let (path, line) = cmd("/d /q /v:on /c set /p x=& echo got !x!");
+        let mut started = start(&path, line, None, "test-writer").unwrap();
+        started.outgoing.enqueue(b"hello\r\n".to_vec()).unwrap();
         let mut said = String::new();
         // Ends only because the parent kept no copy of the child's end.
         started.incoming.read_to_string(&mut said).unwrap();
@@ -289,8 +307,8 @@ mod tests {
         let owned = job().unwrap();
         // Waits for input that never comes.
         let (path, line) = cmd("/d /q /c set /p x=");
-        let held = start(&path, line.clone(), Some(&owned)).unwrap();
-        let killed = start(&path, line, None).unwrap();
+        let held = start(&path, line.clone(), Some(&owned), "test-writer").unwrap();
+        let killed = start(&path, line, None, "test-writer").unwrap();
         assert!(!held.process.exited() && !killed.process.exited());
         assert_ne!(held.process.id(), killed.process.id());
         killed.process.kill().unwrap();
@@ -301,16 +319,23 @@ mod tests {
     }
 
     #[test]
-    fn a_relative_path_or_an_open_command_line_starts_nothing() {
+    fn a_relative_path_or_a_text_windows_would_cut_short_starts_nothing() {
         let (path, line) = cmd("/c exit");
+        let mut cut = path.clone().into_os_string();
+        cut.push("\0.txt");
+        let twice = [&line[..], &line[..]].concat();
         for (path, line) in [
             (Path::new("cmd.exe"), line.clone()),
+            (Path::new(&cut), line.clone()),
             (path.as_path(), line[..line.len() - 1].to_vec()),
+            (path.as_path(), twice),
+            (path.as_path(), Vec::new()),
         ] {
-            let error = start(path, line, None).err().unwrap();
+            let error = start(path, line, None, "test-writer").err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
-        assert!(start(Path::new(r"C:\no such folder\none.exe"), line, None).is_err());
+        let missing = Path::new(r"C:\no such folder\none.exe");
+        assert!(start(missing, line, None, "test-writer").is_err());
     }
 
     #[test]
