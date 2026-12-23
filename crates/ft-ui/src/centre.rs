@@ -1606,7 +1606,6 @@ mod tests {
         redraw(&view, &mut cx);
         redraw(&view, &mut cx);
         assert!(in_sight(&mut cx, "ft-nav-0") && !in_sight(&mut cx, "ft-nav-89"));
-        host.shown.set(0);
         host.shown.set(88);
         redraw(&view, &mut cx);
         redraw(&view, &mut cx);

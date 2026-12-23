@@ -60,8 +60,8 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static RELAY: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
-    /// The hook's thread: the main key while it is down.
-    static HELD: Cell<Option<Held>> = const { Cell::new(None) };
+    /// The hook's thread: the main keys that are down; more than one only when the combination changed meanwhile.
+    static HELD: Cell<Vec<Held>> = const { Cell::new(Vec::new()) };
 }
 
 /// Never 0 for a combination with a main key.
@@ -74,7 +74,7 @@ pub fn unpack(v: u32) -> Hotkey {
     Hotkey { ctrl: has(16), alt: has(17), shift: has(18), win: has(19), virtual_key: v as u16 }
 }
 
-/// The main key from its first key-down to its release: all of it goes the way its first key-down went.
+/// A main key from its first key-down to its release: all of it goes the way its first key-down went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Held {
     vk: u16,
@@ -92,18 +92,19 @@ enum Key {
 }
 
 /// One key event against the wanted combination. `pressed` is asked only for the wanted main key's first key-down.
-fn judge(wanted: u32, held: &mut Option<Held>, vk: u16, down: bool, pressed: impl FnOnce() -> Hotkey) -> Key {
-    if let Some(h) = held.filter(|h| h.vk == vk) {
+fn judge(wanted: u32, held: &mut Vec<Held>, vk: u16, down: bool, pressed: impl FnOnce() -> Hotkey) -> Key {
+    if let Some(i) = held.iter().position(|h| h.vk == vk) {
+        let kept = held[i].kept;
         if !down {
-            *held = None;
+            held.swap_remove(i);
         }
-        return if h.kept { Key::Keep } else { Key::Pass };
+        return if kept { Key::Keep } else { Key::Pass };
     }
     if !down || wanted == 0 || unpack(wanted).virtual_key != vk {
         return Key::Pass;
     }
     let kept = pack(pressed()) == wanted;
-    *held = Some(Held { vk, kept });
+    held.push(Held { vk, kept });
     if kept { Key::Take } else { Key::Pass }
 }
 
@@ -118,7 +119,7 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let vk = unsafe { (*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode } as u16;
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let wanted = WANTED.load(Ordering::Relaxed);
-        let mut held = HELD.with(Cell::get);
+        let mut held = HELD.with(Cell::take);
         let key = judge(wanted, &mut held, vk, down, || Hotkey {
             ctrl: is_down(VK_CONTROL),
             alt: is_down(VK_MENU),
@@ -288,15 +289,30 @@ mod tests {
     #[test]
     fn a_taken_press_is_told_once_and_wholly_kept() {
         let wanted = pack(ALT_SPACE);
-        let mut held = None;
+        let mut held = Vec::new();
         assert_eq!(judge(wanted, &mut held, 0x20, true, || ALT_SPACE), Key::Take);
         assert_eq!(judge(wanted, &mut held, 0x20, true, || panic!("a repeat asks nothing")), Key::Keep);
         // Another key while it is held passes, and so does the release of Alt.
         assert_eq!(judge(wanted, &mut held, 0x41, true, || panic!("not the main key")), Key::Pass);
         assert_eq!(judge(wanted, &mut held, 0xA4, false, || panic!("a release")), Key::Pass);
         assert_eq!(judge(0, &mut held, 0x20, false, || panic!("a release")), Key::Keep, "kept even when switched off meanwhile");
-        assert_eq!(held, None);
+        assert_eq!(held, []);
         assert_eq!(judge(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Pass);
+    }
+
+    /// Another combination is wanted while the first one's key is down: each key goes its own way to its release.
+    #[test]
+    fn a_change_of_the_combination_leaves_each_key_its_way() {
+        let ctrl_b = Hotkey { ctrl: true, alt: false, shift: false, win: false, virtual_key: 0x42 };
+        let mut held = Vec::new();
+        assert_eq!(judge(pack(ALT_SPACE), &mut held, 0x20, true, || ALT_SPACE), Key::Take);
+        let wanted = pack(ctrl_b);
+        assert_eq!(judge(wanted, &mut held, 0x42, true, || Hotkey { ctrl: false, ..ctrl_b }), Key::Pass);
+        assert_eq!(judge(wanted, &mut held, 0x20, true, || panic!("a repeat asks nothing")), Key::Keep);
+        assert_eq!(judge(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Keep);
+        assert_eq!(judge(wanted, &mut held, 0x42, false, || panic!("a release")), Key::Pass);
+        assert_eq!(held, []);
+        assert_eq!(judge(wanted, &mut held, 0x42, true, || ctrl_b), Key::Take);
     }
 
     /// The relay keeps the modifiers, which are still down, and is never the combination it stands in for.
@@ -313,7 +329,7 @@ mod tests {
     #[test]
     fn every_other_key_and_combination_passes() {
         let wanted = pack(ALT_SPACE);
-        let mut held = None;
+        let mut held = Vec::new();
         let bare = Hotkey { alt: false, ..ALT_SPACE };
         assert_eq!(judge(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Pass);
         for pressed in [bare, Hotkey { ctrl: true, ..ALT_SPACE }, Hotkey { shift: true, ..ALT_SPACE }, Hotkey { win: true, ..ALT_SPACE }] {
@@ -326,6 +342,6 @@ mod tests {
         assert_eq!(judge(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Keep);
         assert_eq!(judge(0, &mut held, 0x20, true, || panic!("nothing is wanted")), Key::Pass);
         assert_eq!(judge(wanted, &mut held, 0x41, true, || panic!("not the main key")), Key::Pass);
-        assert_eq!(held, None);
+        assert_eq!(held, []);
     }
 }

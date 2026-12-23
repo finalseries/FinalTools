@@ -94,7 +94,7 @@ mod real {
             if id == 0 {
                 crate::util::log("screenshot: changes of the default programs are not told; they are read at the page and at a capture");
             }
-            (id != 0).then_some(Watch(id))
+            (id != 0).then(|| Watch(id))
         }
     }
 
