@@ -24,7 +24,7 @@
   <img src="docs/images/clipboard-history-light.svg" alt="The clipboard history window: a searchable list of copied texts, pictures and files on the left, a preview of the selected one on the right" width="760">
 </picture>
 
-<sub>Clipboard history, shown with sample data. The interface is in Simplified Chinese.</sub>
+<sub>Clipboard history with sample data. The text is translated for this picture: the interface is currently in Simplified Chinese only.</sub>
 
 </div>
 
@@ -36,11 +36,12 @@
 | Launcher | Finds local apps, files and folders by name, English initials, pinyin or pinyin initials, and ranks what you use most higher | <kbd>Alt</kbd>+<kbd>Space</kbd> |
 | Actions | Lock, sleep, restart or shut down, open a URL or a path, search the web | Type in the launcher |
 | Clipboard history | Keeps copied text, pictures and files, with search, pinning and a preview; skips what an app marks as private | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
-| Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers | Type `截图` in the launcher |
+| Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers | Type `Screenshot` in the launcher |
 | Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
-| Plug-ins | Runs WebAssembly plug-ins in a sandbox: only the files you hand them, only the hosts they declare | Management centre: 插件 → 商店 |
+| Plug-ins | Runs WebAssembly plug-ins in a sandbox: only the files you hand them, only the hosts they declare | Plug-ins → Store in the management centre |
 
-Click the logo in the launcher to open the management centre. Every shortcut can be changed there, in 设置 → 快捷键; screenshots have none until you set one in 插件 → 截图与贴图.
+Click the logo in the launcher to open the management centre. Every shortcut can be changed there, under Settings → Shortcuts; screenshots have none until you set one under Plug-ins → Screenshots and pins.
+Menu names in this README are translations of the Simplified Chinese interface.
 The windows follow the system's light, dark and high-contrast themes.
 
 ## Quickstart
@@ -53,7 +54,7 @@ Requires Windows 10 or 11, 64-bit (x64). No administrator rights are needed.
 
 <!-- block:callouts · important -->
 > [!IMPORTANT]
-> The installer is not code-signed, so SmartScreen warns about it. Compare its SHA-256 with `SHA256SUMS.txt` from the same release, then choose 「更多信息」→「仍要运行」.
+> The installer is not code-signed, so SmartScreen warns about it. Compare its SHA-256 with `SHA256SUMS.txt` from the same release, then choose **More info** → **Run anyway**.
 
 <details>
 <summary>Silent install, file locations and uninstalling</summary>
@@ -67,17 +68,17 @@ Requires Windows 10 or 11, 64-bit (x64). No administrator rights are needed.
 
 ## Updates and privacy
 
-There is no account. FinalTools itself goes online in two places, and each has a switch in 设置 → 常规. Its requests carry the program's name and version and nothing else about you.
+There is no account. FinalTools itself goes online in two places, and each has a switch under Settings → General. Its requests carry the program's name and version and nothing else about you.
 
 | Connection | When | Switch (on by default) |
 | --- | --- | --- |
-| Updates, from this repository's releases | At start and every six hours | 自动检查更新 |
-| Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in | 允许连接插件商店 |
+| Updates, from this repository's releases | At start and every six hours | Check for updates automatically |
+| Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in | Allow connecting to the plug-in store |
 
 A plug-in you install can also connect, but only to the hosts it declares; the store shows them before you install.
 
 An installed copy downloads a new version in the background and verifies it against a signed manifest. It installs when the computer has been idle for five minutes with no FinalTools window open, or when you exit.
-To decide yourself, turn off 自动安装更新（闲置或退出时） and use 重新启动以更新 in 设置 → 关于. The full rules are in the [update design][update-design] and the [store design][store-design].
+To decide yourself, turn off "Install updates automatically (when idle or on exit)" and use "Restart to update" under Settings → About. The full rules are in the [update design][update-design] and the [store design][store-design].
 
 ## Build from source
 
