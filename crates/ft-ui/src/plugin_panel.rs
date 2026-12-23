@@ -82,9 +82,9 @@ const THUMB: f32 = 16.0;
 const LEAST: f32 = 64.0;
 pub const PICTURE_HEIGHT: f32 = 160.0;
 pub const LARGE_PICTURE_HEIGHT: f32 = 300.0;
-/// A gallery's tile: the picture's place, and the line under it.
+/// A gallery's tile: the picture's place, the line under it, and the frame and the padding above and below.
 pub const TILE_PICTURE: f32 = 104.0;
-pub const TILE_HEIGHT: f32 = TILE_PICTURE + SMALL_LINE + 6.0;
+pub const TILE_HEIGHT: f32 = TILE_PICTURE + SMALL_LINE + 8.0;
 /// The box of an icon in a row: wide enough that a name drawn as a logo can be read.
 pub const ICON_BOX: (f32, f32) = (40.0, 24.0);
 pub const DIVIDER_HEIGHT: f32 = 1.0;
@@ -1501,7 +1501,7 @@ impl Panel {
                         host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::TileClicked { id: gallery.clone(), tile: tile_id.clone() })));
                         cx.notify();
                     }))
-                    .child(place)
+                    .child(place.child(recorder(self.drawn.clone(), format!("{id}/{}/picture", tile.id))))
                     .child(
                         div()
                             .w_full()

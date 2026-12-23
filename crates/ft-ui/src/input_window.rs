@@ -1190,9 +1190,11 @@ mod tests {
     /// scrolled away the first key only brings it back.
     #[gpui::test]
     fn an_option_far_down_a_choice_comes_into_sight(cx: &mut TestAppContext) {
-        let names: Vec<String> = (0..16).map(|i| format!("{i} {}", "很长的名字".repeat(12))).collect();
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let tree = |chosen: &str| Rc::new(Tree { root: node("root", Kind::Column { children: vec![choice("shape", &names, chosen, true)] }) });
+        let names: Vec<String> = (0..16).map(|i| i.to_string()).collect();
+        let tree = |chosen: &str| {
+            let options = names.iter().map(|id| RowButton { id: id.clone(), label: "很长的名字".repeat(12) }).collect();
+            Rc::new(Tree { root: node("shape", Kind::Choice { label: "形状".into(), options, chosen: chosen.into(), enabled: true }) })
+        };
         let host = PanelHost::open(Tree { root: tree("").root.clone() });
         let (_, view, window) = panel_window(cx, host.clone());
         gpui::VisualTestContext::from_window(window, cx).simulate_resize(gpui::size(px(500.0), px(260.0)));
@@ -1204,7 +1206,7 @@ mod tests {
         cx.simulate_keystrokes(window, "tab");
         for name in &names {
             cx.simulate_keystrokes(window, "right");
-            assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: "shape".into(), option: (*name).into() })]);
+            assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: "shape".into(), option: name.clone() })]);
             *host.tree.borrow_mut() = Some(tree(name));
             redraw(cx, &view, window);
             let (option, panel) = place(cx, &format!("shape/{name}"));
@@ -1237,6 +1239,7 @@ mod tests {
         assert_eq!((focused_control(cx, &view, window).as_deref(), drawn(cx, "g/ring")), (Some("g"), None), "the chosen tile shows it");
         *host.tree.borrow_mut() = Some(Rc::new(tree("")));
         redraw(cx, &view, window);
+        assert_eq!(drawn(cx, "g/1/picture").map(|p| p.size.height), Some(px(crate::plugin_panel::TILE_PICTURE)), "with a line under it");
         assert_eq!(drawn(cx, "g/ring").map(|r| r.size.width), drawn(cx, "g").map(|g| g.size.width - px(4.0)));
     }
 
