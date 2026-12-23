@@ -16,7 +16,8 @@ pub fn write_replace(path: &Path, text: &str) -> io::Result<()> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let mut tmp = path.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_os_string();
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tmp")) {
+    // As Windows takes the name: without the dots and spaces at its end, in any case.
+    if tmp.to_string_lossy().trim_end_matches(['.', ' ']).to_ascii_lowercase().ends_with(".tmp") {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     tmp.push(".tmp");
@@ -102,9 +103,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("a.json")).unwrap(), text("a.json", 49));
         write_replace(&dir.join("a.json"), "x").unwrap();
         // One that another's temporary file would take the place of.
-        for name in ["a.txt.tmp", "a.TMP"] {
-            assert_eq!(write_replace(&dir.join(name), "x").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        for name in ["a.txt.tmp", "a.TMP", ".tmp", ".TMP", "a.tmp. "] {
+            assert_eq!(write_replace(&dir.join(name), "x").unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
         }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "and nothing is made");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
