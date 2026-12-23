@@ -133,6 +133,7 @@ pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut P
         left.capture = left.capture.filter(|_| !shot_settings::choose_capture(store, hk));
     }
     let held = given_up && left.capture.is_some();
+    let before = settings.clone();
     if let Some(hotkey) = left.summon.filter(|_| !held) {
         let next = Settings { hotkey, ..settings.clone() };
         if store.save(Value::Launcher(next.clone())).is_ok() {
@@ -149,6 +150,17 @@ pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut P
     if store.flush(WRITTEN_WITHIN) {
         left.summon = left.summon.filter(|hk| *hk != settings.hotkey);
         left.take_back = left.take_back && !prefs.take_back_summon;
+    }
+    // Each gets the other's, and only the capture's is on disk: both would have one combination there. The capture's goes
+    // back, and both wait.
+    let in_file = |hk: Hotkey| matches!(group(store.dir(), Group::Launcher), Value::Launcher(s) if s.hotkey == hk);
+    if let Some(hk) = left.summon.filter(|hk| given_up && !held && capture == Some(before.hotkey) && !in_file(*hk)) {
+        if shot_settings::choose_capture(store, hk) {
+            let _ = store.save(Value::Launcher(before.clone()));
+            (*settings, left.capture) = (before, capture);
+            write(store.dir(), &left);
+            return;
+        }
     }
     // While the summon chosen with it was refused, the capture's may still be the summon's.
     if left.summon.is_none_or(|hk| hk == settings.hotkey) && left.capture.is_some_and(|hk| shot_settings::choose_capture(store, hk)) {
@@ -404,6 +416,31 @@ mod tests {
         std::fs::write(dir.join(FILE), &long).unwrap();
         assert_eq!(settled(&dir, &[]), Left::Waits { told: false });
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), long);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The summon and the capture each get the other's, and the second of the two cannot be saved.
+    #[test]
+    fn two_combinations_change_places_together_or_not_at_all() {
+        let dir = folder("swapped");
+        let store = Store::open(&dir).unwrap();
+        assert!(shot_settings::choose_capture(&store, K));
+        let own = Settings::default().hotkey;
+        let blocked = dir.join(Group::Launcher.file()).with_extension("json.tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let text = format!("summon\t{}\ncapture\t{}\n", pack(K), pack(own));
+        std::fs::write(dir.join(FILE), &text).unwrap();
+        let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
+        take_hotkeys(&store, &mut settings, &mut prefs);
+        assert_eq!((settings.hotkey, shot_settings::capture_of(&dir, false)), (own, Some(K)));
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
+
+        std::fs::remove_dir(&blocked).unwrap();
+        take_hotkeys(&store, &mut settings, &mut prefs);
+        assert_eq!((settings.hotkey, shot_settings::capture_of(&dir, false)), (K, Some(own)));
+        assert!(!dir.join(FILE).exists());
+        drop(store);
+        assert!(matches!(group(&dir, Group::Launcher), Value::Launcher(s) if s.hotkey == K));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

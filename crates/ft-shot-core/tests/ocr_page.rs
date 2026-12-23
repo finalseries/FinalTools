@@ -204,6 +204,9 @@ fn chinese_marks_leave_numbers_and_addresses_alone() {
     for whole in [
         "https://a.cn?问=甲!乙",
         "https://a.cn/📄/甲?乙=1",
+        "https://shop.my例子.中国?问=甲!乙",
+        "https://shop.my例子.中国#甲!乙",
+        &format!("https://例.{0}.{0}.com/甲?乙=1", "a".repeat(50)),
         "https://a.cn/阿尔伯特·爱因斯坦?乙=1",
         "https://user:p$w@例子.中国?问=甲!乙",
         "https://例子.中国?问=甲!乙",
@@ -256,6 +259,10 @@ fn links_are_whole_in_any_script() {
         ["https://a.cn/中文?x=1", "https://例子.中国/路径", "https://例子.中国?问=甲!乙", "https://a.cn/📄/甲", "https://u:p$w@b.cn/"]
     );
     assert_eq!(found(Find::Link, "https://a.cn看看"), ["https://a.cn"]);
+    // A quotation mark or a bracket of any kind is around it.
+    for (open, close) in ["«»", "‹›", "„“", "‘’", "《》", "【】", "＂＂", "｢｣", "［］"].map(|p| (p.chars().next().unwrap(), p.chars().last().unwrap())) {
+        assert_eq!(found(Find::Link, &format!("{open}https://a.cn/page{close}")), ["https://a.cn/page"]);
+    }
     // Half of a pair ends one, and is one unit.
     let mut text = wide("https://a.cn/甲");
     text.push(0xD83D);
@@ -301,6 +308,8 @@ fn a_part_of_a_mail_address_is_none() {
         found(Find::Mail, "o'neil@example.org 'me@d.io' **a&b@c.cn** MAIL=me@d.io 写给me@d.io看"),
         ["o'neil@example.org", "me@d.io", "a&b@c.cn", "me@d.io", "me@d.io"]
     );
+    assert_eq!(found(Find::Mail, "me@d.org×2 2×me@d.org"), ["me@d.org", "me@d.org"]);
+    assert_eq!(found(Find::Mail, "a@d.org&b@d.org a&b@d.org"), ["a@d.org", "b@d.org", "a&b@d.org"]);
     assert!(found(Find::Mail, "joséa@example.org me@a.exämple.org me@a.examplé").is_empty());
 }
 

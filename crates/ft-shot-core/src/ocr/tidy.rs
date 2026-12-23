@@ -153,7 +153,8 @@ fn address(text: &[char], at: usize) -> Option<usize> {
 
 /// How far the server reaches: a user, its name and a port, which ends it.
 /// Chinese right behind a name that is whole without it, such as `a.cn`, is
-/// the text going on, unless a path comes after it.
+/// the text going on, unless a path comes after it, or a query or a fragment
+/// after more labels: `shop.my例子.中国?x=1`.
 // https://www.rfc-editor.org/rfc/rfc3986#section-3.2
 fn server_len(text: &[char]) -> usize {
     let part = |c: char| c.is_alphanumeric() || ".-_~:@%".contains(c);
@@ -171,7 +172,7 @@ fn server_len(text: &[char]) -> usize {
         return if text.get(end) == Some(&']') { reach(end + 1, &|c| c == ':' || c.is_ascii_digit()) } else { ascii };
     }
     // Far above what a name in another script may have.
-    let all = ascii + text[ascii..].iter().take(100).take_while(|c| part(**c)).count();
+    let all = ascii + text[ascii..].iter().take(300).take_while(|c| part(**c)).count();
     let port = (user..all).filter(|i| text[*i] == ':').find_map(|colon| {
         let end = reach(colon + 1, &|c| c.is_ascii_digit());
         (end > colon + 1 && text.get(end).is_none_or(|c| !plain(*c))).then_some(end)
@@ -185,7 +186,12 @@ fn server_len(text: &[char]) -> usize {
     let last = name.rsplit(|c| *c == '.').next().unwrap_or_default();
     let whole = last.len() < name.len() && (last.len() > 1 || last.iter().any(char::is_ascii_digit));
     let whole = whole || name == ['l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'];
-    if whole && text.get(all) != Some(&'/') {
+    let goes_on = match text.get(all) {
+        Some('/') => true,
+        Some('?' | '#') => text[ascii..all].contains(&'.'),
+        _ => false,
+    };
+    if whole && !goes_on {
         ascii
     } else {
         all
@@ -196,11 +202,18 @@ fn server_len(text: &[char]) -> usize {
 /// of a Chinese sentence or a bracket that belongs to the text around it.
 /// Anything else that is not ASCII, such as a picture character, may be in it.
 fn path_len(text: &[char]) -> usize {
-    const MARKS: &str = "，。、；：？！…—～“”‘’（）【】《》〈〉「」『』〔〕\u{200B}\u{FEFF}";
+    // Quotation marks and brackets of any script, and the wide forms of the
+    // ASCII marks.
+    // https://www.unicode.org/charts/PDF/U2000.pdf, U3000.pdf and UFF00.pdf
+    let mark = |c: char| {
+        matches!(c, '«' | '»' | '‹' | '›' | '\u{2018}'..='\u{201F}' | '—' | '…' | '\u{200B}' | '\u{FEFF}')
+            || matches!(c, '、'..='〃' | '〈'..='】' | '〔'..='〟')
+            || matches!(c, '！'..='／' | '：'..='＠' | '［'..='｀' | '｛'..='･')
+    };
     let mut open = [0usize; 2];
     let ends = |c: char| {
         if !c.is_ascii() {
-            return c.is_whitespace() || c.is_control() || MARKS.contains(c);
+            return c.is_whitespace() || c.is_control() || mark(c);
         }
         let kind = usize::from(matches!(c, '[' | ']'));
         match c {
@@ -267,8 +280,9 @@ const LETTER: u8 = 0xFF;
 fn units(text: &[u16]) -> Vec<u8> {
     let unit = |&u: &u16| match u {
         0..=0x7F => u as u8,
+        // Latin, Greek and Cyrillic, but not the × and ÷ among them.
         // https://www.unicode.org/charts/PDF/U0080.pdf and those up to U0500
-        0xC0..=0x52F => LETTER,
+        0xC0..=0x52F if char::from_u32(u.into()).is_some_and(char::is_alphabetic) => LETTER,
         _ => 0,
     };
     text.iter().map(unit).collect()
@@ -282,7 +296,9 @@ fn mails(text: &[u8]) -> Vec<Range<usize>> {
         // stand before one: MAIL=me@example.org.
         let name = |b: &&u8| b.is_ascii_alphanumeric() || b"._%+-'!#$&*^~".contains(b);
         let host = |b: &&u8| b.is_ascii_alphanumeric() || b".-".contains(b);
-        let mut start = at - text[..at].iter().rev().take_while(name).count();
+        // The address before this one may end right here: a@b.cn&c@d.cn.
+        let from = found.last().map_or(0, |f| f.end).min(at);
+        let mut start = at - text[from..at].iter().rev().take_while(name).count();
         let mut end = at + 1 + text[at + 1..].iter().take_while(host).count();
         let cut = text.get(end) == Some(&LETTER);
         // A quotation mark or the like is around the name.
@@ -297,7 +313,7 @@ fn mails(text: &[u8]) -> Vec<Range<usize>> {
         let domain = &text[at + 1..end];
         let last = domain.rsplit(|b| *b == b'.').next().unwrap_or_default();
         let whole = domain.contains(&b'.') && last.len() > 1 && last.iter().all(u8::is_ascii_alphabetic);
-        if start < at && whole && !cut && found.last().is_none_or(|f| f.end <= start) {
+        if start < at && whole && !cut {
             found.push(start..end);
         }
     }
