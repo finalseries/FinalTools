@@ -243,6 +243,10 @@ impl Picture {
         self.repaint(h);
     }
 
+    pub fn marked(&self) -> bool {
+        self.marked.get()
+    }
+
     /// Whether the words are marked in the picture.
     pub fn mark(&self, h: HWND, on: bool) {
         self.marked.set(on);

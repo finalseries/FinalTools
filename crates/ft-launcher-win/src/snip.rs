@@ -42,9 +42,10 @@ pub const KEY: Hotkey = Hotkey { ctrl: false, alt: true, shift: true, win: false
 /// What to say of [`KEY`] while it cannot be had for that reason: another combination is not the only way out.
 pub const KEY_HELD: &str = "现在由系统截图占用，把 Windows 默认截图程序改为 FinalTools 就能用";
 
-/// Whether `hk`, which another program holds, comes free by making FinalTools the system's screenshot program.
+/// Whether `hk`, which another program holds, comes free by making FinalTools the system's screenshot program, which
+/// Windows offers only for one the installer registered.
 pub fn frees(hk: Hotkey, standing: Standing) -> bool {
-    hk == KEY && !standing.chosen
+    hk == KEY && standing.registered && !standing.chosen
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -214,6 +215,7 @@ mod tests {
         let chosen = |chosen| Standing { registered: true, chosen };
         assert!(frees(KEY, chosen(false)) && !frees(KEY, chosen(true)));
         assert!(!frees(Hotkey { shift: false, ..KEY }, chosen(false)));
+        assert!(!frees(KEY, Standing::default()), "Windows' list does not have it");
     }
 
     #[test]

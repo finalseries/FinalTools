@@ -24,6 +24,8 @@ const STUCK: usize = 4;
 /// What one recognition uses. A later change of the settings has no effect on it.
 #[derive(Clone)]
 pub struct Ready {
+    /// What was asked for: None is the language of the system.
+    wanted: Option<String>,
     language: String,
     installed: Languages,
     max: u32,
@@ -33,6 +35,8 @@ pub struct Ready {
 pub struct Read {
     /// Never empty.
     pub page: Page,
+    /// What was asked for when it started, and what it was read in.
+    pub wanted: Option<String>,
     pub language: String,
     pub installed: Languages,
 }
@@ -112,6 +116,7 @@ impl Recognizer {
             return None;
         };
         Some(Ready {
+            wanted: stored.map(str::to_owned),
             language: (*tag).to_owned(),
             max: installed.max,
             installed: installed.languages,
@@ -170,6 +175,7 @@ impl Recognizer {
                 let result = engine.recognize(&ready.language, picture, &asked);
                 let result = result.map(|page| Read {
                     page,
+                    wanted: ready.wanted,
                     language: ready.language,
                     installed: ready.installed,
                 });

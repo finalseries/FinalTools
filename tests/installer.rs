@@ -226,15 +226,18 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     std::fs::write(&choices, "plugin\timagegen\r\n").unwrap();
     install(&setup_next, &app, &tmp.join("setup-again.log"));
     assert_eq!(chosen().as_deref(), Some(&["plugin\timagegen".to_string()][..]), "a silent update touches no choice");
+    // Hotkeys of an install after which FinalTools was not started yet stay as the plug-ins are replaced.
+    std::fs::write(&choices, "plugin\timagegen\r\nstarts\t2\r\nsummon\t196640\r\ncapture\t393281\r\ntake_back\r\n").unwrap();
+    let hotkeys = ["summon\t196640", "capture\t393281", "take_back"];
     let told = tmp.join("told 安装.txt");
     let told_arg = format!("/TOLD={}", told.display());
     install_with(&setup_next, &app, &tmp.join("setup-told.log"), &["/PLUGINS=tinyimg,imagegen", &told_arg]);
-    assert_eq!(chosen().as_deref(), Some(&["plugin\ttinyimg".to_string(), "plugin\timagegen".to_string()][..]));
+    assert_eq!(chosen().unwrap(), [&["plugin\ttinyimg", "plugin\timagegen"][..], &hotkeys].concat());
     let said = std::fs::read_to_string(&told).expect("the installation said how far it is");
     assert!(said.lines().any(|l| l == "percent\t100"), "{said}");
     assert_eq!(said.lines().last(), Some(format!("app\t{}", app.display()).as_str()), "{said}");
     install_with(&setup_next, &app, &tmp.join("setup-none.log"), &["/PLUGINS="]);
-    assert_eq!(chosen(), None, "none chosen");
+    assert_eq!(chosen().unwrap(), hotkeys, "no plug-in chosen");
 
     // Uninstall 1: a Run value that starts another copy is kept; without /DELETEDATA the data stays untouched.
     lay_out_data(&data);

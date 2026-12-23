@@ -5,7 +5,7 @@ use super::{
     window::{terminated, Event, State},
     Notice,
 };
-use ft_shot_core::ocr::{Copy, Find, Layout, TextSize, Tidy};
+use ft_shot_core::ocr::{Copy, Find, Layout, Page, TextSize, Tidy};
 use std::ops::Range;
 use windows::{
     core::PCWSTR,
@@ -241,8 +241,8 @@ impl State {
                 };
                 vec![
                     marked("识别后自动复制", Act::AutoCopy, prefs.copy),
-                    marked("显示原图", Act::Picture, prefs.picture),
-                    marked("在原图上标出文字", Act::Marks, prefs.marks),
+                    marked("显示原图", Act::Picture, self.pictured.get()),
+                    marked("在原图上标出文字", Act::Marks, self.marks()),
                     Entry::Sub("文字大小".into(), TextSize::ALL.map(size).into()),
                     Entry::Line,
                     Entry::Item {
@@ -316,23 +316,30 @@ impl State {
                     self.tell();
                 }
             }
-            Act::Layout(layout) => self.lay_out(layout),
+            Act::Layout(layout) => {
+                if self.show_text(&self.page.borrow(), layout) {
+                    self.layout_used.set(layout);
+                }
+            }
             Act::Tidy(tidy) => self.change(|text| tidy.apply(text)),
             Act::Script(traditional) => self.change(|text| script(text, traditional)),
             Act::Undo => self.step(true),
             Act::Take(range) => self.take(range),
             Act::TakeAll(kind) => self.take_all(kind),
             Act::AutoCopy => self.prefer(|p| p.copy = !p.copy),
+            // By what this window shows: another one may have changed the
+            // settings since.
             Act::Picture => {
-                self.prefer(|p| p.picture = !p.picture);
-                self.show_picture(self.prefs.borrow().picture);
+                let on = !self.pictured.get();
+                self.prefer(|p| p.picture = on);
+                self.show_picture(on);
             }
             Act::Marks => {
-                self.prefer(|p| p.marks = !p.marks);
-                let marks = self.prefs.borrow().marks;
-                self.picture.mark(self.pane.get(), marks);
+                let on = !self.marks();
+                self.prefer(|p| p.marks = on);
+                self.picture.mark(self.pane.get(), on);
                 // Nothing would be seen of them otherwise.
-                if marks && !self.prefs.borrow().picture {
+                if on && !self.pictured.get() {
                     self.act(Act::Picture);
                 }
             }
@@ -346,6 +353,11 @@ impl State {
                 self.prefer(|p| p.language = wanted);
             }
         }
+    }
+
+    /// Whether marks can be seen in this window.
+    fn marks(&self) -> bool {
+        self.pictured.get() && self.picture.marked()
     }
 
     /// The event loop sees the difference and passes it on.
@@ -363,30 +375,31 @@ impl State {
         known
     }
 
-    /// The same words in another layout. Edits go, but one undo brings them
-    /// back. Without any, there is nothing to lose with the new text either.
-    pub(super) fn lay_out(&self, layout: Layout) {
+    /// The words of a page instead of the text. Edits go, but one undo brings
+    /// them back. Without any, there is nothing to lose with the new text
+    /// either. False, after a notice, if the text is still the old one.
+    pub(super) fn show_text(&self, page: &Page, layout: Layout) -> bool {
         if !self.settled() {
-            return;
+            return false;
         }
-        let text = self.page.borrow().text(layout).and_then(|t| terminated(&t));
-        let Ok(text) = text else {
-            return self.event(Event::Notice(Notice::OutOfMemory));
+        let Ok(text) = page.text(layout).and_then(|t| terminated(&t)) else {
+            self.event(Event::Notice(Notice::OutOfMemory));
+            return false;
         };
         let fresh = !self.document.borrow().dirty();
         let len = self.document.borrow().text().len();
-        self.layout_used.set(layout);
         self.replace(0..len, &text);
+        let shown = !self.touched.get() && self.document.borrow().text() == &text[..text.len() - 1];
         self.send(EM_SETSEL, 0, 0);
         self.send(EM_SCROLLCARET, 0, 0);
-        // A refusal has marked the text as touched, and it stays that way.
-        if fresh && !self.touched.get() {
+        if fresh && shown {
             let kept = self.document.borrow_mut().keep();
             if kept.is_err() {
                 self.event(Event::Notice(Notice::OutOfMemory));
             }
         }
         self.judge();
+        shown
     }
 
     /// The selection, or everything if there is none.

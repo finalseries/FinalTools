@@ -10,7 +10,8 @@
 ; (crates\ft-launcher-win\src\app\setup.rs); its own page 快速设置 has the same things later.
 ; Where that window cannot be shown, while a screen reader runs, or with /CLASSIC=1, the wizard below has the same steps,
 ; always dark.
-; A silent install writes the default plug-ins, a silent update nothing; /PLUGINS=<id>[,<id>] or /PLUGINS= says otherwise.
+; A silent install writes the default plug-ins, a silent update nothing; /PLUGINS=<id>[,<id>] or /PLUGINS= says otherwise,
+; and in an install a person sees which are checked at first.
 ; Per-user, no elevation: the program goes to %LOCALAPPDATA%\Programs\FinalTools ({userpf}, which Inno Setup maps to
 ; {localappdata}\Programs), the uninstall entry under the current user, a Start-menu shortcut, no desktop icon.
 ; User data stays where the program keeps it today, %LOCALAPPDATA%\FinalTools\launcher, whatever copy wrote it.
@@ -160,6 +161,8 @@ zh_cn.KeyTaken=● 已被其他程序占用，请换一个
 zh_cn.KeyTakenSnip=● 现在由系统截图占用，把下面的默认截图程序改为 FinalTools 就能用
 zh_cn.KeyTakenSummon=● 已被其他程序占用，请换一个，或勾选下面的抢回
 zh_cn.KeyTakenBack=✓ 已被其他程序占用，将由 FinalTools 抢回使用
+zh_cn.KeySame=● 与另一个快捷键相同，请换一个
+zh_cn.KeyOwn=● FinalTools 的其他功能也在用，请换一个
 zh_cn.KeyNone=○ 未设置
 zh_cn.TakeBack=抢回：让 FinalTools 先收到这个快捷键
 zh_cn.Snip=Windows 默认截图程序
@@ -168,6 +171,7 @@ zh_cn.SnipNo=○ 未设置：现在由其他程序截图
 zh_cn.SnipHow=Windows 只允许由你本人更改：在打开的页面里找到 MS-SCREENCLIP，改为 FinalTools。改好后这里会自动显示。
 zh_cn.SnipButton=打开 Windows 设置
 zh_cn.SnipFailed=无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。
+zh_cn.NotSaved=选择没有保存，可能是数据文件夹无法写入。可以重试，或取消保存，以后在设置里再改。
 zh_cn.FinishedKey=按 %1 打开 FinalTools。
 zh_cn.FinishedPlugins=选择的插件会在启动后自动下载并装好。
 zh_cn.FinishedLater=快捷键、默认截图程序和插件，以后都可以在「设置 › 快速设置」里查看和更改。
@@ -355,6 +359,9 @@ type
     Combo: TNewComboBox;
     Status: TNewStaticText;
     Values: array of Integer;
+    { The combination the person chose; 0 while they leave the row to what is in force, the first of the list. The two
+      can be the same for a time, as what is in force changes. }
+    Wanted: Integer;
   end;
 
 var
@@ -368,9 +375,16 @@ var
   { The capture's combination in force: while another program takes Windows' screenshots, and while FinalTools does. }
   CaptureOwn, CaptureDefault: Integer;
   CaptureOwnName, CaptureDefaultName: String;
+  { What else of FinalTools has a combination: closed, it holds none of them, so they look free. }
+  OtherKeys: array of Integer;
+  { Chosen for the capture at an earlier install and not taken over yet. }
+  CaptureNext: Integer;
+  CaptureNextName: String;
   TakeBackOn, Chosen: Boolean;
+  { What was chosen could not be written, and the person went on. }
+  NotSaved: Boolean;
   TakeBackBox: TNewCheckBox;
-  SnipStatus, SnipHow: TNewStaticText;
+  SnipStatus: TNewStaticText;
   LookTimer: NativeUInt;
   ToldPercent: Integer;
 
@@ -414,19 +428,27 @@ begin
   Result := FileExists(DataFolder + '\plugins\' + PluginId(I) + '\plugin.json');
 end;
 
+{ Whether /PLUGINS= was given at all, and whether it names this one. }
+function PluginsGiven: Boolean;
+begin
+  Result := ExpandConstant('{param:PLUGINS|-}') <> '-';
+end;
+
+function PluginGiven(I: Integer): Boolean;
+begin
+  Result := Pos(',' + PluginId(I) + ',', ',' + Lowercase(ExpandConstant('{param:PLUGINS|-}')) + ',') > 0;
+end;
+
 { The plug-ins to install, in the order shown: those checked; of a silent run, those /PLUGINS names, else the default of
   a first install. }
 function PluginWanted(I: Integer): Boolean;
-var
-  Given: String;
 begin
-  Given := ExpandConstant('{param:PLUGINS|-}');
-  if Given <> '-' then
-    Result := Pos(',' + PluginId(I) + ',', ',' + Lowercase(Given) + ',') > 0
-  else if WizardSilent then
-    Result := (I = 0) and not Updating
+  if not WizardSilent then
+    Result := PluginBoxes[I].Checked
+  else if PluginsGiven then
+    Result := PluginGiven(I)
   else
-    Result := PluginBoxes[I].Checked;
+    Result := (I = 0) and not Updating;
   Result := Result and not PluginHere(I);
 end;
 
@@ -454,7 +476,7 @@ end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 begin
-  if AskedBefore or not WizardSilent or (ExpandConstant('{param:PLUGINS|-}') <> '-') then
+  if AskedBefore or not WizardSilent or PluginsGiven then
     SetPreviousData(PreviousDataKey, 'PluginsAsked', '1');
 end;
 
@@ -530,6 +552,8 @@ begin
       Box.Checked := True;
       Box.Enabled := False;
     end
+    else if PluginsGiven then
+      Box.Checked := PluginGiven(I)
     else
       Box.Checked := PluginWaits(I) or ((I = 0) and not AskedBefore);
     PluginBoxes[I] := Box;
@@ -541,11 +565,23 @@ begin
   Tint(Text, 2);
 end;
 
+function IsOther(Value: Integer): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to GetArrayLength(OtherKeys) - 1 do
+    Result := Result or (OtherKeys[I] = Value);
+end;
+
+{ The first is what is in force; of the others none twice, and none that something else of FinalTools has. }
 procedure AddKey(var Row: TKeyRow; Value: Integer; const Name: String);
 var
   I, N: Integer;
 begin
   N := GetArrayLength(Row.Values);
+  if (N > 0) and ((Value = 0) or IsOther(Value)) then
+    Exit;
   for I := 0 to N - 1 do
     if Row.Values[I] = Value then
       Exit;
@@ -557,6 +593,23 @@ end;
 function KeyOf(const Row: TKeyRow): Integer;
 begin
   if Row.Combo.ItemIndex < 0 then Result := 0 else Result := Row.Values[Row.Combo.ItemIndex];
+end;
+
+{ Chooses what the person wanted, or what is in force. }
+procedure ShowWanted(var Row: TKeyRow);
+var
+  I: Integer;
+begin
+  Row.Combo.ItemIndex := 0;
+  for I := 1 to GetArrayLength(Row.Values) - 1 do
+    if (Row.Wanted <> 0) and (Row.Values[I] = Row.Wanted) then
+      Row.Combo.ItemIndex := I;
+end;
+
+{ The summon and the capture have one combination: only one of them would get it. }
+function Clash: Boolean;
+begin
+  Result := (KeyOf(Summon) <> 0) and (KeyOf(Summon) = KeyOf(Capture));
 end;
 
 { Whether no program holds the combination now: it is taken for a moment and given back. FinalTools itself was closed
@@ -601,6 +654,10 @@ procedure SayKey(const Row: TKeyRow; const Taken: String; TakenBack: Boolean);
 begin
   if KeyOf(Row) = 0 then
     Say(Row.Status, 'KeyNone', 2)
+  else if Clash then
+    Say(Row.Status, 'KeySame', 1)
+  else if IsOther(KeyOf(Row)) then
+    Say(Row.Status, 'KeyOwn', 1)
   else if KeyIsFree(KeyOf(Row)) then
     Say(Row.Status, 'KeyFree', 0)
   else if TakenBack then
@@ -609,24 +666,23 @@ begin
     Say(Row.Status, Taken, 1);
 end;
 
-{ The capture's own combination follows Windows' choice while the person set none: the first of the list. }
+{ The capture's combinations. Its own, the first, follows Windows' choice while the person set none, so the list is made
+  anew as that changes; what they chose here stays chosen by its value. }
 procedure FollowSnip(Ours: Boolean);
-var
-  At: Integer;
 begin
   Chosen := Ours;
-  At := Capture.Combo.ItemIndex;
+  SetArrayLength(Capture.Values, 0);
+  Capture.Combo.Items.Clear;
   if Ours then
-  begin
-    Capture.Values[0] := CaptureDefault;
-    Capture.Combo.Items[0] := CaptureDefaultName;
-  end
+    AddKey(Capture, CaptureDefault, CaptureDefaultName)
   else
-  begin
-    Capture.Values[0] := CaptureOwn;
-    Capture.Combo.Items[0] := CaptureOwnName;
-  end;
-  Capture.Combo.ItemIndex := At;
+    AddKey(Capture, CaptureOwn, CaptureOwnName);
+  AddKey(Capture, WITH_ALT or WITH_SHIFT or Ord('S'), 'Alt+Shift+S');
+  AddKey(Capture, WITH_ALT or WITH_SHIFT or Ord('A'), 'Alt+Shift+A');
+  AddKey(Capture, WITH_CTRL or WITH_ALT or Ord('S'), 'Ctrl+Alt+S');
+  AddKey(Capture, WITH_CTRL or WITH_SHIFT or Ord('1'), 'Ctrl+Shift+1');
+  AddKey(Capture, CaptureNext, CaptureNextName);
+  ShowWanted(Capture);
 end;
 
 procedure Look;
@@ -647,6 +703,19 @@ end;
 
 procedure LookAgain(Sender: TObject);
 begin
+  Look;
+end;
+
+procedure KeyChosen(Sender: TObject);
+begin
+  if Sender = Summon.Combo then
+  begin
+    if Summon.Combo.ItemIndex > 0 then Summon.Wanted := KeyOf(Summon) else Summon.Wanted := 0;
+  end
+  else if Capture.Combo.ItemIndex > 0 then
+    Capture.Wanted := KeyOf(Capture)
+  else
+    Capture.Wanted := 0;
   Look;
 end;
 
@@ -694,7 +763,7 @@ begin
   Row.Combo.Parent := KeysPage.Surface;
   Row.Combo.Style := csDropDownList;
   Row.Combo.SetBounds(KeysPage.SurfaceWidth - ScaleX(170), Y, ScaleX(170), Row.Combo.Height);
-  Row.Combo.OnChange := @LookAgain;
+  Row.Combo.OnChange := @KeyChosen;
   Row.Status := NewText(KeysPage.Surface, '', 0, Below(Under, 4), KeysPage.SurfaceWidth);
   Row.Status.Height := ScaleY(18);
 end;
@@ -727,7 +796,6 @@ begin
   NewKeyRow(Capture, 'Capture', 'CaptureText', Y);
   Y := NewLine(Below(Capture.Status, 10));
   Under := NewRow('Snip', 'SnipHow', Y);
-  SnipHow := Under;
   SnipStatus := NewText(KeysPage.Surface, '', 0, Below(Under, 4), KeysPage.SurfaceWidth);
   SnipStatus.Height := ScaleY(18);
   Button := TNewButton.Create(WizardForm);
@@ -742,8 +810,8 @@ procedure ReadKeys;
 var
   OutFile, Line, Name: String;
   Lines: TArrayOfString;
-  Code, I, P, Value, SummonValue: Integer;
-  SummonName: String;
+  Code, I, N, P, Value, SummonValue: Integer;
+  SummonName, SummonNextName: String;
 begin
   SummonValue := WITH_ALT or VK_SPACE;
   SummonName := 'Alt+Space';
@@ -765,6 +833,8 @@ begin
       Line := Lines[I];
       if Line = 'take_back' then
         TakeBackOn := True;
+      if Line = 'next_take_back' then
+        TakeBackBox.Checked := True;
       P := Pos(#9, Line);
       if P = 0 then
         Continue;
@@ -777,6 +847,14 @@ begin
         'summon': begin SummonValue := Value; SummonName := Line; end;
         'capture': begin CaptureOwn := Value; CaptureOwnName := Line; end;
         'capture_default': begin CaptureDefault := Value; CaptureDefaultName := Line; end;
+        'next_summon': begin Summon.Wanted := Value; SummonNextName := Line; end;
+        'next_capture': begin Capture.Wanted := Value; CaptureNext := Value; CaptureNextName := Line; end;
+        'other':
+          begin
+            N := GetArrayLength(OtherKeys);
+            SetArrayLength(OtherKeys, N + 1);
+            OtherKeys[N] := Value;
+          end;
       end;
     end;
   end
@@ -787,41 +865,56 @@ begin
   AddKey(Summon, WITH_CTRL or WITH_ALT or VK_SPACE, 'Ctrl+Alt+Space');
   AddKey(Summon, WITH_ALT or WITH_SHIFT or VK_SPACE, 'Alt+Shift+Space');
   AddKey(Summon, WITH_CTRL or WITH_SHIFT or VK_SPACE, 'Ctrl+Shift+Space');
-  Summon.Combo.ItemIndex := 0;
-  AddKey(Capture, CaptureOwn, CaptureOwnName);
-  if not SnipIsOurs then
-    AddKey(Capture, WITH_ALT or WITH_SHIFT or Ord('S'), 'Alt+Shift+S');
-  AddKey(Capture, WITH_ALT or WITH_SHIFT or Ord('A'), 'Alt+Shift+A');
-  AddKey(Capture, WITH_CTRL or WITH_ALT or Ord('S'), 'Ctrl+Alt+S');
-  AddKey(Capture, WITH_CTRL or WITH_SHIFT or Ord('1'), 'Ctrl+Shift+1');
-  Capture.Combo.ItemIndex := 0;
+  AddKey(Summon, Summon.Wanted, SummonNextName);
+  ShowWanted(Summon);
+  FollowSnip(SnipIsOurs);
+end;
+
+{ The hotkeys of an earlier install that FinalTools has not taken over yet, as they are in the file: a silent run asks
+  about none, so it leaves them. }
+procedure KeepHotkeys(var Lines: TArrayOfString);
+var
+  Was: TArrayOfString;
+  I: Integer;
+begin
+  if not LoadStringsFromFile(ChoicesFile, Was) then
+    Exit;
+  for I := 0 to GetArrayLength(Was) - 1 do
+    if (Pos('summon' + #9, Was[I]) = 1) or (Pos('capture' + #9, Was[I]) = 1) or (Was[I] = 'take_back') then
+      AddLine(Lines, Was[I]);
 end;
 
 { One choice a line, a tab between its parts; FinalTools takes the file over and removes it. Of the combinations only
   what was changed: the first of each list is what holds already. Written after the files, and whole again as the page
-  is left. A silent update leaves what an earlier install wrote. }
-procedure WriteChoices;
+  is left. Of two that are the same neither: what is in force stays. A silent update leaves what an earlier install
+  wrote. False when it could not be written. }
+function WriteChoices: Boolean;
 var
   I: Integer;
   Lines: TArrayOfString;
 begin
-  if WizardSilent and Updating and (ExpandConstant('{param:PLUGINS|-}') = '-') then
+  Result := True;
+  if WizardSilent and Updating and not PluginsGiven then
     Exit;
   for I := 0 to PLUGINS - 1 do
     if PluginWanted(I) then
       AddLine(Lines, 'plugin' + #9 + PluginId(I));
-  if not WizardSilent then
+  if WizardSilent then
+    KeepHotkeys(Lines)
+  else
   begin
-    if Summon.Combo.ItemIndex > 0 then
+    if (Summon.Combo.ItemIndex > 0) and not Clash then
       AddLine(Lines, 'summon' + #9 + IntToStr(KeyOf(Summon)));
     if TakeBackBox.Checked then
       AddLine(Lines, 'take_back');
-    if Capture.Combo.ItemIndex > 0 then
+    if (Capture.Combo.ItemIndex > 0) and not Clash then
       AddLine(Lines, 'capture' + #9 + IntToStr(KeyOf(Capture)));
   end;
   if GetArrayLength(Lines) = 0 then
-    DeleteFile(ChoicesFile)
-  else if not ForceDirectories(DataFolder) or not SaveStringsToFile(ChoicesFile, Lines, False) then
+    Result := not FileExists(ChoicesFile) or DeleteFile(ChoicesFile)
+  else
+    Result := ForceDirectories(DataFolder) and SaveStringsToFile(ChoicesFile, Lines, False);
+  if not Result then
     Log('the choices could not be written; FinalTools starts with its defaults');
 end;
 
@@ -922,6 +1015,10 @@ begin
   AddLine(Lines, 'version' + #9 + '{#AppVersion}');
   if GetPreviousData('PluginsAsked', '') = '1' then
     AddLine(Lines, 'asked');
+  if PluginsGiven then
+    AddLine(Lines, 'plugins' + #9 + ExpandConstant('{param:PLUGINS|}'));
+  if NoStart then
+    AddLine(Lines, 'nostart');
 #ifdef TEST
   AddLine(Lines, 'test');
 #endif
@@ -959,10 +1056,12 @@ end;
 { What is under the text moves down with it. }
 procedure SayFinished;
 var
-  Text: String;
+  Text, Key: String;
   I, Was: Integer;
 begin
-  Text := FmtMessage(CustomMessage('FinishedKey'), [Summon.Combo.Text]);
+  { The one FinalTools will have. }
+  if Clash or NotSaved then Key := Summon.Combo.Items[0] else Key := Summon.Combo.Text;
+  Text := FmtMessage(CustomMessage('FinishedKey'), [Key]);
   for I := 0 to PLUGINS - 1 do
     if PluginWanted(I) then
     begin
@@ -999,8 +1098,14 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
-  if not WizardSilent and (CurPageID = KeysPage.ID) then
-    WriteChoices;
+  if WizardSilent or (CurPageID <> KeysPage.ID) then
+    Exit;
+  NotSaved := not WriteChoices;
+  while NotSaved do
+    if MsgBox(CustomMessage('NotSaved'), mbError, MB_RETRYCANCEL) = IDRETRY then
+      NotSaved := not WriteChoices
+    else
+      Break;
 end;
 
 procedure DeinitializeSetup;

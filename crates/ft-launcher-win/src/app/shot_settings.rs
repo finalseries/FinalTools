@@ -474,15 +474,23 @@ pub(super) fn capture_of(dir: &Path, chosen: bool) -> Option<Hotkey> {
     Keys::of(&file.values, chosen).hotkeys[0]
 }
 
-/// The capture's combination as chosen in the installer, written before [`FileSettings::load`].
-pub(super) fn choose_capture(store: &crate::storage::Store, hk: Hotkey) {
+/// The combinations of the other actions, as the settings in `dir` have them.
+pub(super) fn others_of(dir: &Path) -> Vec<Hotkey> {
+    stored(&FileSettings::from_file(read(dir), String::new()).values).into_iter().skip(1).flatten().collect()
+}
+
+/// The capture's combination as chosen in the installer, written before [`FileSettings::load`]. False, logged, when it
+/// could not be.
+pub(super) fn choose_capture(store: &crate::storage::Store, hk: Hotkey) -> bool {
     let ctx = context("");
     let mut next = Settings::defaults(&ctx);
     set_key(&mut next, 0, Some(hk));
     let saved = read(store.dir()).ok().and_then(|source| Document::read(source.as_deref()).ok()?.set(ACTIONS[0].0, &next, &ctx).ok());
-    if !saved.is_some_and(|text| store.save_shot(&text).is_ok()) {
+    let saved = saved.is_some_and(|text| store.save_shot(&text).is_ok());
+    if !saved {
         log("screenshot: the hotkey chosen in the installer could not be saved");
     }
+    saved
 }
 
 /// What a result window changed. The helper hears what is stored then, which is something else if it could not be.

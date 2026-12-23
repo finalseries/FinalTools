@@ -82,14 +82,23 @@ fn half(c: char) -> char {
     }
 }
 
-/// Only beside Chinese text, so that numbers, addresses and code stay whole.
+/// Only beside Chinese text, so that numbers and code stay whole, and never
+/// within an address, whatever its path is written in.
 fn chinese_marks(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
+    let mut address = 0;
     let at = |i: Option<usize>| i.and_then(|i| chars.get(i)).copied();
     let mut out = String::with_capacity(text.len());
     // Whether each open bracket became a Chinese one, so that its partner does too.
     let mut open = Vec::new();
     for (i, &c) in chars.iter().enumerate() {
+        if i >= address && scheme(&chars[i..], i.checked_sub(1).map(|i| chars[i])).is_some() {
+            address = i + address_len(&chars[i..]);
+        }
+        if i < address {
+            out.push(c);
+            continue;
+        }
         let before = at(i.checked_sub(1)).is_some_and(wide);
         let after = at(Some(i + 1)).is_some_and(wide);
         let ends = at(Some(i + 1)).is_none_or(char::is_whitespace);
@@ -114,6 +123,44 @@ fn chinese_marks(text: &str) -> String {
         });
     }
     out
+}
+
+/// What an address begins with, if one begins here.
+fn scheme<T: Copy + Into<u32>>(text: &[T], before: Option<T>) -> Option<&'static str> {
+    let ascii = |c: T| u8::try_from(c.into()).ok().filter(u8::is_ascii);
+    if before.and_then(ascii).is_some_and(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let starts = |s: &&str| {
+        let mut own = text.iter().map(|c| ascii(*c));
+        s.bytes().all(|b| own.next().flatten().is_some_and(|c| c.eq_ignore_ascii_case(&b)))
+    };
+    ["https://", "http://", "www."].into_iter().find(starts)
+}
+
+/// How far an address reaches that may have Chinese in it: up to a space, a
+/// Chinese mark or a bracket that belongs to the text around it. The end of
+/// the sentence is not a part of it.
+fn address_len(text: &[char]) -> usize {
+    let mut open = [0usize; 2];
+    let mut len = 0;
+    for &c in text {
+        let known = c.is_ascii_graphic() && !"\"<>`{}|\\^".contains(c);
+        if !known && (c.is_ascii() || !c.is_alphanumeric()) {
+            break;
+        }
+        match c {
+            '(' => open[0] += 1,
+            '[' => open[1] += 1,
+            ')' if open[0] == 0 => break,
+            ']' if open[1] == 0 => break,
+            ')' => open[0] -= 1,
+            ']' => open[1] -= 1,
+            _ => {}
+        }
+        len += 1;
+    }
+    len - text[..len].iter().rev().take_while(|c| ".,;:!?'".contains(**c)).count()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,33 +194,27 @@ impl Find {
     }
 }
 
-fn starts(bytes: &[u8], what: &str) -> bool {
-    bytes.get(..what.len()).is_some_and(|b| b.eq_ignore_ascii_case(what.as_bytes()))
-}
-
 fn links(text: &[u8]) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < text.len() {
         let rest = &text[at..];
-        let fresh = at == 0 || !text[at - 1].is_ascii_alphanumeric();
-        let scheme = ["https://", "http://", "www."].into_iter().find(|s| fresh && starts(rest, s));
-        let Some(scheme) = scheme else {
+        let Some(scheme) = scheme(rest, at.checked_sub(1).map(|i| text[i])) else {
             at += 1;
             continue;
         };
         let inside = |b: &u8| b.is_ascii_graphic() && !b"\"<>`{}|\\^".contains(b);
         let mut len = rest.iter().take_while(|b| inside(b)).count();
         // The end of the sentence is not a part of it, nor is a bracket around it.
+        let count = |b: u8| rest[..len].iter().filter(|c| **c == b).count();
+        let mut round = count(b')').saturating_sub(count(b'('));
+        let mut square = count(b']').saturating_sub(count(b'['));
         while let Some(&last) = rest[..len].last() {
-            let count = |b: u8| rest[..len].iter().filter(|c| **c == b).count();
-            let loose = match last {
-                b')' => count(b')') > count(b'('),
-                b']' => count(b']') > count(b'['),
-                _ => b".,;:!?'".contains(&last),
-            };
-            if !loose {
-                break;
+            match last {
+                b')' if round > 0 => round -= 1,
+                b']' if square > 0 => square -= 1,
+                _ if b".,;:!?'".contains(&last) => {}
+                _ => break,
             }
             len -= 1;
         }
@@ -192,7 +233,8 @@ fn mails(text: &[u8]) -> Vec<Range<usize>> {
         let host = |b: &&u8| b.is_ascii_alphanumeric() || b".-".contains(b);
         let mut start = at - text[..at].iter().rev().take_while(name).count();
         let mut end = at + 1 + text[at + 1..].iter().take_while(host).count();
-        while start < at && b".-%+".contains(&text[start]) {
+        // The other marks may begin a name.
+        while start < at && text[start] == b'.' {
             start += 1;
         }
         while end > at + 1 && b".-".contains(&text[end - 1]) {
@@ -219,38 +261,46 @@ fn phones(text: &[u8]) -> Vec<Range<usize>> {
             at += 1;
             continue;
         }
-        let abroad = text[at] == b'+';
-        let mut digits = usize::from(!abroad);
-        let mut end = at + 1;
-        let mut whole = None;
-        let mut group = None;
-        // One separator at a time between the digits. The next number may
-        // follow after a space as well.
-        loop {
-            if text.get(end).is_some_and(u8::is_ascii_digit) {
-                digits += 1;
-                end += 1;
-                continue;
-            }
-            group.get_or_insert(end);
-            let known = match text[at..end] {
-                [b'+', ..] => (8..=15).contains(&digits),
-                [b'1', b'3'..=b'9', ..] => digits == 11,
-                [b'0', b'1'..=b'9', ..] => (10..=12).contains(&digits),
-                _ => false,
-            };
-            if known && text.get(end).is_none_or(|b| !b.is_ascii_alphanumeric()) {
-                whole = Some(end);
-            }
-            let more = text.get(end).is_some_and(|b| b" -".contains(b))
-                && text.get(end + 1).is_some_and(u8::is_ascii_digit);
-            if !more || digits > 15 || (whole.is_some() && !abroad) {
-                break;
-            }
-            end += 1;
-        }
+        let (whole, group) = phone(text, at);
         found.extend(whole.map(|end| at..end));
-        at = whole.or(group).unwrap_or(end);
+        at = whole.unwrap_or(group);
     }
     found
+}
+
+/// Where the number that begins here ends, if it is one, and its first group.
+fn phone(text: &[u8], at: usize) -> (Option<usize>, usize) {
+    let abroad = text[at] == b'+';
+    let mut digits = usize::from(!abroad);
+    let mut end = at + 1;
+    let mut whole = None;
+    let mut group = None;
+    // One separator at a time between the digits. The next number may
+    // follow after a space as well.
+    loop {
+        if text.get(end).is_some_and(u8::is_ascii_digit) {
+            digits += 1;
+            end += 1;
+            continue;
+        }
+        let first = *group.get_or_insert(end);
+        let known = match text[at..end] {
+            [b'+', ..] => (8..=15).contains(&digits),
+            [b'1', b'3'..=b'9', ..] => digits == 11,
+            [b'0', b'1'..=b'9', ..] => (10..=12).contains(&digits),
+            _ => false,
+        };
+        if known && text.get(end).is_none_or(|b| !b.is_ascii_alphanumeric()) {
+            whole = Some(end);
+        }
+        let more = text.get(end).is_some_and(|b| b" -".contains(b))
+            && text.get(end + 1).is_some_and(u8::is_ascii_digit);
+        // With a country code only the length says when it is whole, so look
+        // whether another number begins here. That one has none.
+        let next = || whole == Some(end) && text[end] == b' ' && phone(text, end + 1).0.is_some();
+        if !more || digits > 15 || (whole.is_some() && !abroad) || next() {
+            return (whole, first);
+        }
+        end += 1;
+    }
 }

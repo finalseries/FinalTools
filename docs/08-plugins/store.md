@@ -210,8 +210,8 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 Only when 商店 is opened with no index fetched in this run, when 刷新 or 检查插件更新 is pressed, when 安装 or
 更新 is pressed (on 快速设置 too, which fetches the index first), or at a start while plug-ins the person chose in the
 installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
-the store's own checked path; one that could not be had is tried at the next starts, five in all, and said once. Never
-on a clock. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
+the store's own checked path; one that could not be had is tried at the next starts, five in all, and said once, each
+with its own reason; a start with 允许连接插件商店 off is not one of them. Never on a clock. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
 never in a development build as the update module places it (`policy::place`), never without the public key. One
 step at a time: a second press while one runs is answered with 请等待当前操作完成. The threads deliver to a mailbox
 and post `WM_PLUGINS`; a result after exit is dropped (`stop` sets the flag and waits up to two seconds). Each step has

@@ -3,7 +3,7 @@ use super::{
     copy::write,
     focus::takes,
     theme::{Theme, DARK},
-    tools::{Act, Tool},
+    tools::{Act, Entry, Tool},
     window::{place, screen, work_area},
     *,
 };
@@ -45,6 +45,7 @@ fn read(text: &str) -> Read {
     let installed = vec![language("en-US", "英语"), language("zh-Hans-CN", "中文")];
     Read {
         page: page(text),
+        wanted: None,
         language: "zh-Hans-CN".into(),
         installed: installed.try_into().unwrap(),
     }
@@ -995,6 +996,7 @@ fn the_picture_is_read_again_in_the_language_that_was_chosen() {
     assert!(!enabled() && status(&desk) == "正在重新识别…");
     let mut notices = Vec::new();
     let again = Read {
+        wanted: Some("en-US".into()),
         language: "en-US".into(),
         ..read("CD")
     };
@@ -1059,6 +1061,82 @@ fn the_text_can_have_the_whole_window_and_another_size() {
     act(&desk, Act::Size(TextSize::Huge));
     assert_ne!(send(edit, WM_GETFONT, 0, 0), before);
     assert_eq!(desk.results.prefs().size, TextSize::Huge);
+}
+
+/// The windows share the settings, and each goes by what it shows itself.
+#[test]
+fn each_window_switches_its_own_picture_and_marks() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    desk.add("CD");
+    let do_ = |i: usize, act: Act| desk.results.windows[i].state().act(act);
+    let checked = |i: usize| {
+        let entries = desk.results.windows[i].state().entries(Tool::Settings);
+        let find = |what: Act| {
+            entries.iter().any(|e| matches!(e, Entry::Item { act, checked: true, .. } if *act == what))
+        };
+        (find(Act::Picture), find(Act::Marks))
+    };
+    let prefs = || {
+        let prefs = desk.results.prefs();
+        (prefs.picture, prefs.marks)
+    };
+    do_(0, Act::Picture);
+    assert_eq!((checked(0), checked(1), prefs()), ((false, false), (true, false), (false, false)));
+    do_(1, Act::Picture);
+    assert_eq!((checked(1), prefs()), ((false, false), (false, false)));
+    do_(0, Act::Picture);
+    do_(0, Act::Marks);
+    assert_eq!((checked(0), checked(1), prefs()), ((true, true), (false, false), (true, true)));
+    // The settings have the picture, this window does not.
+    do_(1, Act::Marks);
+    assert_eq!((checked(1), prefs()), ((true, true), (true, true)));
+    do_(1, Act::Picture);
+    do_(1, Act::Marks);
+    assert_eq!((checked(1), prefs()), ((true, true), (true, true)), "marks nobody saw come with the picture");
+}
+
+/// Another window changed the settings while the picture was being read.
+#[test]
+fn a_result_knows_the_language_that_was_asked_for() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    let mut prefs = desk.results.prefs();
+    prefs.language = Some("en-US".into());
+    desk.results.set_prefs(prefs);
+    desk.add("CD");
+    let state = desk.results.windows[1].state();
+    let chosen = |e: &Entry| matches!(e, Entry::Item { act: Act::Language(None), checked: true, .. });
+    assert!(state.entries(Tool::Language).iter().any(chosen));
+    state.act(Act::KeepLanguage);
+    assert_eq!(desk.results.prefs().language, None);
+}
+
+#[test]
+fn a_text_that_cannot_be_shown_changes_nothing() {
+    let _guard = native();
+    let mut desk = Desk::new("AB\r\nCD");
+    act(&desk, Act::AutoCopy);
+    let edit = desk.edit();
+    let id = desk.results.windows[0].id;
+    let again = Read {
+        wanted: Some("en-US".into()),
+        language: "en-US".into(),
+        ..read("EF")
+    };
+    without_memory(edit, EM_REPLACESEL, || {
+        desk.results.reread(id, Ok(again), &mut |_| ());
+        act(&desk, Act::Layout(Layout::OneLine));
+    });
+    desk.poll();
+    assert!(text(edit) == "AB\r\nCD" && desk.taken().is_empty());
+    assert!(desk.notices().iter().all(|n| *n == Notice::OutOfMemory));
+    let state = desk.results.windows[0].state();
+    assert_eq!((state.used.borrow().as_str(), state.layout_used.get()), ("zh-Hans-CN", Layout::Lines));
+    assert_eq!(*state.wanted.borrow(), None);
+    // The page is still the one of the text.
+    act(&desk, Act::Layout(Layout::OneLine));
+    assert!(text(edit) == "AB CD");
 }
 
 #[test]

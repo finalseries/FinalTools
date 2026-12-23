@@ -9,6 +9,8 @@
 //! dir      <folder>  /DIR= as Setup was given it
 //! version  <x.y.z>
 //! asked              an earlier install asked about the plug-ins: what is not there now is not wanted
+//! plugins  <ids>     /PLUGINS= as Setup was given it: these are checked at first, and no others
+//! nostart            /NOSTART=1 as Setup was given it: FinalTools is not started
 //! test               the test variant: FinalTools is not started
 //! preparing <handle> Setup's own small window, hidden as this one comes up
 //! ```
@@ -85,6 +87,8 @@ mod text {
     pub const NO_KEY: &str = "不设置";
     pub const FREE: &str = "已设好，可以使用";
     pub const TAKEN: &str = "已被其他程序占用，请换一个";
+    pub const SAME: &str = "与另一个快捷键相同，请换一个";
+    pub const OWN: &str = "FinalTools 的其他功能也在用，请换一个";
     pub const TAKEN_BACK: &str = "已被其他程序占用，将由 FinalTools 抢回使用";
     pub const NOT_SET: &str = "未设置";
     pub const TAKE_BACK: &str = "抢回：让 FinalTools 先收到这个快捷键";
@@ -95,10 +99,14 @@ mod text {
     pub const SNIP_NO: &str = "未设置：现在由其他程序截图";
     pub const SNIP_FAILED: &str = "无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。";
     pub const NEXT: &str = "下一步";
+    pub const SKIP: &str = "跳过";
     pub const DONE: &str = "FinalTools 已安装好";
     pub const DONE_TEXT: &str = "随时按下这个快捷键，打开 FinalTools：";
     pub const DONE_PLUGINS: &str = "选择的插件会在启动后自动下载并装好。";
     pub const OPEN: &str = "打开 FinalTools";
+    pub fn not_saved(why: &str) -> String {
+        format!("选择没有保存：{why} 可以重试，或跳过，以后在设置里再改。")
+    }
     pub fn version(v: &str) -> String {
         format!("版本 {v}")
     }
@@ -117,6 +125,8 @@ struct Request {
     dir: Option<String>,
     version: String,
     asked: bool,
+    plugins: Option<Vec<String>>,
+    no_start: bool,
     test: bool,
     preparing: Option<isize>,
 }
@@ -132,6 +142,8 @@ impl Request {
                 ("dir", v) => r.dir = (!v.is_empty()).then(|| v.to_string()),
                 ("version", v) => r.version = v.into(),
                 ("asked", _) => r.asked = true,
+                ("plugins", v) => r.plugins = Some(v.split(',').map(|id| id.trim().to_ascii_lowercase()).collect()),
+                ("nostart", _) => r.no_start = true,
                 ("test", _) => r.test = true,
                 ("preparing", v) => r.preparing = v.parse().ok(),
                 _ => {}
@@ -179,25 +191,34 @@ struct Plugin {
 struct Row {
     options: Vec<Option<Hotkey>>,
     chosen: usize,
+    /// The combination the person chose; `None` while they leave the row to what is in force. The two can be the same
+    /// for a time, as what is in force changes.
+    wanted: Option<Hotkey>,
     free: bool,
 }
 
 impl Row {
-    fn new(own: Option<Hotkey>, more: &[Hotkey]) -> Row {
+    /// The one in force and the others to choose from, each once; `wanted` is chosen.
+    fn new(own: Option<Hotkey>, more: impl IntoIterator<Item = Hotkey>, wanted: Option<Hotkey>) -> Row {
         let mut options = vec![own];
-        options.extend(more.iter().map(|hk| Some(*hk)).filter(|hk| *hk != own));
-        Row { options, chosen: 0, free: true }
+        for hk in more.into_iter().map(Some) {
+            if !options.contains(&hk) {
+                options.push(hk);
+            }
+        }
+        let chosen = wanted.and_then(|hk| options.iter().position(|o| *o == Some(hk))).unwrap_or(0);
+        Row { options, chosen, wanted, free: true }
+    }
+
+    fn choose(&mut self, option: usize) {
+        if option < self.options.len() {
+            self.chosen = option;
+            self.wanted = self.changed();
+        }
     }
 
     fn now(&self) -> Option<Hotkey> {
         self.options.get(self.chosen).copied().flatten()
-    }
-
-    /// Other combinations to choose from; the chosen one stays chosen while it is among them.
-    fn offer(&mut self, own: Option<Hotkey>, more: &[Hotkey]) {
-        let chosen = self.changed();
-        *self = Row { free: self.free, ..Row::new(own, more) };
-        self.chosen = chosen.and_then(|hk| self.options.iter().position(|o| *o == Some(hk))).unwrap_or(0);
     }
 
     /// The combination to change to, when one other than that in force is chosen.
@@ -227,8 +248,10 @@ enum Do {
     /// The combinations or Windows' choice are to be looked at now.
     Look,
     OpenSettings,
-    /// What was chosen is written.
+    /// What was chosen is written, and the last step comes.
     Save,
+    /// The same, and the window goes as with `End`.
+    SaveAndEnd(bool),
     /// The window goes; FinalTools is started first when `true`.
     End(bool),
 }
@@ -245,6 +268,8 @@ struct State {
     take_back: bool,
     standing: Standing,
     settings_failed: bool,
+    /// Why what was chosen could not be written.
+    not_saved: Option<String>,
 }
 
 const fn combination(ctrl: bool, alt: bool, shift: bool, virtual_key: u16) -> Hotkey {
@@ -268,7 +293,11 @@ impl State {
             let id = PLUGINS[i].0;
             let here = request.data.join("plugins").join(id).join("plugin.json").is_file();
             // The first is offered checked, once: what the person left out or removed since is not offered so again.
-            Plugin { here, on: here || waits.iter().any(|w| w == id) || (i == 0 && !request.asked) }
+            let on = match &request.plugins {
+                Some(given) => given.iter().any(|g| g == id),
+                None => waits.iter().any(|w| w == id) || (i == 0 && !request.asked),
+            };
+            Plugin { here, on: here || on }
         });
         State {
             updating: request.app.join("finaltools.exe").is_file(),
@@ -282,6 +311,7 @@ impl State {
             take_back: false,
             standing: Standing::default(),
             settings_failed: false,
+            not_saved: None,
         }
     }
 
@@ -289,8 +319,38 @@ impl State {
         PLUGINS.iter().zip(self.plugins).filter(|(_, p)| p.on && !p.here).map(|((id, ..), _)| id.to_string()).collect()
     }
 
+    /// The summon and the capture have one combination: only one of them would get it.
+    fn clash(&self) -> bool {
+        self.summon.now().is_some() && self.summon.now() == self.capture.now()
+    }
+
+    /// What is written. Of two that are the same neither is: what is in force stays.
     fn choices(&self) -> Choices {
-        Choices { summon: self.summon.changed(), capture: self.capture.changed(), take_back: self.take_back, plugins: self.wanted(), starts: 0 }
+        let changed = |row: &Row| row.changed().filter(|_| !self.clash());
+        Choices { summon: changed(&self.summon), capture: changed(&self.capture), take_back: self.take_back, plugins: self.wanted(), starts: 0 }
+    }
+
+    /// The two rows as they stand: `wanted` chosen, and nothing offered that something else of FinalTools has.
+    fn offer(&mut self, summon: Option<Hotkey>, capture: Option<Hotkey>) {
+        let k = &self.keys;
+        let own = if self.standing.chosen { k.capture_default } else { k.capture };
+        let more = |list: &[Hotkey], waits: Option<Hotkey>| list.iter().copied().chain(waits).filter(|hk| !k.others.contains(hk)).collect::<Vec<_>>();
+        self.summon = Row { free: self.summon.free, ..Row::new(k.summon, more(&SUMMONS, k.waits.summon), summon) };
+        self.capture = Row { free: self.capture.free, ..Row::new(own, more(&CAPTURES, k.waits.capture), capture) };
+    }
+
+    /// As nothing was chosen here: what an earlier install left to be taken over is still to come.
+    fn start_over(&mut self) {
+        self.take_back = self.keys.waits.take_back;
+        self.offer(self.keys.waits.summon, self.keys.waits.capture);
+    }
+
+    /// What was chosen was written, or why not.
+    fn saved(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => (self.step, self.not_saved) = (Step::Done, None),
+            Err(why) => self.not_saved = Some(why),
+        }
     }
 
     /// The silent installer ended.
@@ -301,15 +361,14 @@ impl State {
             return;
         }
         self.keys = keys(&self.request.data);
-        self.summon = Row::new(self.keys.summon, &SUMMONS);
-        self.capture = Row::new(self.keys.capture, &CAPTURES);
+        self.start_over();
         self.step = Step::Keys;
     }
 
     fn look(&mut self, standing: Standing, free: impl Fn(Hotkey) -> bool) {
         self.standing = standing;
         // The capture's own combination follows Windows' choice while the person set none.
-        self.capture.offer(if standing.chosen { self.keys.capture_default } else { self.keys.capture }, &CAPTURES);
+        self.offer(self.summon.wanted, self.capture.wanted);
         for row in [&mut self.summon, &mut self.capture] {
             row.free = row.now().is_none_or(&free);
         }
@@ -333,10 +392,7 @@ impl State {
             (Step::Installing, _) => Do::Nothing,
             (Step::Failed(_), Event::Button(_) | Event::Close) => Do::End(self.told.closed),
             (Step::Keys, Event::Choose(card, option)) => {
-                let row = if card == 0 { &mut self.summon } else { &mut self.capture };
-                if option < row.options.len() {
-                    row.chosen = option;
-                }
+                if card == 0 { &mut self.summon } else { &mut self.capture }.choose(option);
                 Do::Look
             }
             (Step::Keys, Event::Extra(0)) => {
@@ -344,10 +400,14 @@ impl State {
                 Do::Look
             }
             (Step::Keys, Event::Control(2)) => Do::OpenSettings,
-            (Step::Keys, Event::Button(_)) => {
+            (Step::Keys, Event::Button(0)) if self.not_saved.take().is_some() => {
+                self.start_over();
                 self.step = Step::Done;
-                Do::Save
+                Do::Nothing
             }
+            // Closed, the window does as 下一步 does, once: what cannot be written is said before it goes.
+            (Step::Keys, Event::Button(_)) => Do::Save,
+            (Step::Keys, Event::Close) if self.not_saved.is_none() => Do::SaveAndEnd(self.told.closed),
             (Step::Done, Event::Button(1)) => Do::End(true),
             // A FinalTools that ran before the update runs after it.
             (Step::Keys | Step::Done, Event::Button(_) | Event::Close) => Do::End(self.told.closed),
@@ -357,6 +417,8 @@ impl State {
 
     fn status(&self, row: &Row, taken_back: bool) -> (Tone, String) {
         let (tone, said) = match (row.now(), row.free) {
+            (Some(_), _) if self.clash() => (Tone::Bad, text::SAME),
+            (Some(hk), _) if self.keys.others.contains(&hk) => (Tone::Bad, text::OWN),
             (Some(hk), false) if snip::frees(hk, self.standing) => (Tone::Bad, snip::KEY_HELD),
             (None, _) => (Tone::Open, text::NOT_SET),
             (_, true) => (Tone::Good, text::FREE),
@@ -415,10 +477,16 @@ impl State {
                 };
                 let summon = Card { extra: offered.then(|| (text::TAKE_BACK.to_string(), self.take_back)), ..row(text::SUMMON, text::SUMMON_TEXT, &self.summon, taking) };
                 let cards = vec![summon, row(text::CAPTURE, text::CAPTURE_TEXT, &self.capture, false), snip];
-                Scene { at: 2, heading: text::KEYS.into(), text: text::KEYS_TEXT.into(), cards, note: text::KEYS_NOTE.into(), buttons: words(&[text::NEXT]), ..base }
+                let (note, buttons) = match &self.not_saved {
+                    None => (text::KEYS_NOTE.into(), words(&[text::NEXT])),
+                    Some(why) => (text::not_saved(why), words(&[text::SKIP, text::RETRY])),
+                };
+                Scene { at: 2, heading: text::KEYS.into(), text: text::KEYS_TEXT.into(), cards, note, buttons, ..base }
             }
             Step::Done => {
-                let keys = self.summon.now().map(|hk| caps(&crate::hotkeys::text(hk))).unwrap_or_default();
+                // The one FinalTools will have: of two that are the same nothing was written.
+                let summon = if self.clash() { self.keys.summon } else { self.summon.now() };
+                let keys = summon.map(|hk| caps(&crate::hotkeys::text(hk))).unwrap_or_default();
                 let plugins = if self.wanted().is_empty() { "" } else { text::DONE_PLUGINS };
                 Scene {
                     at: 3,
@@ -426,7 +494,7 @@ impl State {
                     text: text::DONE_TEXT.into(),
                     keys,
                     note: format!("{plugins}{}", text::KEYS_NOTE),
-                    buttons: words(&[text::CLOSE, text::OPEN]),
+                    buttons: words(if self.request.no_start { &[text::CLOSE] } else { &[text::CLOSE, text::OPEN] }),
                     ..base
                 }
             }
@@ -472,15 +540,13 @@ impl SetupHost for Host {
                 self.state.borrow_mut().settings_failed = !opened;
             }
             Do::Save => self.save(),
-            Do::End(start) => {
-                if matches!(self.state.borrow().step, Step::Keys) {
-                    self.save();
+            Do::SaveAndEnd(start) => {
+                self.save();
+                if self.state.borrow().not_saved.is_none() {
+                    self.end(start);
                 }
-                if start {
-                    self.start();
-                }
-                self.over.set(true);
             }
+            Do::End(start) => self.end(start),
         }
     }
 
@@ -545,15 +611,22 @@ impl Host {
     }
 
     fn save(&self) {
-        let state = self.state.borrow();
-        // Not written, FinalTools starts with what holds already, and 快速设置 has the same things.
-        let _ = setup::save(&state.request.data, &state.choices());
+        let mut state = self.state.borrow_mut();
+        let result = setup::save(&state.request.data, &state.choices()).map_err(|e| e.to_string());
+        state.saved(result);
+    }
+
+    fn end(&self, start: bool) {
+        if start {
+            self.start();
+        }
+        self.over.set(true);
     }
 
     fn start(&self) {
         let state = self.state.borrow();
         let app = state.told.app.as_ref().unwrap_or(&state.request.app);
-        if !state.request.test {
+        if !state.request.test && !state.request.no_start {
             // Its own folder, not Setup's temporary one, which goes.
             let _ = Command::new(app.join("finaltools.exe")).current_dir(app).spawn();
         }
@@ -689,10 +762,21 @@ mod tests {
         State::new(Request { setup: r"C:\t\setup.exe".into(), data: nowhere.join("data"), app: nowhere.join("app"), version: "1.2.3".into(), asked, ..Request::default() })
     }
 
-    fn installed(mut s: State) -> State {
+    fn installed(s: State) -> State {
+        installed_with(s, Vec::new(), Choices::default())
+    }
+
+    fn installed_with(mut s: State, others: Vec<Hotkey>, waits: Choices) -> State {
         assert_eq!(s.event(Event::Button(1)), Do::Install);
         s.told.app = Some(r"C:\t\app".into());
-        let keys = Keys { summon: Some(SUMMONS[0]), capture: Some(combination(true, false, false, b'1' as u16)), capture_default: Some(combination(false, true, true, b'S' as u16)), take_back: false };
+        let keys = Keys {
+            summon: Some(SUMMONS[0]),
+            capture: Some(combination(true, false, false, b'1' as u16)),
+            capture_default: Some(combination(false, true, true, b'S' as u16)),
+            take_back: false,
+            others,
+            waits,
+        };
         s.ended(Some(0), Path::new(LOG), |_| keys);
         assert_eq!(s.step, Step::Keys);
         s
@@ -700,9 +784,9 @@ mod tests {
 
     #[test]
     fn setups_facts_are_read_and_an_incomplete_request_is_refused() {
-        let text = "\u{feff}setup\tC:\\a b\\安装.exe\r\ndata\tC:\\d\r\napp\tC:\\p\r\ndir\t\r\nversion\t1.2.3\r\nasked\r\npreparing\t4242\r\nwhat\t1\r\n";
+        let text = "\u{feff}setup\tC:\\a b\\安装.exe\r\ndata\tC:\\d\r\napp\tC:\\p\r\ndir\t\r\nversion\t1.2.3\r\nasked\r\nnostart\r\nplugins\tTinyImg,x\r\npreparing\t4242\r\nwhat\t1\r\n";
         let r = Request::parse(text).unwrap();
-        assert_eq!(r, Request { setup: r"C:\a b\安装.exe".into(), data: r"C:\d".into(), app: r"C:\p".into(), dir: None, version: "1.2.3".into(), asked: true, test: false, preparing: Some(4242) });
+        assert_eq!(r, Request { setup: r"C:\a b\安装.exe".into(), data: r"C:\d".into(), app: r"C:\p".into(), dir: None, version: "1.2.3".into(), asked: true, plugins: Some(vec!["tinyimg".into(), "x".into()]), no_start: true, test: false, preparing: Some(4242) });
         assert_eq!(Request::parse("setup\tC:\\s.exe\n"), None);
     }
 
@@ -745,8 +829,81 @@ mod tests {
         assert_eq!((s.choices().summon, s.choices().capture), (Some(SUMMONS[1]), Some(CAPTURES[1])));
 
         assert_eq!(s.event(Event::Button(0)), Do::Save);
+        s.saved(Ok(()));
         assert_eq!(s.scene().keys, ["Ctrl", "Alt", "Space"]);
         assert_eq!(s.event(Event::Button(1)), Do::End(true));
+    }
+
+    /// FinalTools is closed, so what it has itself looks free to the system.
+    #[test]
+    fn a_combination_of_finaltools_itself_is_not_offered_and_one_for_both_is_not_written() {
+        let mut s = installed_with(state(false), vec![SUMMONS[1], CAPTURES[2]], Choices::default());
+        s.look(Standing::default(), |_| true);
+        assert!(!s.summon.options.contains(&Some(SUMMONS[1])) && !s.capture.options.contains(&Some(CAPTURES[2])));
+        s.keys.others.push(SUMMONS[0]);
+        assert_eq!(s.scene().cards[0].status, Some((Tone::Bad, text::OWN.into())));
+
+        // The capture's own, chosen for the summon as well.
+        let mut s = installed_with(state(false), Vec::new(), Choices { summon: Some(CAPTURES[2]), ..Choices::default() });
+        let at = s.capture.options.iter().position(|o| *o == Some(CAPTURES[2])).unwrap();
+        assert_eq!(s.event(Event::Choose(1, at)), Do::Look);
+        s.look(Standing::default(), |_| true);
+        for card in &s.scene().cards[..2] {
+            assert_eq!(card.status, Some((Tone::Bad, text::SAME.into())));
+        }
+        assert_eq!((s.choices().summon, s.choices().capture), (None, None));
+        s.saved(Ok(()));
+        assert_eq!(s.scene().keys, ["Alt", "Space"]);
+    }
+
+    /// Chosen at an earlier install and FinalTools not started since: still chosen, so it is written again.
+    #[test]
+    fn what_an_earlier_install_left_is_still_chosen() {
+        let waits = Choices { summon: Some(combination(true, true, true, SPACE)), capture: Some(CAPTURES[1]), take_back: true, ..Choices::default() };
+        let mut s = installed_with(state(false), Vec::new(), waits.clone());
+        s.look(Standing::default(), |_| true);
+        assert_eq!(s.choices(), Choices { plugins: vec!["tinyimg".into()], ..waits });
+        s.event(Event::Choose(0, 0));
+        s.look(Standing::default(), |_| true);
+        assert_eq!(s.choices().summon, None);
+    }
+
+    #[test]
+    fn choices_that_cannot_be_written_are_said_and_can_be_tried_again() {
+        let mut s = installed(state(false));
+        s.event(Event::Choose(0, 1));
+        assert_eq!(s.event(Event::Button(0)), Do::Save);
+        assert_eq!(s.step, Step::Keys, "not before it is written");
+        s.saved(Err("磁盘已满。".into()));
+        assert!(s.scene().note.contains("磁盘已满。") && s.scene().buttons == [text::SKIP, text::RETRY]);
+        assert_eq!((s.step.clone(), s.choices().summon), (Step::Keys, Some(SUMMONS[1])));
+        assert_eq!(s.event(Event::Button(1)), Do::Save);
+        s.saved(Err("磁盘已满。".into()));
+        // Skipped: what is in force is what is shown.
+        assert_eq!(s.event(Event::Button(0)), Do::Nothing);
+        assert_eq!((s.step.clone(), s.scene().keys), (Step::Done, vec!["Alt".to_string(), "Space".to_string()]));
+
+        // Closed, it says so once.
+        let mut s = installed(state(false));
+        assert_eq!(s.event(Event::Close), Do::SaveAndEnd(false));
+        s.saved(Err("磁盘已满。".into()));
+        assert_eq!(s.event(Event::Close), Do::End(false));
+    }
+
+    #[test]
+    fn setups_own_parameters_hold_in_the_window() {
+        let given = |plugins: &str| {
+            let r = Request { plugins: Some(plugins.split(',').map(str::to_string).collect()), no_start: true, ..state(false).request };
+            State::new(r)
+        };
+        assert!(given("").wanted().is_empty());
+        let mut s = given("imagegen");
+        assert_eq!(s.wanted(), ["imagegen"]);
+        s.event(Event::Control(1));
+        assert!(s.wanted().is_empty(), "the box says what is installed");
+        let mut s = installed(s);
+        s.saved(Ok(()));
+        assert_eq!(s.scene().buttons, [text::CLOSE]);
     }
 
     #[test]
@@ -774,7 +931,11 @@ mod tests {
         assert_eq!(s.choices().capture, Some(snip::KEY));
         s.look(Standing { registered: true, chosen: true }, |_| true);
         assert_eq!((s.scene().cards[1].chosen, s.scene().cards[1].status.clone()), (0, Some((Tone::Good, text::FREE.into()))));
+        assert_eq!(s.scene().cards[1].options.iter().filter(|o| *o == "Alt+Shift+S").count(), 1);
         assert_eq!(s.choices().capture, None);
+        // Another program again: the person's choice is still theirs.
+        s.look(Standing { registered: true, chosen: false }, system);
+        assert_eq!(s.choices().capture, Some(snip::KEY));
     }
 
     /// Nothing ends the window while files are written; a failure says why, and FinalTools runs again if it ran.
@@ -805,7 +966,11 @@ mod tests {
     #[test]
     fn the_installer_says_what_is_read_here() {
         let iss = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../installer/FinalTools.iss")).expect("the installer script");
-        for word in ["setup", "data", "app", "dir", "version", "asked", "test", "preparing", "percent", "closed", "failed"] {
+        for word in ["setup", "data", "app", "dir", "version", "asked", "plugins", "nostart", "test", "preparing", "percent", "closed", "failed"] {
+            assert!(iss.contains(&format!("'{word}'")), "{word}");
+        }
+        // And reads what --setup-keys says.
+        for word in ["summon", "capture", "capture_default", "take_back", "other", "next_summon", "next_capture", "next_take_back"] {
             assert!(iss.contains(&format!("'{word}'")), "{word}");
         }
         assert!(iss.contains("--setup-ui") && iss.contains("{param:TOLD|}"));

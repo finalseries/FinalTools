@@ -23,8 +23,8 @@ and Windows' screenshot program that shows how each stands and forces nothing.
 |---|---|
 | 欢迎 | TinyImg, on at the first install, and AI 生图, off. A plug-in that is there already is shown and not offered; at a later install nothing is on that the person left out or removed since |
 | 安装 | How far it is; nothing ends the window meanwhile. A failure says why, with 重试 |
-| 快捷键与截图 | The summon and the capture's combination, each with a few others to change to; whether each is free (taken for a moment with `RegisterHotKey` and given back) and whether FinalTools is Windows' screenshot program, looked at again every second. 抢回 is offered while another program holds the summon. Alt+Shift+S, which the system holds while another program is its screenshot program, says that choosing FinalTools below frees it (`snip::frees`; the settings pages say it too) |
-| 完成 | The combination to press, 打开 FinalTools |
+| 快捷键与截图 | The summon and the capture's combination, each with a few others to change to; whether each is free (taken for a moment with `RegisterHotKey` and given back) and whether FinalTools is Windows' screenshot program, looked at again every second. 抢回 is offered while another program holds the summon. Alt+Shift+S, which the system holds while another program is its screenshot program, says that choosing FinalTools below frees it (`snip::frees`; the settings pages say it too). A combination something else of FinalTools has, the clipboard history's among them, is not offered, since FinalTools is closed and it would look free; one chosen for both is said to be the same and not written |
+| 完成 | The combination FinalTools will have, 打开 FinalTools. It comes once the choices are written; if they cannot be, the step before says why, with 重试 and 跳过 |
 
 How it works:
 
@@ -39,13 +39,16 @@ How it works:
    `app`. The log is `%TEMP%\FinalTools-Setup.log`.
 3. The hotkeys come after the files: a FinalTools that ran is closed by then and no longer holds them.
 4. What was chosen is written to `<data>\launcher\setup-choices.txt`; FinalTools takes it over at its next start
-   (`app/setup.rs`), the hotkeys before the first registration, the plug-ins through the store. 快速设置 has the same
+   (`app/setup.rs`), the hotkeys before the first registration, the plug-ins through the store. A hotkey goes from the
+   file once its setting is on disk, a plug-in once it is there. What waits there from an earlier install is chosen
+   again at the next one. 快速设置 has the same
    things later (`docs/04-preferences`, section 15).
 
 The colours are the system's mode, or the person's own at an update. Inno Setup's own pages have the same steps and are
 shown instead, always dark, when the window cannot be drawn, while a screen reader runs (GPUI's controls are not named
 to one here) and with `/CLASSIC=1`. A silent first install chooses TinyImg, a silent update leaves the choices alone, and
-`/PLUGINS=<id>,<id>` or `/PLUGINS=` says otherwise in either.
+`/PLUGINS=<id>,<id>` or `/PLUGINS=` says otherwise in either: it replaces the plug-ins of the file and leaves its hotkeys.
+In an install a person sees, `/PLUGINS=` says which are checked at first, and `/NOSTART=1` leaves 打开 FinalTools out.
 
 ## Behaviour the script rests on (Inno Setup help, opened 2026-12-18)
 

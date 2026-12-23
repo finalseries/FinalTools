@@ -179,6 +179,13 @@ fn chinese_marks_leave_numbers_and_addresses_alone() {
         "你好，世界（test)!版本 1.2.3, see https://a.cn/b,c 完。\r\n对吗？".replace("test)!", "test）!")
     );
     assert_eq!(tidy(Tidy::ChineseMarks, "f(x), y.z"), "same");
+    for whole in ["https://example.com/中文?x=1", "http://a.cn/甲,乙:丙(丁)", "WWW.a.cn/甲!乙"] {
+        assert_eq!(tidy(Tidy::ChineseMarks, whole), "same");
+    }
+    assert_eq!(
+        tidy(Tidy::ChineseMarks, "看(https://a.cn/中文?x=1)吗?去https://a.cn/中文?"),
+        "看（https://a.cn/中文?x=1）吗？去https://a.cn/中文？"
+    );
 }
 
 fn found(what: Find, text: &str) -> Vec<String> {
@@ -193,6 +200,17 @@ fn links_end_where_the_sentence_goes_on() {
         found(Find::Link, "见https://a.cn/x?q=1&b=(2)。(http://b.com/) WWW.c.org, xhttp://no www."),
         ["https://a.cn/x?q=1&b=(2)", "http://b.com/", "WWW.c.org"]
     );
+    assert_eq!(found(Find::Link, "https://a.cn/(x)).] https://b.cn/[1](2)]"), ["https://a.cn/(x)", "https://b.cn/[1](2)"]);
+}
+
+/// Counted anew for each bracket, this would take minutes.
+#[test]
+fn many_brackets_behind_a_link_take_no_time() {
+    let text = format!("https://a.cn/{}", ")".repeat(400_000));
+    let start = std::time::Instant::now();
+    assert_eq!(found(Find::Link, &text), ["https://a.cn/"]);
+    assert_eq!(tidy(Tidy::ChineseMarks, &text), "same");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[test]
@@ -200,6 +218,10 @@ fn mails_need_a_domain() {
     assert_eq!(
         found(Find::Mail, "写给 a.b+c@mail.example.com. 或x@y @z.com q@w.c 😀me@d.io"),
         ["a.b+c@mail.example.com", "me@d.io"]
+    );
+    assert_eq!(
+        found(Find::Mail, "+sales@a.cn -x@a.cn %y@a.cn _z@a.cn ..q@a.cn"),
+        ["+sales@a.cn", "-x@a.cn", "%y@a.cn", "_z@a.cn", "q@a.cn"]
     );
 }
 
@@ -211,6 +233,10 @@ fn a_date_or_an_amount_is_no_phone_number() {
             "13812345678 138-1234-5678 010-12345678 +1 415 555 0100, 2026-12-23 12345678901234 1,381.23 A13812345678 95588 5 0571-8765 4321 1"
         ),
         ["13812345678", "138-1234-5678", "010-12345678", "+1 415 555 0100", "0571-8765 4321"]
+    );
+    assert_eq!(
+        found(Find::Phone, "+1 202 555 0123 010-12345678 +852 2123 4567 138 1234 5678 +86 138 1234 5678 +44 20 7946 0958"),
+        ["+1 202 555 0123", "010-12345678", "+852 2123 4567", "138 1234 5678", "+86 138 1234 5678", "+44 20 7946 0958"]
     );
 }
 

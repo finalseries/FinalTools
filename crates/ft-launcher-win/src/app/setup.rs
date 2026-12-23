@@ -12,10 +12,12 @@
 //! ```
 //!
 //! The hotkeys are saved as an edit on their pages would be, before the first registration, so a start with a choice
-//! says nothing about the combination it replaced. The plug-ins go through the store's own checked path
+//! says nothing about the combination it replaced; one that could not be saved stays in the file, and one that something
+//! else of FinalTools has is dropped. The plug-ins go through the store's own checked path
 //! ([`super::plugins`]); one that could not be had stays in the file for the next start, at most [`STARTS`] times.
 
 use std::path::Path;
+use std::time::Duration;
 
 use ft_common::summon::Hotkey;
 use ft_launcher_core::settings::Settings;
@@ -30,6 +32,8 @@ use crate::util::log;
 /// The installer's name for it.
 pub(super) const FILE: &str = "setup-choices.txt";
 const STARTS: u32 = 5;
+/// How long a start waits for the hotkeys to be on disk; only one that brings any does.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
 /// Far above what the installer writes.
 const MAX_BYTES: u64 = 4096;
 const MAX_PLUGINS: usize = 16;
@@ -111,29 +115,42 @@ fn write(dir: &Path, c: &Choices) {
 }
 
 /// The hotkeys the person chose, saved, and in `settings` and `prefs` as this start uses them. Before the hotkeys are
-/// registered and screenshot.json is read.
-pub(super) fn take_hotkeys(store: &Store, history: Hotkey, settings: &mut Settings, prefs: &mut Prefs) {
-    let Some(mut c) = read(store.dir()) else { return };
-    if c.summon.is_none() && c.capture.is_none() && !c.take_back {
+/// registered and screenshot.json is read. What could not be saved is tried again at the next start.
+pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut Prefs) {
+    let Some(chosen) = read(store.dir()) else { return };
+    if chosen.summon.is_none() && chosen.capture.is_none() && !chosen.take_back {
         return;
     }
-    if let Some(hotkey) = c.summon.take().filter(|hk| *hk != history) {
+    let mut left = chosen.clone();
+    let others = others(store.dir());
+    left.summon = chosen.summon.filter(|hk| !others.contains(hk) && chosen.capture != Some(*hk));
+    if let Some(hotkey) = left.summon {
         let next = Settings { hotkey, ..settings.clone() };
         if store.save(Value::Launcher(next.clone())).is_ok() {
             *settings = next;
         }
     }
-    if std::mem::take(&mut c.take_back) {
+    if chosen.take_back {
         let next = Prefs { take_back_summon: true, ..prefs.clone() };
         if store.save(Value::Preferences(next.clone())).is_ok() {
             *prefs = next;
         }
     }
-    if let Some(hk) = c.capture.take() {
-        shot_settings::choose_capture(store, hk);
+    // A save is only queued: what was chosen goes from the file once it is on disk.
+    if store.flush(WRITTEN_WITHIN) {
+        left.summon = left.summon.filter(|hk| *hk != settings.hotkey);
+        left.take_back = left.take_back && !prefs.take_back_summon;
     }
-    log("setup: the hotkeys chosen in the installer are taken over");
-    write(store.dir(), &c);
+    // While the summon chosen with it was refused, the capture's may still be the summon's.
+    if left.summon.is_none_or(|hk| hk == settings.hotkey) {
+        left.capture = chosen.capture.filter(|hk| !others.contains(hk) && *hk != settings.hotkey);
+        if left.capture.is_some_and(|hk| shot_settings::choose_capture(store, hk)) {
+            left.capture = None;
+        }
+    }
+    let waits = left.summon.is_some() || left.capture.is_some() || left.take_back;
+    log(if waits { "setup: hotkeys chosen in the installer could not all be saved; they wait for the next start" } else { "setup: the hotkeys chosen in the installer are taken over" });
+    write(store.dir(), &left);
 }
 
 /// The plug-ins the person chose and does not have yet.
@@ -149,23 +166,41 @@ pub(super) enum Left {
     GivenUp,
 }
 
-/// The plug-ins of the installer were gone through; `failed` could not be had.
+/// The plug-ins of the installer were gone through; `failed` could not be had. Hotkeys still waiting stay.
 pub(super) fn settled(dir: &Path, failed: &[String]) -> Left {
-    let starts = read(dir).map_or(0, |c| c.starts).saturating_add(1);
+    let was = read(dir).unwrap_or_default();
+    let starts = was.starts.saturating_add(1);
     let left = if starts < STARTS { failed.to_vec() } else { Vec::new() };
     let gone = left.is_empty();
-    write(dir, &Choices { plugins: left, starts, ..Choices::default() });
+    write(dir, &Choices { plugins: left, starts: if gone { 0 } else { starts }, ..was });
     if gone { Left::GivenUp } else { Left::Waits { told: starts > 1 } }
 }
 
 /// The combinations in force, as the settings files say; one that is not set is `None`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Keys {
     pub(super) summon: Option<Hotkey>,
     /// While another program takes Windows' screenshots, and while FinalTools does.
     pub(super) capture: Option<Hotkey>,
     pub(super) capture_default: Option<Hotkey>,
     pub(super) take_back: bool,
+    /// What else of FinalTools has a combination. Closed, it holds none of them, so they look free.
+    pub(super) others: Vec<Hotkey>,
+    /// Chosen at an earlier install, and not taken over yet.
+    pub(super) waits: Choices,
+}
+
+/// The combinations of FinalTools besides the summon's and the capture's: the history's, the commands' and those of the
+/// other screenshot actions.
+fn others(dir: &Path) -> Vec<Hotkey> {
+    let mut all = shot_settings::others_of(dir);
+    if let Value::Clipboard(c) = group(dir, Group::Clipboard) {
+        all.push(c.hotkey);
+    }
+    if let Value::Preferences(p) = group(dir, Group::Preferences) {
+        all.extend(p.command_hotkeys.iter().map(|c| c.hotkey));
+    }
+    all
 }
 
 /// A group's settings of a data folder no copy has open; the defaults for a file that is not there or not readable.
@@ -179,6 +214,8 @@ pub(super) fn keys(dir: &Path) -> Keys {
         capture: shot_settings::capture_of(dir, false),
         capture_default: shot_settings::capture_of(dir, true),
         take_back: matches!(group(dir, Group::Preferences), Value::Preferences(p) if p.take_back_summon),
+        others: others(dir),
+        waits: read(dir).unwrap_or_default(),
     }
 }
 
@@ -187,17 +224,27 @@ pub(super) fn keys(dir: &Path) -> Keys {
 ///
 /// One line each: `summon`, `capture` (while another program takes Windows' screenshots) and `capture_default` (while
 /// FinalTools does), with the combination as a number and as text; one that is not set is left out. `take_back` when it
-/// is on.
+/// is on. `other` for each that something else of FinalTools has. `next_summon`, `next_capture` and `next_take_back` are
+/// the same as chosen at an earlier install and not taken over yet.
 pub fn setup_keys(dir: &Path, out: &Path) -> std::io::Result<()> {
     let keys = keys(dir);
     let mut text = String::new();
-    for (name, hk) in [("summon", keys.summon), ("capture", keys.capture), ("capture_default", keys.capture_default)] {
+    let named = [
+        ("summon", keys.summon),
+        ("capture", keys.capture),
+        ("capture_default", keys.capture_default),
+        ("next_summon", keys.waits.summon),
+        ("next_capture", keys.waits.capture),
+    ];
+    for (name, hk) in named.into_iter().chain(keys.others.iter().map(|hk| ("other", Some(*hk)))) {
         if let Some(hk) = hk {
             text.push_str(&format!("{name}\t{}\t{}\n", pack(hk), crate::hotkeys::text(hk)));
         }
     }
-    if keys.take_back {
-        text.push_str("take_back\n");
+    for (name, on) in [("take_back", keys.take_back), ("next_take_back", keys.waits.take_back)] {
+        if on {
+            text.push_str(&format!("{name}\n"));
+        }
     }
     std::fs::write(out, text)
 }
@@ -207,6 +254,13 @@ mod tests {
     use super::*;
 
     const K: Hotkey = Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x20 };
+    const SHOT: Hotkey = Hotkey { virtual_key: b'S' as u16, ..K };
+    const THIRD: Hotkey = Hotkey { virtual_key: b'T' as u16, ..K };
+
+    fn history() -> Hotkey {
+        let Value::Clipboard(c) = Value::default_for(Group::Clipboard) else { unreachable!() };
+        c.hotkey
+    }
 
     fn folder(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ft-setup-{name}-{}", std::process::id()));
@@ -226,28 +280,66 @@ mod tests {
     #[test]
     fn chosen_hotkeys_are_saved_once_and_the_plugins_stay() {
         let dir = folder("hotkeys");
-        std::fs::write(dir.join(FILE), format!("summon\t{0}\ncapture\t{0}\ntake_back\nplugin\ttinyimg\n", pack(K))).unwrap();
+        std::fs::write(dir.join(FILE), format!("summon\t{}\ncapture\t{}\ntake_back\nplugin\ttinyimg\n", pack(K), pack(SHOT))).unwrap();
+        let waiting = keys(&dir).waits;
+        assert_eq!((waiting.summon, waiting.capture, waiting.take_back), (Some(K), Some(SHOT), true));
         let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
         {
             let store = Store::open(&dir).unwrap();
-            take_hotkeys(&store, Hotkey::DEFAULT, &mut settings, &mut prefs);
+            take_hotkeys(&store, &mut settings, &mut prefs);
         }
         assert!(settings.hotkey == K && prefs.take_back_summon);
-        assert_eq!(shot_settings::capture_of(&dir, false), Some(K));
+        assert_eq!(shot_settings::capture_of(&dir, false), Some(SHOT));
         let out = dir.join("keys.txt");
         setup_keys(&dir, &out).unwrap();
-        let name = crate::hotkeys::text(K);
-        let n = pack(K);
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), format!("summon\t{n}\t{name}\ncapture\t{n}\t{name}\ncapture_default\t{n}\t{name}\ntake_back\n"));
+        let line = |name: &str, hk| format!("{name}\t{}\t{}\n", pack(hk), crate::hotkeys::text(hk));
+        let said = line("summon", K) + &line("capture", SHOT) + &line("capture_default", SHOT) + &line("other", history()) + "take_back\n";
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), said);
         assert_eq!(read(&dir), Some(Choices { plugins: vec!["tinyimg".into()], ..Choices::default() }));
 
-        // A combination the history has is not taken.
-        std::fs::write(dir.join(FILE), format!("summon\t{}\n", pack(K))).unwrap();
-        let mut other = Settings::default();
+        // A combination the history has is not taken, nor one for both.
         let store = Store::open(&dir).unwrap();
-        take_hotkeys(&store, K, &mut other, &mut prefs);
-        assert_eq!(other, Settings::default());
-        assert!(!dir.join(FILE).exists());
+        for (summon, capture) in [(history(), history()), (THIRD, THIRD), (history(), K)] {
+            std::fs::write(dir.join(FILE), format!("summon\t{}\ncapture\t{}\n", pack(summon), pack(capture))).unwrap();
+            let before = settings.clone();
+            take_hotkeys(&store, &mut settings, &mut prefs);
+            assert_eq!(settings, before);
+            assert!(!dir.join(FILE).exists());
+        }
+        assert_eq!(shot_settings::capture_of(&dir, false), Some(THIRD), "the capture has the one meant for both");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A settings file that cannot be written (a folder has the name it is written under first): the choice stays for
+    /// the next start, past what becomes of the plug-ins, and holds for this one.
+    #[test]
+    fn a_hotkey_that_could_not_be_saved_waits_for_the_next_start() {
+        let dir = folder("unsaved");
+        let blocked = |file: &str| dir.join(file).with_extension("json.tmp");
+        for file in [Group::Launcher.file(), "screenshot.json"] {
+            std::fs::create_dir_all(blocked(file)).unwrap();
+        }
+        let text = format!("summon\t{}\ncapture\t{}\ntake_back\nplugin\ttinyimg\n", pack(K), pack(SHOT));
+        std::fs::write(dir.join(FILE), &text).unwrap();
+        let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
+        let store = Store::open(&dir).unwrap();
+        take_hotkeys(&store, &mut settings, &mut prefs);
+        assert_eq!(settings.hotkey, K);
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
+        assert_eq!(settled(&dir, &["tinyimg".into()]), Left::Waits { told: false });
+        assert_eq!(settled(&dir, &[]), Left::GivenUp);
+        assert_eq!(read(&dir), Some(Choices { summon: Some(K), capture: Some(SHOT), take_back: true, ..Choices::default() }));
+
+        // Only what is saved goes.
+        std::fs::remove_dir(blocked(Group::Launcher.file())).unwrap();
+        take_hotkeys(&store, &mut settings, &mut prefs);
+        assert_eq!(read(&dir), Some(Choices { capture: Some(SHOT), ..Choices::default() }));
+        assert!(matches!(group(&dir, Group::Launcher), Value::Launcher(s) if s.hotkey == K));
+        std::fs::remove_dir(blocked("screenshot.json")).unwrap();
+        take_hotkeys(&store, &mut settings, &mut prefs);
+        assert!(!dir.join(FILE).exists() && keys(&dir).take_back);
+        assert_eq!(shot_settings::capture_of(&dir, false), Some(SHOT));
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

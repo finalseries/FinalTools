@@ -75,8 +75,6 @@ pub(super) struct ResultWindow {
     pub(super) id: u64,
     /// The language to read the picture in again.
     pub(super) asked: Option<Option<String>>,
-    /// The one that was asked for last, for when it has been read.
-    awaited: Option<String>,
     // Before the window it locks, and both before the state they point to.
     confirm: Option<Confirm>,
     window: Window,
@@ -93,7 +91,7 @@ pub(super) struct State {
     /// The part of the width that the picture has.
     share: Cell<f32>,
     /// Whether the picture is there at all.
-    pictured: Cell<bool>,
+    pub(super) pictured: Cell<bool>,
     /// While the divider is dragged: from its left edge to the pointer.
     dividing: Cell<Option<i32>>,
     label: HWND,
@@ -325,7 +323,7 @@ impl ResultWindow {
                 page: RefCell::new(read.page),
                 installed: RefCell::new(read.installed),
                 used: RefCell::new(read.language),
-                wanted: RefCell::new(stored.language),
+                wanted: RefCell::new(read.wanted),
                 layout_used: Cell::new(stored.layout),
                 reading: Cell::new(false),
                 document: RefCell::new(document),
@@ -340,7 +338,6 @@ impl ResultWindow {
             let result = Self {
                 id,
                 asked: None,
-                awaited: None,
                 confirm: None,
                 window,
                 state,
@@ -425,16 +422,20 @@ impl ResultWindow {
         self.state.tell();
     }
 
-    /// The same picture in another language.
+    /// The same picture in another language. Everything stays as it is if the
+    /// new text cannot be shown.
     pub fn read(&mut self, read: Read) {
         let s = &self.state;
+        if !s.show_text(&read.page, s.layout_used.get()) {
+            return;
+        }
         s.picture
             .set_words(s.pane.get(), read.page.areas().collect());
         s.page.replace(read.page);
         s.installed.replace(read.installed);
         s.used.replace(read.language);
-        s.wanted.replace(self.awaited.take());
-        s.lay_out(s.layout_used.get());
+        s.wanted.replace(read.wanted);
+        s.tell();
         self.copy_if_wanted();
     }
 
@@ -471,10 +472,7 @@ impl ResultWindow {
                 },
                 Event::Copy(writing) => self.writing = Some(writing),
                 Event::Notice(notice) => notify(notice),
-                Event::Language(tag) => {
-                    self.awaited.clone_from(&tag);
-                    self.asked = Some(tag);
-                }
+                Event::Language(tag) => self.asked = Some(tag),
             }
         }
         if let Some(choice) = self.confirm.as_ref().and_then(Confirm::choice) {

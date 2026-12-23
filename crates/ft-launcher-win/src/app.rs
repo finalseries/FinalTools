@@ -631,7 +631,7 @@ pub fn run(opts: Options) -> i32 {
         watch
     });
     let Start { mut settings, clip: clip_settings, actions: action_settings, mut prefs, report } = store.cutoff();
-    setup::take_hotkeys(&store, clip_settings.hotkey, &mut settings, &mut prefs);
+    setup::take_hotkeys(&store, &mut settings, &mut prefs);
     pr9::start_log(&opts.data_dir, prefs.verbose_log);
     // 04's PR 9: a reset clipboard group removes nothing already recorded until the person confirms it.
     pr9::hold_from(&opts.data_dir, &report);

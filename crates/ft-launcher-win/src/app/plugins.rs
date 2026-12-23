@@ -5659,7 +5659,8 @@ struct Wanted {
     /// The index was asked for since the first of them.
     asked: bool,
     done: Vec<String>,
-    failed: Vec<String>,
+    /// With why each could not be had.
+    failed: Vec<(String, String)>,
     /// The installer's own, whose outcome is said in a notice and kept in its file.
     setup: Vec<String>,
 }
@@ -5675,7 +5676,7 @@ impl Wanted {
 
     fn add(&mut self, id: &str) {
         if !self.has(id) {
-            self.failed.retain(|f| f != id);
+            self.failed.retain(|(f, _)| f != id);
             self.ids.push(id.to_string());
         }
     }
@@ -5940,9 +5941,10 @@ pub(super) fn drain() {
     }
 }
 
-/// The plug-ins chosen in the installer that are not here yet. A development build reaches no store and leaves them.
+/// The plug-ins chosen in the installer that are not here yet. Where no store is reached, in a development build or
+/// with 允许连接插件商店 off, they are left, and the start does not count as a try.
 pub(super) fn take_setup(data_dir: &Path) {
-    if with_live(|l| l.releases.is_none()).unwrap_or(true) {
+    if !with_live(|l| l.releases.is_some() && l.key.is_some() && l.record.store_allowed).unwrap_or(false) {
         return;
     }
     let ids = super::setup::plugins(data_dir);
@@ -5963,7 +5965,7 @@ fn go_on() {
         Again,
         Index,
         Install(String, Version),
-        Done(Wanted, String),
+        Done(Wanted),
     }
     loop {
         let next = with_live(|l| {
@@ -5972,17 +5974,14 @@ fn go_on() {
             }
             let here = |id: &str| l.found.iter().any(|f| f.id == id && f.plugin.is_ok());
             if let Some(id) = l.wanted.now.take() {
-                let ok = here(&id);
-                if ok { &mut l.wanted.done } else { &mut l.wanted.failed }.push(id);
+                if here(&id) {
+                    l.wanted.done.push(id);
+                } else {
+                    l.wanted.failed.push((id, l.line.clone()));
+                }
                 return Some(Next::Again);
             }
-            let Some(id) = l.wanted.ids.first().cloned() else {
-                let why = match (&l.index, &l.index_failed) {
-                    (None, Some(failed)) if l.line.is_empty() => failed.line(),
-                    _ => l.line.clone(),
-                };
-                return Some(Next::Done(std::mem::take(&mut l.wanted), why));
-            };
+            let Some(id) = l.wanted.ids.first().cloned() else { return Some(Next::Done(std::mem::take(&mut l.wanted))) };
             let listed = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).map(|e| e.version);
             if !here(&id) && listed.is_none() && !l.wanted.asked {
                 l.wanted.asked = true;
@@ -5999,10 +5998,16 @@ fn go_on() {
                     Next::Install(id, version)
                 }
                 None => {
+                    // Not in the list at hand: a list that could not be had is why, not the plug-in.
+                    let why = match &l.index_failed {
+                        Some(failed) => failed.line(),
+                        None if l.index.is_some() => text::NOT_LISTED.to_string(),
+                        None => l.line.clone(),
+                    };
                     if l.index.is_some() {
-                        l.line = text::NOT_LISTED.to_string();
+                        l.line.clone_from(&why);
                     }
-                    l.wanted.failed.push(id);
+                    l.wanted.failed.push((id, why));
                     Next::Again
                 }
             })
@@ -6013,8 +6018,8 @@ fn go_on() {
             Some(Next::Again) => {}
             Some(Next::Index) => start_index(),
             Some(Next::Install(id, version)) => start_install(&id, version),
-            Some(Next::Done(wanted, why)) => {
-                wanted_done(&wanted, &why);
+            Some(Next::Done(wanted)) => {
+                wanted_done(&wanted);
                 return;
             }
         }
@@ -6022,9 +6027,17 @@ fn go_on() {
 }
 
 /// What came of the installer's plug-ins is said once, since no page shows it; 快速设置 shows its own.
-fn wanted_done(wanted: &Wanted, why: &str) {
-    let of_setup = |ids: &[String]| ids.iter().filter(|id| wanted.setup.contains(id)).cloned().collect::<Vec<_>>();
-    let (done, failed) = (of_setup(&wanted.done), of_setup(&wanted.failed));
+fn wanted_done(wanted: &Wanted) {
+    let done: Vec<_> = wanted.done.iter().filter(|id| wanted.setup.contains(id)).cloned().collect();
+    let failed: Vec<_> = wanted.failed.iter().filter(|(id, _)| wanted.setup.contains(id)).map(|(id, _)| id.clone()).collect();
+    // Those with the same reason together, in the order they were tried.
+    let mut why: Vec<(&str, Vec<String>)> = Vec::new();
+    for (id, reason) in wanted.failed.iter().filter(|(id, _)| failed.contains(id)) {
+        match why.iter_mut().find(|(r, _)| r == reason) {
+            Some((_, ids)) => ids.push(id.clone()),
+            None => why.push((reason, vec![id.clone()])),
+        }
+    }
     if done.is_empty() && failed.is_empty() {
         return;
     }
@@ -6037,11 +6050,12 @@ fn wanted_done(wanted: &Wanted, why: &str) {
     }
     if !failed.is_empty() {
         use super::setup::Left;
-        log(&format!("plugins: of the installer's, not installed: {} ({why}) {left:?}", failed.join(", ")));
+        log(&format!("plugins: of the installer's, not installed: {why:?} {left:?}"));
+        let each = |how: &str| why.iter().map(|(why, ids)| format!("插件{}{how}：{why}", names(ids))).collect::<String>();
         match left {
             Left::Waits { told: true } => {}
-            Left::Waits { told: false } => said.push(format!("插件{}还没有装上：{why}下次启动时会再试，也可以到「设置 › 快速设置」安装。", names(&failed))),
-            Left::GivenUp => said.push(format!("插件{}没有装上：{why}需要时可以到「设置 › 快速设置」安装。", names(&failed))),
+            Left::Waits { told: false } => said.push(format!("{}下次启动时会再试，也可以到「设置 › 快速设置」安装。", each("还没有装上"))),
+            Left::GivenUp => said.push(format!("{}需要时可以到「设置 › 快速设置」安装。", each("没有装上"))),
         }
     }
     if !said.is_empty() {
@@ -6845,8 +6859,14 @@ mod tests {
             signed(&pair, &index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] })).into_iter().map(|(url, answer)| (url.replace(R, &releases), answer)).collect();
         files.insert(zip, (200, bytes));
         let origin = releases.strip_suffix("/r").unwrap().to_string();
-        std::thread::spawn(move || {
+        let port = listener.local_addr().unwrap().port();
+        let over = Arc::new(AtomicBool::new(false));
+        let stop = over.clone();
+        let server = std::thread::spawn(move || {
             for stream in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 let Ok(mut stream) = stream else { continue };
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
@@ -6879,12 +6899,32 @@ mod tests {
         assert!(said.len() == 1 && said[0].contains("「echo」") && said[0].contains("「ghost」") && said[0].contains(text::NOT_LISTED), "{said:?}");
         assert_eq!(super::super::setup::plugins(&dir), ["ghost"]);
 
-        // The store switched off: nothing is asked, and the choice waits.
-        begin("plugin\techo\n");
-        with_live(|l| l.record.store_allowed = false);
+        // The store switched off: nothing is asked, and the choice waits, however many starts that lasts.
+        let kept = "plugin\techo\nplugin\tghost\nstarts\t4\n";
+        begin(kept);
+        for _ in 0..5 {
+            with_live(|l| l.record.store_allowed = false);
+            take_setup(&dir);
+            assert!(with_live(|l| l.job.is_none() && !l.wanted.busy()).unwrap());
+        }
+        assert_eq!(std::fs::read_to_string(dir.join(super::super::setup::FILE)).unwrap(), kept);
+        assert!(SAID.with(|s| s.borrow().is_empty()));
+
+        // Each is said with its own reason: a list is at hand and the package cannot be had, the other is not in it.
+        let _ = std::fs::remove_dir_all(install::plugin_dir(&install::folder(&dir), "echo"));
+        begin("plugin\techo\nplugin\tghost\nplugin\twraith\n");
+        with_live(|l| {
+            let mut e = entry_of(&manifest(), b"another package");
+            e.package.url = e.package.url.replace(R, &releases);
+            l.index = Some((index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), now_secs()));
+            l.wanted.asked = true;
+        });
         take_setup(&dir);
-        assert!(!has() && with_live(|l| l.job.is_none()).unwrap());
-        assert_eq!(super::super::setup::plugins(&dir), ["echo"]);
+        wait_and_drain();
+        let said = SAID.with(|s| s.borrow().clone());
+        let not_listed = format!("插件「ghost」「wraith」还没有装上：{}", text::NOT_LISTED);
+        assert!(said.len() == 1 && said[0].starts_with("插件「echo」还没有装上：") && said[0].contains(&not_listed), "{said:?}");
+        assert_eq!(said[0].matches(text::NOT_LISTED).count(), 1);
 
         // From the page.
         begin("");
@@ -6895,6 +6935,9 @@ mod tests {
         assert!(has() && with_live(|l| !l.wanted.busy() && l.job.is_none()).unwrap());
         assert!(SAID.with(|s| s.borrow().is_empty()));
         LIVE.with(|l| *l.borrow_mut() = None);
+        over.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
