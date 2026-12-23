@@ -1228,16 +1228,17 @@ impl PluginLoop {
         while let Ok(call) = self.calls.try_recv() {
             self.sort(call);
         }
-        let looked = std::mem::take(&mut self.looked);
-        if self.may_look() && !(looked && self.may_hand_on()) {
+        if self.may_look() && !(self.looked && self.may_hand_on()) {
             (self.look, self.looked) = (false, true);
             let Some(running) = self.running.as_mut() else { return self.finish() };
             let result = running.more();
             return self.came(0, result);
         }
+        // Until then the look before still counts as the last: more to look at may come while the window takes its time.
         if !self.may_hand_on() {
             return Turn::Did;
         }
+        self.looked = false;
         let Some(mut call) = self.waiting.pop_front() else { return Turn::Did };
         let mut n = 1;
         while matches!(call, Call::Input(_)) && matches!(self.waiting.front(), Some(Call::Input(_))) {
@@ -1342,13 +1343,19 @@ impl PluginLoop {
         let actions = match result {
             Ok(actions) => actions,
             Err(fault) => {
-                self.tell(Err(fault), true);
+                if self.closing {
+                    log(&format!("plugin {}: stopped as it closed; {fault:?}", self.id));
+                } else {
+                    self.tell(Err(fault), true);
+                }
                 return self.finish();
             }
         };
         let Some(running) = self.running.as_deref() else { return self.finish() };
         let s = steps(running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
-        if s.iter().any(|s| matches!(s, Step::Close)) && !self.closing {
+        if self.closing {
+            // The panel is gone: the window has no use for what still comes, and nothing would hold it back.
+        } else if s.iter().any(|s| matches!(s, Step::Close)) {
             self.tell(Ok(s), true);
             // It closed its panel itself, and has the same time to end as when the person does.
             self.closing = true;
@@ -1358,7 +1365,7 @@ impl PluginLoop {
                 return self.finish();
             }
         } else if !s.is_empty() || (self.owed > 0 && !self.at_work()) {
-            self.tell(Ok(s), self.closing);
+            self.tell(Ok(s), false);
         }
         if self.closing && !self.at_work() {
             return self.finish();
@@ -3558,9 +3565,17 @@ mod panel_tests {
         EXE.get_or_init(|| {
             let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
             let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let built = std::process::Command::new(cargo).args(["build", "-p", "ft-plugin-echo", "--bin", "echo-plugin", "--target-dir", "target/plugins"]).current_dir(workspace).status();
-            assert!(built.is_ok_and(|s| s.success()), "the example plug-in builds");
-            workspace.join("target/plugins/debug/echo-plugin.exe")
+            let built = std::process::Command::new(cargo)
+                .args(["build", "-p", "ft-plugin-echo", "--bin", "echo-plugin", "--target-dir", "target/plugins", "--message-format", "json-render-diagnostics"])
+                .current_dir(workspace)
+                .stderr(std::process::Stdio::inherit())
+                .output()
+                .expect("cargo runs");
+            assert!(built.status.success(), "the example plug-in builds");
+            // Where cargo says it is, which a target chosen in its settings changes.
+            let said = String::from_utf8(built.stdout).unwrap();
+            let exe = said.lines().filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"')).map(|(exe, _)| exe.replace(r"\\", r"\")).next_back();
+            PathBuf::from(exe.expect("cargo names the program"))
         })
     }
 
@@ -3897,12 +3912,25 @@ mod panel_tests {
         let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
         assert!(p.open_row(0, "p").is_some());
         run_dry(&mut p, &tasks, &mut |_, _| {});
+        let look = |p: &Plugins| p.open.as_ref().unwrap().calls.as_ref().unwrap().send(Call::Look).unwrap();
         p.input("a");
+        for _ in 0..2 {
+            look(&p);
+            turn_at(&tasks, 0);
+        }
+        assert_eq!(*seen.lock().unwrap(), [Got::Open, Got::Input("a".into())]);
+        // Nor when the next comes each time before the window took the last.
+        look(&p);
+        p.input("b");
+        turn_at(&tasks, 0);
+        let back = p.results.try_recv().unwrap();
+        p.take(back);
+        turn_at(&tasks, 0);
         for _ in 0..2 {
             p.open.as_ref().unwrap().calls.as_ref().unwrap().send(Call::Look).unwrap();
             turn_at(&tasks, 0);
         }
-        assert_eq!(*seen.lock().unwrap(), [Got::Open, Got::Input("a".into())]);
+        assert_eq!(seen.lock().unwrap().last(), Some(&Got::Input("b".into())));
         p.close();
         run_dry(&mut p, &tasks, &mut |_, _| {});
     }
@@ -4540,7 +4568,8 @@ mod panel_tests {
     fn by_store(data: &Path, id: &str, mark: &str) {
         let file = data.join(record::FILE);
         let mut record = install::read_record(&StdFs, &file).unwrap().unwrap();
-        record.plugins.entry(id.into()).or_default().placed = Some(mark.into());
+        let place = StdFs.place(&data.join("plugins").join(id)).unwrap();
+        record.plugins.entry(id.into()).or_default().placed = Some(install::folder_name(mark, &place));
         install::write_record(&StdFs, &file, &record).unwrap();
     }
 
@@ -5123,7 +5152,8 @@ mod panel_tests {
         let mark = std::fs::read_to_string(data.join("plugins").join("kw").join(ft_plugin_store::install::MARK)).unwrap();
         for bad in [vec!["has space".to_string()], vec!["a".to_string(), "a".to_string()], Vec::new()] {
             let mut r = Record::default();
-            r.plugins.insert("kw".into(), record::Settings { keywords: Some(bad.clone()), install: Some(mark.clone()), placed: Some(mark.clone()), ..Default::default() });
+            let placed = with_live(|l| l.record.settings("kw").placed).unwrap();
+            r.plugins.insert("kw".into(), record::Settings { keywords: Some(bad.clone()), install: Some(mark.clone()), placed, ..Default::default() });
             std::fs::write(data.join(record::FILE), record::encode(&r)).unwrap();
             let p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
             assert_eq!(row_names(&p, "kw"), ["Kw"], "{bad:?}: the manifest's keyword");

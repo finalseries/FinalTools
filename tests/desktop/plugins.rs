@@ -493,7 +493,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
         // As the store leaves one it installed, which starts without being asked about.
         std::fs::write(to.join(install::MARK), "1").unwrap();
         let mut r = record::Record::default();
-        r.plugins.insert(m.id.clone(), record::Settings { install: Some("1".into()), placed: Some("1".into()), ..Default::default() });
+        r.plugins.insert(m.id.clone(), record::Settings { install: Some("1".into()), placed: Some(install::folder_name("1", &install::Fs::place(&install::StdFs, &to).unwrap())), ..Default::default() });
         std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
         (m.id.clone(), m.keywords[0].clone(), m.name.clone())
     });

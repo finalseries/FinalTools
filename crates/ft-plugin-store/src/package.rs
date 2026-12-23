@@ -110,6 +110,11 @@ pub fn is_program(bytes: &[u8]) -> bool {
         if size < OPTIONAL || word(optional)? != PE32_PLUS || !SUBSYSTEMS.contains(&word(optional + 68)?) || long(optional + OPTIONAL - 4)? > (size - OPTIONAL) / 8 {
             return None;
         }
+        // `SectionAlignment`, `FileAlignment`, `SizeOfImage`: how it is laid out in memory, and how much of that it needs.
+        let (section, file, image) = (long(optional + 32)?, long(optional + 36)?, long(optional + 56)?);
+        if !section.is_power_of_two() || !file.is_power_of_two() || section < file || image == 0 {
+            return None;
+        }
         let table = part(optional + size, sections * SECTION)?;
         let there = |section: &[u8]| {
             let at = |offset: usize| Some(u32::from_le_bytes(section.get(offset..offset + 4)?.try_into().ok()?) as usize);
@@ -176,6 +181,8 @@ pub(crate) mod tests {
         // One section, after an optional header without directories; its 16 bytes are the last of the file.
         (b[0x46], b[0x54], b[0x56]) = (1, 112, 0x22);
         (b[0x58], b[0x59], b[0x58 + 68]) = (0x0b, 0x02, 3);
+        // Aligned to 4096 and 512 bytes, two pages in memory.
+        (b[0x58 + 33], b[0x58 + 37], b[0x58 + 57]) = (0x10, 0x02, 0x20);
         (b[0xc8 + 16], b[0xc8 + 20]) = (0x10, 0xf0);
         b
     };
@@ -292,6 +299,8 @@ pub(crate) mod tests {
         assert!(!with(0x46, 0) && !with(0x46, 2) && !with(0x47, 1), "no section, or a table that goes on past the file");
         assert!(!with(0x54, 111) && !with(0x55, 1), "an optional header too short, or longer than the file");
         assert!(!with(0x58 + 108, 1), "a directory it has no room for");
+        assert!(!with(0x58 + 33, 0) && !with(0x58 + 37, 0) && !with(0x58 + 57, 0), "no alignment, no size in memory");
+        assert!(!with(0x58 + 33, 0x30) && !with(0x58 + 37, 0x20), "an alignment that is none, or finer in memory than in the file");
         assert!(!with(0xc8 + 16, 0x11) && !with(0xc8 + 20, 0xf1) && !with(0xc8 + 23, 0xff), "a section past the end");
         assert!(with(0xc8 + 16, 0), "one with nothing in the file");
         // This test is one.

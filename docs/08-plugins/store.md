@@ -184,12 +184,12 @@ rules above give then is that every step that cannot ask the disk changes nothin
 it could not settle for the next one.
 
 `plugins.json` in the data folder (`record`, `{ "v": 1, "data": { "store_allowed": true, "plugins": { "<id>": {
-"keywords": […]?, "install": "<mark>"?, "placed": "<mark>"?, "allowed": "<mark> <place>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
+"keywords": […]?, "install": "<mark>"?, "placed": "<mark> <place>"?, "allowed": "<mark> <place>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
 keywords the person chose over the manifest's (checked as the manifest checks them: 1 to 8, each 1 to 32
 characters without white space, distinct; the field splits on white space only, so a comma is part of a keyword).
 Keywords saved that are the manifest's own are stored as no choice at all, so they follow the manifest when an update
-changes it. Removing a plug-in removes its entry. `placed` is the mark
-of the installation the store itself made: written by an install or an update alone, never from what a folder says of itself, so
+changes it. Removing a plug-in removes its entry. `placed` is the folder
+the store itself made, by its mark and its place on the disk (`install::folder_name`): written by an install or an update alone, never from what a folder says of itself, so
 that a folder copied from elsewhere with a mark in it is asked about, and so is a first install whose write of this file never
 happened. `allowed` is a folder the store did not make that the person let run with 允许运行: its mark (`.install`, or this
 program's own `.kept`, `panel.md`, section 6) and its place on the disk (`Fs::place`). Another folder in its place, a copy with

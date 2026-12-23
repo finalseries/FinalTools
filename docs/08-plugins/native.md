@@ -133,7 +133,7 @@ count from now on; background plug-ins get `quit` before the installer starts.
 
 ## 5. Installing, and what the person is told
 
-- **Package.** `entry` must begin with `MZ` and be a 64-bit Windows program, whole. The limits stay
+- **Package.** `entry` must begin with `MZ` and be a 64-bit Windows program, whole and laid out to be loaded. The limits stay
   (64 MiB a file, 96 MiB in all). Other files may lie beside it, DLLs among them.
 - **Before any change on disk** the process is ended and its exit waited for. `withdraw` stops it today without waiting, which
   was enough while the module was only read into memory. A running program does not stop the folder's rename (tried,
@@ -145,9 +145,9 @@ count from now on; background plug-ins get `quit` before the installer starts.
 - **An update that becomes a background plug-in** asks first, as an update that added permissions did.
 - **A folder the store did not put there** is listed with 不是从商店安装 and is not started until the person allows it once.
   Which ones the store made is what `plugins.json` says (`placed`), not the mark in the folder: a folder copied from
-  elsewhere brings its mark along. The answer is for the folder the page showed and no other: it is kept in `plugins.json`
-  with that folder's mark and its place on the disk (volume and file number, which a rename keeps and a copy has not), and
-  one that changed since the page showed it is not allowed but shown again. Marks, manifest and answer are looked at once
+  elsewhere brings its mark along. The answer is for the folder the page showed and no other: one that changed since is not
+  allowed but shown again. Both `placed` and the answer hold the folder's mark and its place on the disk (volume, file number
+  and time of making, which a rename keeps and a copy has not). Marks, manifest and answer are looked at once
   more right before a start, with the program held open so that neither it nor its folder is replaced until it runs. A
   `plugins.json` that cannot be read starts nothing.
 - **已安装** shows for each running plug-in its memory and 结束, and for a background one the switch 在后台运行. The memory is

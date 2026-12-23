@@ -437,7 +437,7 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     let fs = Fake::default();
     let mut record = Record::default();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "1").unwrap();
-    assert_eq!(record.settings("echo"), Settings { install: Some("1".into()), placed: Some("1".into()), ..Settings::default() });
+    assert_eq!(record.settings("echo"), Settings { install: Some("1".into()), placed: Some("1 0".into()), ..Settings::default() });
     set_keywords(&fs, &plugins(), &mut record, "echo", Some(vec!["mine".into()])).unwrap();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "2").unwrap();
     assert!(record.settings("echo").keywords.is_some(), "an update keeps the settings");
@@ -449,7 +449,7 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("1".into()), ..Settings::default() });
     let fs = Fake::default();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "4").unwrap();
-    assert_eq!(record.settings("echo"), Settings { install: Some("4".into()), placed: Some("4".into()), ..Settings::default() });
+    assert_eq!(record.settings("echo"), Settings { install: Some("4".into()), placed: Some("4 0".into()), ..Settings::default() });
     // A start sees it too, before any install: the folder's mark is not the settings' own, so the folder's
     // installation gets settings of its own.
     record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("1".into()), ..Settings::default() });
@@ -462,7 +462,7 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     assert!(started.forgotten.is_empty() && started.recorded == ["echo"]);
     assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()), ..Settings::default() });
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "5").unwrap();
-    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()), placed: Some("4".into()), ..Settings::default() });
+    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()), placed: Some("4 0".into()), ..Settings::default() });
 }
 
 /// Settings of the person's own: keywords chosen.
@@ -598,6 +598,9 @@ fn a_folder_put_there_by_hand_runs_once_allowed_and_only_that_one() {
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "1").unwrap();
     let found = || scan(&fs, &plugins()).unwrap().remove(0);
     assert!(may(&record) && found().from_store(&record));
+    fs.place.set(3);
+    assert!(!may(&record) && !found().from_store(&record), "a copy of the store's");
+    fs.place.set(0);
     assert!(found().mark.is_some() && !may(&Record::default()) && !found().from_store(&Record::default()));
     let mut started = Record::default();
     start(&fs, &plugins(), Some(&mut started));

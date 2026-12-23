@@ -85,11 +85,16 @@ fn read_if_there(fs: &dyn Fs, p: &Path, max: usize) -> io::Result<Option<Vec<u8>
 pub fn read_mark(fs: &dyn Fs, dir: &Path) -> io::Result<Option<String>> {
     let Some(bytes) = read_if_there(fs, &dir.join(MARK), MAX_MARK)? else { return Ok(None) };
     let text = String::from_utf8(bytes).unwrap_or_default();
-    Ok((!text.is_empty() && text.len() <= MAX_MARK && text.bytes().all(|b| b.is_ascii_digit())).then_some(text))
+    Ok(is_mark(&text).then_some(text))
 }
 
 /// The longest mark.
 const MAX_MARK: usize = 40;
+
+/// Whether this is a mark of the installer's.
+pub fn is_mark(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_MARK && text.bytes().all(|b| b.is_ascii_digit())
+}
 
 /// The file the program puts in a folder that has no [`MARK`] (one put there by hand), to name the installation what it
 /// keeps for the plug-in belongs to. An update carries it over beside the mark it gives the folder.
@@ -574,7 +579,8 @@ pub fn install_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, packag
         *settings = record::Settings::default();
     }
     settings.install = Some(placed.mark.clone());
-    settings.placed = Some(placed.mark.clone());
+    // One the disk will not tell from another is asked about before it runs.
+    settings.placed = fs.place(&placed.target).ok().map(|place| folder_name(&placed.mark, &place));
     Ok(placed)
 }
 
@@ -777,6 +783,12 @@ pub fn start(fs: &dyn Fs, plugins: &Path, record: Option<&mut Record>) -> Starte
     started
 }
 
+/// How a folder is written down that something is to hold for and for no other: its mark, and which folder it is
+/// ([`Fs::place`]).
+pub fn folder_name(mark: &str, place: &str) -> String {
+    format!("{mark} {place}")
+}
+
 /// One folder under `plugins/` named like an id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
@@ -794,16 +806,17 @@ pub struct Found {
 }
 
 impl Found {
-    /// Whether the store put it there, by what the store wrote down when it did. The mark alone does not tell: a folder
-    /// copied from elsewhere brings one along.
+    /// Whether the store put it there, by what the store wrote down when it did: the mark and which folder. The mark
+    /// alone does not tell, for a folder copied from elsewhere brings one along.
     pub fn from_store(&self, record: &Record) -> bool {
-        self.mark.is_some() && record.plugins.get(&self.id).is_some_and(|s| s.placed == self.mark)
+        let (Some(mark), Some(place)) = (&self.mark, &self.place) else { return false };
+        record.plugins.get(&self.id).is_some_and(|s| s.placed == Some(folder_name(mark, place)))
     }
 
     /// What is written down when the person allows this folder: its mark, and which folder it is, so that a copy put in
     /// its place, mark and all, is asked about again. None before it has a mark.
     pub fn allowance(&self) -> Option<String> {
-        Some(format!("{} {}", self.kept.as_ref().or(self.mark.as_ref())?, self.place.as_ref()?))
+        Some(folder_name(self.kept.as_ref().or(self.mark.as_ref())?, self.place.as_ref()?))
     }
 
     /// Whether it may be started: one put there by hand only once the person allowed it, this folder and no other.

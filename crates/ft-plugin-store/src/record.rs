@@ -26,7 +26,7 @@ pub struct Settings {
     /// before the mark existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<String>,
-    /// The mark of the installation the store itself made or updated: a folder with that mark runs without being asked
+    /// The folder the store itself made or updated ([`crate::install::folder_name`]): it runs without being asked
     /// about. Unlike `install` it is never taken from what a folder says of itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed: Option<String>,

@@ -58,7 +58,7 @@ fn main() {
         // As someone types: the two processes are at rest in between.
         std::thread::sleep(Duration::from_millis(20));
         let began = Instant::now();
-        host.input(&i.to_string());
+        host.input(&(i % 10).to_string());
         done(&mut host, &woken);
         trips.push(began.elapsed());
     }

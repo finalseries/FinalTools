@@ -45,6 +45,11 @@ fn disk() -> MutexGuard<'static, ()> {
     DISK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether this is a mark of this module's.
+fn is_own(mark: &str) -> bool {
+    mark.strip_prefix(OWN).is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Where one plug-in's record is, and the installation it belongs to: one panel's, which reads the record when it
 /// opens and saves it after.
 #[derive(Clone, Debug)]
@@ -77,11 +82,10 @@ impl Keeper {
     /// installer's; `None` when neither was made yet. An error when that cannot be told: a record saved under no mark would be taken for another
     /// installation's once the mark is read again.
     fn installation(&self) -> io::Result<Option<String>> {
-        let longest = OWN.len() + 32;
-        match StdFs.read(&self.folder.join(OWN_MARK), longest) {
+        match StdFs.read(&self.folder.join(OWN_MARK), OWN.len() + 32) {
             Ok(bytes) => String::from_utf8(bytes)
                 .ok()
-                .filter(|m| m.len() == longest && m.strip_prefix(OWN).is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit())))
+                .filter(|m| is_own(m))
                 .map(Some)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{OWN_MARK} in its folder is not a mark"))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => install::read_mark(&StdFs, &self.folder),
@@ -283,11 +287,16 @@ fn stale_of(data_dir: &Path, id: &str) -> PathBuf {
 fn installed_as(data_dir: &Path, id: &str) -> io::Result<Option<String>> {
     let keeper = Keeper::new(data_dir, id);
     match keeper.installation() {
-        Ok(Some(mark)) => Ok(Some(format!("{mark} {}", StdFs.place(&keeper.folder)?))),
+        Ok(Some(mark)) => Ok(Some(install::folder_name(&mark, &StdFs.place(&keeper.folder)?))),
         Ok(None) => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Whether this is what [`installed_as`] says of some plug-in, whole.
+fn is_installed_as(of: &str) -> bool {
+    of.split_once(' ').is_some_and(|(mark, place)| (is_own(mark) || install::is_mark(mark)) && ft_win_common::files::is_place(place))
 }
 
 /// The note, if there is one; what is not text is none that [`settle`] understands.
@@ -366,7 +375,7 @@ pub fn set_aside(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
 /// plug-in is not to be started, and its folder stays until the plug-in is removed.
 pub fn settle(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     let Some(of) = noted(data_dir, id)? else { return Ok(None) };
-    if of != REMOVED && !of.contains(' ') {
+    if of != REMOVED && !is_installed_as(&of) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the note on its folder is not one"));
     }
     if installed_as(data_dir, id)? == Some(of) {
@@ -419,7 +428,7 @@ pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) -> Vec<PathBuf> 
             Some("bin") => !installed(id),
             Some("tmp") => true,
             // Its folder may still be there, and is then looked at too: written again when it does not move.
-            Some(STALE) => !installed(id) && !folder_of(data_dir, id).exists(),
+            Some(STALE) => !installed(id) && std::fs::symlink_metadata(folder_of(data_dir, id)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
             _ => false,
         };
         if gone {
@@ -790,10 +799,16 @@ mod tests {
         assert!(settle(&dir, "p").unwrap().is_some() && !folder.exists());
         std::fs::create_dir_all(&folder).unwrap();
         // A note that is none moves nothing, until the plug-in is removed.
-        for odd in [&b""[..], b"18", b"\xff 1"] {
+        let good = installed_as(&dir, "p").unwrap().unwrap();
+        for odd in ["", "18", "18 ", " ", &good[1..], &good[..good.len() - 1], &format!("{good} "), &good.replace(' ', "x ")] {
             std::fs::write(stale_of(&dir, "p"), odd).unwrap();
-            assert!(settle(&dir, "p").is_err() && !leaves(&dir, "p").unwrap() && folder.exists(), "{odd:?}");
+            let kept = settle(&dir, "p").is_err() && !leaves(&dir, "p").unwrap() && folder.exists();
+            // Without its first digit the mark is another's.
+            assert_eq!(kept, odd != &good[1..], "{odd:?}");
+            std::fs::create_dir_all(&folder).unwrap();
         }
+        std::fs::write(stale_of(&dir, "p"), b"\xff 1").unwrap();
+        assert!(settle(&dir, "p").is_err());
         assert!(set_aside(&dir, "p").unwrap().is_some() && noted(&dir, "p").unwrap().is_none());
         // While whose it is cannot be told nothing is removed, and nothing noted.
         std::fs::create_dir_all(&folder).unwrap();

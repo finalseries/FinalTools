@@ -336,6 +336,10 @@ end;
 
 const
   PLUGINS = 2;
+  { The host API of the plug-ins, and the most bytes of a plugin.json that are read: API and MAX_MANIFEST of
+    crates/ft-plugin-core, which a test there holds against these. }
+  PLUGIN_API = '2';
+  MAX_MANIFEST = 65536;
   { Combinations as ft-launcher-win's takeback::pack makes them: the key, and a bit for each modifier. }
   WITH_CTRL = $10000;
   WITH_ALT = $20000;
@@ -431,20 +435,26 @@ begin
   Result := AddBackslash(DataRoot) + 'launcher';
 end;
 
-{ The program plugin.json names: the text "entry" of its outermost object, or nothing, as when the file is cut short. Read byte by byte: the file is UTF-8,
-  and every sign that counts here is ASCII. A name with an escape in it is none FinalTools takes. }
+{ What plugin.json says of its program: "entry" of its outermost object, where "api" beside it is the one this version of
+  FinalTools runs; or nothing, as when the file is cut short or longer than FinalTools reads. Read byte by byte: the file is
+  UTF-8, and every sign that counts here is ASCII. }
 function PluginEntry(Manifest: String): String;
 var
   Json: AnsiString;
-  Text, Key, Entry: String;
-  I, C, Depth: Integer;
+  Text, Key, Entry, Api: String;
+  I, C, Depth, Size: Integer;
   Value: Boolean;
 begin
   Result := '';
+  if not FileSize(Manifest, Size) then
+    Exit;
+  if Size > MAX_MANIFEST then
+    Exit;
   if not LoadStringFromFile(Manifest, Json) then
     Exit;
   Key := '';
   Entry := '';
+  Api := '';
   Depth := 0;
   Value := False;
   I := 1;
@@ -468,9 +478,25 @@ begin
         C := Ord(Json[I]);
         if C = 34 then
           Break;
-        Text := Text + Chr(C);
-        if C = 92 then
+        if C = 92 then                   { a backslash: the sign after it, or with a u its number in 4 digits }
+        begin
           I := I + 1;
+          if I > Length(Json) then
+            Exit;
+          C := Ord(Json[I]);
+          if C = 117 then
+          begin
+            if I + 4 > Length(Json) then
+              Exit;
+            C := StrToIntDef('$' + Chr(Ord(Json[I + 1])) + Chr(Ord(Json[I + 2])) + Chr(Ord(Json[I + 3])) + Chr(Ord(Json[I + 4])), -1);
+            if C < 0 then
+              Exit;
+            I := I + 4;
+          end
+          else if (C <> 34) and (C <> 47) and (C <> 92) then
+            C := 32;                     { a line break or the like, which no name has }
+        end;
+        Text := Text + Chr(C);
         I := I + 1;
       end;
       if I > Length(Json) then
@@ -480,16 +506,20 @@ begin
         if not Value then
           Key := Text
         else if Key = 'entry' then
-          Entry := Text;
+          Entry := Text
+        else if Key = 'api' then
+          Exit;                          { a text is no number }
       end;
-    end;
+    end
+    else if (C > 32) and (Depth = 1) and Value and (Key = 'api') then
+      Api := Api + Chr(C);
     I := I + 1;
   end;
-  if Depth = 0 then
+  if (Depth = 0) and (Api = PLUGIN_API) then
     Result := Entry;
 end;
 
-{ With its program: one without it is broken, or was made for an earlier version, and can be installed anew. }
+{ With its program: one without it is broken, or was made for another version, and can be installed anew. }
 function PluginHere(I: Integer): Boolean;
 var
   Folder, Entry: String;

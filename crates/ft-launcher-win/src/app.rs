@@ -7927,7 +7927,8 @@ mod tests {
         .unwrap();
         std::fs::write(folder.join("p.exe"), b"MZ").unwrap();
         std::fs::write(folder.join(".install"), b"1").unwrap();
-        std::fs::write(data.join("plugins.json"), r#"{"v":1,"data":{"store_allowed":true,"plugins":{"late":{"placed":"1"}}}}"#).unwrap();
+        let placed = format!("1 {}", ft_win_common::files::place(&folder).unwrap());
+        std::fs::write(data.join("plugins.json"), format!(r#"{{"v":1,"data":{{"store_allowed":true,"plugins":{{"late":{{"placed":"{placed}"}}}}}}}}"#)).unwrap();
         assert_eq!(scan().plugins().len(), before + 1, "read again, the new one is there");
         let _ = std::fs::remove_dir_all(&data);
     }

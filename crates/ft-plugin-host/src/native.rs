@@ -46,6 +46,9 @@ const LAST_WAIT: Duration = Duration::from_secs(5);
 /// How long the reader has, on its clock, for what a process that ended left in the pipe.
 const LAST_READ: Duration = Duration::from_secs(1);
 
+/// A time to wait that is longer is this, so that when it is over can be told.
+const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// What the person is told when something they typed or dropped is longer than a frame holds.
 pub const TOO_LONG: &str = "内容过长，插件没有收到，请减少后再试";
 
@@ -161,7 +164,10 @@ pub struct Host {
 
 impl Host {
     /// Starts the program. An error means that nothing runs.
-    pub fn start(launch: &Launch, limits: Limits, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Host> {
+    pub fn start(launch: &Launch, mut limits: Limits, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Host> {
+        for time in [&mut limits.time_to_start, &mut limits.time_per_message] {
+            *time = (*time).min(LONGEST);
+        }
         let data_dir = launch.data_dir.to_str().ok_or(io::ErrorKind::InvalidInput)?.to_string();
         let job = Arc::new(Job::leavable()?);
         // From here on a return ends the process with the job.

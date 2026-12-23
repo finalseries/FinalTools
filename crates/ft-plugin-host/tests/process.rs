@@ -3,12 +3,13 @@
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{self, FileOutcome, WriteOutcome};
+use ft_plugin_core::process::ToProcess;
 use ft_plugin_core::ui::{self, Event, Kind};
 use ft_plugin_core::wire;
 use ft_plugin_host::{Action, Dropped, End, Fault, Host, Launch, Limits, Record, Step, QUIT_GRACE};
@@ -19,9 +20,17 @@ fn echo() -> &'static Path {
     EXE.get_or_init(|| {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let built = Command::new(cargo).args(["build", "-p", "ft-plugin-echo", "--bin", "echo-plugin", "--target-dir", "target/plugins"]).current_dir(workspace).status().expect("cargo runs");
-        assert!(built.success(), "the echo plug-in builds as a program");
-        workspace.join("target/plugins/debug/echo-plugin.exe")
+        let built = Command::new(cargo)
+            .args(["build", "-p", "ft-plugin-echo", "--bin", "echo-plugin", "--target-dir", "target/plugins", "--message-format", "json-render-diagnostics"])
+            .current_dir(workspace)
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("cargo runs");
+        assert!(built.status.success(), "the example plug-in builds");
+        // Where cargo says it is, which a target chosen in its settings changes.
+        let said = String::from_utf8(built.stdout).unwrap();
+        let exe = said.lines().filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"')).map(|(exe, _)| exe.replace(r"\\", r"\")).next_back();
+        PathBuf::from(exe.expect("cargo names the program"))
     })
 }
 
@@ -182,6 +191,34 @@ fn a_panel_opens_takes_a_file_writes_one_and_ends_when_told() {
     assert_eq!(end, End::Quit);
     assert!(took < QUIT_GRACE, "it ended by itself, in {took:?}");
     assert!(run.folder.0.join("dropped.txt").exists(), "what it holds was let go first");
+}
+
+/// The pipe may close right behind a `Quit`: the plug-in still ends in its own way.
+#[test]
+fn a_plug_in_told_to_quit_lets_go_of_what_it_holds_though_the_pipe_closes() {
+    use std::io::Write;
+    for n in 0..5 {
+        let folder = Folder::new(&format!("quit-{n}"));
+        let mut child = Command::new(echo()).current_dir(&folder.0).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let mut frames = Vec::new();
+        let hello = ToProcess::Hello { api: ft_plugin_core::API, data_dir: folder.0.to_str().unwrap().into(), dark: false };
+        let open = protocol::ToPlugin::Open { api: ft_plugin_core::API, record: None };
+        for frame in [wire::encode(&hello, &[]), wire::encode(&open, &[]), wire::encode(&ToProcess::Quit, &[])] {
+            frames.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_le_bytes());
+            frames.extend_from_slice(&frame);
+        }
+        child.stdin.take().unwrap().write_all(&frames).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(folder.0.join("dropped.txt").exists(), "{n}");
+    }
+}
+
+#[test]
+fn a_time_without_end_is_only_long() {
+    let limits = Limits { time_to_start: Duration::MAX, time_per_message: Duration::MAX, ..Limits::default() };
+    let mut run = Run::open("for-ever", limits);
+    run.type_in("a");
+    assert_eq!(run.shown(), "a");
 }
 
 #[test]

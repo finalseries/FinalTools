@@ -84,7 +84,7 @@ fn take(which: u32) -> Option<File> {
 }
 
 /// The whole of a plug-in's `main`. One `P` lives as long as the process. Ends with the host: on its `Quit`, or at once,
-/// busy or not, when the pipe from it closes.
+/// busy or not, when the pipe from it closes without one.
 ///
 /// A panic is written to `crash.txt` in the plug-in's folder. On the thread this runs on it ends the process. So does, on
 /// any thread, a message longer than the host takes ([`wire::fits`]).
@@ -103,10 +103,12 @@ pub fn run<P: Plugin>() -> ! {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(Some(frame)) = read_frame(&mut input) {
-            if matches!(wire::decode(&frame), Ok((ToProcess::Quit, _))) {
+            let quit = matches!(wire::decode(&frame), Ok((ToProcess::Quit, _)));
+            if quit {
                 quitting.store(true, Ordering::Relaxed);
             }
-            if tx.send(frame).is_err() {
+            // After a `Quit` the plug-in ends in its own way, also when the pipe closes behind it.
+            if tx.send(frame).is_err() || quit {
                 return;
             }
         }

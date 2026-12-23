@@ -240,10 +240,13 @@ impl Session {
             self.queue.push_front(Outgoing::Message(ToPlugin::Http { request, outcome: HttpOutcome::TooLarge }, Vec::new()));
             return;
         }
-        self.untold |= matches!(message, ToPlugin::Input { .. } | ToPlugin::Event { .. });
-        if let Some(typed) = Typed::of(&message) {
-            self.unheard.push(typed);
+        let typed = Typed::of(&message);
+        if matches!(&typed, Some(Typed::Field(id)) if !self.tree.as_ref().is_some_and(|t| t.find(id).is_some())) {
+            // Its field went meanwhile, and the text with it: there is nothing left to mend.
+            return;
         }
+        self.untold |= matches!(message, ToPlugin::Input { .. } | ToPlugin::Event { .. });
+        self.unheard.extend(typed);
         self.forget_files(&Outgoing::Message(message, Vec::new()));
     }
 
@@ -293,43 +296,45 @@ impl Session {
         self.queue.push_back(Outgoing::Theme(dark));
     }
 
-    /// What is typed while the last text still waits takes its place: the plug-in is told the whole of it each time.
     pub(crate) fn input(&mut self, text: &str) {
-        if !self.open {
-            return;
+        if self.open {
+            self.text(Typed::Input, ToPlugin::Input { text: text.to_string() });
         }
-        if let Some(ToPlugin::Input { text: last }) = self.last_event() {
-            *last = text.to_string();
-            return;
-        }
-        // Beyond [`MAX_EVENTS`] too, or the newest text would be lost: by one at most, since it is the last then. An
-        // earlier one stays, for what was done after it was done with that text.
-        self.send(ToPlugin::Input { text: text.to_string() }, Vec::new());
     }
 
-    /// Files dropped go through [`Session::drop_files`], which numbers them. A field's text takes the place of the one
-    /// before, as in [`Session::input`]. Passed over when [`MAX_EVENTS`] wait.
+    /// What is typed while a text from there still waits takes its place: the plug-in is told the whole of it each time.
+    /// One with something done after it stays, for that was done with that text.
+    ///
+    /// Beyond [`MAX_EVENTS`] too, or what is done next would be done with a text the person no longer sees: by one at most
+    /// for each place there is to type in, since nothing but texts comes then.
+    fn text(&mut self, from: Typed, message: ToPlugin) {
+        let waiting = self.queue.iter().enumerate().rev().filter_map(|(at, o)| match o {
+            Outgoing::Message(m @ (ToPlugin::Input { .. } | ToPlugin::Event { .. }), _) => Some((at, m)),
+            _ => None,
+        });
+        let mut texts = waiting.take_while(|(_, m)| matches!(m, ToPlugin::Input { .. } | ToPlugin::Event { event: Event::Changed { .. } })).enumerate();
+        match texts.find(|(_, (_, m))| Typed::of(m).as_ref() == Some(&from)) {
+            Some((0, (at, _))) => self.queue[at] = Outgoing::Message(message, Vec::new()),
+            // Texts from elsewhere came between: this is the newest now.
+            Some((_, (at, _))) => {
+                self.queue.remove(at);
+                self.send(message, Vec::new());
+            }
+            None => self.send(message, Vec::new()),
+        }
+    }
+
+    /// Files dropped go through [`Session::drop_files`], which numbers them. Passed over when [`MAX_EVENTS`] wait, but for
+    /// a field's text.
     pub(crate) fn event(&mut self, event: Event) {
         if !self.open || matches!(event, Event::Dropped { .. }) {
             return;
         }
-        if let (Event::Changed { id, .. }, Some(ToPlugin::Event { event: last })) = (&event, self.last_event()) {
-            if matches!(last, Event::Changed { id: before, .. } if before == id) {
-                *last = event;
-                return;
-            }
-        }
-        if self.has_room_for_an_event() {
+        if let Event::Changed { id, .. } = &event {
+            self.text(Typed::Field(id.clone()), ToPlugin::Event { event });
+        } else if self.has_room_for_an_event() {
             self.send(ToPlugin::Event { event }, Vec::new());
         }
-    }
-
-    /// The last thing the person did that waits, whatever answers came after it.
-    fn last_event(&mut self) -> Option<&mut ToPlugin> {
-        self.queue.iter_mut().rev().find_map(|o| match o {
-            Outgoing::Message(m @ (ToPlugin::Input { .. } | ToPlugin::Event { .. }), _) => Some(m),
-            _ => None,
-        })
     }
 
     fn has_room_for_an_event(&self) -> bool {
@@ -823,7 +828,7 @@ mod tests {
         }
         s.input("d");
         let changed = |id: &str, value: &str| ToPlugin::Event { event: Event::Changed { id: id.into(), value: value.into() } };
-        for expected in [ToPlugin::Input { text: "abc".into() }, changed("x", "12"), changed("y", "2"), ToPlugin::Input { text: "d".into() }] {
+        for expected in [changed("x", "12"), changed("y", "2"), ToPlugin::Input { text: "d".into() }] {
             assert_eq!(handed(&mut s), expected);
         }
         assert!(!s.has_work());
@@ -859,6 +864,11 @@ mod tests {
         assert!(matches!(handed(&mut s), ToPlugin::File { .. }) && !s.has_work());
     }
 
+    /// The tree now has a component with the id `f`.
+    fn show_field(s: &mut Session) {
+        ask(s, FromPlugin::Ui { tree: Tree { root: Node { id: "f".into(), ..tree().root } } });
+    }
+
     /// Handed over, and found to be too long.
     fn refused(s: &mut Session) {
         let message = handed(s);
@@ -884,6 +894,7 @@ mod tests {
 
         // A field's, until its next text or until it is gone.
         for gone in [false, true] {
+            show_field(&mut s);
             s.event(Event::Submitted { id: "f".into(), value: "long".into() });
             refused(&mut s);
             s.event(click());
@@ -903,6 +914,7 @@ mod tests {
     fn each_text_that_was_too_long_has_to_be_mended() {
         let click = || Event::Clicked { id: "apply".into() };
         let mut s = opened();
+        show_field(&mut s);
         s.input("long");
         s.event(Event::Changed { id: "f".into(), value: "long".into() });
         refused(&mut s);
@@ -915,6 +927,40 @@ mod tests {
         assert_eq!(handed(&mut s), ToPlugin::Input { text: "ok".into() });
         s.event(click());
         assert_eq!(handed(&mut s), ToPlugin::Event { event: click() });
+    }
+
+    #[test]
+    fn the_newest_text_of_every_field_waits_though_nothing_else_has_room() {
+        let changed = |id: &str, value: &str| Event::Changed { id: id.into(), value: value.into() };
+        let click = || Event::Clicked { id: "apply".into() };
+        let mut s = opened();
+        s.event(changed("a", "before"));
+        (0..2 * MAX_EVENTS).for_each(|_| s.event(click()));
+        for n in 0..50 {
+            s.event(changed("a", &format!("a{n}")));
+            s.event(changed("b", &format!("b{n}")));
+            s.input(&n.to_string());
+        }
+        s.event(click());
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: changed("a", "before") }, "the clicks were made with it");
+        for _ in 1..MAX_EVENTS {
+            assert_eq!(handed(&mut s), ToPlugin::Event { event: click() });
+        }
+        s.event(click());
+        let last: Vec<_> = std::iter::from_fn(|| s.has_work().then(|| handed(&mut s))).collect();
+        let text = |event| ToPlugin::Event { event };
+        assert_eq!(last, [text(changed("a", "a49")), text(changed("b", "b49")), ToPlugin::Input { text: "49".into() }, text(click())]);
+    }
+
+    #[test]
+    fn a_text_whose_field_went_while_it_waited_needs_no_mending() {
+        let mut s = opened();
+        s.event(Event::Changed { id: "gone".into(), value: "long".into() });
+        ask(&mut s, FromPlugin::Ui { tree: tree() });
+        refused(&mut s);
+        assert!(!s.take_untold());
+        s.event(Event::Clicked { id: "apply".into() });
+        assert!(matches!(handed(&mut s), ToPlugin::Event { event: Event::Clicked { .. } }));
     }
 
     #[test]

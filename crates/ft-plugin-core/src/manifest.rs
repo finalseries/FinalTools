@@ -446,6 +446,15 @@ mod tests {
         assert_eq!(check(&Manifest { icon: Some("../icon.png".into()), ..good() }), Err(Refusal::Icon));
     }
 
+    /// The installer looks at the manifests of what is installed by itself.
+    #[test]
+    fn the_installer_knows_the_same_api_and_limit() {
+        let script = include_str!("../../../installer/FinalTools.iss");
+        for line in [format!("  PLUGIN_API = '{API}';"), format!("  MAX_MANIFEST = {MAX_MANIFEST};")] {
+            assert!(script.lines().any(|l| l == line), "{line}");
+        }
+    }
+
     #[test]
     fn a_manifest_that_lists_permissions_is_refused() {
         let of = |text: &str| check(&Manifest { permissions: serde_json::from_str(text).unwrap(), ..good() }).map(|_| ());
