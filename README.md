@@ -1,82 +1,138 @@
+<div align="center">
+
+<!-- block:hero · logo -->
+<img src="assets/brand/app-icon.svg" alt="FinalTools icon" width="128">
+
 # FinalTools
 
-A native desktop utility for Windows, written in Rust.
+**A native Windows utility in Rust: app launcher, clipboard history, screenshots and sandboxed plug-ins, each one shortcut or a few letters away.**
 
-## Status
+[Download][latest] · [Features][features] · [Updates and privacy][privacy] · [Report a bug][issues]
 
-Early development. Releases are built by hand with `scripts/release.ps1` and published as GitHub Releases of this
-repository (see "Installing" and "Making a release" below).
+<!-- block:badges · service -->
+[![Latest release][release-badge]][latest]
+[![Downloads][downloads-badge]][releases]
+[![Cleanroom checks][ci-badge]][ci-url]
 
-## Installing
+</div>
 
-Download `FinalTools-<version>-Setup.exe` from the latest release and run it. It installs for the current user only,
-without administrator rights, into `%LOCALAPPDATA%\Programs\FinalTools`, adds a Start-menu shortcut and an entry in
-Apps & features, and starts FinalTools at the end. The installer is not code-signed, so SmartScreen warns about an
-unrecognized file the first time: compare its SHA-256 with `SHA256SUMS.txt` from the same release, then choose
-「更多信息」→「仍要运行」. Settings and history live in `%LOCALAPPDATA%\FinalTools\launcher`; uninstalling asks whether
-to keep them (the default keeps them). Silent install: `FinalTools-<version>-Setup.exe /VERYSILENT /NORESTART`.
+<!-- block:demo · light and dark pair -->
+<div align="center">
 
-## Updates
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/clipboard-history-dark.svg">
+  <img src="docs/images/clipboard-history-light.svg" alt="The clipboard history window: a searchable list of copied texts, pictures and files on the left, a preview of the selected one on the right" width="760">
+</picture>
 
-FinalTools checks for a new version by itself (设置 → 常规 → 自动检查更新, on by default): when it starts and then
-every six hours it fetches one small signed file, `FinalTools-update.json`, from the latest release of this
-repository and sends nothing but its own name and version. That and the plug-in store below are the only network
-requests the program makes; with the switch off the update makes none. An installed copy downloads a new version in
-the background and verifies it against the signed manifest; a notice and 设置 → 关于 then offer 重新启动以更新, which installs it at once and starts
-the new version. 设置 → 常规 → 自动安装更新（闲置或退出时） is on by default. After a random wait of up to
-30 minutes, FinalTools checks every five seconds for five minutes without input, all its windows hidden and
-no action, plug-in or screenshot in progress. It then installs silently and restarts. A signed minimum above
-the running version skips the random wait. Exiting installs without restarting. If Windows ends the session,
-installation waits until next start. Turn automatic installation off to wait for the button instead.
-检查更新 and 打开下载页面 are on 关于 too. Retries
-on their own are bounded (a cut download hourly, three times; the install at start twice), and 检查更新 always
-works. A copy that was not installed by the installer, a development build (`cargo run`) and a test build install
-nothing; the last two never contact GitHub. The state lives in `%LOCALAPPDATA%\FinalTools\launcher\update.json`.
-Details in `docs/06-update/design.md`.
+<sub>Clipboard history, shown with sample data. The interface is in Simplified Chinese.</sub>
 
-The plug-in store (设置 → 插件 → 商店) is the one other place the program goes online, and only when asked: opening
-the store page, 刷新, 检查插件更新, 安装 or 更新 fetch the signed index or a plug-in package from the public
-`finalseries/FinalTools-plugins` repository's releases, with the same name-and-version header and nothing else; a
-plug-in is installed only when its package's size and SHA-256 are the index's and its manifest says what the store
-showed. 设置 → 常规 → 允许连接插件商店 (on by default) off means the store makes no request at all. A development build
-and a test build never contact it. Installed plug-ins live under `%LOCALAPPDATA%\FinalTools\launcher\plugins\<id>\`,
-their settings in `plugins.json` beside `update.json`. Details in `docs/08-plugins/store.md`.
+</div>
 
-## Making a release
+<!-- block:features -->
+## Features
 
-Needs Rust (as for any build), Inno Setup 7 (`winget install --id JRSoftware.InnoSetup.7 --exact`) and, to publish,
-the GitHub CLI logged in as a maintainer. Set the version in `Cargo.toml`, commit, tag `v<version>` and push the tag,
-then run
+| Feature | What it does | How to open it |
+| --- | --- | --- |
+| Launcher | Finds local apps, files and folders by name, English initials, pinyin or pinyin initials, and ranks what you use most higher | <kbd>Alt</kbd>+<kbd>Space</kbd> |
+| Actions | Lock, sleep, restart or shut down, open a URL or a path, search the web | Type in the launcher |
+| Clipboard history | Keeps copied text, pictures and files, with search, pinning and a preview; skips what an app marks as private | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
+| Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers | Type `截图` in the launcher |
+| Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
+| Plug-ins | Runs WebAssembly plug-ins in a sandbox: only the files you hand them, only the hosts they declare | Management centre: 插件 → 商店 |
 
+Click the logo in the launcher to open the management centre. Every shortcut can be changed there, in 设置 → 快捷键; screenshots have none until you set one in 插件 → 截图与贴图.
+The windows follow the system's light, dark and high-contrast themes.
+
+## Quickstart
+
+<!-- block:quickstart · installer -->
+Requires Windows 10 or 11, 64-bit (x64). No administrator rights are needed.
+
+1. Download `FinalTools-<version>-Setup.exe` from the [latest release][latest] and run it.
+2. FinalTools starts when the installer ends. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and type the name of an app.
+
+<!-- block:callouts · important -->
+> [!IMPORTANT]
+> The installer is not code-signed, so SmartScreen warns about it. Compare its SHA-256 with `SHA256SUMS.txt` from the same release, then choose 「更多信息」→「仍要运行」.
+
+<details>
+<summary>Silent install, file locations and uninstalling</summary>
+
+- Silent install: `FinalTools-<version>-Setup.exe /VERYSILENT /NORESTART`
+- Program: `%LOCALAPPDATA%\Programs\FinalTools`, for the current user only
+- Settings, history and plug-ins: `%LOCALAPPDATA%\FinalTools\launcher`
+- Uninstall from Apps & features. It asks whether to keep your data, and keeps it by default.
+
+</details>
+
+## Updates and privacy
+
+There is no account. FinalTools itself goes online in two places, and each has a switch in 设置 → 常规. Its requests carry the program's name and version and nothing else about you.
+
+| Connection | When | Switch (on by default) |
+| --- | --- | --- |
+| Updates, from this repository's releases | At start and every six hours | 自动检查更新 |
+| Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in | 允许连接插件商店 |
+
+A plug-in you install can also connect, but only to the hosts it declares; the store shows them before you install.
+
+An installed copy downloads a new version in the background and verifies it against a signed manifest. It installs when the computer has been idle for five minutes with no FinalTools window open, or when you exit.
+To decide yourself, turn off 自动安装更新（闲置或退出时） and use 重新启动以更新 in 设置 → 关于. The full rules are in the [update design][update-design] and the [store design][store-design].
+
+## Build from source
+
+Requires Rust 1.100 or later with the MSVC toolchain. The screenshot tool is a second program, so build both:
+
+```powershell
+cargo build --release --locked -p finaltools --bin finaltools
+cargo build --release --locked -p ft-screenshot --bin ft-screenshot
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1
-```
 
-which builds offline from the lockfile, runs the non-desktop tests, builds `target\installer\FinalTools-<version>-Setup.exe`
-and `SHA256SUMS.txt`, writes and signs `FinalTools-update.json` (the release signing key is read from the maintainer's
-1Password with one `op read`; `-SkipSign` for a dry run without it), and prints the publish command. Publishing is a
-separate, explicit step: `scripts\release.ps1 -Publish -Notes <release notes file>`, which uploads all three files.
-Details in `docs/05-installer/design.md` and `docs/06-update/design.md`.
+Both programs are written to `target\release`. A copy you build yourself never updates itself.
+
+## Where things live
+
+| You want to | Go to |
+| --- | --- |
+| Read what each module must do | [specs/][specs] |
+| Read how it is built | [docs/][docs] |
+| Write a plug-in | [Plug-in design][plugin-design] and the [echo example][echo] |
+| Make a release | [docs/releasing.md][releasing] |
+| Work on the code, as a person or an agent | [AGENTS.md][agents] |
 
 ## How this repository is built
 
-- Behaviour is defined in [`specs/`](specs/). The implementation is written from those specifications,
-  this repository and the dependencies in the lockfile.
-- Questions the specifications do not answer are recorded in [`specs/GAPS.md`](specs/GAPS.md).
-- Every pull request into `main` runs two checks, `cleanroom-diff` and `cleanroom-deps`, from
-  [cleanroom-ai](https://github.com/finalseries/cleanroom-ai). The scripts and their policy are in
-  [`.github/cleanroom/`](.github/cleanroom/); the dependency license policy is in [`deny.toml`](deny.toml).
-- The rules for coding agents working here are in [`AGENTS.md`](AGENTS.md).
+The code is written from the specifications in [specs/][specs], this repository and the dependencies in the lockfile. Questions the specifications leave open are recorded in [specs/GAPS.md][gaps].
+Every pull request into `main` runs `cleanroom-diff` and `cleanroom-deps` from [cleanroom-ai][cleanroom]. Their policy is in [.github/cleanroom/][cleanroom-policy], and the dependency license policy is in [deny.toml][deny].
 
 ## License
 
-Licensed under either of
+Licensed under either of [Apache License, Version 2.0][apache] or [MIT license][mit], at your option.
 
-- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
-- MIT license ([`LICENSE-MIT`](LICENSE-MIT))
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work
-by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms
-or conditions.
+<!-- Reference links: every Markdown link URL in this file is declared once, here. -->
+[features]: #features
+[privacy]: #updates-and-privacy
+[latest]: https://github.com/finalseries/FinalTools/releases/latest
+[releases]: https://github.com/finalseries/FinalTools/releases
+[issues]: https://github.com/finalseries/FinalTools/issues
+[plugins]: https://github.com/finalseries/FinalTools-plugins
+[cleanroom]: https://github.com/finalseries/cleanroom-ai
+[release-badge]: https://img.shields.io/github/v/release/finalseries/FinalTools
+[downloads-badge]: https://img.shields.io/github/downloads/finalseries/FinalTools/total
+[ci-badge]: https://github.com/finalseries/FinalTools/actions/workflows/cleanroom-gate.yml/badge.svg
+[ci-url]: https://github.com/finalseries/FinalTools/actions/workflows/cleanroom-gate.yml
+[update-design]: docs/06-update/design.md
+[store-design]: docs/08-plugins/store.md
+[plugin-design]: docs/08-plugins/design.md
+[echo]: examples/plugins/echo/
+[releasing]: docs/releasing.md
+[specs]: specs/
+[gaps]: specs/GAPS.md
+[docs]: docs/
+[agents]: AGENTS.md
+[cleanroom-policy]: .github/cleanroom/
+[deny]: deny.toml
+[apache]: LICENSE-APACHE
+[mit]: LICENSE-MIT

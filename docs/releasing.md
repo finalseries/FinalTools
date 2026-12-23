@@ -1,0 +1,21 @@
+# Making a release
+
+Needs Rust (as for any build), Inno Setup 7 (`winget install --id JRSoftware.InnoSetup.7 --exact`) and, to publish,
+the GitHub CLI logged in as a maintainer. Set the version in `Cargo.toml`, commit, tag `v<version>` and push the tag,
+then run
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1
+```
+
+which builds offline from the lockfile, runs the non-desktop tests, builds `target\installer\FinalTools-<version>-Setup.exe`
+and `SHA256SUMS.txt`, writes and signs `FinalTools-update.json` (the release signing key is read from the maintainer's
+1Password with one `op read`; `-SkipSign` for a dry run without it), and prints the publish command.
+
+Publishing is a separate, explicit step, which uploads all three files:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Publish -Notes <release notes file>
+```
+
+Details are in [05-installer/design.md](05-installer/design.md) and [06-update/design.md](06-update/design.md).
