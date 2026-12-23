@@ -205,7 +205,7 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     install(&setup, &app, &tmp.join("setup-1.log"));
     let size = std::fs::metadata(exe).unwrap().len();
     assert_eq!(std::fs::metadata(app.join("finaltools.exe")).unwrap().len(), size, "the same file");
-    assert!(app.join("LICENSE-MIT").is_file() && app.join("LICENSE-APACHE").is_file(), "the licences");
+    assert!(app.join("LICENSE-MIT").is_file() && app.join("LICENSE-APACHE").is_file() && app.join("NOTICE").is_file(), "the licences and the notice");
     assert!(reg(&["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FinalToolsTest_is1"]).is_none(), "no uninstall entry");
 
     // The choices for the next start: a first silent install has the default plug-in.
@@ -219,7 +219,7 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     install(&setup_next, &app, &tmp.join("setup-upgrade.log"));
     assert_eq!(std::fs::metadata(app.join("finaltools.exe")).unwrap().len(), size, "the launcher replaced in place");
     let after = names(&app);
-    assert_eq!(after, ["LICENSE-APACHE", "LICENSE-MIT", "finaltools.exe", "stale.txt", "unins000.dat", "unins000.exe"], "one uninstall log, nothing doubled");
+    assert_eq!(after, ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "finaltools.exe", "stale.txt", "unins000.dat", "unins000.exe"], "one uninstall log, nothing doubled");
 
     // What an earlier install left there is not a silent update's; one run by the installer's own window, as here, is
     // given what the person chose, and says how far it is.
@@ -269,7 +269,7 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     assert!(scratch.key.value().is_some_and(|v| v.contains("elsewhere")), "the foreign Run value is kept");
     assert_eq!(names(&data), ["backup.json", "launcher"], "the data root is untouched");
     assert!(data.join("launcher").join("settings.json").is_file());
-    assert!(!app.join("unins000.exe").exists() && !app.join("LICENSE-MIT").exists(), "the installed files are gone");
+    assert!(!app.join("unins000.exe").exists() && !app.join("LICENSE-MIT").exists() && !app.join("NOTICE").exists(), "the installed files are gone");
     assert!(app.join("stale.txt").is_file(), "a file the installer did not put there stays");
     std::fs::remove_dir_all(&app).unwrap();
 

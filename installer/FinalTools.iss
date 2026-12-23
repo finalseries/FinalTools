@@ -105,6 +105,7 @@ Source: "{#ShotPath}"; DestDir: "{app}"; DestName: "ft-screenshot.exe"; Flags: i
 #endif
 Source: "{#SourcePath}\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourcePath}\..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 
 #ifndef TEST
 [Icons]
