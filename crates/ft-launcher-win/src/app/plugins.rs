@@ -184,7 +184,7 @@ pub const DISABLED_FILE: &str = "disabled.txt";
 /// The plug-ins installed in the data folder, as the store finds them (`ft_plugin_store::install::scan`, so a folder
 /// the 插件 pages show as one that does not load is no row here): `plugins/<id>/plugin.json` beside its program, each
 /// manifest read and checked, its id the folder's name, its program there; allowed to run ([`Found::may_run`]); not on
-/// the list of the ones switched off ([`Disabled`]); with the keywords the person chose on the 已安装 page
+/// the list of the ones switched off ([`LastRead`]); with the keywords the person chose on the 已安装 page
 /// (`plugins.json`) when they belong to this installation. Read at the start and on each rescan.
 pub struct Installed {
     limits: Limits,
@@ -199,9 +199,16 @@ fn settings_in(data_dir: &Path) -> Option<Record> {
     install::read_record(&StdFs, &data_dir.join(record::FILE)).ok()?.ok()
 }
 
-/// Whether `f` may run by those settings; without them, only what the store put there.
+/// Whether `f` may run by those settings; without them nothing may, since only they say what the store put there and
+/// what the person allowed.
 fn may_run(f: &Found, settings: Option<&Record>) -> bool {
-    settings.map_or(!f.hand_made(), |r| f.may_run(r))
+    settings.is_some_and(|r| f.may_run(r))
+}
+
+/// The program `exe`, held: while this is open nobody writes to it, deletes it or renames a folder it is in.
+fn hold(exe: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0).open(exe)
 }
 
 /// Whether plug-in `was.id` is still the one that was let through, by its manifest and its marks, and may still run. The
@@ -216,16 +223,15 @@ impl Installed {
     /// The plug-ins in the data folder, the list of the ones switched off read for the first time (the tests).
     #[cfg(test)]
     pub fn scan(data_dir: &Path, limits: Limits) -> Installed {
-        Installed::scan_with(data_dir, limits, &Disabled::default())
+        Installed::scan_with(data_dir, limits, &LastRead::default())
     }
 
-    /// The plug-ins in the data folder, the list of the ones switched off read again through `off`, which keeps the
-    /// last list read when this read fails.
-    pub fn scan_with(data_dir: &Path, limits: Limits, off: &Disabled) -> Installed {
+    /// The plug-ins in the data folder, the list of the ones switched off and the settings read again through `last`,
+    /// which keeps what was read last when this read fails.
+    pub fn scan_with(data_dir: &Path, limits: Limits, last: &LastRead) -> Installed {
         let root = install::folder(data_dir);
-        let off = off.read(&root);
-        // The person's keywords: `plugins.json` as the store wrote it; none when it cannot be read.
-        let record = settings_in(data_dir);
+        let off = last.switched_off(&root);
+        let record = last.settings(data_dir);
         let listed = match install::scan(&StdFs, &root) {
             Ok(listed) => listed,
             Err(e) => {
@@ -305,15 +311,28 @@ pub fn read_switched_off(plugins_dir: &Path) -> Result<BTreeSet<String>, String>
     Ok(String::from_utf8_lossy(&bytes).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
 
-/// The list of the plug-ins switched off as last read. A read that fails (the file locked while the store writes
-/// it, or past its limit) keeps the last list read, with the reason in the log, rather than switching every
-/// plug-in on; before any list was read, that is no plug-in switched off.
+/// The list of the plug-ins switched off and `plugins.json` as last read. A read that fails (the file locked while the
+/// store writes it, or past its limit) keeps what was read last, with the reason in the log, rather than switching every
+/// plug-in on, or taking every row away; before any list was read, that is no plug-in switched off, and before any
+/// settings were, none.
 #[derive(Default)]
-pub struct Disabled(std::sync::Mutex<BTreeSet<String>>);
+pub struct LastRead {
+    off: std::sync::Mutex<BTreeSet<String>>,
+    settings: std::sync::Mutex<Option<Record>>,
+}
 
-impl Disabled {
-    pub fn read(&self, plugins_dir: &Path) -> BTreeSet<String> {
-        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+impl LastRead {
+    fn settings(&self, data_dir: &Path) -> Option<Record> {
+        let mut last = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        match settings_in(data_dir) {
+            Some(record) => *last = Some(record),
+            None => log(&format!("plugins: {} could not be read; {}", record::FILE, if last.is_some() { "the last one read stays" } else { "no plug-in is started" })),
+        }
+        last.clone()
+    }
+
+    pub fn switched_off(&self, plugins_dir: &Path) -> BTreeSet<String> {
+        let mut last = self.off.lock().unwrap_or_else(|e| e.into_inner());
         match read_switched_off(plugins_dir) {
             Ok(off) => *last = off,
             Err(why) => log(&format!("plugins: {DISABLED_FILE} could not be read ({why}); the last list read stays")),
@@ -343,6 +362,11 @@ impl Runtime for Installed {
                     return failed("the one opened before has not ended, and works in the same folder");
                 }
             }
+            // From here until it was started, what is looked at is what is started.
+            let held = match hold(&exe) {
+                Ok(held) => held,
+                Err(e) => return failed(&format!("its program could not be opened: {e}")),
+            };
             if !still_let_through(&data_dir, &was) {
                 log(&format!("plugin {}: its folder is not the one that was let through; not started, the plug-ins are read again", was.id));
                 installed_changed();
@@ -360,6 +384,7 @@ impl Runtime for Installed {
             if keeper.is_some_and(|k| !k.in_place()) {
                 return failed("its folder was replaced while it was opened");
             }
+            drop(held);
             let actions = plugin.open(record)?;
             Ok((Box::new(plugin) as Box<dyn Running>, actions))
         }))
@@ -1148,6 +1173,9 @@ struct PluginLoop {
     owed: usize,
     /// The plug-in did something not looked at yet.
     look: bool,
+    /// The last turn looked: a call that waits goes next, so that a plug-in that does something all the time is still
+    /// told what the window has for it.
+    looked: bool,
     /// The window has not taken what was sent last.
     untaken: bool,
     /// The panel is over; the plug-in is told to close and ends.
@@ -1200,8 +1228,9 @@ impl PluginLoop {
         while let Ok(call) = self.calls.try_recv() {
             self.sort(call);
         }
-        if self.may_look() {
-            self.look = false;
+        let looked = std::mem::take(&mut self.looked);
+        if self.may_look() && !(looked && self.may_hand_on()) {
+            (self.look, self.looked) = (false, true);
             let Some(running) = self.running.as_mut() else { return self.finish() };
             let result = running.more();
             return self.came(0, result);
@@ -2013,6 +2042,7 @@ impl Plugins {
             waiting: VecDeque::new(),
             owed: 0,
             look: false,
+            looked: false,
             untaken: false,
             closing: false,
             ended: false,
@@ -3443,6 +3473,12 @@ mod panel_tests {
         for folder in ["ok", "named", "off"] {
             std::fs::write(root.join(folder).join(install::MARK), b"1").unwrap();
             std::fs::write(root.join(folder).join("p.exe"), b"MZ").unwrap();
+            by_store(&data, folder, "1");
+        }
+        // The store's mark, in a folder the store knows nothing of.
+        std::fs::create_dir_all(root.join("copied")).unwrap();
+        for (name, bytes) in [("plugin.json", manifest("copied", "").as_bytes()), ("p.exe", b"MZ"), (install::MARK, b"1")] {
+            std::fs::write(root.join("copied").join(name), bytes).unwrap();
         }
         let gone = root.join("gone");
         std::fs::create_dir_all(&gone).unwrap();
@@ -3461,21 +3497,53 @@ mod panel_tests {
     /// Round 2: a list of the plug-ins switched off that cannot be read (here, past its limit) leaves the last list
     /// read in force rather than switching every plug-in on; no file at all is no plug-in switched off.
     #[test]
+    fn a_program_that_is_held_stays_what_and_where_it_is() {
+        let data = temp_dir("held");
+        install(&data, "spin");
+        let folder = data.join("plugins").join("spin");
+        let held = hold(&folder.join("p.exe")).unwrap();
+        assert!(std::fs::rename(&folder, data.join("away")).is_err() && std::fs::remove_file(folder.join("p.exe")).is_err());
+        assert!(std::fs::OpenOptions::new().write(true).open(folder.join("p.exe")).is_err());
+        drop(held);
+        std::fs::rename(&folder, data.join("away")).unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Without the settings nobody knows what the store put there: nothing is started, unless they were read before.
+    #[test]
+    fn settings_that_cannot_be_read_start_nothing_new() {
+        let data = temp_dir("no-settings");
+        install(&data, "spin");
+        let file = data.join(record::FILE);
+        let good = std::fs::read(&file).unwrap();
+        let last = LastRead::default();
+        let listed = |last: &LastRead| Installed::scan_with(&data, Limits::default(), last).plugins().len();
+        assert_eq!(listed(&last), 1);
+        std::fs::write(&file, b"{").unwrap();
+        assert_eq!((listed(&last), listed(&LastRead::default())), (1, 0));
+        let was = install::look(&StdFs, &data.join("plugins"), "spin").unwrap();
+        assert!(!still_let_through(&data, &was), "though the row is there");
+        std::fs::write(&file, good).unwrap();
+        assert!(still_let_through(&data, &was));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn an_unreadable_switched_off_list_keeps_the_last_one() {
         let data = temp_dir("disabled");
         let root = data.join("plugins");
         std::fs::create_dir_all(&root).unwrap();
-        let off = Disabled::default();
-        assert_eq!(off.read(&root), BTreeSet::new(), "no file");
+        let off = LastRead::default();
+        assert_eq!(off.switched_off(&root), BTreeSet::new(), "no file");
         std::fs::write(root.join(DISABLED_FILE), "a\nb\n").unwrap();
-        assert_eq!(off.read(&root), BTreeSet::from(["a".to_string(), "b".to_string()]));
+        assert_eq!(off.switched_off(&root), BTreeSet::from(["a".to_string(), "b".to_string()]));
         std::fs::write(root.join(DISABLED_FILE), vec![b'x'; MAX_MANIFEST as usize + 1]).unwrap();
         assert!(read_switched_off(&root).is_err());
-        assert_eq!(off.read(&root), BTreeSet::from(["a".to_string(), "b".to_string()]), "the last list read");
+        assert_eq!(off.switched_off(&root), BTreeSet::from(["a".to_string(), "b".to_string()]), "the last list read");
         std::fs::write(root.join(DISABLED_FILE), "c").unwrap();
-        assert_eq!(off.read(&root), BTreeSet::from(["c".to_string()]));
+        assert_eq!(off.switched_off(&root), BTreeSet::from(["c".to_string()]));
         std::fs::remove_file(root.join(DISABLED_FILE)).unwrap();
-        assert_eq!(off.read(&root), BTreeSet::new(), "removed: none switched off");
+        assert_eq!(off.switched_off(&root), BTreeSet::new(), "removed: none switched off");
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -3636,8 +3704,14 @@ mod panel_tests {
         assert!(p.open_row(0, "echo !chatter").is_some());
         p.settle();
         std::thread::sleep(Duration::from_millis(300));
-        let waiting = std::iter::from_fn(|| p.results.try_recv().ok()).count();
-        assert!(waiting <= 1, "{waiting} waiting for the window");
+        let came: Vec<Back> = std::iter::from_fn(|| p.results.try_recv().ok()).collect();
+        assert!(came.len() <= 1, "{} waiting for the window", came.len());
+        came.into_iter().for_each(|b| {
+            p.take(b);
+        });
+        // What is typed meanwhile gets there.
+        p.input("!tick 1");
+        until(&mut p, |p| p.panel_scene().unwrap().notice.is_some());
         p.close();
         let took = threads_end(&p, Duration::from_secs(10));
         assert!(took < Duration::from_secs(5), "{took:?}");
@@ -3651,14 +3725,15 @@ mod panel_tests {
         let data = echo_installed("native-replaced");
         let folder = data.join("plugins").join("echo");
         std::fs::remove_file(folder.join(install::MARK)).unwrap();
-        let allow = |kept: Option<String>| {
+        let allow = |allowance: Option<String>| {
             let mut record = Record::default();
-            if let Some(k) = kept {
-                record.allow("echo", k);
+            if let Some(a) = allowance {
+                record.allow("echo", a);
             }
             install::write_record(&StdFs, &data.join(record::FILE), &record).unwrap();
         };
-        allow(Some(kept::own_mark(&data, "echo").unwrap()));
+        kept::marked(&data, "echo").unwrap();
+        allow(install::look(&StdFs, &data.join("plugins"), "echo").unwrap().allowance());
         let opens = |p: &mut Plugins| {
             assert!(p.open_row(0, "echo").is_some());
             p.settle();
@@ -3676,8 +3751,22 @@ mod panel_tests {
         assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED));
         assert!(!folder.join(install::KEPT).exists() && !data.join(kept::FOLDER).exists(), "left as it is");
         assert_eq!(told(), before, "asked for on the plug-in's thread");
-        // The one that was allowed, and no longer is.
         std::fs::write(folder.join(install::KEPT), mark).unwrap();
+        let mut p = native(&data, Limits::default());
+        // A copy of it, mark and all, in its place.
+        let away = data.join("away");
+        let copy = |from: &Path, to: &Path| {
+            std::fs::create_dir(to).unwrap();
+            for f in std::fs::read_dir(from).unwrap().flatten() {
+                std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+            }
+        };
+        std::fs::rename(&folder, &away).unwrap();
+        copy(&away, &folder);
+        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED));
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::rename(&away, &folder).unwrap();
+        // The one that was allowed, and no longer is.
         let mut p = native(&data, Limits::default());
         allow(None);
         assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED));
@@ -3799,6 +3888,25 @@ mod panel_tests {
         assert!(tasks.borrow().is_empty(), "a panel that closed waits for nothing");
     }
 
+    /// A plug-in that does something all the time is told what the window has for it all the same.
+    #[test]
+    fn a_plugin_with_something_new_all_the_time_still_gets_the_windows_calls() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let script: Script = Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))]));
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p").is_some());
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        p.input("a");
+        for _ in 0..2 {
+            p.open.as_ref().unwrap().calls.as_ref().unwrap().send(Call::Look).unwrap();
+            turn_at(&tasks, 0);
+        }
+        assert_eq!(*seen.lock().unwrap(), [Got::Open, Got::Input("a".into())]);
+        p.close();
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+    }
+
     /// Before the store changes a plug-in's files its process is gone, whatever it was at.
     #[test]
     fn a_withdrawn_native_plugins_process_is_gone_at_once() {
@@ -3859,7 +3967,7 @@ mod panel_tests {
         let listed = || Installed::scan(&data, Limits::default()).plugins().len();
         assert_eq!((shown(), listed()), (vec![(true, false)], 0));
         let before = told();
-        act(PluginsAct::Allow("hand".into()));
+        allow_shown("hand");
         assert!(told() > before);
         assert_eq!((shown(), listed()), (vec![(true, true)], 1));
         // Another folder in its place is not the one allowed.
@@ -3867,6 +3975,30 @@ mod panel_tests {
         install(&data, "hand");
         std::fs::remove_file(data.join("plugins").join("hand").join(install::MARK)).unwrap();
         assert_eq!(listed(), 0);
+        // Allowing the one the page showed allows no other, and marks none.
+        let folder = data.join("plugins").join("hand");
+        rescan();
+        let place = current().unwrap().installed[0].place.clone();
+        for changed in ["another folder", "another program"] {
+            if changed == "another folder" {
+                std::fs::rename(&folder, data.join("away")).unwrap();
+                install(&data, "hand");
+                std::fs::remove_file(folder.join(install::MARK)).unwrap();
+            } else {
+                std::fs::write(folder.join("plugin.json"), std::fs::read_to_string(folder.join("plugin.json")).unwrap().replace("0.1.0", "0.1.1")).unwrap();
+            }
+            let place = if changed == "another folder" { place.clone() } else { current().unwrap().installed[0].place.clone() };
+            act(PluginsAct::Allow { id: "hand".into(), place });
+            assert_eq!(current().unwrap().line, text::FOLDER_CHANGED, "{changed}");
+            assert_eq!((shown(), listed()), (vec![(true, false)], 0), "{changed}");
+            assert!(!folder.join(install::KEPT).exists(), "{changed}");
+        }
+        // One with a mark of the store's that the store did not put there is asked about as well.
+        std::fs::write(folder.join(install::MARK), b"99").unwrap();
+        rescan();
+        assert_eq!((shown(), listed()), (vec![(true, false)], 0));
+        allow_shown("hand");
+        assert_eq!((shown(), listed()), (vec![(true, true)], 1));
         LIVE.with(|l| *l.borrow_mut() = None);
         gone(&data);
     }
@@ -4325,6 +4457,7 @@ mod panel_tests {
         let data = temp_dir("saved-own");
         install(&data, "spin");
         kept::put(&data, "spin", "17");
+        by_store(&data, "spin", "17");
         let installed = Installed::scan(&data, Limits::default());
         let (mut one, mut other) = (installed.keeper("spin").unwrap(), installed.keeper("spin").unwrap());
         assert_eq!(one.load(), ft_plugin_host::Record::Empty);
@@ -4345,7 +4478,7 @@ mod panel_tests {
         store_over(&data);
         install(&data, "spin");
         std::fs::remove_file(data.join("plugins").join("spin").join(install::MARK)).unwrap();
-        act(PluginsAct::Allow("spin".into()));
+        allow_shown("spin");
         let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("installed");
         let mut first = keeper();
         assert_eq!(first.load(), ft_plugin_host::Record::Empty);
@@ -4400,6 +4533,22 @@ mod panel_tests {
         std::fs::write(folder.join("plugin.json"), text).unwrap();
         std::fs::write(folder.join("p.exe"), program).unwrap();
         std::fs::write(folder.join(install::MARK), b"1").unwrap();
+        by_store(data, id, "1");
+    }
+
+    /// `plugins.json` says the store made the installation `mark` of `id`.
+    fn by_store(data: &Path, id: &str, mark: &str) {
+        let file = data.join(record::FILE);
+        let mut record = install::read_record(&StdFs, &file).unwrap().unwrap();
+        record.plugins.entry(id.into()).or_default().placed = Some(mark.into());
+        install::write_record(&StdFs, &file, &record).unwrap();
+    }
+
+    /// The person allows the folder of `id` as the page shows it now.
+    fn allow_shown(id: &str) {
+        rescan();
+        let place = current().unwrap().installed.iter().find(|p| p.id == id).unwrap().place.clone();
+        act(PluginsAct::Allow { id: id.into(), place });
     }
 
     /// Takes results until the rescan's comes (a stopped plug-in's last word may come first); its outcome.
@@ -4501,7 +4650,7 @@ mod panel_tests {
             key: None,
             plugins_dir: ft_plugin_store::install::folder(data),
             record_file: data.join(record::FILE),
-            record: Record::default(),
+            record: read_record(&data.join(record::FILE)).0,
             record_known: true,
             record_unsaved: false,
             found: Vec::new(),
@@ -4552,7 +4701,7 @@ mod panel_tests {
 
     /// The plug-ins as the app reads them (the list of the ones switched off kept between reads).
     fn app_scan(data: &Path) -> Scan {
-        let (data, off) = (data.to_path_buf(), Arc::new(Disabled::default()));
+        let (data, off) = (data.to_path_buf(), Arc::new(LastRead::default()));
         Arc::new(move || Box::new(Installed::scan_with(&data, Limits::default(), &off)) as Box<dyn Runtime>)
     }
 
@@ -4813,7 +4962,7 @@ mod panel_tests {
         store_over(&data);
         install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
         let seen: Arc<Mutex<Vec<&'static str>>> = Arc::default();
-        let installed = Installed::scan_with(&data, Limits::default(), &Disabled::default());
+        let installed = Installed::scan_with(&data, Limits::default(), &LastRead::default());
         let (p, tasks) = Plugins::stepped(Box::new(Watched(Box::new(installed), seen.clone())), System::real(), None);
         let p = Rc::new(RefCell::new(p));
         assert!(p.borrow_mut().open_row(0, "spin").is_some());
@@ -4974,7 +5123,7 @@ mod panel_tests {
         let mark = std::fs::read_to_string(data.join("plugins").join("kw").join(ft_plugin_store::install::MARK)).unwrap();
         for bad in [vec!["has space".to_string()], vec!["a".to_string(), "a".to_string()], Vec::new()] {
             let mut r = Record::default();
-            r.plugins.insert("kw".into(), record::Settings { keywords: Some(bad.clone()), install: Some(mark.clone()), ..Default::default() });
+            r.plugins.insert("kw".into(), record::Settings { keywords: Some(bad.clone()), install: Some(mark.clone()), placed: Some(mark.clone()), ..Default::default() });
             std::fs::write(data.join(record::FILE), record::encode(&r)).unwrap();
             let p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
             assert_eq!(row_names(&p, "kw"), ["Kw"], "{bad:?}: the manifest's keyword");
@@ -6819,7 +6968,15 @@ fn remove(id: &str) {
         // Asked while the folder is there: what is kept goes only if this installation saved it.
         let data_dir = l.plugins_dir.parent().map(Path::to_path_buf).unwrap_or_default();
         let kept = kept::mark_of(&data_dir, id);
-        Some((install::remove_recorded(&StdFs, &l.plugins_dir, &mut l.record, id, &nonce()), name, kept, data_dir))
+        let result = kept::leaves(&data_dir, id).map_err(|e| e.to_string()).and_then(|noted| {
+            install::remove_recorded(&StdFs, &l.plugins_dir, &mut l.record, id, &nonce()).map_err(|e| {
+                if noted {
+                    kept::stays(&data_dir, id);
+                }
+                e.to_string()
+            })
+        });
+        Some((result, name, kept, data_dir))
     })
     .flatten() else {
         return;
@@ -6851,24 +7008,42 @@ fn remove(id: &str) {
         }
         Err(e) => {
             log(&format!("plugins: {id} not removed: {e}"));
-            with_live(|l| l.line = text::remove_failed(&e.to_string()));
+            with_live(|l| l.line = text::remove_failed(&e));
         }
     }
     rescan();
     installed_changed();
 }
 
-/// The person allowed the plug-in `id`, whose folder was put there by hand: that folder, by the mark in it, is started
-/// from now on. An answer that could not be kept is none.
-fn allow(id: &str) {
-    let marked = with_live(|l| match l.plugins_dir.parent() {
-        Some(data_dir) if l.record_known => kept::own_mark(data_dir, id).map(|kept| l.record.allow(id, kept)),
-        _ => Err(std::io::Error::other("the settings of the plug-ins are not known")),
-    });
-    let kept = match marked {
-        None => return,
-        Some(Ok(())) => save_record(),
-        Some(Err(e)) => {
+/// What is written down when the person allows the folder of `id` that the page showed at `place`, which is marked for
+/// it; none when it is not that folder any more.
+fn allowance(l: &Live, id: &str, place: &str) -> std::io::Result<Option<String>> {
+    let Some(data_dir) = l.plugins_dir.parent().filter(|_| l.record_known) else { return Err(std::io::Error::other("the settings of the plug-ins are not known")) };
+    let look = || install::look(&StdFs, &l.plugins_dir, id);
+    let Some(shown) = l.found.iter().find(|f| f.id == id && f.place.as_deref() == Some(place)) else { return Ok(None) };
+    if look().as_ref() != Some(shown) {
+        return Ok(None);
+    }
+    kept::marked(data_dir, id)?;
+    // Again, for one that came in between and has the mark now: the same but for the mark is the one shown.
+    Ok(look().filter(|now| *shown == Found { kept: shown.kept.clone(), ..now.clone() }).and_then(|now| now.allowance()))
+}
+
+/// The person allowed the plug-in `id`, whose folder was not put there by the store: that folder, the one the page showed
+/// at `place`, is started from now on. An answer that could not be kept is none.
+fn allow(id: &str, place: &str) {
+    let Some(allowance) = with_live(|l| allowance(l, id, place)) else { return };
+    let changed = matches!(allowance, Ok(None));
+    let kept = match allowance {
+        Ok(Some(a)) => {
+            with_live(|l| l.record.allow(id, a));
+            save_record()
+        }
+        Ok(None) => {
+            log(&format!("plugins: {id} not allowed: its folder is not the one that was shown"));
+            false
+        }
+        Err(e) => {
             log(&format!("plugins: {id} not allowed: {e}"));
             false
         }
@@ -6877,8 +7052,10 @@ fn allow(id: &str) {
         if kept {
             l.line.clear();
         } else {
-            l.record.plugins.entry(id.to_string()).or_default().allowed = None;
-            l.line = text::NOT_SAVED.to_string();
+            if let Some(s) = l.record.plugins.get_mut(id) {
+                s.allowed = None;
+            }
+            l.line = if changed { text::FOLDER_CHANGED } else { text::NOT_SAVED }.to_string();
         }
     });
     if kept {
@@ -6942,8 +7119,10 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     custom_keywords: s.keywords.is_some(),
                     enabled: l.disabled.as_ref().map(|d| !d.contains(&f.id)),
                     background: p.background,
-                    hand_made: f.hand_made(),
-                    may_run: f.may_run(&l.record),
+                    // Without the settings that cannot be told, and the line says that nothing runs.
+                    hand_made: l.record_known && !f.from_store(&l.record),
+                    may_run: !l.record_known || f.may_run(&l.record),
+                    place: f.place.clone().unwrap_or_default(),
                     update: ft_plugin_store::catalog::update_for(p, index).cloned(),
                 });
             }
@@ -7007,7 +7186,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
         PluginsAct::Remove(id) => remove(&id),
         PluginsAct::Enable(id, on) => set_enabled(&StdFs, &id, on),
-        PluginsAct::Allow(id) => allow(&id),
+        PluginsAct::Allow { id, place } => allow(&id, &place),
         PluginsAct::Keywords(id, keywords) => {
             // Keywords that are the manifest's own are no choice of the person's: they stay the default, and follow
             // the manifest when an update changes it.
@@ -7703,6 +7882,9 @@ mod tests {
         }
         fn dir_names(&self, p: &Path) -> std::io::Result<Vec<String>> {
             StdFs.dir_names(p)
+        }
+        fn place(&self, p: &Path) -> std::io::Result<String> {
+            StdFs.place(p)
         }
     }
 

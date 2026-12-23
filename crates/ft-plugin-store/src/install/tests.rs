@@ -18,6 +18,8 @@ struct Fake {
     fail_too: RefCell<Option<(&'static str, &'static str)>>,
     /// The bytes `read` handed out, all files together.
     taken: Cell<usize>,
+    /// What every folder says it is.
+    place: Cell<u32>,
 }
 
 impl Fake {
@@ -126,6 +128,9 @@ impl Fs for Fake {
         let mut names: Vec<String> = self.dirs.borrow().iter().filter(|d| d.parent() == Some(p)).filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         names.sort();
         Ok(names)
+    }
+    fn place(&self, _: &Path) -> io::Result<String> {
+        Ok(self.place.get().to_string())
     }
 }
 
@@ -432,7 +437,7 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     let fs = Fake::default();
     let mut record = Record::default();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "1").unwrap();
-    assert_eq!(record.settings("echo"), Settings { install: Some("1".into()), ..Settings::default() });
+    assert_eq!(record.settings("echo"), Settings { install: Some("1".into()), placed: Some("1".into()), ..Settings::default() });
     set_keywords(&fs, &plugins(), &mut record, "echo", Some(vec!["mine".into()])).unwrap();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "2").unwrap();
     assert!(record.settings("echo").keywords.is_some(), "an update keeps the settings");
@@ -444,7 +449,7 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("1".into()), ..Settings::default() });
     let fs = Fake::default();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "4").unwrap();
-    assert_eq!(record.settings("echo"), Settings { install: Some("4".into()), ..Settings::default() });
+    assert_eq!(record.settings("echo"), Settings { install: Some("4".into()), placed: Some("4".into()), ..Settings::default() });
     // A start sees it too, before any install: the folder's mark is not the settings' own, so the folder's
     // installation gets settings of its own.
     record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("1".into()), ..Settings::default() });
@@ -457,7 +462,7 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     assert!(started.forgotten.is_empty() && started.recorded == ["echo"]);
     assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()), ..Settings::default() });
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "5").unwrap();
-    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()), ..Settings::default() });
+    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()), placed: Some("4".into()), ..Settings::default() });
 }
 
 /// Settings of the person's own: keywords chosen.
@@ -577,18 +582,55 @@ fn a_folder_put_there_by_hand_runs_once_allowed_and_only_that_one() {
     put(&fs, &dir, "0.1.0");
     let mut record = Record::default();
     let may = |record: &Record| scan(&fs, &plugins()).unwrap()[0].may_run(record);
-    assert!(scan(&fs, &plugins()).unwrap()[0].hand_made() && !may(&record));
+    assert!(!scan(&fs, &plugins()).unwrap()[0].from_store(&record) && !may(&record));
     fs.write(&dir.join(KEPT), b"kept-1").unwrap();
     assert!(!may(&record));
-    record.allow("echo", "kept-1".into());
+    record.allow("echo", scan(&fs, &plugins()).unwrap()[0].allowance().unwrap());
     assert!(may(&record));
+    fs.place.set(2);
+    assert!(!may(&record), "a copy of it, mark and all");
+    fs.place.set(0);
     let again = record::decode(&record::encode(&record)).unwrap();
     assert!(may(&again), "the answer is kept");
     fs.write(&dir.join(KEPT), b"kept-2").unwrap();
     assert!(!may(&record), "another folder");
-    // The store's own needs no answer, whatever was there before.
-    install(&fs, &plugins(), &pkg("0.2.0"), "1").unwrap();
-    assert!(may(&Record::default()) && !scan(&fs, &plugins()).unwrap()[0].hand_made());
+    // The store's own needs no answer, whatever was there before; a folder that only says it is the store's does.
+    install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "1").unwrap();
+    let found = || scan(&fs, &plugins()).unwrap().remove(0);
+    assert!(may(&record) && found().from_store(&record));
+    assert!(found().mark.is_some() && !may(&Record::default()) && !found().from_store(&Record::default()));
+    let mut started = Record::default();
+    start(&fs, &plugins(), Some(&mut started));
+    assert!(started.settings("echo").install.is_some() && !may(&started), "settings of its own, and no leave to run");
+}
+
+/// One for an earlier host in a folder of another name is in the wrong place, and no update mends that.
+#[test]
+fn an_outdated_plugin_in_a_folder_of_another_name_is_not_offered_an_update() {
+    let fs = Fake::default();
+    let old = ft_plugin_core::manifest::Manifest { id: "unit".into(), api: ft_plugin_core::API - 1, ..package::tests::manifest() };
+    for id in ["unit", "echo"] {
+        fs.create_dir_all(&plugins().join(id)).unwrap();
+        fs.write(&plugins().join(id).join(manifest::FILE), manifest::encode(&old).as_bytes()).unwrap();
+    }
+    let found = scan(&fs, &plugins()).unwrap();
+    assert_eq!(found.iter().map(|f| (f.id.as_str(), f.outdated)).collect::<std::collections::BTreeMap<_, _>>(), [("echo", false), ("unit", true)].into());
+}
+
+/// A folder is the same one under another name, and a copy of it is not.
+#[cfg(windows)]
+#[test]
+fn a_rename_keeps_a_folders_place_and_a_copy_does_not() {
+    let dir = std::env::temp_dir().join(format!("ft-store-place-{}", std::process::id()));
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    let place = StdFs.place(&a).unwrap();
+    std::fs::rename(&a, &b).unwrap();
+    assert_eq!(StdFs.place(&b).unwrap(), place);
+    std::fs::create_dir(&a).unwrap();
+    assert_ne!(StdFs.place(&a).unwrap(), place);
+    assert!(StdFs.place(&dir.join("none")).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The real disk once, in a temporary folder of the test's own: the trait's `StdFs` does what the fake does.
@@ -1209,6 +1251,10 @@ impl Fs for Faulty {
             Gate::Go => self.disk.dir_names(p),
             Gate::Hit(e) | Gate::Dead(e) => Err(e),
         }
+    }
+    /// No step turns on it.
+    fn place(&self, p: &Path) -> io::Result<String> {
+        self.disk.place(p)
     }
 }
 

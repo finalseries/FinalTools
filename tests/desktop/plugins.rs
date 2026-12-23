@@ -490,6 +490,11 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
         for e in std::fs::read_dir(from).unwrap().flatten() {
             std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
         }
+        // As the store leaves one it installed, which starts without being asked about.
+        std::fs::write(to.join(install::MARK), "1").unwrap();
+        let mut r = record::Record::default();
+        r.plugins.insert(m.id.clone(), record::Settings { install: Some("1".into()), placed: Some("1".into()), ..Default::default() });
+        std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
         (m.id.clone(), m.keywords[0].clone(), m.name.clone())
     });
     let l = setup.start_test_build();

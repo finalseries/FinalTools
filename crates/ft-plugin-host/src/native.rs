@@ -46,6 +46,9 @@ const LAST_WAIT: Duration = Duration::from_secs(5);
 /// How long the reader has, on its clock, for what a process that ended left in the pipe.
 const LAST_READ: Duration = Duration::from_secs(1);
 
+/// What the person is told when something they typed or dropped is longer than a frame holds.
+pub const TOO_LONG: &str = "内容过长，插件没有收到，请减少后再试";
+
 /// What to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
@@ -168,13 +171,15 @@ impl Host {
         let threads = || std::thread::Builder::new();
         let to = inbox.clone();
         let reader = threads().name("plugin-reader".into()).spawn(move || read(started.incoming, &to))?;
-        let (watched, its_job, to) = (process.clone(), job.clone(), inbox.clone());
+        let (watched, its_job, to, writer) = (process.clone(), job.clone(), inbox.clone(), started.outgoing.clone());
         threads().name("plugin-watcher".into()).spawn(move || {
             watched.wait(None);
             // What it started ends with it, and lets go of the pipe if it holds it.
             let _ = its_job.end();
             to.exited();
             let_go(&reader);
+            // Neither is what it reads of use, though a program it left behind may hold that pipe as well.
+            writer.stop();
         })?;
         let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0, opened: None };
         host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark }, &[]));
@@ -330,12 +335,17 @@ impl Host {
                 }
                 State::Starting(_) | State::Running | State::Quitting(_) => {}
             }
+            if self.session.take_untold() {
+                return Some(Step::Action(Action::Notify { text: TOO_LONG.into(), level: protocol::Level::Warning }));
+            }
             match self.inbox.take() {
                 Taken::Frame(frame) => match self.receive(frame) {
                     Ok(Some(step)) => return Some(step),
                     Ok(None) => {}
                     Err(fault) => self.finish(End::Fault(fault)),
                 },
+                // It closed the pipe first and still has its time: the watcher tells when it is gone.
+                Taken::Over { .. } if matches!(self.state, State::Quitting(until) if Instant::now() < until) && !self.process.exited() => return None,
                 Taken::Over { broken } => self.finish(match self.state {
                     State::Quitting(_) => End::Quit,
                     _ if broken => End::Fault(Fault::Stream),
@@ -829,6 +839,23 @@ mod tests {
     }
 
     #[test]
+    fn a_plug_in_that_closes_its_pipe_first_still_has_its_time_to_end() {
+        let mut host = opened();
+        host.quit();
+        host.inbox.over(false);
+        assert_eq!(host.next(), None);
+        assert!(matches!(host.state, State::Quitting(_)) && !host.process.exited());
+        host.ender().end();
+        assert_eq!(ended(&mut host), End::Quit);
+
+        let mut host = opened();
+        host.quit();
+        host.inbox.over(false);
+        host.state = State::Quitting(Instant::now());
+        assert_eq!(ended(&mut host), End::Quit, "and no more than that");
+    }
+
+    #[test]
     fn a_number_used_twice_at_once_is_a_fault_though_the_first_was_answered() {
         let mut host = opened();
         for _ in 0..2 {
@@ -847,6 +874,9 @@ mod tests {
         let mut host = opened();
         host.input(&"x".repeat(wire::MAX_JSON + 1));
         assert!(host.handling.is_none());
+        assert_eq!(host.next(), Some(Step::Action(Action::Notify { text: TOO_LONG.into(), level: protocol::Level::Warning })));
+        host.event(Event::Clicked { id: "apply".into() });
+        assert!(host.handling.is_none() && host.next().is_none(), "nothing is done with the text before");
         host.input("y");
         assert!(host.handling.is_some());
     }

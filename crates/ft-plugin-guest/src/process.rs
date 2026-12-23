@@ -124,6 +124,8 @@ pub fn run<P: Plugin>() -> ! {
             }
             Ok((ToProcess::Quit, _)) => {
                 plugin.quit(&mut host);
+                // `exit` drops nothing, and what the plug-in holds may write on its way out.
+                drop(plugin);
                 exit(0);
             }
             Ok((ToProcess::Hello { .. }, _)) => {}
@@ -140,8 +142,9 @@ pub fn run<P: Plugin>() -> ! {
 }
 
 /// Lets the program `command` starts go on when this plug-in ends. Without it, everything a plug-in starts ends with
-/// it: right for a tool it works with, wrong for a program the person is to keep.
-pub fn outlive(command: &mut Command) -> &mut Command {
+/// it: right for a tool it works with, wrong for a program the person is to keep. `flags` are the creation flags it is
+/// to have besides, such as `CREATE_NO_WINDOW`: a command has one set of them, and this one takes the place of any before.
+pub fn outlive(command: &mut Command, flags: u32) -> &mut Command {
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    command.creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+    command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
 }

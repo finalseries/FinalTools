@@ -311,13 +311,13 @@ fn repeats(items: &[String]) -> bool {
     items.iter().enumerate().any(|(i, k)| items[..i].contains(k))
 }
 
-/// Whether `permissions` says more than that there are none: anything but nothing at all, `{}`, or lists with nothing in
-/// them.
+/// Whether `permissions` says more than that there are none: anything but nothing at all, `{}` or `[]`. A name with an
+/// empty list is something too: of one written twice only the last is here, and the first may have had more in it.
 fn lists_anything(permissions: &Value) -> bool {
     match permissions {
         Value::Null => false,
         Value::Array(items) => !items.is_empty(),
-        Value::Object(fields) => fields.values().any(lists_anything),
+        Value::Object(fields) => !fields.is_empty(),
         _ => true,
     }
 }
@@ -449,10 +449,10 @@ mod tests {
     #[test]
     fn a_manifest_that_lists_permissions_is_refused() {
         let of = |text: &str| check(&Manifest { permissions: serde_json::from_str(text).unwrap(), ..good() }).map(|_| ());
-        for none in ["null", "{}", "[]", r#"{"files":[],"net":[]}"#] {
+        for none in ["null", "{}", "[]"] {
             assert_eq!(of(none), Ok(()), "{none}");
         }
-        for some in [r#"{"files":["read"]}"#, r#"{"net":["a.com"],"files":[]}"#, r#"{"clipboard":true}"#, r#""all""#, "1"] {
+        for some in [r#"{"files":["read"]}"#, r#"{"files":["read"],"files":[]}"#, r#"{"files":[]}"#, r#"{"net":["a.com"],"files":[]}"#, r#"{"clipboard":true}"#, r#""all""#, "1"] {
             assert_eq!(of(some), Err(Refusal::Permissions), "{some}");
         }
     }

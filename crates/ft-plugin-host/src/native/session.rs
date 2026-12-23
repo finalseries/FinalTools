@@ -47,6 +47,24 @@ enum Pending {
     Save,
 }
 
+/// Where the person typed a text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Typed {
+    Input,
+    /// In the panel's text field with this id.
+    Field(String),
+}
+
+impl Typed {
+    fn of(message: &ToPlugin) -> Option<Typed> {
+        match message {
+            ToPlugin::Input { .. } => Some(Typed::Input),
+            ToPlugin::Event { event: Event::Changed { id, .. } | Event::Submitted { id, .. } } => Some(Typed::Field(id.clone())),
+            _ => None,
+        }
+    }
+}
+
 impl Pending {
     /// The answer when nothing came of it.
     fn failed(self, request: RequestId) -> ToPlugin {
@@ -83,6 +101,11 @@ pub(crate) struct Session {
     may_reveal: bool,
     /// The request the plug-in was handed the answer to last, if the last thing it was handed is one.
     answered: Option<RequestId>,
+    /// A text that was longer than a frame holds: until the plug-in has the next one from there, what the person does
+    /// is not told, for it would be done with a text the person no longer sees.
+    unheard: Option<Typed>,
+    /// The person is yet to be told that something was not.
+    untold: bool,
     queue: VecDeque<Outgoing>,
 }
 
@@ -103,6 +126,8 @@ impl Session {
             saves: false,
             may_reveal: false,
             answered: None,
+            unheard: None,
+            untold: false,
             queue: VecDeque::new(),
         }
     }
@@ -134,7 +159,17 @@ impl Session {
 
     /// The next thing to hand the plug-in, which is taken as handed over with this.
     pub(crate) fn hand_over(&mut self) -> Option<Outgoing> {
-        let next = self.queue.pop_front()?;
+        let next = loop {
+            let next = self.queue.pop_front()?;
+            let (Some(unheard), Outgoing::Message(message, _)) = (&self.unheard, &next) else { break next };
+            if Typed::of(message).as_ref() == Some(unheard) {
+                self.unheard = None;
+            } else if matches!(message, ToPlugin::Event { event } if !matches!(event, Event::Changed { .. })) {
+                self.forget_files(&next);
+                continue;
+            }
+            break next;
+        };
         self.may_reveal = matches!(next, Outgoing::Message(ToPlugin::Event { .. }, _));
         self.answered = if let Outgoing::Message(message, _) | Outgoing::Own(message) = &next { answers(message) } else { None };
         if let Outgoing::Message(ToPlugin::Open { .. }, _) = next {
@@ -188,22 +223,45 @@ impl Session {
         self.shut(!waiting);
     }
 
-    /// This was longer than a frame may be: a response is told as too large, and anything else is passed over.
+    /// This was longer than a frame may be: a response is told as too large, and anything else is passed over, which the
+    /// person is told of when it was theirs.
     pub(crate) fn too_long(&mut self, message: ToPlugin) {
         self.may_reveal = false;
         if let ToPlugin::Http { request, .. } = message {
             self.queue.push_front(Outgoing::Message(ToPlugin::Http { request, outcome: HttpOutcome::TooLarge }, Vec::new()));
+            return;
+        }
+        self.untold |= matches!(message, ToPlugin::Input { .. } | ToPlugin::Event { .. });
+        if let Some(typed) = Typed::of(&message) {
+            self.unheard = Some(typed);
+        }
+        self.forget_files(&Outgoing::Message(message, Vec::new()));
+    }
+
+    /// Whether something the person did was passed over as too long, since this was asked last.
+    pub(crate) fn take_untold(&mut self) -> bool {
+        std::mem::take(&mut self.untold)
+    }
+
+    /// The plug-in was not told of these: it cannot name them.
+    fn forget_files(&mut self, dropped: &Outgoing) {
+        if let Outgoing::Message(ToPlugin::Event { event: Event::Dropped { files, .. } }, _) = dropped {
+            for f in files {
+                self.files.remove(&f.file);
+            }
         }
     }
 
     /// The plug-in ends: nothing more is handed to it, and it waits for nothing.
     pub(crate) fn drop_waiting(&mut self) {
+        self.untold = false;
         self.queue.clear();
         self.requests.clear();
     }
 
     fn shut(&mut self, tell: bool) {
         (self.open, self.told, self.may_reveal) = (false, false, false);
+        (self.unheard, self.untold) = (None, false);
         self.tree = None;
         self.files.clear();
         self.pictures.clear();
@@ -395,6 +453,10 @@ impl Session {
         }
         let action = match message {
             FromPlugin::Ui { tree } => {
+                // With the field its text is gone as well.
+                if matches!(&self.unheard, Some(Typed::Field(id)) if tree.find(id).is_none()) {
+                    self.unheard = None;
+                }
                 self.tree = Some(tree.clone());
                 Action::Ui(tree)
             }
@@ -787,6 +849,58 @@ mod tests {
         }
         assert_eq!(handed(&mut s), ToPlugin::Input { text: "three".into() });
         assert!(matches!(handed(&mut s), ToPlugin::File { .. }) && !s.has_work());
+    }
+
+    /// Handed over, and found to be too long.
+    fn refused(s: &mut Session) {
+        let message = handed(s);
+        s.too_long(message);
+    }
+
+    #[test]
+    fn nothing_is_done_with_the_text_before_one_that_was_too_long() {
+        let click = || Event::Clicked { id: "apply".into() };
+        let mut s = opened();
+        s.input("long");
+        s.event(click());
+        s.event(Event::Changed { id: "other".into(), value: "x".into() });
+        s.drop_files("drop", vec![dropped("a.png")]);
+        s.input("short");
+        s.event(click());
+        refused(&mut s);
+        assert!(s.take_untold() && !s.take_untold());
+        assert!(matches!(handed(&mut s), ToPlugin::Event { event: Event::Changed { .. } }));
+        assert_eq!(handed(&mut s), ToPlugin::Input { text: "short".into() });
+        assert!(s.files.is_empty(), "the drop was not told either");
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: click() });
+
+        // A field's, until its next text or until it is gone.
+        for gone in [false, true] {
+            s.event(Event::Submitted { id: "f".into(), value: "long".into() });
+            refused(&mut s);
+            s.event(click());
+            assert!(s.hand_over().is_none());
+            if gone {
+                ask(&mut s, FromPlugin::Ui { tree: tree() });
+            } else {
+                s.event(Event::Changed { id: "f".into(), value: "ok".into() });
+                handed(&mut s);
+            }
+            s.event(click());
+            assert_eq!(handed(&mut s), ToPlugin::Event { event: click() }, "{gone}");
+        }
+    }
+
+    #[test]
+    fn files_the_plug_in_was_not_told_of_are_not_kept() {
+        let mut s = opened();
+        drop_one(&mut s);
+        for _ in 0..3 {
+            s.drop_files("drop", vec![dropped("a.png"), dropped("b.png")]);
+            refused(&mut s);
+        }
+        assert_eq!(s.files.len(), 1);
+        assert!(s.take_untold());
     }
 
     #[test]

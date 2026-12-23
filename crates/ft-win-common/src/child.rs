@@ -8,6 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -137,7 +138,7 @@ pub fn start(
     })
 }
 
-/// Makes the read `thread` waits in fail. Nothing happens to one that is not
+/// Makes the read or write `thread` waits in fail. Nothing happens to one that is not
 /// waiting just now, so whoever wants it gone asks until it is.
 pub fn interrupt<T>(thread: &JoinHandle<T>) {
     // SAFETY: the handle is the thread's own, open while it is borrowed.
@@ -164,12 +165,19 @@ pub fn pipe() -> io::Result<(File, File)> {
 /// A thread writes, so its owner's timers, incoming messages and stop are
 /// independent of that backpressure. Each process has its own writer and
 /// bounded queue, never reused on restart.
-pub struct Writer(SyncSender<Vec<u8>>);
+#[derive(Clone)]
+pub struct Writer(Arc<Writing>);
+
+struct Writing {
+    /// Gone once it was stopped.
+    queue: Mutex<Option<SyncSender<Vec<u8>>>>,
+    thread: JoinHandle<()>,
+}
 
 impl Writer {
     pub fn start(mut pipe: File, name: &str) -> io::Result<Self> {
         let (tx, rx) = sync_channel::<Vec<u8>>(8);
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 for bytes in rx {
@@ -178,13 +186,31 @@ impl Writer {
                     }
                 }
             })?;
-        Ok(Self(tx))
+        let queue = Mutex::new(Some(tx));
+        Ok(Self(Arc::new(Writing { queue, thread })))
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Option<SyncSender<Vec<u8>>>> {
+        self.0.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Nobody reads any more: the thread ends, also out of a write that a program
+    /// which holds the other end would keep waiting for ever. What was queued is
+    /// lost. Waits for that, which takes a moment.
+    pub fn stop(&self) {
+        *self.queue() = None;
+        while !self.0.thread.is_finished() {
+            interrupt(&self.0.thread);
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Never waits: `WouldBlock` when the queue is full, `BrokenPipe` once the
-    /// child no longer reads.
+    /// child no longer reads or this was stopped.
     pub fn enqueue(&self, bytes: Vec<u8>) -> io::Result<()> {
-        self.0.try_send(bytes).map_err(|e| match e {
+        let queue = self.queue();
+        let queue = queue.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        queue.try_send(bytes).map_err(|e| match e {
             TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
             TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
         })
@@ -354,6 +380,25 @@ mod tests {
         started.incoming.read_to_string(&mut said).unwrap();
         assert!(said.contains("got hello"), "{said:?}");
         wait(&started.process);
+    }
+
+    #[test]
+    fn a_writer_ends_though_somebody_holds_the_pipe_and_reads_nothing() {
+        let (held, outgoing) = pipe().unwrap();
+        let writer = Writer::start(outgoing, "test-writer").unwrap();
+        for _ in 0..3 {
+            writer.enqueue(vec![0; 1 << 20]).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!writer.0.thread.is_finished(), "it waits in the write");
+        writer.stop();
+        assert!(writer.0.thread.is_finished());
+        let refused = writer.enqueue(vec![0]).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::BrokenPipe);
+        // One that waits for something to write ends as well.
+        let (_held, outgoing) = pipe().unwrap();
+        Writer::start(outgoing, "test-writer").unwrap().stop();
+        drop(held);
     }
 
     #[test]

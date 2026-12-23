@@ -87,6 +87,8 @@ pub struct InstalledNow {
     pub background: bool,
     /// Its folder was not made by the store.
     pub hand_made: bool,
+    /// Which folder that is, of all there ever were under its name.
+    pub place: String,
     /// False for one made by hand that the person has not allowed yet: it is not started.
     pub may_run: bool,
     /// The index's entry for a newer version: what an update would install.
@@ -137,8 +139,8 @@ pub enum PluginsAct {
     Want(String),
     Remove(String),
     Enable(String, bool),
-    /// Start the plug-in from now on, though the store did not install it.
-    Allow(String),
+    /// Start the plug-in from now on, though the store did not install it: the folder the page showed, by its `place`.
+    Allow { id: String, place: String },
     /// The person's keywords, or `None` for the manifest's.
     Keywords(String, Option<Vec<String>>),
 }
@@ -523,9 +525,9 @@ fn installed_event(event: &Event) -> bool {
             true
         }
         Event::Click(ids::ALLOW) => {
-            let waits = |id: &String| with_live(|l| l.now.installed.iter().any(|p| &p.id == id && !p.may_run)).unwrap_or(false);
-            if let Some(id) = loaded().filter(|id| free() && waits(id)) {
-                act(PluginsAct::Allow(id));
+            let waits = |id: String| with_live(|l| l.now.installed.iter().find(|p| p.id == id && !p.may_run).map(|p| p.place.clone())).flatten().map(|place| PluginsAct::Allow { id, place });
+            if let Some(allow) = loaded().filter(|_| free()).and_then(waits) {
+                act(allow);
             }
             true
         }
@@ -889,6 +891,7 @@ pub(crate) mod tests {
             enabled: Some(true),
             background: false,
             hand_made: false,
+            place: "1".into(),
             may_run: true,
             update: None,
         }
@@ -938,7 +941,7 @@ pub(crate) mod tests {
                     p.enabled = Some(on);
                 }
             }
-            PluginsAct::Allow(id) => {
+            PluginsAct::Allow { id, .. } => {
                 if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
                     p.may_run = true;
                 }
@@ -1515,7 +1518,7 @@ pub(crate) mod tests {
             let items = items_now();
             assert!(texts(&items).contains(&text::HAND_MADE.to_string()) && items.contains(&kit::warn(text::TRUST)));
             assert!(event(&Event::Click(ids::ALLOW)));
-            assert_eq!(asked(), [PluginsAct::Allow("echo".into())]);
+            assert_eq!(asked(), [PluginsAct::Allow { id: "echo".into(), place: "1".into() }]);
             let items = items_now();
             assert_eq!((button(&items, ids::ALLOW), list_rows(&items, ids::INSTALLED_LIST).0[0].1.as_str()), (None, ""));
             assert!(texts(&items).contains(&text::HAND_MADE.to_string()), "it still says where it came from");

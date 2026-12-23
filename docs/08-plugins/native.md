@@ -38,7 +38,7 @@ section 4 reuses.
 | --- | --- | --- |
 | `api` | 1 | 2. Nothing else loads |
 | `entry` | A `.wasm` file | A `.exe` file, same name rules |
-| `permissions` | `files`, `net` | Gone. A manifest or index entry with a non-empty one is refused, so nobody takes it for a limit |
+| `permissions` | `files`, `net` | Gone. A manifest or index entry with any name in it is refused, also one with an empty list, so nobody takes it for a limit |
 | `panel` | | `true` by default. `false`: choosing the row starts the plug-in and hides the input window |
 | `background` | | `false` by default. `true`: kept running with FinalTools, unless the person turns that off |
 
@@ -61,7 +61,12 @@ is what a background plug-in, a timer or a long piece of work on a thread needs.
 
 **`done` keeps the host's order.** After handling a host message the plug-in's SDK sends `done`, and the host sends the next
 message only then. So what `PluginLoop` does now stays true: typed text waiting for a busy plug-in is merged, an event made
-on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Frames sent unasked may come between.
+on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Frames sent unasked may come between, and one that
+sends them all the time is still handed what waits for it: after each look at what it sent, a waiting message goes first.
+
+**A text or a drop longer than a frame** is not handed over, and the person is told 内容过长，插件没有收到，请减少后再试. Until
+the plug-in has the next text from the same field, a click or a drop is not handed over either: it would be done with a text
+the person no longer sees.
 
 | Host to plug-in, new | |
 | --- | --- |
@@ -106,7 +111,7 @@ FinalTools, and a writer thread with a bounded queue. That code moves to `ft-win
 | Command | The full path of `entry` in the plug-in's folder, no shell, no search, no console window |
 | Working folder | The data folder. Never the plug-in's own: a working folder is held open, and the installer could not rename it |
 | Job | One per plug-in, `KILL_ON_JOB_CLOSE`, so its own helpers (an `ffmpeg`) end with it and nothing outlives FinalTools |
-| Leaving the job | `BREAKAWAY_OK`, so a program the person meant to keep open can be started outside it. The SDK's call for it is `outlive`; without it, closing a panel would close that program |
+| Leaving the job | `BREAKAWAY_OK`, so a program the person meant to keep open can be started outside it. The SDK's call for it is `outlive`, which takes the program's other creation flags as well, since a command has one set of them; without it, closing a panel would close that program |
 | Foreground | `AllowSetForegroundWindow` for the plug-in's process before `open` and before an event, as for the screenshot process |
 | Close | `close` (not to one still at work), then `quit`, then two seconds (today's `CLOSE_GRACE`), then the job is ended |
 | Start | No `ready` for 30 seconds: it is ended |
@@ -138,9 +143,13 @@ count from now on; background plug-ins get `quit` before the installer starts.
 - **What the store says.** 插件在沙盒中运行，只能读取你交给它的文件 is no longer true and goes, here and in both READMEs. In its place,
   before 安装: **插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。** A background plug-in adds: 会在后台持续运行.
 - **An update that becomes a background plug-in** asks first, as an update that added permissions did.
-- **A folder put there by hand** (no `.install` mark from the store) is listed with 不是从商店安装 and is not started until the
-  person allows it once. The answer is kept in `plugins.json` with that folder's own mark (`.kept`). Marks, manifest and
-  answer are looked at again right before a start: a folder replaced since the list was read is not started.
+- **A folder the store did not put there** is listed with 不是从商店安装 and is not started until the person allows it once.
+  Which ones the store made is what `plugins.json` says (`placed`), not the mark in the folder: a folder copied from
+  elsewhere brings its mark along. The answer is for the folder the page showed and no other: it is kept in `plugins.json`
+  with that folder's mark and its place on the disk (volume and file number, which a rename keeps and a copy has not), and
+  one that changed since the page showed it is not allowed but shown again. Marks, manifest and answer are looked at once
+  more right before a start, with the program held open so that neither it nor its folder is replaced until it runs. A
+  `plugins.json` that cannot be read starts nothing.
 - **已安装** shows for each running plug-in its memory and 结束, and for a background one the switch 在后台运行. The memory is
   read only while the page is open.
 
@@ -152,8 +161,10 @@ account, so it does not keep out a program that runs as that account (`panel.md`
 
 `plugin-data/<id>/` in the data folder, made at the first `hello`: for a database or a cache, which the 8 MiB record is not
 for. It is the plug-in's to fill. It is removed with the plug-in, by the rules that remove `plugin-data/<id>.bin`, and only
-after the process has ended. One that cannot be moved away then is noted in `plugin-data/<id>.stale`, and no later
-installation is made or started until it is away. It is not part of a settings backup.
+after the process has ended. Before a removal, the mark of the installation it belongs to is written to
+`plugin-data/<id>.stale`; where that fails, nothing is removed. The note goes with the folder. While it is there, no
+installation with another mark is made over it or started before the folder is away, whatever kept it from being moved; and
+a removal cut short before it began leaves the plug-in its folder. It is not part of a settings backup.
 
 ## 7. Publishing: the program people run is the source that was reviewed
 
@@ -231,12 +242,12 @@ Also tried: a plug-in's folder can be renamed while its program runs.
 
 ## 10. Tests
 
-- **Model.** API 2 manifests off each rule; a non-empty `permissions` refused; an index with both APIs read by the old rules and
+- **Model.** API 2 manifests off each rule; a `permissions` with anything in it refused; an index with both APIs read by the old rules and
   the new.
 - **Host**, with the echo program: messages split across reads, a length over the limit, a frame unasked in the middle of an
   answer, `done` missing, a crash before `ready`, a crash while a panel is open, a helper process gone with the job, a
   program started outside the job left alone.
-- **Store.** Each package refusal; the process gone before the first rename; a hand-made folder not started; the move of section 8.
+- **Store.** Each package refusal; the process gone before the first rename; a hand-made folder not started, nor a copy of one that is allowed, mark and all; the move of section 8.
 - **App.** `busy` with a background plug-in idle and at work; restarts and their end; a summon while it runs.
 - **By hand**, before release: both plug-ins through their whole use, then an upgrade from 0.6.0 with an OpenAI key saved.
 

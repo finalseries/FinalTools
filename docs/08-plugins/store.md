@@ -83,7 +83,7 @@ inflating stops at the announced size and the result must be exactly that long; 
 entries, 64 MiB per entry, 96 MiB together, and a deflated entry over 100 times its compressed size is a bomb.
 
 Inside: `plugin.json` (checked as the host checks it), the `.exe` it names (`package::is_program`: `MZ`, then the header
-of a 64-bit Windows program that is not a DLL, so a mistake in packing is told at install), the `.png` it names if any,
+of a 64-bit program for the Windows desktop or console, not a DLL and not a driver, so a mistake in packing is told at install), the `.png` it names if any,
 and anything else at the root (a DLL, a licence, a readme). The manifest must say what the index entry said,
 field by field: id, version, api, name, author, description, keywords, `panel` and `background` (`package::matches`). The
 store page showed the entry before 安装 was pressed, so a package that says otherwise (that it runs all the time, say) is
@@ -184,12 +184,16 @@ rules above give then is that every step that cannot ask the disk changes nothin
 it could not settle for the next one.
 
 `plugins.json` in the data folder (`record`, `{ "v": 1, "data": { "store_allowed": true, "plugins": { "<id>": {
-"keywords": […]?, "install": "<mark>"?, "allowed": "<mark>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
+"keywords": […]?, "install": "<mark>"?, "placed": "<mark>"?, "allowed": "<mark> <place>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
 keywords the person chose over the manifest's (checked as the manifest checks them: 1 to 8, each 1 to 32
 characters without white space, distinct; the field splits on white space only, so a comma is part of a keyword).
 Keywords saved that are the manifest's own are stored as no choice at all, so they follow the manifest when an update
-changes it. Removing a plug-in removes its entry. `allowed` is the mark of a folder put there by hand (`.kept`, `panel.md`, section 6)
-that the person let run with 允许运行: another folder in its place is asked about again. Each entry names the installation it belongs to: the mark is the
+changes it. Removing a plug-in removes its entry. `placed` is the mark
+of the installation the store itself made: written by an install or an update alone, never from what a folder says of itself, so
+that a folder copied from elsewhere with a mark in it is asked about, and so is a first install whose write of this file never
+happened. `allowed` is a folder the store did not make that the person let run with 允许运行: its mark (`.install`, or this
+program's own `.kept`, `panel.md`, section 6) and its place on the disk (`Fs::place`). Another folder in its place, a copy with
+the same mark too, is asked about again. Each entry names the installation it belongs to: the mark is the
 first install's number, written into the plug-in's folder as `.install` and carried over by every update. An install
 over settings that name another installation (a removal whose write of `plugins.json` never happened) starts from
 the defaults, and so does a start that finds the folder's mark is not the settings' own: a plug-in installed again

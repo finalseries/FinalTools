@@ -431,16 +431,38 @@ begin
   Result := AddBackslash(DataRoot) + 'launcher';
 end;
 
+{ The program plugin.json names in "entry", or nothing. A name with an escape in it is none FinalTools takes. }
+function PluginEntry(Manifest: String): String;
+var
+  Json: AnsiString;
+  Text: String;
+  At: Integer;
+begin
+  Result := '';
+  if not LoadStringFromFile(Manifest, Json) then
+    Exit;
+  Text := String(Json);
+  At := Pos('"entry"', Text);
+  if At = 0 then
+    Exit;
+  Text := TrimLeft(Copy(Text, At + 7, Length(Text)));
+  if Copy(Text, 1, 1) <> ':' then
+    Exit;
+  Text := TrimLeft(Copy(Text, 2, Length(Text)));
+  if Copy(Text, 1, 1) <> '"' then
+    Exit;
+  Text := Copy(Text, 2, Length(Text));
+  Result := Copy(Text, 1, Pos('"', Text) - 1);
+end;
+
 { With its program: one without it is broken, or was made for an earlier version, and can be installed anew. }
 function PluginHere(I: Integer): Boolean;
 var
-  Folder: String;
-  Found: TFindRec;
+  Folder, Entry: String;
 begin
   Folder := DataFolder + '\plugins\' + PluginId(I) + '\';
-  Result := FileExists(Folder + 'plugin.json') and FindFirst(Folder + '*.exe', Found);
-  if Result then
-    FindClose(Found);
+  Entry := PluginEntry(Folder + 'plugin.json');
+  Result := (ExtractFileExt(Entry) = '.exe') and (ExtractFileName(Entry) = Entry) and FileExists(Folder + Entry);
 end;
 
 { Whether /PLUGINS= was given at all, and whether it names this one. }

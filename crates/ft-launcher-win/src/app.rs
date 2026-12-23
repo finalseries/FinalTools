@@ -5191,10 +5191,10 @@ fn set_text(text: &str) {
 /// the start and again after [`plugins_changed`], and in the test builds the mock after them.
 fn plugin_scan(data_dir: &std::path::Path) -> plugins::Scan {
     let data_dir = data_dir.to_path_buf();
-    // The list of the plug-ins switched off as last read, kept from one read to the next.
-    let off = plugins::Disabled::default();
+    // The list of the plug-ins switched off and their settings as last read, kept from one read to the next.
+    let last = plugins::LastRead::default();
     Arc::new(move || {
-        let installed = plugins::Installed::scan_with(&data_dir, ft_plugin_host::Limits::default(), &off);
+        let installed = plugins::Installed::scan_with(&data_dir, ft_plugin_host::Limits::default(), &last);
         #[cfg(feature = "desktop-tests")]
         {
             Box::new(plugins::Chain::new(vec![Box::new(installed), Box::new(plugins::mock::MockRuntime::new())])) as Box<dyn plugins::Runtime>
@@ -7927,6 +7927,7 @@ mod tests {
         .unwrap();
         std::fs::write(folder.join("p.exe"), b"MZ").unwrap();
         std::fs::write(folder.join(".install"), b"1").unwrap();
+        std::fs::write(data.join("plugins.json"), r#"{"v":1,"data":{"store_allowed":true,"plugins":{"late":{"placed":"1"}}}}"#).unwrap();
         assert_eq!(scan().plugins().len(), before + 1, "read again, the new one is there");
         let _ = std::fs::remove_dir_all(&data);
     }

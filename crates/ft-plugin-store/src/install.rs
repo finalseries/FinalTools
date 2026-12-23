@@ -123,6 +123,9 @@ pub trait Fs {
     /// The names of the folders directly under `p`; an absent `p` has none. An entry that cannot be read, or whose
     /// type cannot be told, makes the whole listing an error.
     fn dir_names(&self, p: &Path) -> io::Result<Vec<String>>;
+    /// What tells the folder `p` from any other: kept by a rename, and another one for a copy, or for a folder made in
+    /// its place later.
+    fn place(&self, p: &Path) -> io::Result<String>;
 }
 
 /// The real disk.
@@ -188,6 +191,15 @@ impl Fs for StdFs {
         }
         names.sort();
         Ok(names)
+    }
+    #[cfg(windows)]
+    fn place(&self, p: &Path) -> io::Result<String> {
+        ft_win_common::files::place(p)
+    }
+    #[cfg(not(windows))]
+    fn place(&self, p: &Path) -> io::Result<String> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).map(|m| format!("{:x}-{:x}", m.dev(), m.ino()))
     }
 }
 
@@ -562,6 +574,7 @@ pub fn install_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, packag
         *settings = record::Settings::default();
     }
     settings.install = Some(placed.mark.clone());
+    settings.placed = Some(placed.mark.clone());
     Ok(placed)
 }
 
@@ -776,17 +789,26 @@ pub struct Found {
     pub mark: Option<String>,
     /// The folder's [`KEPT`], if it holds a readable one.
     pub kept: Option<String>,
+    /// Which folder it is ([`Fs::place`]), if the disk could tell.
+    pub place: Option<String>,
 }
 
 impl Found {
-    /// Whether the store did not put it there.
-    pub fn hand_made(&self) -> bool {
-        self.mark.is_none()
+    /// Whether the store put it there, by what the store wrote down when it did. The mark alone does not tell: a folder
+    /// copied from elsewhere brings one along.
+    pub fn from_store(&self, record: &Record) -> bool {
+        self.mark.is_some() && record.plugins.get(&self.id).is_some_and(|s| s.placed == self.mark)
+    }
+
+    /// What is written down when the person allows this folder: its mark, and which folder it is, so that a copy put in
+    /// its place, mark and all, is asked about again. None before it has a mark.
+    pub fn allowance(&self) -> Option<String> {
+        Some(format!("{} {}", self.kept.as_ref().or(self.mark.as_ref())?, self.place.as_ref()?))
     }
 
     /// Whether it may be started: one put there by hand only once the person allowed it, this folder and no other.
     pub fn may_run(&self, record: &Record) -> bool {
-        !self.hand_made() || self.kept.as_ref().is_some_and(|k| record.plugins.get(&self.id).is_some_and(|s| s.allowed.as_ref() == Some(k)))
+        self.from_store(record) || self.allowance().is_some_and(|a| record.plugins.get(&self.id).is_some_and(|s| s.allowed == Some(a)))
     }
 }
 
@@ -816,12 +838,20 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
                     return Err(manifest::Refusal::TooLong.to_string());
                 }
                 let text = std::str::from_utf8(&bytes).map_err(|_| format!("{} is not UTF-8", manifest::FILE))?;
+                let not_its = |other: &str| format!("the manifest's id {other:?} is not the folder's");
                 let p = manifest::decode(text).map_err(|r| {
-                    outdated = matches!(r, manifest::Refusal::Api(api) if api < ft_plugin_core::API);
+                    if matches!(r, manifest::Refusal::Api(api) if api < ft_plugin_core::API) {
+                        // An update would put another plug-in in its place, were it not the one the folder is named for.
+                        let of: Option<manifest::Manifest> = serde_json::from_str(text).ok();
+                        if let Some(m) = of.filter(|m| m.id != id) {
+                            return not_its(&m.id);
+                        }
+                        outdated = true;
+                    }
                     r.to_string()
                 })?;
                 if p.id != id {
-                    return Err(format!("the manifest's id {:?} is not the folder's", p.id));
+                    return Err(not_its(&p.id));
                 }
                 match fs.exists(&dir.join(&p.entry)) {
                     Ok(true) => Ok(p),
@@ -834,7 +864,8 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
                 Err(e) => (None, Err(format!("{}: {e}", dir.join(MARK).display()))),
             };
             let kept = read_if_there(fs, &dir.join(KEPT), MAX_MARK).ok().flatten().filter(|k| k.len() <= MAX_MARK).and_then(|k| String::from_utf8(k).ok());
-            (Found { id, plugin, outdated, mark, kept }, known)
+            let place = fs.place(&dir).ok();
+            (Found { id, plugin, outdated, mark, kept, place }, known)
         })
         .unzip()
 }

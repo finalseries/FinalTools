@@ -181,6 +181,7 @@ fn a_panel_opens_takes_a_file_writes_one_and_ends_when_told() {
     let (end, took) = run.ended_after(began);
     assert_eq!(end, End::Quit);
     assert!(took < QUIT_GRACE, "it ended by itself, in {took:?}");
+    assert!(run.folder.0.join("dropped.txt").exists(), "what it holds was let go first");
 }
 
 #[test]

@@ -79,8 +79,9 @@ pub fn read(bytes: &[u8]) -> Result<Package, Refusal> {
 }
 
 /// Whether these are the bytes of a program Windows starts on x64: `MZ`, then at the place offset 0x3C names `PE\0\0`, a
-/// COFF header for x64 of an executable image that is not a DLL, a PE32+ optional header with room for the directories it
-/// counts, and one to 96 sections whose table and data are all there. A mistake in packing, a file cut short among them, is
+/// COFF header for x64 of an executable image that is not a DLL, a PE32+ optional header for the Windows desktop or
+/// console (not a driver's or a firmware's) with room for the directories it counts, and one to 96 sections whose table
+/// and data are all there. A mistake in packing, a file cut short among them, is
 /// told at install, not at the first use; it says nothing of what the program does.
 /// <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format>
 pub fn is_program(bytes: &[u8]) -> bool {
@@ -90,6 +91,8 @@ pub fn is_program(bytes: &[u8]) -> bool {
     const PE32_PLUS: u16 = 0x20b;
     /// Up to its directories, of 8 bytes each.
     const OPTIONAL: usize = 112;
+    /// `IMAGE_SUBSYSTEM_WINDOWS_GUI` and `IMAGE_SUBSYSTEM_WINDOWS_CUI`.
+    const SUBSYSTEMS: [u16; 2] = [2, 3];
     const MAX_SECTIONS: usize = 96;
     const SECTION: usize = 40;
     let part = |offset: usize, len: usize| bytes.get(offset..offset.checked_add(len)?);
@@ -104,7 +107,7 @@ pub fn is_program(bytes: &[u8]) -> bool {
         }
         let (sections, optional, size) = (usize::from(word(pe + 6)?), pe + 24, usize::from(word(pe + 20)?));
         part(optional, size)?;
-        if size < OPTIONAL || word(optional)? != PE32_PLUS || long(optional + OPTIONAL - 4)? > (size - OPTIONAL) / 8 {
+        if size < OPTIONAL || word(optional)? != PE32_PLUS || !SUBSYSTEMS.contains(&word(optional + 68)?) || long(optional + OPTIONAL - 4)? > (size - OPTIONAL) / 8 {
             return None;
         }
         let table = part(optional + size, sections * SECTION)?;
@@ -172,7 +175,7 @@ pub(crate) mod tests {
         (b[0x44], b[0x45]) = (0x64, 0x86);
         // One section, after an optional header without directories; its 16 bytes are the last of the file.
         (b[0x46], b[0x54], b[0x56]) = (1, 112, 0x22);
-        (b[0x58], b[0x59]) = (0x0b, 0x02);
+        (b[0x58], b[0x59], b[0x58 + 68]) = (0x0b, 0x02, 3);
         (b[0xc8 + 16], b[0xc8 + 20]) = (0x10, 0xf0);
         b
     };
@@ -285,6 +288,7 @@ pub(crate) mod tests {
         assert!(!with(0x44, 0x4c), "another machine");
         assert!(!with(0x56, 0x20) && !with(0x57, 0x20), "not executable, a DLL");
         assert!(!with(0x59, 0x01), "PE32");
+        assert!(with(0x58 + 68, 2) && !with(0x58 + 68, 1) && !with(0x58 + 68, 10), "a driver, an EFI application");
         assert!(!with(0x46, 0) && !with(0x46, 2) && !with(0x47, 1), "no section, or a table that goes on past the file");
         assert!(!with(0x54, 111) && !with(0x55, 1), "an optional header too short, or longer than the file");
         assert!(!with(0x58 + 108, 1), "a directory it has no room for");

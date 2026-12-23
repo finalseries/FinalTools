@@ -492,7 +492,8 @@ mod tests {
         assert_eq!(with(&|e| e.keywords = vec!["a b".into()]), rule(manifest::Refusal::Keyword("a b".into())));
         let read = || serde_json::json!({ "files": ["read"], "net": ["api.example.com"] });
         assert_eq!(with(&|e| e.permissions = read()), rule(manifest::Refusal::Permissions));
-        assert_eq!(with(&|e| e.permissions = serde_json::json!({ "files": [], "net": [] })), Ok(()));
+        assert_eq!(with(&|e| e.permissions = serde_json::json!({ "files": [], "net": [] })), rule(manifest::Refusal::Permissions));
+        assert_eq!(with(&|e| e.permissions = serde_json::json!({})), Ok(()));
         assert_eq!(with(&|e| (e.api, e.permissions) = (1, read())), Ok(()), "one of the sandbox's stays listed");
         assert_eq!(with(&|e| e.package.url = "https://example.com/f.zip".into()), entry_err(EntryRefusal::Url));
         assert_eq!(with(&|e| e.package.size = 0), entry_err(EntryRefusal::Size));

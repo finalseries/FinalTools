@@ -28,8 +28,21 @@ use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutco
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
+/// Writes `dropped.txt` in the plug-in's folder when it goes, as a buffered file would write its last bytes.
+#[derive(Default)]
+struct Last(Option<std::path::PathBuf>);
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        if let Some(folder) = &self.0 {
+            let _ = std::fs::write(folder.join("dropped.txt"), b"");
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Echo {
+    last: Last,
     typed: String,
     /// The host keeps records (`Open` carried `record`): one that does not would stop a plug-in that sends a `Save`.
     keeps: bool,
@@ -68,6 +81,7 @@ impl Plugin for Echo {
         }
         match message {
             ToPlugin::Open { record, .. } => {
+                self.last = Last(Some(host.data_dir().to_path_buf()).filter(|d| !d.as_os_str().is_empty()));
                 self.keeps = record.is_some();
                 match record {
                     None | Some(RecordOutcome::Empty) => {}
@@ -325,7 +339,7 @@ impl Echo {
                 let mut command = std::process::Command::new("ping");
                 command.args(["-n", "60", "127.0.0.1"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
                 if verb == "outlive" {
-                    ft_plugin_guest::outlive(&mut command);
+                    ft_plugin_guest::outlive(&mut command, 0);
                 }
                 self.typed = match command.spawn() {
                     Ok(child) => format!("child {}", child.id()),
