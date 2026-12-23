@@ -183,7 +183,8 @@ fn node_height(node: &Node) -> f32 {
                 ZONE_HEIGHT
             }
         }
-        Kind::Choice { .. } | Kind::Toggle { .. } | Kind::Select { .. } => BUTTON_HEIGHT,
+        Kind::Choice { .. } | Kind::Select { .. } => BUTTON_HEIGHT,
+        Kind::Toggle { label, .. } => (label.split('\n').count() as f32 * BODY_LINE).max(BUTTON_HEIGHT),
         Kind::TextArea { lines, .. } => parts::area_height(*lines),
         Kind::Document { text } => parts::document_height(&document::parse(text)),
         Kind::Actions { .. } => 0.0,
@@ -559,7 +560,15 @@ impl Panel {
         let mut scales = HashMap::new();
         let mut buttons = Vec::new();
         collect(&scene.tree.root, &mut fields, &mut lists, &mut scales, &mut buttons);
-        // Fields: kept by id with what the person typed, unless the tree's value moved.
+        // Fields: kept by id with what the person typed, unless the tree's value moved. One of a line that has many now, or the
+        // other way round, is another field that goes on with the same text, as far as it can have it.
+        let mut turned = HashMap::new();
+        for (id, f) in &self.fields {
+            let field = f.entity.read(cx);
+            if let Some(spec) = fields.get(id).filter(|s| s.lines != field.has_lines() && s.value == f.value) {
+                turned.extend(field.typed().filter(|(text, _)| spec.lines || !text.contains('\n')).map(|t| (id.clone(), t)));
+            }
+        }
         self.fields.retain(|id, f| fields.get(id).is_some_and(|spec| spec.lines == f.entity.read(cx).has_lines()));
         for (id, FieldSpec { value, placeholder, masked, lines }) in fields {
             match self.fields.get_mut(&id) {
@@ -581,6 +590,9 @@ impl Panel {
                         }
                         f.set_masked(masked, cx);
                         f.set_text(&value, cx);
+                        if let Some(typed) = turned.remove(&id) {
+                            f.go_on_with(typed, cx);
+                        }
                         f
                     });
                     let (host, for_id) = (host.clone(), id.clone());

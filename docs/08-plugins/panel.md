@@ -40,7 +40,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `slider` | 30 units high: the same 6 unit track, filled with the accent up to a round 16 unit thumb, which has a ring in the text colour while the slider has the focus; the number and its unit at the right when `shown`, in a width that fits the longest, so the track does not change its length, but cut off where the track would get under 64 units; disabled is drawn in the disabled colour and takes no press |
 | `choice` | The label in the hint style, then the options side by side in one raised frame, 30 units high and higher where they go on in the next line; the chosen one is a pill of the accent, the frame's border takes the accent while it has the focus. A label over 40% of the width is cut off, and so is an option wider than the frame |
 | `select` | The label as a choice's, then a raised box 30 units high with what is chosen, or the placeholder in the secondary colour, and an arrow at its right; the border takes the accent while it has the focus. Its options are a menu under the box, as wide as the box |
-| `toggle` | 30 units high: the label, and a 36 by 20 switch at the right end; with `check` an 18 unit box with a tick, before the label. On, the switch or the box is filled with the accent. All of it takes the press; a ring in the text colour is around the switch while it has the focus |
+| `toggle` | 30 units high, or higher where the label is more than one line: the label, and a 36 by 20 switch at the right end; with `check` an 18 unit box with a tick, before the label. On, the switch or the box is filled with the accent. All of it takes the press; a ring in the text colour is around the switch while it has the focus |
 | `text_area` | A raised box `lines` text lines high. The text wraps and scrolls inside it, with a bar at the right while there is more than fits; the wheel over it scrolls it, and at its end the panel |
 | `document` | Its blocks under each other: headings of 20, 17 and 15 px semibold, text of 15 px, a dot or a number before an item, a line at the left of a quote, code in Consolas 13 px in a raised box, where a long line wraps; links underlined in the mark colour |
 | `actions` | A bar 44 units high under the panel, off the scrolling part, with a hairline over it: at the right the first action as a pill of the accent (a `danger` one is not filled, its words are in the warning colour), with `Ctrl+Enter` in it, and before it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
@@ -124,7 +124,9 @@ tree does not say: the text and caret of a text field or a text area while the t
 changed replaces the text, caret at the end), a slider's number by the same rule, a list's selected row and chosen button, the focused control, the item the
 keys are on in an open menu, and the panel's scroll offset. A menu whose select or actions went, or are the
 other of the two now, closes; the item is brought into sight when it is elsewhere in the menu. A focused control that is not in the new tree hands the focus back to the box; one whose id
-is another kind now keeps it, so a button can turn into the text field it is for, and back. A panel that
+is another kind now keeps it, so a button can turn into the text field it is for, and back. A text field and a text area
+that take each other's place go on with what was typed by the same rule, but for more than one line, which a text field
+cannot have, and a masked text. A panel that
 closed leaves nothing behind.
 
 ## 4. Drops

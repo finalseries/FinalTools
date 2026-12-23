@@ -2373,7 +2373,21 @@ mod tests {
         assert_eq!(focused_control(cx, &view, window).as_deref(), Some("go"));
         assert_eq!(*shared.text.borrow(), "");
 
-        // The same id as another kind of field is another field.
+        // The same id as another kind of field is another field, with the text that was typed where it can have it.
+        for (kind, keys, text) in [
+            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "a b left", "ab"),
+            (Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 2 }, "x enter", "ax\nb"),
+            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "c", "c"),
+        ] {
+            *host.tree.borrow_mut() = Some(Rc::new(column(vec![node("note", kind)])));
+            redraw(cx, &view, window);
+            cx.simulate_keystrokes(window, "tab");
+            if focused_control(cx, &view, window).is_none() {
+                cx.simulate_keystrokes(window, "tab");
+            }
+            cx.simulate_keystrokes(window, keys);
+            assert_eq!(view.read_with(cx, |v, cx| v.panel_field_text("note", cx)).as_deref(), Some(text));
+        }
         *host.tree.borrow_mut() = Some(Rc::new(column(vec![node("note", Kind::TextField { value: "一行".into(), placeholder: String::new(), masked: false })])));
         redraw(cx, &view, window);
         assert_eq!(view.read_with(cx, |v, cx| v.panel_field_text("note", cx)).as_deref(), Some("一行"));

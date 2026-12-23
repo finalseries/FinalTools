@@ -242,6 +242,20 @@ impl TextField {
         cx.notify();
     }
 
+    /// What the person typed and where the caret is, for the field that comes in place of this one: none for a secret.
+    pub(crate) fn typed(&self) -> Option<(String, Range<usize>)> {
+        let end = self.text.len();
+        (!self.masked).then(|| if self.composing() { (self.committed(), end..end) } else { (self.text.clone(), self.selection.clone()) })
+    }
+
+    /// Goes on with what [`TextField::typed`] said of another field.
+    pub(crate) fn go_on_with(&mut self, (text, selection): (String, Range<usize>), cx: &mut Context<Self>) {
+        self.set_text(&text, cx);
+        if self.text.is_char_boundary(selection.start) && self.text.is_char_boundary(selection.end) {
+            self.selection = selection;
+        }
+    }
+
     /// Selects the whole text for the person, so that what is typed next takes its place.
     pub fn offer(&mut self, cx: &mut Context<Self>) {
         self.select_all(cx);

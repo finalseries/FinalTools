@@ -231,7 +231,7 @@ impl Panel {
                             // The mark goes with the pointer once it moves, as it does with the keys.
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                                 if let Some(menu) = this.panel.menu.as_mut().filter(|m| m.at.as_ref() != Some(&own)) {
-                                    menu.at = Some(own.clone());
+                                    (menu.at, menu.shown) = (Some(own.clone()), Some(i));
                                     cx.notify();
                                 }
                             }))

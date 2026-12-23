@@ -460,7 +460,11 @@ impl Tree {
 
     /// Whether `value` can have been typed in `id`: no line break in a text field, which a text area may have been before it.
     pub fn takes_value(&self, id: &str, value: &str) -> bool {
-        self.takes_text(id) && (!value.contains('\n') || matches!(self.find(id).map(|n| &n.kind), Some(Kind::TextArea { .. })))
+        match self.find(id).map(|n| &n.kind) {
+            Some(Kind::TextArea { .. }) => true,
+            Some(Kind::TextField { .. }) => !value.contains('\n'),
+            _ => false,
+        }
     }
 
     /// Whether toggle `id` is there and enabled.
