@@ -791,6 +791,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         pui::Event::RowButton { list, row, button } => list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
         pui::Event::Dropped { id, .. } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::DropZone { .. })),
+        pui::Event::Entered { .. } => true,
     }
 }
 
@@ -1608,9 +1609,9 @@ fn no_panels(call: &Call) -> bool {
     matches!(call, Call::Theme(_) | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
 }
 
-/// Whether an event still fits the latest tree the session gave (none before its first).
+/// Whether an event still fits the latest tree the session gave (none before its first). Enter in the box is of no tree.
 fn fits_latest(latest: &Latest, event: &pui::Event) -> bool {
-    latest.tree.as_ref().is_some_and(|t| event_fits(t, event))
+    matches!(event, pui::Event::Entered { .. }) || latest.tree.as_ref().is_some_and(|t| event_fits(t, event))
 }
 
 /// Work for the plug-ins' I/O and HTTP threads, so that no file is looked at, read, written or decoded, and nothing is
@@ -1856,6 +1857,8 @@ struct Open {
     tree: Option<Rc<Tree>>,
     /// The number of the tree on screen.
     tree_number: u64,
+    /// The text of the box as the plug-in was last told.
+    input: String,
     /// The dropped files the trees named as pictures, by the numbers the session gave them, with their sizes then.
     files: HashMap<FileId, (PathBuf, u64)>,
     /// The pictures the plug-in sent, decoded, each holding its count; `fresh` while no tree came since it arrived (a
@@ -2240,6 +2243,7 @@ impl Plugins {
             busy: 1,
             tree: None,
             tree_number: 0,
+            input: rest.to_string(),
             files: HashMap::new(),
             sent: HashMap::new(),
             newest: HashMap::new(),
@@ -2250,6 +2254,7 @@ impl Plugins {
         });
         if !rest.is_empty() {
             self.call(Call::Input(rest.to_string()));
+            self.entered();
         }
         true
     }
@@ -2318,8 +2323,19 @@ impl Plugins {
 
     /// The text of the box while the panel is open: the plug-in's input.
     pub fn input(&mut self, text: &str) -> Outcome {
+        if let Some(open) = self.open.as_mut() {
+            open.input = text.to_string();
+        }
         self.call(Call::Input(text.to_string()));
         Outcome::default()
+    }
+
+    /// Enter in the box while the panel is open. Its text is the one last told as [`Plugins::input`], since both come in the
+    /// order of the person's keys: the box itself may hold what was typed after them by now.
+    pub fn entered(&mut self) {
+        let Some(open) = &self.open else { return };
+        let (text, tree) = (open.input.clone(), open.tree_number);
+        self.call(Call::Event { event: pui::Event::Entered { text }, tree });
     }
 
     /// What the person did in the panel. Checked against the tree on screen first: an event for a component that
@@ -2878,11 +2894,11 @@ fn names(tree: &Tree, picture: pui::Picture) -> bool {
     found
 }
 
-/// Every picture the tree names: `picture` components and list rows' icons.
+/// Every picture the tree names: `picture` and `icon` components and list rows' icons.
 fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect_pictures(c, f)),
-        Kind::Picture { picture, .. } => f(*picture),
+        Kind::Picture { picture, .. } | Kind::Icon { picture } => f(*picture),
         Kind::List { rows } => rows.iter().filter_map(|r| r.icon).for_each(&mut *f),
         _ => {}
     }
@@ -3173,7 +3189,20 @@ mod panel_tests {
         }
         assert_eq!(h.p.open_row(0, "翻译  hello world").as_deref(), Some("hello world"));
         h.p.settle();
-        assert_eq!(*h.seen.lock().unwrap(), [Got::Open, Got::Input("hello world".into())]);
+        let entered = |text: &str| Got::Event(pui::Event::Entered { text: text.into() });
+        assert_eq!(*h.seen.lock().unwrap(), [Got::Open, Got::Input("hello world".into()), entered("hello world")]);
+        // Enter in the box needs no tree, which this plug-in never gave, and comes after what was typed before it.
+        h.p.input("a");
+        h.p.input("ab");
+        h.p.entered();
+        h.p.input("abc");
+        h.p.settle();
+        let last = h.seen.lock().unwrap().split_off(3);
+        assert!(last.ends_with(&[Got::Input("ab".into()), entered("ab"), Got::Input("abc".into())]), "{last:?}");
+        h.p.close();
+        h.p.entered();
+        h.p.settle();
+        assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Close));
     }
 
     #[test]
@@ -3365,7 +3394,7 @@ mod panel_tests {
                 "root",
                 Kind::Column {
                     children: vec![
-                        node("go", Kind::Button { label: "go".into(), enabled: true }),
+                        node("go", Kind::Button { label: "go".into(), enabled: true, strong: false }),
                         node("f", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }),
                         node("s", slider(100, true)),
                         node(
@@ -3391,7 +3420,7 @@ mod panel_tests {
                 "root",
                 Kind::Column {
                     children: vec![
-                        node("go", Kind::Button { label: "go".into(), enabled: false }),
+                        node("go", Kind::Button { label: "go".into(), enabled: false, strong: false }),
                         node("f", Kind::Text { text: String::new(), style: TextStyle::Body }),
                         node("s", slider(50, true)),
                         node("l", Kind::List { rows: vec![] }),
@@ -3593,8 +3622,8 @@ mod panel_tests {
             let sent: Vec<Node> = (1..=40).map(|i| node(&format!("s{i}"), Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(i) }, caption: String::new() })).collect();
             let mut children = vec![
                 node("drop", Kind::DropZone { label: "d".into(), accept: vec![], multiple: true }),
-                node("clear", Kind::Button { label: "c".into(), enabled: true }),
-                node("send", Kind::Button { label: "s".into(), enabled: true }),
+                node("clear", Kind::Button { label: "c".into(), enabled: true, strong: false }),
+                node("send", Kind::Button { label: "s".into(), enabled: true, strong: false }),
                 node("l", Kind::List { rows }),
             ];
             if shown {
@@ -5573,7 +5602,7 @@ mod panel_tests {
             let script: Script = Box::new(move |got, _| match got {
                 Got::Open => Ok(vec![ui(node(
                     "root",
-                    Kind::Column { children: vec![node("go", Kind::Button { label: "go".into(), enabled: true }), node("spin", Kind::Button { label: "s".into(), enabled: true })] },
+                    Kind::Column { children: vec![node("go", Kind::Button { label: "go".into(), enabled: true, strong: false }), node("spin", Kind::Button { label: "s".into(), enabled: true, strong: false })] },
                 ))]),
                 Got::Event(pui::Event::Clicked { id }) if id == "go" => Ok(vec![
                     Action::Write { request: RequestId(1), name: "a.txt".into(), bytes: b"a".to_vec(), beside: None },
@@ -6119,7 +6148,7 @@ mod panel_tests {
         fn tree(&self) -> Tree {
             let icon = self.files.keys().next().map(|f| pui::Picture::File { file: *f });
             let rows = self.rows.iter().map(|r| pui::ListRow { id: r.clone(), icon, title: r.clone(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
-            let mut children = vec![node("go", Kind::Button { label: "go".into(), enabled: self.go }), node("re", Kind::Button { label: "re".into(), enabled: true }), node("l", Kind::List { rows })];
+            let mut children = vec![node("go", Kind::Button { label: "go".into(), enabled: self.go, strong: false }), node("re", Kind::Button { label: "re".into(), enabled: true, strong: false }), node("l", Kind::List { rows })];
             if self.zone {
                 children.push(node("drop", Kind::DropZone { label: "d".into(), accept: vec!["png".into(), "txt".into()], multiple: self.multiple }));
             }

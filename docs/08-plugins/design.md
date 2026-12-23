@@ -184,13 +184,14 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | --- | --- | --- |
 | `column`, `row` | `children` | |
 | `text` | `text`, `style` (`body`, `title`, `hint`) | |
-| `button` | `label`, `enabled` (default on) | `clicked { id }` |
+| `button` | `label`, `enabled` (default on), `strong` (default off): filled with the accent, for what Enter in the input box does, or for the one of several that is on, which has nothing to do and so is not `enabled` | `clicked { id }` |
 | `text_field` | `value`, `placeholder` (one line each), `masked` (default off, left out when off: for a secret such as a service key, the host draws a dot per character and the text cannot be copied or cut out of the field; the plug-in still gets the value in its events) | `changed { id, value }` on each edit; `submitted { id, value }` on Enter |
 | `drop_zone` | `label`, `accept` (extensions, lower case, no dot; empty takes any), `multiple` | `dropped { id, files: [{ file, name, size }] }`, only the accepted files; one file when `multiple` is off |
 | `list` | `rows: [{ id, icon?, title, subtitle, right, buttons: [{ id, label }] }]` (up to 1,000 rows, 4 buttons a row) | `row_clicked { list, row }`, `row_button { list, row, button }` |
 | `progress` | `value` 0 to 1, or none for a bar that only moves | |
 | `slider` | `value`, `min` (default 0), `max` (default 100), `step` (default 1), all whole numbers of 32 bits; `shown` (default off: the number is written at the right, with `unit` after it), `unit` (8 characters, one line), `enabled` (default on) | `slid { id, value, done }`: `done` is false while the person drags, true once they let go and for each key |
 | `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption` | |
+| `icon` | `picture`, as above: a logo or a sign in a row, in its own colours, so the plug-in sends the one for the theme | |
 | `divider` | | |
 
 Limits: 2,000 components, 16 deep, texts of 4,096 characters (a text field's value 65,536), control characters
@@ -198,6 +199,10 @@ other than a line break refused everywhere and a line break refused in a text fi
 tree on each change: trees are a panel's worth, and a whole tree is simpler on both sides than a diff. The host keeps
 the caret and the text a person is typing in a text field whose `value` did not change between two trees, so a
 plug-in that redraws on every keystroke does not fight the person. An icon of a list row is a `picture` source too.
+
+`entered { text }` is of no component: Enter in the input box, with the text there. It also follows the first `input` when
+the panel was opened with text after the keyword, so that `关键字 文字` and one Enter can be all it takes. A plug-in that has
+a button for what is typed does here what the button does; one whose panel does not say what Enter does, does nothing.
 
 A slider's `min` is under its `max`, its `value` between them and its `step` at least 1; anything else is a fault. The
 person can set `min` and each whole count of steps from it (the keys count from where the slider is), and always `max`,
