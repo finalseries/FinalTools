@@ -290,10 +290,10 @@ fn installed_as(data_dir: &Path, id: &str) -> io::Result<Option<String>> {
     }
 }
 
-/// The note, if there is one. What is not text is nobody's.
+/// The note, if there is one; what is not text is none that [`settle`] understands.
 fn noted(data_dir: &Path, id: &str) -> io::Result<Option<String>> {
     match StdFs.read(&stale_of(data_dir, id), MAX_NOTE) {
-        Ok(bytes) => Ok(Some(String::from_utf8(bytes).unwrap_or_else(|_| REMOVED.into()))),
+        Ok(bytes) => Ok(Some(String::from_utf8(bytes).unwrap_or_default())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -362,9 +362,13 @@ pub fn set_aside(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
 }
 
 /// Before the program of plug-in `id` works in its folder: one of a removed installation goes, as by [`set_aside`]. An
-/// error when it is still there, or whose it is cannot be told: the plug-in is not to be started.
+/// error when it is still there, or whose it is cannot be told, as from a note this program does not understand: the
+/// plug-in is not to be started, and its folder stays until the plug-in is removed.
 pub fn settle(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     let Some(of) = noted(data_dir, id)? else { return Ok(None) };
+    if of != REMOVED && !of.contains(' ') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the note on its folder is not one"));
+    }
     if installed_as(data_dir, id)? == Some(of) {
         // Its removal was cut short before it began.
         return delete(&stale_of(data_dir, id)).map(|()| None);
@@ -749,7 +753,7 @@ mod tests {
         assert!(settle(&dir, "p").unwrap().is_some());
         std::fs::create_dir_all(&folder).unwrap();
         // One that never moved, and whose plug-in did not come back, is gone with the next start.
-        std::fs::write(stale_of(&dir, "q"), b"").unwrap();
+        std::fs::write(stale_of(&dir, "q"), REMOVED).unwrap();
         sweep(&dir, &|id| id == "p");
         assert!(!stale_of(&dir, "q").exists() && folder.exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -784,6 +788,13 @@ mod tests {
         std::fs::rename(&its, dir.join("away")).unwrap();
         put(&dir, "p", "18");
         assert!(settle(&dir, "p").unwrap().is_some() && !folder.exists());
+        std::fs::create_dir_all(&folder).unwrap();
+        // A note that is none moves nothing, until the plug-in is removed.
+        for odd in [&b""[..], b"18", b"\xff 1"] {
+            std::fs::write(stale_of(&dir, "p"), odd).unwrap();
+            assert!(settle(&dir, "p").is_err() && !leaves(&dir, "p").unwrap() && folder.exists(), "{odd:?}");
+        }
+        assert!(set_aside(&dir, "p").unwrap().is_some() && noted(&dir, "p").unwrap().is_none());
         // While whose it is cannot be told nothing is removed, and nothing noted.
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::remove_file(its.join(install::MARK)).unwrap();

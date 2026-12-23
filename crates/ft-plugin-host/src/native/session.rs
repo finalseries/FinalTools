@@ -160,16 +160,24 @@ impl Session {
     /// The next thing to hand the plug-in, which is taken as handed over with this.
     pub(crate) fn hand_over(&mut self) -> Option<Outgoing> {
         let next = loop {
-            let next = self.queue.pop_front()?;
-            let Outgoing::Message(message, _) = &next else { break next };
+            let mut next = self.queue.pop_front()?;
+            let Outgoing::Message(message, _) = &mut next else { break next };
             if let Some(typed) = Typed::of(message) {
                 self.unheard.retain(|u| *u != typed);
             }
-            if !self.unheard.is_empty() && matches!(message, ToPlugin::Event { event } if !matches!(event, Event::Changed { .. })) {
-                self.forget_files(&next);
-                continue;
+            if self.unheard.is_empty() {
+                break next;
             }
-            break next;
+            match message {
+                // The text gets there, and nothing is done with it yet.
+                ToPlugin::Event { event: Event::Submitted { id, value } } => {
+                    let event = Event::Changed { id: std::mem::take(id), value: std::mem::take(value) };
+                    *message = ToPlugin::Event { event };
+                    break next;
+                }
+                ToPlugin::Event { event } if !matches!(event, Event::Changed { .. }) => self.forget_files(&next),
+                _ => break next,
+            }
         };
         self.may_reveal = matches!(next, Outgoing::Message(ToPlugin::Event { .. }, _));
         self.answered = if let Outgoing::Message(message, _) | Outgoing::Own(message) = &next { answers(message) } else { None };
@@ -901,7 +909,8 @@ mod tests {
         refused(&mut s);
         s.event(Event::Submitted { id: "f".into(), value: "ok".into() });
         s.event(click());
-        assert!(s.hand_over().is_none(), "the field's is, and submits the other's");
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Changed { id: "f".into(), value: "ok".into() } }, "its text, and no more");
+        assert!(s.hand_over().is_none(), "the other's is not mended");
         s.input("ok");
         assert_eq!(handed(&mut s), ToPlugin::Input { text: "ok".into() });
         s.event(click());

@@ -66,7 +66,7 @@ sends them all the time is still handed what waits for it: after each look at wh
 
 **A text or a drop longer than a frame** is not handed over, and the person is told 内容过长，插件没有收到，请减少后再试. Until
 the plug-in has the next text from each field that had one, a click or a drop is not handed over either: it would be done with a text
-the person no longer sees.
+the person no longer sees. A text submitted meanwhile is handed over as one that changed.
 
 | Host to plug-in, new | |
 | --- | --- |

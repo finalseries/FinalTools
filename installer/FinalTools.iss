@@ -431,12 +431,12 @@ begin
   Result := AddBackslash(DataRoot) + 'launcher';
 end;
 
-{ The program plugin.json names: the text "entry" of its outermost object, or nothing. Read byte by byte: the file is UTF-8,
+{ The program plugin.json names: the text "entry" of its outermost object, or nothing, as when the file is cut short. Read byte by byte: the file is UTF-8,
   and every sign that counts here is ASCII. A name with an escape in it is none FinalTools takes. }
 function PluginEntry(Manifest: String): String;
 var
   Json: AnsiString;
-  Text, Key: String;
+  Text, Key, Entry: String;
   I, C, Depth: Integer;
   Value: Boolean;
 begin
@@ -444,6 +444,7 @@ begin
   if not LoadStringFromFile(Manifest, Json) then
     Exit;
   Key := '';
+  Entry := '';
   Depth := 0;
   Value := False;
   I := 1;
@@ -472,19 +473,20 @@ begin
           I := I + 1;
         I := I + 1;
       end;
+      if I > Length(Json) then
+        Exit;
       if Depth = 1 then
       begin
         if not Value then
           Key := Text
         else if Key = 'entry' then
-        begin
-          Result := Text;
-          Exit;
-        end;
+          Entry := Text;
       end;
     end;
     I := I + 1;
   end;
+  if Depth = 0 then
+    Result := Entry;
 end;
 
 { With its program: one without it is broken, or was made for an earlier version, and can be installed anew. }
