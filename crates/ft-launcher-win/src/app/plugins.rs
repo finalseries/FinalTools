@@ -3742,6 +3742,11 @@ mod panel_tests {
         assert_eq!((line(), version()), (text::install_failed(text::STILL_RUNS), "0.1.0".into()));
         act(PluginsAct::Remove("spin".into()));
         assert_eq!((line(), version()), (text::remove_failed(text::STILL_RUNS), "0.1.0".into()));
+        act(PluginsAct::Enable("spin".into(), false));
+        assert_eq!(line(), text::OFF_STILL_RUNS);
+        assert_eq!(read_switched_off(&data.join("plugins")), Ok(BTreeSet::from(["spin".to_string()])), "off all the same");
+        act(PluginsAct::Enable("spin".into(), true));
+        assert_eq!(line(), "");
         p.borrow_mut().closing.clear();
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
         assert_eq!(version(), "0.2.0");
@@ -3754,6 +3759,10 @@ mod panel_tests {
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
         assert_eq!(line(), text::install_failed(text::DATA_HELD));
         assert!(!data.join("plugins").join("spin").exists());
+        // Nor over a folder that was put there by hand meanwhile.
+        install_program(&data, "spin", &silent_program());
+        install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+        assert_eq!((line(), version()), (text::install_failed(text::DATA_HELD), "0.1.0".into()));
         drop(held);
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
         assert!(version() == "0.2.0" && !folder.exists());
@@ -6366,17 +6375,15 @@ fn rescan_with(fs: &dyn Fs) {
 /// 停用 (`on` false) or 启用 of an installed plug-in: `plugins/disabled.txt` written whole; a write that fails leaves
 /// the plug-in as it was and says so. The list as written is what the pages show, even if the reread after it fails.
 fn set_enabled(fs: &dyn Fs, id: &str, on: bool) {
-    // One that does not end now is kept off all the same: this changes none of its files.
-    if !on && !withdraw(id) {
-        log(&format!("plugins: {id} switched off while its process is still there"));
-    }
+    // One that does not end now is kept off all the same, for the next start too: this changes none of its files.
+    let still_runs = !on && !withdraw(id);
     let result = with_live(|l| l.found.iter().any(|f| f.id == id).then(|| install::set_disabled(fs, &l.plugins_dir, id, !on))).flatten();
     match result {
         Some(Ok(list)) => {
             log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
             with_live(|l| {
                 l.disabled = Some(list);
-                l.line.clear();
+                l.line = if still_runs { text::OFF_STILL_RUNS.to_string() } else { String::new() };
             });
         }
         Some(Err(e)) => {
@@ -6626,11 +6633,11 @@ fn ready_for(id: &str) -> Result<(), String> {
         return Err(text::STILL_RUNS.into());
     }
     let Some(plugins_dir) = with_live(|l| l.plugins_dir.clone()) else { return Ok(()) };
+    let Some(data_dir) = plugins_dir.parent() else { return Ok(()) };
     let anew = std::fs::symlink_metadata(install::plugin_dir(&plugins_dir, id)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    if let Some(data_dir) = plugins_dir.parent().filter(|_| anew) {
-        let left = kept::set_aside(data_dir, id).map_err(|_| text::DATA_HELD.to_string())?;
-        discard(left.into_iter().collect());
-    }
+    // Over a folder that is there, only what is known to be a removed one's: that folder may have come by hand since.
+    let left = if anew { kept::set_aside(data_dir, id) } else { kept::settle(data_dir, id) };
+    discard(left.map_err(|_| text::DATA_HELD.to_string())?.into_iter().collect());
     Ok(())
 }
 

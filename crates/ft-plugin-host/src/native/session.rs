@@ -230,15 +230,12 @@ impl Session {
         if !self.open {
             return;
         }
-        if let Some(Outgoing::Message(ToPlugin::Input { text: last }, _)) = self.queue.back_mut() {
+        if let Some(ToPlugin::Input { text: last }) = self.last_event() {
             *last = text.to_string();
             return;
         }
-        if !self.has_room_for_an_event() {
-            // The newest text is never the one that is lost.
-            let oldest = self.queue.iter().position(|o| matches!(o, Outgoing::Message(ToPlugin::Input { .. }, _)));
-            oldest.and_then(|at| self.queue.remove(at));
-        }
+        // Beyond [`MAX_EVENTS`] too, or the newest text would be lost: by one at most, since it is the last then. An
+        // earlier one stays, for what was done after it was done with that text.
         self.send(ToPlugin::Input { text: text.to_string() }, Vec::new());
     }
 
@@ -248,7 +245,7 @@ impl Session {
         if !self.open || matches!(event, Event::Dropped { .. }) {
             return;
         }
-        if let (Event::Changed { id, .. }, Some(Outgoing::Message(ToPlugin::Event { event: last }, _))) = (&event, self.queue.back_mut()) {
+        if let (Event::Changed { id, .. }, Some(ToPlugin::Event { event: last })) = (&event, self.last_event()) {
             if matches!(last, Event::Changed { id: before, .. } if before == id) {
                 *last = event;
                 return;
@@ -257,6 +254,14 @@ impl Session {
         if self.has_room_for_an_event() {
             self.send(ToPlugin::Event { event }, Vec::new());
         }
+    }
+
+    /// The last thing the person did that waits, whatever answers came after it.
+    fn last_event(&mut self) -> Option<&mut ToPlugin> {
+        self.queue.iter_mut().rev().find_map(|o| match o {
+            Outgoing::Message(m @ (ToPlugin::Input { .. } | ToPlugin::Event { .. }), _) => Some(m),
+            _ => None,
+        })
     }
 
     fn has_room_for_an_event(&self) -> bool {
@@ -766,6 +771,22 @@ mod tests {
         assert!(s.files.len() <= MAX_EVENTS, "one that is not told is not kept");
         let texts: Vec<_> = s.queue.iter().filter_map(|o| if let Outgoing::Message(ToPlugin::Input { text }, _) = o { Some(text.clone()) } else { None }).collect();
         assert_eq!(texts.last(), Some(&(3 * MAX_EVENTS - 1).to_string()));
+
+        // What was done with a text is told after that text, however full it is, and with answers in between.
+        let mut s = opened();
+        let click = || Event::Clicked { id: "apply".into() };
+        s.input("one");
+        (0..2 * MAX_EVENTS).for_each(|_| s.event(click()));
+        s.input("two");
+        s.receive(read(1, FileId(99)), &[], SINCE).unwrap();
+        s.input("three");
+        s.event(click());
+        assert_eq!(handed(&mut s), ToPlugin::Input { text: "one".into() });
+        for _ in 1..MAX_EVENTS {
+            assert_eq!(handed(&mut s), ToPlugin::Event { event: click() });
+        }
+        assert_eq!(handed(&mut s), ToPlugin::Input { text: "three".into() });
+        assert!(matches!(handed(&mut s), ToPlugin::File { .. }) && !s.has_work());
     }
 
     #[test]
