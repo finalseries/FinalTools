@@ -21,7 +21,7 @@ fn main() {
         loop {
             match host.next() {
                 Some(Step::Done) => return,
-                Some(Step::Ended(end)) => panic!("{end:?}"),
+                Some(Step::NotGone(end) | Step::Ended(end)) => panic!("{end:?}"),
                 Some(Step::Action(_)) => {}
                 None => drop(woken.recv_timeout(Duration::from_secs(1))),
             }

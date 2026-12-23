@@ -132,6 +132,8 @@ pub struct Entry {
     pub description: String,
     pub api: u32,
     pub keywords: Vec<String>,
+    /// What an entry for another host API says of permissions, as it says it: not looked at here.
+    pub permissions: Value,
     pub panel: bool,
     pub background: bool,
     pub icon: Option<String>,
@@ -156,7 +158,7 @@ impl Entry {
             description: self.description.clone(),
             api: self.api,
             keywords: self.keywords.clone(),
-            permissions: Value::Null,
+            permissions: self.permissions.clone(),
             panel: self.panel,
             background: self.background,
             icon: self.icon.clone(),
@@ -281,6 +283,7 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
         description: p.description,
         api: e.api,
         keywords: p.keywords,
+        permissions: e.permissions.clone(),
         panel: p.panel,
         background: p.background,
         icon: e.icon.clone(),
@@ -460,6 +463,16 @@ mod tests {
         assert_eq!(decode(&" ".repeat(MAX_INDEX + 1), R), Err(Refusal::TooLong));
         let many: Vec<EntryFile> = (0..=MAX_ENTRIES).map(|i| entry(&format!("p{i}"), "0.1.0")).collect();
         assert_eq!(decode(&encode(&file(many)), R), Err(Refusal::TooMany));
+    }
+
+    #[test]
+    fn an_entry_for_an_earlier_host_is_written_again_as_it_was() {
+        let old = EntryFile { api: ft_plugin_core::API - 1, permissions: serde_json::json!({"files": ["read"], "net": ["a.example"]}), ..entry("echo", "0.1.0") };
+        let text = encode(&file(vec![old.clone()]));
+        let read = decode(&text, R).unwrap().plugins.remove(0);
+        assert!(!read.runnable());
+        assert_eq!(read.to_file(), old);
+        assert_eq!(encode(&file(vec![read.to_file()])), text);
     }
 
     #[test]

@@ -83,6 +83,14 @@ impl Stop {
         ender.gone(until.saturating_duration_since(Instant::now()))
     }
 
+    /// One whose process never comes as far as to be ended, for the tests.
+    #[cfg(test)]
+    pub fn stuck() -> Stop {
+        let stop = Stop::default();
+        *stop.process() = Process::Starting;
+        stop
+    }
+
     /// Starts the process, unless stopped before or meanwhile: then none runs.
     fn start(&self, start: impl FnOnce() -> io::Result<Host>) -> Result<Host, Fault> {
         {
@@ -152,7 +160,9 @@ impl Native {
                 None => return actions,
                 Some(Step::Action(action)) => actions.push(action),
                 Some(Step::Done) => {}
-                Some(Step::Ended(end)) => {
+                // One that Windows does not get rid of is over for the panel all the same. Its [`Stop`] knows that it
+                // is still there, and neither the store nor its next opening goes on while it is.
+                Some(Step::NotGone(end) | Step::Ended(end)) => {
                     self.ended = Some(end);
                     return actions;
                 }

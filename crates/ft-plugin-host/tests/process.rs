@@ -95,7 +95,7 @@ impl Run {
             match self.next() {
                 Step::Action(action) => actions.push(action),
                 Step::Done => return actions,
-                Step::Ended(end) => panic!("ended: {end:?} after {actions:?}"),
+                Step::NotGone(end) | Step::Ended(end) => panic!("ended: {end:?} after {actions:?}"),
             }
         }
     }
@@ -277,6 +277,13 @@ fn a_plug_in_that_ends_on_its_own_or_panics_is_noticed() {
     assert_eq!(run.ended(), End::Exited);
     let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
     assert!(crash.contains("asked to trap"), "{crash}");
+
+    // What cannot be sent is never answered: the plug-in ends instead of waiting for it.
+    let mut run = Run::open("huge", Limits::default());
+    run.host.input("!huge");
+    assert_eq!(run.ended(), End::Exited);
+    let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
+    assert!(crash.contains("longer than FinalTools takes"), "{crash}");
 }
 
 #[test]

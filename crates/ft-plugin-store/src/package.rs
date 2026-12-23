@@ -79,22 +79,43 @@ pub fn read(bytes: &[u8]) -> Result<Package, Refusal> {
 }
 
 /// Whether these are the bytes of a program Windows starts on x64: `MZ`, then at the place offset 0x3C names `PE\0\0`, a
-/// COFF header for x64 of an executable image that is not a DLL, and a PE32+ optional header. A mistake in packing is told
-/// at install, not at the first use; it says nothing of what the program does.
+/// COFF header for x64 of an executable image that is not a DLL, a PE32+ optional header with room for the directories it
+/// counts, and one to 96 sections whose table and data are all there. A mistake in packing, a file cut short among them, is
+/// told at install, not at the first use; it says nothing of what the program does.
 /// <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format>
 pub fn is_program(bytes: &[u8]) -> bool {
     const X64: u16 = 0x8664;
     const EXECUTABLE: u16 = 0x0002;
     const DLL: u16 = 0x2000;
     const PE32_PLUS: u16 = 0x20b;
-    let at = |offset: usize| -> Option<[u8; 2]> { bytes.get(offset..offset.checked_add(2)?)?.try_into().ok() };
-    let word = |offset: usize| at(offset).map(u16::from_le_bytes);
-    let pe = || {
-        let head: [u8; 4] = bytes.get(0x3c..0x40)?.try_into().ok()?;
-        let pe = usize::try_from(u32::from_le_bytes(head)).ok()?;
-        (bytes.get(pe..pe.checked_add(4)?)? == b"PE\0\0").then_some(pe)
+    /// Up to its directories, of 8 bytes each.
+    const OPTIONAL: usize = 112;
+    const MAX_SECTIONS: usize = 96;
+    const SECTION: usize = 40;
+    let part = |offset: usize, len: usize| bytes.get(offset..offset.checked_add(len)?);
+    let word = |offset: usize| Some(u16::from_le_bytes(part(offset, 2)?.try_into().ok()?));
+    let long = |offset: usize| usize::try_from(u32::from_le_bytes(part(offset, 4)?.try_into().ok()?)).ok();
+    let whole = || {
+        let pe = long(0x3c)?;
+        let coff = part(pe, 24)?;
+        let kind = word(pe + 22)?;
+        if !coff.starts_with(b"PE\0\0") || word(pe + 4)? != X64 || kind & (EXECUTABLE | DLL) != EXECUTABLE {
+            return None;
+        }
+        let (sections, optional, size) = (usize::from(word(pe + 6)?), pe + 24, usize::from(word(pe + 20)?));
+        part(optional, size)?;
+        if size < OPTIONAL || word(optional)? != PE32_PLUS || long(optional + OPTIONAL - 4)? > (size - OPTIONAL) / 8 {
+            return None;
+        }
+        let table = part(optional + size, sections * SECTION)?;
+        let there = |section: &[u8]| {
+            let at = |offset: usize| Some(u32::from_le_bytes(section.get(offset..offset + 4)?.try_into().ok()?) as usize);
+            let (size, from) = (at(16)?, at(20)?);
+            (size == 0 || part(from, size).is_some()).then_some(())
+        };
+        ((1..=MAX_SECTIONS).contains(&sections) && table.as_chunks::<SECTION>().0.iter().all(|s| there(s).is_some())).then_some(())
     };
-    bytes.starts_with(b"MZ") && pe().is_some_and(|pe| word(pe + 4) == Some(X64) && word(pe + 22).is_some_and(|c| c & (EXECUTABLE | DLL) == EXECUTABLE) && word(pe + 24) == Some(PE32_PLUS))
+    bytes.starts_with(b"MZ") && whole().is_some()
 }
 
 /// Whether the package says what the index entry said: the id, the version, the API, the name, the author, the
@@ -145,12 +166,14 @@ pub(crate) mod tests {
 
     /// As much of a program as is looked at.
     pub(crate) const PROGRAM: &[u8] = &{
-        let mut b = [0u8; 0x40 + 26];
+        let mut b = [0u8; 0x100];
         (b[0], b[1], b[0x3c]) = (b'M', b'Z', 0x40);
         (b[0x40], b[0x41]) = (b'P', b'E');
         (b[0x44], b[0x45]) = (0x64, 0x86);
-        b[0x56] = 0x22;
+        // One section, after an optional header without directories; its 16 bytes are the last of the file.
+        (b[0x46], b[0x54], b[0x56]) = (1, 112, 0x22);
         (b[0x58], b[0x59]) = (0x0b, 0x02);
+        (b[0xc8 + 16], b[0xc8 + 20]) = (0x10, 0xf0);
         b
     };
 
@@ -262,6 +285,11 @@ pub(crate) mod tests {
         assert!(!with(0x44, 0x4c), "another machine");
         assert!(!with(0x56, 0x20) && !with(0x57, 0x20), "not executable, a DLL");
         assert!(!with(0x59, 0x01), "PE32");
+        assert!(!with(0x46, 0) && !with(0x46, 2) && !with(0x47, 1), "no section, or a table that goes on past the file");
+        assert!(!with(0x54, 111) && !with(0x55, 1), "an optional header too short, or longer than the file");
+        assert!(!with(0x58 + 108, 1), "a directory it has no room for");
+        assert!(!with(0xc8 + 16, 0x11) && !with(0xc8 + 20, 0xf1) && !with(0xc8 + 23, 0xff), "a section past the end");
+        assert!(with(0xc8 + 16, 0), "one with nothing in the file");
         // This test is one.
         let me = std::env::current_exe().and_then(std::fs::read).unwrap();
         assert_eq!(is_program(&me), cfg!(all(windows, target_arch = "x86_64")));

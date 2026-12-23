@@ -285,7 +285,12 @@ fn settle_selection() {
 /// version the confirm showed.
 fn pending_update(l: &Live) -> Option<(String, Version)> {
     let (id, version) = l.confirm_update.as_ref()?;
-    update_entry(&l.now, id).filter(|e| &e.version == version).map(|e| (e.id.clone(), e.version))
+    update_entry(&l.now, id).or_else(|| outdated(&l.now, id).and_then(|b| reinstall_entry(&l.now, &b.id))).filter(|e| &e.version == version).map(|e| (e.id.clone(), e.version))
+}
+
+/// The folder `id`, if it does not load only for being made for an earlier host.
+fn outdated<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a BrokenNow> {
+    now.broken.iter().find(|b| b.id == id && b.outdated)
 }
 
 /// The index entry that would update the installed plug-in `id`.
@@ -293,12 +298,14 @@ fn update_entry<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a Entry> {
     now.installed.iter().find(|p| p.id == id).and_then(|p| p.update.as_ref())
 }
 
-/// Whether the plug-in would run all the time after an update to `entry`, and does not now.
+/// Whether the plug-in would run all the time after an update to `entry`, and does not now: one made for an earlier host
+/// never did.
 fn starts_to_stay(now: &PluginsNow, entry: &Entry) -> bool {
-    now.installed.iter().any(|p| p.id == entry.id && catalog::moves_to_background(p.background, entry))
+    let mut runs_now = now.installed.iter().filter(|p| p.id == entry.id).map(|p| p.background).chain(outdated(now, &entry.id).map(|_| false));
+    runs_now.any(|b| catalog::moves_to_background(b, entry))
 }
 
-/// 更新 (or 安装 on an updatable row) pressed for `entry`: installed at once, unless it starts to run all the time: the
+/// 安装, 更新 or 重新安装 pressed for `entry`: installed at once, unless it starts to run all the time: the
 /// confirm opens with 取消 under the keyboard.
 fn ask_update(entry: &Entry) {
     if with_live(|l| starts_to_stay(&l.now, entry)).unwrap_or(false) {
@@ -455,10 +462,8 @@ fn store_event(event: &Event) -> bool {
                 store_selection(&rows, &l.store_selected).and_then(|i| rows.get(i)).filter(|(_, s)| matches!(s, Standing::Available | Standing::Updatable { .. } | Standing::Broken)).cloned()
             })
             .flatten();
-            match chosen {
-                Some((e, Standing::Updatable { .. })) => ask_update(&e),
-                Some((e, _)) => act(PluginsAct::Install { id: e.id.clone(), version: e.version }),
-                None => {}
+            if let Some((e, _)) = chosen {
+                ask_update(&e);
             }
             true
         }
@@ -540,9 +545,9 @@ fn installed_event(event: &Event) -> bool {
             true
         }
         Event::Click(ids::REINSTALL) => {
-            let asked = with_live(|l| l.installed_selected.as_deref().filter(|_| can_connect(&l.now)).and_then(|id| reinstall_entry(&l.now, id)).map(|e| (e.id.clone(), e.version))).flatten();
-            if let Some((id, version)) = asked {
-                act(PluginsAct::Install { id, version });
+            let entry = with_live(|l| l.installed_selected.as_deref().filter(|_| can_connect(&l.now) && l.confirm_update.is_none()).and_then(|id| reinstall_entry(&l.now, id)).cloned()).flatten();
+            if let Some(e) = entry {
+                ask_update(&e);
             }
             true
         }
@@ -758,7 +763,8 @@ fn installed_items(l: &Live, out: &mut Vec<Item>) {
         if !p.description.is_empty() {
             out.push(kit::text(&p.description));
         }
-        if p.background {
+        // Said once: with the update, below, when that one runs all the time as well.
+        if p.background && !p.update.as_ref().is_some_and(|e| e.background) {
             out.push(kit::text(text::BACKGROUND));
         }
         if p.hand_made {
@@ -814,11 +820,15 @@ fn broken_items(l: &Live, b: &BrokenNow, out: &mut Vec<Item>) {
         (None, None) => out.push(kit::note(text::REINSTALL_NEEDS_LIST)),
     }
     let confirming = l.confirm_remove.as_deref() == Some(b.id.as_str());
+    let updating = reinstall.filter(|e| l.confirm_update.as_ref().is_some_and(|(id, v)| id == &b.id && v == &e.version));
     let remove = kit::button_if(ids::REMOVE, text::REMOVE, free && !confirming);
     out.push(match reinstall {
-        Some(_) => kit::buttons([kit::button_if(ids::REINSTALL, if b.outdated { text::UPDATE } else { text::REINSTALL }, can_connect(now) && !confirming), remove]),
+        Some(_) => kit::buttons([kit::button_if(ids::REINSTALL, if b.outdated { text::UPDATE } else { text::REINSTALL }, can_connect(now) && !confirming && updating.is_none()), remove]),
         None => kit::buttons([remove]),
     });
+    if let Some(e) = updating {
+        update_confirm_items(now, &e.name, e, out);
+    }
     if confirming {
         out.push(kit::warn(&text::confirm_remove(&b.id)));
         out.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE), kit::button(ids::CANCEL_REMOVE, text::CANCEL)]));
@@ -1456,6 +1466,42 @@ pub(crate) mod tests {
             assert!(event(&Event::Click(ids::INSTALL)));
             assert_eq!(asked(), []);
         });
+    }
+
+    #[test]
+    fn an_update_of_one_for_an_earlier_finaltools_that_starts_to_run_all_the_time_asks_first() {
+        let newer = entry_with("echo", "0.2.0", true);
+        let mut n = now();
+        n.broken = vec![BrokenNow { outdated: true, ..broken_now("echo", Some(newer.clone())) }];
+        n.index = IndexNow::Ready { entries: vec![newer.clone()], age_secs: 1, refresh_failed: None };
+        for (page, list, update) in [(PageId::PluginsInstalled, ids::INSTALLED_LIST, ids::REINSTALL), (PageId::PluginStore, ids::STORE_LIST, ids::INSTALL)] {
+            let version = newer.version;
+            with_fake(n.clone(), move || {
+                assert!(create(page));
+                assert!(event(&Event::Select(list, 0)));
+                assert!(event(&Event::Click(update)));
+                assert_eq!(asked(), []);
+                refresh();
+                let items = items_now();
+                assert!(items.contains(&kit::warn(&text::confirm_update("echo tool", &version))), "{page:?}");
+                assert!(!button(&items, update).unwrap().enabled);
+                assert!(event(&Event::Click(ids::CONFIRM_UPDATE)));
+                assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version }]);
+            });
+        }
+    }
+
+    #[test]
+    fn that_a_plug_in_runs_all_the_time_is_said_once() {
+        for (runs, will, times) in [(true, None, 1), (true, Some(true), 1), (true, Some(false), 1), (false, Some(true), 1), (false, Some(false), 0)] {
+            let mut n = now();
+            n.installed = vec![InstalledNow { background: runs, update: will.map(|b| entry_with("echo", "0.2.0", b)), ..installed_now("echo", "0.1.0") }];
+            with_fake(n, move || {
+                assert!(create(PageId::PluginsInstalled));
+                assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
+                assert_eq!(texts(&items_now()).iter().filter(|t| *t == text::BACKGROUND).count(), times, "{runs} {will:?}");
+            });
+        }
     }
 
     #[test]

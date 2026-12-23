@@ -797,6 +797,11 @@ pub fn scan(fs: &dyn Fs, plugins: &Path) -> io::Result<Vec<Found>> {
     Ok(found_in(fs, plugins, fs.dir_names(plugins)?).0)
 }
 
+/// The folder of plug-in `id` as [`scan`] would give it now; one that is not there is one that does not load.
+pub fn look(fs: &dyn Fs, plugins: &Path, id: &str) -> Option<Found> {
+    found_in(fs, plugins, vec![id.to_string()]).0.pop()
+}
+
 /// The folders, and for each one whether its mark could be read (the error says which could not).
 fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec<Result<(), String>>) {
     names

@@ -13,7 +13,7 @@ use ft_plugin_core::process::{read_frame, write_frame, FromProcess, ToProcess};
 use ft_plugin_core::protocol::ToPlugin;
 use ft_plugin_core::{wire, API};
 
-use crate::{Host, Plugin, Remote};
+use crate::{Host, Plugin, Remote, Way};
 
 /// The process's side of the two pipes, and what the host said about it.
 #[derive(Debug)]
@@ -25,9 +25,24 @@ pub(crate) struct Link {
 }
 
 impl Link {
-    /// One frame, whole, whichever thread sends it. A host that no longer reads has ended, and so will this process.
+    /// One frame, whole, whichever thread sends it. One the host does not take is a mistake in the plug-in, and one that
+    /// did not go out was meant for a host that is gone: either way nobody would answer, so the process ends, and says
+    /// why. Not once it was told to end: it does what it does for that, and nothing it sends counts any more.
     pub(crate) fn send(&self, frame: &[u8]) {
-        let _ = write_frame(&mut *self.out.lock().unwrap_or_else(PoisonError::into_inner), frame);
+        let sent = if wire::fits(frame) {
+            write_frame(&mut *self.out.lock().unwrap_or_else(PoisonError::into_inner), frame)
+        } else {
+            Err(std::io::Error::other(format!("a message of {} bytes is longer than FinalTools takes", frame.len())))
+        };
+        if let Err(e) = sent.or_else(|e| if self.quitting() { Ok(()) } else { Err(e) }) {
+            self.crashed(&e);
+            exit(1);
+        }
+    }
+
+    /// Standard error goes nowhere.
+    fn crashed(&self, why: &dyn std::fmt::Display) {
+        let _ = std::fs::write(self.data_dir.join("crash.txt"), format!("{why}\n"));
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -71,7 +86,8 @@ fn take(which: u32) -> Option<File> {
 /// The whole of a plug-in's `main`. One `P` lives as long as the process. Ends with the host: on its `Quit`, or at once,
 /// busy or not, when the pipe from it closes.
 ///
-/// A panic is written to `crash.txt` in the plug-in's folder. On the thread this runs on it ends the process.
+/// A panic is written to `crash.txt` in the plug-in's folder. On the thread this runs on it ends the process. So does, on
+/// any thread, a message longer than the host takes ([`wire::fits`]).
 pub fn run<P: Plugin>() -> ! {
     // STD_INPUT_HANDLE and STD_OUTPUT_HANDLE.
     let (Some(mut input), Some(output)) = (take(-10i32 as u32), take(-11i32 as u32)) else {
@@ -82,10 +98,8 @@ pub fn run<P: Plugin>() -> ! {
     let Some(ToProcess::Hello { data_dir, dark, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
     let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), quitting: quitting.clone() });
-    let crash = link.data_dir.join("crash.txt");
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = std::fs::write(&crash, format!("{info}\n"));
-    }));
+    let of = link.clone();
+    std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(Some(frame)) = read_frame(&mut input) {
@@ -99,7 +113,7 @@ pub fn run<P: Plugin>() -> ! {
         exit(0);
     });
     let mut plugin = P::default();
-    let mut host = Host { remote: Remote { link: Some(link.clone()) } };
+    let mut host = Host { remote: Remote { way: Way::Process(link.clone()) } };
     let say = |message: FromProcess| link.send(&wire::encode(&message, &[]));
     say(FromProcess::Ready { api: API });
     for frame in rx {

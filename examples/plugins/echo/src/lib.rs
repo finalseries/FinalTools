@@ -5,7 +5,7 @@
 //!
 //! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests:
 //! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!busy <n>` works through `n` million rounds of
-//! a hash and says so (long, but it ends), `!trap` panics, `!flood` sends a hundred trees, `!bad` sends a tree the
+//! a hash and says so (long, but it ends), `!trap` panics, `!huge` has a thread send more than a frame holds, `!flood` sends a hundred trees, `!bad` sends a tree the
 //! host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`, `!http <url>`, `!write <name>`
 //! (five bytes), `!picture` and `!reveal <file> [n]` (`n` times) make those requests, `!arm <file> [n]` makes each
 //! click on `reveal` send `n` reveals, `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and
@@ -188,6 +188,10 @@ impl Echo {
                 std::hint::black_box(());
             },
             "trap" => panic!("asked to trap"),
+            "huge" => {
+                let remote = host.remote();
+                std::thread::spawn(move || remote.save(RequestId(1), &vec![0; ft_plugin_guest::core::wire::MAX_PAYLOAD + 1]));
+            }
             "flood" => {
                 for _ in 0..100 {
                     host.ui(self.tree());

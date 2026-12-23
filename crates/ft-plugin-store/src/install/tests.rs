@@ -1369,6 +1369,7 @@ fn every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invari
 }
 
 /// The virus scanner reads a program just written, and Windows renames no folder with an open file in it.
+#[cfg(windows)]
 #[test]
 fn a_folder_is_renamed_once_nobody_reads_a_file_in_it() {
     let dir = std::env::temp_dir().join(format!("ft-store-held-{}", std::process::id()));

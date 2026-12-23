@@ -94,6 +94,7 @@ was handed over is not for that panel either.
 place of the WebAssembly exports. `Plugin` gains `theme` and `quit`, which do nothing unless written. A thread reads the input,
 so a busy plug-in can ask `Host::quitting()`. `Host::remote()` gives a handle other threads may send through. What the plug-in
 prints goes nowhere instead of into the frames. A panic is written to `data_dir/crash.txt`, since standard error goes nowhere.
+A message longer than a frame may be ends the process the same way, on any thread: nobody would answer it.
 
 ## 4. The process
 
@@ -127,17 +128,19 @@ count from now on; background plug-ins get `quit` before the installer starts.
 
 ## 5. Installing, and what the person is told
 
-- **Package.** `entry` must begin with `MZ` and be a 64-bit Windows program. The limits stay
+- **Package.** `entry` must begin with `MZ` and be a 64-bit Windows program, whole. The limits stay
   (64 MiB a file, 96 MiB in all). Other files may lie beside it, DLLs among them.
 - **Before any change on disk** the process is ended and its exit waited for. `withdraw` stops it today without waiting, which
   was enough while the module was only read into memory. A running program does not stop the folder's rename (tried,
-  section 9), so without the wait the old version would run on, unseen, beside the new one. A rename does fail while the virus
+  section 9), so without the wait the old version would run on, unseen, beside the new one. Where the process does not go,
+  nothing is changed and the person is told to try again. A rename does fail while the virus
   scanner reads a program just written, so it is tried again for up to two seconds.
 - **What the store says.** 插件在沙盒中运行，只能读取你交给它的文件 is no longer true and goes, here and in both READMEs. In its place,
   before 安装: **插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。** A background plug-in adds: 会在后台持续运行.
 - **An update that becomes a background plug-in** asks first, as an update that added permissions did.
 - **A folder put there by hand** (no `.install` mark from the store) is listed with 不是从商店安装 and is not started until the
-  person allows it once. The answer is kept in `plugins.json` with that folder's own mark (`.kept`).
+  person allows it once. The answer is kept in `plugins.json` with that folder's own mark (`.kept`). Marks, manifest and
+  answer are looked at again right before a start: a folder replaced since the list was read is not started.
 - **已安装** shows for each running plug-in its memory and 结束, and for a background one the switch 在后台运行. The memory is
   read only while the page is open.
 
@@ -149,7 +152,8 @@ account, so it does not keep out a program that runs as that account (`panel.md`
 
 `plugin-data/<id>/` in the data folder, made at the first `hello`: for a database or a cache, which the 8 MiB record is not
 for. It is the plug-in's to fill. It is removed with the plug-in, by the rules that remove `plugin-data/<id>.bin`, and only
-after the process has ended. It is not part of a settings backup.
+after the process has ended. One that cannot be moved away then is noted in `plugin-data/<id>.stale`, and no later
+installation is made or started until it is away. It is not part of a settings backup.
 
 ## 7. Publishing: the program people run is the source that was reviewed
 

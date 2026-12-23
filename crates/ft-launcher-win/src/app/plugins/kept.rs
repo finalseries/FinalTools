@@ -270,22 +270,45 @@ pub fn own_mark(data_dir: &Path, id: &str) -> io::Result<String> {
 
 /// What a folder set aside ends with, after the plug-in's id and a number.
 const GONE: &str = "gone";
+/// The file beside a folder that was to be set aside and would not move: what is in it is a removed installation's, and
+/// nothing works in it until it is away.
+const STALE: &str = "stale";
+
+fn stale_of(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join(FOLDER).join(format!("{id}.{STALE}"))
+}
 
 /// Plug-in `id` was removed: the folder its program worked in is set aside at once, so that one installed again a
-/// moment later starts with nothing. What there is to delete; none when there was no folder. One that will not move is
-/// left to the next start.
-pub fn set_aside(data_dir: &Path, id: &str) -> Option<PathBuf> {
+/// moment later starts with nothing. What there is to delete; none when there was no folder. One that will not move is an
+/// error, and kept in mind as such ([`settle`]) until a try that moves it.
+pub fn set_aside(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     let folder = folder_of(data_dir, id);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let gone = data_dir.join(FOLDER).join(format!("{id}.{now}.{GONE}"));
-    match std::fs::rename(&folder, &gone) {
+    let stale = stale_of(data_dir, id);
+    let moved = match std::fs::rename(&folder, &gone) {
         Ok(()) => Some(gone),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
-            if e.kind() != io::ErrorKind::NotFound {
-                log(&format!("plugins: the folder of {id} could not be set aside ({e}); tried again at the next start"));
+            log(&format!("plugins: the folder of {id} could not be set aside ({e}); tried again before anything works in it"));
+            if let Err(e) = std::fs::write(&stale, b"") {
+                log(&format!("plugins: that could not be written down ({e})"));
             }
-            None
+            return Err(e);
         }
+    };
+    // One that stayed would have the next installation's folder taken for the old one.
+    delete(&stale)?;
+    Ok(moved)
+}
+
+/// Before the program of plug-in `id` works in its folder: one of a removed installation goes, as by [`set_aside`]. An
+/// error when it is still there: the plug-in is not to be started.
+pub fn settle(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
+    if stale_of(data_dir, id).try_exists()? {
+        set_aside(data_dir, id)
+    } else {
+        Ok(None)
     }
 }
 
@@ -323,7 +346,7 @@ pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) -> Vec<PathBuf> 
         if path.is_dir() {
             match path.extension().and_then(|e| e.to_str()) {
                 Some(GONE) => folders.push(path),
-                None if !installed(id) => folders.extend(set_aside(data_dir, id)),
+                None if !installed(id) => folders.extend(set_aside(data_dir, id).ok().flatten()),
                 _ => {}
             }
             continue;
@@ -331,6 +354,8 @@ pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) -> Vec<PathBuf> 
         let gone = match path.extension().and_then(|e| e.to_str()) {
             Some("bin") => !installed(id),
             Some("tmp") => true,
+            // Its folder may still be there, and is then looked at too: written again when it does not move.
+            Some(STALE) => !installed(id) && !folder_of(data_dir, id).exists(),
             _ => false,
         };
         if gone {
@@ -634,6 +659,31 @@ mod tests {
         k.save(b"new", &always);
         assert_eq!(k.save(b"old", &|| false), SaveOutcome::Failed);
         assert_eq!(k.load(), Record::Data(b"new".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_does_not_move_is_kept_in_mind_until_it_does() {
+        let dir = data("stale");
+        let folder = folder_of(&dir, "p");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("db"), b"old").unwrap();
+        assert_eq!(settle(&dir, "p").unwrap(), None, "nothing was removed");
+        let held = std::fs::File::open(folder.join("db")).unwrap();
+        assert!(set_aside(&dir, "p").is_err());
+        assert!(settle(&dir, "p").is_err() && folder.join("db").exists(), "still in the way");
+        sweep(&dir, &|_| false);
+        assert!(settle(&dir, "p").is_err(), "a start does not forget it either");
+        drop(held);
+        let gone = settle(&dir, "p").unwrap().expect("it moved");
+        assert!(gone.join("db").exists() && !folder.exists());
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(settle(&dir, "p").unwrap(), None, "the next installation's stays");
+        assert_eq!(set_aside(&dir, "none").unwrap(), None);
+        // One that never moved, and whose plug-in did not come back, is gone with the next start.
+        std::fs::write(stale_of(&dir, "q"), b"").unwrap();
+        sweep(&dir, &|id| id == "p");
+        assert!(!stale_of(&dir, "q").exists() && folder.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

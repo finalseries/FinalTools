@@ -39,8 +39,8 @@ pub fn encode<T: Serialize>(message: &T, payload: &[u8]) -> Vec<u8> {
 
 /// Whether a frame made by [`encode`] is one the other side takes.
 pub fn fits(frame: &[u8]) -> bool {
-    let json = frame.first_chunk().map_or(0, |head| u32::from_le_bytes(*head) as usize);
-    json <= MAX_JSON && frame.len() - HEADER - json <= MAX_PAYLOAD
+    let Some(json) = frame.first_chunk::<HEADER>().map(|head| u32::from_le_bytes(*head) as usize) else { return false };
+    json <= MAX_JSON && frame.len().checked_sub(HEADER + json).is_some_and(|payload| payload <= MAX_PAYLOAD)
 }
 
 /// The message and the payload of a frame. Limits first, so a hostile length is never trusted.
@@ -108,6 +108,9 @@ mod tests {
         too_long.extend(std::iter::repeat_n(b' ', MAX_JSON + 1));
         assert_eq!(from_plugin(&too_long).err(), Some(Error::Oversize));
         assert!(!fits(&too_long) && fits(&encode(&FromPlugin::Close, b"x")));
+        assert!(!fits(&[]) && !fits(&[5, 0, 0]) && !fits(&[5, 0, 0, 0, b'{', b'}']));
+        let most = encode(&FromPlugin::Close, &vec![0; MAX_PAYLOAD]);
+        assert!(fits(&most) && !fits(&[most, vec![0]].concat()));
     }
 
     #[test]

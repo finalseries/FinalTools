@@ -5,10 +5,8 @@
 //!
 //! In a test there is no FinalTools. [`deliver`] hands a message over and [`sent`] gives what came back.
 
-use std::cell::RefCell;
 use std::ops::Deref;
-#[cfg(windows)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ft_plugin_core::protocol::{FileId, FromPlugin, Level, RequestId, ToPlugin};
 use ft_plugin_core::ui::Tree;
@@ -60,19 +58,33 @@ impl Deref for Host {
 /// The way back to the host: every method that sends, sends one frame.
 #[derive(Clone, Debug, Default)]
 pub struct Remote {
-    /// None in a test.
+    way: Way,
+}
+
+#[derive(Clone, Debug)]
+enum Way {
     #[cfg(windows)]
-    link: Option<Arc<process::Link>>,
+    Process(Arc<process::Link>),
+    /// To [`sent`] on the thread this was made on, from whichever thread sends.
+    Test(Arc<Outbox>),
+}
+
+type Outbox = Mutex<Vec<Vec<u8>>>;
+
+impl Default for Way {
+    fn default() -> Way {
+        Way::Test(OUTBOX.with(Arc::clone))
+    }
 }
 
 impl Remote {
     pub fn send(&self, message: &FromPlugin, payload: &[u8]) {
         let frame = wire::encode(message, payload);
-        #[cfg(windows)]
-        if let Some(link) = &self.link {
-            return link.send(&frame);
+        match &self.way {
+            #[cfg(windows)]
+            Way::Process(link) => link.send(&frame),
+            Way::Test(outbox) => outbox.lock().unwrap_or_else(PoisonError::into_inner).push(frame),
         }
-        OUTBOX.with(|o| o.borrow_mut().push(frame));
     }
 
     /// The whole interface, replacing the one before.
@@ -104,39 +116,44 @@ impl Remote {
 /// What the host told the plug-in.
 #[cfg(windows)]
 impl Remote {
+    fn link(&self) -> Option<&process::Link> {
+        match &self.way {
+            Way::Process(link) => Some(link),
+            Way::Test(_) => None,
+        }
+    }
+
     /// The plug-in's own folder, for a database or a cache. The host makes it, and removes it with the plug-in. Empty in
     /// a test.
     pub fn data_dir(&self) -> &std::path::Path {
-        self.link.as_ref().map_or(std::path::Path::new(""), |l| l.data_dir())
+        self.link().map_or(std::path::Path::new(""), process::Link::data_dir)
     }
 
     /// Whether the person's theme is the dark one.
     pub fn dark(&self) -> bool {
-        self.link.as_ref().is_some_and(|l| l.dark())
+        self.link().is_some_and(process::Link::dark)
     }
 
     /// The host has said that the process is to end: a long piece of work may stop here.
     pub fn quitting(&self) -> bool {
-        self.link.as_ref().is_some_and(|l| l.quitting())
+        self.link().is_some_and(process::Link::quitting)
     }
 }
 
 thread_local! {
-    /// The frames sent in a test.
-    static OUTBOX: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    /// The frames sent in the test that runs on this thread.
+    static OUTBOX: Arc<Outbox> = Arc::default();
 }
 
-/// In a test: the frames sent since the last call, decoded, in order. Panics on a frame the host would refuse.
+/// In a test: the frames sent since the last call, decoded, in order; those of a thread of the plug-in's too, as far as
+/// it got. Panics on a frame the host would refuse.
 pub fn sent() -> Vec<(FromPlugin, Vec<u8>)> {
-    OUTBOX.with(|o| {
-        o.borrow_mut()
-            .drain(..)
-            .map(|f| {
-                let (m, p) = wire::from_plugin(&f).expect("a frame the host can read");
-                (m, p.to_vec())
-            })
-            .collect()
-    })
+    let frames = OUTBOX.with(|o| std::mem::take(&mut *o.lock().unwrap_or_else(PoisonError::into_inner)));
+    let read = |frame: Vec<u8>| {
+        let (message, payload) = wire::from_plugin(&frame).expect("a frame the host can read");
+        (message, payload.to_vec())
+    };
+    frames.into_iter().map(read).collect()
 }
 
 /// In a test: one message to a plug-in, as the host would deliver it; the answers are in [`sent`].
@@ -173,5 +190,17 @@ mod tests {
         let out = sent();
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].0, FromPlugin::Close);
+    }
+
+    #[test]
+    fn what_a_thread_of_the_plug_in_sends_is_in_the_test_that_made_it() {
+        let remote = Host::default().remote();
+        let elsewhere = std::thread::spawn(move || {
+            remote.notify("done", Level::Info);
+            sent().len()
+        });
+        assert_eq!(elsewhere.join().unwrap(), 0, "that thread is no test of its own");
+        assert_eq!(sent(), [(FromPlugin::Notify { text: "done".into(), level: Level::Info }, vec![])]);
+        assert!(sent().is_empty());
     }
 }
