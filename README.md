@@ -41,11 +41,11 @@
 | Launcher | Finds local apps, files and folders by name, English initials, pinyin or pinyin initials, and ranks what you use most higher | <kbd>Alt</kbd>+<kbd>Space</kbd> |
 | Actions | Lock, sleep, restart or shut down, open a URL or a path, search the web | Type in the launcher |
 | Clipboard history | Keeps copied text, pictures and files, with search, pinning and a preview; skips what an app marks as private | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
-| Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers | Type `Screenshot` in the launcher |
+| Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers | <kbd>Ctrl</kbd>+<kbd>1</kbd>, or type `Screenshot` in the launcher |
 | Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
 | Plug-ins | Runs WebAssembly plug-ins in a sandbox: only the files you hand them, only the hosts they declare | Plug-ins → Store in the management centre |
 
-Click the logo in the launcher to open the management centre. Every shortcut can be changed there, under Settings → Shortcuts; screenshots have none until you set one under Plug-ins → Screenshots and pins.
+Click the logo in the launcher to open the management centre. Every shortcut can be changed there, under Settings → Shortcuts, and the screenshot one under Functions → Screenshots and pins. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
 Menu names in this README are translations of the Simplified Chinese interface.
 The windows follow the system's light, dark and high-contrast themes.
 

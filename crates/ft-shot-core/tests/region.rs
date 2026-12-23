@@ -171,7 +171,7 @@ fn placement_measures_at_target_dpi_and_keeps_controls_on_one_monitor() {
         let size = place(area, Item::Dimensions);
         assert_eq!((size.left, size.bottom), (2200, 200));
         let bar = place(area, Item::Toolbar);
-        assert_eq!((bar.right, bar.top), (3000, 1000));
+        assert_eq!((bar.left, bar.top), (2600 - dpi as i32, 1000));
         assert_eq!(place(r(2200, 200, 3000, 2160), Item::Toolbar).bottom, 200);
         assert_eq!(place(m.rect, Item::Toolbar).bottom, 2160);
         assert_eq!(place(m.rect, Item::Dimensions).top, 0);
@@ -189,12 +189,12 @@ fn gap_anchor_uses_largest_overlap() {
         .place(r(100, 100, 2050, 700), Item::Toolbar, |_| (200, 40))
         .unwrap();
     assert_eq!(bar.monitor, primary());
-    assert_eq!(bar.rect, r(1720, 700, 1920, 740));
+    assert_eq!(bar.rect, r(910, 700, 1110, 740));
 }
 
 #[test]
 fn notices_round_trip_and_reject_old_version() {
-    assert_eq!(VERSION, 11);
+    assert_eq!(VERSION, 12);
     assert_eq!(handshake(1), FromHelper::Mismatch {});
     for (notice, text) in [
         (

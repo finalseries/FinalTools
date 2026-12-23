@@ -197,7 +197,10 @@ impl Layout {
                 } else {
                     selection.bottom - h
                 };
-                (selection.right - w, y)
+                // Under the middle of what this screen shows of the selection.
+                let left = selection.left.max(screen.left);
+                let right = selection.right.min(screen.right);
+                (left.midpoint(right) - w / 2, y)
             }
         };
         let left = x.clamp(screen.left, screen.right - w);

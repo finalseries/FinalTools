@@ -108,17 +108,6 @@ impl Surface {
     }
 }
 
-/// The colour for a title bar the system draws over a window of this palette, which nothing shows through: the
-/// window's ground at its best for the title's text. `None` under high contrast: the system's own.
-pub fn caption(palette: &Palette) -> Option<Rgb> {
-    let behind = if palette.look == Look::Shaded(Shade::Dark) {
-        BLACK
-    } else {
-        WHITE
-    };
-    Surface::of(palette).map(|s| s.tint.over(behind))
-}
-
 /// The ground a text of this shade is hardest to read on.
 fn worst_ground(shade: Shade, tint: Layer, raised: Layer, hover: Layer) -> Rgb {
     // What is worst behind the window is also the colour of the layers that make it worse.
@@ -259,11 +248,6 @@ mod tests {
             assert_ne!(glass.tint.over(BLACK), glass.tint.over(WHITE), "{mode:?}");
             assert_eq!(solid.tint.over(BLACK), solid.tint.over(WHITE), "{mode:?}");
             assert_eq!(
-                caption(&palette(mode, blue, false)),
-                Some(palette(mode, blue, false).background),
-                "{mode:?}"
-            );
-            assert_eq!(
                 glass.text,
                 palette(mode, blue, true).text,
                 "the main text needs no help, {mode:?}"
@@ -318,7 +302,6 @@ mod tests {
         );
         assert_eq!(p.material, Material::Solid);
         assert_eq!(Surface::of(&p), None);
-        assert_eq!(caption(&p), None);
     }
 
     #[test]

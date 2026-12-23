@@ -21,7 +21,7 @@ fn session() -> Session {
 }
 
 fn capture() -> Extension {
-    Extension { key: EntryKey::new("shot|capture"), display: "截图", aliases: &["畫面", "Screenshot"], glyph: 'x' }
+    Extension { key: EntryKey::new("shot|capture"), display: "FinalTools 截图", aliases: &["畫面", "Screenshot", "截圖"], glyph: 'x', leads: &["截图", "screenshot"] }
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn replacing_results_retains_builtin_identity_and_aliases() {
     s.replace_extensions([capture()], Some("系统截图工具"));
     assert_eq!(s.named_display(Named::Screenshot), "系统截图工具");
     assert_eq!(s.target_label(&key).unwrap().0, "系统截图工具");
-    assert_eq!(s.view().extensions[0].extension.display, "截图");
+    assert_eq!(s.view().extensions[0].extension.display, "FinalTools 截图");
     let builtin = |s: &Session| s.view().actions.iter().any(|a| a.action == Action::Named(Named::Screenshot));
     assert!(builtin(&s));
     for query in ["系统截图工具", "截图", "截屏", "截圖", "螢幕截圖", "Screenshot"] {
@@ -43,7 +43,7 @@ fn replacing_results_retains_builtin_identity_and_aliases() {
     assert_eq!(s.view().extensions.len(), 1);
     s.handle(6, Event::TextChanged("畫面".into()));
     assert_eq!(s.view().extensions[0].matched.as_deref(), Some("畫面"));
-    s.replace_extensions([Extension { key: EntryKey::new("other"), display: "画面", aliases: &[], glyph: 'y' }], None);
+    s.replace_extensions([Extension { key: EntryKey::new("other"), display: "画面", aliases: &[], glyph: 'y', leads: &[] }], None);
     assert!(s.view().extensions.is_empty());
     s.handle(7, Event::TextChanged("画面".into()));
     assert_eq!(s.view().extensions[0].extension.key.as_str(), "other");
@@ -82,4 +82,35 @@ fn extension_hides_first_learns_on_dispatch_and_keeps_pins_while_disabled() {
     s.handle(8, Event::RowMenu(0));
     s.handle(9, Event::MenuChosen { key: key.clone(), item: MenuItem::Unpin });
     assert_eq!(s.view().extensions[0].section, Section::Recent);
+}
+
+#[test]
+fn the_leading_extension_is_first_whatever_was_learned() {
+    use ft_launcher_core::session::Pick;
+    let mut s = session();
+    s.replace_extensions([capture()], None);
+    let first = |s: &Session| matches!(s.view().pick(0), Some(Pick::Extension(e)) if e.extension.key == capture().key);
+    // The built-in one is chosen again and again.
+    for i in 0..9 {
+        s.handle(3, Event::TextChanged("截图".into()));
+        let at = s.view().picks().position(|(_, p)| matches!(p, Pick::Action(_))).unwrap();
+        for _ in 0..at {
+            s.handle(4, Event::Key { key: Key::Down, composing: false });
+        }
+        let effects = s.handle(5 + i, Event::Key { key: Key::Enter, composing: false });
+        for e in effects {
+            if let Effect::Run { ticket, .. } = e {
+                s.handle(6, Event::ActionFinished { ticket, outcome: ActionOutcome::Done });
+            }
+        }
+        summon(&mut s);
+    }
+    for query in ["截图", "截圖", "截", " 截图 ", "screenshot", "Screenshot", "screens"] {
+        s.handle(9, Event::TextChanged(query.into()));
+        assert!(first(&s), "{query}");
+        assert_eq!(s.view().selected, Some(0));
+    }
+    // A few letters say too little.
+    s.handle(9, Event::TextChanged("scr".into()));
+    assert!(!first(&s));
 }

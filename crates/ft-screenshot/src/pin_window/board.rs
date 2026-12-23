@@ -2,7 +2,9 @@
 //! nested message loop. No queue borrow survives a call into USER32.
 use super::{
     confirm::{self, Confirm},
-    enumerate_displays, monitor_work_at_cursor, pin_from_shot, Hud, Notice, PinWindow,
+    enumerate_displays,
+    manager::{self, Manager},
+    monitor_work_at_cursor, pin_from_shot, Hud, Notice, PinWindow,
 };
 use crate::{
     capture::Shot,
@@ -110,6 +112,7 @@ pub struct PinBoard {
     inputs: Inputs,
     hud: Option<Hud>,
     confirm: Option<Confirm>,
+    manager: Option<Manager>,
     clipboard: Option<Clipboard>,
     menu: Option<Box<dyn MenuProvider>>,
     #[cfg(test)]
@@ -125,6 +128,7 @@ impl Default for PinBoard {
             inputs: Inputs::default(),
             hud: Hud::acquire(),
             confirm: None,
+            manager: None,
             clipboard: None,
             menu: None,
             #[cfg(test)]
@@ -148,6 +152,7 @@ impl PinBoard {
         state.pins = state.pins.saturating_add(pins);
         state.hidden_pins = state.hidden_pins.saturating_add(hidden);
         state.dialog |= dialog;
+        state.manager |= self.manager.is_some();
         state
     }
 
@@ -332,6 +337,88 @@ impl PinBoard {
         self.show(show, PinWindow::restore_after_capture);
     }
 
+    fn open_manager(&mut self, trigger: u64) {
+        if let Some(dialog) = &self.confirm {
+            return dialog.raise();
+        }
+        if self.manager.is_none() {
+            match Manager::new(trigger) {
+                Ok(manager) => self.manager = Some(manager),
+                Err(n) => return self.notify(n),
+            }
+        }
+        self.list();
+        if let Some(manager) = &self.manager {
+            manager.raise();
+        }
+    }
+
+    /// Lets the list follow the pins.
+    fn list(&self) {
+        let Some(manager) = &self.manager else { return };
+        let mut views: Vec<_> = self.pins.views().copied().collect();
+        // The newest first. The order on the desktop changes with every click.
+        views.sort_unstable_by_key(|v| std::cmp::Reverse(v.id));
+        manager.follow(views, self.clipboard.is_some(), |id| {
+            self.entries.get(&id).map(|pin| pin.window.image())
+        });
+    }
+
+    fn manage(&mut self, event: manager::Event) {
+        use manager::Event;
+        let effect = match event {
+            Event::Close => {
+                self.manager = None;
+                return;
+            }
+            Event::Hide(only, hide) => self.pins.set_hidden(only, hide),
+            Event::CloseAll => {
+                let trigger = self.manager.as_ref().map_or(0, |m| m.hwnd().0 as u64);
+                return self.handle_run(Action::ClosePins, trigger, false);
+            }
+            Event::Locate(id) => {
+                let Some(layout) = &self.layout else { return };
+                let shown = self.pins.set_hidden(Some(id), false);
+                if self.pins.reveal(id, layout) == PinEffect::Ignored {
+                    return;
+                }
+                if let Err(n) = self.sync(id) {
+                    self.notify(n);
+                }
+                if let PinEffect::Show(ids) = shown {
+                    self.show(ids, PinWindow::show);
+                }
+                if let Some(manager) = &self.manager {
+                    manager.yield_top();
+                }
+                return self.entries[&id].window.activate();
+            }
+            Event::Command(id, command) => {
+                let (Some(layout), Some(pin)) = (&self.layout, self.entries.get(&id)) else {
+                    return;
+                };
+                let options = pin.window.menu_options();
+                self.pins.manage(id, command, options, layout)
+            }
+        };
+        match effect {
+            PinEffect::Hide(ids) => self.hide(&ids),
+            PinEffect::Show(ids) => self.show(ids, PinWindow::show),
+            PinEffect::Update(id) => {
+                if let Err(n) = self.sync(id) {
+                    self.notify(n);
+                }
+            }
+            // A hidden pin cannot be the owner of a dialog that is to be seen.
+            PinEffect::Dispatch(id, command) => {
+                let owner = self.manager.as_ref().map(Manager::hwnd);
+                self.dispatch(id, command, owner);
+            }
+            PinEffect::CancelJobsThenClose(ids) => self.close(ids),
+            _ => (),
+        }
+    }
+
     fn hide(&mut self, ids: &[PinId]) {
         if let Some(hud) = &mut self.hud {
             hud.hide_if_expired(u64::MAX);
@@ -360,6 +447,7 @@ impl PinBoard {
 
     pub fn handle_run(&mut self, action: Action, trigger_window: u64, overlay_active: bool) {
         let effect = match action {
+            Action::ManagePins if !overlay_active => return self.open_manager(trigger_window),
             Action::TogglePins => self.pins.toggle_all(overlay_active, save::dialog_open()),
             Action::ClosePins => self.pins.request_close_all(overlay_active),
             _ => return,
@@ -415,7 +503,8 @@ impl PinBoard {
                         }
                     }
                 }
-                PinEffect::Dispatch(id, command) => self.dispatch(id, command),
+                PinEffect::Dispatch(_, Command::Manage) => self.open_manager(0),
+                PinEffect::Dispatch(id, command) => self.dispatch(id, command, None),
                 PinEffect::CancelJobsThenClose(ids) => self.close(ids),
                 _ => (),
             }
@@ -432,6 +521,10 @@ impl PinBoard {
             }
             self.confirm = None;
         }
+        while let Some(event) = self.manager.as_ref().and_then(Manager::event) {
+            self.manage(event);
+        }
+        self.list();
     }
 
     fn close(&mut self, ids: Vec<PinId>) {
@@ -448,7 +541,7 @@ impl PinBoard {
         }
     }
 
-    fn dispatch(&mut self, id: PinId, command: Command) {
+    fn dispatch(&mut self, id: PinId, command: Command, owner: Option<HWND>) {
         let pin = self.entries.get_mut(&id).unwrap();
         let image = pin.window.image();
         let original = image.as_output_image();
@@ -465,7 +558,7 @@ impl PinBoard {
                     height: original.height,
                     bgra: image.clone_bgra(),
                 };
-                let owner = pin.window.hwnd();
+                let owner = owner.unwrap_or(pin.window.hwnd());
                 #[cfg(test)]
                 let result = if let Some(tx) = self.reports.clone() {
                     request.start_reporting(owner, move |m| {

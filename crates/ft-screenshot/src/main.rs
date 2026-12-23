@@ -201,7 +201,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 };
                 #[cfg(feature = "shot-test-actions")]
                 let purpose = purpose.filter(|_| !screen.replaces(action));
-                if matches!(action, Action::TogglePins | Action::ClosePins) {
+                if matches!(
+                    action,
+                    Action::TogglePins | Action::ClosePins | Action::ManagePins
+                ) {
                     board.handle_run(action, trigger_window, false);
                 } else if board.dialog_open() {
                     continue;

@@ -27,6 +27,9 @@ use ft_plugin_store::text;
 use super::kit::{self, Event, FieldText, Id, Item, Row};
 use super::page::PageId;
 
+/// The switch of the built-in screenshot helper.
+pub const SHOT_SWITCH: &str = "截图与贴图（内置）";
+
 /// The controls' ids.
 pub mod ids {
     use super::Id;
@@ -674,7 +677,7 @@ fn store_items(l: &Live, out: &mut Vec<Item>) {
 
 fn installed_items(l: &Live, out: &mut Vec<Item>) {
     let now = &l.now;
-    out.push(kit::switch(ids::SHOT, "截图与贴图（内置）", now.shot.actions_and_hotkeys()));
+    out.push(kit::switch(ids::SHOT, SHOT_SWITCH, now.shot.actions_and_hotkeys()));
     if now.shot == ft_shot_core::watch::Status::Paused {
         out.push(kit::buttons([kit::button_if(ids::RESUME_SHOT, now.shot.label(), true)]));
     }

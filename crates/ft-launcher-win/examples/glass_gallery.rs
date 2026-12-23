@@ -22,7 +22,7 @@ use ft_ui::{centre, history_window as history, input_window as input, theme};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::UI::HiDpi::{
@@ -431,13 +431,18 @@ struct Centre(Shade);
 
 impl centre::CentreHost for Centre {
     fn scene(&self) -> Rc<centre::Scene> {
-        use centre::{Button, Item, Opt, Rail, Row, Tab, Tone};
-        let rail = [
-            ('\u{E71D}', "指令"),
-            ('\u{E77F}', "剪贴板历史"),
-            ('\u{EA86}', "插件"),
-            ('\u{E713}', "设置"),
-        ];
+        use centre::{Button, Item, Opt, NavGroup, NavPage, Row, Tone};
+        let page = |key: u32, glyph: char, label: &str| NavPage {
+            key,
+            glyph,
+            label: label.into(),
+            note: String::new(),
+            selected: key == 2,
+        };
+        let group = |name: &str, pages: Vec<NavPage>| NavGroup {
+            name: name.into(),
+            pages,
+        };
         let accents = Preset::ALL.map(|p| ft_prefs_core::palette::preset_colour(p, self.0));
         let names = ["蓝", "青", "绿", "紫", "粉", "红", "橙", "石墨"];
         let items = vec![
@@ -510,31 +515,37 @@ impl centre::CentreHost for Centre {
             },
         ];
         Rc::new(centre::Scene {
-            rail: rail
-                .iter()
-                .enumerate()
-                .map(|(i, (glyph, label))| Rail {
-                    glyph: *glyph,
-                    label: (*label).into(),
-                    selected: i == 3,
-                })
-                .collect(),
-            tabs: [
-                "常规",
-                "输入窗",
-                "外观",
-                "快捷键",
-                "全屏免打扰",
-                "数据",
-                "关于",
-            ]
-            .iter()
-            .enumerate()
-            .map(|(i, l)| Tab {
-                label: (*l).into(),
-                selected: i == 2,
-            })
-            .collect(),
+            chip: "设置".into(),
+            nav: vec![
+                group(
+                    "设置",
+                    vec![
+                        page(0, '\u{E713}', "常规"),
+                        page(1, '\u{E721}', "输入窗"),
+                        page(2, '\u{E790}', "外观"),
+                        page(3, '\u{E765}', "快捷键"),
+                        page(4, '\u{E708}', "免打扰"),
+                        page(5, '\u{E74E}', "数据"),
+                        page(6, '\u{E946}', "关于"),
+                    ],
+                ),
+                group(
+                    "功能",
+                    vec![
+                        page(7, '\u{E71D}', "指令"),
+                        page(8, '\u{E945}', "动作"),
+                        page(9, '\u{E77F}', "剪贴板历史"),
+                        page(10, '\u{E7A8}', "截图与贴图"),
+                    ],
+                ),
+                group(
+                    "插件",
+                    vec![
+                        page(11, '\u{E719}', "商店"),
+                        page(12, '\u{EA86}', "已安装"),
+                    ],
+                ),
+            ],
             page: 1,
             title: "外观".into(),
             items,
@@ -544,7 +555,7 @@ impl centre::CentreHost for Centre {
 
     fn event(&self, _: centre::Event) {}
 
-    fn avatar(&self, _: u32) -> Option<Picture> {
+    fn logo(&self, _: u32) -> Option<Picture> {
         icon(0x5B5BD6)
     }
 }
@@ -589,15 +600,6 @@ fn show(hwnd: isize, wide: f32, high: f32, palette: &Palette) {
             std::ptr::from_ref(&dark).cast(),
             4,
         );
-        if let Some(c) = ft_prefs_core::glass::caption(palette) {
-            let caption = u32::from_le_bytes([c.0, c.1, c.2, 0]);
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CAPTION_COLOR,
-                std::ptr::from_ref(&caption).cast(),
-                4,
-            );
-        }
         let (x, y) = (
             PLACE.0 + (SIZE.0 - wide) / 2.0,
             PLACE.1 + (SIZE.1 - high) / 2.0,
@@ -682,7 +684,11 @@ fn main() {
                 cx,
                 Rc::new(Centre(if dark { Shade::Dark } else { Shade::Light })),
                 "FinalTools",
-                move |h| show(h.expect("the window").hwnd(), 860.0, 660.0, &palette),
+                move |h| {
+                    let h = h.expect("the window");
+                    h.set_rounded(true);
+                    show(h.hwnd(), 940.0, 660.0, &palette);
+                },
             ),
             "panel" => input::open(
                 cx,

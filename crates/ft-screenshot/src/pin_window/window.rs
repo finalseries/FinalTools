@@ -163,6 +163,13 @@ impl PinWindow {
         self.window.hide()
     }
 
+    /// Works while this process is in the foreground.
+    pub fn activate(&self) {
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd());
+        }
+    }
+
     fn end_drag(&self) {
         self.state.drag.set(None);
         unsafe {

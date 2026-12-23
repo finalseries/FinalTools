@@ -31,6 +31,7 @@ pub struct Walk {
     recognizer: Recognizer,
     results: Results,
     origin: HWND,
+    image: Option<PinImage>,
 }
 
 fn option(name: &str) -> String {
@@ -124,6 +125,7 @@ impl Walk {
             recognizer: Recognizer::new(engine(), crate::now, wake(control)),
             results: Results::new(commit(control)),
             origin: HWND::default(),
+            image: None,
         }
     }
 
@@ -135,11 +137,18 @@ impl Walk {
         let Some(picture) = synthetic(&option("--ocr-picture"), ready.max()) else {
             return notify(Notice::OutOfMemory);
         };
+        let (width, height) = picture.size();
+        let Ok(image) = PinImage::from_vec(width, height, picture.bgra().to_vec()) else {
+            return notify(Notice::OutOfMemory);
+        };
         let started = self
             .recognizer
             .start(Source::Capture, ready, picture, crate::now());
         match started {
-            Ok(true) => self.origin = HWND(origin as *mut _),
+            Ok(true) => {
+                self.origin = HWND(origin as *mut _);
+                self.image = Some(image);
+            }
             // The one that is running keeps the window it came from.
             Ok(false) => {}
             Err(notice) => notify(notice),
@@ -166,7 +175,11 @@ impl Walk {
                 from: self.origin,
                 back: self.origin,
             };
-            if let Err(notice) = result.and_then(|text| self.results.open(text, &origin)) {
+            let opened = result.and_then(|text| {
+                let image = self.image.take().ok_or(Notice::OcrFailed)?;
+                self.results.open(text, image, &origin)
+            });
+            if let Err(notice) = opened {
                 notify(notice);
             }
         }

@@ -31,6 +31,12 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
 - A FinalTools that does not close within 10 s stops Setup (at `ssInstall`, before any file is replaced) and the
   uninstaller (at `usUninstall`) with 「FinalTools 仍在运行，无法继续」: `Abort` from those two events ends them (the
   Abort help topic); the message is suppressed in silent runs, the log says why.
+- The default screenshot program (2026-12-23). Setup registers FinalTools with Windows as a program that can open
+  `ms-screenclip:` addresses: a class `FinalTools.ScreenClip`, `Software\FinalTools\Capabilities` and the name under
+  `Software\RegisteredApplications`, all under HKCU, removed on uninstall, with `ChangesAssociations=yes`. Registering
+  chooses nothing: Windows lets only the person change a default, so 截图与贴图 opens the page of Windows' settings for it
+  (`snip.rs`). An address opens `finaltools.exe`, which hands a capture to the running copy. A copy that was not installed
+  is not registered, and the page says so. The test variant of the script writes none of it.
 - User data on uninstall: the wizard asks (default 否, keep); a silent uninstall keeps unless `/DELETEDATA=1`. Deleting
   removes exactly the folders the program creates under `%LOCALAPPDATA%inaltools` (today one, `launcher`, which
   holds every module's settings, the clipboard history and the log); anything the user put beside it stays, and the
@@ -54,6 +60,9 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
   are outside it, and the new tests name no registry function and no Run key path.
 
 ## By hand (what no test can do)
+
+0. After an install, 设置 → 截图与贴图 → 在 Windows 设置中选择… : the page lists FinalTools for `MS-SCREENCLIP`; once it is
+   chosen, note whether Win+Shift+S opens FinalTools too. Microsoft's pages do not say what that key does then.
 
 1. Run the real installer: SmartScreen shows its warning for an unsigned, not yet known file (更多信息 → 仍要运行);
    compare the SHA-256 with `SHA256SUMS.txt`.

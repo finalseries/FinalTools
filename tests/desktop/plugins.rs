@@ -385,9 +385,9 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     wait_store(&l, &setup, "the state unknown at start", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "unknown"));
     open_page(&l, &setup, text::INSTALLED);
     choose(&l, ids::INSTALLED_LIST, 0);
-    // The row's mark (状态未知) is in the picture; the state line above says `unknown`, and the page says why.
-    let m = query(&l, &setup, "状态未知 said", |m| says(m, text::STATE_UNKNOWN));
-    assert!(headed(&m, "空壳插件"), "{m:?}");
+    // The row's mark (状态未知) is in the picture; the state line above says `unknown`, and the page says why. It says
+    // so before a row is chosen too, so the row's details are waited for.
+    query(&l, &setup, "状态未知 said over the row's details", |m| says(m, text::STATE_UNKNOWN) && headed(m, "空壳插件"));
     capture(&l, "state-unknown");
     assert!(disabled.is_dir(), "nothing written over it");
     close_settings(&l);

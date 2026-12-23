@@ -1,5 +1,5 @@
 //! The management centre (04-preferences' settings centre, REQ-401 to REQ-406, grown into one window for every
-//! function): a GPUI window (`ft_ui::centre`) with a rail of functions, and under each its pages. This module is the
+//! function): a GPUI window (`ft_ui::centre`), the input window grown larger, with a column of pages. This module is the
 //! window's host: it holds what each page shows, says it to the window as plain items, and turns what the person
 //! does there into edits. No page holds a value of its own: every edit goes to the app through the hooks it
 //! installed and is answered with the values as they stand after it.
@@ -31,14 +31,16 @@ use std::rc::Rc;
 use ft_launcher_core::settings::Settings;
 use ft_prefs_core::fields::{self, LauncherField, LimitField, Pending};
 use ft_prefs_core::table::{Binding, Slot};
-use ft_ui::centre::{CentreHandle, CentreHost, Rail, Scene, Tab};
+use ft_common::matcher::Matcher;
+use ft_common::text::Query;
+use ft_ui::centre::{CentreHandle, CentreHost, NavGroup, NavPage, Scene, SEARCH};
 use ft_ui::picture::Picture;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, ImmAssociateContextEx, HIMC, IACE_DEFAULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -58,8 +60,9 @@ pub use quiet::{QuietDone, QuietEdit, QuietHooks, QuietNow};
 use kit::{Event, Item};
 use launcher::Reason;
 
-/// The window's title.
+/// The window's title, and what the chip in its top row says is open.
 pub const TITLE: &str = "FinalTools";
+const CHIP: &str = "设置";
 /// The window's class: GPUI's own, shared by every window GPUI makes.
 pub const CLASS: &str = "Zed::Window";
 
@@ -89,6 +92,8 @@ pub struct Hooks {
     pub run: fn(),
     /// The values the pages show now; `None` if the app state is in use.
     pub current: fn() -> Option<Current>,
+    /// The window went by the way back: the input window comes up in its place.
+    pub back: fn(),
 }
 
 /// Where the window opens and how it looks.
@@ -97,13 +102,16 @@ pub struct Look {
     pub palette: Palette,
     pub work: RECT,
     pub dpi: u32,
+    /// The middle of the input window's top edge, which the window grows from; `None` before the input window has a
+    /// place.
+    pub over: Option<POINT>,
 }
 
 impl Look {
     /// The work area and DPI of the monitor `from` is on.
-    pub fn at(from: HWND, palette: Palette) -> Option<Look> {
+    pub fn at(from: HWND, palette: Palette, over: Option<POINT>) -> Option<Look> {
         let (work, dpi) = monitor_of(from)?;
-        Some(Look { palette, work, dpi })
+        Some(Look { palette, work, dpi, over })
     }
 }
 
@@ -169,11 +177,16 @@ thread_local! {
     /// R12: the last custom colour of this opening of the window, which the 自定义 option commits; cleared when the
     /// window closes.
     static LAST_CUSTOM: Cell<Option<Rgb>> = const { Cell::new(None) };
-    /// R1: high contrast as the app resolved it, and the palette, for the title bar.
+    /// R1: high contrast as the app resolved it, and the palette, for the frame the system draws.
     static HIGH_CONTRAST: Cell<bool> = const { Cell::new(false) };
     static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
-    /// The title bar's colour; `None` leaves it the system's.
-    static CAPTION: Cell<Option<Rgb>> = const { Cell::new(None) };
+    /// The committed text of the box in the top row.
+    static SEARCHED: RefCell<String> = const { RefCell::new(String::new()) };
+    static MATCHER: RefCell<Option<Matcher>> = const { RefCell::new(None) };
+    /// The close asked last is the way back to the input window, not the window's close button.
+    static BACK: Cell<bool> = const { Cell::new(false) };
+    /// The size the person left the window at, in logical units, for the next time it opens in this run.
+    static SIZE: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
     /// The 快捷键 page's hooks, installed once by the app; without them the page is not listed.
     static HOTKEYS: Cell<Option<HotkeysHooks>> = const { Cell::new(None) };
     /// The rows the 快捷键 page last took from the app: what a recording is applied against.
@@ -214,8 +227,8 @@ impl CentreHost for Host {
         tell(Told::Ui(event));
     }
 
-    fn avatar(&self, side_px: u32) -> Option<Picture> {
-        // The app's icon, until there is an account to show: the pre-rendered size at or above the box.
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        // The pre-rendered size at or above the box.
         let (pixels, side) = crate::logo::for_side(side_px);
         Picture::from_premultiplied_bgra(side, side, pixels)
     }
@@ -248,6 +261,10 @@ fn ready(handle: CentreHandle) {
         let ours: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = centre_proc;
         let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ours as *const () as isize);
         GPUI_PROC.with(|p| p.set(std::mem::transmute::<isize, WNDPROC>(old)));
+        // As the input window: rounded corners where the system draws them.
+        let round = DWMWCP_ROUND;
+        let rounded = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&round).cast(), std::mem::size_of_val(&round) as u32);
+        handle.set_rounded(rounded.is_ok());
     }
     CENTRE.with(|c| *c.borrow_mut() = Some(handle));
     sync_input_method();
@@ -320,10 +337,10 @@ unsafe extern "system" fn centre_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         // SAFETY: the procedure the window had, called with the message as it came.
         None => unsafe { CallWindowProcW(GPUI_PROC.with(|p| p.get()), hwnd, msg, wp, lp) },
     };
-    // GPUI turns the title bar dark or light with the system's mode, whatever mode the person chose here (REQ-412):
-    // the bar is put back to the palette's, or its text would be lost on the bar's colour.
+    // GPUI turns the frame dark or light with the system's mode, whatever mode the person chose here (REQ-412): it is
+    // put back to the palette's.
     if msg == WM_SETTINGCHANGE {
-        guarded("centre title bar", || set_title_bar(hwnd));
+        guarded("centre frame", || set_frame(hwnd));
     }
     r
 }
@@ -387,6 +404,9 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 if shows(PageId::Hotkeys) {
                     hotkeys_retry();
                 }
+                if shows(PageId::Screenshot) {
+                    screenshot::active_again();
+                }
                 dirty();
             }
             None
@@ -438,22 +458,38 @@ fn on_told(told: Told) {
     // What a window that has closed since still had to tell is dropped.
     let Some(page) = shown_page() else { return };
     match told {
-        Told::Close => close_asked(),
-        Told::Ui(Event::Rail(i)) => {
-            let Some(section) = Section::ALL.get(i).copied() else { return };
-            if section != page.section() {
-                if let Some(first) = section_pages(section).first() {
-                    switch_to(*first);
-                }
+        Told::Close | Told::Ui(Event::Close) => {
+            BACK.with(|b| b.set(false));
+            close_asked();
+        }
+        Told::Ui(Event::Leave) => {
+            BACK.with(|b| b.set(true));
+            close_asked();
+        }
+        Told::Ui(Event::Page(key)) => {
+            if let Some(id) = pages_shown().into_iter().find(|p| p.key() == key) {
+                switch_to(id);
             }
         }
-        Told::Ui(Event::Tab(i)) => {
-            if let Some(id) = section_pages(page.section()).get(i) {
+        Told::Ui(Event::Step(by)) => {
+            // From a page the box's text does not find, the first (or last) that it does.
+            let found: Vec<PageId> = found().into_iter().map(|(p, _)| p).collect();
+            let to = match found.iter().position(|p| *p == page) {
+                Some(at) => at.checked_add_signed(by as isize),
+                None if by > 0 => Some(0),
+                None => found.len().checked_sub(1),
+            };
+            if let Some(id) = to.and_then(|at| found.get(at)) {
                 switch_to(*id);
             }
         }
-        // The avatar opens 关于, until there is an account behind it.
-        Told::Ui(Event::Avatar) => switch_to(PageId::About),
+        Told::Ui(Event::Search(text)) => SEARCHED.with(|s| *s.borrow_mut() = text),
+        Told::Ui(Event::Enter(SEARCH)) => {
+            if let Some((id, _)) = found().first().filter(|_| SEARCHED.with(|s| !s.borrow().trim().is_empty())) {
+                switch_to(*id);
+            }
+        }
+        Told::Ui(Event::Logo) => switch_to(PageId::About),
         Told::Ui(event) => page_event(page, &event),
     }
 }
@@ -515,6 +551,7 @@ fn page_event(page: PageId, event: &Event) {
                 hotkeys::HotkeysSaid::Nothing => {}
                 hotkeys::HotkeysSaid::Arm(slot) => hotkeys_arm(slot),
                 hotkeys::HotkeysSaid::Default(slot) => hotkeys_apply(HotkeysEdit::Default(slot)),
+                hotkeys::HotkeysSaid::TakeBack => hotkeys_take_back(),
                 hotkeys::HotkeysSaid::Command(said) => command_said(said),
             }
         }
@@ -579,10 +616,18 @@ fn launcher_event(event: &Event) {
 
 fn build_scene() -> Scene {
     let page = PAGE.with(|p| p.get());
-    let section = page.section();
-    let rail = Section::ALL.iter().map(|s| Rail { glyph: s.glyph(), label: s.title().to_string(), selected: *s == section }).collect();
-    let pages = section_pages(section);
-    let tabs = if pages.len() > 1 { pages.iter().map(|p| Tab { label: p.title().to_string(), selected: *p == page }).collect() } else { Vec::new() };
+    let searched = found();
+    let nav = Section::ALL
+        .into_iter()
+        .filter_map(|section| {
+            let pages: Vec<NavPage> = searched
+                .iter()
+                .filter(|(p, _)| p.section() == section)
+                .map(|(p, note)| NavPage { key: p.key(), glyph: p.glyph(), label: p.title().to_string(), note: (*note).to_string(), selected: *p == page })
+                .collect();
+            (!pages.is_empty()).then(|| NavGroup { name: section.title().to_string(), pages })
+        })
+        .collect();
     let mut items: Vec<Item> = Vec::new();
     match page {
         PageId::General => {
@@ -618,7 +663,7 @@ fn build_scene() -> Scene {
         PageId::Screenshot => screenshot::items(&mut items),
         PageId::PluginStore | PageId::PluginsInstalled => plugins::items(&mut items),
     }
-    Scene { rail, tabs, page: VISIT.with(|v| v.get()), title: page.title().to_string(), items, focus: FOCUS.with(|f| f.get()) }
+    Scene { chip: CHIP.to_string(), nav, page: VISIT.with(|v| v.get()), title: page.title().to_string(), items, focus: FOCUS.with(|f| f.get()) }
 }
 
 /// The window gives the keyboard to button `id` of the page shown and brings it into view: a confirm row's 取消, as
@@ -644,18 +689,30 @@ fn listed(id: PageId) -> bool {
     }
 }
 
-/// The pages a function lists, in order.
+/// The pages a group lists, in order.
 fn section_pages(section: Section) -> Vec<PageId> {
     section.pages().iter().copied().filter(|p| listed(*p)).collect()
 }
 
-/// Every page the window lists, function by function.
+/// Every page the window lists, group by group.
 pub fn pages_shown() -> Vec<PageId> {
     Section::ALL.into_iter().flat_map(section_pages).collect()
 }
 
-/// The page an entry lands on. `asked` is the page the entry names; with none, the entry means the 设置 function:
-/// its first page, or the page shown when the window already shows one of that function. `None`: the page shown
+/// The pages the column shows now, each with what of it the box's text found: all of them while the box is empty.
+fn found() -> Vec<(PageId, &'static str)> {
+    let pages = pages_shown();
+    let text = SEARCHED.with(|s| s.borrow().trim().to_string());
+    let Some(q) = Query::parse(&text) else { return pages.into_iter().map(|p| (p, "")).collect() };
+    MATCHER.with(|m| {
+        let mut m = m.borrow_mut();
+        let m = m.get_or_insert_with(Matcher::new);
+        pages.into_iter().filter_map(|p| p.found(&q, m).map(|note| (p, note))).collect()
+    })
+}
+
+/// The page an entry lands on. `asked` is the page the entry names; with none, the entry means the group 设置:
+/// its first page, or the page shown when the window already shows one of that group. `None`: the page shown
 /// stays.
 fn landing(open: Option<PageId>, asked: Option<PageId>) -> Option<PageId> {
     let first = || section_pages(Section::Settings).first().copied().unwrap_or(PageId::Launcher);
@@ -699,42 +756,71 @@ fn is_dark(c: Rgb) -> bool {
     299 * u32::from(c.0) + 587 * u32::from(c.1) + 114 * u32::from(c.2) < 128_000
 }
 
-/// The title bar follows the palette: dark when the background is dark and high contrast is off. R1: the bit is the
-/// one the app resolved in `theme.rs` and handed over ([`palette_changed`]). This file reads no system state.
-fn set_title_bar(hwnd: HWND) {
+/// The frame the system draws around the window follows the palette: dark when the background is dark and high contrast
+/// is off. R1: the bit is the one the app resolved in `theme.rs` and handed over ([`palette_changed`]). This file reads
+/// no system state.
+fn set_frame(hwnd: HWND) {
     let Some(p) = PALETTE.with(|p| p.get()) else { return };
     let dark = BOOL::from(is_dark(p.background) && !HIGH_CONTRAST.with(|h| h.get()));
-    // The bar's colour goes with the glass under it, on Windows 11; elsewhere the call fails and the bar is the system's.
-    let caption = CAPTION.with(|c| c.get()).map_or(DWMWA_COLOR_DEFAULT, |c| c.colorref().0);
-    // SAFETY: documented attributes of our own window, from local values.
+    // SAFETY: a documented attribute of our own window, from a local value.
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, std::mem::size_of::<BOOL>() as u32);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as *const _, std::mem::size_of::<u32>() as u32);
     }
 }
 
-/// The window in the middle of the look's work area, at its size at open, never larger than the work area.
-fn place(hwnd: HWND, look: &Look) {
+/// Where the window's picture goes: grown from the input window's top edge about its middle, at `size` (logical
+/// units), kept whole inside the work area; with no input window to grow from, where the input window would be, a fifth
+/// of the way down the middle.
+fn placed(look: &Look, size: (f32, f32)) -> RECT {
     let scale = |v: f32| (v * look.dpi as f32 / 96.0).round() as i32;
-    let mut r = RECT { left: 0, top: 0, right: scale(ft_ui::centre::DEFAULT_SIZE.0), bottom: scale(ft_ui::centre::DEFAULT_SIZE.1) };
-    // SAFETY: plain queries and moving our own window; the rectangles live on this stack.
+    let work = look.work;
+    let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
+    let (w, h) = (scale(size.0).min(work_w), scale(size.1).min(work_h));
+    let over = look.over.unwrap_or(POINT { x: work.left + work_w / 2, y: work.top + work_h / 5 });
+    let x = (over.x - w / 2).clamp(work.left, work.right - w);
+    let y = over.y.clamp(work.top, work.bottom - h);
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// The part of the window that is drawn, on the screen, and the unseen frame around it by which it is sized: how far
+/// the window's own rectangle reaches past the picture on each side.
+fn picture_of(hwnd: HWND) -> Option<(RECT, RECT)> {
+    let (mut whole, mut client, mut at) = (RECT::default(), RECT::default(), POINT::default());
+    // SAFETY: plain queries of our own window into locals.
     unsafe {
-        let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
-        let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
-        let _ = AdjustWindowRectExForDpi(&mut r, style, false, ex, look.dpi);
-        let (work_w, work_h) = (look.work.right - look.work.left, look.work.bottom - look.work.top);
-        let (w, h) = ((r.right - r.left).min(work_w), (r.bottom - r.top).min(work_h));
-        let (x, y) = (look.work.left + (work_w - w) / 2, look.work.top + (work_h - h) / 2);
-        // Twice at most: a move onto a monitor with another scale makes the system size the window itself, and the
-        // second call, now on that monitor, gives it the size asked for.
-        for _ in 0..2 {
-            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-            let mut got = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut got);
-            if got == (RECT { left: x, top: y, right: x + w, bottom: y + h }) {
-                break;
-            }
+        GetWindowRect(hwnd, &mut whole).ok()?;
+        GetClientRect(hwnd, &mut client).ok()?;
+        ClientToScreen(hwnd, &mut at).as_bool().then_some(())?;
+    }
+    let picture = RECT { left: at.x, top: at.y, right: at.x + client.right, bottom: at.y + client.bottom };
+    let frame = RECT { left: picture.left - whole.left, top: picture.top - whole.top, right: whole.right - picture.right, bottom: whole.bottom - picture.bottom };
+    Some((picture, frame))
+}
+
+/// Puts the window where [`placed`] says, at the size the person last left it.
+fn place(hwnd: HWND, look: &Look) {
+    let to = placed(look, SIZE.with(|s| s.get()).unwrap_or(ft_ui::centre::DEFAULT_SIZE));
+    // Twice at most: a move onto a monitor with another scale makes the system size the window itself, with another
+    // frame, and the second call, now on that monitor, gives it the size asked for.
+    for _ in 0..2 {
+        let Some((_, f)) = picture_of(hwnd) else { return };
+        // SAFETY: moving our own window, neither shown nor activated by it.
+        let _ = unsafe {
+            SetWindowPos(hwnd, None, to.left - f.left, to.top - f.top, to.right - to.left + f.left + f.right, to.bottom - to.top + f.top + f.bottom, SWP_NOZORDER | SWP_NOACTIVATE)
+        };
+        if picture_of(hwnd).is_some_and(|(picture, _)| picture == to) {
+            break;
         }
+    }
+}
+
+/// Remembers the size the person leaves the window at, unless it is maximised or minimised now.
+fn keep_size(hwnd: HWND) {
+    // SAFETY: plain queries of our own window.
+    let (dpi, plain) = unsafe { (GetDpiForWindow(hwnd).max(96), !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool()) };
+    if let (true, Some((r, _))) = (plain, picture_of(hwnd)) {
+        let logical = |v: i32| v as f32 * 96.0 / dpi as f32;
+        SIZE.with(|s| s.set(Some((logical(r.right - r.left), logical(r.bottom - r.top)))));
     }
 }
 
@@ -770,9 +856,15 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
     } else {
         let Some(now) = (hooks.current)() else { return refused };
         begin(now, landing(None, page).unwrap_or(PageId::Launcher));
-        place(hwnd, &look);
+        // Left maximised, it opens so again. SAFETY: a plain query.
+        if !unsafe { IsZoomed(hwnd) }.as_bool() {
+            place(hwnd, &look);
+        }
+        if let Some(h) = CENTRE.with(|c| c.borrow().clone()) {
+            h.comes_up();
+        }
     }
-    set_title_bar(hwnd);
+    set_frame(hwnd);
     OPEN.with(|o| o.set(true));
     // SAFETY: showing, restoring and activating our own window.
     unsafe {
@@ -814,6 +906,8 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
 /// A new opening of the window: nothing of the last one is left, and page `id` shows `now`.
 fn begin(now: Current, id: PageId) {
     CLOSE_WAITS.with(|c| c.set(false));
+    BACK.with(|b| b.set(false));
+    SEARCHED.with(|s| s.borrow_mut().clear());
     REFUSED.with(|r| r.borrow_mut().clear());
     pending(|p| *p = Pending::default());
     APPEARANCE_REFUSED.with(|r| r.set(false));
@@ -933,6 +1027,7 @@ fn hide_now() {
     FOCUS.with(|f| f.set(None));
     sync_input_method();
     if let Some(hwnd) = hwnd() {
+        keep_size(hwnd);
         // SAFETY: hiding our own window.
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -963,14 +1058,13 @@ pub fn is_other(hwnd: HWND) -> bool {
     !OPENING.with(|o| o.get()) && holds(hwnd)
 }
 
-/// The palette changed: the title bar follows, and the window draws in the new colours. `high_contrast` is the app's
+/// The palette changed: the frame follows, and the window draws in the new colours. `high_contrast` is the app's
 /// resolved bit (R1).
-pub fn palette_changed(p: Palette, high_contrast: bool, caption: Option<Rgb>) {
-    CAPTION.with(|c| c.set(caption));
+pub fn palette_changed(p: Palette, high_contrast: bool) {
     HIGH_CONTRAST.with(|h| h.set(high_contrast));
     PALETTE.with(|c| c.set(Some(p)));
     if let Some(hwnd) = hwnd() {
-        set_title_bar(hwnd);
+        set_frame(hwnd);
     }
     dirty();
 }
@@ -1446,6 +1540,21 @@ fn hotkeys_apply(edit: HotkeysEdit) {
     }
     hotkeys_say(slot, said);
     hotkeys_changed(now);
+}
+
+/// 抢回呼出快捷键 clicked: a refusal goes on the summon's line.
+fn hotkeys_take_back() {
+    let (Some(hooks), Some(shown)) = (HOTKEYS.with(|h| h.get()), SHOWN_HOTKEYS.with(|s| s.get())) else { return };
+    match (hooks.take_back)(!shown.take_back) {
+        Ok(now) => {
+            hotkeys_say(Slot::Summon, None);
+            hotkeys_changed(&now);
+        }
+        Err(reason) => {
+            hotkeys_say(Slot::Summon, Some(reason));
+            dirty();
+        }
+    }
 }
 
 /// Page entry, or the window active again on the page: rows the system refused are tried again.
@@ -1966,12 +2075,17 @@ fn close_asked() {
     close_if_done();
 }
 
-/// Closes the window unless a refusal shows or a change still waits.
+/// Closes the window unless a refusal shows or a change still waits. On the way back the input window comes up after it
+/// went, so that the window the input window hands the foreground back to is the one that had it before, not this one,
+/// hidden.
 fn close_if_done() {
     if refusal_shown() || !pending(|p| p.is_empty()) {
         return;
     }
     hide_now();
+    if let (true, Some(hooks)) = (BACK.with(|b| b.take()), HOOKS.with(|h| h.get())) {
+        (hooks.back)();
+    }
 }
 
 fn names(fields: &[LauncherField]) -> String {
@@ -2109,10 +2223,10 @@ mod tests {
         assert!(is_dark(Rgb(0, 0, 0)));
     }
 
-    /// REQ-412: the system's mode changes while the person has chosen the other one here. GPUI turns the bar to the
+    /// REQ-412: the system's mode changes while the person has chosen the other one here. GPUI turns the frame to the
     /// system's; the palette's stands once the message is done.
     #[test]
-    fn the_title_bar_stays_the_palette_s_when_the_system_s_mode_changes() {
+    fn the_frame_stays_the_palette_s_when_the_system_s_mode_changes() {
         use windows::core::w;
         use windows::Win32::Graphics::Dwm::DwmGetWindowAttribute;
         fn bar(hwnd: HWND) -> Option<bool> {
@@ -2136,7 +2250,7 @@ mod tests {
         let system = ft_prefs_core::palette::System { dark: false, high_contrast: None, transparency: false };
         let dark = crate::theme::current(ft_prefs_core::prefs::ThemeMode::Dark, ft_prefs_core::prefs::Accent::Preset(ft_prefs_core::prefs::Preset::Blue), system);
         PALETTE.with(|p| p.set(Some(Palette::from(dark))));
-        set_title_bar(hwnd);
+        set_frame(hwnd);
         // A system without the attribute has nothing to keep.
         if bar(hwnd) == Some(true) {
             // SAFETY: this module's procedure, called for the test's own window.
@@ -2166,7 +2280,7 @@ mod tests {
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "x".to_string())));
         // Fix 2, S6: the rows shown are set too, so the test fails when their reset is removed.
         let row = ft_prefs_core::table::Row { stored: ft_common::summon::Hotkey::DEFAULT, status: ft_prefs_core::table::Status::Unavailable(ft_prefs_core::table::Why::Taken) };
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: row, history: row })));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: row, history: row, take_back: false, taking: false, failed: false })));
         assert!(recording() && swallowing());
         assert!(end_hotkeys_page(), "the recording ended");
         assert!(!recording() && !swallowing(), "nothing records or swallows after the window is gone");
@@ -2185,18 +2299,18 @@ mod tests {
         let k = ft_common::summon::Hotkey::DEFAULT;
         let held = Row { stored: k, status: Status::Registered(HotkeyId::from_message(1).expect("an id")) };
         let lost = Row { stored: k, status: Status::Unavailable(Why::Lost) };
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held })));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false, failed: false })));
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "older refusal".to_string())));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false, failed: false });
         assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()), "the summon's older refusal is dropped");
         // A row that was already Lost keeps a line said since.
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "said since".to_string())));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false, failed: false });
         assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(_, t)| t == "said since")));
         // The history's refusal is not the summon's.
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::History, "history's".to_string())));
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held })));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false, failed: false })));
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false, failed: false });
         assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(slot, _)| *slot == Slot::History)));
         SHOWN_HOTKEYS.with(|s| s.set(None));
         HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
@@ -2221,6 +2335,11 @@ mod tests {
 
     static PINNED: AtomicU32 = AtomicU32::new(8);
 
+    thread_local! {
+        /// How often the way back to the input window was taken on this test's thread.
+        static BACKS: Cell<u32> = const { Cell::new(0) };
+    }
+
     fn test_current() -> Option<Current> {
         Some(Current { launcher: Settings { pinned_limit: PINNED.load(Ordering::SeqCst) as u16, ..Settings::default() } })
     }
@@ -2238,7 +2357,7 @@ mod tests {
     /// The window as a test has it: shown, with no native window behind it, on `page`.
     fn shown_on(page: PageId) {
         plugins_hooks_for_tests();
-        HOOKS.with(|h| h.set(Some(Hooks { run: test_run, current: test_current })));
+        HOOKS.with(|h| h.set(Some(Hooks { run: test_run, current: test_current, back: || BACKS.with(|b| b.set(b.get() + 1)) })));
         OPEN.with(|o| o.set(true));
         begin(test_current().expect("values"), page);
     }
@@ -2247,50 +2366,125 @@ mod tests {
         on_told(Told::Ui(event));
     }
 
+    fn go(page: PageId) {
+        told(Event::Page(page.key()));
+    }
+
+    /// The column as a scene has it: each group's name and its pages' titles, and the title of the page selected.
+    fn column(scene: &Scene) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+        let names = scene.nav.iter().map(|g| (g.name.clone(), g.pages.iter().map(|p| p.label.clone()).collect())).collect();
+        (names, scene.nav.iter().flat_map(|g| &g.pages).filter(|p| p.selected).map(|p| p.label.clone()).collect())
+    }
+
     /// With only the 插件 pages' hooks installed, the window lists what needs no other hooks: 输入窗, and 商店 and
-    /// 已安装 under 插件. The rail still shows its four functions.
+    /// 已安装 under 插件. A group with no page is not in the column.
     #[test]
-    fn the_rail_has_four_functions_and_a_function_with_one_page_has_no_page_column() {
+    fn the_column_lists_the_pages_in_their_groups() {
         std::thread::spawn(|| {
             shown_on(PageId::Launcher);
             let scene = build_scene();
-            assert_eq!(scene.rail.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["指令", "剪贴板历史", "插件", "设置"]);
-            assert_eq!(scene.rail.iter().map(|r| r.selected).collect::<Vec<_>>(), [false, false, false, true]);
-            assert!(scene.tabs.is_empty(), "输入窗 alone under 设置 here: no page column");
-            assert_eq!(scene.title, "输入窗");
-            assert_eq!(pages_shown(), [PageId::PluginStore, PageId::PluginsInstalled, PageId::Launcher]);
-            // A click on 插件: its first page, 商店, with the two pages in the column, and a new visit begins.
+            let groups = vec![("设置".to_string(), vec!["输入窗".to_string()]), ("插件".to_string(), vec!["商店".to_string(), "已安装".to_string()])];
+            assert_eq!(column(&scene), (groups.clone(), vec!["输入窗".to_string()]));
+            assert_eq!((scene.title.as_str(), scene.chip.as_str()), ("输入窗", "设置"));
+            assert_eq!(pages_shown(), [PageId::Launcher, PageId::PluginStore, PageId::PluginsInstalled]);
             let before = scene.page;
-            told(Event::Rail(2));
+            go(PageId::PluginStore);
             let scene = build_scene();
             assert_eq!(shown_page(), Some(PageId::PluginStore));
-            assert_eq!(scene.tabs.iter().map(|t| (t.label.as_str(), t.selected)).collect::<Vec<_>>(), [("商店", true), ("已安装", false)]);
-            assert_eq!(scene.title, "商店");
+            assert_eq!(column(&scene), (groups, vec!["商店".to_string()]));
             assert!(scene.items.contains(&kit::warn(ft_plugin_store::text::STORE_OFF)), "{:?}", scene.items);
-            assert_ne!(scene.page, before);
-            assert_eq!(scene.rail.iter().position(|r| r.selected), Some(2));
-            // The second page of the column.
-            told(Event::Tab(1));
-            let scene = build_scene();
-            assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
-            assert_eq!(scene.title, "已安装");
-            // A function with no page listed here keeps the page shown.
-            told(Event::Rail(0));
-            assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
-            told(Event::Rail(3));
-            assert_eq!(shown_page(), Some(PageId::Launcher));
+            assert_ne!(scene.page, before, "a new visit begins");
+            // A page that is not listed here keeps the page shown.
+            go(PageId::Commands);
+            assert_eq!(shown_page(), Some(PageId::PluginStore));
         })
         .join()
         .unwrap();
     }
 
-    /// REQ-401's entries: the tray's 设置 and the 设置 action name no page and mean the 设置 function; a notice names
-    /// 快捷键; the logo names 指令. A page the window does not list falls back to the function's first.
+    /// The box in the top row: the column keeps the pages its text finds and says which setting it found, the page
+    /// shown stays until one is chosen, Enter goes to the first, and the arrows walk what is listed.
+    #[test]
+    fn the_search_narrows_the_column() {
+        std::thread::spawn(|| {
+            shown_on(PageId::PluginStore);
+            told(Event::Enter(SEARCH));
+            assert_eq!(shown_page(), Some(PageId::PluginStore), "Enter in an empty box goes nowhere");
+            told(Event::Search("最近区".into()));
+            let scene = build_scene();
+            assert_eq!(column(&scene), (vec![("设置".to_string(), vec!["输入窗".to_string()])], vec![]));
+            assert!(scene.nav[0].pages[0].note.contains("最近区"), "{:?}", scene.nav);
+            assert_eq!(scene.title, "商店", "the page shown stays");
+            told(Event::Enter(SEARCH));
+            assert_eq!(shown_page(), Some(PageId::Launcher));
+            told(Event::Search("没有这样的设置".into()));
+            assert!(build_scene().nav.is_empty());
+            told(Event::Step(1));
+            assert_eq!(shown_page(), Some(PageId::Launcher));
+            told(Event::Search(String::new()));
+            told(Event::Step(1));
+            assert_eq!(shown_page(), Some(PageId::PluginStore));
+            told(Event::Step(1));
+            told(Event::Step(1));
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "the last page is the end");
+            told(Event::Step(-1));
+            assert_eq!(shown_page(), Some(PageId::PluginStore));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The × of the chip and Esc lead back to the input window, once and only when the window really goes; the close
+    /// button, Alt+F4 and the system menu close it and nothing comes up.
+    #[test]
+    fn only_the_way_back_brings_the_input_window_up() {
+        std::thread::spawn(|| {
+            let backs = || BACKS.with(|b| b.get());
+            shown_on(PageId::Launcher);
+            told(Event::Typed(launcher::ID_PINNED, "0".into()));
+            told(Event::Leave);
+            assert_eq!((shown_page(), backs()), (Some(PageId::Launcher), 0), "a value refused keeps the window");
+            on_told(Told::Close);
+            assert_eq!((shown_page(), backs()), (None, 0), "a close after a refused way back is a close");
+            shown_on(PageId::Launcher);
+            told(Event::Leave);
+            assert_eq!((shown_page(), backs()), (None, 1));
+            shown_on(PageId::Launcher);
+            told(Event::Close);
+            assert_eq!((shown_page(), backs()), (None, 1));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The window grows from the input window: its top edge, about its middle; whole inside the work area, and never
+    /// larger than it.
+    #[test]
+    fn the_window_grows_from_the_input_window() {
+        let p = Palette::from(crate::theme::current(
+            ft_prefs_core::prefs::ThemeMode::Dark,
+            ft_prefs_core::prefs::Accent::Preset(ft_prefs_core::prefs::Preset::Blue),
+            ft_prefs_core::palette::System { dark: true, high_contrast: None, transparency: false },
+        ));
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let look = |dpi, over: Option<(i32, i32)>| Look { palette: p, work, dpi, over: over.map(|(x, y)| POINT { x, y }) };
+        let at = |l: Look, size| {
+            let r = placed(&l, size);
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        };
+        assert_eq!(at(look(96, Some((960, 208))), (920.0, 660.0)), (500, 208, 920, 660));
+        assert_eq!(at(look(96, None), (920.0, 660.0)), (500, 208, 920, 660), "where the input window would be");
+        assert_eq!(at(look(96, Some((100, 900))), (920.0, 660.0)), (0, 380, 920, 660), "moved in from the edges");
+        assert_eq!(at(look(192, Some((960, 208))), (1000.0, 660.0)), (0, 0, 1920, 1040), "no larger than the work area");
+    }
+
+    /// REQ-401's entries: the tray's 设置 and the 设置 action name no page and mean the group 设置; a notice names
+    /// 快捷键; the logo names 指令. A page the window does not list falls back to the group's first.
     #[test]
     fn an_entry_lands_on_its_page() {
         std::thread::spawn(|| {
             plugins_hooks_for_tests();
-            install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None });
+            install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None, take_back: |_| unreachable!() });
             assert_eq!(landing(None, None), Some(PageId::Launcher), "closed: the first page of 设置 listed");
             assert_eq!(landing(None, Some(PageId::Hotkeys)), Some(PageId::Hotkeys));
             assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Launcher), "指令 is not listed without its hooks");
@@ -2314,13 +2508,13 @@ mod tests {
             assert_eq!(PINNED.load(Ordering::SeqCst), 12, "Enter commits the field");
             assert_eq!(launcher::reasons(), [String::new(), String::new()]);
             told(Event::Typed(launcher::ID_PINNED, "0".into()));
-            told(Event::Rail(2));
+            go(PageId::PluginStore);
             assert_eq!(shown_page(), Some(PageId::Launcher), "the switch waits for a value that passes");
             assert_eq!(PINNED.load(Ordering::SeqCst), 12);
             assert!(!launcher::reasons()[0].is_empty(), "the reason shows beside the field");
             // Esc has nothing typed to put back; a value that passes lets the switch through.
             told(Event::Typed(launcher::ID_PINNED, "9".into()));
-            told(Event::Rail(2));
+            go(PageId::PluginStore);
             assert_eq!((shown_page(), PINNED.load(Ordering::SeqCst)), (Some(PageId::PluginStore), 9));
             // A close hides the window and leaves nothing of the opening.
             on_told(Told::Close);
@@ -2398,7 +2592,7 @@ mod tests {
             focus_on(commands::ID_CONFIRM_CANCEL);
             let second = build_scene().focus.expect("the ask is in the scene");
             assert_ne!(first.1, second.1, "a row that appears again asks again");
-            told(Event::Rail(2));
+            go(PageId::PluginStore);
             assert_eq!(build_scene().focus, None, "the ask belongs to the page it was made on");
         })
         .join()

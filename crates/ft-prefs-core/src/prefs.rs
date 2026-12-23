@@ -46,6 +46,8 @@ pub struct Prefs {
     pub disabled_entries: DisabledEntries,
     /// 详细日志 (REQ-437).
     pub verbose_log: bool,
+    /// 抢回呼出快捷键: the summon hotkey is taken back from a program that holds it (the owner's request).
+    pub take_back_summon: bool,
 }
 
 impl Default for Prefs {
@@ -60,6 +62,7 @@ impl Default for Prefs {
             command_hotkeys: CommandHotkeys::default(),
             disabled_entries: DisabledEntries::default(),
             verbose_log: false,
+            take_back_summon: false,
         }
     }
 }
@@ -394,6 +397,7 @@ struct Raw {
     command_hotkeys: Vec<RawCommandHotkey>,
     disabled_entries: Vec<String>,
     verbose_log: bool,
+    take_back_summon: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -423,6 +427,7 @@ impl From<&Prefs> for Raw {
             command_hotkeys: p.command_hotkeys.iter().map(|c| RawCommandHotkey { hotkey: c.hotkey, target: c.target.key().as_str().to_owned() }).collect(),
             disabled_entries: p.disabled_entries.iter().map(|k| k.as_str().to_owned()).collect(),
             verbose_log: p.verbose_log,
+            take_back_summon: p.take_back_summon,
         }
     }
 }
@@ -504,6 +509,7 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         command_hotkeys: CommandHotkeys::new(commands).map_err(|_| Refused::Invalid(Field::CommandHotkeysFull))?,
         disabled_entries: disabled,
         verbose_log: raw.verbose_log,
+        take_back_summon: raw.take_back_summon,
     })
 }
 
@@ -529,6 +535,7 @@ pub(crate) mod tests {
             command_hotkeys: CommandHotkeys::new(vec![command(CTRL_ALT_L, "action|lock"), command(bare_k, "item|C:\\TOOLS\\A.EXE")]).unwrap(),
             disabled_entries: DisabledEntries::new([EntryKey::new("lnk|C:\\MENU\\X.LNK")]).unwrap(),
             verbose_log: true,
+            take_back_summon: true,
         }
     }
 

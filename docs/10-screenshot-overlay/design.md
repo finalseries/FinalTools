@@ -8,7 +8,7 @@ loupe, and the right button as a way out. This document says what the screen doe
 
 | Row | Contents, from left to right |
 | --- | --- |
-| Main, always there | **Capture**, a grip, pointer, the nine tools, undo and redo, text recognition, pin, save, the bin |
+| Main, always there | **Capture**, a grip, the nine tools from the arrow on, undo and redo, text recognition, pin, save, the bin, and select and move at the far right |
 | Second, only for a tool or a layer at hand | Size; colour; which layer is selected, one up, one down, delete |
 
 - **Capture** is the one wide, filled button. It copies the picture and closes, as Enter does.
@@ -18,7 +18,8 @@ loupe, and the right button as a way out. This document says what the screen doe
   the hue, the six preset colours, and the system's dialog under the last button. A redaction has no colour, so the
   button is not there.
 - A name shows beside the button under the pointer. Icons have no other text.
-- The bar is placed with room for both rows, so the second one never moves the first. It can be dragged by any blank
+- The bar is centred on the selection and kept inside the monitor.
+- It is placed with room for both rows, so the second one never moves the first. It can be dragged by any blank
   glass. Where the monitor is too narrow for it, all of it is scaled down.
 
 ## 2. The way out
@@ -62,9 +63,26 @@ beyond the edge of the desktop are grey.
 
 ## 6. Recognition on the bar
 
-The button reads the picture as it would be exported, so text under a redaction stays unread. The result opens in the
-window it always had, and the capture closes. If nothing is found, or it fails or is cancelled, the bar comes back
+The button reads the picture as it would be exported, so text under a redaction stays unread. The result opens in a
+window with the picture on the left and its text on the right; the line between them can be dragged, and the picture
+fits its side. The capture closes. If nothing is found, or it fails or is cancelled, the bar comes back
 with every mark. If there are marks that were not exported, it asks before it starts.
+
+### The pins' own window
+
+贴图管理 in the input window lists every pin with a small picture. Each can be shown or hidden, found (it comes to the
+front), kept on top or not, copied, saved and closed; all together can be shown, hidden or closed. The helper draws the window
+and keeps the pictures (`pin_window/manager.rs`); the host asks only for the window to open and is told no picture and no text.
+
+### The key
+
+With no key of the person's own, a capture starts by Alt+Shift+S while FinalTools is Windows' screenshot program, and by
+Ctrl+1 while it is not (`shot_settings.rs`, `follow_system`). A hotkey is taken from every program, so Ctrl+1 no longer
+reaches a browser, say; 清除 leaves the capture without a key, and that stays so. When the person gave that combination
+to another action of the plug-in, theirs counts: the capture has no key, the page and a notice say so, and it is back as
+soon as the combination is free. An imported backup is read by the same rule. The choice in Windows
+is followed while FinalTools runs, by the shell's notice of a changed association (`snip.rs`); it is also read again at the
+page and at a capture. A question Windows does not answer leaves the last answer in place.
 
 ## 7. The glass
 
@@ -86,8 +104,8 @@ The questions before a loss and the system's colour dialog are still Win32 windo
 | Border, handles, the labels for size and hints | `ft-screenshot`, `overlay/frame.rs` |
 | Mouse, wheel and keys on the bar and the layers | `ft-screenshot`, `overlay/interaction.rs` |
 
-The preferences that go between the host and the helper gained a strength for redactions, so the protocol's version is
-11 (`ft-shot-core`, `wire.rs`). Host and helper of different versions do not work together. No dependency was added.
+The preferences that go between the host and the helper gained a strength for redactions, and the host can ask for the
+pins' window, so the protocol's version is 12 (`ft-shot-core`, `wire.rs`). Host and helper of different versions do not work together. No dependency was added.
 
 ## 9. Looking at it
 

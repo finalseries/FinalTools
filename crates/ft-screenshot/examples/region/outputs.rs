@@ -103,7 +103,7 @@ fn draw(h: HWND, width: i32) {
 
 /// Copy, save, pin and cancel, by their place in the main row.
 fn button(h: HWND, which: usize) {
-    let index = [0, 15, 14, 16][which];
+    let index = [0, 14, 13, 15][which];
     let [left, top, right, bottom] =
         std::array::from_fn(|i| send(h, WM_APP + 40, 23 + i, index) as i32);
     assert!(right > left && bottom > top);
@@ -186,19 +186,19 @@ fn pins(host: &mut Host, pattern: &Fixture) {
 }
 
 // Logical pixels from the left edge of the toolbar to the middle of a button.
-const PIN: i32 = 689;
-const SAVE: i32 = 727;
-const CANCEL: i32 = 778;
+const PIN: i32 = 651;
+const SAVE: i32 = 689;
+const CANCEL: i32 = 740;
 /// Only after a failed save, when the bar is wider.
-const SAVE_AS: i32 = 765;
+const SAVE_AS: i32 = 727;
 
-/// Where a button of the main row is below a selection that ends here, on a
+/// Where a button of the main row is below a selection with these edges, on a
 /// screen that is wide enough. A release helper does not answer questions.
-fn below(h: HWND, right: i32, bottom: i32, offset: i32) -> (i32, i32) {
+fn below(h: HWND, [left, right, bottom]: [i32; 3], offset: i32) -> (i32, i32) {
     let dpi = unsafe { GetDpiForWindow(h) } as i32;
     let px = |n: i32| (n * dpi + 48) / 96;
     (
-        (right - px(805)).max(0) + px(offset),
+        (left.midpoint(right) - px(818) / 2).max(0) + px(offset),
         bottom + px(8) + px(26),
     )
 }
@@ -207,7 +207,7 @@ fn below(h: HWND, right: i32, bottom: i32, offset: i32) -> (i32, i32) {
 fn release_checks(host: &mut Host) {
     let h = capture(host, Selection::Toolbar, false);
     draw(h, 400);
-    let (x, y) = below(h, 500, 150, CANCEL);
+    let (x, y) = below(h, [100, 500, 150], CANCEL);
     check_owner(h, host.child.id());
     mouse(h, WM_LBUTTONDOWN, x, y);
     mouse(h, WM_LBUTTONUP, x, y);

@@ -7,6 +7,8 @@ pub enum Command {
     ResetZoom,
     ToggleTopmost,
     Close,
+    /// Opens the window that lists every pin.
+    Manage,
     Extension(u32),
 }
 
@@ -73,6 +75,7 @@ pub fn menu_items(topmost: bool, options: MenuOptions<'_>) -> Vec<MenuItem> {
         item(Command::ResetZoom, "恢复 100% (Ctrl+0)"),
         item(Command::ToggleTopmost, "保持在最上层"),
         MenuItem::Separator,
+        item(Command::Manage, "管理贴图…"),
         item(Command::Close, "关闭 (Esc)"),
     ]);
     menu

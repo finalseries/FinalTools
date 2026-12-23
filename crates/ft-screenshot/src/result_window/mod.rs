@@ -1,8 +1,9 @@
-//! Windows with recognised text (SC-REQ-810–824). The text stays in this
-//! process, in the window and its document, and goes when the window closes.
+//! Windows with recognised text (SC-REQ-810–824), beside the picture it was
+//! read from. Both stay in this process and go when the window closes.
 mod confirm;
 mod copy;
 mod focus;
+mod picture;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -10,6 +11,7 @@ mod window;
 pub use copy::{adapter, Commit};
 pub use window::message_font;
 
+use ft_screenshot::pin::PinImage;
 use ft_shot_core::{notice::Notice, region::Point, wire::State};
 use std::sync::Mutex;
 use window::ResultWindow;
@@ -24,6 +26,13 @@ impl Class {
     const fn new() -> Self {
         Self(Mutex::new(false))
     }
+    /// Also tells a second click from two single ones. The class is shared, so
+    /// once would be enough.
+    // https://learn.microsoft.com/en-us/windows/win32/winmsg/window-class-styles
+    fn double_clicks(h: HWND) {
+        unsafe { SetClassLongPtrW(h, GCL_STYLE, CS_DBLCLKS.0 as isize) };
+    }
+
     fn register(&self, name: PCWSTR, proc: WNDPROC) -> Result<(), Notice> {
         let mut registered = self.0.lock().map_err(|_| Notice::OutOfMemory)?;
         if !*registered {
@@ -69,11 +78,11 @@ impl Results {
     }
 
     /// Nothing is visible if this fails.
-    pub fn open(&mut self, text: Vec<u16>, origin: &Origin) -> Result<(), Notice> {
+    pub fn open(&mut self, text: Vec<u16>, image: PinImage, origin: &Origin) -> Result<(), Notice> {
         self.windows
             .try_reserve(1)
             .map_err(|_| Notice::OutOfMemory)?;
-        let window = ResultWindow::new(text, origin)?;
+        let window = ResultWindow::new(text, image, origin)?;
         // Unit tests must not get in anyone's way. The walks cover this.
         if !cfg!(test) {
             window.show(origin.from);

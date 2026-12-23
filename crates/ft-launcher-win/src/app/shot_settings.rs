@@ -9,11 +9,16 @@ use ft_common::summon::Hotkey;
 use ft_prefs_core::{
     backup::{Backup, ImportError, Item, Why},
     keyname::{self, OemNames},
-    table::{Edited, SaveRefused, Slot, Status},
+    table::{Edited, HotkeyTable, Registrar, SaveRefused, Slot, Status},
 };
 use ft_shot_core::settings::{Context, Document, Error, Settings};
+use crate::{
+    snip::{self, Standing},
+    util::log,
+};
 use std::{io, path::Path};
 
+const OFF: &str = "FinalTools 的截图插件已停用。在设置的插件页启用后即可截图。";
 const UNREADABLE: &str = "无法读取 screenshot.json，已使用默认值。请修复文件后再修改设置。";
 
 fn pictures() -> Option<String> {
@@ -67,6 +72,75 @@ fn parse(text: &str) -> Option<Hotkey> {
     ft_prefs_core::hotkey::form(hk).ok().map(|_| hk)
 }
 
+/// The capture's combination while the person has set none, by whether FinalTools is the system's screenshot program
+/// (the owner's rule). A test build takes no real combination of the person's.
+fn default_capture(chosen: bool) -> Option<Hotkey> {
+    if cfg!(feature = "desktop-tests") {
+        return None;
+    }
+    let hk = |ctrl, alt, shift, key: u8| Hotkey { ctrl, alt, shift, win: false, virtual_key: u16::from(key) };
+    Some(if chosen { hk(false, true, true, b'S') } else { hk(true, false, false, b'1') })
+}
+
+/// What the file holds for a capture key the person cleared: null and no field both stand for the default.
+const CLEARED: &str = "";
+
+/// The combination of each action as it is to be registered.
+struct Keys {
+    hotkeys: [Option<Hotkey>; 6],
+    /// The capture's own combination while the person gave it to another action, and which: theirs counts, and the
+    /// capture has none until one of the two changes.
+    suspended: Option<(Hotkey, usize)>,
+}
+
+impl Keys {
+    fn of(s: &Settings, chosen: bool) -> Keys {
+        let mut hotkeys = stored(s);
+        let own = default_capture(chosen).filter(|_| s.capture_key.is_none());
+        let suspended = own.and_then(|own| hotkeys.iter().position(|hk| *hk == Some(own)).map(|i| (own, i)));
+        if suspended.is_none() {
+            hotkeys[0] = hotkeys[0].or(own);
+        }
+        Keys { hotkeys, suspended }
+    }
+
+    fn suspended_text(&self) -> Option<String> {
+        self.suspended.map(|(hk, i)| centre::screenshot::suspended(&crate::hotkeys::text(hk), i as u8))
+    }
+}
+
+/// Action `i`'s combination from `before` to `after`. The capture lets go of its own first when this edit gives it to
+/// `i`, and has it back when the edit fails. The second value: it could not be had back as it was.
+fn edit_key(
+    table: &mut HotkeyTable,
+    (before, after): (&Keys, &Keys),
+    i: usize,
+    reg: &mut impl Registrar,
+    save: impl FnOnce() -> Result<(), SaveRefused>,
+) -> (Edited, bool) {
+    let gives = i != 0 && before.suspended.is_none() && after.suspended.is_some();
+    if gives {
+        table.edit_plugin(0, None, reg, || Ok(()));
+    }
+    let result = table.edit_plugin(i as u8, after.hotkeys[i], reg, save);
+    let lost = gives && !matches!(result, Edited::Done) && !matches!(table.edit_plugin(0, before.hotkeys[0], reg, || Ok(())), Edited::Done);
+    (result, lost)
+}
+
+fn stored(s: &Settings) -> [Option<Hotkey>; 6] {
+    let mut i = 0..;
+    keys(s).map(|key| i.next().and_then(|i| stored_key(i, key).ok()).flatten())
+}
+
+/// A stored key of action `i`: none (not set, or the capture's cleared), a combination, or an error for anything else.
+fn stored_key(i: usize, key: Option<&str>) -> Result<Option<Hotkey>, ()> {
+    match key {
+        None => Ok(None),
+        Some(CLEARED) if i == 0 => Ok(None),
+        Some(s) => parse(s).map(Some).ok_or(()),
+    }
+}
+
 fn keys(s: &Settings) -> [Option<&str>; 6] {
     [
         s.capture_key.as_deref(),
@@ -94,6 +168,8 @@ pub(super) struct FileSettings {
     pictures: String,
     pub(super) values: Settings,
     enabled: bool,
+    /// FinalTools as the system's screenshot program, as last read.
+    standing: Standing,
     notice: Option<String>,
     /// Removed languages the user already heard about in this session.
     told: std::collections::HashSet<String>,
@@ -101,7 +177,8 @@ pub(super) struct FileSettings {
 
 impl FileSettings {
     pub(super) fn load(dir: &Path) -> Self {
-        Self::from_file(read(dir), pictures().unwrap_or_default())
+        let standing = snip::standing(dir, Standing::default());
+        Self { standing, ..Self::from_file(read(dir), pictures().unwrap_or_default()) }
     }
 
     fn from_file(source: io::Result<Option<String>>, pictures: String) -> Self {
@@ -111,7 +188,7 @@ impl FileSettings {
             Some(doc) => {
                 let (mut values, mut invalid) = doc.effective(&ctx);
                 for (i, (key, _)) in ACTIONS.iter().enumerate() {
-                    if keys(&values)[i].is_some_and(|s| parse(s).is_none()) {
+                    if stored_key(i, keys(&values)[i]).is_err() {
                         invalid.push(*key);
                         set_key(&mut values, i as u8, None);
                     }
@@ -129,6 +206,7 @@ impl FileSettings {
             pictures,
             values,
             enabled: super::shot::launcher::status().actions_and_hotkeys(),
+            standing: Standing::default(),
             notice,
             told: Default::default(),
         }
@@ -141,6 +219,7 @@ impl FileSettings {
     }
 }
 
+/// Only the keys the file names have to be free: the capture's own gives way to them ([`Keys::suspended`]).
 pub(super) fn validate_import(b: &Backup, text: &str) -> Result<Settings, ImportError> {
     let invalid = |name: &str, why| ImportError::Invalid {
         item: Item::Member(name.into()),
@@ -152,9 +231,8 @@ pub(super) fn validate_import(b: &Backup, text: &str) -> Result<Settings, Import
     })?;
     let mut taken = vec![b.launcher.hotkey, b.clipboard.hotkey];
     taken.extend(b.prefs.command_hotkeys.iter().map(|c| c.hotkey));
-    for ((key, _), value) in ACTIONS.iter().zip(keys(&next)) {
-        if let Some(name) = value {
-            let hk = parse(name).ok_or_else(|| invalid(key.label(), Why::Malformed))?;
+    for (i, ((key, _), stored)) in ACTIONS.iter().zip(keys(&next)).enumerate() {
+        if let Some(hk) = stored_key(i, stored).map_err(|()| invalid(key.label(), Why::Malformed))? {
             if taken.contains(&hk) {
                 return Err(invalid(key.label(), Why::Duplicate));
             }
@@ -180,11 +258,22 @@ pub(super) fn install() {
         super::shot::update_language(&a.screenshot.values);
     });
     centre::screenshot::install(current, apply);
+    centre::screenshot::install_default(follow_system, choose_default);
     centre::screenshot::install_languages(ask_languages);
     register();
+    ASSOCIATIONS.with(|w| w.replace(snip::Watch::start(handles().hwnd)));
     if let Some(text) = with(|a| a.screenshot.notice.take()).flatten() {
         place_notice(&text);
     }
+}
+
+/// Before the window goes.
+pub(super) fn stop() {
+    ASSOCIATIONS.with(|w| w.take());
+}
+
+thread_local! {
+    static ASSOCIATIONS: std::cell::RefCell<Option<snip::Watch>> = const { std::cell::RefCell::new(None) };
 }
 
 fn ask_languages() -> Languages {
@@ -213,6 +302,40 @@ fn first_time(told: &mut std::collections::HashSet<String>, language: Option<&st
     language.is_some_and(|tag| told.insert(tag.to_ascii_lowercase()))
 }
 
+/// Whether FinalTools is the system's screenshot program, read again: as an association changes, as the page is entered
+/// or active again and as the system starts a capture. A capture key the person has not set follows it.
+pub(super) fn follow_system() {
+    let changed = with(|a| {
+        let now = snip::standing(a.store.dir(), a.screenshot.standing);
+        let before = std::mem::replace(&mut a.screenshot.standing, now);
+        (before != now).then_some(before.chosen != now.chosen && a.screenshot.values.capture_key.is_none())
+    })
+    .flatten();
+    if let Some(key_moves) = changed {
+        log(&format!("screenshot: the system's screenshot program: {:?}", with(|a| a.screenshot.standing)));
+        if key_moves {
+            register();
+        } else {
+            centre::screenshot::standing_changed();
+        }
+    }
+}
+
+/// The Settings page where the person chooses.
+fn choose_default() -> bool {
+    snip::open_settings(with(|a| a.screenshot.standing.registered).unwrap_or(false))
+}
+
+/// The system started a capture through FinalTools.
+pub(super) fn asked_by_system() {
+    follow_system();
+    if with(|a| a.screenshot.enabled) == Some(true) {
+        press(0);
+    } else {
+        place_notice(OFF);
+    }
+}
+
 pub(super) fn enabled(on: bool) {
     if with(|a| std::mem::replace(&mut a.screenshot.enabled, on)) != Some(on) {
         register();
@@ -222,13 +345,18 @@ pub(super) fn enabled(on: bool) {
 pub(super) fn register() {
     super::cmd_hotkeys_publish();
     let Some((errors, failed)) = with(|a| {
-        let saved = keys(&a.screenshot.values)
+        let keys = Keys::of(&a.screenshot.values, a.screenshot.standing.chosen);
+        let saved = keys
+            .hotkeys
             .into_iter()
             .enumerate()
             .filter(|_| a.screenshot.enabled)
-            .filter_map(|(i, name)| Some((i as u8, parse(name?)?)));
+            .filter_map(|(i, hk)| Some((i as u8, hk?)));
         a.table.load_plugins(saved, &mut crate::hotkeys::System { hwnd: handles().hwnd });
         let mut errors = Vec::new();
+        if a.screenshot.enabled {
+            errors.extend(keys.suspended_text().map(|t| format!("{}：{t}", ACTIONS[0].0.label())));
+        }
         for (i, (key, _)) in ACTIONS.iter().enumerate() {
             let slot = Slot::Plugin(i as u8);
             if a.table.has(slot) {
@@ -255,19 +383,26 @@ pub(super) fn register() {
 }
 
 fn current() -> Option<View> {
-    with(|a| View {
-        enabled: a.screenshot.enabled,
-        values: a.screenshot.values.clone(),
-        names: keys(&a.screenshot.values).map(|s| s.and_then(parse).map(crate::hotkeys::text).unwrap_or_default()),
-        rows: std::array::from_fn(|i| {
-            let slot = Slot::Plugin(i as u8);
-            a.table.has(slot).then(|| a.table.row(slot))
-        }),
+    with(|a| {
+        let keys = Keys::of(&a.screenshot.values, a.screenshot.standing.chosen);
+        View {
+            enabled: a.screenshot.enabled,
+            values: a.screenshot.values.clone(),
+            names: keys.hotkeys.map(|hk| hk.map(crate::hotkeys::text).unwrap_or_default()),
+            standing: a.screenshot.standing,
+            suspended: keys.suspended_text(),
+            rows: std::array::from_fn(|i| {
+                let slot = Slot::Plugin(i as u8);
+                a.table.has(slot).then(|| a.table.row(slot))
+            }),
+        }
     })
 }
 
 fn apply(edit: Edit) -> Result<(), String> {
     super::cmd_hotkeys_publish();
+    // The capture's own combination was taken by another action or given back, or it could not be had back.
+    let mut again = false;
     let result = with(|a| {
         let file = &mut a.screenshot;
         let not_saved = centre::general::text::NOT_SAVED;
@@ -280,6 +415,14 @@ fn apply(edit: Edit) -> Result<(), String> {
         let (key, next) = match edit {
             Edit::Reset(key) => (key, Settings::defaults(&ctx)),
             Edit::Value(key, value) => (key, *value),
+            Edit::Clear(i) => {
+                let mut next = file.values.clone();
+                set_key(&mut next, i, None);
+                if i == 0 {
+                    next.capture_key = Some(CLEARED.into());
+                }
+                (ACTIONS[i as usize].0, next)
+            }
             Edit::Record(i, hk) => {
                 let mut next = file.values.clone();
                 set_key(&mut next, i, Some(hk));
@@ -288,11 +431,15 @@ fn apply(edit: Edit) -> Result<(), String> {
         };
         let text = doc.set(key, &next, &ctx).map_err(|_| not_saved)?;
         let save = || a.store.save_shot(&text).map_err(|_| SaveRefused::Refused);
+        // Only this field changes, in the running snapshot as on disk.
+        let mut after = file.values.clone();
+        after.copy_from(key, &next);
+        let chosen = file.standing.chosen;
+        let (was, keys) = (Keys::of(&file.values, chosen), Keys::of(&after, chosen));
         if let Some(i) = ACTIONS.iter().position(|(k, _)| *k == key) {
-            let hk = keys(&next)[i].and_then(parse);
-            let result = a
-                .table
-                .edit_plugin(i as u8, hk, &mut crate::hotkeys::System { hwnd: handles().hwnd }, save);
+            let hk = keys.hotkeys[i];
+            let (result, lost) = edit_key(&mut a.table, (&was, &keys), i, &mut crate::hotkeys::System { hwnd: handles().hwnd }, save);
+            again = lost;
             super::log_failed(&a.table.take_failed());
             match result {
                 Edited::Done => {}
@@ -302,13 +449,16 @@ fn apply(edit: Edit) -> Result<(), String> {
         } else {
             save().map_err(|_| not_saved)?;
         }
-        // Update only this field in the running snapshot, as on disk.
-        file.values.copy_from(key, &next);
+        file.values = after;
         super::shot::update_save_options(&file.values);
         super::shot::update_language(&file.values);
+        again = was.suspended != keys.suspended;
         Ok(())
     })
     .unwrap_or_else(|| Err(centre::general::text::NOT_SAVED.into()));
+    if again {
+        register();
+    }
     if let Err(reason) = &result {
         place_notice(reason);
     }
@@ -370,7 +520,8 @@ pub(super) fn test_command(id: usize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_shot_core::settings::{Format, Key};
+    use ft_shot_core::settings::Key;
+    use ft_shot_core::settings::Format;
 
     #[test]
     fn one_invalid_value_does_not_rewrite_or_hide_the_other_settings() {
@@ -414,6 +565,13 @@ mod tests {
         );
         assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", "")).is_err());
         assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0")).is_err());
+        // The capture's own combination is not a value of the file: it gives way, and the file is taken.
+        values.capture_key = None;
+        for key in ["Ctrl+1", "Alt+Shift+S"] {
+            values.ocr_key = Some(key.into());
+            assert_eq!(validate_import(&b, &values.backup().unwrap()).unwrap(), values);
+        }
+        values.capture_key = Some("Ctrl+Alt+Shift+F9".into());
         values.ocr_key.clone_from(&values.capture_key);
         assert!(validate_import(&b, &values.backup().unwrap()).is_err());
         values.ocr_key = Some(keyname::text(b.launcher.hotkey, &OemNames::NONE));
@@ -435,6 +593,85 @@ mod tests {
             }
         }
     }
+
+    /// Not set, cleared and set are three things: only the first follows the system's choice, and clearing lasts.
+    #[test]
+    fn a_capture_key_not_set_follows_the_system_and_a_cleared_one_does_not() {
+        let file = |data: &str| FileSettings::from_file(Ok(Some(format!(r#"{{"v":1,"data":{data}}}"#))), r"C:\Pictures".into());
+        let name = |f: &FileSettings, chosen| Keys::of(&f.values, chosen).hotkeys[0].map(|hk| keyname::text(hk, &OemNames::NONE));
+        let unset = if cfg!(feature = "desktop-tests") { [None, None] } else { [Some("Ctrl+1".to_string()), Some("Alt+Shift+S".to_string())] };
+        for data in ["{}", r#"{"capture_key":null}"#] {
+            let f = file(data);
+            assert_eq!([name(&f, false), name(&f, true)], unset, "{data}");
+        }
+        let cleared = file(r#"{"capture_key":""}"#);
+        assert!(cleared.notice.is_none() && cleared.values.capture_key.as_deref() == Some(CLEARED));
+        assert_eq!([name(&cleared, false), name(&cleared, true)], [None, None]);
+        let set = file(r#"{"capture_key":"Ctrl+Alt+F9"}"#);
+        assert_eq!([name(&set, false), name(&set, true)], [Some("Ctrl+Alt+F9".to_string()), Some("Ctrl+Alt+F9".to_string())]);
+        // No other key has a default or that way to say none.
+        assert!(file(r#"{"ocr_key":""}"#).notice.is_some());
+        assert!(Keys::of(&file("{}").values, true).hotkeys[1..].iter().all(Option::is_none));
+    }
+
+    /// The person's own key counts; the capture's own is back as soon as it is free again.
+    #[cfg(not(feature = "desktop-tests"))]
+    #[test]
+    fn the_captures_own_key_gives_way_to_one_the_person_set() {
+        let file = |data: &str| FileSettings::from_file(Ok(Some(format!(r#"{{"v":1,"data":{data}}}"#))), r"C:\Pictures".into()).values;
+        let ctrl_1 = parse("Ctrl+1");
+        let ocr = file(r#"{"ocr_key":"Ctrl+1"}"#);
+        assert_eq!(Keys::of(&ocr, false).hotkeys, [None, ctrl_1, None, None, None, None]);
+        assert_eq!(Keys::of(&ocr, false).suspended, ctrl_1.map(|hk| (hk, 1)));
+        assert!(Keys::of(&ocr, false).suspended_text().unwrap().contains(Key::OcrKey.label()));
+        assert_eq!(Keys::of(&ocr, true).hotkeys[..2], [parse("Alt+Shift+S"), ctrl_1]);
+        assert_eq!(Keys::of(&ocr, true).suspended, None);
+        // A key of the capture's that the person set or cleared is not its own one.
+        for data in [r#"{"capture_key":"","ocr_key":"Ctrl+1"}"#, r#"{"capture_key":"Ctrl+Alt+F9","ocr_key":"Ctrl+1"}"#] {
+            assert_eq!(Keys::of(&file(data), false).suspended, None);
+        }
+    }
+
+    /// Recording for another action the combination the capture holds as its own: the action gets it. When that fails
+    /// the capture has it as before.
+    #[cfg(not(feature = "desktop-tests"))]
+    #[test]
+    fn an_action_is_given_the_captures_own_key_while_the_capture_holds_it() {
+        use ft_prefs_core::table::{HotkeyId, RegisterError};
+        #[derive(Default)]
+        struct Fake(Vec<(u16, Hotkey)>);
+        impl Registrar for Fake {
+            fn register(&mut self, id: HotkeyId, hk: Hotkey) -> Result<(), RegisterError> {
+                if self.0.iter().any(|(_, other)| *other == hk) {
+                    return Err(RegisterError { code: 1409 });
+                }
+                self.0.push((id.get() as u16, hk));
+                Ok(())
+            }
+            fn unregister(&mut self, id: HotkeyId) -> Result<(), RegisterError> {
+                self.0.retain(|(other, _)| i32::from(*other) != i32::from(id.get() as u16));
+                Ok(())
+            }
+        }
+        for (chosen, own) in [(false, "Ctrl+1"), (true, "Alt+Shift+S")] {
+            let own = parse(own).unwrap();
+            let before = Settings::defaults(&context(""));
+            let mut after = before.clone();
+            set_key(&mut after, 1, Some(own));
+            let keys = (&Keys::of(&before, chosen), &Keys::of(&after, chosen));
+            let mut reg = Fake::default();
+            let mut table = HotkeyTable::start(parse("Ctrl+Alt+F9").unwrap(), parse("Ctrl+Alt+F11").unwrap(), &mut reg);
+            table.load_plugins([(0, own)], &mut reg);
+            assert!(table.row(Slot::Plugin(0)).holds(own));
+            let (result, lost) = edit_key(&mut table, keys, 1, &mut reg, || Err(SaveRefused::Refused));
+            assert!(matches!(result, Edited::Refused(_)) && !lost);
+            assert!(table.row(Slot::Plugin(0)).holds(own) && !table.has(Slot::Plugin(1)));
+            let (result, lost) = edit_key(&mut table, keys, 1, &mut reg, || Ok(()));
+            assert!(matches!(result, Edited::Done) && !lost);
+            assert!(table.row(Slot::Plugin(1)).holds(own) && !table.has(Slot::Plugin(0)));
+        }
+    }
+
     #[test]
     fn a_removed_language_is_reported_once_per_session() {
         let mut told = Default::default();

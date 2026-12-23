@@ -22,6 +22,11 @@ use windows::Win32::{
     },
 };
 
+/// Larger than the pane, so that there is something to move.
+fn image() -> PinImage {
+    PinImage::from_vec(1200, 900, [30, 60, 90, 255].repeat(1200 * 900)).unwrap()
+}
+
 fn native() -> MutexGuard<'static, ()> {
     NATIVE_TEST.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -69,7 +74,7 @@ impl Desk {
             from: HWND::default(),
             back: HWND::default(),
         };
-        let window = ResultWindow::new(text.encode_utf16().collect(), &origin).unwrap();
+        let window = ResultWindow::new(text.encode_utf16().collect(), image(), &origin).unwrap();
         self.results.windows.push(window);
     }
 
@@ -538,7 +543,7 @@ fn an_input_method_keeps_its_keys_while_composing() {
 #[test]
 fn tab_moves_between_text_and_button() {
     let _guard = native();
-    let desk = Desk::new("AB");
+    let mut desk = Desk::new("AB");
     let (edit, button) = (desk.edit(), desk.button());
     let focus = || unsafe { GetFocus() };
     unsafe { SetFocus(Some(desk.frame(0))) }.unwrap();
@@ -549,6 +554,72 @@ fn tab_moves_between_text_and_button() {
     key(button, VK_TAB, &[VK_SHIFT]);
     assert_eq!(focus(), edit);
     assert!(text(edit) == "AB");
+    // The picture is the third stop.
+    let pane = desk.child(0, windows::core::w!("FinalTools.Screenshot.OcrPicture"));
+    key(button, VK_TAB, &[]);
+    assert_eq!(focus(), pane);
+    key(pane, VK_TAB, &[]);
+    assert_eq!(focus(), edit);
+    key(edit, VK_TAB, &[VK_SHIFT]);
+    assert_eq!(focus(), pane);
+    key(pane, VK_ESCAPE, &[]);
+    desk.poll();
+    assert_eq!(desk.dirty(), (0, 0));
+}
+
+#[test]
+fn the_picture_is_beside_the_text_and_both_sides_can_be_changed() {
+    let _guard = native();
+    let desk = Desk::new("AB");
+    let (frame, edit) = (desk.frame(0), desk.edit());
+    let pane = desk.child(0, windows::core::w!("FinalTools.Screenshot.OcrPicture"));
+    let rect = |h| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r) }.unwrap();
+        r
+    };
+    let width = |h| rect(h).right - rect(h).left;
+    assert!(rect(pane).right < rect(edit).left && width(pane) > 0);
+    // Two halves, as far as each side has what it needs at least.
+    let px = |n: i32| {
+        (n * unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(frame) } as i32 + 48) / 96
+    };
+    let mut area = RECT::default();
+    unsafe { GetClientRect(frame, &mut area) }.unwrap();
+    let most = (area.right - px(7) - px(180)).max(0);
+    let least = px(264).min(most);
+    assert_eq!(rect(edit).left - rect(pane).right, px(7));
+    assert!((width(pane) - (area.right / 2).clamp(least, most)).abs() <= 1);
+
+    // The line between them follows the pointer, but not to the very edge.
+    let at = |x: i32| (20 << 16 | x) as isize;
+    let was = width(pane);
+    send(frame, WM_LBUTTONDOWN, 1, at(was + 2));
+    send(frame, WM_MOUSEMOVE, 1, at(was + 62));
+    assert_eq!(width(pane), (was + 60).min(most));
+    send(frame, WM_MOUSEMOVE, 1, at(0));
+    assert_eq!(width(pane), least);
+    send(frame, WM_LBUTTONUP, 0, at(0));
+    send(frame, WM_MOUSEMOVE, 0, at(was + 60));
+    assert_eq!(width(pane), least);
+
+    let view = || desk.results.windows[0].view();
+    let whole = view();
+    key(pane, VK_ADD, &[]);
+    assert!(view().percent() > whole.percent());
+    key(pane, VK_1, &[]);
+    assert_eq!(view().percent(), 100);
+    // Larger than the pane by enough on both sides, whatever the screen.
+    while view().content().width() < width(pane) + 160 {
+        key(pane, VK_ADD, &[]);
+    }
+    let left = view().content().left;
+    send(pane, WM_LBUTTONDOWN, 1, 50 << 16 | 50);
+    send(pane, WM_MOUSEMOVE, 1, 50 << 16 | 90);
+    send(pane, WM_LBUTTONUP, 0, 50 << 16 | 90);
+    assert_eq!(view().content().left, left + 40);
+    key(pane, VK_0, &[]);
+    assert_eq!(view(), whole);
 }
 
 #[test]
@@ -697,7 +768,7 @@ fn placement_is_centred_and_never_larger_than_the_work_area() {
         right: 0,
         bottom: 1080,
     };
-    for (dpi, width, height) in [(96, 560, 400), (144, 840, 600), (192, 1120, 800)] {
+    for (dpi, width, height) in [(96, 960, 560), (144, 1440, 840), (192, 1920, 1040)] {
         let r = place(work, dpi);
         assert_eq!((r.width(), r.height()), (width, height));
         assert_eq!((r.left - work.left, r.top - work.top), {

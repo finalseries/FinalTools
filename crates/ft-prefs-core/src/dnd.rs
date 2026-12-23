@@ -434,6 +434,11 @@ impl Guard {
             Ok(s) => s,
             Err(d) => return (Press::Table(d), false),
         };
+        self.check(quiet, rule, slot, p)
+    }
+
+    /// The second half of [`Guard::press`], for a press of `slot` that came without WM_HOTKEY (抢回呼出快捷键).
+    pub fn check(&mut self, quiet: &Quiet<'_>, rule: Rule, slot: Slot, p: &mut impl Platform) -> (Press, bool) {
         if !quiet.watching() {
             return (Press::Deliver(slot), false);
         }

@@ -4,7 +4,8 @@ use super::{blend, cover, Canvas, Rect, Rgb};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Camera,
-    Pointer,
+    /// Four arrow heads on a cross: take hold and move.
+    Move,
     Rectangle,
     Ellipse,
     Arrow,
@@ -49,16 +50,14 @@ fn parts(icon: Icon) -> &'static [Part] {
             Path(&[(8., 6.5), (9.4, 4.2), (14.6, 4.2), (16., 6.5)]),
             Arc(12., 13., 3.4, 0., 1.),
         ],
-        Icon::Pointer => &[Path(&[
-            (6., 3.8),
-            (6., 18.2),
-            (9.9, 14.8),
-            (12.6, 20.4),
-            (15., 19.3),
-            (12.4, 13.8),
-            (17.6, 13.4),
-            (6., 3.8),
-        ])],
+        Icon::Move => &[
+            Path(&[(12., 2.8), (12., 21.2)]),
+            Path(&[(2.8, 12.), (21.2, 12.)]),
+            Path(&[(9., 5.8), (12., 2.8), (15., 5.8)]),
+            Path(&[(9., 18.2), (12., 21.2), (15., 18.2)]),
+            Path(&[(5.8, 9.), (2.8, 12.), (5.8, 15.)]),
+            Path(&[(18.2, 9.), (21.2, 12.), (18.2, 15.)]),
+        ],
         Icon::Rectangle => &[Frame(3.5, 5.5, 17., 13., 1.8)],
         Icon::Ellipse => &[Arc(12., 12., 8.4, 0., 1.)],
         Icon::Arrow => &[

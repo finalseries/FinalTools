@@ -195,6 +195,20 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// A picture of premultiplied BGRA pixels in rows of this width.
+    pub fn picture(&mut self, x: i32, y: i32, width: usize, bgra: &[u8], alpha: f32) {
+        for (i, over) in bgra.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (x + (i % width) as i32, y + (i / width) as i32);
+            if (0..self.width as i32).contains(&x) && (0..self.height as i32).contains(&y) {
+                let pixel = &mut self.pixels[y as usize * self.width + x as usize];
+                let left = 1. - alpha * f32::from(over[3]) / 255.;
+                for (under, &over) in pixel.iter_mut().zip(over).take(3) {
+                    *under = (f32::from(*under) * left + f32::from(over) * alpha + 0.5) as u8;
+                }
+            }
+        }
+    }
+
     /// A pane of glass over what has been painted so far.
     pub fn pane(&mut self, r: Rect, radius: f32, scale: f32) {
         // What the rim bends in lies outside of the pane.

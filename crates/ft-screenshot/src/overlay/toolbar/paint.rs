@@ -83,7 +83,7 @@ impl Brush<'_> {
 
 fn icon_of(button: Button) -> Option<Icon> {
     Some(match button {
-        Button::Pointer => Icon::Pointer,
+        Button::Pointer => Icon::Move,
         Button::Tool(tool) => match tool {
             Tool::Rect => Icon::Rectangle,
             Tool::Ellipse => Icon::Ellipse,

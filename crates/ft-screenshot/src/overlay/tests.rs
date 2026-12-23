@@ -209,6 +209,37 @@ fn toolbar_follows_physical_edges_and_separates_the_label() {
     }
 }
 
+/// In the middle of the selection, below it or, where there is no room, in it.
+#[test]
+fn toolbar_starts_in_the_middle_of_the_selection() {
+    for dpi in [96, 144] {
+        let px = |n| frame::px(dpi, n);
+        let mut m = monitor(0, 0, dpi);
+        (m.rect.right, m.rect.bottom) = (px(1900), px(1000));
+        let layout = Layout::new(vec![m]).unwrap();
+        let small = DesktopRect {
+            left: px(700),
+            top: px(200),
+            right: px(1400),
+            bottom: px(700),
+        };
+        for selection in [m.rect, small] {
+            let bar = bar_for(&layout, selection, false).rect;
+            let middle = |r: DesktopRect| r.left.midpoint(r.right);
+            assert!((middle(bar) - middle(selection)).abs() <= 1);
+            let inside = selection == m.rect;
+            assert_eq!(bar.intersection(selection).is_some(), inside);
+        }
+        // Not past the edge of the screen for one in a corner.
+        let corner = DesktopRect {
+            left: 0,
+            right: px(200),
+            ..small
+        };
+        assert_eq!(bar_for(&layout, corner, false).rect.left, 0);
+    }
+}
+
 #[cfg(feature = "shot-test-actions")]
 #[test]
 fn result_validation_checks_alpha_and_global_coordinates() {
@@ -240,8 +271,8 @@ fn result_validation_checks_alpha_and_global_coordinates() {
 
 use ft_shot_core::annotate::{Color, Mark, Tool};
 
-/// From the largest button on the left to the bin on the right, with the
-/// adjustments of the tool in a row of their own.
+/// From the largest button on the left to the hand on the picture on the
+/// right, with the adjustments of the tool in a row of their own.
 #[test]
 fn rows_share_hit_targets_and_stay_on_screen_at_each_dpi() {
     for dpi in [96, 144, 192] {
@@ -252,10 +283,9 @@ fn rows_share_hit_targets_and_stay_on_screen_at_each_dpi() {
         for recovery in [false, true] {
             let mut main = vec![
                 Button::Output(Selection::Copy),
-                Button::Pointer,
+                Button::Tool(Tool::Arrow),
                 Button::Tool(Tool::Rect),
                 Button::Tool(Tool::Ellipse),
-                Button::Tool(Tool::Arrow),
                 Button::Tool(Tool::Line),
                 Button::Tool(Tool::Freehand),
                 Button::Tool(Tool::Text),
@@ -271,7 +301,7 @@ fn rows_share_hit_targets_and_stay_on_screen_at_each_dpi() {
             if recovery {
                 main.push(Button::SaveAs);
             }
-            main.push(Button::Cancel);
+            main.extend([Button::Cancel, Button::Pointer]);
             let layer = [Button::LayerUp, Button::LayerDown, Button::LayerDelete];
             let mut palette = vec![Button::Shade, Button::Hue];
             palette.extend(Color::PALETTE.map(Button::Swatch));
@@ -443,7 +473,7 @@ fn full_screen_grip_frees_the_covered_canvas_and_stays_on_screen() {
     let bar = o.toolbar.get().unwrap();
     assert!(bar.rect.right <= screen.right && bar.rect.bottom < screen.bottom - 20);
     let covered = Point {
-        x: 560,
+        x: 580,
         y: bar.rect.bottom - 5,
     };
     assert!(o.button(covered).is_some());

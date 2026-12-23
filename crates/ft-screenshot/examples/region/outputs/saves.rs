@@ -58,7 +58,7 @@ fn start(
 }
 
 fn click(h: HWND, offset: i32) {
-    let (x, y) = below(h, 500, 250, offset);
+    let (x, y) = below(h, [300, 500, 250], offset);
     mouse(h, WM_LBUTTONDOWN, x, y);
     mouse(h, WM_LBUTTONUP, x, y);
 }

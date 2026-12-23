@@ -3,8 +3,8 @@
 //! hotkey with the input window hidden (`command_hotkeys`), 04's K-412 and K-416 over programs the test starts
 //! itself (`quiet`), a hand edit of `preferences.json` while running (`preferences`), K-427's refused backups
 //! through the test command (`backup`), two checks of the notice capture with no window (`notice`), and the brand
-//! icon (`desktop/brand.rs`). The update (`desktop/update.rs`) is the one exception: it summons the GPUI input window
-//! by its hotkey, types the pinyin of 设置 and presses Enter, then drives the management centre through its test
+//! icon (`desktop/brand.rs`). The update (`desktop/update.rs`) and the settings window grown from the input window are
+//! the exceptions: they summon the GPUI input window by its hotkey, type the pinyin of 设置 and press Enter, then drive the management centre through its test
 //! commands. The tests that typed into, clicked and read the old Win32 input, settings and clipboard history
 //! windows, the small tools and the tray went with those windows: all three are drawn by `ft-ui` now (GPUI), and no
 //! further keyboard-and-mouse automation of the new windows has been built.
@@ -113,6 +113,130 @@ fn s09_a_taken_hotkey_is_reported() {
     unsafe {
         let _ = UnregisterHotKey(None, 0x3F00);
     }
+}
+
+/// 抢回呼出快捷键: another program (this test) holds the summon hotkey and the switch is on. The start says nothing, the
+/// press brings the input window up with the keyboard, and the holder never hears of it.
+#[test]
+fn a_taken_hotkey_is_taken_back_when_the_switch_is_on() {
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
+    let _one = serial();
+    let _desk = Desk::new();
+    // SAFETY: a thread hotkey of this test process, released below.
+    let taken = unsafe { RegisterHotKey(None, 0x3F02, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 0x78) }.is_ok();
+    assert!(taken, "the test could take the hotkey first");
+    // The keys that may stand in for the taken one stay everyone's, before the press and after it. Another program may
+    // have some of them.
+    let free = |vk: &u32| {
+        // SAFETY: a thread hotkey of this test process, given back at once.
+        unsafe { RegisterHotKey(None, 0x3F03, MOD_CONTROL | MOD_ALT | MOD_SHIFT, *vk).is_ok() && UnregisterHotKey(None, 0x3F03).is_ok() }
+    };
+    let relays: Vec<u32> = (0x7C..=0x87).filter(free).collect();
+    assert!(!relays.is_empty(), "a key is free to stand in");
+    let setup = Setup::new("take-back");
+    setup.write_settings();
+    std::fs::write(setup.data.join("preferences.json"), r#"{"v":1,"data":{"take_back_summon":true}}"#).unwrap();
+    let l = setup.start_as_written();
+    front_editor_if_needed();
+    assert!(relays.iter().all(free), "no key is held while nothing is pressed");
+    hotkey();
+    l.wait_shown("the press shows the input window", |s| s.notice.is_none());
+    assert!(relays.iter().all(free), "the key that stood in for the taken one was given back");
+    assert!(wait_until(WAIT, || Some(foreground()) == l.input_window()), "the input window has the foreground: {}", desk_report());
+    let mut msg = MSG::default();
+    // SAFETY: this thread's own queue, and the hotkey taken above.
+    let heard = unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool();
+    unsafe {
+        let _ = UnregisterHotKey(None, 0x3F02);
+    }
+    assert!(!heard, "the program that holds the hotkey did not get the press");
+    l.quit();
+}
+
+/// The settings window is the input window grown larger: its picture has the input window's top edge and middle, with
+/// no title bar over it. Esc leads back: the input window comes up in front as the settings window goes; a close leaves
+/// neither. A size the person gave it is kept for the next time.
+#[test]
+fn the_settings_window_grows_from_the_input_window_and_escape_leads_back() {
+    use ft_launcher_win::windows::Win32::Foundation::{HWND, POINT, RECT};
+    use ft_launcher_win::windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER};
+    fn whole(h: HWND) -> RECT {
+        let mut r = RECT::default();
+        // SAFETY: a plain query of the launcher's window into a local.
+        unsafe { GetWindowRect(h, &mut r) }.expect("the window's rectangle");
+        r
+    }
+    fn picture(h: HWND) -> RECT {
+        let (mut r, mut at) = (RECT::default(), POINT::default());
+        // SAFETY: plain queries of the launcher's window into locals.
+        unsafe {
+            GetClientRect(h, &mut r).expect("the client area");
+            assert!(ClientToScreen(h, &mut at).as_bool());
+        }
+        RECT { left: at.x, top: at.y, right: at.x + r.right, bottom: at.y + r.bottom }
+    }
+    fn work_area(h: HWND) -> RECT {
+        let mut m = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: plain queries about the screen of the launcher's window into a local.
+        assert!(unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m) }.as_bool());
+        m.rcWork
+    }
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("grown");
+    let l = setup.start();
+    let centre = desktop::update::open_page(&l, &setup, "输入窗");
+    let grown = picture(centre);
+    assert_eq!(whole(centre).top, grown.top, "no title bar");
+    // SAFETY: sizing the launcher's own window by a rectangle of this test.
+    unsafe { SetWindowPos(centre, None, 0, 0, 1000, 640, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.expect("sized");
+    let sized = picture(centre);
+    tap(VK_ESCAPE);
+    l.wait_shown("Esc leads back to the input window", |_| true);
+    assert!(wait_until(WAIT, || !is_shown(centre) && Some(foreground()) == l.input_window()), "the input window alone, in front\n{}", desk_report());
+    let from = whole(foreground());
+    assert_eq!(grown.top, from.top, "the input window's top edge: {from:?} {grown:?}");
+    assert!((grown.left + grown.right - from.left - from.right).abs() <= 2, "about its middle: {from:?} {grown:?}");
+    // Larger, unless the input window has the whole screen already (WIN-06).
+    let work = work_area(foreground());
+    let (wide, all) = (grown.right - grown.left, work.right - work.left);
+    assert!(wide > from.right - from.left || (from.right - from.left >= all && wide <= all), "wider: {from:?} {grown:?} {work:?}");
+    assert!(grown.bottom > from.bottom || from.bottom >= work.bottom, "taller: {from:?} {grown:?} {work:?}");
+    // Esc empties the box, which still holds what found the page, then puts the input window away: the foreground goes
+    // back to the program that had it before all this, not to the hidden settings window.
+    tap(VK_ESCAPE);
+    l.wait("the box is empty", |s| s.text.is_empty());
+    tap(VK_ESCAPE);
+    assert!(wait_until(WAIT, || !l.shown() && pid_of(foreground()) != l.pid()), "put away\n{}", desk_report());
+    assert_eq!(desktop::update::open_page(&l, &setup, "输入窗"), centre);
+    let again = picture(centre);
+    assert_eq!((again.right - again.left, again.bottom - again.top), (sized.right - sized.left, sized.bottom - sized.top), "the size it was left at");
+    desktop::update::close_settings(&l);
+    assert!(!l.shown(), "a close brings nothing up");
+    l.quit();
+}
+
+/// A start after an update the person asked for brings the input window up; the note is used once. A start for an
+/// `ms-screenclip:` address reaches the running copy.
+#[test]
+fn a_start_shows_the_window_only_after_an_update_that_was_asked_for() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("update-show");
+    setup.write_settings();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let note = setup.data.join("update-show.txt");
+    std::fs::write(&note, format!("{}\t{now}\n", env!("CARGO_PKG_VERSION"))).unwrap();
+    let l = setup.start_as_written();
+    l.wait_shown("the window after the update", |_| true);
+    assert!(!note.exists());
+    let mut second = setup.command();
+    let mut second = ChildGuard::spawn(second.arg("ms-screenclip://capture/image?rectangle"));
+    assert_eq!(second.wait_for(WAIT), Some(0));
+    assert!(wait_until(WAIT, || l.log_text().contains("a start for a screenshot")), "{}", l.log_text());
+    l.quit();
 }
 
 /// PERF-07: the launcher executable carries a manifest asking for the segment heap, which gives freed memory

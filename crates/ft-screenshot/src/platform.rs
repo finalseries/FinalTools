@@ -7,6 +7,7 @@ use std::{
 };
 use windows::Win32::{
     Foundation::HANDLE,
+    Graphics::Gdi::{SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC},
     Storage::FileSystem::{GetFileType, WriteFile, FILE_TYPE_PIPE},
     System::{
         Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
@@ -49,6 +50,41 @@ pub fn now() -> u64 {
         crash();
     }
     ticks / 10_000
+}
+
+/// Copies top-down BGRA rows to the upper left corner of a window.
+// https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setdibitstodevice
+pub fn draw_pixels(dc: HDC, width: i32, height: i32, bgra: &[u8]) {
+    assert_eq!(bgra.len(), width as usize * height as usize * 4);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: the buffer has exactly the pixels that the header describes.
+    unsafe {
+        SetDIBitsToDevice(
+            dc,
+            0,
+            0,
+            width as u32,
+            height as u32,
+            0,
+            0,
+            0,
+            height as u32,
+            bgra.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+    }
 }
 
 pub fn report(message: FromHelper) {

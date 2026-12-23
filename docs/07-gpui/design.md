@@ -28,7 +28,8 @@ clusters). The `gpui_platform` selector and `gpui-component` are not used: they 
 | `input_window` | The input window: the input row with the logo and the attached-content chip, the result rows, the confirm steps |
 | `history_window` | The clipboard history window: the search row with the filter chips, the list, the preview pane, the status line |
 | `listing` | What the lists share: the bar that says where a list is, the wheel's rows, the light under a pointer that was moved |
-| `centre` | The management centre: the rail of functions on the left, the pages under each, the avatar at the bottom that opens 关于. A sortable list (`Item::List` with `sortable`) lets a row be dragged to another place through GPUI's drag and drop: a line between the rows shows the slot, the drop is `Event::Dragged` with the row's new index and the rows as they stood when the drag began, and a press and release without a move stays a selection. The drag goes on record the moment GPUI makes it (in the constructor of the picture that follows the pointer, since GPUI makes the drag in the bubble phase of the move past its threshold, after the capture-phase listeners); the slot is read from the pointer and the list's layout and scroll offset whenever it is drawn or dropped, so a list scrolled under a still pointer moves it; the marker is the text's colour between two hairlines of the page's, in sight on the selected row too. Nothing drops on Esc, on a release outside the list, when the rows change under the drag (the host refreshed the list; the window ends the drag at its next draw and checks again at the drop), when the window goes inactive, when the pointer is seen moving with its button up (a release the window never got), and, from the host's side, on `WM_KILLFOCUS`, `WM_CAPTURECHANGED` and deactivation, each carried out after the message in hand |
+| `bar` | The row at the top of the input window and of the management centre: the logo, the chip, the box |
+| `centre` | The management centre: `bar`'s row with the box searching the settings, the column of pages in groups, the page's settings on cards (`docs/04-preferences`, section 14). A sortable list (`Item::List` with `sortable`) lets a row be dragged to another place through GPUI's drag and drop: a line between the rows shows the slot, the drop is `Event::Dragged` with the row's new index and the rows as they stood when the drag began, and a press and release without a move stays a selection. The drag goes on record the moment GPUI makes it (in the constructor of the picture that follows the pointer, since GPUI makes the drag in the bubble phase of the move past its threshold, after the capture-phase listeners); the slot is read from the pointer and the list's layout and scroll offset whenever it is drawn or dropped, so a list scrolled under a still pointer moves it; the marker is the text's colour between two hairlines of the page's, in sight on the selected row too. Nothing drops on Esc, on a release outside the list, when the rows change under the drag (the host refreshed the list; the window ends the drag at its next draw and checks again at the drop), when the window goes inactive, when the pointer is seen moving with its button up (a release the window never got), and, from the host's side, on `WM_KILLFOCUS`, `WM_CAPTURECHANGED` and deactivation, each carried out after the message in hand |
 | `native` | A window's native handle (`raw-window-handle`), for showing, hiding and moving through Win32 |
 
 A window makes no decision. Each frame it asks its host for a `Scene` (plain items: texts, rows, marks, what is
@@ -44,7 +45,7 @@ arrangement; the later two kept it.
 - **One thread, two loops.** The hidden message window of `ft-launcher-win::app` stays on GPUI's main thread, and
   GPUI's loop dispatches its messages: the hotkeys (`WM_HOTKEY`), the tray, the single-instance hand-over, the
   WinEvent hook for full-screen detection, the indexer's and the threads' mailboxes, the settings watches, the
-  update's timer. No platform thread, no keyboard hook. GPUI handles key presses only inside its own loop, before
+  update's timer. No platform thread, and no keyboard hook on this thread (04's section 7.3 has one on its own). GPUI handles key presses only inside its own loop, before
   dispatch, so the two loops take turns: while a GPUI window has the keyboard focus GPUI's loop runs; otherwise GPUI
   is asked for one message (`WM_OWN_LOOP`, `gui::ask_own_loop`, posted from a GPUI window's `WM_KILLFOCUS`) inside
   which the program's own loop runs, with the pre-translation the remaining Win32 windows need (the tools, the
@@ -57,7 +58,9 @@ arrangement; the later two kept it.
   a summon is `ShowWindow` plus `SetForegroundWindow` on the handle `ft_ui::native` gives, placed where 01's and 02's
   placement rules say. The input window and the history window are borderless, rounded by DWM, topmost, tool windows
   (no taskbar button, no Alt+Tab entry), and hide on deactivation; `WM_NCCALCSIZE` is answered so GPUI leaves no
-  invisible frame. Closing the management centre hides it; a second 设置 brings the same window forward.
+  invisible frame. The management centre is an ordinary window whose title bar GPUI leaves to
+  it: the unseen frame the system keeps at its sides and bottom is what it is sized by, and the host places the picture
+  inside that frame. Closing it hides it; a second 设置 brings the same window forward.
 - **Pointer events name rows, not coordinates.** A row records its frame when the scene is laid out; a press and a
   release report which row they fell on, and a click is a press and a release on the same row.
 

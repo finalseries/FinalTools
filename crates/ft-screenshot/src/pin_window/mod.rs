@@ -3,6 +3,7 @@ mod board;
 mod confirm;
 mod display;
 mod hud;
+mod manager;
 mod menu;
 mod surface;
 #[cfg(test)]
@@ -13,7 +14,7 @@ mod window;
 #[cfg(test)]
 pub(crate) static NATIVE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub use board::{MenuProvider, PinBoard};
+pub use board::{MenuProvider, Original, PinBoard};
 pub use display::{enumerate_displays, monitor_work_at_cursor, pin_from_shot};
 pub use hud::Hud;
 pub use window::PinWindow;
