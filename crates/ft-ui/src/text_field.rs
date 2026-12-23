@@ -232,6 +232,17 @@ impl TextField {
         cx.notify();
     }
 
+    /// Selects the whole text, so that what is typed next takes its place.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selection = 0..self.text.len();
+        self.reversed = false;
+        cx.notify();
+    }
+
+    pub fn all_selected(&self) -> bool {
+        self.selection == (0..self.text.len())
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot { text: self.text.clone(), selection: self.selection.clone(), reversed: self.reversed }
     }
@@ -468,11 +479,7 @@ impl TextField {
                 let to = if ctrl { self.next_word(caret) } else { self.next(caret) };
                 self.delete(caret..to, Step::Deleting, cx);
             }
-            "a" if ctrl && !shift => {
-                self.selection = 0..self.text.len();
-                self.reversed = false;
-                cx.notify();
-            }
+            "a" if ctrl && !shift => self.select_all(cx),
             "c" | "insert" if ctrl && !shift => self.copy(cx),
             "x" if ctrl && !shift => self.cut(cx),
             "delete" => self.cut(cx),
