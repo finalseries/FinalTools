@@ -362,7 +362,7 @@ impl InputWindow {
                     cx.stop_propagation();
                     return;
                 }
-                "tab" | "up" | "down" | "left" | "right" | "enter" if !m.control && !m.alt => {
+                "tab" | "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "enter" if !m.control && !m.alt => {
                     let (took, to_box) = self.panel.key(Stroke { key, shift: m.shift }, &tree, in_box, &self.host, window, cx);
                     if took == Took::Handled {
                         if to_box {
@@ -1084,6 +1084,10 @@ mod tests {
         }
     }
 
+    fn slider(id: &str, value: i32, enabled: bool) -> Node {
+        node(id, Kind::Slider { value, min: 0, max: 100, step: 1, shown: true, unit: "%".into(), enabled })
+    }
+
     /// One of every component: the panel of the tests.
     fn every_kind(go_label: &str, field_value: &str, multiple: bool) -> Tree {
         Tree {
@@ -1106,6 +1110,8 @@ mod tests {
                         node("files", Kind::List { rows: vec![row("f1", "a.png", &["remove", "open"]), row("f2", "b.png", &["remove"]), row("f3", "c.png", &[])] }),
                         node("p", Kind::Progress { value: Some(0.5) }),
                         node("busy", Kind::Progress { value: None }),
+                        // Off, so that the list stays the last control.
+                        slider("slide", 40, false),
                         node("pic", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(7) }, caption: "预览".into() }),
                         node("sep", Kind::Divider),
                         node("hint", Kind::Text { text: "一行\n两行".into(), style: TextStyle::Hint }),
@@ -1151,7 +1157,7 @@ mod tests {
     fn every_component_is_drawn_and_a_click_names_its_ids(cx: &mut TestAppContext) {
         let host = PanelHost::open(every_kind("开始", "", true));
         let (_shared, view, window) = panel_window(cx, host.clone());
-        for id in ["title", "bar", "name", "go", "off", "drop", "files", "p", "busy", "pic", "sep", "hint", "files/f1", "files/f1/remove", "files/f1/open", "files/f2"] {
+        for id in ["title", "bar", "name", "go", "off", "drop", "files", "p", "busy", "slide", "slide/track", "pic", "sep", "hint", "files/f1", "files/f1/remove", "files/f1/open", "files/f2"] {
             centre_of(cx, &view, id);
         }
         let title = centre_of(cx, &view, "title");
@@ -1171,6 +1177,97 @@ mod tests {
         cx.simulate_click(remove, Modifiers::none());
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: "f1".into(), button: "remove".into() })], "the button, not the row too");
         assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("files")), Some("f1".into()), "the click selected its row");
+    }
+
+    /// A slider goes where the pointer presses its track and follows it outside, stays where it was left while trees come,
+    /// and tells the last number once more when it is let go.
+    #[gpui::test]
+    fn a_slider_follows_the_pointer_until_it_is_let_go(cx: &mut TestAppContext) {
+        let tree = |a, b| Tree { root: node("root", Kind::Column { children: vec![slider("a", a, true), slider("b", b, false), node("f", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false })] }) };
+        let host = PanelHost::open(tree(40, 10));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let track = |id: &str, cx: &mut gpui::VisualTestContext| view.read_with(cx, |v, _| v.panel.drawn(&format!("{id}/track"))).unwrap();
+        let at = |id: &str, cx: &mut gpui::VisualTestContext| view.read_with(cx, |v, _| v.panel.slid(id)).unwrap();
+        let slid = |value, done| PanelEvent::Component(pui::Event::Slid { id: "a".into(), value, done });
+        let a = track("a", cx);
+        let place = |part: f32| point(a.left() + px(8.0) + (a.size.width - px(16.0)) * part, a.center().y);
+        let (left, none) = (Some(MouseButton::Left), Modifiers::none());
+        host.told();
+        cx.simulate_mouse_down(place(0.7), MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(70, false)]);
+        assert_eq!(focused_control(cx, &view, window), Some("a".into()));
+        // Far outside the slider, and past its end.
+        cx.simulate_mouse_move(point(place(0.55).x, a.bottom() + px(200.0)), left, none);
+        cx.simulate_mouse_move(point(a.right() + px(500.0), a.top()), left, none);
+        assert_eq!(host.told(), [slid(55, false), slid(100, false)]);
+        // The plug-in's own numbers meanwhile are not taken for the pointer's.
+        *host.tree.borrow_mut() = Some(Rc::new(tree(56, 20)));
+        redraw(cx, &view, window);
+        assert_eq!((at("a", cx), at("b", cx)), (100, 20));
+        cx.simulate_mouse_move(place(0.6), left, none);
+        cx.simulate_mouse_up(place(0.6), MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(60, false), slid(60, true)]);
+        cx.simulate_mouse_move(place(0.1), None, none);
+        assert_eq!((host.told(), at("a", cx)), (vec![], 60));
+        // It stays while the tree says what it said, and goes with the next number.
+        *host.tree.borrow_mut() = Some(Rc::new(tree(56, 30)));
+        redraw(cx, &view, window);
+        assert_eq!((at("a", cx), at("b", cx)), (60, 30));
+        *host.tree.borrow_mut() = Some(Rc::new(tree(61, 30)));
+        redraw(cx, &view, window);
+        assert_eq!(at("a", cx), 61);
+
+        // The thumb taken off its middle moves with the pointer, not to it; pressed and let go it tells nothing.
+        let off = place(0.61).x + px(5.0);
+        cx.simulate_mouse_down(point(off, a.center().y), MouseButton::Left, none);
+        cx.simulate_mouse_up(point(off, a.center().y), MouseButton::Left, none);
+        assert_eq!(host.told(), []);
+        cx.simulate_mouse_down(point(off, a.center().y), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(place(0.8).x + px(5.0), a.center().y), left, none);
+        // The release went to another window.
+        cx.simulate_mouse_move(place(0.2), None, none);
+        assert_eq!(host.told(), [slid(80, false), slid(80, true)]);
+
+        // One that is switched off, or gone, under the pointer is held no more.
+        cx.simulate_mouse_down(place(0.3), MouseButton::Left, none);
+        host.told();
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![slider("a", 61, false)] }) }));
+        redraw(cx, &view, window);
+        cx.simulate_mouse_move(place(0.5), left, none);
+        cx.simulate_mouse_up(place(0.5), MouseButton::Left, none);
+        cx.simulate_mouse_down(place(0.9), MouseButton::Left, none);
+        cx.simulate_mouse_up(place(0.9), MouseButton::Left, none);
+        assert_eq!((host.told(), at("a", cx)), (vec![], 61));
+    }
+
+    /// The keys move the slider that has the focus, each telling its number once, and go past one that is switched off;
+    /// one out of sight is brought back first.
+    #[gpui::test]
+    fn the_keys_move_the_focused_slider(cx: &mut TestAppContext) {
+        let mut children = vec![slider("a", 40, true), slider("off", 10, false)];
+        children.extend((0..40).map(|i| node(&format!("t{i}"), Kind::Text { text: "x".into(), style: TextStyle::Body })));
+        children.push(node("last", Kind::Button { label: "x".into(), enabled: true }));
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let keys = |keys: &str, cx: &mut TestAppContext| {
+            host.told();
+            cx.simulate_keystrokes(window, keys);
+            let slid = |e| if let PanelEvent::Component(pui::Event::Slid { id, value, done: true }) = e { (id, value) } else { panic!("{e:?}") };
+            host.told().into_iter().map(slid).map(|(id, value)| { assert_eq!(id, "a"); value }).collect::<Vec<_>>()
+        };
+        assert_eq!(keys("tab", cx), [0i32; 0]);
+        assert_eq!(focused_control(cx, &view, window), Some("a".into()));
+        assert_eq!(keys("left right right pagedown pageup pageup", cx), [39, 40, 41, 31, 41, 51]);
+        assert_eq!(keys("end right end home left home enter", cx), [100, 0], "nothing is told where nothing moves");
+        view.read_with(cx, |v, _| v.panel.set_scroll_offset(point(px(0.0), px(-10_000.0))));
+        redraw(cx, &view, window);
+        assert_eq!(keys("right", cx), [0i32; 0]);
+        redraw(cx, &view, window);
+        assert_eq!(view.read_with(cx, |v, _| v.panel.scroll_offset()).y, px(-crate::plugin_panel::PAD), "only brought into sight, by the least amount");
+        assert_eq!(keys("right down", cx), [1]);
+        assert_eq!(focused_control(cx, &view, window), Some("last".into()), "past the one that is switched off");
+        assert_eq!(keys("home", cx), [0i32; 0], "a button's no key");
     }
 
     /// The × beside the plug-in's name closes the plug-in: a click on it is told once, with the box's text kept for the

@@ -276,6 +276,18 @@ fn panel() -> PanelScene {
         ),
         node("bar", Kind::Progress { value: Some(0.62) }),
         node(
+            "slider",
+            Kind::Slider {
+                value: 40,
+                min: 0,
+                max: 100,
+                step: 1,
+                shown: true,
+                unit: "%".into(),
+                enabled: true,
+            },
+        ),
+        node(
             "row",
             Kind::Row {
                 children: vec![button("go", "开始", true), button("stop", "停止", false)],

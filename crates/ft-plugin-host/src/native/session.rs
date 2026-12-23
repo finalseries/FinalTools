@@ -40,12 +40,14 @@ enum Pending {
     Save,
 }
 
-/// Where the person typed a text.
+/// Where the person typed a text, or set a number.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Typed {
     Input,
     /// In the panel's text field with this id.
     Field(String),
+    /// The panel's slider with this id.
+    Slider(String),
 }
 
 impl Typed {
@@ -53,6 +55,7 @@ impl Typed {
         match message {
             ToPlugin::Input { .. } => Some(Typed::Input),
             ToPlugin::Event { event: Event::Changed { id, .. } | Event::Submitted { id, .. } } => Some(Typed::Field(id.clone())),
+            ToPlugin::Event { event: Event::Slid { id, .. } } => Some(Typed::Slider(id.clone())),
             _ => None,
         }
     }
@@ -179,7 +182,7 @@ impl Session {
                     *message = ToPlugin::Event { event };
                     break next;
                 }
-                ToPlugin::Event { event } if !matches!(event, Event::Changed { .. }) => self.forget_files(&next),
+                ToPlugin::Event { event } if !matches!(event, Event::Changed { .. } | Event::Slid { .. }) => self.forget_files(&next),
                 _ => break next,
             }
         };
@@ -349,6 +352,7 @@ impl Session {
         match typed {
             Typed::Input => true,
             Typed::Field(id) => self.tree.as_ref().and_then(|t| t.find(id)).is_some_and(|n| matches!(n.kind, Kind::TextField { .. })),
+            Typed::Slider(id) => self.tree.as_ref().and_then(|t| t.find(id)).is_some_and(|n| matches!(n.kind, Kind::Slider { enabled: true, .. })),
         }
     }
 
@@ -365,13 +369,15 @@ impl Session {
     }
 
     /// Files dropped go through [`Session::drop_files`], which numbers them. Passed over when [`MAX_EVENTS`] wait, but for
-    /// a field's text.
+    /// a field's text and a slider's number.
     pub(crate) fn event(&mut self, event: Event) {
         if !self.open || matches!(event, Event::Dropped { .. }) {
             return;
         }
         if let Event::Changed { id, .. } = &event {
             self.text(Typed::Field(id.clone()), ToPlugin::Event { event });
+        } else if let Event::Slid { id, .. } = &event {
+            self.text(Typed::Slider(id.clone()), ToPlugin::Event { event });
         } else if self.has_room_for_an_event() {
             self.send(ToPlugin::Event { event }, Vec::new());
         }
@@ -904,6 +910,43 @@ mod tests {
             assert_eq!(handed(&mut s), expected);
         }
         assert!(!s.has_work());
+    }
+
+    #[test]
+    fn a_sliders_newest_number_takes_the_place_of_the_one_that_waits() {
+        let slider = |enabled| Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: true, unit: "%".into(), enabled };
+        let shown = |enabled| Tree { root: Node { id: "all".into(), kind: Kind::Column { children: ["a", "b"].map(|id| Node { id: id.into(), kind: slider(enabled) }).to_vec() } } };
+        let slid = |id: &str, value, done| Event::Slid { id: id.into(), value, done };
+        let told = |event| ToPlugin::Event { event };
+        let click = || Event::Clicked { id: "apply".into() };
+        let mut s = opened();
+        ask(&mut s, FromPlugin::Ui { tree: shown(true) });
+        for value in 1..50 {
+            s.event(slid("a", value, false));
+        }
+        s.event(slid("a", 50, true));
+        s.event(click());
+        s.event(slid("b", 7, false));
+        s.event(slid("a", 60, false));
+        s.event(slid("b", 8, true));
+        for expected in [slid("a", 50, true), click(), slid("a", 60, false), slid("b", 8, true)] {
+            assert_eq!(handed(&mut s), told(expected));
+        }
+        assert!(!s.has_work());
+        // Where it was left is told though nothing else has room, and goes with the slider.
+        (0..2 * MAX_EVENTS).for_each(|_| s.event(click()));
+        s.event(slid("a", 70, true));
+        s.event(slid("b", 9, true));
+        assert_eq!(s.queue.len(), MAX_EVENTS + 2);
+        ask(&mut s, FromPlugin::Ui { tree: shown(false) });
+        assert_eq!(s.queue.len(), MAX_EVENTS);
+        // Not held up by a text that was too long.
+        let mut s = opened();
+        ask(&mut s, FromPlugin::Ui { tree: shown(true) });
+        s.input("long");
+        refused(&mut s);
+        s.event(slid("a", 1, true));
+        assert_eq!(handed(&mut s), told(slid("a", 1, true)));
     }
 
     #[test]

@@ -189,6 +189,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `drop_zone` | `label`, `accept` (extensions, lower case, no dot; empty takes any), `multiple` | `dropped { id, files: [{ file, name, size }] }`, only the accepted files; one file when `multiple` is off |
 | `list` | `rows: [{ id, icon?, title, subtitle, right, buttons: [{ id, label }] }]` (up to 1,000 rows, 4 buttons a row) | `row_clicked { list, row }`, `row_button { list, row, button }` |
 | `progress` | `value` 0 to 1, or none for a bar that only moves | |
+| `slider` | `value`, `min` (default 0), `max` (default 100), `step` (default 1), all whole numbers of 32 bits; `shown` (default off: the number is written at the right, with `unit` after it), `unit` (8 characters, one line), `enabled` (default on) | `slid { id, value, done }`: `done` is false while the person drags, true once they let go and for each key |
 | `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption` | |
 | `divider` | | |
 
@@ -197,6 +198,13 @@ other than a line break refused everywhere and a line break refused in a text fi
 tree on each change: trees are a panel's worth, and a whole tree is simpler on both sides than a diff. The host keeps
 the caret and the text a person is typing in a text field whose `value` did not change between two trees, so a
 plug-in that redraws on every keystroke does not fight the person. An icon of a list row is a `picture` source too.
+
+A slider's `min` is under its `max`, its `value` between them and its `step` at least 1; anything else is a fault. The
+person can set `min` and each whole count of steps from it (the keys count from where the slider is), and always `max`,
+even where no step comes to it. The number follows the pointer without waiting for the plug-in, and a tree that comes while
+the person drags does not move the thumb; afterwards it moves when the tree's `value` is another than the tree before said,
+like a text field's text. A `slid` that still waits for a busy plug-in gives way to a newer one of the same slider, so a
+plug-in that is slow is told fewer numbers, not late ones, and the last is always told.
 
 ## 5. The host: `ft-plugin-host`
 
