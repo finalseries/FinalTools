@@ -6029,10 +6029,11 @@ fn go_on() {
 /// What came of the installer's plug-ins is said once, since no page shows it; 快速设置 shows its own.
 fn wanted_done(wanted: &Wanted) {
     let done: Vec<_> = wanted.done.iter().filter(|id| wanted.setup.contains(id)).cloned().collect();
-    let failed: Vec<_> = wanted.failed.iter().filter(|(id, _)| wanted.setup.contains(id)).map(|(id, _)| id.clone()).collect();
+    let mut failed = Vec::new();
     // Those with the same reason together, in the order they were tried.
     let mut why: Vec<(&str, Vec<String>)> = Vec::new();
-    for (id, reason) in wanted.failed.iter().filter(|(id, _)| failed.contains(id)) {
+    for (id, reason) in wanted.failed.iter().filter(|(id, _)| wanted.setup.contains(id)) {
+        failed.push(id.clone());
         match why.iter_mut().find(|(r, _)| r == reason) {
             Some((_, ids)) => ids.push(id.clone()),
             None => why.push((reason, vec![id.clone()])),

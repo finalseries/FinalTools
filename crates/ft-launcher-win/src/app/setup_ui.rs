@@ -402,6 +402,10 @@ impl State {
             (Step::Keys, Event::Control(2)) => Do::OpenSettings,
             (Step::Keys, Event::Button(0)) if self.not_saved.take().is_some() => {
                 self.start_over();
+                // Only what an earlier write left is still to come.
+                for (p, (id, ..)) in self.plugins.iter_mut().zip(PLUGINS) {
+                    p.on = p.here || self.keys.waits.plugins.iter().any(|w| w == id);
+                }
                 self.step = Step::Done;
                 Do::Nothing
             }
@@ -882,6 +886,12 @@ mod tests {
         // Skipped: what is in force is what is shown.
         assert_eq!(s.event(Event::Button(0)), Do::Nothing);
         assert_eq!((s.step.clone(), s.scene().keys), (Step::Done, vec!["Alt".to_string(), "Space".to_string()]));
+        assert!(!s.scene().note.contains(text::DONE_PLUGINS), "nothing was written that would bring a plug-in");
+        let mut s = installed_with(state(false), Vec::new(), Choices { plugins: vec!["imagegen".into()], ..Choices::default() });
+        s.saved(Err("磁盘已满。".into()));
+        s.event(Event::Button(0));
+        assert_eq!(s.wanted(), ["imagegen"]);
+        assert!(s.scene().note.contains(text::DONE_PLUGINS));
 
         // Closed, it says so once.
         let mut s = installed(state(false));

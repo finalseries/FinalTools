@@ -186,6 +186,12 @@ fn chinese_marks_leave_numbers_and_addresses_alone() {
         tidy(Tidy::ChineseMarks, "看(https://a.cn/中文?x=1)吗?去https://a.cn/中文?"),
         "看（https://a.cn/中文?x=1）吗？去https://a.cn/中文？"
     );
+    // Without a path the sentence goes on right behind the server.
+    assert_eq!(
+        tidy(Tidy::ChineseMarks, "请看 https://a.cn:8443,这样对吗?请确认。去www.b.cn看看,好吗?https://例子.中国/路径?x=1"),
+        "请看 https://a.cn:8443,这样对吗？请确认。去www.b.cn看看，好吗？https://例子.中国/路径?x=1"
+    );
+    assert_eq!(tidy(Tidy::ChineseMarks, "https://a.cn?问=甲!乙"), "same");
 }
 
 fn found(what: Find, text: &str) -> Vec<String> {
@@ -238,6 +244,13 @@ fn a_date_or_an_amount_is_no_phone_number() {
         found(Find::Phone, "+1 202 555 0123 010-12345678 +852 2123 4567 138 1234 5678 +86 138 1234 5678 +44 20 7946 0958"),
         ["+1 202 555 0123", "010-12345678", "+852 2123 4567", "138 1234 5678", "+86 138 1234 5678", "+44 20 7946 0958"]
     );
+    // The middle of two numbers can look like one of its own.
+    assert_eq!(found(Find::Phone, "+86 138 1234 0100 138 1234 5678"), ["+86 138 1234 0100", "138 1234 5678"]);
+    assert_eq!(
+        found(Find::Phone, "+86 138 1234 0100 138 1234 5678 010 1234 5678 7"),
+        ["+86 138 1234 0100", "138 1234 5678", "010 1234 5678"]
+    );
+    assert_eq!(found(Find::Phone, "+1 202 555 0123 95588"), ["+1 202 555 0123"]);
 }
 
 #[test]

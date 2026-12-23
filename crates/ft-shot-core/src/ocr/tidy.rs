@@ -138,13 +138,22 @@ fn scheme<T: Copy + Into<u32>>(text: &[T], before: Option<T>) -> Option<&'static
     ["https://", "http://", "www."].into_iter().find(starts)
 }
 
-/// How far an address reaches that may have Chinese in it: up to a space, a
-/// Chinese mark or a bracket that belongs to the text around it. The end of
+/// How far an address reaches that may have Chinese in its path: up to a space,
+/// a Chinese mark or a bracket that belongs to the text around it. The end of
 /// the sentence is not a part of it.
 fn address_len(text: &[char]) -> usize {
+    let scheme = text.windows(3).take(6).position(|w| w == [':', '/', '/']).map_or(0, |i| i + 3);
+    let server = |c: char| c.is_alphanumeric() || ".-_~:@%".contains(c);
+    let reach = |f: &dyn Fn(char) -> bool| scheme + text[scheme..].iter().take_while(|c| f(**c)).count();
+    // Chinese behind the name of the server is the text going on, unless a path
+    // comes after it.
+    let mut len = reach(&server);
+    if text.get(len) != Some(&'/') {
+        len = reach(&|c| c.is_ascii() && server(c));
+    }
+    let path = text.get(len).is_some_and(|c| "/?#".contains(*c));
     let mut open = [0usize; 2];
-    let mut len = 0;
-    for &c in text {
+    for &c in text[len..].iter().take_while(|_| path) {
         let known = c.is_ascii_graphic() && !"\"<>`{}|\\^".contains(c);
         if !known && (c.is_ascii() || !c.is_alphanumeric()) {
             break;
@@ -270,13 +279,38 @@ fn phones(text: &[u8]) -> Vec<Range<usize>> {
 
 /// Where the number that begins here ends, if it is one, and its first group.
 fn phone(text: &[u8], at: usize) -> (Option<usize>, usize) {
-    let abroad = text[at] == b'+';
-    let mut digits = usize::from(!abroad);
+    if text[at] != b'+' {
+        return local(text, at);
+    }
+    let mut digits = 0;
     let mut end = at + 1;
-    let mut whole = None;
     let mut group = None;
-    // One separator at a time between the digits. The next number may
-    // follow after a space as well.
+    let mut best = None;
+    // Only the length says when such a number is whole, so there can be several
+    // ends. The best is where whole numbers follow, or nothing, then the last.
+    loop {
+        if text.get(end).is_some_and(u8::is_ascii_digit) {
+            digits += 1;
+            end += 1;
+            continue;
+        }
+        group.get_or_insert(end);
+        if (8..=15).contains(&digits) && ends(text, end) {
+            best = best.max(Some((follow(text, end), end)));
+        }
+        if !goes_on(text, end) || digits > 15 {
+            return (best.map(|(_, end)| end), group.unwrap_or(end));
+        }
+        end += 1;
+    }
+}
+
+/// The same for a number without a country code: it ends as soon as it is whole.
+fn local(text: &[u8], at: usize) -> (Option<usize>, usize) {
+    let mut digits = 0;
+    let mut end = at;
+    let mut group = None;
+    // The next number may follow after a space as well.
     loop {
         if text.get(end).is_some_and(u8::is_ascii_digit) {
             digits += 1;
@@ -285,22 +319,37 @@ fn phone(text: &[u8], at: usize) -> (Option<usize>, usize) {
         }
         let first = *group.get_or_insert(end);
         let known = match text[at..end] {
-            [b'+', ..] => (8..=15).contains(&digits),
             [b'1', b'3'..=b'9', ..] => digits == 11,
             [b'0', b'1'..=b'9', ..] => (10..=12).contains(&digits),
             _ => false,
         };
-        if known && text.get(end).is_none_or(|b| !b.is_ascii_alphanumeric()) {
-            whole = Some(end);
+        if known && ends(text, end) {
+            return (Some(end), first);
         }
-        let more = text.get(end).is_some_and(|b| b" -".contains(b))
-            && text.get(end + 1).is_some_and(u8::is_ascii_digit);
-        // With a country code only the length says when it is whole, so look
-        // whether another number begins here. That one has none.
-        let next = || whole == Some(end) && text[end] == b' ' && phone(text, end + 1).0.is_some();
-        if !more || digits > 15 || (whole.is_some() && !abroad) || next() {
-            return (whole, first);
+        if !goes_on(text, end) || digits > 15 {
+            return (None, first);
         }
         end += 1;
     }
+}
+
+fn ends(text: &[u8], at: usize) -> bool {
+    text.get(at).is_none_or(|b| !b.is_ascii_alphanumeric())
+}
+
+/// Whether one separator and more digits come here.
+fn goes_on(text: &[u8], at: usize) -> bool {
+    text.get(at).is_some_and(|b| b" -".contains(b)) && text.get(at + 1).is_some_and(u8::is_ascii_digit)
+}
+
+/// What the digits behind a number are: 2 for whole numbers up to their end or
+/// none at all, 1 for one whole number at least, 0 for anything else.
+fn follow(text: &[u8], mut at: usize) -> u8 {
+    let mut found = 0;
+    while goes_on(text, at) {
+        let next = (text[at] == b' ').then(|| local(text, at + 1).0).flatten();
+        let Some(end) = next else { return found };
+        (at, found) = (end, 1);
+    }
+    2
 }
