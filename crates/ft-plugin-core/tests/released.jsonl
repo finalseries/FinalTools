@@ -3,7 +3,7 @@
 {"id":"a","kind":"text","text":"x","style":"body"}
 {"id":"a","kind":"text","text":"x","style":"title"}
 {"id":"a","kind":"text","text":"x","style":"hint"}
-{"id":"a","kind":"button","label":"x","enabled":false}
+{"id":"a","kind":"button","label":"x","enabled":false,"strong":true}
 {"id":"a","kind":"text_field","value":"x","placeholder":"y","masked":true}
 {"id":"a","kind":"text_area","value":"x\ny","placeholder":"z","lines":6}
 {"id":"a","kind":"drop_zone","label":"x","accept":["png"],"multiple":true,"slim":true}
@@ -15,6 +15,7 @@
 {"id":"a","kind":"progress","value":0.5}
 {"id":"a","kind":"slider","value":1,"min":0,"max":2,"step":1,"shown":true,"unit":"%","enabled":false}
 {"id":"a","kind":"picture","picture":{"source":"sent","picture":1},"caption":"x","large":true}
+{"id":"a","kind":"icon","picture":{"source":"sent","picture":1}}
 {"id":"a","kind":"document","text":"# x"}
 {"id":"a","kind":"actions","actions":[{"id":"b","label":"x","shortcut":"ctrl+shift+d","enabled":false,"danger":true}]}
 {"id":"a","kind":"divider"}
@@ -30,3 +31,4 @@
 {"event":{"kind":"switched","id":"a","on":true}}
 {"event":{"kind":"acted","id":"a","action":"b"}}
 {"event":{"kind":"link_clicked","id":"a","link":"https://a.b"}}
+{"event":{"kind":"entered","text":"x"}}

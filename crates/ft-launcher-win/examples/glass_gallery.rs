@@ -227,6 +227,7 @@ fn panel() -> PanelScene {
             Kind::Button {
                 label: label.into(),
                 enabled,
+                strong: false,
             },
         )
     };

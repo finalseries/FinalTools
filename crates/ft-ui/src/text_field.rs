@@ -91,6 +91,8 @@ pub struct TextField {
     selecting: bool,
     /// The rows of a field of many lines; none in one of one line.
     area: Option<area::Area>,
+    /// The holder selected the whole text ([`TextField::offer`]), and the person has selected nothing else since.
+    offered: bool,
 }
 
 impl EventEmitter<TextFieldEvent> for TextField {}
@@ -122,6 +124,7 @@ impl TextField {
             scroll: px(0.0),
             selecting: false,
             area: None,
+            offered: false,
         }
     }
 
@@ -230,11 +233,30 @@ impl TextField {
         }
         self.selection = self.text.len()..self.text.len();
         self.reversed = false;
+        self.offered = false;
         self.before_composition = None;
         self.undo.clear();
         self.redo.clear();
         self.last_step = None;
         self.show_the_start();
+        cx.notify();
+    }
+
+    /// Selects the whole text for the person, so that what is typed next takes its place.
+    pub fn offer(&mut self, cx: &mut Context<Self>) {
+        self.select_all(cx);
+        self.offered = true;
+    }
+
+    /// The text is selected as [`TextField::offer`] left it: not by the person.
+    pub fn offered(&self) -> bool {
+        self.offered && self.selection == (0..self.text.len())
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selection = 0..self.text.len();
+        self.reversed = false;
+        self.offered = false;
         cx.notify();
     }
 
@@ -353,6 +375,7 @@ impl TextField {
     }
 
     fn move_to(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.offered = false;
         self.selection = at..at;
         self.reversed = false;
         self.follow();
@@ -360,6 +383,7 @@ impl TextField {
     }
 
     fn select_to(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.offered = false;
         if self.reversed {
             self.selection.start = at;
         } else {
@@ -482,11 +506,7 @@ impl TextField {
                 let to = if ctrl { self.next_word(caret) } else { self.next(caret) };
                 self.delete(caret..to, Step::Deleting, cx);
             }
-            "a" if ctrl && !shift => {
-                self.selection = 0..self.text.len();
-                self.reversed = false;
-                cx.notify();
-            }
+            "a" if ctrl && !shift => self.select_all(cx),
             "c" | "insert" if ctrl && !shift => self.copy(cx),
             "x" if ctrl && !shift => self.cut(cx),
             "delete" => self.cut(cx),
@@ -540,6 +560,7 @@ impl TextField {
         self.selecting = true;
         let (at, row_end) = self.place_at(event.position, window);
         if event.click_count >= 2 {
+            self.offered = false;
             self.selection = self.previous_word(self.next(at).min(self.text.len()))..self.next_word(at);
             self.reversed = false;
             cx.notify();

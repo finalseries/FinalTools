@@ -142,7 +142,7 @@ impl Running for Mock {
             Event::Changed { id, value } if id == "key" => self.key_chars = value.chars().count(),
             Event::Changed { .. } | Event::Slid { .. } | Event::Chosen { .. } | Event::TileClicked { .. } | Event::Switched { .. } | Event::Acted { .. } | Event::LinkClicked { .. } => {}
             Event::Submitted { id, value } if id == "name" => self.submitted.push(value),
-            Event::Submitted { .. } => {}
+            Event::Submitted { .. } | Event::Entered { .. } => {}
             Event::Dropped { .. } => {}
             Event::RowClicked { row, .. } => {
                 let name = self.files.iter().find(|(f, _)| row_id(**f) == row).map(|(_, d)| d.name.clone()).unwrap_or(row);
@@ -228,7 +228,7 @@ fn node(id: &str, kind: Kind) -> Node {
 }
 
 fn button(id: &str, label: &str, enabled: bool) -> Node {
-    node(id, Kind::Button { label: label.into(), enabled })
+    node(id, Kind::Button { label: label.into(), enabled, strong: false })
 }
 
 impl Mock {

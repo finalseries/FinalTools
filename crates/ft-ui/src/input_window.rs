@@ -22,7 +22,7 @@ use crate::bar::{self, FIELD_FONT, GAP};
 use crate::glass::{self, Backdrop};
 use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
-use crate::plugin_panel::{Panel, PanelEvent, PanelScene, Stroke, Took};
+use crate::plugin_panel::{first_slider, Panel, PanelEvent, PanelScene, Stroke, Took};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, Theme, GLYPH_FONT, UI_FONT};
 
@@ -202,6 +202,8 @@ pub struct InputWindow {
     panel_tree: Option<Rc<ft_plugin_core::ui::Tree>>,
     /// The panel is not drawn and its state is still held: something covers it.
     panel_kept: bool,
+    /// The plug-in was told of Enter with the text that is in the box.
+    entered: bool,
     backdrop: Backdrop,
     _field_changes: Subscription,
 }
@@ -316,18 +318,21 @@ impl InputWindow {
             }
             let changed = *this.shared.text.borrow() != text;
             if changed {
+                this.entered = false;
                 *this.shared.text.borrow_mut() = text.clone();
                 this.host.event(InputEvent::TextChanged(text));
             }
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
     fn apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.shared.pending_text.borrow_mut().take() {
             self.field.update(cx, |f, cx| f.set_text(&text, cx));
+            // What a panel is opened with is told to its plug-in as entered.
+            self.entered = true;
             self.shared.composing.set(false);
             window.focus(&self.field.focus_handle(cx), cx);
         }
@@ -357,6 +362,11 @@ impl InputWindow {
                 return;
             }
             if self.panel.command(&event.keystroke, held, &tree, in_box, &self.host, window, cx) {
+                if in_box && event.keystroke.key == "enter" {
+                    // The first action took the text as `entered` would have been told it.
+                    self.entered = true;
+                    self.select_entered(&tree, cx);
+                }
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -374,7 +384,7 @@ impl InputWindow {
                     return;
                 }
                 "tab" | "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "enter" if !m.control && !m.alt => {
-                    let (took, to_box) = self.panel.key(Stroke { key, shift: m.shift }, &tree, in_box, &self.host, window, cx);
+                    let (took, to_box) = self.panel.key(Stroke { key, shift: m.shift, box_idle: in_box && (empty || self.entered && self.field.read(cx).offered()) }, &tree, in_box, &self.host, window, cx);
                     if took == Took::Handled {
                         if to_box {
                             window.focus(&self.field.focus_handle(cx), cx);
@@ -385,6 +395,8 @@ impl InputWindow {
                     }
                     if in_box && key == "enter" {
                         self.host.event(InputEvent::Key { key: Key::Enter, composing: false, held });
+                        self.entered = true;
+                        self.select_entered(&tree, cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -424,6 +436,14 @@ impl InputWindow {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// The text the plug-in was told of is done with where a slider takes the arrows from here: what is typed next takes its
+    /// place.
+    fn select_entered(&mut self, tree: &ft_plugin_core::ui::Tree, cx: &mut Context<Self>) {
+        if self.entered && first_slider(&tree.root).is_some() {
+            self.field.update(cx, |f, cx| f.offer(cx));
+        }
     }
 
     /// A paste key: files on the clipboard are the host's to attach; text is the box's own.
@@ -578,7 +598,10 @@ impl Render for InputWindow {
                 if self.panel.sync(p, &self.host, window, cx) {
                     window.focus(&self.field.focus_handle(cx), cx);
                 }
-                self.panel_tree = Some(p.tree.clone());
+                let before = self.panel_tree.replace(p.tree.clone());
+                if before.is_none_or(|t| first_slider(&t.root).is_none()) {
+                    self.select_entered(&p.tree, cx);
+                }
             }
             None => {
                 if self.panel_tree.take().is_some() {
@@ -1113,8 +1136,8 @@ mod tests {
                             Kind::Row {
                                 children: vec![
                                     node("name", Kind::TextField { value: field_value.into(), placeholder: "名称".into(), masked: false }),
-                                    node("go", Kind::Button { label: go_label.into(), enabled: true }),
-                                    node("off", Kind::Button { label: "停用".into(), enabled: false }),
+                                    node("go", Kind::Button { label: go_label.into(), enabled: true, strong: false }),
+                                    node("off", Kind::Button { label: "停用".into(), enabled: false, strong: false }),
                                 ],
                             },
                         ),
@@ -1599,7 +1622,7 @@ mod tests {
     fn the_keys_move_the_focused_slider(cx: &mut TestAppContext) {
         let mut children = vec![slider("a", 40, true), slider("off", 10, false)];
         children.extend((0..40).map(|i| node(&format!("t{i}"), Kind::Text { text: "x".into(), style: TextStyle::Body })));
-        children.push(node("last", Kind::Button { label: "x".into(), enabled: true }));
+        children.push(node("last", Kind::Button { label: "x".into(), enabled: true, strong: false }));
         let host = PanelHost::open(Tree { root: node("root", Kind::Column { children }) });
         let (_shared, view, window) = panel_window(cx, host.clone());
         let keys = |keys: &str, cx: &mut TestAppContext| {
@@ -1620,6 +1643,113 @@ mod tests {
         assert_eq!(keys("right down", cx), [1]);
         assert_eq!(focused_control(cx, &view, window), Some("last".into()), "past the one that is switched off");
         assert_eq!(keys("home", cx), [0i32; 0], "a button's no key");
+    }
+
+    /// Icons take a box of one size, there or not yet, so that what stands beside them lines up.
+    #[gpui::test]
+    fn an_icon_takes_its_box_and_the_rest_goes_beside_it(cx: &mut TestAppContext) {
+        let line = |n: u32| {
+            let picture = pui::Picture::Sent { picture: PictureId(n) };
+            let text = Kind::Text { text: "x".repeat(n as usize * 9), style: TextStyle::Body };
+            node(&format!("row{n}"), Kind::Row { children: vec![node(&format!("icon{n}"), Kind::Icon { picture }), node(&format!("name{n}"), text), slider(&format!("s{n}"), 40, true)] })
+        };
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children: vec![line(1), line(2)] }) });
+        let (_, view, window) = panel_window(cx, host);
+        redraw(cx, &view, window);
+        let drawn = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(id).expect("drawn"));
+        let (icon, name) = (drawn("icon1"), drawn("name1"));
+        assert_eq!((icon.size.width, icon.size.height), (px(40.0), px(24.0)));
+        assert!(name.left() >= icon.right(), "{icon:?} {name:?}");
+        assert_eq!((drawn("s1").left(), drawn("s1").right()), (drawn("s2").left(), drawn("s2").right()));
+    }
+
+    /// Enter leaves the text selected, so that the arrows are the slider's at once and what is typed takes its place; so does
+    /// a panel that opens with text. Without a slider the text stays as it is.
+    #[gpui::test]
+    fn after_enter_the_arrows_are_the_sliders_and_typing_begins_anew(cx: &mut TestAppContext) {
+        let with = |id: &str| Tree { root: node("root", Kind::Column { children: vec![slider(id, 40, id == "a")] }) };
+        let host = PanelHost::open(with("a"));
+        let (shared, view, window) = panel_window(cx, host.clone());
+        let slid = |value| PanelEvent::Component(pui::Event::Slid { id: "a".into(), value, done: true });
+        host.told();
+        cx.simulate_keystrokes(window, "3 0 enter right right");
+        assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![slid(41), slid(42)], "30"));
+        cx.simulate_keystrokes(window, "5");
+        assert_eq!(shared.text.borrow().as_str(), "5");
+        cx.simulate_keystrokes(window, "0 ctrl-a left");
+        assert_eq!(host.told(), [], "selected by the person, for the caret");
+        // Also one that Enter was pressed on and that the person then selected again, by a key or by the pointer.
+        cx.simulate_keystrokes(window, "enter end ctrl-a left enter ctrl-a right enter shift-right left enter end shift-home left");
+        assert_eq!(host.told(), []);
+        cx.simulate_keystrokes(window, "enter right");
+        assert_eq!(host.told(), [slid(43)]);
+        cx.simulate_keystrokes(window, "end left backspace");
+        assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "0"));
+
+        *host.tree.borrow_mut() = Some(Rc::new(with("off")));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "enter 7");
+        assert_eq!(shared.text.borrow().as_str(), "70");
+        // As at an opening: the text is there before the first slider is.
+        *shared.pending_text.borrow_mut() = Some("30".into());
+        cx.update_window(window, |_, window, cx| view.update(cx, |v, cx| v.apply_pending(window, cx))).expect("the window");
+        *host.tree.borrow_mut() = Some(Rc::new(with("a")));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "right");
+        assert_eq!(host.told(), [slid(41)]);
+    }
+
+    /// A button in whose place a text field comes hands it the focus, and gets it back; one that is on takes none and tells
+    /// nothing.
+    #[gpui::test]
+    fn the_focus_stays_with_an_id_that_changes_its_kind(cx: &mut TestAppContext) {
+        let button = |id: &str, enabled| node(id, Kind::Button { label: "x".into(), enabled, strong: true });
+        let tree = |first: Node| Tree { root: node("root", Kind::Row { children: vec![first, button("on", false), button("go", true)] }) };
+        let host = PanelHost::open(tree(button("name", true)));
+        let (_, view, window) = panel_window(cx, host.clone());
+        let at = centre_of(cx, &view, "name");
+        let on = centre_of(cx, &view, "on");
+        host.told();
+        let clicked = |id: &str| PanelEvent::Component(pui::Event::Clicked { id: id.into() });
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(on, Modifiers::none());
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
+        assert_eq!(host.told(), [clicked("name")]);
+        let field = node("name", Kind::TextField { value: "a".into(), placeholder: String::new(), masked: false });
+        *host.tree.borrow_mut() = Some(Rc::new(tree(field)));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "b enter");
+        let event = |e| PanelEvent::Component(e);
+        let (id, value) = (String::from("name"), String::from("ab"));
+        assert_eq!(host.told(), [event(pui::Event::Changed { id: id.clone(), value: value.clone() }), event(pui::Event::Submitted { id, value })]);
+        *host.tree.borrow_mut() = Some(Rc::new(tree(button("name", true))));
+        redraw(cx, &view, window);
+        assert_eq!(focused_control(cx, &view, window), Some("name".into()));
+        cx.simulate_keystrokes(window, "down enter down");
+        assert_eq!(host.told(), [clicked("go")], "past the one that is on");
+        assert!(box_focused(cx, &view, window));
+    }
+
+    /// Left and Right in the empty box move the first slider that is on, and the focus stays in the box: what is typed next
+    /// goes there, and from then on they are the caret's.
+    #[gpui::test]
+    fn the_arrows_in_the_empty_box_move_the_first_slider(cx: &mut TestAppContext) {
+        let sliders = vec![slider("off", 10, false), slider("a", 40, true), slider("b", 60, true)];
+        let host = PanelHost::open(Tree { root: node("root", Kind::Row { children: sliders }) });
+        let (shared, view, window) = panel_window(cx, host.clone());
+        let slid = |value| PanelEvent::Component(pui::Event::Slid { id: "a".into(), value, done: true });
+        host.told();
+        cx.simulate_keystrokes(window, "right right left");
+        assert_eq!(host.told(), [slid(41), slid(42), slid(41)]);
+        assert!(box_focused(cx, &view, window));
+        cx.simulate_keystrokes(window, "shift-right home pageup");
+        assert_eq!(host.told(), [], "no other key is");
+        cx.simulate_keystrokes(window, "3 left 0 right left");
+        assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "03"));
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: slider("off", 10, false) }));
+        cx.simulate_keystrokes(window, "right backspace backspace");
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "left");
+        assert_eq!(host.told(), [], "none is on");
     }
 
     /// The × beside the plug-in's name closes the plug-in: a click on it is told once, with the box's text kept for the
@@ -1966,9 +2096,9 @@ mod tests {
     /// which presses nothing until it is seen.
     #[gpui::test]
     fn the_focus_scrolls_into_sight_and_enter_presses_only_what_is_seen(cx: &mut TestAppContext) {
-        let mut children: Vec<Node> = vec![node("top", Kind::Button { label: "上".into(), enabled: true })];
+        let mut children: Vec<Node> = vec![node("top", Kind::Button { label: "上".into(), enabled: true, strong: false })];
         children.extend((0..40).map(|i| node(&format!("t{i}"), Kind::Text { text: format!("行 {i}"), style: TextStyle::Body })));
-        children.push(node("far", Kind::Button { label: "下面的按钮".into(), enabled: true }));
+        children.push(node("far", Kind::Button { label: "下面的按钮".into(), enabled: true, strong: false }));
         let host = PanelHost::open(Tree { root: node("root", Kind::Column { children }) });
         let (_shared, view, window) = panel_window(cx, host.clone());
         let in_sight = |cx: &mut TestAppContext, id: &str| {
@@ -2080,7 +2210,7 @@ mod tests {
     /// the menu alone.
     #[gpui::test]
     fn a_select_opens_its_options_and_tells_another_one(cx: &mut TestAppContext) {
-        let tree = |options: &[&str], chosen: &str| column(vec![select("lang", options, chosen, true), select("off", &["x"], "", false), node("go", Kind::Button { label: "开始".into(), enabled: true })]);
+        let tree = |options: &[&str], chosen: &str| column(vec![select("lang", options, chosen, true), select("off", &["x"], "", false), node("go", Kind::Button { label: "开始".into(), enabled: true, strong: false })]);
         let host = PanelHost::open(tree(&["a", "b", "c"], "b"));
         let (_shared, view, window) = panel_window(cx, host.clone());
         let chosen = |option: &str| PanelEvent::Component(pui::Event::Chosen { id: "lang".into(), option: option.into() });
@@ -2140,7 +2270,7 @@ mod tests {
     /// In a text area Enter is a new line and the arrows are its own; Ctrl+Enter submits it, Tab leaves it.
     #[gpui::test]
     fn a_text_area_has_enter_and_the_arrows_for_itself(cx: &mut TestAppContext) {
-        let host = PanelHost::open(column(vec![area("note", ""), node("go", Kind::Button { label: "开始".into(), enabled: true })]));
+        let host = PanelHost::open(column(vec![area("note", ""), node("go", Kind::Button { label: "开始".into(), enabled: true, strong: false })]));
         let (shared, view, window) = panel_window(cx, host.clone());
         cx.simulate_keystrokes(window, "tab a enter b up x");
         assert_eq!(view.read_with(cx, |v, cx| v.panel_field_text("note", cx)).as_deref(), Some("ax\nb"));
@@ -2193,6 +2323,15 @@ mod tests {
         cx.simulate_keystrokes(window, "ctrl-enter tab enter");
         click(cx, &view, window, "do/send");
         assert_eq!((host.told(), host.keys()), (vec![], vec![]));
+
+        // Enter in the box is the action's, and leaves the text as it does where the plug-in is told it was entered.
+        let bar = node("do", Kind::Actions { actions: vec![action("send", "", true)] });
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![slider("a", 40, true), bar])));
+        redraw(cx, &view, window);
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(point(px(300.0), px(INPUT_HEIGHT / 2.0)), Modifiers::none());
+        cx.simulate_keystrokes(window, "3 enter right 5");
+        let slid = PanelEvent::Component(pui::Event::Slid { id: "a".into(), value: 41, done: true });
+        assert_eq!((host.told(), host.keys(), shared.text.borrow().as_str()), (vec![acted("send"), slid], vec![], "5"));
     }
 
     /// An action may cost something, so keys held down are one press, in the box, with Ctrl and in the menu.
@@ -2260,7 +2399,7 @@ mod tests {
     /// The actions are a bar under the panel wherever they are in the tree, and leave no gap there.
     #[gpui::test]
     fn the_actions_are_under_the_panel(cx: &mut TestAppContext) {
-        let button = |id: &str| node(id, Kind::Button { label: id.into(), enabled: true });
+        let button = |id: &str| node(id, Kind::Button { label: id.into(), enabled: true, strong: false });
         let host = PanelHost::open(column(vec![button("one"), node("do", Kind::Actions { actions: vec![action("send", "", true)] }), button("two")]));
         let (_shared, view, _window) = panel_window(cx, host);
         let place = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();

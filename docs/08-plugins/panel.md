@@ -30,9 +30,9 @@ The plug-in says what is there and what it says; the panel decides the rest.
 
 | Component | Drawn as |
 | --- | --- |
-| `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a button and a divider keep their width and everything else stretches; what stretches gets at least 64 units, and what has no room beside the others goes on under them |
+| `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a text field or area, select, document, drop zone, list, progress bar, slider or text stretches and anything else keeps its width; what stretches gets at least 64 units, and what has no room beside the others goes on under them |
 | `text` | `body` 15 px in the text colour, `title` 17 px semibold, `hint` 12 px in the secondary colour; line breaks are kept, long lines wrap |
-| `button` | 30 units high, a hairline border, the label; the border takes the accent while it has the focus; disabled is drawn in the disabled colour and takes no click |
+| `button` | 30 units high, a hairline border, the label; the border takes the accent while it has the focus; disabled is drawn in the disabled colour and takes no click. A `strong` one is filled with the accent, disabled or not, and shows the focus as a line in its text's colour inside a ring (`docs/09-glass`) |
 | `text_field` | The crate's own `text_field` (caret, selection, clipboard, undo, the input method) in a 30 unit bordered box, the value's length limit the model's. A `masked` one (a secret such as a service key) draws a dot for each character; its text cannot be copied or cut out (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), the word keys and a double click go to the ends rather than stopping at blanks, and the plug-in still gets the value in its events. A new tree can switch it either way; the typed text stays |
 | `drop_zone` | 88 units high, a dashed border, the label centred; the border takes the accent and the box the hover tint while files are dragged over it; a `slim` one is 34 units high in the small font. When it is the tree's only one, files dragged anywhere over the panel light up both, the zone being maybe out of sight, and are dropped on it |
 | `list` | Rows 44 units high like the result rows (an icon when any row has one, the title over the subtitle, the right-hand text, the row buttons), at most 6 rows tall and scrolling for the rest (`uniform_list`, so a thousand rows cost what six do); the selected row is filled with the accent while the list has the focus, and the chosen row button is outlined |
@@ -47,6 +47,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | a kind this program does not know | One line in the hint style: 这一部分要用更新版本的 FinalTools 才能显示 |
 | `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus. It does not scroll by itself |
 | `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there |
+| `icon` | Scaled down to fit a box of 40 by 24 units, the same for all, so that rows of them line up; the box is empty until the picture is there |
 | `divider` | A hairline in the border colour |
 
 **The menu** of a select or of the actions lies over the panel, inside the window, with 8 items in sight and scrolling for
@@ -74,6 +75,10 @@ first (as it did before) and, while a panel is open:
   (and stop at the ends).
 - **Left** and **Right** in a list choose between the row and its buttons; the chosen button is kept by its id, so
   a tree that reorders the row's buttons leaves the same one chosen (one that went makes the row the choice).
+- **Left** and **Right** in the empty input box move the first slider that is enabled one step; the focus stays in the box.
+  With text in the box they move its caret, until Enter: in a panel with such a slider Enter leaves the text selected, and
+  the arrows are the slider's while it is, so a number that was typed can be set right with them; what is typed next
+  takes its place. Text the panel was opened with is selected in the same way when the first slider comes.
 - **Left** and **Right** move a focused slider one step, **Page Down** and **Page Up** ten, **Home** and **End** to its ends.
   One that is out of sight is brought back by the first key, which does not move it.
 - **Left** and **Right** in a choice choose the option beside. In a gallery the four arrows choose the tile beside, above or
@@ -92,8 +97,8 @@ first (as it did before) and, while a panel is open:
 - **Page Up** and **Page Down** in the input box scroll the panel, and so do **Up** and **Down** when it has no control to go to: a
   page of text is read with the keys alone. A link in a document is for the pointer only.
 - **Enter**, once however long it is held, presses the focused button, submits the focused text field (`submitted` with its text), or takes the
-  chosen row (`row_clicked`) or row button (`row_button`); in the input box of a panel without actions it is told to the host, which does
-  nothing with it while a panel is open. A focused control scrolled out of sight since it took the focus (by the
+  chosen row (`row_clicked`) or row button (`row_button`); in the input box of a panel without actions it is told to the plug-in with the
+  box's text (`entered`, once for each press), which does with it what it says in its panel, or nothing. A focused control scrolled out of sight since it took the focus (by the
   wheel) is not pressed: Enter scrolls it back into sight first. In a list, what must be in sight is the selected
   row itself, not the list around it: the row wholly inside the list's own scrolling area and inside the panel. A
   list taller than the panel, or a selected row the wheel scrolled away (in the list or in the panel), is brought
@@ -116,7 +121,8 @@ again with `done`. The wheel over a slider scrolls the panel.
 **A new tree keeps the state.** A plug-in replaces its whole tree on every change, so the panel keeps by id what the
 tree does not say: the text and caret of a text field or a text area while the tree's `value` is the one it had before (a `value` that
 changed replaces the text, caret at the end), a slider's number by the same rule, a list's selected row and chosen button, the focused control, the item the
-keys are on in an open menu, and the panel's scroll offset. A menu whose select or actions went closes. A focused control that is not in the new tree hands the focus back to the box. A panel that
+keys are on in an open menu, and the panel's scroll offset. A menu whose select or actions went closes. A focused control that is not in the new tree hands the focus back to the box; one whose id
+is another kind now keeps it, so a button can turn into the text field it is for, and back. A panel that
 closed leaves nothing behind.
 
 ## 4. Drops
@@ -160,7 +166,7 @@ after keystrokes.
   selection is also only counted while its row shows. Shift+F10 or the menu key on a selected plug-in row opens no
   item menu (the session's pick under it is not the one shown).
 - **Opening.** What followed the keyword on the line goes into the box and to the plug-in as its first `input`
-  (`关键字 文字`). The chip shows the plug-in's name; every change of the box is sent as `input`, whole. The session
+  (`关键字 文字`), and then as `entered`: the Enter or the click that opened the panel was made with that text there. The chip shows the plug-in's name; every change of the box is sent as `input`, whole. The session
   is left as it was (it still holds the typed line, hidden under the panel).
 - **Closing.** Only what the person does to the panel, or the plug-in itself, closes it: the × beside the plug-in's
   name in the box's row (`InputEvent::ChipClosed`; the chip of an attachment has none), Backspace on the empty box
@@ -277,7 +283,7 @@ window checks each tree again before it is drawn.
 | `Reveal` | 打开所在文件夹: the file's folder in Explorer with the file selected (`SHOpenFolderAndSelectItems`, through `ft-actions-win`), on the I/O thread, which holds a COM apartment; never the file itself. The session lets one through for each event, in answer to the person's action, for a file this plug-in wrote |
 | `Http` | Sent on one of the plug-ins' HTTP threads through the update module's WinHTTP (`ft_update_win::http::plugin_request`, a function for plug-ins beside the update's own, which are unchanged) to the address the session checked (`https`, `ft_plugin_core::url`'s parse), with the plug-in's method, headers and body; automatic redirects, cookies and authentication off and the automatic sign-in at its highest level, so a `3xx` comes back as it is and nothing of the person's goes with it. Answered `response` with the status, the headers and the body whatever the status, `too_large` for a body past the payload limit the host's `Limits` give a frame (not kept past it), `unreachable` for no connection, no name, a TLS failure or a timeout (the name, the connection and each round sent 15 seconds each, as for the update; the answer and each round of it the request's own `wait`). A `desktop-tests` build sends nothing and answers `unreachable` (a test build reaches no network, the update's rule 2) |
 | `Save` | Written on the plug-in's own thread as the session asks, by the rule below, and answered (`saved`) |
-| `Picture` | Its header read on the plug-in's thread for its width and height; decoded on the I/O thread (`Picture::from_sent`: at most 4,096 pixels a side and 64 MiB to decode, tighter than a dropped photograph's 16,384 and 512 MiB) and kept by its id for the tree's `picture` components and row icons; one past the limits (below) is not decoded. The same picture sent more than once in one batch is decoded once, with its last bytes. An installed plug-in's icon takes the same tighter limits |
+| `Picture` | Its header read on the plug-in's thread for its width and height; decoded on the I/O thread (`Picture::from_sent`: at most 4,096 pixels a side and 64 MiB to decode, tighter than a dropped photograph's 16,384 and 512 MiB) and kept by its id for the tree's `picture` and `icon` components and row icons; one past the limits (below) is not decoded. The same picture sent more than once in one batch is decoded once, with its last bytes. An installed plug-in's icon takes the same tighter limits |
 | `Notify` | Shown under the tree until the next one or the close |
 | `Close` | The panel closes; the plug-in's thread has ended with it |
 

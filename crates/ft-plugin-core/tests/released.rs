@@ -38,7 +38,7 @@ fn holds(now: &Value, was: &Value) -> bool {
 #[test]
 fn every_component_and_event_has_a_line() {
     let source = include_str!("../src/ui.rs").replace("\r\n", "\n");
-    for (of, least) in [("pub enum Kind {", 18), ("pub enum Event {", 12)] {
+    for (of, least) in [("pub enum Kind {", 19), ("pub enum Event {", 13)] {
         let body = source.split_once(of).unwrap().1.split_once("\n}").unwrap().0;
         // A variant is a line of one step in that begins with a capital.
         let names = body.lines().filter_map(|l| l.strip_prefix("    ")).filter(|l| l.starts_with(|c: char| c.is_ascii_uppercase()));
