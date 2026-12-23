@@ -244,8 +244,10 @@ fn run_of(track: Bounds<Pixels>) -> (f64, f64) {
 /// The pointer holds a slider's thumb.
 struct Drag {
     id: String,
-    /// How far right of the thumb's middle it was taken.
+    /// How far right of the thumb's middle the pointer has it.
     grab: f64,
+    /// Where the thumb goes ([`run_of`]) and from which number to which, when `grab` was measured.
+    on: (f64, f64, i32, i32),
     /// Where in the window the pointer was last. While it stays there so does the number, which may be between two steps,
     /// though a new tree makes the track another length.
     at: Option<Pixels>,
@@ -508,7 +510,7 @@ impl Panel {
         let (first, room) = run_of(track);
         let off = f64::from(f32::from(at.x)) - (first + room * slide.scale.part(slide.value));
         let on_thumb = off.hypot(f64::from(f32::from(at.y - track.center().y))) <= f64::from(THUMB / 2.0);
-        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { off } else { 0.0 }, at: on_thumb.then_some(at.x), said: slide.scale.value, told: false });
+        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { off } else { 0.0 }, on: (first, room, slide.scale.min, slide.scale.max), at: on_thumb.then_some(at.x), said: slide.scale.value, told: false });
         if !on_thumb {
             self.dragged(at.x, host);
         }
@@ -522,6 +524,13 @@ impl Panel {
         if room <= 0.0 {
             return false;
         }
+        // A new tree made the track another length or the scale another: the thumb is where that puts its number, and goes on
+        // from there.
+        let on = (first, room, slide.scale.min, slide.scale.max);
+        if let Some(at) = drag.at.filter(|_| drag.on != on) {
+            drag.grab = f64::from(f32::from(at)) - (first + room * slide.scale.part(slide.value));
+        }
+        drag.on = on;
         if drag.at.replace(x) == Some(x) {
             return false;
         }

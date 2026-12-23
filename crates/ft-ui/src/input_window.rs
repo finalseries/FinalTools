@@ -1325,6 +1325,26 @@ mod tests {
         let further = (f64::from(along + 1.0) / f64::from(f32::from(long.size.width) - 16.0) * 2e9).round() as i32;
         assert_eq!(host.told(), [slid(further, false), slid(exact, false), slid(exact, true)]);
 
+        // A track that gets shorter, or a scale that gets longer, under a thumb that is held: it goes on from its number, the
+        // way the pointer goes.
+        for (shown, max) in [(true, 100), (false, 200)] {
+            *host.tree.borrow_mut() = Some(Rc::new(alone(false)));
+            redraw(cx, &view, window);
+            let middle = track("a", cx).center();
+            cx.simulate_mouse_down(middle, MouseButton::Left, none);
+            assert_eq!(host.told(), [slid(50, false)]);
+            let mut other = alone(shown);
+            let Kind::Column { children } = &mut other.root.kind else { panic!() };
+            let Kind::Slider { max: to, .. } = &mut children[0].kind else { panic!() };
+            *to = max;
+            *host.tree.borrow_mut() = Some(Rc::new(other));
+            redraw(cx, &view, window);
+            let step = (track("a", cx).size.width - px(16.0)) / max as f32;
+            cx.simulate_mouse_move(point(middle.x - step, middle.y), left, none);
+            cx.simulate_mouse_up(point(middle.x - step * 3.0, middle.y), MouseButton::Left, none);
+            assert_eq!(host.told(), [slid(49, false), slid(47, false), slid(47, true)], "{shown} {max}");
+        }
+
         // Held while the plug-in puts it elsewhere, the release lost, and pressed again before the next frame: the thumb is
         // still where it is seen, so it is held, not sent there; and it goes to the plug-in's number in the end.
         let of = |value| Tree { root: node("root", Kind::Column { children: vec![slider("a", value, true)] }) };
