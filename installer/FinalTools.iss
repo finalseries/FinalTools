@@ -431,28 +431,60 @@ begin
   Result := AddBackslash(DataRoot) + 'launcher';
 end;
 
-{ The program plugin.json names in "entry", or nothing. A name with an escape in it is none FinalTools takes. }
+{ The program plugin.json names: the text "entry" of its outermost object, or nothing. Read byte by byte: the file is UTF-8,
+  and every sign that counts here is ASCII. A name with an escape in it is none FinalTools takes. }
 function PluginEntry(Manifest: String): String;
 var
   Json: AnsiString;
-  Text: String;
-  At: Integer;
+  Text, Key: String;
+  I, C, Depth: Integer;
+  Value: Boolean;
 begin
   Result := '';
   if not LoadStringFromFile(Manifest, Json) then
     Exit;
-  Text := String(Json);
-  At := Pos('"entry"', Text);
-  if At = 0 then
-    Exit;
-  Text := TrimLeft(Copy(Text, At + 7, Length(Text)));
-  if Copy(Text, 1, 1) <> ':' then
-    Exit;
-  Text := TrimLeft(Copy(Text, 2, Length(Text)));
-  if Copy(Text, 1, 1) <> '"' then
-    Exit;
-  Text := Copy(Text, 2, Length(Text));
-  Result := Copy(Text, 1, Pos('"', Text) - 1);
+  Key := '';
+  Depth := 0;
+  Value := False;
+  I := 1;
+  while I <= Length(Json) do
+  begin
+    C := Ord(Json[I]);
+    if (C = 123) or (C = 91) then        { an object or a list begins }
+      Depth := Depth + 1
+    else if (C = 125) or (C = 93) then   { and ends }
+      Depth := Depth - 1
+    else if C = 58 then                  { a colon: the value of the name before it }
+      Value := True
+    else if C = 44 then                  { a comma: the next name }
+      Value := False
+    else if C = 34 then                  { a text, up to the next quotation mark that is not escaped }
+    begin
+      Text := '';
+      I := I + 1;
+      while I <= Length(Json) do
+      begin
+        C := Ord(Json[I]);
+        if C = 34 then
+          Break;
+        Text := Text + Chr(C);
+        if C = 92 then
+          I := I + 1;
+        I := I + 1;
+      end;
+      if Depth = 1 then
+      begin
+        if not Value then
+          Key := Text
+        else if Key = 'entry' then
+        begin
+          Result := Text;
+          Exit;
+        end;
+      end;
+    end;
+    I := I + 1;
+  end;
 end;
 
 { With its program: one without it is broken, or was made for an earlier version, and can be installed anew. }

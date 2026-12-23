@@ -101,9 +101,9 @@ pub(crate) struct Session {
     may_reveal: bool,
     /// The request the plug-in was handed the answer to last, if the last thing it was handed is one.
     answered: Option<RequestId>,
-    /// A text that was longer than a frame holds: until the plug-in has the next one from there, what the person does
-    /// is not told, for it would be done with a text the person no longer sees.
-    unheard: Option<Typed>,
+    /// Where a text was longer than a frame holds: until the plug-in has the next one from each, what the person does is
+    /// not told, for it would be done with a text the person no longer sees.
+    unheard: Vec<Typed>,
     /// The person is yet to be told that something was not.
     untold: bool,
     queue: VecDeque<Outgoing>,
@@ -126,7 +126,7 @@ impl Session {
             saves: false,
             may_reveal: false,
             answered: None,
-            unheard: None,
+            unheard: Vec::new(),
             untold: false,
             queue: VecDeque::new(),
         }
@@ -161,10 +161,11 @@ impl Session {
     pub(crate) fn hand_over(&mut self) -> Option<Outgoing> {
         let next = loop {
             let next = self.queue.pop_front()?;
-            let (Some(unheard), Outgoing::Message(message, _)) = (&self.unheard, &next) else { break next };
-            if Typed::of(message).as_ref() == Some(unheard) {
-                self.unheard = None;
-            } else if matches!(message, ToPlugin::Event { event } if !matches!(event, Event::Changed { .. })) {
+            let Outgoing::Message(message, _) = &next else { break next };
+            if let Some(typed) = Typed::of(message) {
+                self.unheard.retain(|u| *u != typed);
+            }
+            if !self.unheard.is_empty() && matches!(message, ToPlugin::Event { event } if !matches!(event, Event::Changed { .. })) {
                 self.forget_files(&next);
                 continue;
             }
@@ -233,7 +234,7 @@ impl Session {
         }
         self.untold |= matches!(message, ToPlugin::Input { .. } | ToPlugin::Event { .. });
         if let Some(typed) = Typed::of(&message) {
-            self.unheard = Some(typed);
+            self.unheard.push(typed);
         }
         self.forget_files(&Outgoing::Message(message, Vec::new()));
     }
@@ -261,7 +262,8 @@ impl Session {
 
     fn shut(&mut self, tell: bool) {
         (self.open, self.told, self.may_reveal) = (false, false, false);
-        (self.unheard, self.untold) = (None, false);
+        self.unheard.clear();
+        self.untold = false;
         self.tree = None;
         self.files.clear();
         self.pictures.clear();
@@ -454,9 +456,7 @@ impl Session {
         let action = match message {
             FromPlugin::Ui { tree } => {
                 // With the field its text is gone as well.
-                if matches!(&self.unheard, Some(Typed::Field(id)) if tree.find(id).is_none()) {
-                    self.unheard = None;
-                }
+                self.unheard.retain(|u| !matches!(u, Typed::Field(id) if tree.find(id).is_none()));
                 self.tree = Some(tree.clone());
                 Action::Ui(tree)
             }
@@ -889,6 +889,23 @@ mod tests {
             s.event(click());
             assert_eq!(handed(&mut s), ToPlugin::Event { event: click() }, "{gone}");
         }
+    }
+
+    #[test]
+    fn each_text_that_was_too_long_has_to_be_mended() {
+        let click = || Event::Clicked { id: "apply".into() };
+        let mut s = opened();
+        s.input("long");
+        s.event(Event::Changed { id: "f".into(), value: "long".into() });
+        refused(&mut s);
+        refused(&mut s);
+        s.event(Event::Submitted { id: "f".into(), value: "ok".into() });
+        s.event(click());
+        assert!(s.hand_over().is_none(), "the field's is, and submits the other's");
+        s.input("ok");
+        assert_eq!(handed(&mut s), ToPlugin::Input { text: "ok".into() });
+        s.event(click());
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: click() });
     }
 
     #[test]

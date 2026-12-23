@@ -83,7 +83,7 @@ impl Keeper {
                 .ok()
                 .filter(|m| m.len() == longest && m.strip_prefix(OWN).is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit())))
                 .map(Some)
-                .ok_or_else(|| io::Error::other(format!("{OWN_MARK} in its folder is not a mark"))),
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{OWN_MARK} in its folder is not a mark"))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => install::read_mark(&StdFs, &self.folder),
             Err(e) => Err(e),
         }
@@ -266,19 +266,31 @@ pub fn marked(data_dir: &Path, id: &str) -> io::Result<String> {
 
 /// What a folder set aside ends with, after the plug-in's id and a number.
 const GONE: &str = "gone";
-/// The note beside a folder a program works in: the mark of the installation that was to be removed, whose folder it is,
-/// or [`REMOVED`]. Under any other installation nothing works in it until it is away.
+/// The note beside a folder a program works in: the installation that was to be removed, whose folder it is
+/// ([`installed_as`]), or [`REMOVED`]. Under any other installation nothing works in it until it is away.
 const STALE: &str = "stale";
-/// In the note: whose it is is gone for certain, or never had a mark. No mark is this.
+/// In the note: whose it is is gone for certain, or never had a mark. No installation is this.
 const REMOVED: &str = "-";
-/// Longer than any mark.
-const MAX_NOTE: usize = 64;
+/// Longer than any note.
+const MAX_NOTE: usize = 128;
 
 fn stale_of(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join(FOLDER).join(format!("{id}.{STALE}"))
 }
 
-/// The note, if there is one. What is not a mark is nobody's.
+/// Plug-in `id` as it is installed now: its mark, and which folder it is, for a copy put in its place later brings the
+/// mark along. None when it has no mark, or one that is none.
+fn installed_as(data_dir: &Path, id: &str) -> io::Result<Option<String>> {
+    let keeper = Keeper::new(data_dir, id);
+    match keeper.installation() {
+        Ok(Some(mark)) => Ok(Some(format!("{mark} {}", StdFs.place(&keeper.folder)?))),
+        Ok(None) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The note, if there is one. What is not text is nobody's.
 fn noted(data_dir: &Path, id: &str) -> io::Result<Option<String>> {
     match StdFs.read(&stale_of(data_dir, id), MAX_NOTE) {
         Ok(bytes) => Ok(Some(String::from_utf8(bytes).unwrap_or_else(|_| REMOVED.into()))),
@@ -288,10 +300,10 @@ fn noted(data_dir: &Path, id: &str) -> io::Result<Option<String>> {
 }
 
 /// The note written whole, over the one before.
-fn note(data_dir: &Path, id: &str, mark: &str) -> io::Result<()> {
+fn note(data_dir: &Path, id: &str, of: &str) -> io::Result<()> {
     let stale = stale_of(data_dir, id);
     let temp = data_dir.join(FOLDER).join(format!("{id}.{STALE}.tmp"));
-    let done = std::fs::File::create(&temp).and_then(|mut f| f.write_all(mark.as_bytes()).and_then(|()| f.sync_all())).and_then(|()| move_over(&temp, &stale));
+    let done = std::fs::File::create(&temp).and_then(|mut f| f.write_all(of.as_bytes()).and_then(|()| f.sync_all())).and_then(|()| move_over(&temp, &stale));
     if done.is_err() {
         if let Err(e) = delete(&temp) {
             log(&format!("plugins: what a failed note on {id} left could not be deleted ({e})"));
@@ -301,8 +313,8 @@ fn note(data_dir: &Path, id: &str, mark: &str) -> io::Result<()> {
 }
 
 /// Plug-in `id` is about to be removed: whose the folder is that its program worked in is written down first, so that no
-/// later installation is given it, whatever keeps it from being set aside then. An error when that cannot be: the plug-in
-/// is not to be removed. Whether a note was made: a removal that does not come about takes it back then ([`stays`]).
+/// later installation is given it, whatever keeps it from being set aside then. An error when that cannot be, or whose it
+/// is cannot be told now: the plug-in is not to be removed. Whether a note was made: a removal that does not come about takes it back then ([`stays`]).
 pub fn leaves(data_dir: &Path, id: &str) -> io::Result<bool> {
     let there = match std::fs::symlink_metadata(folder_of(data_dir, id)) {
         Ok(_) => true,
@@ -313,7 +325,7 @@ pub fn leaves(data_dir: &Path, id: &str) -> io::Result<bool> {
     if !there || noted(data_dir, id)?.is_some() {
         return Ok(false);
     }
-    note(data_dir, id, mark_of(data_dir, id).as_deref().unwrap_or(REMOVED)).map(|()| true)
+    note(data_dir, id, installed_as(data_dir, id)?.as_deref().unwrap_or(REMOVED)).map(|()| true)
 }
 
 /// Plug-in `id` was not removed after all: its folder stays its own.
@@ -353,7 +365,7 @@ pub fn set_aside(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
 /// error when it is still there, or whose it is cannot be told: the plug-in is not to be started.
 pub fn settle(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     let Some(of) = noted(data_dir, id)? else { return Ok(None) };
-    if Keeper::new(data_dir, id).installation()?.as_ref() == Some(&of) {
+    if installed_as(data_dir, id)? == Some(of) {
         // Its removal was cut short before it began.
         return delete(&stale_of(data_dir, id)).map(|()| None);
     }
@@ -752,7 +764,8 @@ mod tests {
         let folder = folder_of(&dir, "p");
         std::fs::create_dir_all(&folder).unwrap();
         leaves(&dir, "p").unwrap();
-        assert_eq!(noted(&dir, "p").unwrap().as_deref(), Some("17"));
+        let first = noted(&dir, "p").unwrap().unwrap();
+        assert!(first.starts_with("17 "), "{first}");
         // Cut short before the removal, or failed: the folder is still its own.
         assert_eq!((settle(&dir, "p").unwrap(), noted(&dir, "p").unwrap()), (None, None));
         assert!(leaves(&dir, "p").unwrap());
@@ -762,8 +775,22 @@ mod tests {
         leaves(&dir, "p").unwrap();
         put(&dir, "p", "18");
         assert!(!leaves(&dir, "p").unwrap());
-        assert_eq!(noted(&dir, "p").unwrap().as_deref(), Some("17"), "still the one before's");
+        assert_eq!(noted(&dir, "p").unwrap(), Some(first), "still the one before's");
         assert!(settle(&dir, "p").unwrap().is_some() && !folder.exists());
+        // Also when that is a copy of the one before, mark and all.
+        std::fs::create_dir_all(&folder).unwrap();
+        leaves(&dir, "p").unwrap();
+        let its = install::plugin_dir(&install::folder(&dir), "p");
+        std::fs::rename(&its, dir.join("away")).unwrap();
+        put(&dir, "p", "18");
+        assert!(settle(&dir, "p").unwrap().is_some() && !folder.exists());
+        // While whose it is cannot be told nothing is removed, and nothing noted.
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::remove_file(its.join(install::MARK)).unwrap();
+        std::fs::create_dir(its.join(install::MARK)).unwrap();
+        assert!(leaves(&dir, "p").is_err() && noted(&dir, "p").unwrap().is_none());
+        std::fs::remove_dir_all(&its).unwrap();
+        put(&dir, "p", "18");
         // Without the note there is no removal.
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir(dir.join(FOLDER).join("p.stale.tmp")).unwrap();

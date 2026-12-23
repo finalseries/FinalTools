@@ -7,7 +7,8 @@ use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -171,23 +172,33 @@ pub struct Writer(Arc<Writing>);
 struct Writing {
     /// Gone once it was stopped.
     queue: Mutex<Option<SyncSender<Vec<u8>>>>,
+    /// What still waits in it is not to be written.
+    stopped: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
 
+fn write_queued(queue: Receiver<Vec<u8>>, mut pipe: File, stopped: &AtomicBool) {
+    for bytes in queue {
+        if stopped.load(Ordering::Acquire) || pipe.write_all(&bytes).is_err() {
+            break;
+        }
+    }
+}
+
 impl Writer {
-    pub fn start(mut pipe: File, name: &str) -> io::Result<Self> {
+    pub fn start(pipe: File, name: &str) -> io::Result<Self> {
         let (tx, rx) = sync_channel::<Vec<u8>>(8);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let seen = stopped.clone();
         let thread = std::thread::Builder::new()
             .name(name.into())
-            .spawn(move || {
-                for bytes in rx {
-                    if pipe.write_all(&bytes).is_err() {
-                        break;
-                    }
-                }
-            })?;
+            .spawn(move || write_queued(rx, pipe, &seen))?;
         let queue = Mutex::new(Some(tx));
-        Ok(Self(Arc::new(Writing { queue, thread })))
+        Ok(Self(Arc::new(Writing {
+            queue,
+            stopped,
+            thread,
+        })))
     }
 
     fn queue(&self) -> MutexGuard<'_, Option<SyncSender<Vec<u8>>>> {
@@ -198,6 +209,7 @@ impl Writer {
     /// which holds the other end would keep waiting for ever. What was queued is
     /// lost. Waits for that, which takes a moment.
     pub fn stop(&self) {
+        self.0.stopped.store(true, Ordering::Release);
         *self.queue() = None;
         while !self.0.thread.is_finished() {
             interrupt(&self.0.thread);
@@ -399,6 +411,22 @@ mod tests {
         let (_held, outgoing) = pipe().unwrap();
         Writer::start(outgoing, "test-writer").unwrap().stop();
         drop(held);
+    }
+
+    #[test]
+    fn what_waits_when_a_writer_is_stopped_is_not_written() {
+        use std::io::Read;
+        for stopped in [false, true] {
+            let (mut incoming, outgoing) = pipe().unwrap();
+            let (tx, rx) = sync_channel(2);
+            tx.send(b"a".to_vec()).unwrap();
+            tx.send(b"b".to_vec()).unwrap();
+            drop(tx);
+            write_queued(rx, outgoing, &AtomicBool::new(stopped));
+            let mut got = Vec::new();
+            incoming.read_to_end(&mut got).unwrap();
+            assert_eq!(got, if stopped { &b""[..] } else { b"ab" });
+        }
     }
 
     #[test]

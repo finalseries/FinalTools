@@ -65,7 +65,7 @@ on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Fra
 sends them all the time is still handed what waits for it: after each look at what it sent, a waiting message goes first.
 
 **A text or a drop longer than a frame** is not handed over, and the person is told 内容过长，插件没有收到，请减少后再试. Until
-the plug-in has the next text from the same field, a click or a drop is not handed over either: it would be done with a text
+the plug-in has the next text from each field that had one, a click or a drop is not handed over either: it would be done with a text
 the person no longer sees.
 
 | Host to plug-in, new | |
@@ -161,9 +161,9 @@ account, so it does not keep out a program that runs as that account (`panel.md`
 
 `plugin-data/<id>/` in the data folder, made at the first `hello`: for a database or a cache, which the 8 MiB record is not
 for. It is the plug-in's to fill. It is removed with the plug-in, by the rules that remove `plugin-data/<id>.bin`, and only
-after the process has ended. Before a removal, the mark of the installation it belongs to is written to
+after the process has ended. Before a removal, the installation it belongs to (its mark and its folder's place) is written to
 `plugin-data/<id>.stale`; where that fails, nothing is removed. The note goes with the folder. While it is there, no
-installation with another mark is made over it or started before the folder is away, whatever kept it from being moved; and
+other installation is made over it or started before the folder is away, whatever kept it from being moved; and
 a removal cut short before it began leaves the plug-in its folder. It is not part of a settings backup.
 
 ## 7. Publishing: the program people run is the source that was reviewed

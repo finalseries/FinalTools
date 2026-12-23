@@ -1949,7 +1949,7 @@ impl Plugins {
         let stops: Vec<Stop> = self.closing.iter().filter(|(w, _)| w == id).map(|(_, stop)| stop.clone()).collect();
         let gone = all_gone(&stops, STOP_WITHIN);
         if !gone {
-            log(&format!("plugin {id}: its process has not ended yet"));
+            log(&format!("plugin {id}: its process has not ended after {STOP_WITHIN:?}; the store is told, and changes none of its files"));
         }
         self.closing.retain(still_there);
         (Outcome { closed: open, rows_changed: true }, gone)
