@@ -1454,6 +1454,27 @@ mod tests {
         assert_eq!(secret.read_with(cx, |f, _| f.typed()), None);
     }
 
+    /// A field of many lines draws its text as it is, so it is never a masked one, whichever comes first.
+    #[gpui::test]
+    #[should_panic(expected = "a field of many lines shows its text")]
+    fn a_field_of_many_lines_is_not_masked(cx: &mut TestAppContext) {
+        cx.new(|cx| {
+            let mut f = TextField::new("", px(16.0), cx).lines();
+            f.set_masked(true, cx);
+            f
+        });
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "a field of many lines shows its text")]
+    fn a_masked_field_does_not_get_many_lines(cx: &mut TestAppContext) {
+        cx.new(|cx| {
+            let mut f = TextField::new("", px(16.0), cx);
+            f.set_masked(true, cx);
+            f.lines()
+        });
+    }
+
     /// A field that is made lower or narrower shows the caret still, if it did.
     #[gpui::test]
     fn the_caret_stays_in_sight_in_a_field_of_another_size(cx: &mut TestAppContext) {

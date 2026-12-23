@@ -106,8 +106,7 @@ fn single(line: &str) -> Option<Line> {
     if is_fence(line) {
         return Some(Line::Fence);
     }
-    let bare = line.trim();
-    if bare.len() >= 3 && bare.bytes().all(|b| b == b'-') {
+    if line.trim() == "---" {
         return Some(Line::Block(Block::Rule));
     }
     for (mark, level) in [("# ", 1), ("## ", 2), ("### ", 3)] {
@@ -388,6 +387,14 @@ mod tests {
     }
 
     /// Text made to be slow is not: every one of these is a line that a careless reading goes through again for each mark.
+    #[test]
+    fn only_three_dashes_alone_are_a_line_across() {
+        assert_eq!(parse("---"), [Block::Rule]);
+        for text in ["--", "----", "--- 甲"] {
+            assert_eq!(parse(text), [Block::Paragraph(vec![plain(text)])], "{text}");
+        }
+    }
+
     #[test]
     fn a_line_full_of_marks_is_read_at_once() {
         let started = std::time::Instant::now();

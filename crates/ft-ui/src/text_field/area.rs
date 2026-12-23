@@ -86,8 +86,10 @@ fn many_lines(text: &str) -> String {
 }
 
 impl TextField {
-    /// The field has many lines and scrolls, as high as the element around it.
+    /// The field has many lines and scrolls, as high as the element around it. Its rows are drawn as they are written, so a
+    /// masked field cannot become one, nor one be masked ([`TextField::set_masked`]).
     pub fn lines(mut self) -> TextField {
+        assert!(!self.masked, "a field of many lines shows its text");
         self.area = Some(Area::default());
         self
     }
