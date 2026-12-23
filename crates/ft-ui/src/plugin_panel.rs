@@ -6,19 +6,25 @@
 //! as a [`PanelScene`]; what the person does to a component comes back as [`PanelEvent`] inside
 //! [`crate::input_window::InputEvent::Panel`], naming the component by the id the plug-in gave it.
 //!
-//! **Keyboard.** The focus is GPUI's own: the input box, or one of the panel's controls (an enabled button, a text
-//! field, a list with rows), each with a focus handle kept by its id. Tab and Shift+Tab move through the box and
+//! **Keyboard.** The focus is GPUI's own: the input box, or one of the panel's controls (an enabled button or slider, a
+//! text field, a list with rows), each with a focus handle kept by its id. Tab and Shift+Tab move through the box and
 //! the controls in the tree's order; Up and Down do the same from the box and from a button or a text field, and
 //! move the row inside a list; Left and Right choose between a list row and its buttons; Enter presses a button,
-//! submits a text field or takes the chosen row or row button; Esc is the window's and closes the panel. A list's
+//! submits a text field or takes the chosen row or row button; Left and Right move a slider one step, Page Down and Page Up
+//! ten, Home and End to its ends; Esc is the window's and closes the panel. A list's
 //! selected row and chosen button, a text field's text and caret, and the panel's scroll offset live in state kept by
 //! id, so a tree that replaces the one before keeps all of them wherever the ids are still there.
+//!
+//! **Sliders.** A press on the track brings the thumb there, a press on the thumb takes it where it is, and it follows the
+//! pointer, outside the slider too, until the button is let go. A tree that comes meanwhile does not move it. The wheel
+//! scrolls the panel and moves no slider.
 //!
 //! **Drops.** A drop zone takes files dragged in from outside (File Explorer): the paths whose extension the zone
 //! accepts are told as [`PanelEvent::Dropped`], the first one alone when the zone takes one file. The host gives them
 //! their ids and sizes; nothing about a file is read here.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -28,8 +34,8 @@ use std::time::Instant;
 use ft_plugin_core::protocol::Level;
 use ft_plugin_core::ui::{self, Kind, ListRow, Node, TextStyle, Tree};
 use gpui::{
-    canvas, div, img, prelude::*, px, relative, uniform_list, AnyElement, App, Bounds, Context, ElementId, Entity, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, Hsla, ImageSource, ObjectFit, Pixels, RenderImage, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    canvas, div, img, prelude::*, px, relative, uniform_list, AnyElement, App, Bounds, Context, DispatchPhase, ElementId, Entity, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollHandle, ScrollStrategy, SharedString, Subscription,
     UniformListScrollHandle, Window,
 };
 
@@ -53,6 +59,12 @@ pub const LIST_ROWS: usize = 6;
 /// The list's frame line, outside its rows, so the rows it shows are shown whole.
 pub const LIST_BORDER: f32 = 1.0;
 pub const PROGRESS_HEIGHT: f32 = 6.0;
+pub const SLIDER_HEIGHT: f32 = 30.0;
+/// A slider's thumb, a circle.
+const THUMB: f32 = 16.0;
+/// The least width in a row of what stretches there, and of a slider's track: where there is no room for both, the number
+/// beside it is cut off instead.
+const LEAST: f32 = 64.0;
 pub const PICTURE_HEIGHT: f32 = 160.0;
 pub const DIVIDER_HEIGHT: f32 = 1.0;
 /// The notice strip under the tree, when the plug-in sent one.
@@ -125,6 +137,7 @@ fn node_height(node: &Node) -> f32 {
         Kind::DropZone { .. } => ZONE_HEIGHT,
         Kind::List { rows } => rows.len().clamp(1, LIST_ROWS) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
         Kind::Progress { .. } => PROGRESS_HEIGHT,
+        Kind::Slider { .. } => SLIDER_HEIGHT,
         Kind::Picture { caption, .. } => PICTURE_HEIGHT + if caption.is_empty() { 0.0 } else { SMALL_LINE },
         Kind::Divider => DIVIDER_HEIGHT,
     }
@@ -143,7 +156,7 @@ pub fn takes(accept: &[String], path: &Path) -> bool {
     }
 }
 
-/// The ids the Tab key stops at, in the tree's order: enabled buttons, text fields and lists with rows.
+/// The ids the Tab key stops at, in the tree's order: enabled buttons and sliders, text fields and lists with rows.
 pub fn focusable(tree: &Tree) -> Vec<String> {
     let mut out = Vec::new();
     collect_focusable(&tree.root, &mut out);
@@ -153,7 +166,7 @@ pub fn focusable(tree: &Tree) -> Vec<String> {
 fn collect_focusable(node: &Node, out: &mut Vec<String>) {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect_focusable(c, out)),
-        Kind::Button { enabled: true, .. } | Kind::TextField { .. } => out.push(node.id.clone()),
+        Kind::Button { enabled: true, .. } | Kind::Slider { enabled: true, .. } | Kind::TextField { .. } => out.push(node.id.clone()),
         Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
         _ => {}
     }
@@ -165,6 +178,84 @@ struct Field {
     entity: Entity<TextField>,
     value: String,
     _changes: Subscription,
+}
+
+/// What a tree says of a slider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scale {
+    value: i32,
+    min: i32,
+    max: i32,
+    step: i32,
+    enabled: bool,
+}
+
+impl Scale {
+    /// How far along the track `value` is, from 0 to 1.
+    fn part(&self, value: i32) -> f64 {
+        (f64::from(value) - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min))
+    }
+
+    /// The number nearest to this part of the track: one a whole count of steps from `min`, or `max`.
+    fn at(&self, part: f64) -> i32 {
+        let far = part.clamp(0.0, 1.0) * (f64::from(self.max) - f64::from(self.min));
+        let stepped = (f64::from(self.min) + (far / f64::from(self.step)).round() * f64::from(self.step)).min(f64::from(self.max));
+        let far = f64::from(self.min) + far;
+        // Exact: every whole number of 32 bits is one of these.
+        if f64::from(self.max) - far < (far - stepped).abs() { self.max } else { stepped as i32 }
+    }
+
+    fn reaches(&self, value: i32) -> bool {
+        (self.min..=self.max).contains(&value)
+    }
+
+    /// Where a key takes it from `value`; none for a key that is not a slider's.
+    fn key(&self, value: i32, key: &str) -> Option<i32> {
+        let steps = match key {
+            "left" => -1,
+            "right" => 1,
+            "pagedown" => -10,
+            "pageup" => 10,
+            "home" => return Some(self.min),
+            "end" => return Some(self.max),
+            _ => return None,
+        };
+        let to = i64::from(value) + steps * i64::from(self.step);
+        Some(to.clamp(i64::from(self.min), i64::from(self.max)) as i32)
+    }
+}
+
+/// A slider of the panel: what the tree last said, and where the thumb is. A tree whose value is the same leaves the thumb
+/// where the person put it.
+struct Slide {
+    scale: Scale,
+    value: i32,
+    /// The plug-in put it elsewhere while it was only held: it goes there with the next frame that finds it free, so that a
+    /// press before that frame meets the thumb where it is seen.
+    behind: bool,
+}
+
+/// Where along a track, in the window, a slider's thumb has its middle: from the first place on, and for how far. In 64
+/// bits, for a scale may be longer than 32 are exact for.
+fn run_of(track: Bounds<Pixels>) -> (f64, f64) {
+    let thumb = f64::from(THUMB);
+    (f64::from(f32::from(track.left())) + thumb / 2.0, f64::from(f32::from(track.size.width)) - thumb)
+}
+
+/// The pointer holds a slider's thumb.
+struct Drag {
+    id: String,
+    /// How far right of the thumb's middle the pointer has it.
+    grab: f64,
+    /// Where the thumb goes ([`run_of`]) and from which number to which, when `grab` was measured.
+    on: (f64, f64, i32, i32),
+    /// Where in the window the pointer was last. While it stays there so does the number, which may be between two steps,
+    /// though a new tree makes the track another length.
+    at: Option<Pixels>,
+    /// The tree's value when the thumb was taken.
+    said: i32,
+    /// The plug-in was told a number since.
+    told: bool,
 }
 
 /// A list's keyboard state: the selected row by its id, and what Enter takes there: the row (`None`) or one of its
@@ -203,7 +294,9 @@ pub(crate) struct Stroke<'a> {
 /// The panel's state across frames, owned by the input window.
 pub(crate) struct Panel {
     fields: HashMap<String, Field>,
-    /// Focus handles of the buttons and the lists.
+    slides: HashMap<String, Slide>,
+    drag: Option<Drag>,
+    /// Focus handles of the buttons, the sliders and the lists.
     handles: HashMap<String, FocusHandle>,
     lists: HashMap<String, ListState>,
     scroll: ScrollHandle,
@@ -220,6 +313,8 @@ impl Panel {
     pub(crate) fn new() -> Panel {
         Panel {
             fields: HashMap::new(),
+            slides: HashMap::new(),
+            drag: None,
             handles: HashMap::new(),
             lists: HashMap::new(),
             scroll: ScrollHandle::new(),
@@ -274,6 +369,12 @@ impl Panel {
         self.lists.get(id).and_then(|l| l.row.clone())
     }
 
+    /// Where slider `id`'s thumb is.
+    #[cfg(test)]
+    pub(crate) fn slid(&self, id: &str) -> Option<i32> {
+        self.slides.get(id).map(|s| s.value)
+    }
+
     /// The text of field `id`.
     #[cfg(test)]
     pub(crate) fn field_text(&self, id: &str, cx: &App) -> Option<String> {
@@ -293,6 +394,8 @@ impl Panel {
             let _ = window.drop_image(image);
         }
         self.fields.clear();
+        self.slides.clear();
+        self.drag = None;
         self.handles.clear();
         self.lists.clear();
         self.scroll = ScrollHandle::new();
@@ -320,14 +423,19 @@ impl Panel {
     /// first row when the selected one went, and the state of ids no longer there dropped. `true` when the control
     /// that had the focus is gone, so the focus must go back to the input box.
     pub(crate) fn sync(&mut self, scene: &PanelScene, host: &Rc<dyn InputHost>, window: &Window, cx: &mut Context<InputWindow>) -> bool {
+        let held = self.drag.as_ref().map(|d| d.id.as_str());
+        for (_, slide) in self.slides.iter_mut().filter(|(id, s)| s.behind && held != Some(id.as_str())) {
+            (slide.value, slide.behind) = (slide.scale.value, false);
+        }
         if self.tree.as_ref().is_some_and(|t| Rc::ptr_eq(t, &scene.tree) || **t == *scene.tree) {
             return false;
         }
         let focused = self.focused(window, cx);
         let mut fields = HashMap::new();
         let mut lists = HashMap::new();
+        let mut scales = HashMap::new();
         let mut buttons = Vec::new();
-        collect(&scene.tree.root, &mut fields, &mut lists, &mut buttons);
+        collect(&scene.tree.root, &mut fields, &mut lists, &mut scales, &mut buttons);
         // Fields: kept by id with what the person typed, unless the tree's value moved.
         self.fields.retain(|id, _| fields.contains_key(id));
         for (id, (value, placeholder, masked)) in fields {
@@ -360,6 +468,19 @@ impl Panel {
                 }
             }
         }
+        // Sliders: as the fields, and one the pointer holds stays under it, unless it no longer goes there.
+        self.slides.retain(|id, _| scales.contains_key(id));
+        if self.drag.as_ref().is_some_and(|d| !scales.get(&d.id).is_some_and(|s| s.enabled && self.slides.get(&d.id).is_some_and(|slide| s.reaches(slide.value)))) {
+            self.drag = None;
+        }
+        for (id, scale) in scales {
+            let held = self.drag.as_ref().is_some_and(|d| d.id == id);
+            let slide = self.slides.entry(id).or_insert(Slide { scale, value: scale.value, behind: false });
+            if !held && (slide.scale.value != scale.value || !scale.enabled) || !scale.reaches(slide.value) {
+                (slide.value, slide.behind) = (scale.value, false);
+            }
+            slide.scale = scale;
+        }
         // Lists: the selected row stays while it is there; otherwise the first row.
         self.lists.retain(|id, _| lists.contains_key(id));
         for (id, rows) in lists {
@@ -374,7 +495,7 @@ impl Panel {
                 state.target = None;
             }
         }
-        // Buttons and lists share the handles.
+        // Buttons, sliders and lists share the handles.
         let handled: Vec<String> = buttons.into_iter().chain(self.lists.keys().cloned()).collect();
         self.handles.retain(|id, _| handled.contains(id));
         for id in handled {
@@ -384,7 +505,64 @@ impl Panel {
         focused.is_some_and(|id| !self.handles.contains_key(&id) && !self.fields.contains_key(&id))
     }
 
-    /// Gives the focus to control `id` of the tree (a button, a text field or a list), if it is one.
+    /// The left button went down on slider `id`'s track, `at` this place in the window.
+    fn press(&mut self, id: &str, at: Point<Pixels>, host: &Rc<dyn InputHost>) {
+        let (Some(slide), Some(track)) = (self.slides.get(id), self.drawn.borrow().get(&track_of(id)).copied()) else { return };
+        let (first, room) = run_of(track);
+        let off = f64::from(f32::from(at.x)) - (first + room * slide.scale.part(slide.value));
+        let on_thumb = off.hypot(f64::from(f32::from(at.y - track.center().y))) <= f64::from(THUMB / 2.0);
+        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { off } else { 0.0 }, on: (first, room, slide.scale.min, slide.scale.max), at: on_thumb.then_some(at.x), said: slide.scale.value, told: false });
+        if !on_thumb {
+            self.dragged(at.x, host);
+        }
+    }
+
+    /// The pointer that holds a thumb is at `x` in the window. Whether the thumb moved.
+    fn dragged(&mut self, x: Pixels, host: &Rc<dyn InputHost>) -> bool {
+        let Some(drag) = &mut self.drag else { return false };
+        let (Some(slide), Some(track)) = (self.slides.get_mut(&drag.id), self.drawn.borrow().get(&track_of(&drag.id)).copied()) else { return false };
+        let (first, room) = run_of(track);
+        if room <= 0.0 {
+            return false;
+        }
+        // A new tree made the track another length or the scale another: the thumb is where that puts its number, and goes on
+        // from there.
+        let on = (first, room, slide.scale.min, slide.scale.max);
+        if let Some(at) = drag.at.filter(|_| drag.on != on) {
+            drag.grab = f64::from(f32::from(at)) - (first + room * slide.scale.part(slide.value));
+        }
+        drag.on = on;
+        let from = drag.at.replace(x);
+        let to = slide.scale.at((f64::from(f32::from(x)) - drag.grab - first) / room);
+        // Never against the pointer: the step nearest to a number between two may be the one behind it.
+        let to = match from.map(|from| x.partial_cmp(&from)) {
+            Some(Some(Ordering::Greater)) => to.max(slide.value),
+            Some(Some(Ordering::Less)) => to.min(slide.value),
+            Some(_) => slide.value,
+            None => to,
+        };
+        if to == slide.value {
+            return false;
+        }
+        (slide.value, slide.behind, drag.told) = (to, false, true);
+        host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Slid { id: drag.id.clone(), value: to, done: false })));
+        true
+    }
+
+    /// The pointer let go of the thumb, if it held one: the plug-in is told where it was left. A thumb that was only held
+    /// goes where the plug-in put it meanwhile. Whether it is to be drawn again for that.
+    fn let_go(&mut self, host: &Rc<dyn InputHost>) -> bool {
+        let Some(drag) = self.drag.take() else { return false };
+        let Some(slide) = self.slides.get_mut(&drag.id) else { return false };
+        if drag.told {
+            host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Slid { id: drag.id, value: slide.value, done: true })));
+            return false;
+        }
+        slide.behind |= slide.scale.value != drag.said;
+        slide.behind
+    }
+
+    /// Gives the focus to control `id` of the tree (a button, a slider, a text field or a list), if it is one.
     pub(crate) fn focus(&mut self, id: &str, window: &mut Window, cx: &mut App) -> bool {
         if let Some(h) = self.handles.get(id) {
             window.focus(h, cx);
@@ -516,6 +694,20 @@ impl Panel {
             // The focus is somewhere that is neither the box nor a control of ours: not this panel's key.
             return (Took::No, false);
         }
+        if let Some(id) = focused.as_deref() {
+            if let Some(to) = self.slides.get(id).and_then(|s| s.scale.key(s.value, key)) {
+                if !self.in_sight(id) {
+                    // As Enter: nothing the person cannot see.
+                    self.reveal(id);
+                } else if self.drag.as_ref().is_none_or(|d| d.id != id) {
+                    if let Some(slide) = self.slides.get_mut(id).filter(|s| s.value != to) {
+                        (slide.value, slide.behind) = (to, false);
+                        host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Slid { id: id.to_string(), value: to, done: true })));
+                    }
+                }
+                return (Took::Handled, false);
+            }
+        }
         let mut to_box = false;
         let mut go = |this: &mut Panel, step: Step, window: &mut Window, cx: &mut App| {
             if this.step(tree, focused.as_deref(), step, window, cx).is_none() {
@@ -612,6 +804,7 @@ impl Panel {
         if animate {
             window.request_animation_frame();
         }
+        let holds = (!self.slides.is_empty()).then(|| self.holds(host, cx));
         let notice = scene.notice.as_ref().map(|n| {
             let colour: Hsla = match n.level {
                 Level::Info => t.secondary.into(),
@@ -654,8 +847,56 @@ impl Panel {
                     .child(body),
             )
             .child(listing::bar_of_scroll(self.scroll.clone(), t))
+            .children(holds)
             .children(notice)
             .into_any_element()
+    }
+
+    /// An invisible element that follows the pointer while it holds a slider's thumb, wherever in or out of the window it
+    /// is.
+    fn holds(&self, host: &Rc<dyn InputHost>, cx: &mut Context<InputWindow>) -> impl IntoElement {
+        let (view, host) = (cx.entity(), host.clone());
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let (of, to) = (view.clone(), host.clone());
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
+                    // The release before it went elsewhere. Told before whatever this press does.
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left && of.read(cx).panel.drag.is_some() {
+                        of.update(cx, |this, cx| {
+                            if this.panel.let_go(&to) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+                let (of, to) = (view.clone(), host.clone());
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || of.read(cx).panel.drag.is_none() {
+                        return;
+                    }
+                    of.update(cx, |this, cx| {
+                        // Without the button the release went elsewhere.
+                        let held = e.pressed_button == Some(MouseButton::Left);
+                        if if held { this.panel.dragged(e.position.x, &to) } else { this.panel.let_go(&to) } {
+                            cx.notify();
+                        }
+                    });
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left && view.read(cx).panel.drag.is_some() {
+                        view.update(cx, |this, cx| {
+                            // It may have moved since the last move told.
+                            let dragged = this.panel.dragged(e.position.x, &host);
+                            if this.panel.let_go(&host) || dragged {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
     }
 
     /// One component, with a frame recorder over it.
@@ -672,16 +913,17 @@ impl Panel {
                 let kids: Vec<AnyElement> = children
                     .iter()
                     .map(|c| {
-                        let stretches = matches!(c.kind, Kind::TextField { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Text { .. });
+                        let stretches = matches!(c.kind, Kind::TextField { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Slider { .. } | Kind::Text { .. });
                         let el = self.node(c, scene, host, look, window, cx, animate);
                         if stretches {
-                            div().flex_1().min_w_0().child(el).into_any_element()
+                            div().flex_1().min_w(px(LEAST)).child(el).into_any_element()
                         } else {
-                            div().flex_none().child(el).into_any_element()
+                            div().flex_none().max_w_full().child(el).into_any_element()
                         }
                     })
                     .collect();
-                div().w_full().flex().flex_row().items_center().gap(px(GAP)).children(kids).into_any_element()
+                // What has no room beside the others goes under them.
+                div().w_full().flex().flex_row().flex_wrap().items_center().gap(px(GAP)).children(kids).into_any_element()
             }
             Kind::Text { text, style } => {
                 let (size, line, colour, weight) = match style {
@@ -787,6 +1029,63 @@ impl Panel {
                         track.child(div().absolute().top_0().h_full().left(relative(left)).w(relative(width)).rounded_full().bg(look.accent)).into_any_element()
                     }
                 }
+            }
+            Kind::Slider { min, max, shown, unit, enabled, .. } => {
+                let Some(slide) = self.slides.get(&node.id) else { return div().into_any_element() };
+                let (part, value) = (slide.scale.part(slide.value) as f32, slide.value);
+                let handle = self.handles.get(&node.id).cloned();
+                let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
+                let colour: Hsla = if *enabled { look.accent } else { t.disabled.into() };
+                let (host, id) = (host.clone(), node.id.clone());
+                let mut track = div()
+                    .id(ElementId::Name(SharedString::from(format!("ft-plugin-slider-{}", node.id))))
+                    .relative()
+                    .flex_1()
+                    .min_w(px(LEAST))
+                    .h(px(SLIDER_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .child(recorder(self.drawn.clone(), track_of(&node.id)))
+                    .child(
+                        div().relative().w_full().h(px(PROGRESS_HEIGHT)).rounded_full().overflow_hidden().bg(t.blank).child(div().absolute().left_0().top_0().h_full().w(relative(part)).rounded_full().bg(colour)),
+                    )
+                    // Its middle goes from half a thumb in to half a thumb before the end, so that it is never cut off.
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px((SLIDER_HEIGHT - THUMB) / 2.0))
+                            .left(relative(part))
+                            .ml(px(-THUMB * part))
+                            .size(px(THUMB))
+                            .rounded_full()
+                            .bg(colour)
+                            .when(focused, |d| d.border_2().border_color(t.text)),
+                    );
+                if let Some(h) = &handle {
+                    track = track.track_focus(h);
+                }
+                if *enabled {
+                    track = track.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                            this.panel.focus(&id, window, cx);
+                            this.panel.press(&id, e.position, &host);
+                            cx.notify();
+                        }),
+                    );
+                }
+                let number = shown.then(|| {
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .w(px(number_width(*min, *max, unit)))
+                        .text_size(px(BODY_FONT))
+                        .text_color(if *enabled { t.text } else { t.disabled })
+                        .text_right()
+                        .whitespace_nowrap()
+                        .child(SharedString::from(format!("{value}{unit}")))
+                });
+                div().w_full().h(px(SLIDER_HEIGHT)).flex().flex_row().items_center().gap(px(GAP)).child(track).children(number).into_any_element()
             }
             Kind::Picture { picture, caption } => {
                 let found = scene.pictures.iter().find(|(k, _)| k == picture).map(|(_, p)| p.clone());
@@ -985,6 +1284,17 @@ fn recorder(drawn: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, key: String) ->
     .size_full()
 }
 
+/// What a slider's track is recorded under: no id has a `/`.
+fn track_of(id: &str) -> String {
+    format!("{id}/track")
+}
+
+/// Room for the longest number a slider shows with its unit, so that the track keeps its length as the number changes.
+fn number_width(min: i32, max: i32, unit: &str) -> f32 {
+    let digits = min.to_string().len().max(max.to_string().len());
+    digits as f32 * 9.0 + unit.chars().map(|c| if c.is_ascii() { 13.0 } else { BODY_FONT }).sum::<f32>() + 1.0
+}
+
 /// The rows of list `id` in the tree, or none.
 fn rows_of(tree: &Tree, id: &str) -> Vec<ListRow> {
     match tree.find(id).map(|n| &n.kind) {
@@ -995,10 +1305,17 @@ fn rows_of(tree: &Tree, id: &str) -> Vec<ListRow> {
 
 type FieldSpecs = HashMap<String, (String, String, bool)>;
 
-/// The text fields (value, placeholder, masked), the lists (their rows) and the enabled buttons of a tree, by id.
-fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec<ListRow>>, buttons: &mut Vec<String>) {
+/// The text fields (value, placeholder, masked), the lists (their rows), the sliders and the enabled buttons and sliders
+/// of a tree, by id.
+fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec<ListRow>>, scales: &mut HashMap<String, Scale>, buttons: &mut Vec<String>) {
     match &node.kind {
-        Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect(c, fields, lists, buttons)),
+        Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect(c, fields, lists, scales, buttons)),
+        Kind::Slider { value, min, max, step, enabled, .. } => {
+            scales.insert(node.id.clone(), Scale { value: *value, min: *min, max: *max, step: *step, enabled: *enabled });
+            if *enabled {
+                buttons.push(node.id.clone());
+            }
+        }
         Kind::TextField { value, placeholder, masked } => {
             fields.insert(node.id.clone(), (value.clone(), placeholder.clone(), *masked));
         }
@@ -1031,6 +1348,24 @@ mod tests {
 
     fn node(id: &str, kind: Kind) -> Node {
         Node { id: id.into(), kind }
+    }
+
+    #[test]
+    fn a_place_on_the_track_is_the_nearest_step_or_the_end() {
+        let scale = |min, max, step| Scale { value: min, min, max, step, enabled: true };
+        let percent = scale(0, 100, 1);
+        assert_eq!([-1.0, 0.0, 0.404, 0.406, 1.0, 2.0].map(|p| percent.at(p)), [0, 0, 40, 41, 100, 100]);
+        // The end is there though no count of steps comes to it.
+        let odd = scale(1, 12, 5);
+        assert_eq!([0.0, 0.2, 0.3, 0.9, 0.96, 1.0].map(|p| odd.at(p)), [1, 1, 6, 11, 12, 12]);
+        assert_eq!(scale(0, 7, 50).at(0.4), 0);
+        assert_eq!(scale(0, 7, 50).at(0.6), 7);
+        assert_eq!(scale(0, 2_000_000_000, 1).at(90.0 / 100.0), 1_800_000_000);
+        let whole = scale(i32::MIN, i32::MAX, 1);
+        assert_eq!([0.0, 1.0].map(|p| whole.at(p)), [i32::MIN, i32::MAX]);
+        assert_eq!([whole.part(i32::MIN), whole.part(i32::MAX), percent.part(25)], [0.0, 1.0, 0.25]);
+        assert_eq!(["left", "right", "pagedown", "pageup", "home", "end"].map(|k| odd.key(6, k)), [Some(1), Some(11), Some(1), Some(12), Some(1), Some(12)]);
+        assert_eq!((whole.key(i32::MAX, "pageup"), whole.key(0, "up")), (Some(i32::MAX), None));
     }
 
     /// A zone takes a file by its name's extension, in any letter case, and every file when it lists none; nothing

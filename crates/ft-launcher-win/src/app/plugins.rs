@@ -763,6 +763,22 @@ pub fn move_selection(arrow: Arrow, selected: Option<usize>, rows: usize, picks:
     }
 }
 
+/// Whether `call` need not be handed on, since what waits behind it says all it says: a text before a text, and a slider's
+/// number before a newer one of the same slider with nothing but numbers between them.
+fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
+    fn slider(call: &Call) -> Option<&str> {
+        match call {
+            Call::Event { event: pui::Event::Slid { id, .. }, .. } => Some(id),
+            _ => None,
+        }
+    }
+    match (call, slider(call)) {
+        (Call::Input(_), _) => matches!(waiting.front(), Some(Call::Input(_))),
+        (_, Some(id)) => waiting.iter().map_while(slider).any(|newer| newer == id),
+        _ => false,
+    }
+}
+
 /// Whether a component's event still fits the tree on screen: the component is there, of the kind that tells such
 /// an event, enabled, and the row and the row button it names are its own. An event queued behind a tree that
 /// changed is not handed on when it no longer fits.
@@ -770,6 +786,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
     match event {
         pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })),
         pui::Event::Changed { id, .. } | pui::Event::Submitted { id, .. } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::TextField { .. })),
+        pui::Event::Slid { id, value, .. } => tree.slides_to(id, *value),
         pui::Event::RowClicked { list, row } => list_row(tree, list, row).is_some(),
         pui::Event::RowButton { list, row, button } => list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
@@ -1343,8 +1360,8 @@ impl PluginLoop {
         self.looked = false;
         let Some(mut call) = self.waiting.pop_front() else { return Turn::Did };
         let mut n = 1;
-        while matches!(call, Call::Input(_)) && matches!(self.waiting.front(), Some(Call::Input(_))) {
-            call = self.waiting.pop_front().expect("an input waits");
+        while gives_way(&call, &self.waiting) {
+            call = self.waiting.pop_front().expect("a newer one waits");
             n += 1;
         }
         let closing = matches!(call, Call::Close);
@@ -3339,13 +3356,18 @@ mod panel_tests {
     /// went, its field became something else, or its drop zone went (no file is handed over then).
     #[test]
     fn an_event_that_no_longer_fits_the_tree_is_dropped() {
-        let full = || {
+        let slider = |max, enabled| Kind::Slider { value: 0, min: 0, max, step: 1, shown: false, unit: String::new(), enabled };
+        let slid = |value| pui::Event::Slid { id: "s".into(), value, done: true };
+        let one = |enabled| Tree { root: node("s", slider(50, enabled)) };
+        assert!(event_fits(&one(true), &slid(50)) && !event_fits(&one(true), &slid(51)) && !event_fits(&one(false), &slid(50)));
+        let full = move || {
             node(
                 "root",
                 Kind::Column {
                     children: vec![
                         node("go", Kind::Button { label: "go".into(), enabled: true }),
                         node("f", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }),
+                        node("s", slider(100, true)),
                         node(
                             "l",
                             Kind::List {
@@ -3364,13 +3386,14 @@ mod panel_tests {
                 },
             )
         };
-        let bare = || {
+        let bare = move || {
             node(
                 "root",
                 Kind::Column {
                     children: vec![
                         node("go", Kind::Button { label: "go".into(), enabled: false }),
                         node("f", Kind::Text { text: String::new(), style: TextStyle::Body }),
+                        node("s", slider(50, true)),
                         node("l", Kind::List { rows: vec![] }),
                     ],
                 },
@@ -3393,6 +3416,7 @@ mod panel_tests {
             pui::Event::Clicked { id: "gone".into() },
             pui::Event::Changed { id: "f".into(), value: "x".into() },
             pui::Event::Submitted { id: "f".into(), value: "x".into() },
+            slid(60),
             pui::Event::RowClicked { list: "l".into(), row: "a".into() },
             pui::Event::RowButton { list: "l".into(), row: "a".into(), button: "rm".into() },
         ];
@@ -3410,6 +3434,60 @@ mod panel_tests {
         assert!(h.files.lock().unwrap().is_empty(), "no file was handed over");
         h.p.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of what waits the newest number of each slider is handed on, two sliders' by turns too, and none is taken past
+    /// something else the person did.
+    #[test]
+    fn a_waiting_number_gives_way_to_a_newer_one_of_its_slider() {
+        let slid = |id: &str, value| Call::Event { event: pui::Event::Slid { id: id.into(), value, done: true }, tree: 1 };
+        let click = || Call::Event { event: pui::Event::Clicked { id: "go".into() }, tree: 1 };
+        let mut waiting = VecDeque::from([slid("a", 10), slid("b", 20), slid("a", 30), slid("a", 31), click(), slid("a", 40), slid("b", 50), Call::Input("x".into()), Call::Input("y".into()), slid("b", 60)]);
+        let mut handed = Vec::new();
+        while let Some(call) = waiting.pop_front() {
+            if !gives_way(&call, &waiting) {
+                handed.push(match call {
+                    Call::Event { event: pui::Event::Slid { id, value, .. }, .. } => format!("{id}{value}"),
+                    Call::Input(text) => text,
+                    _ => "click".into(),
+                });
+            }
+        }
+        assert_eq!(handed, ["b20", "a31", "click", "a40", "b50", "y", "b60"]);
+    }
+
+    /// A slider dragged while the plug-in is at work: the numbers do not pile up, and the last ones get there.
+    #[test]
+    fn a_dragged_sliders_numbers_do_not_pile_up() {
+        let slider = |id: &str| node(id, Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
+        let tree = move || node("root", Kind::Column { children: vec![slider("a"), slider("b")] });
+        let (begun, at_work) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let mut h = scripted(Box::new(move |m, _| {
+            if let Got::Open = m {
+                return Ok(vec![ui(tree())]);
+            }
+            if let Got::Event(pui::Event::Slid { value: 1, .. }) = m {
+                begun.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+            Ok(Vec::new())
+        }));
+        assert!(h.p.open_row(0, "p").is_some());
+        h.p.settle();
+        let slid = |id: &str, value, done| pui::Event::Slid { id: id.into(), value, done };
+        h.p.panel_event(PanelEvent::Component(slid("a", 1, false)));
+        at_work.recv_timeout(Duration::from_secs(20)).unwrap();
+        for value in 2..40 {
+            h.p.panel_event(PanelEvent::Component(slid("a", value, false)));
+        }
+        h.p.panel_event(PanelEvent::Component(slid("a", 40, true)));
+        h.p.panel_event(PanelEvent::Component(slid("b", 3, true)));
+        go_on.send(()).unwrap();
+        h.p.settle();
+        let got: Vec<_> = h.seen.lock().unwrap().iter().filter_map(|m| if let Got::Event(e) = m { Some(e.clone()) } else { None }).collect();
+        assert_eq!(got, [slid("a", 1, false), slid("a", 40, true), slid("b", 3, true)]);
+        h.p.close();
     }
 
     /// Round 2, item 2: a drop's paths are looked at on the I/O thread: the ones the zone's extensions do not take,

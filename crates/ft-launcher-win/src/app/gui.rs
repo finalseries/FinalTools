@@ -798,9 +798,9 @@ fn on_event(event: InputEvent, at: u32) {
 
 /// Whether the plug-in gets what the person did in its panel. `shows` is false once a confirm step is over the panel: a
 /// press told before the next frame drew the step does nothing, since what it asked for could no longer be seen. A
-/// field's new text still goes, for the panel comes back with it.
+/// field's new text still goes, for the panel comes back with it, and so does a slider's number.
 fn panel_takes(event: &PanelEvent, shows: bool) -> bool {
-    shows || matches!(event, PanelEvent::Component(ft_plugin_core::ui::Event::Changed { .. }))
+    shows || matches!(event, PanelEvent::Component(ft_plugin_core::ui::Event::Changed { .. } | ft_plugin_core::ui::Event::Slid { .. }))
 }
 
 /// A click on the brand logo: the input window hides and the management centre opens on 指令, as a click on a
@@ -986,7 +986,8 @@ mod tests {
             PanelEvent::Dropped { id: "d".into(), paths: vec!["a.png".into()] },
         ];
         assert!(presses.iter().all(|e| panel_takes(e, true) && !panel_takes(e, false)));
-        assert!(panel_takes(&changed, true) && panel_takes(&changed, false));
+        let slid = PanelEvent::Component(Event::Slid { id: "s".into(), value: 1, done: true });
+        assert!([changed, slid].iter().all(|e| panel_takes(e, true) && panel_takes(e, false)));
     }
 
     /// Fix round 1, item 4: Shift+F10 on a selected plug-in row opens no item menu of the session's pick under it.

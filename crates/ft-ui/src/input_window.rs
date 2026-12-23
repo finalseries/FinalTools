@@ -362,7 +362,7 @@ impl InputWindow {
                     cx.stop_propagation();
                     return;
                 }
-                "tab" | "up" | "down" | "left" | "right" | "enter" if !m.control && !m.alt => {
+                "tab" | "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "enter" if !m.control && !m.alt => {
                     let (took, to_box) = self.panel.key(Stroke { key, shift: m.shift }, &tree, in_box, &self.host, window, cx);
                     if took == Took::Handled {
                         if to_box {
@@ -1084,6 +1084,10 @@ mod tests {
         }
     }
 
+    fn slider(id: &str, value: i32, enabled: bool) -> Node {
+        node(id, Kind::Slider { value, min: 0, max: 100, step: 1, shown: true, unit: "%".into(), enabled })
+    }
+
     /// One of every component: the panel of the tests.
     fn every_kind(go_label: &str, field_value: &str, multiple: bool) -> Tree {
         Tree {
@@ -1106,6 +1110,8 @@ mod tests {
                         node("files", Kind::List { rows: vec![row("f1", "a.png", &["remove", "open"]), row("f2", "b.png", &["remove"]), row("f3", "c.png", &[])] }),
                         node("p", Kind::Progress { value: Some(0.5) }),
                         node("busy", Kind::Progress { value: None }),
+                        // Off, so that the list stays the last control.
+                        slider("slide", 40, false),
                         node("pic", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(7) }, caption: "预览".into() }),
                         node("sep", Kind::Divider),
                         node("hint", Kind::Text { text: "一行\n两行".into(), style: TextStyle::Hint }),
@@ -1151,7 +1157,7 @@ mod tests {
     fn every_component_is_drawn_and_a_click_names_its_ids(cx: &mut TestAppContext) {
         let host = PanelHost::open(every_kind("开始", "", true));
         let (_shared, view, window) = panel_window(cx, host.clone());
-        for id in ["title", "bar", "name", "go", "off", "drop", "files", "p", "busy", "pic", "sep", "hint", "files/f1", "files/f1/remove", "files/f1/open", "files/f2"] {
+        for id in ["title", "bar", "name", "go", "off", "drop", "files", "p", "busy", "slide", "slide/track", "pic", "sep", "hint", "files/f1", "files/f1/remove", "files/f1/open", "files/f2"] {
             centre_of(cx, &view, id);
         }
         let title = centre_of(cx, &view, "title");
@@ -1171,6 +1177,317 @@ mod tests {
         cx.simulate_click(remove, Modifiers::none());
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: "f1".into(), button: "remove".into() })], "the button, not the row too");
         assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("files")), Some("f1".into()), "the click selected its row");
+    }
+
+    /// A slider goes where the pointer presses its track and follows it outside, stays where it was left while trees come,
+    /// and tells the last number once more when it is let go.
+    #[gpui::test]
+    fn a_slider_follows_the_pointer_until_it_is_let_go(cx: &mut TestAppContext) {
+        let tree = |a, b| Tree { root: node("root", Kind::Column { children: vec![slider("a", a, true), slider("b", b, false), node("f", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false })] }) };
+        let host = PanelHost::open(tree(40, 10));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let track = |id: &str, cx: &mut gpui::VisualTestContext| view.read_with(cx, |v, _| v.panel.drawn(&format!("{id}/track"))).unwrap();
+        let at = |id: &str, cx: &mut gpui::VisualTestContext| view.read_with(cx, |v, _| v.panel.slid(id)).unwrap();
+        let slid = |value, done| PanelEvent::Component(pui::Event::Slid { id: "a".into(), value, done });
+        let a = track("a", cx);
+        let place = |part: f32| point(a.left() + px(8.0) + (a.size.width - px(16.0)) * part, a.center().y);
+        let (left, none) = (Some(MouseButton::Left), Modifiers::none());
+        host.told();
+        cx.simulate_mouse_down(place(0.7), MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(70, false)]);
+        assert_eq!(focused_control(cx, &view, window), Some("a".into()));
+        // The keys leave the one that is held alone, and move another that has the focus.
+        cx.simulate_keystrokes("right");
+        assert_eq!((host.told().len(), at("a", cx)), (0, 70));
+        // Far outside the slider, and past its end.
+        cx.simulate_mouse_move(point(place(0.55).x, a.bottom() + px(200.0)), left, none);
+        cx.simulate_mouse_move(point(a.right() + px(500.0), a.top()), left, none);
+        assert_eq!(host.told(), [slid(55, false), slid(100, false)]);
+        // The plug-in's own numbers meanwhile are not taken for the pointer's.
+        *host.tree.borrow_mut() = Some(Rc::new(tree(56, 20)));
+        redraw(cx, &view, window);
+        assert_eq!((at("a", cx), at("b", cx)), (100, 20));
+        cx.simulate_mouse_move(place(0.6), left, none);
+        cx.simulate_mouse_up(place(0.6), MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(60, false), slid(60, true)]);
+        cx.simulate_mouse_move(place(0.1), None, none);
+        assert_eq!((host.told(), at("a", cx)), (vec![], 60));
+        // It stays while the tree says what it said, and goes with the next number.
+        *host.tree.borrow_mut() = Some(Rc::new(tree(56, 30)));
+        redraw(cx, &view, window);
+        assert_eq!((at("a", cx), at("b", cx)), (60, 30));
+        *host.tree.borrow_mut() = Some(Rc::new(tree(61, 30)));
+        redraw(cx, &view, window);
+        assert_eq!(at("a", cx), 61);
+
+        // The thumb taken off its middle moves with the pointer, not to it; pressed and let go it tells nothing.
+        let off = place(0.61).x + px(5.0);
+        cx.simulate_mouse_down(point(off, a.center().y), MouseButton::Left, none);
+        cx.simulate_mouse_up(point(off, a.center().y), MouseButton::Left, none);
+        assert_eq!(host.told(), []);
+        cx.simulate_mouse_down(point(off, a.center().y), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(place(0.8).x + px(5.0), a.center().y), left, none);
+        // The release went to another window.
+        cx.simulate_mouse_move(place(0.2), None, none);
+        assert_eq!(host.told(), [slid(80, false), slid(80, true)]);
+        // Let go where no move told of.
+        cx.simulate_mouse_down(place(0.8), MouseButton::Left, none);
+        cx.simulate_mouse_up(place(0.5), MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(50, false), slid(50, true)]);
+
+        // A number between two steps stays until the thumb goes to a side.
+        let coarse = Kind::Slider { value: 3, min: 0, max: 7, step: 50, shown: false, unit: String::new(), enabled: true };
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![node("a", coarse)] }) }));
+        redraw(cx, &view, window);
+        // With no number beside it, its track is longer.
+        let wide = track("a", cx);
+        let on = point(wide.left() + px(8.0) + (wide.size.width - px(16.0)) * (3.0 / 7.0), wide.center().y);
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_move(point(on.x, on.y + px(40.0)), left, none);
+        cx.simulate_mouse_up(point(on.x, on.y + px(50.0)), MouseButton::Left, none);
+        assert_eq!(host.told(), []);
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_move(point(on.x - px(20.0), on.y), left, none);
+        cx.simulate_mouse_up(on, MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(0, false), slid(0, true)]);
+
+        // Its number comes out beside it, which makes the track shorter, while the pointer stays where it is.
+        let alone = |shown| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 20, min: 0, max: 100, step: 1, shown, unit: String::new(), enabled: true })] }) };
+        *host.tree.borrow_mut() = Some(Rc::new(alone(false)));
+        redraw(cx, &view, window);
+        let middle = track("a", cx).center();
+        cx.simulate_mouse_down(middle, MouseButton::Left, none);
+        *host.tree.borrow_mut() = Some(Rc::new(alone(true)));
+        redraw(cx, &view, window);
+        assert!(track("a", cx).size.width < wide.size.width);
+        cx.simulate_mouse_up(middle, MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(50, false), slid(50, true)]);
+
+        // The keys move another slider while this one is held.
+        let two = Tree { root: node("root", Kind::Column { children: vec![slider("b", 10, true), slider("a", 40, true)] }) };
+        *host.tree.borrow_mut() = Some(Rc::new(two));
+        redraw(cx, &view, window);
+        let held = track("a", cx).center();
+        cx.simulate_mouse_down(held, MouseButton::Left, none);
+        host.told();
+        cx.simulate_keystrokes("shift-tab right");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Slid { id: "b".into(), value: 11, done: true })]);
+        cx.simulate_mouse_up(held, MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(50, true)]);
+
+        // The release went to another window, and the next that is heard is a press on the other slider.
+        cx.simulate_mouse_down(point(place(0.3).x, held.y), MouseButton::Left, none);
+        let other = track("b", cx).center();
+        cx.simulate_mouse_down(other, MouseButton::Left, none);
+        cx.simulate_mouse_up(other, MouseButton::Left, none);
+        let of_b = |done| PanelEvent::Component(pui::Event::Slid { id: "b".into(), value: 50, done });
+        assert_eq!(host.told(), [slid(30, false), slid(30, true), of_b(false), of_b(true)]);
+
+        // Beside the round thumb, a little lower than its middle, is the track.
+        let fine = node("a", Kind::Slider { value: 500, min: 0, max: 1000, step: 1, shown: false, unit: String::new(), enabled: true });
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![fine] }) }));
+        redraw(cx, &view, window);
+        let middle = track("a", cx).center();
+        cx.simulate_click(point(middle.x + px(7.0), middle.y + px(2.0)), none);
+        assert_eq!(host.told(), [], "on the thumb");
+        cx.simulate_click(point(middle.x + px(8.0), middle.y + px(2.0)), none);
+        assert_eq!(host.told(), [slid(504, false), slid(504, true)]);
+
+        // The slider goes no further than here any more: it is where the plug-in has it, which hears of no number the
+        // person did not choose.
+        let to = |max| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 0, min: 0, max, step: 1, shown: true, unit: "%".into(), enabled: true })] }) };
+        *host.tree.borrow_mut() = Some(Rc::new(to(100)));
+        redraw(cx, &view, window);
+        cx.simulate_mouse_down(place(0.0), MouseButton::Left, none);
+        cx.simulate_mouse_move(place(0.8), left, none);
+        assert_eq!(host.told(), [slid(80, false)]);
+        *host.tree.borrow_mut() = Some(Rc::new(to(50)));
+        redraw(cx, &view, window);
+        assert_eq!(at("a", cx), 0);
+        cx.simulate_mouse_up(place(0.8), MouseButton::Left, none);
+        assert_eq!(host.told(), []);
+
+        // On a long scale the number is exact to the step: 90 of 100 units along.
+        let long = node("a", Kind::Slider { value: 0, min: 0, max: 2_000_000_000, step: 1, shown: false, unit: String::new(), enabled: true });
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![long] }) }));
+        redraw(cx, &view, window);
+        let long = track("a", cx);
+        let along = ((f32::from(long.size.width) - 16.0) * 0.9).round();
+        cx.simulate_click(point(long.left() + px(8.0 + along), long.center().y), none);
+        let exact = (f64::from(along) / f64::from(f32::from(long.size.width) - 16.0) * 2e9).round() as i32;
+        assert_eq!(host.told(), [slid(exact, false), slid(exact, true)]);
+        // Taken there, a place further and back again, it is the same number.
+        let thumb = point(long.left() + px(8.0 + along), long.center().y);
+        cx.simulate_mouse_down(thumb, MouseButton::Left, none);
+        cx.simulate_mouse_move(point(thumb.x + px(1.0), thumb.y), left, none);
+        cx.simulate_mouse_up(thumb, MouseButton::Left, none);
+        let further = (f64::from(along + 1.0) / f64::from(f32::from(long.size.width) - 16.0) * 2e9).round() as i32;
+        assert_eq!(host.told(), [slid(further, false), slid(exact, false), slid(exact, true)]);
+
+        // From a number between two steps it goes the pointer's way or stays, never the other.
+        let between = node("a", Kind::Slider { value: 70, min: 0, max: 100, step: 30, shown: false, unit: String::new(), enabled: true });
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![between] }) }));
+        redraw(cx, &view, window);
+        let long = track("a", cx);
+        let thumb = |part: f32| point(long.left() + px(8.0) + (long.size.width - px(16.0)) * part, long.center().y);
+        cx.simulate_mouse_down(thumb(0.7), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(thumb(0.7).x + px(1.0), long.center().y), left, none);
+        cx.simulate_mouse_move(thumb(0.74), left, none);
+        assert_eq!((host.told().len(), at("a", cx)), (0, 70));
+        cx.simulate_mouse_move(thumb(0.76), left, none);
+        cx.simulate_mouse_move(thumb(0.74), left, none);
+        cx.simulate_mouse_up(thumb(0.74), MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(90, false), slid(60, false), slid(60, true)]);
+
+        // A track that gets shorter, or a scale that gets longer, under a thumb that is held: it goes on from its number, the
+        // way the pointer goes.
+        for (shown, max) in [(true, 100), (false, 200)] {
+            *host.tree.borrow_mut() = Some(Rc::new(alone(false)));
+            redraw(cx, &view, window);
+            let middle = track("a", cx).center();
+            cx.simulate_mouse_down(middle, MouseButton::Left, none);
+            assert_eq!(host.told(), [slid(50, false)]);
+            let mut other = alone(shown);
+            let Kind::Column { children } = &mut other.root.kind else { panic!() };
+            let Kind::Slider { max: to, .. } = &mut children[0].kind else { panic!() };
+            *to = max;
+            *host.tree.borrow_mut() = Some(Rc::new(other));
+            redraw(cx, &view, window);
+            let step = (track("a", cx).size.width - px(16.0)) / max as f32;
+            cx.simulate_mouse_move(point(middle.x - step, middle.y), left, none);
+            cx.simulate_mouse_up(point(middle.x - step * 3.0, middle.y), MouseButton::Left, none);
+            assert_eq!(host.told(), [slid(49, false), slid(47, false), slid(47, true)], "{shown} {max}");
+        }
+
+        // Held while the plug-in puts it elsewhere, the release lost, and pressed again before the next frame: the thumb is
+        // still where it is seen, so it is held, not sent there; and it goes to the plug-in's number in the end.
+        let of = |value| Tree { root: node("root", Kind::Column { children: vec![slider("a", value, true)] }) };
+        *host.tree.borrow_mut() = Some(Rc::new(of(40)));
+        redraw(cx, &view, window);
+        let thumb = place(0.4);
+        cx.simulate_mouse_down(thumb, MouseButton::Left, none);
+        *host.tree.borrow_mut() = Some(Rc::new(of(80)));
+        redraw(cx, &view, window);
+        cx.simulate_mouse_down(point(thumb.x + px(5.0), thumb.y), MouseButton::Left, none);
+        assert_eq!((host.told().len(), at("a", cx)), (0, 40));
+        cx.simulate_mouse_up(point(thumb.x + px(5.0), thumb.y), MouseButton::Left, none);
+        redraw(cx, &view, window);
+        assert_eq!((host.told().len(), at("a", cx)), (0, 80));
+
+        // Taken and let go where it was, while the plug-in puts it elsewhere.
+        *host.tree.borrow_mut() = Some(Rc::new(tree(41, 30)));
+        redraw(cx, &view, window);
+        cx.simulate_mouse_down(place(0.41), MouseButton::Left, none);
+        *host.tree.borrow_mut() = Some(Rc::new(tree(61, 30)));
+        redraw(cx, &view, window);
+        assert_eq!(at("a", cx), 41);
+        cx.simulate_mouse_up(place(0.41), MouseButton::Left, none);
+        assert_eq!((host.told().len(), at("a", cx)), (0, 61));
+
+        // One that is switched off, or gone, under the pointer is held no more.
+        cx.simulate_mouse_down(place(0.3), MouseButton::Left, none);
+        host.told();
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![slider("a", 61, false)] }) }));
+        redraw(cx, &view, window);
+        cx.simulate_mouse_move(place(0.5), left, none);
+        cx.simulate_mouse_up(place(0.5), MouseButton::Left, none);
+        cx.simulate_mouse_down(place(0.9), MouseButton::Left, none);
+        cx.simulate_mouse_up(place(0.9), MouseButton::Left, none);
+        assert_eq!((host.told(), at("a", cx)), (vec![], 61));
+    }
+
+    /// The longest numbers and units beside sliders that share a row leave each a track to be dragged on.
+    #[gpui::test]
+    fn a_slider_with_little_room_still_has_its_track(cx: &mut TestAppContext) {
+        let long = |id: &str| node(id, Kind::Slider { value: i32::MIN, min: i32::MIN, max: i32::MAX, step: 1, shown: true, unit: "WWWWWWWW".into(), enabled: true });
+        let host = PanelHost::open(Tree { root: node("root", Kind::Row { children: ["a", "b", "c", "d", "e", "f", "g", "h"].map(long).to_vec() }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        host.told();
+        for id in ["a", "h"] {
+            let place = |of: &str| view.read_with(cx, |v, _| v.panel.drawn(of)).unwrap();
+            let (track, whole) = (place(&format!("{id}/track")), place(id));
+            assert!(whole.size.width < px(260.0) && track.size.width >= px(64.0) && track.right() <= whole.right(), "{track:?} in {whole:?}");
+            cx.simulate_click(track.center(), Modifiers::none());
+            assert_eq!(host.told().len(), 2);
+        }
+    }
+
+    /// More sliders than fit side by side go on under the others, in a row within a row too: each has its whole track, and
+    /// none lies on another.
+    #[gpui::test]
+    fn sliders_with_no_room_go_under_the_others(cx: &mut TestAppContext) {
+        let ids: Vec<String> = (0..60).map(|i| format!("s{i}")).collect();
+        let row = |id: &str, of: &[String]| node(id, Kind::Row { children: of.iter().map(|i| node(i, Kind::Slider { value: 50, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true })).collect() });
+        for root in [row("root", &ids), node("root", Kind::Row { children: vec![row("one", &ids[..29]), row("two", &ids[29..])] })] {
+            let host = PanelHost::open(Tree { root });
+            let (_shared, view, window) = panel_window(cx, host.clone());
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let whole = view.read_with(cx, |v, _| v.panel.drawn("root")).unwrap();
+            let tracks: Vec<_> = ids.iter().map(|id| view.read_with(cx, |v, _| v.panel.drawn(&format!("{id}/track"))).unwrap()).collect();
+            for (i, t) in tracks.iter().enumerate() {
+                assert!(t.size.width >= px(64.0) && t.left() >= whole.left() && t.right() <= whole.right(), "{i}: {t:?} in {whole:?}");
+                assert!(tracks[..i].iter().all(|o| !o.intersects(t)), "{i}: {t:?}");
+            }
+            host.told();
+            for i in [0, 28, 29, 59] {
+                for (x, value) in [(tracks[i].left() + px(1.0), 0), (tracks[i].right() - px(1.0), 100)] {
+                    cx.simulate_click(point(x, tracks[i].center().y), Modifiers::none());
+                    let slid = |done| PanelEvent::Component(pui::Event::Slid { id: ids[i].clone(), value, done });
+                    assert_eq!(host.told(), [slid(false), slid(true)]);
+                }
+            }
+        }
+    }
+
+    /// Where the sliders of a row take all of its width but nothing, what else stretches there goes under them.
+    #[gpui::test]
+    fn a_field_among_sliders_keeps_its_width(cx: &mut TestAppContext) {
+        let field = |id: &str| node(id, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
+        for sliders in 20..32 {
+            let mut children: Vec<_> = (0..sliders).map(|i| slider(&format!("s{i}"), 50, true)).collect();
+            children.insert(3, field("early"));
+            children.extend([field("late"), node("text", Kind::Text { text: "名称".into(), style: TextStyle::Body })]);
+            let ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
+            let host = PanelHost::open(Tree { root: node("root", Kind::Row { children }) });
+            let (_shared, view, _) = panel_window(cx, host);
+            let drawn = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+            let whole = drawn("root");
+            for id in ids {
+                let at = drawn(&id);
+                assert!(at.size.width >= px(64.0) && at.right() <= whole.right(), "{sliders} {id}: {at:?} in {whole:?}");
+            }
+        }
+    }
+
+    /// The keys move the slider that has the focus, each telling its number once, and go past one that is switched off;
+    /// one out of sight is brought back first.
+    #[gpui::test]
+    fn the_keys_move_the_focused_slider(cx: &mut TestAppContext) {
+        let mut children = vec![slider("a", 40, true), slider("off", 10, false)];
+        children.extend((0..40).map(|i| node(&format!("t{i}"), Kind::Text { text: "x".into(), style: TextStyle::Body })));
+        children.push(node("last", Kind::Button { label: "x".into(), enabled: true }));
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let keys = |keys: &str, cx: &mut TestAppContext| {
+            host.told();
+            cx.simulate_keystrokes(window, keys);
+            let slid = |e| if let PanelEvent::Component(pui::Event::Slid { id, value, done: true }) = e { (id, value) } else { panic!("{e:?}") };
+            host.told().into_iter().map(slid).map(|(id, value)| { assert_eq!(id, "a"); value }).collect::<Vec<_>>()
+        };
+        assert_eq!(keys("tab", cx), [0i32; 0]);
+        assert_eq!(focused_control(cx, &view, window), Some("a".into()));
+        assert_eq!(keys("left right right pagedown pageup pageup", cx), [39, 40, 41, 31, 41, 51]);
+        assert_eq!(keys("end right end home left home enter", cx), [100, 0], "nothing is told where nothing moves");
+        view.read_with(cx, |v, _| v.panel.set_scroll_offset(point(px(0.0), px(-10_000.0))));
+        redraw(cx, &view, window);
+        assert_eq!(keys("right", cx), [0i32; 0]);
+        redraw(cx, &view, window);
+        assert_eq!(view.read_with(cx, |v, _| v.panel.scroll_offset()).y, px(-crate::plugin_panel::PAD), "only brought into sight, by the least amount");
+        assert_eq!(keys("right down", cx), [1]);
+        assert_eq!(focused_control(cx, &view, window), Some("last".into()), "past the one that is switched off");
+        assert_eq!(keys("home", cx), [0i32; 0], "a button's no key");
     }
 
     /// The × beside the plug-in's name closes the plug-in: a click on it is told once, with the box's text kept for the

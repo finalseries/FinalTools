@@ -30,13 +30,14 @@ The plug-in says what is there and what it says; the panel decides the rest.
 
 | Component | Drawn as |
 | --- | --- |
-| `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a text field, drop zone, list, progress bar or text stretches and a button keeps its width |
+| `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a text field, drop zone, list, progress bar, slider or text stretches and a button keeps its width; what stretches gets at least 64 units, and what has no room beside the others goes on under them |
 | `text` | `body` 15 px in the text colour, `title` 17 px semibold, `hint` 12 px in the secondary colour; line breaks are kept, long lines wrap |
 | `button` | 30 units high, a hairline border, the label; the border takes the accent while it has the focus; disabled is drawn in the disabled colour and takes no click |
 | `text_field` | The crate's own `text_field` (caret, selection, clipboard, undo, the input method) in a 30 unit bordered box, the value's length limit the model's. A `masked` one (a secret such as a service key) draws a dot for each character; its text cannot be copied or cut out (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), the word keys and a double click go to the ends rather than stopping at blanks, and the plug-in still gets the value in its events. A new tree can switch it either way; the typed text stays |
 | `drop_zone` | 88 units high, a dashed border, the label centred; the border takes the accent and the box the hover tint while files are dragged over it |
 | `list` | Rows 44 units high like the result rows (an icon when any row has one, the title over the subtitle, the right-hand text, the row buttons), at most 6 rows tall and scrolling for the rest (`uniform_list`, so a thousand rows cost what six do); the selected row is filled with the accent while the list has the focus, and the chosen row button is outlined |
 | `progress` | A 6 unit track in the placeholder colour with the accent filling `value` of it; with no value a third of the track sweeps across every 1.4 s |
+| `slider` | 30 units high: the same 6 unit track, filled with the accent up to a round 16 unit thumb, which has a ring in the text colour while the slider has the focus; the number and its unit at the right when `shown`, in a width that fits the longest, so the track does not change its length, but cut off where the track would get under 64 units; disabled is drawn in the disabled colour and takes no press |
 | `picture` | 160 units high, scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there |
 | `divider` | A hairline in the border colour |
 
@@ -51,16 +52,18 @@ and the panel scrolls for whatever wraps longer than the estimate.
 
 ## 3. Keyboard and focus
 
-The focus is GPUI's own. The input box, the enabled buttons, the text fields and the lists with rows are the stops,
+The focus is GPUI's own. The input box, the enabled buttons and sliders, the text fields and the lists with rows are the stops,
 in the tree's order, each control with a focus handle the panel keeps by its id. The input window takes every key
 first (as it did before) and, while a panel is open:
 
 - **Esc** goes to the host wherever the focus is; the host closes the panel.
 - **Tab** and **Shift+Tab** move through the box and the controls round and round.
-- **Down** and **Up** do the same from the box, a button or a text field; inside a list they move the selected row
+- **Down** and **Up** do the same from the box, a button, a slider or a text field; inside a list they move the selected row
   (and stop at the ends).
 - **Left** and **Right** in a list choose between the row and its buttons; the chosen button is kept by its id, so
   a tree that reorders the row's buttons leaves the same one chosen (one that went makes the row the choice).
+- **Left** and **Right** move a focused slider one step, **Page Down** and **Page Up** ten, **Home** and **End** to its ends.
+  One that is out of sight is brought back by the first key, which does not move it.
 - **Enter** presses the focused button, submits the focused text field (`submitted` with its text), or takes the
   chosen row (`row_clicked`) or row button (`row_button`); in the input box it is told to the host, which does
   nothing with it while a panel is open. A focused control scrolled out of sight since it took the focus (by the
@@ -77,9 +80,15 @@ A click on a button, a row or a row button gives its control the focus too, so t
 the pointer was. A control the keyboard moves the focus to (Tab, Shift+Tab, the arrows, a list's row) is scrolled
 into sight by the least amount, by where the last frame drew it, so a long panel always shows what has the focus.
 
+**A slider under the pointer.** A press on the track brings the thumb there; a press on the thumb takes it where it is, so
+it does not jump. From then on it follows the pointer, also outside the slider and the window, until the left button is let
+go; a release that went to another window is noticed at the next move or press. It never goes against the pointer: from a number between two
+steps, to the next one that way. Each number it comes to is told once, and the last
+again with `done`. The wheel over a slider scrolls the panel.
+
 **A new tree keeps the state.** A plug-in replaces its whole tree on every change, so the panel keeps by id what the
 tree does not say: a text field's text and caret while the tree's `value` is the one it had before (a `value` that
-changed replaces the text, caret at the end), a list's selected row and chosen button, the focused control, and the
+changed replaces the text, caret at the end), a slider's number by the same rule, a list's selected row and chosen button, the focused control, and the
 panel's scroll offset. A focused control that is not in the new tree hands the focus back to the box. A panel that
 closed leaves nothing behind.
 
