@@ -200,12 +200,12 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     let next = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
     let setup_next = compile(&scratch, &next, exe, &tmp.join("out-next"));
 
-    // Install into the temporary folder: the launcher, the licences and the uninstaller; no uninstall entry.
+    // Install into the temporary folder: the launcher, the licence, the notice and the uninstaller; no uninstall entry.
     let app = tmp.join("app");
     install(&setup, &app, &tmp.join("setup-1.log"));
     let size = std::fs::metadata(exe).unwrap().len();
     assert_eq!(std::fs::metadata(app.join("finaltools.exe")).unwrap().len(), size, "the same file");
-    assert!(app.join("LICENSE-MIT").is_file() && app.join("LICENSE-APACHE").is_file(), "the licences");
+    assert!(app.join("LICENSE-APACHE").is_file() && app.join("NOTICE").is_file(), "the licence and the notice");
     assert!(reg(&["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FinalToolsTest_is1"]).is_none(), "no uninstall entry");
 
     // The choices for the next start: a first silent install has the default plug-in.
@@ -215,11 +215,13 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     assert_eq!(chosen().as_deref(), Some(&["plugin\ttinyimg".to_string()][..]));
 
     // An upgrade in place: the next version over the first, into the same folder, one uninstall log.
+    // The MIT text an older version left is taken away.
     std::fs::write(app.join("stale.txt"), b"not ours").unwrap();
+    std::fs::write(app.join("LICENSE-MIT"), b"from an older version").unwrap();
     install(&setup_next, &app, &tmp.join("setup-upgrade.log"));
     assert_eq!(std::fs::metadata(app.join("finaltools.exe")).unwrap().len(), size, "the launcher replaced in place");
     let after = names(&app);
-    assert_eq!(after, ["LICENSE-APACHE", "LICENSE-MIT", "finaltools.exe", "stale.txt", "unins000.dat", "unins000.exe"], "one uninstall log, nothing doubled");
+    assert_eq!(after, ["LICENSE-APACHE", "NOTICE", "finaltools.exe", "stale.txt", "unins000.dat", "unins000.exe"], "one uninstall log, nothing doubled");
 
     // What an earlier install left there is not a silent update's; one run by the installer's own window, as here, is
     // given what the person chose, and says how far it is.
@@ -269,7 +271,7 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     assert!(scratch.key.value().is_some_and(|v| v.contains("elsewhere")), "the foreign Run value is kept");
     assert_eq!(names(&data), ["backup.json", "launcher"], "the data root is untouched");
     assert!(data.join("launcher").join("settings.json").is_file());
-    assert!(!app.join("unins000.exe").exists() && !app.join("LICENSE-MIT").exists(), "the installed files are gone");
+    assert!(!app.join("unins000.exe").exists() && !app.join("LICENSE-APACHE").exists() && !app.join("NOTICE").exists(), "the installed files are gone");
     assert!(app.join("stale.txt").is_file(), "a file the installer did not put there stays");
     std::fs::remove_dir_all(&app).unwrap();
 
