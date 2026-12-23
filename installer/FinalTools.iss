@@ -97,14 +97,18 @@ CreateUninstallRegKey=no
 [Languages]
 Name: "zh_cn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
+[InstallDelete]
+; Versions up to 0.7.0 were also under MIT and put its text here; an upgrade takes it away.
+Type: files; Name: "{app}\LICENSE-MIT"
+
 [Files]
 ; First: Setup unpacks it before anything else, and files before it would have to be unpacked with it.
 Source: "{#ExePath}"; DestDir: "{app}"; DestName: "finaltools.exe"; Flags: ignoreversion
 #ifdef ShotPath
 Source: "{#ShotPath}"; DestDir: "{app}"; DestName: "ft-screenshot.exe"; Flags: ignoreversion
 #endif
-Source: "{#SourcePath}\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourcePath}\..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 
 #ifndef TEST
 [Icons]
