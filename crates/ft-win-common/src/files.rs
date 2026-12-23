@@ -1,33 +1,35 @@
 //! File helpers: a write that replaces a file whole, and setting aside a file that could not be used.
 
-use std::fs::OpenOptions;
+use std::fs::File;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Write as _};
-use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-
-/// Writes `text` to a temporary file beside `path` (its name and `.tmp`), then renames it over `path`. One at a time in
-/// this process. Another process that writes the same file meanwhile fails: the temporary file is this one's until it has
-/// its new name. `path` itself may not end in `.tmp`, which is for these: it could be another file's temporary one.
+/// Writes `text` to a new file beside `path` (the first of [`temps`] that is free), then renames it over `path`. One at a
+/// time in this process. When it fails, `path` is as it was and the new file is gone.
 pub fn write_replace(path: &Path, text: &str) -> io::Result<()> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut tmp = path.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_os_string();
-    // As Windows takes the name: without the dots and spaces at its end, in any case.
-    if tmp.to_string_lossy().trim_end_matches(['.', ' ']).to_ascii_lowercase().ends_with(".tmp") {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    tmp.push(".tmp");
-    let tmp = path.with_file_name(tmp);
-    // Nobody else may write while this is open; the rename may go on under it.
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).open(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    std::fs::rename(&tmp, path)?;
+    let make = |temp: PathBuf| match File::create_new(&temp) {
+        // Whatever has the name: for a folder Windows says that access is denied.
+        Err(_) if temp.symlink_metadata().is_ok() => None,
+        made => Some(made.map(|file| (temp, file))),
+    };
+    let (temp, mut file) = temps(path).find_map(make).unwrap_or_else(|| Err(io::ErrorKind::AlreadyExists.into()))?;
+    let written = file.write_all(text.as_bytes());
     drop(file);
-    Ok(())
+    written.and_then(|()| std::fs::rename(&temp, path)).inspect_err(|_| drop(std::fs::remove_file(&temp)))
+}
+
+/// Where [`write_replace`] makes its new file for `path`: short names, whatever the length of `path`'s own, and more than
+/// one, since another process may be writing, or have been ended while it was. A test that takes them all makes it fail.
+pub fn temps(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let mut hasher = DefaultHasher::new();
+    path.file_name().hash(&mut hasher);
+    let name = hasher.finish();
+    (0..100).map(move |n| path.with_file_name(format!(".{name:016x}-{n}.tmp")))
 }
 
 /// What tells the folder `path` from any other on this machine: its volume, its number there and when it was made. A
@@ -95,18 +97,32 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), text(name, 49));
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file is left");
-        // Another process at the same file.
-        let theirs = OpenOptions::new().write(true).create(true).truncate(true).open(dir.join("a.json.tmp")).unwrap();
-        assert!(write_replace(&dir.join("a.json"), "x").is_err());
-        write_replace(&dir.join("a.txt"), &text("a.txt", 49)).unwrap();
-        drop(theirs);
-        assert_eq!(std::fs::read_to_string(dir.join("a.json")).unwrap(), text("a.json", 49));
-        write_replace(&dir.join("a.json"), "x").unwrap();
-        // One that another's temporary file would take the place of.
-        for name in ["a.txt.tmp", "a.TMP", ".tmp", ".TMP", "a.tmp. "] {
-            assert_eq!(write_replace(&dir.join(name), "x").unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
-        }
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "and nothing is made");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_there_is_never_the_temporary_one() {
+        let dir = std::env::temp_dir().join(format!("ft-write-replace-taken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        let count = || std::fs::read_dir(&dir).unwrap().count();
+        // One like another writer's, and one that is named as such files used to be.
+        let theirs = [temps(&path).next().unwrap(), dir.join("a.txt.tmp"), dir.join("a.json.tmp")];
+        theirs.iter().for_each(|t| std::fs::write(t, "theirs").unwrap());
+        write_replace(&path, "mine").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        assert!(theirs.iter().all(|t| std::fs::read_to_string(t).unwrap() == "theirs") && count() == 4);
+        // Not written: nothing is left of it, and what was there stays.
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(write_replace(&folder, "x").is_err() && folder.is_dir() && count() == 5);
+        temps(&path).skip(1).for_each(|t| std::fs::create_dir(t).unwrap());
+        assert_eq!(write_replace(&path, "x").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        // The longest name there may be.
+        let long = dir.join("b".repeat(255));
+        write_replace(&long, "long").unwrap();
+        assert_eq!(std::fs::read_to_string(&long).unwrap(), "long");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

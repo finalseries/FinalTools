@@ -338,14 +338,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A settings file that cannot be written (a folder has the name it is written under first): the choice stays for
+    /// Until [`unblock`] `file` cannot be written.
+    fn block(file: &Path) {
+        ft_win_common::files::temps(file).for_each(|t| std::fs::create_dir(t).unwrap());
+    }
+
+    fn unblock(file: &Path) {
+        ft_win_common::files::temps(file).for_each(|t| std::fs::remove_dir(t).unwrap());
+    }
+
+    /// A settings file that cannot be written (folders have the names it is written under first): the choice stays for
     /// the next start, past what becomes of the plug-ins, and holds for this one.
     #[test]
     fn a_hotkey_that_could_not_be_saved_waits_for_the_next_start() {
         let dir = folder("unsaved");
-        let blocked = |file: &str| dir.join(file).with_extension("json.tmp");
         for file in [Group::Launcher.file(), "screenshot.json"] {
-            std::fs::create_dir_all(blocked(file)).unwrap();
+            block(&dir.join(file));
         }
         let text = format!("summon\t{}\ncapture\t{}\ntake_back\nplugin\ttinyimg\n", pack(K), pack(SHOT));
         std::fs::write(dir.join(FILE), &text).unwrap();
@@ -360,11 +368,11 @@ mod tests {
         assert_eq!(read(&dir), Some(Choices { summon: Some(K), capture: Some(SHOT), take_back: true, ..Choices::default() }));
 
         // Only what is saved goes.
-        std::fs::remove_dir(blocked(Group::Launcher.file())).unwrap();
+        unblock(&dir.join(Group::Launcher.file()));
         take_hotkeys(&store, &mut settings, &mut prefs);
         assert_eq!(read(&dir), Some(Choices { capture: Some(SHOT), ..Choices::default() }));
         assert!(matches!(group(&dir, Group::Launcher), Value::Launcher(s) if s.hotkey == K));
-        std::fs::remove_dir(blocked("screenshot.json")).unwrap();
+        unblock(&dir.join("screenshot.json"));
         take_hotkeys(&store, &mut settings, &mut prefs);
         assert!(!dir.join(FILE).exists() && keys(&dir).take_back);
         assert_eq!(shot_settings::capture_of(&dir, false), Some(SHOT));
@@ -398,11 +406,11 @@ mod tests {
         let dir = folder("uncounted");
         let text = "plugin\ttinyimg\nstarts\t3\n";
         std::fs::write(dir.join(FILE), text).unwrap();
-        let blocked = dir.join(format!("{FILE}.tmp"));
-        std::fs::create_dir_all(&blocked).unwrap();
+        let blocked = dir.join(FILE);
+        block(&blocked);
         assert!(begin(&dir).is_empty());
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
-        std::fs::remove_dir(&blocked).unwrap();
+        unblock(&blocked);
         assert_eq!(begin(&dir), ["tinyimg"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -426,8 +434,8 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         assert!(shot_settings::choose_capture(&store, K));
         let own = Settings::default().hotkey;
-        let blocked = dir.join(Group::Launcher.file()).with_extension("json.tmp");
-        std::fs::create_dir_all(&blocked).unwrap();
+        let blocked = dir.join(Group::Launcher.file());
+        block(&blocked);
         let text = format!("summon\t{}\ncapture\t{}\n", pack(K), pack(own));
         std::fs::write(dir.join(FILE), &text).unwrap();
         let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
@@ -435,7 +443,7 @@ mod tests {
         assert_eq!((settings.hotkey, shot_settings::capture_of(&dir, false)), (own, Some(K)));
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
 
-        std::fs::remove_dir(&blocked).unwrap();
+        unblock(&blocked);
         take_hotkeys(&store, &mut settings, &mut prefs);
         assert_eq!((settings.hotkey, shot_settings::capture_of(&dir, false)), (K, Some(own)));
         assert!(!dir.join(FILE).exists());
@@ -450,8 +458,8 @@ mod tests {
         let dir = folder("passed");
         let store = Store::open(&dir).unwrap();
         assert!(shot_settings::choose_capture(&store, K));
-        let blocked = dir.join("screenshot.json.tmp");
-        std::fs::create_dir_all(&blocked).unwrap();
+        let blocked = dir.join("screenshot.json");
+        block(&blocked);
         let text = format!("summon\t{}\ncapture\t{}\n", pack(K), pack(SHOT));
         std::fs::write(dir.join(FILE), &text).unwrap();
         let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
@@ -459,7 +467,7 @@ mod tests {
         assert_eq!(settings, Settings::default());
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
 
-        std::fs::remove_dir(&blocked).unwrap();
+        unblock(&blocked);
         take_hotkeys(&store, &mut settings, &mut prefs);
         assert!(settings.hotkey == K && !dir.join(FILE).exists());
         assert_eq!(shot_settings::capture_of(&dir, false), Some(SHOT));
