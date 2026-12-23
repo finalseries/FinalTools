@@ -1299,6 +1299,13 @@ mod tests {
         cx.simulate_click(point(long.left() + px(8.0 + along), long.center().y), none);
         let exact = (f64::from(along) / f64::from(f32::from(long.size.width) - 16.0) * 2e9).round() as i32;
         assert_eq!(host.told(), [slid(exact, false), slid(exact, true)]);
+        // Taken there, a place further and back again, it is the same number.
+        let thumb = point(long.left() + px(8.0 + along), long.center().y);
+        cx.simulate_mouse_down(thumb, MouseButton::Left, none);
+        cx.simulate_mouse_move(point(thumb.x + px(1.0), thumb.y), left, none);
+        cx.simulate_mouse_up(thumb, MouseButton::Left, none);
+        let further = (f64::from(along + 1.0) / f64::from(f32::from(long.size.width) - 16.0) * 2e9).round() as i32;
+        assert_eq!(host.told(), [slid(further, false), slid(exact, false), slid(exact, true)]);
 
         // Taken and let go where it was, while the plug-in puts it elsewhere.
         *host.tree.borrow_mut() = Some(Rc::new(tree(41, 30)));
@@ -1336,6 +1343,33 @@ mod tests {
             assert!(whole.size.width < px(260.0) && track.size.width >= px(64.0) && track.right() <= whole.right(), "{track:?} in {whole:?}");
             cx.simulate_click(track.center(), Modifiers::none());
             assert_eq!(host.told().len(), 2);
+        }
+    }
+
+    /// More sliders than fit side by side go on under the others, in a row within a row too: each has its whole track, and
+    /// none lies on another.
+    #[gpui::test]
+    fn sliders_with_no_room_go_under_the_others(cx: &mut TestAppContext) {
+        let ids: Vec<String> = (0..60).map(|i| format!("s{i}")).collect();
+        let row = |id: &str, of: &[String]| node(id, Kind::Row { children: of.iter().map(|i| node(i, Kind::Slider { value: 50, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true })).collect() });
+        for root in [row("root", &ids), node("root", Kind::Row { children: vec![row("one", &ids[..29]), row("two", &ids[29..])] })] {
+            let host = PanelHost::open(Tree { root });
+            let (_shared, view, window) = panel_window(cx, host.clone());
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let whole = view.read_with(cx, |v, _| v.panel.drawn("root")).unwrap();
+            let tracks: Vec<_> = ids.iter().map(|id| view.read_with(cx, |v, _| v.panel.drawn(&format!("{id}/track"))).unwrap()).collect();
+            for (i, t) in tracks.iter().enumerate() {
+                assert!(t.size.width >= px(64.0) && t.left() >= whole.left() && t.right() <= whole.right(), "{i}: {t:?} in {whole:?}");
+                assert!(tracks[..i].iter().all(|o| !o.intersects(t)), "{i}: {t:?}");
+            }
+            host.told();
+            for i in [0, 28, 29, 59] {
+                for (x, value) in [(tracks[i].left() + px(1.0), 0), (tracks[i].right() - px(1.0), 100)] {
+                    cx.simulate_click(point(x, tracks[i].center().y), Modifiers::none());
+                    let slid = |done| PanelEvent::Component(pui::Event::Slid { id: ids[i].clone(), value, done });
+                    assert_eq!(host.told(), [slid(false), slid(true)]);
+                }
+            }
         }
     }
 

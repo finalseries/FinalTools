@@ -190,8 +190,8 @@ struct Scale {
 
 impl Scale {
     /// How far along the track `value` is, from 0 to 1.
-    fn part(&self, value: i32) -> f32 {
-        ((f64::from(value) - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min))) as f32
+    fn part(&self, value: i32) -> f64 {
+        (f64::from(value) - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min))
     }
 
     /// The number nearest to this part of the track: one a whole count of steps from `min`, or `max`.
@@ -230,11 +230,18 @@ struct Slide {
     value: i32,
 }
 
+/// Where along a track, in the window, a slider's thumb has its middle: from the first place on, and for how far. In 64
+/// bits, for a scale may be longer than 32 are exact for.
+fn run_of(track: Bounds<Pixels>) -> (f64, f64) {
+    let thumb = f64::from(THUMB);
+    (f64::from(f32::from(track.left())) + thumb / 2.0, f64::from(f32::from(track.size.width)) - thumb)
+}
+
 /// The pointer holds a slider's thumb.
 struct Drag {
     id: String,
     /// How far right of the thumb's middle it was taken.
-    grab: Pixels,
+    grab: f64,
     /// Where in the window the pointer was last. While it stays there so does the number, which may be between two steps,
     /// though a new tree makes the track another length.
     at: Option<Pixels>,
@@ -490,9 +497,10 @@ impl Panel {
     /// The left button went down on slider `id`'s track, at `x` in the window.
     fn press(&mut self, id: &str, x: Pixels, host: &Rc<dyn InputHost>) {
         let (Some(slide), Some(track)) = (self.slides.get(id), self.drawn.borrow().get(&track_of(id)).copied()) else { return };
-        let middle = track.left() + px(THUMB / 2.0) + (track.size.width - px(THUMB)) * slide.scale.part(slide.value);
-        let on_thumb = (x - middle).abs() <= px(THUMB / 2.0);
-        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { x - middle } else { px(0.0) }, at: on_thumb.then_some(x), said: slide.scale.value, told: false });
+        let (first, room) = run_of(track);
+        let off = f64::from(f32::from(x)) - (first + room * slide.scale.part(slide.value));
+        let on_thumb = off.abs() <= f64::from(THUMB / 2.0);
+        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { off } else { 0.0 }, at: on_thumb.then_some(x), said: slide.scale.value, told: false });
         if !on_thumb {
             self.dragged(x, host);
         }
@@ -502,14 +510,14 @@ impl Panel {
     fn dragged(&mut self, x: Pixels, host: &Rc<dyn InputHost>) -> bool {
         let Some(drag) = &mut self.drag else { return false };
         let (Some(slide), Some(track)) = (self.slides.get_mut(&drag.id), self.drawn.borrow().get(&track_of(&drag.id)).copied()) else { return false };
-        let room = f64::from(f32::from(track.size.width) - THUMB);
+        let (first, room) = run_of(track);
         if room <= 0.0 {
             return false;
         }
         if drag.at.replace(x) == Some(x) {
             return false;
         }
-        let to = slide.scale.at(f64::from(f32::from(x - drag.grab - track.left()) - THUMB / 2.0) / room);
+        let to = slide.scale.at((f64::from(f32::from(x)) - drag.grab - first) / room);
         if to == slide.value {
             return false;
         }
@@ -877,13 +885,15 @@ impl Panel {
                         let stretches = matches!(c.kind, Kind::TextField { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Slider { .. } | Kind::Text { .. });
                         let el = self.node(c, scene, host, look, window, cx, animate);
                         if stretches {
-                            div().flex_1().min_w_0().child(el).into_any_element()
+                            let least = if let Kind::Slider { .. } = c.kind { TRACK } else { 0.0 };
+                            div().flex_1().min_w(px(least)).child(el).into_any_element()
                         } else {
-                            div().flex_none().child(el).into_any_element()
+                            div().flex_none().max_w_full().child(el).into_any_element()
                         }
                     })
                     .collect();
-                div().w_full().flex().flex_row().items_center().gap(px(GAP)).children(kids).into_any_element()
+                // What has no room beside the others goes under them.
+                div().w_full().flex().flex_row().flex_wrap().items_center().gap(px(GAP)).children(kids).into_any_element()
             }
             Kind::Text { text, style } => {
                 let (size, line, colour, weight) = match style {
@@ -992,7 +1002,7 @@ impl Panel {
             }
             Kind::Slider { min, max, shown, unit, enabled, .. } => {
                 let Some(slide) = self.slides.get(&node.id) else { return div().into_any_element() };
-                let (part, value) = (slide.scale.part(slide.value), slide.value);
+                let (part, value) = (slide.scale.part(slide.value) as f32, slide.value);
                 let handle = self.handles.get(&node.id).cloned();
                 let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
                 let colour: Hsla = if *enabled { look.accent } else { t.disabled.into() };
