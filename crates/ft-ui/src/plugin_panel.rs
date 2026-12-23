@@ -229,9 +229,11 @@ struct Drag {
     id: String,
     /// How far right of the thumb's middle it was taken.
     grab: Pixels,
-    /// Where in the window the thumb was taken, and its number there, which may be between two steps: that place is that
-    /// number.
-    from: Option<(Pixels, i32)>,
+    /// Where in the window the pointer was last. While it stays there so does the number, which may be between two steps,
+    /// though a new tree makes the track another length.
+    at: Option<Pixels>,
+    /// The tree's value when the thumb was taken.
+    said: i32,
     /// The plug-in was told a number since.
     told: bool,
 }
@@ -485,7 +487,7 @@ impl Panel {
         let (Some(slide), Some(track)) = (self.slides.get(id), self.drawn.borrow().get(&track_of(id)).copied()) else { return };
         let middle = track.left() + px(THUMB / 2.0) + (track.size.width - px(THUMB)) * slide.scale.part(slide.value);
         let on_thumb = (x - middle).abs() <= px(THUMB / 2.0);
-        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { x - middle } else { px(0.0) }, from: on_thumb.then_some((x, slide.value)), told: false });
+        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { x - middle } else { px(0.0) }, at: on_thumb.then_some(x), said: slide.scale.value, told: false });
         if !on_thumb {
             self.dragged(x, host);
         }
@@ -499,10 +501,10 @@ impl Panel {
         if room <= 0.0 {
             return false;
         }
-        let to = match drag.from {
-            Some((from, value)) if from == x => value.clamp(slide.scale.min, slide.scale.max),
-            _ => slide.scale.at((f32::from(x - drag.grab - track.left()) - THUMB / 2.0) / room),
-        };
+        if drag.at.replace(x) == Some(x) {
+            return false;
+        }
+        let to = slide.scale.at((f32::from(x - drag.grab - track.left()) - THUMB / 2.0) / room);
         if to == slide.value {
             return false;
         }
@@ -511,12 +513,20 @@ impl Panel {
         true
     }
 
-    /// The pointer let go of the thumb, if it held one: the plug-in is told where it was left.
-    fn let_go(&mut self, host: &Rc<dyn InputHost>) {
-        let Some(drag) = self.drag.take().filter(|d| d.told) else { return };
-        if let Some(slide) = self.slides.get(&drag.id) {
+    /// The pointer let go of the thumb, if it held one: the plug-in is told where it was left. A thumb that was only held
+    /// goes where the plug-in put it meanwhile. Whether it moved.
+    fn let_go(&mut self, host: &Rc<dyn InputHost>) -> bool {
+        let Some(drag) = self.drag.take() else { return false };
+        let Some(slide) = self.slides.get_mut(&drag.id) else { return false };
+        if drag.told {
             host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Slid { id: drag.id, value: slide.value, done: true })));
+            return false;
         }
+        let moved = slide.scale.value != drag.said;
+        if moved {
+            slide.value = slide.scale.value;
+        }
+        moved
     }
 
     /// Gives the focus to control `id` of the tree (a button, a slider, a text field or a list), if it is one.
@@ -822,10 +832,9 @@ impl Panel {
                         return;
                     }
                     of.update(cx, |this, cx| {
-                        if e.pressed_button != Some(MouseButton::Left) {
-                            // The release went elsewhere.
-                            this.panel.let_go(&to);
-                        } else if this.panel.dragged(e.position.x, &to) {
+                        // Without the button the release went elsewhere.
+                        let held = e.pressed_button == Some(MouseButton::Left);
+                        if if held { this.panel.dragged(e.position.x, &to) } else { this.panel.let_go(&to) } {
                             cx.notify();
                         }
                     });
@@ -834,10 +843,10 @@ impl Panel {
                     if phase == DispatchPhase::Capture && e.button == MouseButton::Left && view.read(cx).panel.drag.is_some() {
                         view.update(cx, |this, cx| {
                             // It may have moved since the last move told.
-                            if this.panel.dragged(e.position.x, &host) {
+                            let dragged = this.panel.dragged(e.position.x, &host);
+                            if this.panel.let_go(&host) || dragged {
                                 cx.notify();
                             }
-                            this.panel.let_go(&host);
                         });
                     }
                 });

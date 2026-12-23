@@ -1247,9 +1247,29 @@ mod tests {
         cx.simulate_mouse_down(on, MouseButton::Left, none);
         cx.simulate_mouse_move(point(on.x - px(20.0), on.y), left, none);
         cx.simulate_mouse_up(on, MouseButton::Left, none);
-        assert_eq!(host.told(), [slid(0, false), slid(3, false), slid(3, true)], "back where it was taken");
+        assert_eq!(host.told(), [slid(0, false), slid(0, true)]);
+
+        // Its number comes out beside it, which makes the track shorter, while the pointer stays where it is.
+        let alone = |shown| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 20, min: 0, max: 100, step: 1, shown, unit: String::new(), enabled: true })] }) };
+        *host.tree.borrow_mut() = Some(Rc::new(alone(false)));
+        redraw(cx, &view, window);
+        let middle = track("a", cx).center();
+        cx.simulate_mouse_down(middle, MouseButton::Left, none);
+        *host.tree.borrow_mut() = Some(Rc::new(alone(true)));
+        redraw(cx, &view, window);
+        assert!(track("a", cx).size.width < wide.size.width);
+        cx.simulate_mouse_up(middle, MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(50, false), slid(50, true)]);
+
+        // Taken and let go where it was, while the plug-in puts it elsewhere.
+        *host.tree.borrow_mut() = Some(Rc::new(tree(40, 30)));
+        redraw(cx, &view, window);
+        cx.simulate_mouse_down(place(0.4), MouseButton::Left, none);
         *host.tree.borrow_mut() = Some(Rc::new(tree(61, 30)));
         redraw(cx, &view, window);
+        assert_eq!(at("a", cx), 40);
+        cx.simulate_mouse_up(place(0.4), MouseButton::Left, none);
+        assert_eq!((host.told().len(), at("a", cx)), (0, 61));
 
         // One that is switched off, or gone, under the pointer is held no more.
         cx.simulate_mouse_down(place(0.3), MouseButton::Left, none);

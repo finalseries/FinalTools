@@ -763,12 +763,18 @@ pub fn move_selection(arrow: Arrow, selected: Option<usize>, rows: usize, picks:
     }
 }
 
-/// Whether `call` need not be handed on, since `newer`, the next, says all it says: a text after a text, and a slider's
-/// number after another of the same slider.
-fn gives_way(call: &Call, newer: &Call) -> bool {
-    match (call, newer) {
-        (Call::Input(_), Call::Input(_)) => true,
-        (Call::Event { event: pui::Event::Slid { id, .. }, .. }, Call::Event { event: pui::Event::Slid { id: newer, .. }, .. }) => id == newer,
+/// Whether `call` need not be handed on, since what waits behind it says all it says: a text before a text, and a slider's
+/// number before a newer one of the same slider with nothing but numbers between them.
+fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
+    fn slider(call: &Call) -> Option<&str> {
+        match call {
+            Call::Event { event: pui::Event::Slid { id, .. }, .. } => Some(id),
+            _ => None,
+        }
+    }
+    match (call, slider(call)) {
+        (Call::Input(_), _) => matches!(waiting.front(), Some(Call::Input(_))),
+        (_, Some(id)) => waiting.iter().map_while(slider).any(|newer| newer == id),
         _ => false,
     }
 }
@@ -1354,7 +1360,7 @@ impl PluginLoop {
         self.looked = false;
         let Some(mut call) = self.waiting.pop_front() else { return Turn::Did };
         let mut n = 1;
-        while self.waiting.front().is_some_and(|newer| gives_way(&call, newer)) {
+        while gives_way(&call, &self.waiting) {
             call = self.waiting.pop_front().expect("a newer one waits");
             n += 1;
         }
@@ -3430,7 +3436,27 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A slider dragged while the plug-in is at work: of what waits the newest number is handed on, each slider's own.
+    /// Of what waits the newest number of each slider is handed on, two sliders' by turns too, and none is taken past
+    /// something else the person did.
+    #[test]
+    fn a_waiting_number_gives_way_to_a_newer_one_of_its_slider() {
+        let slid = |id: &str, value| Call::Event { event: pui::Event::Slid { id: id.into(), value, done: true }, tree: 1 };
+        let click = || Call::Event { event: pui::Event::Clicked { id: "go".into() }, tree: 1 };
+        let mut waiting = VecDeque::from([slid("a", 10), slid("b", 20), slid("a", 30), slid("a", 31), click(), slid("a", 40), slid("b", 50), Call::Input("x".into()), Call::Input("y".into()), slid("b", 60)]);
+        let mut handed = Vec::new();
+        while let Some(call) = waiting.pop_front() {
+            if !gives_way(&call, &waiting) {
+                handed.push(match call {
+                    Call::Event { event: pui::Event::Slid { id, value, .. }, .. } => format!("{id}{value}"),
+                    Call::Input(text) => text,
+                    _ => "click".into(),
+                });
+            }
+        }
+        assert_eq!(handed, ["b20", "a31", "click", "a40", "b50", "y", "b60"]);
+    }
+
+    /// A slider dragged while the plug-in is at work: the numbers do not pile up, and the last ones get there.
     #[test]
     fn a_dragged_sliders_numbers_do_not_pile_up() {
         let slider = |id: &str| node(id, Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
