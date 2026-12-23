@@ -864,16 +864,28 @@ impl Panel {
                 if !self.in_sight(id) {
                     // As Enter on a button: nothing the person cannot see.
                     self.reveal(id);
-                } else if let Some(to) = beside(key, options.iter().position(|o| o.id == *chosen), options.len(), options.len()) {
-                    tell(ui::Event::Chosen { id: id.into(), option: options[to].id.clone() });
+                } else if key != "enter" {
+                    if let Some(to) = beside(key, options.iter().position(|o| o.id == *chosen), options.len(), options.len()) {
+                        tell(ui::Event::Chosen { id: id.into(), option: options[to].id.clone() });
+                    }
                 }
                 true
             }
             Some(Kind::Gallery { tiles, columns, chosen }) => {
                 let at = tiles.iter().position(|t| t.id == *chosen);
-                // Enter takes the tile the keys are on, which another part of the panel may no longer show.
-                let to = if key == "enter" { Some(at.unwrap_or(0)) } else { beside(key, at, tiles.len(), usize::from(*columns)) };
-                match to.and_then(|to| tiles.get(to)) {
+                if key == "enter" {
+                    // The chosen tile again, which another part of the panel may no longer show. None chosen, nothing told.
+                    if let Some(tile) = at.map(|at| &tiles[at]) {
+                        let place = tile_of(id, &tile.id);
+                        if self.in_sight(&place) {
+                            tell(ui::Event::TileClicked { id: id.into(), tile: tile.id.clone() });
+                        } else {
+                            self.reveal(&place);
+                        }
+                    }
+                    return true;
+                }
+                match beside(key, at, tiles.len(), usize::from(*columns)).and_then(|to| tiles.get(to)) {
                     Some(tile) => {
                         self.reveal(&tile_of(id, &tile.id));
                         tell(ui::Event::TileClicked { id: id.into(), tile: tile.id.clone() });
@@ -896,7 +908,8 @@ impl Panel {
             }
         }
         self.images = now;
-        let look = Look::of(t);
+        let zone = only_zone(&scene.tree.root).map(str::to_string);
+        let look = Look { one_zone: zone.is_some(), ..Look::of(t) };
         let mut animate = false;
         let body = self.node(&scene.tree.root, scene, host, &look, window, cx, &mut animate);
         if animate {
@@ -923,7 +936,6 @@ impl Panel {
                 .overflow_hidden()
                 .child(SharedString::from(n.text.clone()))
         });
-        let zone = only_zone(&scene.tree.root).map(str::to_string);
         div()
             .id("ft-plugin-panel")
             .group(PANEL_GROUP)
@@ -1094,7 +1106,7 @@ impl Panel {
             },
             Kind::DropZone { label, slim, .. } => {
                 let (host, id) = (host.clone(), node.id.clone());
-                let alone = only_zone(&scene.tree.root).is_some();
+                let alone = look.one_zone;
                 let accent = look.accent;
                 let hover = look.raised_hover;
                 div()
@@ -1249,6 +1261,7 @@ impl Panel {
                     .relative()
                     .child(recorder(self.drawn.clone(), tile_of(id, &option.id)))
                     .flex_none()
+                    .max_w_full()
                     .h(px(BUTTON_HEIGHT - 6.0))
                     .px(px(10.0))
                     .flex()
@@ -1273,13 +1286,14 @@ impl Panel {
                             cx.notify();
                         }))
                     })
-                    .child(SharedString::from(option.label.clone()))
+                    .child(div().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(option.label.clone())))
                     .into_any_element()
             })
             .collect();
         let mut frame = div()
             .id(ElementId::Name(SharedString::from(format!("ft-plugin-choice-frame-{id}"))))
             .min_h(px(BUTTON_HEIGHT))
+            .min_w_0()
             .max_w_full()
             .flex()
             .flex_row()
@@ -1294,7 +1308,10 @@ impl Panel {
         if let Some(h) = &handle {
             frame = frame.track_focus(h);
         }
-        let named = (!label.is_empty()).then(|| div().flex_none().text_size(px(SMALL_FONT)).text_color(t.secondary).whitespace_nowrap().child(SharedString::from(label.to_string())));
+        // A label longer than this is cut off: the options are what the person needs.
+        let named = (!label.is_empty()).then(|| {
+            div().flex_none().max_w(relative(0.4)).overflow_hidden().text_ellipsis().text_size(px(SMALL_FONT)).text_color(t.secondary).whitespace_nowrap().child(SharedString::from(label.to_string()))
+        });
         div().max_w_full().flex().flex_row().items_center().gap(px(GAP)).children(named).child(frame.children(parts)).into_any_element()
     }
 
@@ -1313,11 +1330,12 @@ impl Panel {
                 let (host, gallery, tile_id) = (host.clone(), id.to_string(), tile.id.clone());
                 let found = tile.picture.and_then(|k| scene.pictures.iter().find(|(x, _)| *x == k).map(|(_, p)| p.clone()));
                 let place = div().relative().w_full().h(px(TILE_PICTURE)).flex().items_center().justify_center().overflow_hidden().rounded(px(glass::ROW_RADIUS)).bg(t.blank);
-                let place = match found {
-                    Some(p) => place.child(img(ImageSource::Render(p.0.clone())).size_full().object_fit(ObjectFit::Contain)),
-                    None if tile.state == TileState::Failed => place.child(div().text_size(px(TITLE_FONT)).text_color(warning).child(SharedString::from("!"))),
-                    None => place,
-                };
+                let place = place.children(found.map(|p| img(ImageSource::Render(p.0.clone())).size_full().object_fit(ObjectFit::Contain)));
+                // On a ground of its own, since a picture may lie under it.
+                let place = place.when(tile.state == TileState::Failed, |d| {
+                    let mark = div().size(px(24.0)).flex().items_center().justify_center().rounded_full().bg(t.background).text_size(px(BODY_FONT)).text_color(warning).child(SharedString::from("!"));
+                    d.child(div().absolute().size_full().flex().items_center().justify_center().child(mark.relative().child(recorder(self.drawn.clone(), format!("{id}/{}/failed", tile.id)))))
+                });
                 let place = place.when(tile.state == TileState::Busy, |d| d.child(div().absolute().left_0().bottom_0().w_full().h(px(3.0)).overflow_hidden().child(self.sweep(look.accent))));
                 div()
                     .id(ElementId::NamedInteger(SharedString::from(format!("ft-plugin-gallery-{id}")), i as u64))
@@ -1595,11 +1613,13 @@ struct Look {
     accent: Hsla,
     hover: Hsla,
     raised_hover: Hsla,
+    /// The tree has one drop zone, which takes what is dropped anywhere on the panel.
+    one_zone: bool,
 }
 
 impl Look {
     fn of(t: &Theme) -> Look {
-        Look { t: *t, accent: t.selected_background.into(), hover: t.hover, raised_hover: t.raised_hover }
+        Look { t: *t, accent: t.selected_background.into(), hover: t.hover, raised_hover: t.raised_hover, one_zone: false }
     }
 }
 

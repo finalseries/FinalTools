@@ -38,8 +38,8 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `list` | Rows 44 units high like the result rows (an icon when any row has one, the title over the subtitle, the right-hand text, the row buttons), at most 6 rows tall and scrolling for the rest (`uniform_list`, so a thousand rows cost what six do); the selected row is filled with the accent while the list has the focus, and the chosen row button is outlined |
 | `progress` | A 6 unit track in the placeholder colour with the accent filling `value` of it; with no value a third of the track sweeps across every 1.4 s |
 | `slider` | 30 units high: the same 6 unit track, filled with the accent up to a round 16 unit thumb, which has a ring in the text colour while the slider has the focus; the number and its unit at the right when `shown`, in a width that fits the longest, so the track does not change its length, but cut off where the track would get under 64 units; disabled is drawn in the disabled colour and takes no press |
-| `choice` | The label in the hint style, then the options side by side in one raised frame, 30 units high and higher where they go on in the next line; the chosen one is a pill of the accent, the frame's border takes the accent while it has the focus |
-| `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus. It does not scroll by itself |
+| `choice` | The label in the hint style, then the options side by side in one raised frame, 30 units high and higher where they go on in the next line; the chosen one is a pill of the accent, the frame's border takes the accent while it has the focus. A label over 40% of the width is cut off, and so is an option wider than the frame |
+| `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus. It does not scroll by itself |
 | `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there |
 | `divider` | A hairline in the border colour |
 
@@ -68,7 +68,7 @@ first (as it did before) and, while a panel is open:
   One that is out of sight is brought back by the first key, which does not move it.
 - **Left** and **Right** in a choice choose the option beside. In a gallery the four arrows choose the tile beside, above or
   below, which is brought into sight; Up from its first row and Down from its last go on to the next control. Both go from
-  what the tree says is chosen. **Enter** in a gallery tells the chosen tile again.
+  what the tree says is chosen. **Enter** in a gallery tells the chosen tile again, once it is in sight, and in a choice does nothing; with none chosen neither tells anything.
 - **Enter**, once however long it is held, presses the focused button, submits the focused text field (`submitted` with its text), or takes the
   chosen row (`row_clicked`) or row button (`row_button`); in the input box it is told to the host, which does
   nothing with it while a panel is open. A focused control scrolled out of sight since it took the focus (by the

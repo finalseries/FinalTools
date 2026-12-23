@@ -1026,6 +1026,7 @@ mod tests {
     /// window told it.
     struct PanelHost {
         tree: RefCell<Option<Rc<Tree>>>,
+        pictures: RefCell<Vec<(pui::Picture, Picture)>>,
         /// A confirm step shows over the panel.
         covered: Cell<bool>,
         events: RefCell<Vec<InputEvent>>,
@@ -1033,7 +1034,7 @@ mod tests {
 
     impl PanelHost {
         fn open(tree: Tree) -> Rc<PanelHost> {
-            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), covered: Cell::new(false), events: RefCell::new(Vec::new()) })
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), covered: Cell::new(false), events: RefCell::new(Vec::new()) })
         }
 
         /// The panel's events told since the last call.
@@ -1057,7 +1058,7 @@ mod tests {
                 chip_close: tree.is_some(),
                 shown: Shown::default(),
                 covered,
-                panel: tree.map(|tree| PanelScene { tree, pictures: Vec::new(), notice: None }),
+                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None }),
             }
         }
 
@@ -1231,6 +1232,64 @@ mod tests {
         cx.simulate_keystrokes(window, "right down");
         assert_eq!(host.told(), []);
         assert!(box_focused(cx, &view, window), "past the last row is the box again");
+    }
+
+    /// Enter takes only what is chosen and seen: with none chosen it tells nothing, and a chosen tile the wheel scrolled
+    /// away is brought back first.
+    #[gpui::test]
+    fn enter_takes_no_tile_or_option_that_is_not_chosen_and_seen(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..30).map(|i| i.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let tree = |tile: &str| Tree { root: node("root", Kind::Column { children: vec![choice("shape", &["a", "b"], "", true), gallery("pictures", &names, 3, tile)] }) };
+        let host = PanelHost::open(tree(""));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        cx.simulate_keystrokes(window, "tab enter");
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("shape"));
+        cx.simulate_keystrokes(window, "tab enter");
+        assert_eq!((host.told(), focused_control(cx, &view, window).as_deref()), (vec![], Some("pictures")));
+
+        *host.tree.borrow_mut() = Some(Rc::new(tree("0")));
+        view.read_with(cx, |v, _| v.panel.set_scroll_offset(point(px(0.0), px(-10_000.0))));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [], "only brought back");
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::TileClicked { id: "pictures".into(), tile: "0".into() })]);
+    }
+
+    /// A label and an option longer than the panel is wide are cut off, and the options stay where they can be pressed.
+    #[gpui::test]
+    fn a_choice_with_long_names_stays_in_the_panel(cx: &mut TestAppContext) {
+        let long = "很长的名字".repeat(200);
+        let option = |id: &str, label: &str| RowButton { id: id.into(), label: label.into() };
+        let shape = |label: &str| Kind::Choice { label: label.into(), options: vec![option("a", "短"), option("b", &long)], chosen: "a".into(), enabled: true };
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children: vec![node("one", shape(&long)), node("row", Kind::Row { children: vec![node("two", shape(&long))] })] }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let whole = view.read_with(cx, |v, _| v.panel.drawn("root")).unwrap();
+        host.told();
+        for id in ["one", "two"] {
+            for part in ["a", "b"] {
+                let b = view.read_with(cx, |v, _| v.panel.drawn(&format!("{id}/{part}"))).unwrap();
+                assert!(b.left() >= whole.left() && b.right() <= whole.right() && b.size.width > px(16.0), "{id}/{part}: {b:?} in {whole:?}");
+            }
+            let at = centre_of(cx, &view, &format!("{id}/b"));
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
+            assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: id.into(), option: "b".into() })]);
+        }
+    }
+
+    /// A tile that failed is marked whether it has a picture or not.
+    #[gpui::test]
+    fn a_failed_tile_with_a_picture_says_that_it_failed(cx: &mut TestAppContext) {
+        let picture = pui::Picture::Sent { picture: PictureId(7) };
+        let tile = |id: &str, picture, state| pui::Tile { id: id.into(), picture, label: String::new(), state };
+        let tiles = vec![tile("with", Some(picture), pui::TileState::Failed), tile("without", None, pui::TileState::Failed), tile("well", Some(picture), pui::TileState::Ready)];
+        let host = PanelHost::open(Tree { root: node("g", Kind::Gallery { tiles, columns: 3, chosen: String::new() }) });
+        host.pictures.borrow_mut().push((picture, Picture::from_premultiplied_bgra(1, 1, &[0; 4]).expect("a picture")));
+        let (_shared, view, _window) = panel_window(cx, host);
+        let marked = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(&format!("g/{id}/failed"))).is_some();
+        assert_eq!([marked("with"), marked("without"), marked("well")], [true, true, false]);
     }
 
     /// Many options with little room go on under each other and stay in the panel.
