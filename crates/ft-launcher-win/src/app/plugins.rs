@@ -2522,7 +2522,7 @@ mod panel_tests {
             for d in files {
                 self.next_file += 1;
                 let file = FileId(self.next_file);
-                told.push(pui::DroppedFile { file, name: d.name.clone(), size: d.size });
+                told.push(pui::DroppedFile { file, name: d.name.clone(), size: d.size, path: None });
                 self.files.lock().unwrap().insert(file, d);
             }
             self.got(Got::Event(pui::Event::Dropped { id: zone.into(), files: told }))
@@ -5154,7 +5154,7 @@ mod panel_tests {
             for d in files {
                 self.next += 1;
                 let file = FileId(self.next);
-                told.push(pui::DroppedFile { file, name: d.name.clone(), size: d.size });
+                told.push(pui::DroppedFile { file, name: d.name.clone(), size: d.size, path: None });
                 self.files.insert(file, d);
             }
             let event = pui::Event::Dropped { id: zone.into(), files: told };

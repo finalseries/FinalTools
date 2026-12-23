@@ -5,10 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "The example plug-in: a drop zone and a list; each dropped file's name, size and bytes read. Built for wasm32-unknown-unknown and run by the host crate's tests."
+description = "The example plug-in: a drop zone and a list; each dropped file's name, size and bytes read. Built for wasm32-unknown-unknown and as a Windows program, and run both ways by the host crate's tests."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+# Not the library's name: the two would write one .pdb.
+[[bin]]
+name = "echo-plugin"
+path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../../crates/ft-plugin-guest", version = "0.0.0" }

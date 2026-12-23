@@ -1,0 +1,575 @@
+//! What the host keeps for a plug-in that is a process, and what it does with each message of it: no process and no time
+//! here, so all of it is tested in memory. Unlike the sandbox's [`crate::Session`] there is no permission to refuse. What
+//! stays bounded is what a plug-in can make the *host* hold, and what it can throw at the person.
+//!
+//! **The panel.** It is open to the plug-in from the moment `Open` is handed to it until the panel closes, whichever side
+//! closes it. Outside of that a tree or a picture is dropped and a request is answered at once with the outcome that says
+//! nothing came of it. The process may go on, and be opened again: file numbers are never used twice in its life.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ft_plugin_core::manifest;
+use ft_plugin_core::process::API;
+use ft_plugin_core::protocol::{self, FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, WriteOutcome};
+use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
+use ft_plugin_core::wire;
+
+use super::{Fault, MAX_REQUESTS};
+use crate::session::{has_extension, Action, Dropped, Record, MAX_PICTURES};
+use crate::Limits;
+
+/// Something to hand the plug-in once it is done with what it has.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Outgoing {
+    Message(ToPlugin, Vec<u8>),
+    /// An answer of this module's own; so many may wait.
+    Own(ToPlugin),
+    Theme(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    Read,
+    Write,
+    Http,
+    Save,
+}
+
+impl Pending {
+    /// The answer when nothing came of it.
+    fn failed(self, request: RequestId) -> ToPlugin {
+        match self {
+            Pending::Read => ToPlugin::File { request, outcome: FileOutcome::Missing },
+            Pending::Write => ToPlugin::Written { request, outcome: WriteOutcome::Failed },
+            Pending::Http => ToPlugin::Http { request, outcome: HttpOutcome::Unreachable },
+            Pending::Save => ToPlugin::Saved { request, outcome: SaveOutcome::Failed },
+        }
+    }
+}
+
+pub(crate) struct Session {
+    limits: Limits,
+    /// The program opened the panel and neither side has closed it.
+    open: bool,
+    /// The plug-in has been told so: what it sends is for this panel.
+    told: bool,
+    tree: Option<Tree>,
+    /// The files dropped on this panel, the only ones a `Read` or a `Write`'s `beside` may name.
+    files: BTreeMap<FileId, Dropped>,
+    /// The files this process wrote, the only ones a `Reveal` may name. Numbered in the same series as `files`.
+    written: BTreeMap<FileId, PathBuf>,
+    next_file: u32,
+    /// The requests the program is at work on, by a number of the host's own: an answer that comes after the panel closed
+    /// cannot be taken for one to a newer request that the plug-in gave the same number.
+    requests: HashMap<RequestId, (RequestId, Pending)>,
+    next_request: u32,
+    pictures: HashMap<PictureId, Vec<u8>>,
+    picture_bytes: usize,
+    /// Whether a `Save` goes to the program; otherwise it is answered with `Failed`.
+    saves: bool,
+    /// The plug-in is handling an event and has not revealed a file for it.
+    may_reveal: bool,
+    queue: VecDeque<Outgoing>,
+}
+
+impl Session {
+    pub(crate) fn new(limits: Limits) -> Session {
+        Session {
+            limits,
+            open: false,
+            told: false,
+            tree: None,
+            files: BTreeMap::new(),
+            written: BTreeMap::new(),
+            next_file: 1,
+            requests: HashMap::new(),
+            next_request: 1,
+            pictures: HashMap::new(),
+            picture_bytes: 0,
+            saves: false,
+            may_reveal: false,
+            queue: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(crate) fn tree(&self) -> Option<&Tree> {
+        self.tree.as_ref()
+    }
+
+    pub(crate) fn picture(&self, id: PictureId) -> Option<&[u8]> {
+        self.pictures.get(&id).map(Vec::as_slice)
+    }
+
+    pub(crate) fn picture_bytes(&self) -> usize {
+        self.picture_bytes
+    }
+
+    pub(crate) fn file(&self, id: FileId) -> Option<&Dropped> {
+        self.files.get(&id)
+    }
+
+    /// Whether something waits to be handed over, or the program still owes an answer.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.queue.is_empty() || !self.requests.is_empty()
+    }
+
+    /// The next thing to hand the plug-in, which is taken as handed over with this.
+    pub(crate) fn hand_over(&mut self) -> Option<Outgoing> {
+        let next = self.queue.pop_front()?;
+        self.may_reveal = matches!(next, Outgoing::Message(ToPlugin::Event { .. }, _));
+        if let Outgoing::Message(ToPlugin::Open { .. }, _) = next {
+            self.told = true;
+        }
+        Some(next)
+    }
+
+    /// The plug-in handled what it was handed last.
+    pub(crate) fn done(&mut self) {
+        self.may_reveal = false;
+    }
+
+    fn send(&mut self, message: ToPlugin, payload: Vec<u8>) {
+        self.queue.push_back(Outgoing::Message(message, payload));
+    }
+
+    /// The panel opens. Without a record the program keeps none. Nothing when it is open.
+    pub(crate) fn open(&mut self, record: Option<Record>) {
+        if self.open {
+            return;
+        }
+        self.open = true;
+        // A record that could not be read just now is not written over: the plug-in never saw what is in it. One that
+        // can never be opened again (`Unreadable`) is: the next save replaces it, as `RecordOutcome` says.
+        self.saves = !matches!(record, None | Some(Record::Failed));
+        let (record, bytes) = match record {
+            Some(Record::Data(bytes)) => (Some(RecordOutcome::Data { size: bytes.len() as u64 }), bytes),
+            Some(Record::Empty) => (Some(RecordOutcome::Empty), Vec::new()),
+            Some(Record::Unreadable) => (Some(RecordOutcome::Unreadable), Vec::new()),
+            Some(Record::Failed) => (Some(RecordOutcome::Failed), Vec::new()),
+            None => (None, Vec::new()),
+        };
+        self.send(ToPlugin::Open { api: API, record }, bytes);
+    }
+
+    /// The panel closes. What waited for it is not handed over any more; an `Open` still waiting is taken back.
+    pub(crate) fn close(&mut self) {
+        if !self.open {
+            return;
+        }
+        let waiting = self.queue.iter().any(|o| matches!(o, Outgoing::Message(ToPlugin::Open { .. }, _)));
+        self.shut(!waiting);
+    }
+
+    /// `Close`, if one waits to be handed over; everything else that waits is forgotten.
+    pub(crate) fn last_words(&mut self) -> Option<ToPlugin> {
+        self.queue.drain(..).find_map(|o| match o {
+            Outgoing::Message(ToPlugin::Close, _) => Some(ToPlugin::Close),
+            _ => None,
+        })
+    }
+
+    fn shut(&mut self, tell: bool) {
+        (self.open, self.told, self.may_reveal) = (false, false, false);
+        self.tree = None;
+        self.files.clear();
+        self.pictures.clear();
+        self.picture_bytes = 0;
+        self.queue.retain(|o| !matches!(o, Outgoing::Message(ToPlugin::Open { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. }, _)));
+        if tell {
+            self.send(ToPlugin::Close, Vec::new());
+        }
+        // The plug-in still waits for these. In the order they were made.
+        let mut left: Vec<_> = self.requests.drain().collect();
+        left.sort_unstable_by_key(|(own, _)| *own);
+        for (_, (request, pending)) in left {
+            self.send(pending.failed(request), Vec::new());
+        }
+    }
+
+    pub(crate) fn theme(&mut self, dark: bool) {
+        self.queue.retain(|o| !matches!(o, Outgoing::Theme(_)));
+        self.queue.push_back(Outgoing::Theme(dark));
+    }
+
+    pub(crate) fn input(&mut self, text: &str) {
+        if self.open {
+            self.send(ToPlugin::Input { text: text.to_string() }, Vec::new());
+        }
+    }
+
+    /// Files dropped go through [`Session::drop_files`], which numbers them.
+    pub(crate) fn event(&mut self, event: Event) {
+        if self.open && !matches!(event, Event::Dropped { .. }) {
+            self.send(ToPlugin::Event { event }, Vec::new());
+        }
+    }
+
+    /// Files dropped on the drop zone `zone`: the ones its `accept` takes (and only the first unless `multiple`) are
+    /// numbered and told to the plug-in, with their paths. Nothing when the zone is not in the tree or takes none.
+    pub(crate) fn drop_files(&mut self, zone: &str, files: Vec<Dropped>) {
+        let Some(Kind::DropZone { accept, multiple, .. }) = self.tree.as_ref().and_then(|t| t.find(zone)).map(|n| &n.kind) else {
+            return;
+        };
+        let taken = files.into_iter().filter(|f| accept.is_empty() || accept.iter().any(|e| has_extension(&f.name, e))).take(if *multiple { usize::MAX } else { 1 });
+        let mut told = Vec::new();
+        for f in taken {
+            let id = FileId(self.next_file);
+            self.next_file += 1;
+            told.push(DroppedFile { file: id, name: f.name.clone(), size: f.size, path: f.path.to_str().map(str::to_string) });
+            self.files.insert(id, f);
+        }
+        if !told.is_empty() {
+            self.send(ToPlugin::Event { event: Event::Dropped { id: zone.to_string(), files: told } }, Vec::new());
+        }
+    }
+
+    /// The plug-in's own number of the request the program answers, which is closed with this. None when it is not open.
+    fn answered(&mut self, request: RequestId, kind: Pending) -> Option<RequestId> {
+        let (theirs, _) = *self.requests.get(&request).filter(|(_, k)| *k == kind)?;
+        self.requests.remove(&request);
+        Some(theirs)
+    }
+
+    fn payload_limit(&self) -> usize {
+        self.limits.frame_bytes.saturating_sub(wire::HEADER + wire::MAX_JSON).min(wire::MAX_PAYLOAD)
+    }
+
+    pub(crate) fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) {
+        let Some(request) = self.answered(request, Pending::Read) else { return };
+        let (outcome, bytes) = match outcome {
+            FileOutcome::Data { size } if bytes.len() > self.payload_limit() => (FileOutcome::TooLarge { size }, Vec::new()),
+            FileOutcome::Data { .. } => (FileOutcome::Data { size: bytes.len() as u64 }, bytes),
+            other => (other, Vec::new()),
+        };
+        self.send(ToPlugin::File { request, outcome }, bytes);
+    }
+
+    /// `Ok(path)` with the file as written, or the outcome that says why not (an `Err` of `Written` is told as `Failed`:
+    /// only this module gives a written file its number).
+    pub(crate) fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) {
+        let Some(request) = self.answered(request, Pending::Write) else { return };
+        let outcome = match outcome {
+            Ok(path) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let file = FileId(self.next_file);
+                self.next_file += 1;
+                self.written.insert(file, path);
+                WriteOutcome::Written { file, name }
+            }
+            Err(WriteOutcome::Written { .. }) => WriteOutcome::Failed,
+            Err(other) => other,
+        };
+        self.send(ToPlugin::Written { request, outcome }, Vec::new());
+    }
+
+    pub(crate) fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) {
+        let Some(request) = self.answered(request, Pending::Http) else { return };
+        let (outcome, body) = match outcome {
+            HttpOutcome::Response { .. } if body.len() > self.payload_limit() => (HttpOutcome::TooLarge, Vec::new()),
+            HttpOutcome::Response { status, headers } => (HttpOutcome::Response { status, headers }, body),
+            other => (other, Vec::new()),
+        };
+        self.send(ToPlugin::Http { request, outcome }, body);
+    }
+
+    pub(crate) fn saved(&mut self, request: RequestId, outcome: SaveOutcome) {
+        let Some(request) = self.answered(request, Pending::Save) else { return };
+        self.send(ToPlugin::Saved { request, outcome }, Vec::new());
+    }
+
+    /// An answer of this module's own. So many may wait: a plug-in that asks without looking at the answers is stopped.
+    fn answer(&mut self, message: ToPlugin) -> Result<Option<Action>, Fault> {
+        if self.queue.iter().filter(|o| matches!(o, Outgoing::Own(_))).count() >= self.limits.replies_per_message {
+            return Err(Fault::Replies);
+        }
+        self.queue.push_back(Outgoing::Own(message));
+        Ok(None)
+    }
+
+    /// The plug-in's request as the program's work: the number the program is to answer.
+    fn begin(&mut self, theirs: RequestId, pending: Pending) -> Result<RequestId, Fault> {
+        if self.requests.values().any(|(open, _)| *open == theirs) {
+            return Err(Fault::Request(theirs));
+        }
+        if self.requests.len() >= MAX_REQUESTS {
+            return Err(Fault::Requests);
+        }
+        let own = RequestId(self.next_request);
+        self.next_request = self.next_request.wrapping_add(1);
+        self.requests.insert(own, (theirs, pending));
+        Ok(own)
+    }
+
+    /// One message of the plug-in's, asked for or not: what the program is to do about it, if anything.
+    pub(crate) fn receive(&mut self, message: FromPlugin, payload: &[u8]) -> Result<Option<Action>, Fault> {
+        message.check(payload.len()).map_err(Fault::Message)?;
+        if !self.told {
+            return match message {
+                FromPlugin::Notify { text, level } => Ok(Some(Action::Notify { text, level })),
+                FromPlugin::Read { request, .. } => self.answer(Pending::Read.failed(request)),
+                FromPlugin::Write { request, .. } => self.answer(Pending::Write.failed(request)),
+                FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
+                FromPlugin::Save { request } => self.answer(Pending::Save.failed(request)),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Close => Ok(None),
+            };
+        }
+        let action = match message {
+            FromPlugin::Ui { tree } => {
+                self.tree = Some(tree.clone());
+                Action::Ui(tree)
+            }
+            FromPlugin::Read { request, file } => {
+                let Some(path) = self.files.get(&file).map(|d| d.path.clone()) else {
+                    return self.answer(Pending::Read.failed(request));
+                };
+                Action::Read { request: self.begin(request, Pending::Read)?, file, path }
+            }
+            FromPlugin::Write { request, name, beside } => {
+                let beside = beside.and_then(|f| self.files.get(&f)).map(|d| d.path.clone());
+                Action::Write { request: self.begin(request, Pending::Write)?, name, bytes: payload.to_vec(), beside }
+            }
+            FromPlugin::Http { request, method, url, headers, wait, after } => {
+                // `check` read the address with the same parser.
+                let Some(target) = manifest::plugin_url(&url) else { return Err(Fault::Message(protocol::Fault::Url)) };
+                let wait = Duration::from_secs(u64::from(wait.unwrap_or(protocol::DEFAULT_WAIT)));
+                let after = Duration::from_secs(u64::from(after.unwrap_or(0)));
+                Action::Http { request: self.begin(request, Pending::Http)?, method, url, target, headers, body: payload.to_vec(), wait, after }
+            }
+            FromPlugin::Save { request } if !self.saves => return self.answer(Pending::Save.failed(request)),
+            FromPlugin::Save { request } if payload.len() > protocol::MAX_RECORD => {
+                return self.answer(ToPlugin::Saved { request, outcome: SaveOutcome::TooLarge });
+            }
+            FromPlugin::Save { request } => Action::Save { request: self.begin(request, Pending::Save)?, bytes: payload.to_vec() },
+            FromPlugin::Picture { picture } => {
+                let before = self.pictures.get(&picture).map_or(0, Vec::len);
+                let after = self.picture_bytes - before + payload.len();
+                if (!self.pictures.contains_key(&picture) && self.pictures.len() >= MAX_PICTURES) || after > self.limits.picture_bytes {
+                    return Err(Fault::Pictures);
+                }
+                self.picture_bytes = after;
+                self.pictures.insert(picture, payload.to_vec());
+                Action::Picture(picture)
+            }
+            // A `Reveal` opens a window on the person's screen: once for something the person did, and not later.
+            FromPlugin::Reveal { file } => {
+                if !std::mem::take(&mut self.may_reveal) {
+                    return Ok(None);
+                }
+                Action::Reveal { path: self.written.get(&file).cloned().ok_or(Fault::Reveal(file))? }
+            }
+            FromPlugin::Notify { text, level } => Action::Notify { text, level },
+            FromPlugin::Close => {
+                self.shut(false);
+                Action::Close
+            }
+        };
+        Ok(Some(action))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_plugin_core::protocol::{Level, Method};
+    use ft_plugin_core::ui::Node;
+
+    fn tree() -> Tree {
+        Tree { root: Node { id: "drop".into(), kind: Kind::DropZone { label: "drop".into(), accept: vec!["png".into()], multiple: true } } }
+    }
+
+    fn handed(s: &mut Session) -> ToPlugin {
+        match s.hand_over() {
+            Some(Outgoing::Message(m, _) | Outgoing::Own(m)) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn ask(s: &mut Session, message: FromPlugin) -> Option<Action> {
+        s.receive(message, &[]).unwrap()
+    }
+
+    /// Opened, with its tree, and nothing waiting.
+    fn opened() -> Session {
+        let mut s = Session::new(Limits::default());
+        s.open(Some(Record::Empty));
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: Some(RecordOutcome::Empty) });
+        assert_eq!(ask(&mut s, FromPlugin::Ui { tree: tree() }), Some(Action::Ui(tree())));
+        s.done();
+        s
+    }
+
+    fn dropped(name: &str) -> Dropped {
+        Dropped { path: PathBuf::from(format!(r"C:\图\{name}")), name: name.into(), size: 3 }
+    }
+
+    /// Drops one picture, handed over; its number.
+    fn drop_one(s: &mut Session) -> FileId {
+        s.drop_files("drop", vec![dropped("a.PNG"), dropped("b.txt")]);
+        let ToPlugin::Event { event: Event::Dropped { files, .. } } = handed(s) else { panic!() };
+        assert_eq!(files.len(), 1, "the zone takes pictures");
+        assert_eq!(files[0].path.as_deref(), Some(r"C:\图\a.PNG"));
+        files[0].file
+    }
+
+    fn read(request: u32, file: FileId) -> FromPlugin {
+        FromPlugin::Read { request: RequestId(request), file }
+    }
+
+    #[test]
+    fn a_dropped_file_is_read_under_a_number_of_the_hosts_and_answered_under_the_plug_ins() {
+        let mut s = opened();
+        let file = drop_one(&mut s);
+        let Some(Action::Read { request, path, .. }) = ask(&mut s, read(70, file)) else { panic!() };
+        assert_eq!(path, dropped("a.PNG").path);
+        assert_eq!(s.receive(read(70, file), &[]), Err(Fault::Request(RequestId(70))), "still open");
+        s.saved(request, SaveOutcome::Saved);
+        assert!(s.hand_over().is_none(), "an answer of another kind is not one");
+        s.file_read(request, FileOutcome::Data { size: 9 }, vec![1, 2, 3]);
+        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::File { request: RequestId(70), outcome: FileOutcome::Data { size: 3 } }, vec![1, 2, 3])));
+        s.file_read(request, FileOutcome::Missing, vec![]);
+        assert!(!s.has_work(), "answered once");
+        assert_eq!(ask(&mut s, read(71, FileId(99))), None);
+        assert_eq!(handed(&mut s), ToPlugin::File { request: RequestId(71), outcome: FileOutcome::Missing });
+    }
+
+    #[test]
+    fn a_plug_in_may_ask_any_https_host_and_write_without_a_permission() {
+        let mut s = opened();
+        let http = FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://any.example/x".into(), headers: vec![], wait: None, after: Some(2) };
+        let Some(Action::Http { target, wait, after, .. }) = ask(&mut s, http) else { panic!() };
+        assert_eq!((target.host.as_str(), wait.as_secs(), after.as_secs()), ("any.example", u64::from(protocol::DEFAULT_WAIT), 2));
+        let write = FromPlugin::Write { request: RequestId(2), name: "a.png".into(), beside: None };
+        assert!(matches!(s.receive(write, b"x"), Ok(Some(Action::Write { .. }))));
+    }
+
+    #[test]
+    fn a_reveal_is_one_for_each_event_and_passed_over_at_any_other_time() {
+        let mut s = opened();
+        let write = FromPlugin::Write { request: RequestId(1), name: "a.png".into(), beside: None };
+        let Ok(Some(Action::Write { request, .. })) = s.receive(write, b"x") else { panic!() };
+        s.written(request, Ok(r"C:\out\a (1).png".into()));
+        let ToPlugin::Written { outcome: WriteOutcome::Written { file, name }, .. } = handed(&mut s) else { panic!() };
+        assert_eq!(name, "a (1).png");
+        let reveal = FromPlugin::Reveal { file };
+        assert_eq!(ask(&mut s, reveal.clone()), None, "an answer is not something the person did");
+        let click = || Event::Clicked { id: "x".into() };
+        s.event(click());
+        handed(&mut s);
+        assert_eq!(ask(&mut s, reveal.clone()), Some(Action::Reveal { path: r"C:\out\a (1).png".into() }));
+        assert_eq!(ask(&mut s, reveal.clone()), None, "a second one");
+        s.event(click());
+        handed(&mut s);
+        s.done();
+        assert_eq!(ask(&mut s, reveal), None, "after the event was handled");
+        s.event(click());
+        handed(&mut s);
+        assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[]), Err(Fault::Reveal(FileId(99))));
+    }
+
+    #[test]
+    fn closing_fails_what_was_asked_and_a_late_answer_meets_no_newer_request() {
+        let mut s = opened();
+        let file = drop_one(&mut s);
+        let Some(Action::Read { request: old, .. }) = ask(&mut s, read(1, file)) else { panic!() };
+        s.receive(FromPlugin::Picture { picture: PictureId(1) }, &[0; 10]).unwrap();
+        s.input("typed and not handed over");
+        s.close();
+        s.close();
+        assert!(s.tree().is_none() && s.picture(PictureId(1)).is_none() && s.picture_bytes() == 0 && s.file(file).is_none());
+        assert_eq!(handed(&mut s), ToPlugin::Close);
+        assert_eq!(handed(&mut s), ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Missing });
+        assert!(!s.has_work());
+
+        s.open(None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None });
+        ask(&mut s, FromPlugin::Ui { tree: tree() });
+        let newer = drop_one(&mut s);
+        assert_ne!(newer, file, "a number is not used twice");
+        let Some(Action::Read { request, .. }) = ask(&mut s, read(1, newer)) else { panic!() };
+        s.file_read(old, FileOutcome::Data { size: 1 }, vec![9]);
+        assert!(s.hand_over().is_none());
+        s.file_read(request, FileOutcome::Data { size: 1 }, vec![1]);
+        assert!(s.hand_over().is_some());
+    }
+
+    #[test]
+    fn a_tree_from_before_the_panel_opened_again_is_not_that_panels() {
+        let mut s = opened();
+        s.close();
+        s.open(None);
+        assert_eq!(handed(&mut s), ToPlugin::Close);
+        assert_eq!(ask(&mut s, FromPlugin::Ui { tree: tree() }), None);
+        assert_eq!(ask(&mut s, FromPlugin::Close), None);
+        assert!(s.is_open());
+        handed(&mut s);
+        assert!(ask(&mut s, FromPlugin::Ui { tree: tree() }).is_some());
+        assert_eq!(ask(&mut s, FromPlugin::Close), Some(Action::Close));
+        assert!(!s.is_open() && !s.has_work(), "the plug-in closed it: it is not told");
+    }
+
+    #[test]
+    fn an_open_not_handed_over_is_taken_back() {
+        let mut s = Session::new(Limits::default());
+        s.theme(true);
+        s.open(None);
+        s.input("x");
+        s.theme(false);
+        s.close();
+        assert_eq!(s.hand_over(), Some(Outgoing::Theme(false)));
+        assert!(s.hand_over().is_none());
+    }
+
+    #[test]
+    fn with_no_panel_a_notice_passes_and_a_request_is_answered_at_once() {
+        let mut s = Session::new(Limits::default());
+        let notice = FromPlugin::Notify { text: "x".into(), level: Level::Info };
+        assert!(ask(&mut s, notice).is_some());
+        assert_eq!(ask(&mut s, FromPlugin::Ui { tree: tree() }), None);
+        assert_eq!(ask(&mut s, FromPlugin::Save { request: RequestId(5) }), None);
+        assert_eq!(handed(&mut s), ToPlugin::Saved { request: RequestId(5), outcome: SaveOutcome::Failed });
+        for i in 0..64 {
+            assert_eq!(ask(&mut s, read(i, FileId(1))), None);
+        }
+        assert_eq!(s.receive(read(64, FileId(1)), &[]), Err(Fault::Replies));
+    }
+
+    #[test]
+    fn a_record_that_could_not_be_read_is_not_written_over() {
+        for (record, saves) in [(None, false), (Some(Record::Failed), false), (Some(Record::Unreadable), true), (Some(Record::Data(vec![1])), true)] {
+            let mut s = Session::new(Limits::default());
+            s.open(record);
+            s.hand_over();
+            assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new").unwrap().is_some(), saves);
+        }
+        let mut s = opened();
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1]), Ok(None));
+        assert_eq!(handed(&mut s), ToPlugin::Saved { request: RequestId(1), outcome: SaveOutcome::TooLarge });
+    }
+
+    #[test]
+    fn so_many_requests_may_be_open() {
+        let mut s = opened();
+        for i in 0..MAX_REQUESTS as u32 {
+            assert!(s.receive(FromPlugin::Save { request: RequestId(i) }, b"x").unwrap().is_some());
+        }
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x"), Err(Fault::Requests));
+    }
+
+    #[test]
+    fn pictures_are_bounded_by_number_and_by_bytes() {
+        let mut s = opened();
+        for i in 0..MAX_PICTURES as u32 {
+            s.receive(FromPlugin::Picture { picture: PictureId(i) }, &[1]).unwrap();
+        }
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(999) }, &[1]), Err(Fault::Pictures));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &[1, 2]), Ok(Some(Action::Picture(PictureId(0)))));
+        assert_eq!(s.picture_bytes(), MAX_PICTURES + 1);
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &vec![0; Limits::default().picture_bytes]), Err(Fault::Pictures));
+    }
+}

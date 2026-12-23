@@ -256,7 +256,7 @@ impl Session {
         for f in taken {
             let id = FileId(self.next_file);
             self.next_file += 1;
-            told.push(DroppedFile { file: id, name: f.name.clone(), size: f.size });
+            told.push(DroppedFile { file: id, name: f.name.clone(), size: f.size, path: None });
             self.files.insert(id, f);
         }
         self.send(ToPlugin::Event { event: Event::Dropped { id: zone.to_string(), files: told } }, Vec::new())
@@ -484,7 +484,7 @@ impl Session {
 }
 
 /// Whether `name` ends in `.ext`, the extension compared without regard to ASCII case.
-fn has_extension(name: &str, ext: &str) -> bool {
+pub(crate) fn has_extension(name: &str, ext: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(stem, e)| !stem.is_empty() && e.eq_ignore_ascii_case(ext))
 }
 
