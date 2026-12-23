@@ -229,6 +229,9 @@ struct Drag {
     id: String,
     /// How far right of the thumb's middle it was taken.
     grab: Pixels,
+    /// Where in the window the thumb was taken, and its number there, which may be between two steps: that place is that
+    /// number.
+    from: Option<(Pixels, i32)>,
     /// The plug-in was told a number since.
     told: bool,
 }
@@ -482,7 +485,7 @@ impl Panel {
         let (Some(slide), Some(track)) = (self.slides.get(id), self.drawn.borrow().get(&track_of(id)).copied()) else { return };
         let middle = track.left() + px(THUMB / 2.0) + (track.size.width - px(THUMB)) * slide.scale.part(slide.value);
         let on_thumb = (x - middle).abs() <= px(THUMB / 2.0);
-        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { x - middle } else { px(0.0) }, told: false });
+        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { x - middle } else { px(0.0) }, from: on_thumb.then_some((x, slide.value)), told: false });
         if !on_thumb {
             self.dragged(x, host);
         }
@@ -496,7 +499,10 @@ impl Panel {
         if room <= 0.0 {
             return false;
         }
-        let to = slide.scale.at((f32::from(x - drag.grab - track.left()) - THUMB / 2.0) / room);
+        let to = match drag.from {
+            Some((from, value)) if from == x => value.clamp(slide.scale.min, slide.scale.max),
+            _ => slide.scale.at((f32::from(x - drag.grab - track.left()) - THUMB / 2.0) / room),
+        };
         if to == slide.value {
             return false;
         }
@@ -826,7 +832,13 @@ impl Panel {
                 });
                 window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture && e.button == MouseButton::Left && view.read(cx).panel.drag.is_some() {
-                        view.update(cx, |this, _| this.panel.let_go(&host));
+                        view.update(cx, |this, cx| {
+                            // It may have moved since the last move told.
+                            if this.panel.dragged(e.position.x, &host) {
+                                cx.notify();
+                            }
+                            this.panel.let_go(&host);
+                        });
                     }
                 });
             },

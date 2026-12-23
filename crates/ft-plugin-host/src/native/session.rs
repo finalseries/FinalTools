@@ -357,8 +357,11 @@ impl Session {
     }
 
     /// The tree is another: the texts of fields it does not have are nobody's any more, unless something was done with
-    /// them.
+    /// them, and neither are the numbers its sliders do not take.
     fn forget_texts(&mut self) {
+        let tree = self.tree.as_ref();
+        let takes = |id: &str, value: i32| matches!(tree.and_then(|t| t.find(id)).map(|n| &n.kind), Some(Kind::Slider { min, max, enabled: true, .. }) if (*min..=*max).contains(&value));
+        self.queue.retain(|o| if let Outgoing::Message(ToPlugin::Event { event: Event::Slid { id, value, .. } }, _) = o { takes(id, *value) } else { true });
         let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !self.shows(typed)).map(|(at, _)| at).collect();
         // From the back, so that the places before stay.
         for at in gone {
@@ -940,6 +943,22 @@ mod tests {
         assert_eq!(s.queue.len(), MAX_EVENTS + 2);
         ask(&mut s, FromPlugin::Ui { tree: shown(false) });
         assert_eq!(s.queue.len(), MAX_EVENTS);
+        // Nor is a number told that the slider goes to no more, whatever waits behind it.
+        let mut s = opened();
+        ask(&mut s, FromPlugin::Ui { tree: shown(true) });
+        s.event(slid("a", 80, true));
+        s.event(click());
+        s.event(slid("a", 50, true));
+        s.event(slid("b", 51, true));
+        let mut tree = shown(true);
+        let Kind::Column { children } = &mut tree.root.kind else { panic!() };
+        for child in children {
+            let Kind::Slider { max, .. } = &mut child.kind else { panic!() };
+            *max = 50;
+        }
+        ask(&mut s, FromPlugin::Ui { tree });
+        assert_eq!([handed(&mut s), handed(&mut s)], [told(click()), told(slid("a", 50, true))]);
+        assert!(!s.has_work());
         // Not held up by a text that was too long.
         let mut s = opened();
         ask(&mut s, FromPlugin::Ui { tree: shown(true) });

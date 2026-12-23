@@ -1228,6 +1228,28 @@ mod tests {
         // The release went to another window.
         cx.simulate_mouse_move(place(0.2), None, none);
         assert_eq!(host.told(), [slid(80, false), slid(80, true)]);
+        // Let go where no move told of.
+        cx.simulate_mouse_down(place(0.8), MouseButton::Left, none);
+        cx.simulate_mouse_up(place(0.5), MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(50, false), slid(50, true)]);
+
+        // A number between two steps stays until the thumb goes to a side.
+        let coarse = Kind::Slider { value: 3, min: 0, max: 7, step: 50, shown: false, unit: String::new(), enabled: true };
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![node("a", coarse)] }) }));
+        redraw(cx, &view, window);
+        // With no number beside it, its track is longer.
+        let wide = track("a", cx);
+        let on = point(wide.left() + px(8.0) + (wide.size.width - px(16.0)) * (3.0 / 7.0), wide.center().y);
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_move(point(on.x, on.y + px(40.0)), left, none);
+        cx.simulate_mouse_up(point(on.x, on.y + px(50.0)), MouseButton::Left, none);
+        assert_eq!(host.told(), []);
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_move(point(on.x - px(20.0), on.y), left, none);
+        cx.simulate_mouse_up(on, MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(0, false), slid(3, false), slid(3, true)], "back where it was taken");
+        *host.tree.borrow_mut() = Some(Rc::new(tree(61, 30)));
+        redraw(cx, &view, window);
 
         // One that is switched off, or gone, under the pointer is held no more.
         cx.simulate_mouse_down(place(0.3), MouseButton::Left, none);
