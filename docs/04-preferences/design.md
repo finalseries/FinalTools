@@ -473,7 +473,8 @@ combination another program registered, so the switch 被其他程序占用时�
 default) uses a low-level keyboard hook (`takeback.rs`).
 
 - **What it sees and keeps.** The hook exists only while the switch is on and the summon's row is refused as taken (at
-  start or on its return); it goes as soon as the row is held again. It compares each key with that one combination, swallows the main key's press and its release when they match,
+  start or on its return, with ERROR_HOTKEY_ALREADY_REGISTERED; any other error keeps its notice); it goes as soon as the
+  row is held again. It compares each key with that one combination, swallows the main key's press and its release when they match,
   and passes everything else on at once. Nothing is stored, counted or logged about any other key.
 - **Its own thread.** The system calls the hook on the thread that set it and drops a hook that answers late
   (LowLevelKeyboardProc's page), so the hook has a thread with nothing else to do, and is set again every minute.
@@ -483,7 +484,7 @@ default) uses a low-level keyboard hook (`takeback.rs`).
   page). A swallowed key was received by nobody, so the hook posts a message, and the launcher then registers a key no
   keyboard has (the first free of F24 to F13, with the modifiers that are down), presses it with `SendInput`, gives it
   back as its hotkey message arrives, and summons. The hotkey is held only for that moment, so a program that uses such
-  a key keeps it. When none can be registered, or none arrives in 200 ms, the launcher summons all the same, perhaps
+  a key keeps it, and the hook stops the key when a modifier went up meanwhile, so no program gets it. When none can be registered, or none arrives in 200 ms, the launcher summons all the same, perhaps
   behind the window in front.
 - **The gates stay.** 免打扰 and the no-summon list are asked before anything is swallowed: where they say no, the key
   goes to the program in front, as REQ-420 and REQ-421 ask.

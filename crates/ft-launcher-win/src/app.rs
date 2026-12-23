@@ -4096,7 +4096,8 @@ fn take_back_aim(block: ft_prefs_core::dnd::Block) {
 /// it takes is the next evaluation's to say.
 fn take_back_follow() {
     let Some((on, has)) = with(|a| {
-        let taken = matches!(a.table.row(HotkeySlot::Summon).status, RowStatus::Unavailable(Why::Taken | Why::Lost));
+        // Refused for any other cause, the row keeps its notice and the hook stays out.
+        let taken = a.table.refusal(HotkeySlot::Summon).is_some_and(|e| e.code == windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED.0);
         (a.prefs.take_back_summon && taken, a.take_back.is_some())
     }) else {
         return;
@@ -4171,7 +4172,7 @@ fn relay_taken() {
     }
 }
 
-/// The key came round, or did not in time.
+/// The key came round, or did not: the modifiers were up already, or the time ran out.
 fn relayed() {
     if with(|a| a.take_back.as_mut().is_some_and(|t| t.relayed())) == Some(true) {
         on_taken();
@@ -5971,7 +5972,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         crate::takeback::WM_TAKEN => {
             gui::message_taken();
-            relay_taken();
+            if wp.0 == crate::takeback::STRAYED {
+                relayed();
+            } else {
+                relay_taken();
+            }
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == crate::takeback::RELAY_TIMER => {

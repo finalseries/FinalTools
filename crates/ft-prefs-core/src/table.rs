@@ -255,6 +255,8 @@ pub struct HotkeyTable {
     /// The first failure of each id put aside since the app last asked (`take_failed`), with its error, so each
     /// failure is logged once and with the system's code.
     failed: Vec<Failed>,
+    /// The combinations the system refused when last asked, with its answer ([`HotkeyTable::refusal`]).
+    refused: Vec<(Hotkey, RegisterError)>,
     /// Set by `release_all`: `change`, `adopt` and `retry` register nothing after it.
     closed: bool,
 }
@@ -275,6 +277,7 @@ impl HotkeyTable {
             last: 0,
             aside: Vec::new(),
             failed: Vec::new(),
+            refused: Vec::new(),
             closed: false,
         };
         t.summon.status = t.try_hold(summon, reg);
@@ -485,8 +488,18 @@ impl HotkeyTable {
     }
 
     fn register(&mut self, hk: Hotkey, reg: &mut impl Registrar) -> Result<HotkeyId, RegisterError> {
-        let id = self.fresh_id().ok_or(RegisterError::NO_FREE_ID)?;
-        reg.register(id, hk).map(|()| id)
+        let done = self.fresh_id().ok_or(RegisterError::NO_FREE_ID).and_then(|id| reg.register(id, hk).map(|()| id));
+        self.refused.retain(|(other, _)| *other != hk);
+        self.refused.extend(done.err().map(|e| (hk, e)));
+        done
+    }
+
+    /// What the system said when it last refused the row's combination; `None` for a row that is not refused.
+    /// [`Why::Taken`] and [`Why::Lost`] name no cause, and this is where one is read.
+    pub fn refusal(&self, slot: Slot) -> Option<RegisterError> {
+        let row = self.row(slot);
+        let refused = matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost));
+        self.refused.iter().find(|(hk, _)| refused && *hk == row.stored).map(|(_, e)| *e)
     }
 
     fn try_hold(&mut self, hk: Hotkey, reg: &mut impl Registrar) -> Status {
@@ -1725,10 +1738,31 @@ mod pr6_tests {
         let r = t.reconcile(|_| true, true, &mut f);
         assert_eq!(r.lost, [(Slot::Summon, RegisterError { code: 1409 })]);
         assert_eq!(t.row(Slot::Summon).status, Status::Unavailable(Why::Lost));
+        assert_eq!(t.refusal(Slot::Summon), Some(RegisterError { code: 1409 }));
         f.others.clear();
         assert!(t.reconcile(|_| true, false, &mut f).is_empty(), "the same foreground: not tried again");
         assert_eq!(t.reconcile(|_| true, true, &mut f).recovered, [Slot::Summon]);
         assert!(matches!(t.row(Slot::Summon).status, Status::Registered(_)));
+        assert_eq!(t.refusal(Slot::Summon), None);
+    }
+
+    /// The last answer counts, whatever the row's status says of it.
+    #[test]
+    fn a_refusal_is_the_systems_last_answer() {
+        struct Says(u32);
+        impl Registrar for Says {
+            fn register(&mut self, _: HotkeyId, _: Hotkey) -> Result<(), RegisterError> {
+                Err(RegisterError { code: self.0 })
+            }
+            fn unregister(&mut self, _: HotkeyId) -> Result<(), RegisterError> {
+                Ok(())
+            }
+        }
+        let mut t = HotkeyTable::start(k(0x7C), k(0x7C), &mut Says(8));
+        assert_eq!(t.refusal(Slot::Summon), Some(RegisterError { code: 8 }));
+        assert_eq!(t.refusal(Slot::History), None, "equal to the summon: the system was not asked");
+        t.retry(Slot::Summon, &mut Says(1409));
+        assert_eq!(t.refusal(Slot::Summon), Some(RegisterError { code: 1409 }));
     }
 
     #[test]

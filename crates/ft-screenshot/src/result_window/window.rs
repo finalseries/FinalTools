@@ -694,60 +694,65 @@ impl State {
         }
     }
 
-    fn px(&self, n: i32) -> i32 {
-        (n * unsafe { GetDpiForWindow(self.frame) } as i32 + 48) / 96
-    }
-
-    fn width(&self) -> i32 {
+    fn area(&self) -> Area {
         let mut r = RECT::default();
-        unsafe {
+        let dpi = unsafe {
             let _ = GetClientRect(self.frame, &mut r);
+            GetDpiForWindow(self.frame)
+        };
+        Area {
+            width: r.right,
+            height: r.bottom,
+            dpi: dpi as i32,
         }
-        r.right
     }
 
     /// The left edge of the divider. Neither side goes below its least width.
-    fn divider(&self) -> i32 {
-        let (width, least) = (self.width(), self.px(picture::LEAST));
-        let most = (width - self.px(DIVIDER) - self.px(LEAST)).max(0);
-        ((width as f32 * self.share.get()) as i32).clamp(least.min(most), most)
+    fn divider(&self, area: &Area) -> i32 {
+        let least = area.px(picture::LEAST);
+        let most = (area.width - area.px(DIVIDER) - area.px(LEAST)).max(0);
+        ((area.width as f32 * self.share.get()) as i32).clamp(least.min(most), most)
     }
 
     fn divide(&self, left: i32) {
+        let area = self.area();
         self.share
-            .set((left as f32 + 0.5) / self.width().max(1) as f32);
-        self.layout();
+            .set((left as f32 + 0.5) / area.width.max(1) as f32);
+        self.layout_in(&area);
     }
 
-    /// The pointer is between the two sides.
-    fn on_divider(&self, x: i32) -> bool {
-        let left = self.divider();
-        (left..left + self.px(DIVIDER)).contains(&x)
+    /// How far right of the divider's left edge the pointer is, when it is between the two sides.
+    fn on_divider(&self, x: i32) -> Option<i32> {
+        let area = self.area();
+        let offset = x - self.divider(&area);
+        (0..area.px(DIVIDER)).contains(&offset).then_some(offset)
     }
 
     fn layout(&self) {
+        self.layout_in(&self.area());
+    }
+
+    fn layout_in(&self, area: &Area) {
         unsafe {
-            let px = |n| self.px(n);
-            let mut r = RECT::default();
-            let _ = GetClientRect(self.frame, &mut r);
-            let divider = self.divider();
+            let px = |n| area.px(n);
+            let divider = self.divider(area);
             let left = divider + px(DIVIDER);
             let (gap, width, height) = (px(10), px(88), px(30));
-            let top = (r.bottom - gap - height).max(0);
+            let top = (area.height - gap - height).max(0);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE;
             for (h, x, y, w, h_) in [
                 (self.label, 0, 0, 0, 0),
-                (self.pane.get(), 0, 0, divider, r.bottom),
+                (self.pane.get(), 0, 0, divider, area.height),
                 (
                     self.edit,
                     left,
                     0,
-                    (r.right - left).max(0),
+                    (area.width - left).max(0),
                     (top - gap).max(0),
                 ),
                 (
                     self.button,
-                    (r.right - gap - width).max(0),
+                    (area.width - gap - width).max(0),
                     top,
                     width,
                     height,
@@ -756,6 +761,19 @@ impl State {
                 let _ = SetWindowPos(h, None, x, y, w, h_, flags);
             }
         }
+    }
+}
+
+/// The client area of the window, asked for once per layout.
+struct Area {
+    width: i32,
+    height: i32,
+    dpi: i32,
+}
+
+impl Area {
+    fn px(&self, n: i32) -> i32 {
+        (n * self.dpi + 48) / 96
     }
 }
 
@@ -857,9 +875,8 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             _ => {}
         },
         WM_LBUTTONDOWN => {
-            let x = l.0 as i16 as i32;
-            if s.on_divider(x) {
-                s.dividing.set(Some(x - s.divider()));
+            if let Some(offset) = s.on_divider(l.0 as i16 as i32) {
+                s.dividing.set(Some(offset));
                 SetCapture(h);
             }
         }
@@ -871,7 +888,7 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
         WM_LBUTTONUP if s.dividing.take().is_some() => _ = ReleaseCapture(),
         WM_CAPTURECHANGED => s.dividing.set(None),
         // Back to two halves.
-        WM_LBUTTONDBLCLK if s.on_divider(l.0 as i16 as i32) => {
+        WM_LBUTTONDBLCLK if s.on_divider(l.0 as i16 as i32).is_some() => {
             s.share.set(0.5);
             s.layout();
         }
@@ -879,7 +896,7 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             let mut at = POINT::default();
             let _ = GetCursorPos(&mut at);
             let _ = ScreenToClient(h, &mut at);
-            let shape = if s.on_divider(at.x) {
+            let shape = if s.on_divider(at.x).is_some() {
                 IDC_SIZEWE
             } else {
                 IDC_ARROW
