@@ -159,7 +159,7 @@ fn a_taken_hotkey_is_taken_back_when_the_switch_is_on() {
 #[test]
 fn the_settings_window_grows_from_the_input_window_and_escape_leads_back() {
     use ft_launcher_win::windows::Win32::Foundation::{HWND, POINT, RECT};
-    use ft_launcher_win::windows::Win32::Graphics::Gdi::ClientToScreen;
+    use ft_launcher_win::windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER};
     fn whole(h: HWND) -> RECT {
@@ -177,6 +177,12 @@ fn the_settings_window_grows_from_the_input_window_and_escape_leads_back() {
         }
         RECT { left: at.x, top: at.y, right: at.x + r.right, bottom: at.y + r.bottom }
     }
+    fn work_area(h: HWND) -> RECT {
+        let mut m = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: plain queries about the screen of the launcher's window into a local.
+        assert!(unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m) }.as_bool());
+        m.rcWork
+    }
     let _one = serial();
     let _desk = Desk::new();
     let setup = Setup::new("grown");
@@ -193,7 +199,11 @@ fn the_settings_window_grows_from_the_input_window_and_escape_leads_back() {
     let from = whole(foreground());
     assert_eq!(grown.top, from.top, "the input window's top edge: {from:?} {grown:?}");
     assert!((grown.left + grown.right - from.left - from.right).abs() <= 2, "about its middle: {from:?} {grown:?}");
-    assert!(grown.right - grown.left > from.right - from.left && grown.bottom > from.bottom, "larger: {from:?} {grown:?}");
+    // Larger, unless the input window has the whole screen already (WIN-06).
+    let work = work_area(foreground());
+    let (wide, all) = (grown.right - grown.left, work.right - work.left);
+    assert!(wide > from.right - from.left || (from.right - from.left >= all && wide <= all), "wider: {from:?} {grown:?} {work:?}");
+    assert!(grown.bottom > from.bottom || from.bottom >= work.bottom, "taller: {from:?} {grown:?} {work:?}");
     // Esc empties the box, which still holds what found the page, then puts the input window away: the foreground goes
     // back to the program that had it before all this, not to the hidden settings window.
     tap(VK_ESCAPE);

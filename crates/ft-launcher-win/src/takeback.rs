@@ -68,8 +68,7 @@ const WM_END: u32 = WM_APP + 1;
 const ENDING_MS: u32 = 50;
 /// A kept key that is held repeats sooner than this: the longest delay the keyboard's settings offer is a second
 /// (https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow, SPI_SETKEYBOARDDELAY).
-/// After more, its release was missed (the window in front was an elevated program's, say) and a press is a new one. The
-/// system cannot be asked: for it a kept key was never down.
+/// After more, its release was missed (the window in front was an elevated program's, say) and a press is a new one.
 const SILENT: Duration = Duration::from_millis(1500);
 
 /// The combination to take, packed; 0 takes nothing. Written by the launcher's thread, read by the hook's.
@@ -104,6 +103,8 @@ struct Kept {
     vk: u16,
     /// The press or its last repeat.
     last: Instant,
+    /// Another key went down since: the keyboard repeats that one now, and this one no more.
+    over: bool,
 }
 
 /// What the procedure does with one key event.
@@ -116,24 +117,29 @@ enum Key {
     Take,
 }
 
-/// One key event against the wanted combination. `before` and `pressed` are asked only for a key-down of the wanted main
-/// key that no hook of ours kept. `before`: the system has the key as down already, so this is the repeat of a press
-/// that went to the program in front, whose the rest of it is.
-fn judge(wanted: u32, kept: &mut Vec<Kept>, vk: u16, down: bool, now: Instant, before: impl FnOnce() -> bool, pressed: impl FnOnce() -> Hotkey) -> Key {
+/// One key event against the wanted combination. `before` is asked only for a key that was kept and for the wanted main
+/// key, `pressed` only for the latter's key-down. `before`: the system has the key as down already, so a program got a
+/// press of it, and the rest of that press is the program's. For the system a kept key is never down: then what was
+/// kept is a press whose release was missed.
+fn judge(wanted: u32, kept: &mut Vec<Kept>, vk: u16, down: bool, now: Instant, before: impl Fn() -> bool, pressed: impl FnOnce() -> Hotkey) -> Key {
+    if down {
+        kept.iter_mut().filter(|k| k.vk != vk).for_each(|k| k.over = true);
+    }
     if let Some(i) = kept.iter().position(|k| k.vk == vk) {
-        if down && now.duration_since(kept[i].last) < SILENT {
+        let ours = !before();
+        if ours && down && !kept[i].over && now.duration_since(kept[i].last) < SILENT {
             kept[i].last = now;
             return Key::Keep;
         }
         kept.swap_remove(i);
-        if !down {
+        if ours && !down {
             return Key::Keep;
         }
     }
     if !down || wanted == 0 || unpack(wanted).virtual_key != vk || before() || pack(pressed()) != wanted {
         return Key::Pass;
     }
-    kept.push(Kept { vk, last: now });
+    kept.push(Kept { vk, last: now, over: false });
     Key::Take
 }
 
@@ -407,6 +413,19 @@ mod tests {
             assert_eq!(k.step(wanted, 0x20, false, next), if says == Key::Take { Key::Keep } else { Key::Pass });
             assert_eq!(k.kept, []);
         }
+        // Another key was pressed since, so the first one repeats no more: its next key-down is a press at once.
+        for (next, says) in [(NONE, Key::Pass), (ALT_SPACE, Key::Take)] {
+            let mut k = Keys::new();
+            assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Take);
+            assert_eq!(k.step(wanted, 0xA4, true, NONE), Key::Pass);
+            assert_eq!(k.step(wanted, 0x20, true, next), says);
+        }
+        // The hook went meanwhile and a program got a press of the key: its release is that program's.
+        let mut k = Keys::new();
+        assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Take);
+        k.down.push(0x20);
+        assert_eq!(k.step(wanted, 0x20, false, NONE), Key::Pass);
+        assert_eq!(k.kept, []);
         // A release that comes late all the same is that of the kept press.
         let mut k = Keys::new();
         assert_eq!(k.step(wanted, 0x20, true, ALT_SPACE), Key::Take);
@@ -473,7 +492,6 @@ mod tests {
         let mut k = Keys::new();
         assert_eq!(k.step(pack(ALT_SPACE), 0x20, true, ALT_SPACE), Key::Take);
         assert_eq!(k.step(wanted, 0x42, true, NONE), Key::Pass);
-        assert_eq!(k.step(wanted, 0x20, true, ctrl_b), Key::Keep);
         assert_eq!(k.step(wanted, 0x20, false, ctrl_b), Key::Keep);
         assert_eq!(k.step(wanted, 0x42, false, ctrl_b), Key::Pass);
         assert_eq!(k.kept, []);

@@ -241,8 +241,16 @@ impl Layout {
     /// Where the list is when the thumb, taken there, is dragged here.
     fn dragged(&self, y: i32, from: Grab) -> i32 {
         let Some(thumb) = self.thumb() else { return 0 };
-        let by = i64::from(y - from.y) * i64::from(self.longest()) / i64::from(self.room(thumb));
-        (i64::from(from.scroll) + by).clamp(0, i64::from(self.longest())) as i32
+        let (room, longest) = (self.room(thumb), self.longest());
+        let by = y - from.y;
+        // The ends of the track are the ends of the list, however the steps
+        // between are rounded.
+        match room * from.scroll / longest + by {
+            _ if by == 0 => from.scroll,
+            ..=0 => 0,
+            top if top >= room => longest,
+            _ => (from.scroll + by * longest / room).clamp(0, longest),
+        }
     }
 
     /// The least scrolling that brings a whole row into sight.
@@ -1041,6 +1049,14 @@ mod tests {
                 let room = l.list().bottom - thumb.bottom;
                 assert!((by - room.min(40)).abs() <= 1, "{by}");
                 assert_eq!(moved.dragged(y, from), scroll);
+                // Just to the ends of the track.
+                let (up, down) = (thumb.top - l.list().top, room);
+                if up > 0 {
+                    assert_eq!(l.dragged(y - up, from), 0);
+                }
+                if down > 0 {
+                    assert_eq!(l.dragged(y + down, from), l.longest());
+                }
             }
         }
         // Beside it, on the track, its middle comes to the pointer.

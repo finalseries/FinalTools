@@ -580,21 +580,28 @@ fn the_picture_is_beside_the_text_and_both_sides_can_be_changed() {
     };
     let width = |h| rect(h).right - rect(h).left;
     assert!(rect(pane).right < rect(edit).left && width(pane) > 0);
-    // Two halves; the line between them is taken from the right one.
-    let line = rect(edit).left - rect(pane).right;
-    assert!((width(pane) - width(edit) - line).abs() <= 1);
+    // Two halves, as far as each side has what it needs at least.
+    let px = |n: i32| {
+        (n * unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(frame) } as i32 + 48) / 96
+    };
+    let mut area = RECT::default();
+    unsafe { GetClientRect(frame, &mut area) }.unwrap();
+    let most = (area.right - px(7) - px(180)).max(0);
+    let least = px(264).min(most);
+    assert_eq!(rect(edit).left - rect(pane).right, px(7));
+    assert!((width(pane) - (area.right / 2).clamp(least, most)).abs() <= 1);
 
     // The line between them follows the pointer, but not to the very edge.
     let at = |x: i32| (20 << 16 | x) as isize;
     let was = width(pane);
     send(frame, WM_LBUTTONDOWN, 1, at(was + 2));
     send(frame, WM_MOUSEMOVE, 1, at(was + 62));
-    assert_eq!(width(pane), was + 60);
+    assert_eq!(width(pane), (was + 60).min(most));
     send(frame, WM_MOUSEMOVE, 1, at(0));
-    assert!(width(pane) >= 264);
+    assert_eq!(width(pane), least);
     send(frame, WM_LBUTTONUP, 0, at(0));
-    send(frame, WM_MOUSEMOVE, 0, at(was));
-    assert!(width(pane) < was);
+    send(frame, WM_MOUSEMOVE, 0, at(was + 60));
+    assert_eq!(width(pane), least);
 
     let view = || desk.results.windows[0].view();
     let whole = view();
@@ -602,6 +609,10 @@ fn the_picture_is_beside_the_text_and_both_sides_can_be_changed() {
     assert!(view().percent() > whole.percent());
     key(pane, VK_1, &[]);
     assert_eq!(view().percent(), 100);
+    // Larger than the pane by enough on both sides, whatever the screen.
+    while view().content().width() < width(pane) + 160 {
+        key(pane, VK_ADD, &[]);
+    }
     let left = view().content().left;
     send(pane, WM_LBUTTONDOWN, 1, 50 << 16 | 50);
     send(pane, WM_MOUSEMOVE, 1, 50 << 16 | 90);

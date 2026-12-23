@@ -161,7 +161,7 @@ const CONTROLS: [(Control, i32); 5] = [
     (Control::Fit, 72),
     (Control::Real, 72),
 ];
-/// What the controls need, in logical pixels.
+/// What the controls need side by side, in logical pixels.
 pub(super) const LEAST: i32 = {
     let (mut sum, mut i) = (0, 0);
     while i < CONTROLS.len() {
@@ -170,8 +170,30 @@ pub(super) const LEAST: i32 = {
     }
     sum
 };
-/// The strip with the controls below the picture.
-const STRIP: i32 = 34;
+/// A line of controls in the strip below the picture, and the space around it.
+const LINE: i32 = 28;
+const SPACE: i32 = 3;
+
+/// The controls in a pane this wide, in logical pixels from the upper left
+/// corner of their strip, and the height of the strip. Those that do not fit
+/// go on the next line.
+fn flow(width: i32) -> ([(Control, RECT); 5], i32) {
+    let (mut left, mut top) = (0, SPACE);
+    let placed = CONTROLS.map(|(control, wide)| {
+        if left > 0 && left + wide > width {
+            (left, top) = (0, top + LINE + SPACE);
+        }
+        let r = RECT {
+            left,
+            top,
+            right: left + wide,
+            bottom: top + LINE,
+        };
+        left += wide;
+        (control, r)
+    });
+    (placed, top + LINE + SPACE)
+}
 
 pub(super) struct Picture {
     image: PinImage,
@@ -281,7 +303,7 @@ impl Picture {
 
     /// The part of the pane above the controls, in physical pixels.
     fn resized(&self, h: HWND) {
-        let (r, strip) = (client(h), px(h, STRIP));
+        let (r, strip) = (client(h), slots(h).1);
         self.change(h, |v| v.resize(r.right, r.bottom - strip));
     }
 
@@ -329,7 +351,7 @@ impl Picture {
     }
 
     fn control_at(&self, h: HWND, at: POINT) -> Option<Control> {
-        slots(h)
+        (slots(h).0.into_iter())
             .find(|(_, r)| unsafe { PtInRect(r, at) }.as_bool())
             .map(|(c, _)| c)
             .filter(|c| *c != Control::Percent)
@@ -382,7 +404,7 @@ impl Picture {
         FillRect(dc, &strip, GetSysColorBrush(COLOR_BTNFACE));
         let old = SelectObject(dc, self.font.get().into());
         SetBkMode(dc, TRANSPARENT);
-        for (control, mut r) in slots(h) {
+        for (control, mut r) in slots(h).0 {
             let hot = self.hover.get() == Some(control);
             if hot {
                 FillRect(dc, &r, GetSysColorBrush(COLOR_HIGHLIGHT));
@@ -417,10 +439,6 @@ impl Picture {
     }
 }
 
-fn px(h: HWND, n: i32) -> i32 {
-    (n * unsafe { GetDpiForWindow(h) } as i32 + 48) / 96
-}
-
 fn client(h: HWND) -> RECT {
     let mut r = RECT::default();
     unsafe {
@@ -429,20 +447,23 @@ fn client(h: HWND) -> RECT {
     r
 }
 
-/// The controls in their strip, in physical pixels.
-fn slots(h: HWND) -> impl Iterator<Item = (Control, RECT)> {
-    let area = client(h);
-    let mut left = 0;
-    CONTROLS.into_iter().map(move |(control, width)| {
+/// The controls at the foot of the pane and the height of their strip, in
+/// physical pixels.
+fn slots(h: HWND) -> ([(Control, RECT); 5], i32) {
+    let (area, dpi) = (client(h), unsafe { GetDpiForWindow(h) }.max(96) as i32);
+    let px = |n: i32| (n * dpi + 48) / 96;
+    let (placed, height) = flow((area.right * 96 + dpi / 2) / dpi);
+    let top = area.bottom - px(height);
+    let placed = placed.map(|(control, r)| {
         let r = RECT {
-            left: px(h, left),
-            top: area.bottom - px(h, STRIP - 3),
-            right: px(h, left + width),
-            bottom: area.bottom - px(h, 3),
+            left: px(r.left),
+            top: top + px(r.top),
+            right: px(r.right),
+            bottom: top + px(r.bottom),
         };
-        left += width;
         (control, r)
-    })
+    });
+    (placed, px(height))
 }
 
 fn point(l: LPARAM) -> POINT {
@@ -584,6 +605,21 @@ mod tests {
         assert!((1..=100).contains(&v.percent()));
         v.fit();
         assert_eq!(v.percent(), 15);
+    }
+
+    /// Half of an upright screen of 1080 pixels at 300 percent, and less.
+    #[test]
+    fn controls_that_do_not_fit_go_on_the_next_line() {
+        assert_eq!(flow(LEAST).1, LINE + 2 * SPACE);
+        for (width, lines) in [(LEAST, 1), (LEAST - 1, 2), (173, 2), (143, 3), (72, 5)] {
+            let (placed, height) = flow(width);
+            assert_eq!(height, lines * (LINE + SPACE) + SPACE, "{width}");
+            for (i, (_, r)) in placed.iter().enumerate() {
+                assert!(r.left >= 0 && r.right <= width && r.bottom < height);
+                let apart = |(_, o): &(Control, RECT)| r.left >= o.right || r.top >= o.bottom;
+                assert!(placed[..i].iter().all(apart));
+            }
+        }
     }
 
     #[test]

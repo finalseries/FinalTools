@@ -128,12 +128,17 @@ fn edit_key(
 }
 
 fn stored(s: &Settings) -> [Option<Hotkey>; 6] {
-    keys(s).map(|k| k.and_then(parse))
+    let mut i = 0..;
+    keys(s).map(|key| i.next().and_then(|i| stored_key(i, key).ok()).flatten())
 }
 
-/// A stored key that is neither a combination nor the capture's own way to say none.
-fn unusable(i: usize, key: Option<&str>) -> bool {
-    key.is_some_and(|s| parse(s).is_none() && !(i == 0 && s == CLEARED))
+/// A stored key of action `i`: none (not set, or the capture's cleared), a combination, or an error for anything else.
+fn stored_key(i: usize, key: Option<&str>) -> Result<Option<Hotkey>, ()> {
+    match key {
+        None => Ok(None),
+        Some(CLEARED) if i == 0 => Ok(None),
+        Some(s) => parse(s).map(Some).ok_or(()),
+    }
 }
 
 fn keys(s: &Settings) -> [Option<&str>; 6] {
@@ -183,7 +188,7 @@ impl FileSettings {
             Some(doc) => {
                 let (mut values, mut invalid) = doc.effective(&ctx);
                 for (i, (key, _)) in ACTIONS.iter().enumerate() {
-                    if unusable(i, keys(&values)[i]) {
+                    if stored_key(i, keys(&values)[i]).is_err() {
                         invalid.push(*key);
                         set_key(&mut values, i as u8, None);
                     }
@@ -226,11 +231,8 @@ pub(super) fn validate_import(b: &Backup, text: &str) -> Result<Settings, Import
     })?;
     let mut taken = vec![b.launcher.hotkey, b.clipboard.hotkey];
     taken.extend(b.prefs.command_hotkeys.iter().map(|c| c.hotkey));
-    for (i, ((key, _), hk)) in ACTIONS.iter().zip(stored(&next)).enumerate() {
-        if unusable(i, keys(&next)[i]) {
-            return Err(invalid(key.label(), Why::Malformed));
-        }
-        if let Some(hk) = hk {
+    for (i, ((key, _), stored)) in ACTIONS.iter().zip(keys(&next)).enumerate() {
+        if let Some(hk) = stored_key(i, stored).map_err(|()| invalid(key.label(), Why::Malformed))? {
             if taken.contains(&hk) {
                 return Err(invalid(key.label(), Why::Duplicate));
             }
