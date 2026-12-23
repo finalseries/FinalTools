@@ -7,19 +7,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
 /// Writes `text` to a temporary file beside `path` (its name and `.tmp`), then renames it over `path`. One at a time in
-/// this process. Another process that writes the same file meanwhile fails, or makes this one fail: nobody writes into, or
-/// renames, a temporary file that is being written.
+/// this process. Another process that writes the same file meanwhile fails: the temporary file is this one's until it has
+/// its new name. `path` itself may not end in `.tmp`, which is for these: it could be another file's temporary one.
 pub fn write_replace(path: &Path, text: &str) -> io::Result<()> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let mut tmp = path.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_os_string();
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tmp")) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     tmp.push(".tmp");
     let tmp = path.with_file_name(tmp);
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&tmp)?;
+    // Nobody else may write while this is open; the rename may go on under it.
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).open(&tmp)?;
     file.write_all(text.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
     drop(file);
-    std::fs::rename(&tmp, path)
+    Ok(())
 }
 
 /// What tells the folder `path` from any other on this machine: its volume, its number there and when it was made. A
@@ -94,6 +101,10 @@ mod tests {
         drop(theirs);
         assert_eq!(std::fs::read_to_string(dir.join("a.json")).unwrap(), text("a.json", 49));
         write_replace(&dir.join("a.json"), "x").unwrap();
+        // One that another's temporary file would take the place of.
+        for name in ["a.txt.tmp", "a.TMP"] {
+            assert_eq!(write_replace(&dir.join(name), "x").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
