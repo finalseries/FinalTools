@@ -1123,8 +1123,12 @@ struct Status {
     alone: bool,
     /// It goes on when its panel closes.
     stays: AtomicBool,
-    /// It has nothing to do for the window.
-    idle: AtomicBool,
+    /// It has windows of its own open, as far as the program can tell: it was opened, and has not said since that it is done.
+    windows: AtomicBool,
+    /// How many calls it was sent.
+    sent: AtomicU64,
+    /// How many of them it was done with when it last had nothing to do, and one; 0 while it is at work.
+    done: AtomicU64,
 }
 
 impl Status {
@@ -1135,6 +1139,25 @@ impl Status {
     /// Whether it may run with no panel open.
     fn goes_on(&self) -> bool {
         self.alone || self.stays()
+    }
+
+    /// Whether it is done with all it was sent. Not from the moment the next call is on its way, taken up or not.
+    fn is_idle(&self) -> bool {
+        self.done.load(Ordering::Acquire) == self.sent.load(Ordering::Acquire) + 1
+    }
+}
+
+/// The way to a plug-in's loop, which counts what is sent ([`Status::is_idle`]).
+#[derive(Clone)]
+struct Calls {
+    to: mpsc::Sender<Call>,
+    status: Arc<Status>,
+}
+
+impl Calls {
+    fn send(&self, call: Call) -> Result<(), mpsc::SendError<Call>> {
+        self.status.sent.fetch_add(1, Ordering::AcqRel);
+        self.to.send(call)
     }
 }
 
@@ -1218,8 +1241,10 @@ struct PluginLoop {
     dark: bool,
     before: Vec<Stop>,
     /// For the plug-in's process; gone with the opener, so that without one the loop ends with the window's end.
-    looks: Option<mpsc::Sender<Call>>,
+    looks: Option<Calls>,
     calls: mpsc::Receiver<Call>,
+    /// How many of them came.
+    came: u64,
     back: mpsc::Sender<Back>,
     wake: Wake,
     live: Arc<AtomicU64>,
@@ -1274,7 +1299,8 @@ impl PluginLoop {
         if !self.may_look() && !self.may_hand_on() {
             use mpsc::{RecvTimeoutError, TryRecvError};
             let due = self.running.as_ref().filter(|_| self.may_take()).and_then(|r| r.due());
-            self.status.idle.store(self.running.is_some() && !self.closing && !self.at_work() && self.waiting.is_empty(), Ordering::Release);
+            let idle = self.running.is_some() && !self.closing && !self.at_work() && self.waiting.is_empty();
+            self.status.done.store(if idle { self.came + 1 } else { 0 }, Ordering::Release);
             let got = match due {
                 _ if !block => self.calls.try_recv(),
                 None => self.calls.recv().map_err(|_| TryRecvError::Disconnected),
@@ -1283,6 +1309,9 @@ impl PluginLoop {
                     RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
                 }),
             };
+            if block || got.is_ok() {
+                self.status.done.store(0, Ordering::Release);
+            }
             match got {
                 Ok(call) => self.sort(call),
                 Err(TryRecvError::Empty) => return if block { Turn::Did } else { Turn::Idle },
@@ -1358,6 +1387,7 @@ impl PluginLoop {
             Call::Open { gen, books } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
                 (self.owed, self.untaken) = (0, false);
+                self.status.windows.store(self.status.alone, Ordering::Release);
                 running.open(self.keeper.as_mut().map(|k| k.load()))
             }
             Call::Leave => {
@@ -1377,6 +1407,7 @@ impl PluginLoop {
 
     /// A call as it came: the ones for the loop itself carried out, the others waiting for the plug-in.
     fn sort(&mut self, call: Call) {
+        self.came += 1;
         match call {
             Call::Look => self.look = true,
             Call::Taken => self.untaken = false,
@@ -1438,7 +1469,11 @@ impl PluginLoop {
         if self.closing {
             // The panel is gone: the window has no use for what still comes, and nothing would hold it back.
         } else if !self.is_live() && self.status.goes_on() {
-            let ends = self.status.alone && !self.status.stays() && s.iter().any(|s| matches!(s, Step::Close));
+            let done = self.status.alone && s.iter().any(|s| matches!(s, Step::Close));
+            if done {
+                self.status.windows.store(false, Ordering::Release);
+            }
+            let ends = done && !self.status.stays();
             self.without_a_panel(s);
             if ends && !self.close_itself() {
                 return self.finish();
@@ -1514,7 +1549,7 @@ impl PluginLoop {
         self.running = None;
         self.stop.stop();
         self.let_go();
-        self.status.idle.store(false, Ordering::Release);
+        self.status.done.store(0, Ordering::Release);
         if self.status.run != 0 && self.back.send(Back::Over { run: self.status.run, fault: self.fault.take() }).is_ok() {
             (self.wake)();
         }
@@ -1789,7 +1824,7 @@ struct Open {
     /// The number of the process it is a panel of, when that goes on without it ([`background`]); otherwise 0.
     run: u64,
     /// The plug-in's thread, while it runs; `None` once it stopped and the panel stays to say so.
-    calls: Option<mpsc::Sender<Call>>,
+    calls: Option<Calls>,
     stop: Stop,
     /// What the host holds for the session, shared with its plug-in's thread and the jobs it started.
     books: Arc<Books>,
@@ -2198,7 +2233,7 @@ impl Plugins {
     }
 
     /// Starts plug-in `index` on a thread of its own, opened for generation `gen`, or only running (0).
-    fn start_loop(&mut self, index: usize, gen: u64, books: &Arc<Books>, status: Arc<Status>) -> Option<(mpsc::Sender<Call>, Stop)> {
+    fn start_loop(&mut self, index: usize, gen: u64, books: &Arc<Books>, status: Arc<Status>) -> Option<(Calls, Stop)> {
         let id = self.runtime.plugins().get(index)?.id.clone();
         let opener = self.runtime.opener(&id)?;
         let keeper = self.runtime.keeper(&id);
@@ -2206,7 +2241,8 @@ impl Plugins {
         let stop = Stop::default();
         self.closing.retain(still_there);
         let before = self.closing.iter().filter(|(w, _)| *w == id).map(|(_, stop)| stop.clone()).collect();
-        let (calls, rx) = mpsc::channel::<Call>();
+        let (to, rx) = mpsc::channel::<Call>();
+        let calls = Calls { to, status: status.clone() };
         self.alive.fetch_add(1, Ordering::AcqRel);
         let mut plugin_loop = PluginLoop {
             gen,
@@ -2220,6 +2256,7 @@ impl Plugins {
             before,
             looks: Some(calls.clone()),
             calls: rx,
+            came: 0,
             back: self.results_to.clone(),
             wake: self.wake.clone(),
             live: self.live.clone(),

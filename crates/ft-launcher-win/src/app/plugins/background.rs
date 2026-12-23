@@ -46,7 +46,7 @@ struct Resident {
 }
 
 enum State {
-    Runs { calls: mpsc::Sender<Call>, stop: Stop, status: Arc<Status>, since: Instant },
+    Runs { calls: Calls, stop: Stop, status: Arc<Status>, since: Instant },
     /// Crashed, and to be started again in a moment ([`Back::Due`]).
     Waits,
     /// Not started again until the person does.
@@ -56,7 +56,8 @@ enum State {
 impl Background {
     /// How many of the running ones have nothing to do and are nothing the person would miss: they hold up no update.
     pub(super) fn resting(&self) -> usize {
-        self.list.iter().filter(|r| matches!(&r.state, State::Runs { status, .. } if status.stays() && status.idle.load(Ordering::Acquire))).count()
+        let rests = |s: &Status| s.stays() && s.is_idle() && !s.windows.load(Ordering::Acquire);
+        self.list.iter().filter(|r| matches!(&r.state, State::Runs { status, .. } if rests(status))).count()
     }
 
     /// Whether process `run` goes on when its panel closes.
@@ -81,7 +82,7 @@ impl Background {
 
 impl Plugins {
     /// Opens plug-in `index` for generation `gen` in the process it has, or in one started now.
-    pub(super) fn open_background(&mut self, index: usize, gen: u64, books: &Arc<Books>) -> Option<(u64, mpsc::Sender<Call>, Stop)> {
+    pub(super) fn open_background(&mut self, index: usize, gen: u64, books: &Arc<Books>) -> Option<(u64, Calls, Stop)> {
         let id = self.runtime.plugins().get(index)?.id.clone();
         if let Some(Resident { run, state: State::Runs { calls, stop, .. }, .. }) = self.background.list.iter().find(|r| r.plugin.id == id) {
             if calls.send(Call::Open { gen, books: books.clone() }).is_ok() {
@@ -93,11 +94,12 @@ impl Plugins {
         self.start_background(index, gen, books, 0)
     }
 
-    fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize) -> Option<(u64, mpsc::Sender<Call>, Stop)> {
+    fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize) -> Option<(u64, Calls, Stop)> {
         let plugin = self.runtime.plugins().get(index)?.clone();
         self.background.runs += 1;
         let run = self.background.runs;
-        let status = Arc::new(Status { run, alone: !plugin.panel, stays: AtomicBool::new(plugin.background), idle: AtomicBool::new(false) });
+        let alone = !plugin.panel;
+        let status = Arc::new(Status { run, alone, stays: AtomicBool::new(plugin.background), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
         log(&format!("plugin {}: started{}", plugin.id, if plugin.background { " in the background" } else { "" }));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
@@ -271,7 +273,15 @@ impl Plugins {
                     self.open = None;
                 }
             }
-            None if open => self.close(),
+            None if open => {
+                // Its panel's alone, and to be kept in the background once that closes: not now.
+                if let Some(plugin) = self.open_plugin().filter(|p| p.background).cloned() {
+                    self.background.runs += 1;
+                    self.background.list.retain(|r| r.plugin.id != id);
+                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, chosen: false, crashes: 0, state: State::Down });
+                }
+                self.close();
+            }
             None => {}
         }
         Outcome { closed: open, rows_changed: false }
@@ -288,10 +298,11 @@ impl Plugins {
     }
 
     /// The program ends, or is about to be ended: the plug-ins that run without a panel are told to, and none is started any
-    /// more until [`Plugins::resume`]. Waits for none of them.
+    /// more until [`Plugins::resume`]. Waits for none of them. Those left stopped stay so.
     pub fn quit_all(&mut self) -> Vec<Stop> {
         self.background.over = true;
-        let list = std::mem::take(&mut self.background.list);
+        let (down, list): (Vec<_>, Vec<_>) = std::mem::take(&mut self.background.list).into_iter().partition(|r| matches!(r.state, State::Down));
+        self.background.list = down;
         if self.open.as_ref().is_some_and(|o| o.calls.is_some() && list.iter().any(|r| r.run == o.run)) {
             self.fault(Fault::Cancelled);
         }
@@ -349,7 +360,7 @@ mod tests {
 
     fn the(p: &Plugins) -> (&Stop, bool) {
         match &p.background.list[0].state {
-            State::Runs { stop, status, .. } => (stop, status.idle.load(Ordering::Acquire)),
+            State::Runs { stop, status, .. } => (stop, status.is_idle()),
             _ => panic!("it does not run"),
         }
     }
@@ -469,8 +480,16 @@ mod tests {
         assert_eq!(stop.exit_code(), Some(0));
         p.tend();
         assert!(p.running().is_empty());
+        // Nor does an installer that did not start bring it back.
+        p.end_all();
+        p.resume();
+        assert!(p.running().is_empty());
         open(&mut p, "echo hello");
         assert_eq!(echoed(&p), "hello");
+        p.close();
+        p.end_all();
+        p.resume();
+        assert_eq!(p.running().len(), 1, "one that ran is back");
         drop(p);
         gone(&data);
     }
@@ -508,6 +527,14 @@ mod tests {
         switch(&mut p, false);
         soon("with no panel open it ends at once", || !p.busy());
         assert!(p.running().is_empty());
+        // Ended by the person while it was its panel's alone, but is to stay: not started for good either.
+        open(&mut p, "echo three");
+        switch(&mut p, true);
+        assert!(p.end_plugin("echo").closed && p.running().is_empty());
+        p.tend();
+        assert!(p.running().is_empty());
+        open(&mut p, "echo four");
+        assert_eq!((echoed(&p).as_str(), p.background.list.len()), ("four", 1));
         drop(p);
         gone(&data);
     }
@@ -582,6 +609,52 @@ mod tests {
         threads_end(&p, Duration::from_secs(5));
         drop(p);
         gone(&data);
+    }
+
+    /// One kept in the background that has windows of its own holds up an update from when it is opened until it says that it is
+    /// done, and goes on after.
+    #[test]
+    fn one_kept_with_windows_of_its_own_rests_when_it_says_so() {
+        let data = echo("background-window", r#","panel":false,"background":true"#);
+        let command = |c: &str| {
+            std::fs::create_dir_all(folder_in(&data)).unwrap();
+            std::fs::write(folder_in(&data).join("on-open.txt"), c).unwrap();
+        };
+        let mut p = begun(&data, Limits::default());
+        soon("it runs, with nothing open", || !p.busy());
+        let stop = the(&p).0.clone();
+        command("tick 0");
+        assert!(p.open_row(0, "echo").is_some());
+        soon("it is done with the open", || the(&p).1);
+        assert!(p.busy(), "the person may have work in its window");
+        command("close");
+        assert!(p.open_row(0, "echo").is_some());
+        soon("it said that it is done", || !p.busy());
+        assert!(p.running().len() == 1 && !stop.is_gone(Duration::ZERO), "the same process goes on");
+        drop(p);
+        gone(&data);
+    }
+
+    /// What is on its way to a plug-in counts as work from when it is sent, before its thread has taken it up.
+    #[test]
+    fn a_call_not_taken_up_yet_holds_up_an_update() {
+        let runtime = || Box::new(Walkers(vec![Plugin { background: true, ..plugin("p", &["p"]) }], u64::MAX, Arc::default())) as Box<dyn Runtime>;
+        let (mut p, tasks) = Plugins::stepped(runtime(), System::real(), Some(Arc::new(runtime)));
+        p.rescan();
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        assert!(p.running().len() == 1 && !p.busy());
+        p.set_dark(true);
+        assert!(p.busy(), "its look");
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        assert!(!p.busy());
+        assert!(p.open_row(0, "p").is_some());
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        p.close();
+        assert!(!p.is_open() && p.busy(), "its panel's end");
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        assert!(!p.busy());
+        p.quit_all();
+        run_dry(&mut p, &tasks, &mut |_, _| {});
     }
 
     /// What the walk's processes did wrong or have open, by their numbers.

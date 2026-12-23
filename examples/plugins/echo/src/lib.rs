@@ -338,6 +338,7 @@ impl Echo {
                 eprintln!("nor is this");
                 self.typed = "printed".into();
             }
+            "close" => host.close(),
             "exit" => std::process::exit(arg.parse().unwrap_or(3)),
             "child" | "outlive" => {
                 // A program every Windows has that runs for a minute.

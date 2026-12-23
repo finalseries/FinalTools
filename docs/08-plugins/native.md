@@ -89,11 +89,11 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 A plug-in may do its own file and network work instead of using the services. They remain because they are shorter to use and
 because both published plug-ins then need no change to their logic (section 9).
 
-**With no panel open**, a plug-in's notices still pass. A tree or a picture is dropped, and a request is answered at once with
-`missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A background plug-in can
-`save` only with its panel open; what it gathers without one it writes in its own folder. A `reveal` that is not for the event being handled is passed
-over, since a thread may be late with one; it no longer stops the plug-in. What was read before `open` was handed over is not
-for that panel either.
+**With no panel open**, a plug-in's notices still pass. A tree or a picture is dropped, and a request is answered at once
+with `missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A background plug-in can
+`save` only with its panel open; what it gathers without one it writes in its own folder. A `reveal` that is not for the
+event being handled is passed over, since a thread may be late with one; it no longer stops the plug-in. What was read before
+`open` was handed over is not for that panel either.
 
 **The SDK, `ft-plugin-guest`.** `Plugin` and `Host` keep their shape. `ft_plugin_guest::run::<Type>()` is the whole of `main`, in
 place of the WebAssembly exports. `Plugin` gains `theme` and `quit`, which do nothing unless written. A thread reads the input,
@@ -137,8 +137,9 @@ normal end, any other is said in the notice window. `close` from it means that i
 
 **Updating FinalTools.** `Plugins::busy` holds the automatic update off while a panel is open, a plug-in has a request on its way
 or is at work, a store step is under way, or a plug-in with windows of its own runs, since the person may have work in one. A
-background plug-in at rest does not count. Before the installer starts, and at 退出, the plug-ins that run without a panel get
-`quit` and two seconds; they are started again if the installer could not be.
+background plug-in at rest does not count; one with windows of its own is at rest until it is opened, and again once it sent
+`close`. Before the installer starts, and at 退出, the plug-ins that run without a panel get `quit` and two seconds. If the
+installer could not be started, the background ones are started again, but for those the person ended or that were left stopped.
 
 ## 5. Installing, and what the person is told
 
