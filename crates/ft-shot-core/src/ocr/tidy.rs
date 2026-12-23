@@ -138,19 +138,36 @@ fn scheme<T: Copy + Into<u32>>(text: &[T], before: Option<T>) -> Option<&'static
     ["https://", "http://", "www."].into_iter().find(starts)
 }
 
-/// How far an address reaches that may have Chinese in its path: up to a space,
+/// How far the name of the server and its port reach. Chinese right behind a
+/// name that is whole without it, such as `a.cn`, is the text going on, unless
+/// a path comes after it.
+fn server_len(text: &[char]) -> usize {
+    let part = |c: char| c.is_alphanumeric() || ".-_~:@%".contains(c);
+    let reach = |from: usize, f: &dyn Fn(char) -> bool| from + text[from..].iter().take_while(|c| f(**c)).count();
+    // https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2
+    if text.first() == Some(&'[') {
+        let end = reach(1, &|c| c.is_ascii_hexdigit() || ":.".contains(c));
+        return if text.get(end) == Some(&']') { reach(end + 1, &|c| c == ':' || c.is_ascii_digit()) } else { 0 };
+    }
+    let (ascii, all) = (reach(0, &|c| c.is_ascii() && part(c)), reach(0, &part));
+    let name = &text[..ascii];
+    let name = name.strip_prefix(&['w', 'w', 'w', '.']).unwrap_or(name);
+    // The last label of a whole one is a country, a kind, a number or a port.
+    let last = name.rsplit(|c| *c == '.').next().unwrap_or_default();
+    let whole = last.len() < name.len() && (last.len() > 1 || last.iter().any(char::is_ascii_digit));
+    if whole && text.get(all) != Some(&'/') {
+        ascii
+    } else {
+        all
+    }
+}
+
+/// How far an address reaches that may have Chinese in it: up to a space,
 /// a Chinese mark or a bracket that belongs to the text around it. The end of
 /// the sentence is not a part of it.
 fn address_len(text: &[char]) -> usize {
     let scheme = text.windows(3).take(6).position(|w| w == [':', '/', '/']).map_or(0, |i| i + 3);
-    let server = |c: char| c.is_alphanumeric() || ".-_~:@%".contains(c);
-    let reach = |f: &dyn Fn(char) -> bool| scheme + text[scheme..].iter().take_while(|c| f(**c)).count();
-    // Chinese behind the name of the server is the text going on, unless a path
-    // comes after it.
-    let mut len = reach(&server);
-    if text.get(len) != Some(&'/') {
-        len = reach(&|c| c.is_ascii() && server(c));
-    }
+    let mut len = scheme + server_len(&text[scheme..]);
     let path = text.get(len).is_some_and(|c| "/?#".contains(*c));
     let mut open = [0usize; 2];
     for &c in text[len..].iter().take_while(|_| path) {

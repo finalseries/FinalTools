@@ -191,7 +191,23 @@ fn chinese_marks_leave_numbers_and_addresses_alone() {
         tidy(Tidy::ChineseMarks, "请看 https://a.cn:8443,这样对吗?请确认。去www.b.cn看看,好吗?https://例子.中国/路径?x=1"),
         "请看 https://a.cn:8443,这样对吗？请确认。去www.b.cn看看，好吗？https://例子.中国/路径?x=1"
     );
-    assert_eq!(tidy(Tidy::ChineseMarks, "https://a.cn?问=甲!乙"), "same");
+    for whole in [
+        "https://a.cn?问=甲!乙",
+        "https://例子.中国?问=甲!乙",
+        "https://例子.中国#甲!乙",
+        "www.例子.中国?问=甲!乙",
+        "https://a例子.中国:8443?问=甲!乙",
+        "https://例子.cn?问=甲!乙",
+        "https://[::1]/甲?乙=1",
+        "https://[2001:db8::1]:8443?甲=乙!丙",
+        "http://127.0.0.1:80/甲?乙=1",
+    ] {
+        assert_eq!(tidy(Tidy::ChineseMarks, whole), "same");
+    }
+    assert_eq!(
+        tidy(Tidy::ChineseMarks, "http://127.0.0.1看看,好吗?https://[::1]看看,好吗?https://[甲?乙"),
+        "http://127.0.0.1看看，好吗？https://[::1]看看，好吗？https://[甲？乙"
+    );
 }
 
 fn found(what: Find, text: &str) -> Vec<String> {
