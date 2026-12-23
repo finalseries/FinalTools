@@ -93,7 +93,7 @@ pub(super) mod text {
     pub const OPEN_FAILED: &str = "无法打开文件夹。";
     pub const COPIED: &str = "已复制诊断信息。";
     pub const COPY_FAILED: &str = "诊断信息没能复制，请重试。";
-    pub const LICENCE: &str = "MIT OR Apache-2.0";
+    pub const LICENCE: &str = env!("CARGO_PKG_LICENSE");
 }
 
 /// The third-party notices `build.rs` wrote (D13).
