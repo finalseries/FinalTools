@@ -1276,6 +1276,14 @@ mod tests {
         cx.simulate_mouse_up(held, MouseButton::Left, none);
         assert_eq!(host.told(), [slid(50, true)]);
 
+        // The release went to another window, and the next that is heard is a press on the other slider.
+        cx.simulate_mouse_down(point(place(0.3).x, held.y), MouseButton::Left, none);
+        let other = track("b", cx).center();
+        cx.simulate_mouse_down(other, MouseButton::Left, none);
+        cx.simulate_mouse_up(other, MouseButton::Left, none);
+        let of_b = |done| PanelEvent::Component(pui::Event::Slid { id: "b".into(), value: 50, done });
+        assert_eq!(host.told(), [slid(30, false), slid(30, true), of_b(false), of_b(true)]);
+
         // The slider goes no further than here any more: it is where the plug-in has it, which hears of no number the
         // person did not choose.
         let to = |max| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 0, min: 0, max, step: 1, shown: true, unit: "%".into(), enabled: true })] }) };

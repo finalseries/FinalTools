@@ -841,6 +841,17 @@ impl Panel {
             |_, _, _| (),
             move |_, _, window, _| {
                 let (of, to) = (view.clone(), host.clone());
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
+                    // The release before it went elsewhere. Told before whatever this press does.
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left && of.read(cx).panel.drag.is_some() {
+                        of.update(cx, |this, cx| {
+                            if this.panel.let_go(&to) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+                let (of, to) = (view.clone(), host.clone());
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                     if phase != DispatchPhase::Capture || of.read(cx).panel.drag.is_none() {
                         return;
