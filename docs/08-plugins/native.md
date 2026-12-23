@@ -90,8 +90,8 @@ A plug-in may do its own file and network work instead of using the services. Th
 because both published plug-ins then need no change to their logic (section 9).
 
 **With no panel open**, a plug-in's notices still pass. A tree or a picture is dropped, and a request is answered at once with
-`missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A plug-in kept running saves with a
-panel open, and what it gathers without one in its own folder. A `reveal` that is not for the event being handled is passed
+`missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A background plug-in can
+`save` only with its panel open; what it gathers without one it writes in its own folder. A `reveal` that is not for the event being handled is passed
 over, since a thread may be late with one; it no longer stops the plug-in. What was read before `open` was handed over is not
 for that panel either.
 
