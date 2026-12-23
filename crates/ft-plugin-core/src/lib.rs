@@ -6,6 +6,7 @@
 //! - [`manifest`]: `plugin.json`, the file that names a plug-in, its keywords, its entry and its permissions, and the
 //!   check every manifest passes before the plug-in is loaded.
 //! - [`protocol`]: the messages the host sends a plug-in and the messages a plug-in sends back.
+//! - [`process`]: what a plug-in that is a process of its own needs beside them (`docs/08-plugins/native.md`).
 //! - [`ui`]: the interface tree a plug-in describes, and the events its components raise.
 //! - [`wire`]: how a message and the bytes that go with it are framed when they cross the sandbox boundary.
 //! - [`version`]: `MAJOR.MINOR.PATCH`, the plug-in's own version.
@@ -17,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod manifest;
+pub mod process;
 pub mod protocol;
 pub mod ui;
 pub mod url;

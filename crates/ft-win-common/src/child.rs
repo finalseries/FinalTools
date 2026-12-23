@@ -1,5 +1,6 @@
 //! Starting a program that talks over its standard input and output, and holding it: two anonymous pipes, only those
-//! two handles inherited, and a job that ends it with this program. The screenshot helper is started this way.
+//! two handles inherited, and a job that ends it with this program. The screenshot helper and the plug-ins are started
+//! this way.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -7,8 +8,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::IO::CancelSynchronousIo;
 
 /// The pair returned by CreateProcessW. Never reopen a PID or look up the
 /// program by name. Keep the handle until the exit has been observed.
@@ -27,9 +31,23 @@ impl Process {
     }
 
     pub fn exited(&self) -> bool {
-        use windows::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
-        // SAFETY: the process handle is owned throughout this zero-time wait.
-        unsafe { WaitForSingleObject(HANDLE(self.handle.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+        self.wait(Some(Duration::ZERO))
+    }
+
+    /// Whether it has ended, waiting for that up to `limit`, or for good without one.
+    pub fn wait(&self, limit: Option<Duration>) -> bool {
+        use windows::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{WaitForSingleObject, INFINITE},
+        };
+        let limit = limit.map_or(INFINITE, |d| {
+            // The largest number means no limit at all to Windows.
+            u32::try_from(d.as_millis())
+                .unwrap_or(INFINITE)
+                .min(INFINITE - 1)
+        });
+        // SAFETY: the process handle is owned throughout the wait.
+        unsafe { WaitForSingleObject(HANDLE(self.handle.as_raw_handle()), limit) == WAIT_OBJECT_0 }
     }
 
     /// Asks Windows to end it. It has ended once [`Process::exited`] says so.
@@ -53,28 +71,27 @@ pub struct Started {
 
 /// Starts `path`, an absolute path that is also passed as lpApplicationName: no
 /// shell, PATH lookup or working-directory search. `line` is its whole command
-/// line, NUL terminated. It is in `job` from its first instruction. `writer`
-/// names the thread that writes to it.
+/// line, NUL terminated. It works in `folder`, or in this program's without one,
+/// and gets no console window. It is in `job` from its first instruction.
+/// `writer` names the thread that writes to it.
 pub fn start(
     path: &Path,
     mut line: Vec<u16>,
-    job: Option<&OwnedHandle>,
+    folder: Option<&Path>,
+    job: Option<&Job>,
     writer: &str,
 ) -> io::Result<Started> {
     use windows::{
-        core::{HSTRING, PWSTR},
+        core::{HSTRING, PCWSTR, PWSTR},
         Win32::System::Threading::{
-            CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+            CreateProcessW, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
         },
     };
     // Windows stops reading either text at its first NUL: a path with one inside
     // names another program, and a line with one loses the rest of its arguments.
     let ends_first = line.iter().position(|&c| c == 0) == line.len().checked_sub(1);
-    if !path.is_absolute()
-        || path.as_os_str().encode_wide().any(|c| c == 0)
-        || line.is_empty()
-        || !ends_first
-    {
+    let whole = |p: &Path| p.is_absolute() && p.as_os_str().encode_wide().all(|c| c != 0);
+    if !whole(path) || !folder.is_none_or(whole) || line.is_empty() || !ends_first {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let (input, outgoing) = pipe()?;
@@ -82,10 +99,15 @@ pub fn start(
     // Before the program: nothing below can fail once it runs, so none is left
     // running with nobody holding it.
     let outgoing = Writer::start(outgoing, writer)?;
+    let folder = folder.map(|f| HSTRING::from(f.as_os_str()));
+    let folder = folder
+        .as_ref()
+        .map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr()));
     let process = with_startup(input, output, job, |startup| {
         let mut info = PROCESS_INFORMATION::default();
         // SAFETY: the application is an absolute path, line is mutable and NUL
-        // terminated. with_startup owns the attributes and both child ends.
+        // terminated, and folder is null or a string that outlives the call.
+        // with_startup owns the attributes and both child ends.
         // Both returned handles are immediately owned here.
         // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw
         unsafe {
@@ -95,9 +117,9 @@ pub fn start(
                 None,
                 None,
                 true,
-                EXTENDED_STARTUPINFO_PRESENT,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
                 None,
-                None,
+                folder,
                 &startup.StartupInfo,
                 &mut info,
             )?;
@@ -113,6 +135,13 @@ pub fn start(
         incoming,
         outgoing,
     })
+}
+
+/// Makes the read `thread` waits in fail. Nothing happens to one that is not
+/// waiting just now, so whoever wants it gone asks until it is.
+pub fn interrupt<T>(thread: &JoinHandle<T>) {
+    // SAFETY: the handle is the thread's own, open while it is borrowed.
+    let _ = unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) };
 }
 
 /// Synchronous handles suitable for std::fs::File, the read end first. Neither
@@ -168,7 +197,7 @@ impl Writer {
 fn with_startup<T>(
     input: File,
     output: File,
-    job: Option<&OwnedHandle>,
+    job: Option<&Job>,
     create: impl FnOnce(&windows::Win32::System::Threading::STARTUPINFOEXW) -> io::Result<T>,
 ) -> io::Result<T> {
     use windows::Win32::{
@@ -192,7 +221,7 @@ fn with_startup<T>(
         HANDLE(input.as_raw_handle()),
         HANDLE(output.as_raw_handle()),
     ];
-    let jobs = job.map(|h| [HANDLE(h.as_raw_handle())]);
+    let jobs = job.map(|j| [HANDLE(j.0.as_raw_handle())]);
     let count = 1 + u32::from(jobs.is_some());
     let mut size = 0;
     // SAFETY: the first call just queries the required byte count.
@@ -243,28 +272,55 @@ fn with_startup<T>(
     })
 }
 
-/// A job that ends every process in it when its last handle closes: with this
-/// program, however it ends.
-pub fn job() -> io::Result<OwnedHandle> {
-    use windows::Win32::System::JobObjects::{
-        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    // https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information
-    // SAFETY: no name or inheritable security attributes. Transfer the one
-    // handle to RAII before setting the limit, including on the failure path.
-    unsafe {
-        let handle = CreateJobObjectW(None, None)?;
-        let owned = OwnedHandle::from_raw_handle(handle.0);
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(
-            handle,
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&info).cast(),
-            size_of_val(&info) as u32,
-        )?;
-        Ok(owned)
+/// Every process started in it, and what those start, ends when it is dropped:
+/// with this program, however that ends.
+pub struct Job(OwnedHandle);
+
+impl Job {
+    pub fn new() -> io::Result<Self> {
+        Self::with(false)
+    }
+
+    /// One a process may start another outside of, by asking for it
+    /// (`CREATE_BREAKAWAY_FROM_JOB`). Without asking, what it starts stays in.
+    pub fn leavable() -> io::Result<Self> {
+        Self::with(true)
+    }
+
+    fn with(breakaway: bool) -> io::Result<Self> {
+        use windows::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        // https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information
+        // SAFETY: no name or inheritable security attributes. Transfer the one
+        // handle to RAII before setting the limit, including on the failure path.
+        unsafe {
+            let handle = CreateJobObjectW(None, None)?;
+            let owned = OwnedHandle::from_raw_handle(handle.0);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if breakaway {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            }
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                size_of_val(&info) as u32,
+            )?;
+            Ok(Self(owned))
+        }
+    }
+
+    /// Asks Windows to end every process in it now. The job stays usable.
+    pub fn end(&self) -> io::Result<()> {
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: the job handle is owned throughout the call.
+        // https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-terminatejobobject
+        unsafe { TerminateJobObject(HANDLE(self.0.as_raw_handle()), 1)? };
+        Ok(())
     }
 }
 
@@ -272,7 +328,6 @@ pub fn job() -> io::Result<OwnedHandle> {
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::time::{Duration, Instant};
 
     /// A program every Windows has, given a command that echoes one line.
     fn cmd(rest: &str) -> (std::path::PathBuf, Vec<u16>) {
@@ -282,18 +337,17 @@ mod tests {
     }
 
     fn wait(process: &Process) {
-        let until = Instant::now() + Duration::from_secs(10);
-        while !process.exited() {
-            assert!(Instant::now() < until, "the process did not end");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert!(
+            process.wait(Some(Duration::from_secs(10))),
+            "the process did not end"
+        );
     }
 
     #[test]
     fn a_started_program_reads_and_writes_the_two_pipes() {
         // Expanded after the line is read, whatever x is in this environment.
         let (path, line) = cmd("/d /q /v:on /c set /p x=& echo got !x!");
-        let mut started = start(&path, line, None, "test-writer").unwrap();
+        let mut started = start(&path, line, None, None, "test-writer").unwrap();
         started.outgoing.enqueue(b"hello\r\n".to_vec()).unwrap();
         let mut said = String::new();
         // Ends only because the parent kept no copy of the child's end.
@@ -303,19 +357,37 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_job_or_killing_ends_a_program_that_waits() {
-        let owned = job().unwrap();
+    fn it_works_in_the_folder_it_is_given() {
+        let (path, line) = cmd("/d /c cd");
+        let folder = path.parent().unwrap().join("drivers");
+        let mut started = start(&path, line, Some(&folder), None, "test-writer").unwrap();
+        let mut said = String::new();
+        started.incoming.read_to_string(&mut said).unwrap();
+        assert!(
+            said.trim()
+                .eq_ignore_ascii_case(&folder.display().to_string()),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_or_ending_the_job_or_killing_ends_a_program_that_waits() {
+        let (dropped, ended) = (Job::new().unwrap(), Job::leavable().unwrap());
         // Waits for input that never comes.
         let (path, line) = cmd("/d /q /c set /p x=");
-        let held = start(&path, line.clone(), Some(&owned), "test-writer").unwrap();
-        let killed = start(&path, line, None, "test-writer").unwrap();
-        assert!(!held.process.exited() && !killed.process.exited());
-        assert_ne!(held.process.id(), killed.process.id());
+        let begin = |job| start(&path, line.clone(), None, job, "test-writer").unwrap();
+        let (first, second, killed) = (begin(Some(&dropped)), begin(Some(&ended)), begin(None));
+        assert!(!first.process.wait(Some(Duration::from_millis(20))));
+        assert!(!second.process.exited() && !killed.process.exited());
+        assert_ne!(first.process.id(), killed.process.id());
         killed.process.kill().unwrap();
         wait(&killed.process);
-        assert!(!held.process.exited());
-        drop(owned);
-        wait(&held.process);
+        assert!(!second.process.exited());
+        ended.end().unwrap();
+        wait(&second.process);
+        assert!(!first.process.exited());
+        drop(dropped);
+        wait(&first.process);
     }
 
     #[test]
@@ -324,18 +396,23 @@ mod tests {
         let mut cut = path.clone().into_os_string();
         cut.push("\0.txt");
         let twice = [&line[..], &line[..]].concat();
-        for (path, line) in [
-            (Path::new("cmd.exe"), line.clone()),
-            (Path::new(&cut), line.clone()),
-            (path.as_path(), line[..line.len() - 1].to_vec()),
-            (path.as_path(), twice),
-            (path.as_path(), Vec::new()),
+        let path = path.as_path();
+        for (path, line, folder) in [
+            (Path::new("cmd.exe"), line.clone(), None),
+            (Path::new(&cut), line.clone(), None),
+            (path, line[..line.len() - 1].to_vec(), None),
+            (path, twice, None),
+            (path, Vec::new(), None),
+            (path, line.clone(), Some(Path::new("drivers"))),
+            (path, line.clone(), Some(Path::new(&cut))),
         ] {
-            let error = start(path, line, None, "test-writer").err().unwrap();
+            let error = start(path, line, folder, None, "test-writer")
+                .err()
+                .unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
         let missing = Path::new(r"C:\no such folder\none.exe");
-        assert!(start(missing, line, None, "test-writer").is_err());
+        assert!(start(missing, line, None, None, "test-writer").is_err());
     }
 
     #[test]
@@ -350,15 +427,24 @@ mod tests {
 
     #[test]
     fn job_is_non_inheritable_and_kills_on_last_close() {
+        for (job, breakaway) in [
+            (Job::new().unwrap(), false),
+            (Job::leavable().unwrap(), true),
+        ] {
+            check_job(&job, breakaway);
+        }
+    }
+
+    fn check_job(job: &Job, breakaway: bool) {
         use windows::Win32::{
             Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT},
             System::JobObjects::{
                 JobObjectExtendedLimitInformation, QueryInformationJobObject,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
         };
-        let job = job().unwrap();
-        let handle = HANDLE(job.as_raw_handle());
+        let handle = HANDLE(job.0.as_raw_handle());
         let mut flags = 0;
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         // SAFETY: query the job created by this test, into matching storage.
@@ -374,13 +460,12 @@ mod tests {
             .unwrap();
         }
         assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0);
-        assert!(info
-            .BasicLimitInformation
-            .LimitFlags
-            .contains(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE));
+        let flags = info.BasicLimitInformation.LimitFlags;
+        assert!(flags.contains(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE));
+        assert_eq!(flags.contains(JOB_OBJECT_LIMIT_BREAKAWAY_OK), breakaway);
         let (input, _writer) = pipe().unwrap();
         let (_reader, output) = pipe().unwrap();
-        with_startup(input, output, Some(&job), |_| Ok(())).unwrap();
+        with_startup(input, output, Some(job), |_| Ok(())).unwrap();
     }
 
     #[test]

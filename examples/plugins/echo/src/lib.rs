@@ -17,6 +17,12 @@
 //! ends with ` ;`: `!wait <seconds> <url> ;` and `!after <seconds> <url> ;` are `!http` with that field,
 //! `!save <text> ;` keeps the text as the record (the next `Open` shows it), `!save-large ;` one byte too many, and
 //! `!forget ;` forgets it.
+//!
+//! As a process (`main.rs`) it has more of them: `!where` shows the file dropped last, the working folder, the plug-in's
+//! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
+//! trees from a thread without end; `!print` prints; `!exit` ends the process; `!child` starts a program that waits and
+//! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
+//! after.
 
 use ft_plugin_guest::core::manifest::plugin_url;
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
@@ -36,6 +42,8 @@ pub struct Echo {
     picture: bool,
     /// `!arm`: the file a click on `reveal` reveals, and how many times.
     armed: Option<(FileId, u32)>,
+    /// Where the file dropped last is, when the host says.
+    path: Option<String>,
     /// `!greedy`: a read of file 1 (`Some("")`) or a request for this address with every message.
     greedy: Option<String>,
 }
@@ -80,6 +88,7 @@ impl Plugin for Echo {
             ToPlugin::Event { event } => match event {
                 Event::Dropped { files, .. } => {
                     for f in files {
+                        self.path = f.path;
                         let request = self.request();
                         host.send(&FromPlugin::Read { request, file: f.file }, &[]);
                         self.files.push(Entry { file: f.file, name: f.name, size: f.size, request: Some(request), read: None });
@@ -256,6 +265,70 @@ impl Echo {
             }
             "arm" => self.armed = Some(file_and_count(arg)),
             "greedy" => self.greedy = Some(arg.to_string()),
+            #[cfg(all(windows, not(target_arch = "wasm32")))]
+            _ => return self.process_command(verb, arg, host),
+            #[cfg(not(all(windows, not(target_arch = "wasm32"))))]
+            _ => self.typed = format!("unknown command {verb:?}"),
+        }
+        true
+    }
+
+    /// The commands only a process can carry out.
+    #[cfg(all(windows, not(target_arch = "wasm32")))]
+    fn process_command(&mut self, verb: &str, arg: &str, host: &mut Host) -> bool {
+        use std::time::Duration;
+        let pause = || std::thread::sleep(Duration::from_millis(5));
+        match verb {
+            "where" => {
+                let here = std::env::current_dir().unwrap_or_default();
+                self.typed = format!("{}|{}|{}|{}", self.path.as_deref().unwrap_or(""), here.display(), host.data_dir().display(), host.dark());
+            }
+            "tick" => {
+                let n: u32 = arg.parse().unwrap_or(1);
+                let remote = host.remote();
+                std::thread::spawn(move || {
+                    for i in 0..n {
+                        pause();
+                        remote.notify(&format!("tick {i}"), Level::Info);
+                    }
+                    remote.ui(Tree { root: Node { id: "ticked".into(), kind: Kind::Divider } });
+                });
+                self.typed = "ticking".into();
+            }
+            "chatter" => {
+                let (remote, tree) = (host.remote(), self.tree());
+                std::thread::spawn(move || loop {
+                    remote.ui(tree.clone());
+                });
+                self.typed = "chattering".into();
+            }
+            "later" => {
+                let (file, _) = file_and_count(arg);
+                let remote = host.remote();
+                std::thread::spawn(move || {
+                    pause();
+                    remote.reveal(file);
+                    remote.notify("revealed", Level::Info);
+                });
+            }
+            "print" => {
+                println!("this is not a frame");
+                eprintln!("nor is this");
+                self.typed = "printed".into();
+            }
+            "exit" => std::process::exit(3),
+            "child" | "outlive" => {
+                // A program every Windows has that runs for a minute.
+                let mut command = std::process::Command::new("ping");
+                command.args(["-n", "60", "127.0.0.1"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+                if verb == "outlive" {
+                    ft_plugin_guest::outlive(&mut command);
+                }
+                self.typed = match command.spawn() {
+                    Ok(child) => format!("child {}", child.id()),
+                    Err(e) => format!("no child: {e}"),
+                };
+            }
             _ => self.typed = format!("unknown command {verb:?}"),
         }
         true
@@ -354,7 +427,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(ui(&out).find("drop").is_some());
         assert!(ui(&out).find("files").is_none());
-        let files = vec![DroppedFile { file: FileId(1), name: "a.png".into(), size: 1200 }, DroppedFile { file: FileId(2), name: "b.txt".into(), size: 3 * 1024 * 1024 }];
+        let files = vec![DroppedFile { file: FileId(1), name: "a.png".into(), size: 1200, path: None }, DroppedFile { file: FileId(2), name: "b.txt".into(), size: 3 * 1024 * 1024, path: None }];
         deliver(&mut echo, ToPlugin::Event { event: Event::Dropped { id: "drop".into(), files } }, &[]);
         let out = sent();
         assert_eq!(out[0].0, FromPlugin::Read { request: RequestId(0), file: FileId(1) });

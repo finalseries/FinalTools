@@ -18,8 +18,14 @@
 //! A plug-in implements [`Plugin`] and names the type with [`plugin!`], which writes the exports around one instance
 //! of it. On a target other than `wasm32`, `ft_send` goes to a thread-local outbox instead ([`sent`]), so a plug-in's
 //! logic can be tested natively with [`deliver`].
+//!
+//! **As a process** (`docs/08-plugins/native.md`): the same `Plugin`, in a Windows program whose `main` is `run`. There it
+//! has threads, a folder of its own and the whole of Windows, and a thread sends through [`Host::remote`].
 
 use std::cell::RefCell;
+use std::ops::Deref;
+#[cfg(all(windows, not(target_arch = "wasm32")))]
+use std::sync::Arc;
 
 use ft_plugin_core::protocol::{FileId, FromPlugin, Level, RequestId, ToPlugin};
 use ft_plugin_core::ui::Tree;
@@ -27,47 +33,109 @@ use ft_plugin_core::wire;
 
 pub use ft_plugin_core as core;
 
-/// What a plug-in does with each message. One instance lives from `Open` to `Close`.
+#[cfg(all(windows, not(target_arch = "wasm32")))]
+mod process;
+#[cfg(all(windows, not(target_arch = "wasm32")))]
+pub use process::{outlive, run};
+
+/// What a plug-in does with each message. One instance lives from `Open` to `Close`; in a plug-in that is a process, as
+/// long as the process, through every `Open` and `Close` of its panel.
 pub trait Plugin: Default {
     /// `payload` is the frame's payload: the record with an `Open` that has one, a file's bytes after a `Read`, an HTTP
     /// body after an `Http`, empty otherwise.
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host);
+
+    /// The person changed the theme. For a plug-in with a window of its own; a panel's colours are the host's. Only in a
+    /// process.
+    fn theme(&mut self, _dark: bool, _host: &mut Host) {}
+
+    /// The process ends when this returns, and soon in any case. Only in a process.
+    fn quit(&mut self, _host: &mut Host) {}
 }
 
-/// The plug-in's way back to the host: every method sends one frame.
+/// The plug-in's way back to the host while it handles a message: everything a [`Remote`] does.
 #[derive(Debug, Default)]
 pub struct Host {
-    _private: (),
+    remote: Remote,
 }
 
 impl Host {
-    pub fn send(&mut self, message: &FromPlugin, payload: &[u8]) {
-        send_frame(&wire::encode(message, payload));
+    /// The way back for a thread of the plug-in's own, good as long as the process. What it sends with no panel open is
+    /// dropped, but for a notice.
+    pub fn remote(&self) -> Remote {
+        self.remote.clone()
+    }
+}
+
+impl Deref for Host {
+    type Target = Remote;
+
+    fn deref(&self) -> &Remote {
+        &self.remote
+    }
+}
+
+/// The way back to the host: every method that sends, sends one frame.
+#[derive(Clone, Debug, Default)]
+pub struct Remote {
+    /// None in a WebAssembly module and in a test.
+    #[cfg(all(windows, not(target_arch = "wasm32")))]
+    link: Option<Arc<process::Link>>,
+}
+
+impl Remote {
+    pub fn send(&self, message: &FromPlugin, payload: &[u8]) {
+        let frame = wire::encode(message, payload);
+        #[cfg(all(windows, not(target_arch = "wasm32")))]
+        if let Some(link) = &self.link {
+            return link.send(&frame);
+        }
+        send_frame(&frame);
     }
 
     /// The whole interface, replacing the one before.
-    pub fn ui(&mut self, tree: Tree) {
+    pub fn ui(&self, tree: Tree) {
         self.send(&FromPlugin::Ui { tree }, &[]);
     }
 
-    pub fn notify(&mut self, text: &str, level: Level) {
+    pub fn notify(&self, text: &str, level: Level) {
         self.send(&FromPlugin::Notify { text: text.to_string(), level }, &[]);
     }
 
     /// 打开所在文件夹 for a file this plug-in wrote, by the number `Written` gave. Only while handling an event, once
-    /// per message: the host stops a plug-in that sends it otherwise.
-    pub fn reveal(&mut self, file: FileId) {
+    /// per message: the host stops a WebAssembly module that sends it otherwise, and passes over a process's.
+    pub fn reveal(&self, file: FileId) {
         self.send(&FromPlugin::Reveal { file }, &[]);
     }
 
     /// Keeps `record` for this plug-in's next `Open`, replacing the one before; empty forgets it. Only when `Open`
     /// carried `record`: a host without it does not know the message and stops the plug-in.
-    pub fn save(&mut self, request: RequestId, record: &[u8]) {
+    pub fn save(&self, request: RequestId, record: &[u8]) {
         self.send(&FromPlugin::Save { request }, record);
     }
 
-    pub fn close(&mut self) {
+    pub fn close(&self) {
         self.send(&FromPlugin::Close, &[]);
+    }
+}
+
+/// What the host told a plug-in that is a process.
+#[cfg(all(windows, not(target_arch = "wasm32")))]
+impl Remote {
+    /// The plug-in's own folder, for a database or a cache. The host makes it, and removes it with the plug-in. Empty in
+    /// a test.
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.link.as_ref().map_or(std::path::Path::new(""), |l| l.data_dir())
+    }
+
+    /// Whether the person's theme is the dark one.
+    pub fn dark(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.dark())
+    }
+
+    /// The host has said that the process is to end: a long piece of work may stop here.
+    pub fn quitting(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.quitting())
     }
 }
 

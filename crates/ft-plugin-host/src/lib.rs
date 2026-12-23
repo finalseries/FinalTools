@@ -8,12 +8,16 @@
 //!
 //! - [`engine`]: `wasmi` behind a small trait (the two candidates were measured through it).
 //! - [`session`]: the sandbox policy and the message loop.
+//! - `native`: a plug-in that is a Windows program (`docs/08-plugins/native.md`), which is to replace the two above. The
+//!   program does not use it yet.
 //! - [`Limits`]: memory, tables, time and fuel slices, frames and bytes per message, pictures.
 //! - [`Stop`]: how the program ends a running call from another thread.
 
 #![forbid(unsafe_code)]
 
 pub mod engine;
+#[cfg(windows)]
+pub mod native;
 pub mod session;
 
 use std::time::Duration;
@@ -39,6 +43,8 @@ pub struct Limits {
     /// The longest one program call may keep the plug-in running (`open`, `input`, an answer...), the session's own
     /// answers inside it included. Past it the call ends with [`Trap::Time`].
     pub time_per_message: Duration,
+    /// How long a plug-in that is a process has from its start to its first word.
+    pub time_to_start: Duration,
     /// Frames one `ft_handle` call may send.
     pub frames_per_message: usize,
     /// The longest frame the plug-in may send (JSON and payload), and the longest payload the host hands it.
@@ -62,6 +68,7 @@ impl Default for Limits {
             table_elements: 10_000,
             fuel_per_slice: 100_000_000,
             time_per_message: Duration::from_secs(120),
+            time_to_start: Duration::from_secs(30),
             frames_per_message: 64,
             frame_bytes: ft_plugin_core::wire::HEADER + ft_plugin_core::wire::MAX_JSON + ft_plugin_core::wire::MAX_PAYLOAD,
             bytes_per_message: ft_plugin_core::wire::HEADER + ft_plugin_core::wire::MAX_JSON + ft_plugin_core::wire::MAX_PAYLOAD,

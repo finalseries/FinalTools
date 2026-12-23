@@ -980,6 +980,7 @@ name = "ft-plugin-host"
 version = "0.0.0"
 dependencies = [
  "ft-plugin-core",
+ "ft-win-common",
  "wasmi",
 ]
 

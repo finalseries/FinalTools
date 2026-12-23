@@ -12,7 +12,7 @@ use std::{
     cell::RefCell,
     fs::File,
     io,
-    os::windows::io::{AsRawHandle, OwnedHandle},
+    os::windows::io::AsRawHandle,
     sync::{
         atomic::{AtomicU32, Ordering},
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
@@ -505,7 +505,7 @@ struct Helper {
     process: Process,
     incoming: File,
     outgoing: Writer,
-    _job: Option<OwnedHandle>,
+    _job: Option<child::Job>,
 }
 
 impl Child for Helper {
@@ -516,10 +516,10 @@ impl Child for Helper {
 
     fn launch(options: &Options) -> io::Result<Self> {
         let (path, line) = options.target(&std::env::current_exe()?);
-        let job = child::job()
+        let job = child::Job::new()
             .map_err(|_| super::log("shot.job_unavailable"))
             .ok();
-        let started = child::start(&path, line, job.as_ref(), "shot-writer")?;
+        let started = child::start(&path, line, None, job.as_ref(), "shot-writer")?;
         Ok(Self {
             process: Process::new(started.process),
             incoming: started.incoming,

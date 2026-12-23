@@ -1,6 +1,8 @@
 # 08-plugins: every plug-in is a native process (design, 2026-12-23)
 
-State: design. Built so far: the process code of section 4 in `ft-win-common::child`, which the screenshot helper uses.
+State: design. Built so far: the process code of section 4 (`ft-win-common::child`, which the screenshot helper uses too), and
+the protocol, the SDK and the host of sections 3 and 4 (`ft-plugin-core::process`, `ft-plugin-guest::run`,
+`ft-plugin-host::native`). The program still runs WebAssembly plug-ins.
 
 The owner's ruling of 2026-12-23: plug-ins stop being WebAssembly modules in a sandbox and become native programs, each in
 a process of its own. There is **one kind** of plug-in: no isolated level beside a trusted one, and no second runtime.
@@ -67,7 +69,7 @@ on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Fra
 | --- | --- |
 | `hello { api, data_dir, dark }` | First message. `data_dir` is a folder of the plug-in's own (section 6) |
 | `theme { dark }` | The person changed the theme |
-| `quit` | End now. Follows `close` for a panel plug-in; comes alone when FinalTools ends or the store changes the plug-in |
+| `quit` | End now. Follows `close` when the panel was open. A plug-in still at work gets it at once and alone: nothing but `quit` comes before its `done` |
 
 | Plug-in to host, new | |
 | --- | --- |
@@ -85,9 +87,15 @@ on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Fra
 A plug-in may do its own file and network work instead of using the services. They remain because they are shorter to use and
 because both published plug-ins then need no change to their logic (section 9).
 
-**The SDK, `ft-plugin-guest`.** `Plugin` and `Host` keep their shape. `plugin!(Type)` writes `main` in place of the WebAssembly
-exports. A thread reads the input, so a busy plug-in still sees `quit`. `Host::remote()` gives a handle other threads may
-send through. A panic is written to `data_dir/crash.txt`, since standard error goes nowhere.
+**With no panel open**, a plug-in's notices still pass. A tree or a picture is dropped, and a request is answered at once with
+`missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A `reveal` that is not for the event
+being handled is passed over, since a thread may be late with one; it no longer stops the plug-in. What was read before `open`
+was handed over is not for that panel either.
+
+**The SDK, `ft-plugin-guest`.** `Plugin` and `Host` keep their shape. `ft_plugin_guest::run::<Type>()` is the whole of `main`, in
+place of the WebAssembly exports. `Plugin` gains `theme` and `quit`, which do nothing unless written. A thread reads the input,
+so a busy plug-in can ask `Host::quitting()`. `Host::remote()` gives a handle other threads may send through. What the plug-in
+prints goes nowhere instead of into the frames. A panic is written to `data_dir/crash.txt`, since standard error goes nowhere.
 
 ## 4. The process
 
@@ -96,17 +104,20 @@ FinalTools, and a writer thread with a bounded queue. That code moves to `ft-win
 
 | | Rule |
 | --- | --- |
-| Start | The full path of `entry` in the plug-in's folder, no shell, no search, no console window |
+| Command | The full path of `entry` in the plug-in's folder, no shell, no search, no console window |
 | Working folder | The data folder. Never the plug-in's own: a working folder is held open, and the installer could not rename it |
 | Job | One per plug-in, `KILL_ON_JOB_CLOSE`, so its own helpers (an `ffmpeg`) end with it and nothing outlives FinalTools |
-| Leaving the job | `BREAKAWAY_OK`, so a program the person meant to keep open can be started outside it. The SDK has a call for it; without one, closing a panel would close that program |
+| Leaving the job | `BREAKAWAY_OK`, so a program the person meant to keep open can be started outside it. The SDK's call for it is `outlive`; without it, closing a panel would close that program |
 | Foreground | `AllowSetForegroundWindow` for the plug-in's process before `open` and before an event, as for the screenshot process |
-| Close | `close`, then `quit`, then two seconds (today's `CLOSE_GRACE`), then the job is ended |
+| Close | `close` (not to one still at work), then `quit`, then two seconds (today's `CLOSE_GRACE`), then the job is ended |
+| Start | No `ready` for 30 seconds: it is ended |
 | Hang | No `done` for 120 seconds (today's limit): 插件没有响应, and it is ended. Closing its panel ends a busy panel plug-in at once, as now |
 | Crash | The pipe closes without `quit`: the panel closes with 插件意外退出. FinalTools goes on |
 
 Fuel slices, memory and table limits go with the engine. The bounds on what a plug-in can make **the host** hold stay: frame
-sizes, pictures, requests on their way, `Books`.
+sizes, pictures, requests on their way, `Books`. Answers wait for a plug-in that is still at work: they count as requests on
+their way until it has them, and their bytes together are no more than one frame's payload. One past that is `failed`, or
+`too_large` for a response. Time a plug-in waits because FinalTools has not read what it sent is not counted against it.
 
 **Background plug-ins** start after FinalTools has started and its hotkey works, never before. After a crash one is started again
 after 1, 10 and 60 seconds, then left stopped with a notice until the person starts it. Ten minutes of running clears the
@@ -195,7 +206,8 @@ the record handed over at `open`.
 
 TinyImg and AI 生图 as they are on the plug-in repository's `main`, built as native programs with one line of `main` each and no
 change to their code, against the same code under `wasmi`. i7-12700K, Windows 11, Defender on, release builds, 2026-12-23. A
-scratch program did it, not kept in the repository; PR 2 brings one that is.
+scratch program did it, not kept in the repository. `cargo run -p ft-plugin-host --example process` takes the two times of the
+process again, for any plug-in.
 
 | TinyImg | `wasmi` | Native |
 | --- | --- | --- |
