@@ -147,7 +147,8 @@ count from now on; background plug-ins get `quit` before the installer starts.
   Which ones the store made is what `plugins.json` says (`placed`), not the mark in the folder: a folder copied from
   elsewhere brings its mark along. The answer is for the folder the page showed and no other: one that changed since is not
   allowed but shown again. Both `placed` and the answer hold the folder's mark and its place on the disk (volume, file number
-  and time of making, which a rename keeps and a copy has not). Marks, manifest and answer are looked at once
+  and time of making, which a rename keeps and a copy has not). FAT has no such number, so plug-ins do not run from a data
+  folder on it; the one FinalTools makes is on the system's drive, which is never FAT. Marks, manifest and answer are looked at once
   more right before a start, with the program held open so that neither it nor its folder is replaced until it runs. A
   `plugins.json` that cannot be read starts nothing.
 - **已安装** shows for each running plug-in its memory and 结束, and for a background one the switch 在后台运行. The memory is

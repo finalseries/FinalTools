@@ -14,24 +14,12 @@ use ft_plugin_core::ui::{self, Event, Kind};
 use ft_plugin_core::wire;
 use ft_plugin_host::{Action, Dropped, End, Fault, Host, Launch, Limits, Record, Step, QUIT_GRACE};
 
+include!("../../../examples/plugins/echo/built.rs");
+
 /// The echo program, built once per test run.
 fn echo() -> &'static Path {
     static EXE: OnceLock<PathBuf> = OnceLock::new();
-    EXE.get_or_init(|| {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let built = Command::new(cargo)
-            .args(["build", "-p", "ft-plugin-echo", "--bin", "echo-plugin", "--target-dir", "target/plugins", "--message-format", "json-render-diagnostics"])
-            .current_dir(workspace)
-            .stderr(Stdio::inherit())
-            .output()
-            .expect("cargo runs");
-        assert!(built.status.success(), "the example plug-in builds");
-        // Where cargo says it is, which a target chosen in its settings changes.
-        let said = String::from_utf8(built.stdout).unwrap();
-        let exe = said.lines().filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"')).map(|(exe, _)| exe.replace(r"\\", r"\")).next_back();
-        PathBuf::from(exe.expect("cargo names the program"))
-    })
+    EXE.get_or_init(built_echo)
 }
 
 /// A plug-in's folder, removed with it.

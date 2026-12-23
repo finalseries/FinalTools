@@ -3559,24 +3559,12 @@ mod panel_tests {
         std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe")).unwrap()
     }
 
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/plugins/echo/built.rs"));
+
     /// The example plug-in's program, built once per test run.
     fn echo_program() -> &'static Path {
         static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        EXE.get_or_init(|| {
-            let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let built = std::process::Command::new(cargo)
-                .args(["build", "-p", "ft-plugin-echo", "--bin", "echo-plugin", "--target-dir", "target/plugins", "--message-format", "json-render-diagnostics"])
-                .current_dir(workspace)
-                .stderr(std::process::Stdio::inherit())
-                .output()
-                .expect("cargo runs");
-            assert!(built.status.success(), "the example plug-in builds");
-            // Where cargo says it is, which a target chosen in its settings changes.
-            let said = String::from_utf8(built.stdout).unwrap();
-            let exe = said.lines().filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"')).map(|(exe, _)| exe.replace(r"\\", r"\")).next_back();
-            PathBuf::from(exe.expect("cargo names the program"))
-        })
+        EXE.get_or_init(built_echo)
     }
 
     /// The example plug-in installed as `echo` in a data folder of the test's own.
@@ -7050,7 +7038,10 @@ fn remove(id: &str) {
 fn allowance(l: &Live, id: &str, place: &str) -> std::io::Result<Option<String>> {
     let Some(data_dir) = l.plugins_dir.parent().filter(|_| l.record_known) else { return Err(std::io::Error::other("the settings of the plug-ins are not known")) };
     let look = || install::look(&StdFs, &l.plugins_dir, id);
-    let Some(shown) = l.found.iter().find(|f| f.id == id && f.place.as_deref() == Some(place)) else { return Ok(None) };
+    let Some(shown) = l.found.iter().find(|f| f.id == id && f.place.as_deref().unwrap_or_default() == place) else { return Ok(None) };
+    if shown.place.is_none() {
+        return Err(std::io::Error::other("the disk does not tell the folder from another"));
+    }
     if look().as_ref() != Some(shown) {
         return Ok(None);
     }

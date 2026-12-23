@@ -241,7 +241,7 @@ impl Session {
             return;
         }
         let typed = Typed::of(&message);
-        if matches!(&typed, Some(Typed::Field(id)) if !self.tree.as_ref().is_some_and(|t| t.find(id).is_some())) {
+        if typed.as_ref().is_some_and(|t| !self.shows(t)) {
             // Its field went meanwhile, and the text with it: there is nothing left to mend.
             return;
         }
@@ -306,22 +306,49 @@ impl Session {
     /// One with something done after it stays, for that was done with that text.
     ///
     /// Beyond [`MAX_EVENTS`] too, or what is done next would be done with a text the person no longer sees: by one at most
-    /// for each place there is to type in, since nothing but texts comes then.
+    /// for each place there is to type in, since nothing but texts comes then, and the ones of a field that went go with it
+    /// ([`Session::forget_texts`]).
     fn text(&mut self, from: Typed, message: ToPlugin) {
+        let same = self.last_texts().enumerate().find_map(|(n, (at, typed))| (typed == from).then_some((n, at)));
+        match same {
+            Some((0, at)) => self.queue[at] = Outgoing::Message(message, Vec::new()),
+            // Texts from elsewhere came between: this is the newest now.
+            Some((_, at)) => {
+                self.queue.remove(at);
+                self.send(message, Vec::new());
+            }
+            None if self.has_room_for_an_event() || self.shows(&from) => self.send(message, Vec::new()),
+            None => {}
+        }
+    }
+
+    /// The texts that wait with nothing done after them, the newest first: where in the queue, and from where.
+    fn last_texts(&self) -> impl Iterator<Item = (usize, Typed)> + '_ {
         let waiting = self.queue.iter().enumerate().rev().filter_map(|(at, o)| match o {
             Outgoing::Message(m @ (ToPlugin::Input { .. } | ToPlugin::Event { .. }), _) => Some((at, m)),
             _ => None,
         });
-        let mut texts = waiting.take_while(|(_, m)| matches!(m, ToPlugin::Input { .. } | ToPlugin::Event { event: Event::Changed { .. } })).enumerate();
-        match texts.find(|(_, (_, m))| Typed::of(m).as_ref() == Some(&from)) {
-            Some((0, (at, _))) => self.queue[at] = Outgoing::Message(message, Vec::new()),
-            // Texts from elsewhere came between: this is the newest now.
-            Some((_, (at, _))) => {
-                self.queue.remove(at);
-                self.send(message, Vec::new());
-            }
-            None => self.send(message, Vec::new()),
+        waiting.map_while(|(at, m)| if matches!(m, ToPlugin::Event { event: Event::Submitted { .. } }) { None } else { Some((at, Typed::of(m)?)) })
+    }
+
+    /// Whether there is such a place to type in now.
+    fn shows(&self, typed: &Typed) -> bool {
+        match typed {
+            Typed::Input => true,
+            Typed::Field(id) => self.tree.as_ref().is_some_and(|t| t.find(id).is_some()),
         }
+    }
+
+    /// The tree is another: the texts of fields it does not have are nobody's any more, unless something was done with
+    /// them.
+    fn forget_texts(&mut self) {
+        let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !self.shows(typed)).map(|(at, _)| at).collect();
+        // From the back, so that the places before stay.
+        for at in gone {
+            self.queue.remove(at);
+        }
+        let unheard = std::mem::take(&mut self.unheard);
+        self.unheard = unheard.into_iter().filter(|typed| self.shows(typed)).collect();
     }
 
     /// Files dropped go through [`Session::drop_files`], which numbers them. Passed over when [`MAX_EVENTS`] wait, but for
@@ -468,9 +495,8 @@ impl Session {
         }
         let action = match message {
             FromPlugin::Ui { tree } => {
-                // With the field its text is gone as well.
-                self.unheard.retain(|u| !matches!(u, Typed::Field(id) if tree.find(id).is_none()));
                 self.tree = Some(tree.clone());
+                self.forget_texts();
                 Action::Ui(tree)
             }
             FromPlugin::Read { request, file } => {
@@ -864,9 +890,10 @@ mod tests {
         assert!(matches!(handed(&mut s), ToPlugin::File { .. }) && !s.has_work());
     }
 
-    /// The tree now has a component with the id `f`.
-    fn show_field(s: &mut Session) {
-        ask(s, FromPlugin::Ui { tree: Tree { root: Node { id: "f".into(), ..tree().root } } });
+    /// The tree now has components with these ids.
+    fn show(s: &mut Session, ids: &[&str]) {
+        let children = ids.iter().map(|id| Node { id: id.to_string(), ..tree().root }).collect();
+        ask(s, FromPlugin::Ui { tree: Tree { root: Node { id: "all".into(), kind: Kind::Column { children } } } });
     }
 
     /// Handed over, and found to be too long.
@@ -894,7 +921,7 @@ mod tests {
 
         // A field's, until its next text or until it is gone.
         for gone in [false, true] {
-            show_field(&mut s);
+            show(&mut s, &["f"]);
             s.event(Event::Submitted { id: "f".into(), value: "long".into() });
             refused(&mut s);
             s.event(click());
@@ -914,7 +941,7 @@ mod tests {
     fn each_text_that_was_too_long_has_to_be_mended() {
         let click = || Event::Clicked { id: "apply".into() };
         let mut s = opened();
-        show_field(&mut s);
+        show(&mut s, &["f"]);
         s.input("long");
         s.event(Event::Changed { id: "f".into(), value: "long".into() });
         refused(&mut s);
@@ -934,6 +961,7 @@ mod tests {
         let changed = |id: &str, value: &str| Event::Changed { id: id.into(), value: value.into() };
         let click = || Event::Clicked { id: "apply".into() };
         let mut s = opened();
+        show(&mut s, &["a", "b"]);
         s.event(changed("a", "before"));
         (0..2 * MAX_EVENTS).for_each(|_| s.event(click()));
         for n in 0..50 {
@@ -955,12 +983,33 @@ mod tests {
     #[test]
     fn a_text_whose_field_went_while_it_waited_needs_no_mending() {
         let mut s = opened();
+        // Something was done with it, so it is still told.
         s.event(Event::Changed { id: "gone".into(), value: "long".into() });
+        s.event(Event::Clicked { id: "apply".into() });
         ask(&mut s, FromPlugin::Ui { tree: tree() });
         refused(&mut s);
         assert!(!s.take_untold());
-        s.event(Event::Clicked { id: "apply".into() });
         assert!(matches!(handed(&mut s), ToPlugin::Event { event: Event::Clicked { .. } }));
+    }
+
+    #[test]
+    fn texts_of_fields_that_come_and_go_do_not_pile_up() {
+        let changed = |id: &str| Event::Changed { id: id.into(), value: "x".into() };
+        let mut s = opened();
+        s.input("typed");
+        for n in 0..3 * MAX_EVENTS {
+            let id = format!("f{n}");
+            show(&mut s, &[&id, "stays"]);
+            s.event(changed(&id));
+            s.event(changed("stays"));
+        }
+        let last = format!("f{}", 3 * MAX_EVENTS - 1);
+        let rest: Vec<_> = std::iter::from_fn(|| s.has_work().then(|| handed(&mut s))).collect();
+        assert_eq!(rest, [ToPlugin::Input { text: "typed".into() }, ToPlugin::Event { event: changed(&last) }, ToPlugin::Event { event: changed("stays") }]);
+        // Nor does one that is nowhere, once there is no room.
+        (0..MAX_EVENTS).for_each(|_| s.event(Event::Clicked { id: "apply".into() }));
+        s.event(changed("nowhere"));
+        assert_eq!(s.queue.len(), MAX_EVENTS);
     }
 
     #[test]
