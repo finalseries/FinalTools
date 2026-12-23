@@ -1,5 +1,8 @@
 # 08-plugins: plug-ins run in a WebAssembly sandbox (2026-12-18)
 
+**Being replaced.** The owner ruled on 2026-12-23 that every plug-in becomes a native process: `native.md`. This document
+describes what runs until that is built.
+
 The owner's ruling of 2026-12-18, recorded outside the repository: a plug-in has its own interface (typed by keyword
 in the input window, shown as a panel under the input row), drawn by FinalTools with fixed GPUI components from the
 plug-in's description; a plug-in is Rust compiled to WebAssembly and run in a sandbox, touching only the files the

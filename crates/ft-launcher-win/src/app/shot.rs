@@ -7,11 +7,12 @@ use ft_shot_core::{
     watch::{Choice, Effect, Event, EventSource, Monitor, Status},
     wire::{body_len, Action, Error, FromHelper, SaveOptions, ToHelper},
 };
+use ft_win_common::child::{self, Writer};
 use std::{
     cell::RefCell,
     fs::File,
     io,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, OwnedHandle},
     sync::{
         atomic::{AtomicU32, Ordering},
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
@@ -437,12 +438,8 @@ pub(crate) fn is_shot_process(pid: u32) -> bool {
     pid != 0 && SHOT_PID.load(Ordering::SeqCst) == pid
 }
 
-/// The pair returned by CreateProcessW. Never reopen a PID or look up the
-/// helper by name. Keep the handle until the exit has been observed.
-struct Process {
-    handle: OwnedHandle,
-    id: u32,
-}
+/// The helper, with its PID published for the UI guard while it is held.
+struct Process(child::Process);
 
 impl Drop for Process {
     fn drop(&mut self) {
@@ -452,26 +449,15 @@ impl Drop for Process {
 }
 
 impl Process {
-    fn new(handle: OwnedHandle, id: u32) -> Self {
-        SHOT_PID.store(id, Ordering::SeqCst);
-        Self { handle, id }
-    }
-
-    fn exited(&self) -> bool {
-        use windows::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
-        // SAFETY: the process handle is owned throughout this zero-time wait.
-        unsafe { WaitForSingleObject(HANDLE(self.handle.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+    fn new(process: child::Process) -> Self {
+        SHOT_PID.store(process.id(), Ordering::SeqCst);
+        Self(process)
     }
 
     fn kill(&self) {
-        use windows::Win32::System::Threading::TerminateProcess;
-        // SAFETY: exclusively the helper we created. The monitor continues
-        // WaitForSingleObject polls through EXIT_WAIT and retains the slot
-        // even after a timeout, until the process is actually signalled.
-        // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess
-        if unsafe { TerminateProcess(HANDLE(self.handle.as_raw_handle()), 1) }.is_err()
-            && !self.exited()
-        {
+        // The monitor continues to poll exited() through EXIT_WAIT and retains
+        // the slot even after a timeout, until the process is actually signalled.
+        if self.0.kill().is_err() && !self.0.exited() {
             super::log("shot.terminate_failed");
         }
     }
@@ -485,7 +471,7 @@ impl Process {
         // window messages, control inspection, text reads or modifications.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0
-                && pid == self.id
+                && pid == self.0.id()
                 && IsHungAppWindow(hwnd).as_bool()
         }
     }
@@ -515,156 +501,6 @@ impl Process {
     }
 }
 
-/// P2 expects synchronous handles suitable for std::fs::File. Neither end
-/// inherits until with_startup explicitly marks the two child ends.
-fn pipe() -> io::Result<(File, File)> {
-    use windows::Win32::System::Pipes::CreatePipe;
-    let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
-    // SAFETY: on success each of the two returned handles has one owner.
-    // https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createpipe
-    unsafe {
-        CreatePipe(&mut read, &mut write, None, 0)?;
-        Ok((
-            File::from_raw_handle(read.0),
-            File::from_raw_handle(write.0),
-        ))
-    }
-}
-
-/// Anonymous pipe writes can block indefinitely when the peer stops reading.
-/// Keep the timer, incoming messages and End independent of that backpressure.
-/// Each process has its own writer and bounded queue, never reused on restart.
-struct Writer(std::sync::mpsc::SyncSender<Vec<u8>>);
-
-impl Writer {
-    fn start(mut pipe: File) -> io::Result<Self> {
-        use std::io::Write;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-        std::thread::Builder::new()
-            .name("shot-writer".into())
-            .spawn(move || {
-                for bytes in rx {
-                    if pipe.write_all(&bytes).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self(tx))
-    }
-
-    fn enqueue(&self, bytes: Vec<u8>) -> io::Result<()> {
-        use std::sync::mpsc::TrySendError;
-        self.0.try_send(bytes).map_err(|e| match e {
-            TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
-            TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-        })
-    }
-}
-
-/// Keep the attribute storage, handle arrays and both inheritable ends alive
-/// only through CreateProcessW. The job is assigned, never inherited.
-/// https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute
-fn with_startup<T>(
-    input: File,
-    output: File,
-    job: Option<&OwnedHandle>,
-    create: impl FnOnce(&windows::Win32::System::Threading::STARTUPINFOEXW) -> io::Result<T>,
-) -> io::Result<T> {
-    use windows::Win32::{
-        Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT},
-        System::Threading::{
-            DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
-            UpdateProcThreadAttribute, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-        },
-    };
-
-    struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
-    impl Drop for Attributes {
-        fn drop(&mut self) {
-            // SAFETY: constructed only after successful initialization.
-            unsafe { DeleteProcThreadAttributeList(self.0) }
-        }
-    }
-    let handles = [
-        HANDLE(input.as_raw_handle()),
-        HANDLE(output.as_raw_handle()),
-    ];
-    let jobs = job.map(|h| [HANDLE(h.as_raw_handle())]);
-    let count = 1 + u32::from(jobs.is_some());
-    let mut size = 0;
-    // SAFETY: the first call just queries the required byte count.
-    unsafe {
-        let _ = InitializeProcThreadAttributeList(None, count, None, &mut size);
-    }
-    if size == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
-    let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
-    // SAFETY: aligned storage of at least size bytes. The guard is dropped
-    // before the backing allocation and before either array of handles.
-    unsafe { InitializeProcThreadAttributeList(Some(list), count, None, &mut size)? };
-    let _guard = Attributes(list);
-    let add = |key: u32, values: &[HANDLE]| {
-        // SAFETY: both callers pass arrays living through deletion of the list.
-        unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                key as usize,
-                Some(values.as_ptr().cast()),
-                size_of_val(values),
-                None,
-                None,
-            )
-        }
-    };
-    add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-    if let Some(jobs) = &jobs {
-        add(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)?;
-    }
-    for handle in handles {
-        // SAFETY: only the two child ends, owned here until create returns.
-        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
-    }
-    create(&STARTUPINFOEXW {
-        StartupInfo: STARTUPINFOW {
-            cb: size_of::<STARTUPINFOEXW>() as u32,
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: handles[0],
-            hStdOutput: handles[1],
-            hStdError: HANDLE::default(),
-            ..Default::default()
-        },
-        lpAttributeList: list,
-    })
-}
-
-fn job() -> io::Result<OwnedHandle> {
-    use windows::Win32::System::JobObjects::{
-        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    // https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information
-    // SAFETY: no name or inheritable security attributes. Transfer the one
-    // handle to RAII before setting the limit, including on the failure path.
-    unsafe {
-        let handle = CreateJobObjectW(None, None)?;
-        let owned = OwnedHandle::from_raw_handle(handle.0);
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(
-            handle,
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&info).cast(),
-            size_of_val(&info) as u32,
-        )?;
-        Ok(owned)
-    }
-}
-
 struct Helper {
     process: Process,
     incoming: File,
@@ -675,51 +511,19 @@ struct Helper {
 impl Child for Helper {
     #[cfg(feature = "shot-test-actions")]
     fn pid(&self) -> u32 {
-        self.process.id
+        self.process.0.id()
     }
 
     fn launch(options: &Options) -> io::Result<Self> {
-        use windows::{
-            core::{HSTRING, PWSTR},
-            Win32::System::Threading::{
-                CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
-            },
-        };
-        let (path, mut line) = options.target(&std::env::current_exe()?);
-        let (input, writer) = pipe()?;
-        let (incoming, output) = pipe()?;
-        let outgoing = Writer::start(writer)?;
-        let job = job().map_err(|_| super::log("shot.job_unavailable")).ok();
-        let process = with_startup(input, output, job.as_ref(), |startup| {
-            let mut info = PROCESS_INFORMATION::default();
-            // SAFETY: the application is an absolute sibling, line is mutable
-            // and NUL terminated. with_startup owns the attributes and both
-            // child ends. Both returned handles are immediately owned here.
-            // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw
-            unsafe {
-                CreateProcessW(
-                    &HSTRING::from(path.as_os_str()),
-                    Some(PWSTR(line.as_mut_ptr())),
-                    None,
-                    None,
-                    true,
-                    EXTENDED_STARTUPINFO_PRESENT,
-                    None,
-                    None,
-                    &startup.StartupInfo,
-                    &mut info,
-                )?;
-                let _thread = OwnedHandle::from_raw_handle(info.hThread.0);
-                Ok(Process::new(
-                    OwnedHandle::from_raw_handle(info.hProcess.0),
-                    info.dwProcessId,
-                ))
-            }
-        })?;
+        let (path, line) = options.target(&std::env::current_exe()?);
+        let job = child::job()
+            .map_err(|_| super::log("shot.job_unavailable"))
+            .ok();
+        let started = child::start(&path, line, job.as_ref(), "shot-writer")?;
         Ok(Self {
-            process,
-            incoming,
-            outgoing,
+            process: Process::new(started.process),
+            incoming: started.incoming,
+            outgoing: started.outgoing,
             _job: job,
         })
     }
@@ -734,7 +538,7 @@ impl Child for Helper {
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-allowsetforegroundwindow
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                    self.process.id,
+                    self.process.0.id(),
                 );
             }
         }
@@ -742,7 +546,7 @@ impl Child for Helper {
     }
 
     fn exited(&self) -> bool {
-        self.process.exited()
+        self.process.0.exited()
     }
     fn kill(&mut self) {
         self.process.kill();
@@ -1067,7 +871,7 @@ mod tests {
         let helper = u32::MAX;
         let other = helper - 1;
         // Only ownership and Drop are exercised, so a pipe stands in for the handle.
-        let process = Process::new(pipe().unwrap().0.into(), helper);
+        let process = Process::new(child::Process::new(child::pipe().unwrap().0.into(), helper));
         assert_eq!(fullscreen(helper), Front::Ours);
         assert!(matches!(fullscreen(other), Front::Other { .. }));
         assert!(block(&fullscreen(other), &quiet, RULE).fullscreen);
@@ -1098,8 +902,8 @@ mod tests {
         }
 
         fn launch(_: &Options) -> io::Result<Self> {
-            let (input, peer) = pipe()?;
-            let (mut reader, output) = pipe()?;
+            let (input, peer) = child::pipe()?;
+            let (mut reader, output) = child::pipe()?;
             let (tx, received) = channel();
             std::thread::spawn(move || {
                 let mut header = [0; 4];
@@ -1373,16 +1177,6 @@ mod tests {
     }
 
     #[test]
-    fn blocked_writer_does_not_hold_the_monitor() {
-        let (_reader, writer) = pipe().unwrap();
-        let writer = Writer::start(writer).unwrap();
-        let error = (0..32)
-            .find_map(|_| writer.enqueue(vec![0; 65536]).err())
-            .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-    }
-
-    #[test]
     fn close_without_data_never_prompts_or_waits_forever() {
         let (mut s, replies) = host();
         s.ready(0);
@@ -1407,76 +1201,6 @@ mod tests {
         assert_eq!(replies.try_recv(), Ok(Reply::Close));
         s.finish(2000);
         assert!(replies.try_recv().is_err());
-    }
-
-    #[test]
-    fn job_is_non_inheritable_and_kills_on_last_close() {
-        use windows::Win32::{
-            Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT},
-            System::JobObjects::{
-                JobObjectExtendedLimitInformation, QueryInformationJobObject,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            },
-        };
-        let job = job().unwrap();
-        let handle = HANDLE(job.as_raw_handle());
-        let mut flags = 0;
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        // SAFETY: query the job created by this test, into matching storage.
-        unsafe {
-            GetHandleInformation(handle, &mut flags).unwrap();
-            QueryInformationJobObject(
-                Some(handle),
-                JobObjectExtendedLimitInformation,
-                std::ptr::from_mut(&mut info).cast(),
-                size_of_val(&info) as u32,
-                None,
-            )
-            .unwrap();
-        }
-        assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0);
-        assert!(info
-            .BasicLimitInformation
-            .LimitFlags
-            .contains(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE));
-        let (input, _writer) = pipe().unwrap();
-        let (_reader, output) = pipe().unwrap();
-        with_startup(input, output, Some(&job), |_| Ok(())).unwrap();
-    }
-
-    #[test]
-    fn startup_only_marks_child_pipe_ends_inheritable() {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::{
-            Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT},
-            System::Threading::{STARTF_USESTDHANDLES, STARTUPINFOEXW},
-        };
-        let (input, writer) = pipe().unwrap();
-        let (reader, output) = pipe().unwrap();
-        let expected = [
-            HANDLE(input.as_raw_handle()),
-            HANDLE(output.as_raw_handle()),
-        ];
-        let parent = [
-            HANDLE(reader.as_raw_handle()),
-            HANDLE(writer.as_raw_handle()),
-        ];
-        with_startup(input, output, None, |startup| {
-            let info = &startup.StartupInfo;
-            assert_eq!(info.cb as usize, size_of::<STARTUPINFOEXW>());
-            assert_eq!(info.dwFlags, STARTF_USESTDHANDLES);
-            assert_eq!([info.hStdInput, info.hStdOutput], expected);
-            assert!(info.hStdError.0.is_null());
-            assert!(!startup.lpAttributeList.is_invalid());
-            for h in expected.into_iter().chain(parent) {
-                let mut flags = 0;
-                // SAFETY: all four pipe ends are still open.
-                unsafe { GetHandleInformation(h, &mut flags)? };
-                assert_eq!(flags & HANDLE_FLAG_INHERIT.0 != 0, expected.contains(&h));
-            }
-            Ok(())
-        })
-        .unwrap();
     }
 
     #[test]
