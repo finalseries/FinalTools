@@ -1,0 +1,813 @@
+//! `finaltools.exe --setup-ui <file>`: the installer as a person sees it, in the program's own glass
+//! (`ft_ui::setup_window`). Setup unpacks this program into its temporary folder and starts it with the file, one fact
+//! per line, a tab between its parts:
+//!
+//! ```text
+//! setup    <path>    the installer the person started
+//! data     <folder>  where FinalTools keeps its data
+//! app      <folder>  where it is installed, or will be
+//! dir      <folder>  /DIR= as Setup was given it
+//! version  <x.y.z>
+//! asked              an earlier install asked about the plug-ins: what is not there now is not wanted
+//! test               the test variant: FinalTools is not started
+//! preparing <handle> Setup's own small window, hidden as this one comes up
+//! ```
+//!
+//! The files themselves are put in place by that same installer, run silently as an update runs it; it tells how far
+//! it is in a file of its own ([`Told`]). Then the combinations are looked at, which FinalTools, closed by then, no
+//! longer holds, and what was chosen is written for its next start ([`super::setup`]).
+//!
+//! Exit code 0: the person is done here, whatever they chose. Any other: the window could not be shown, and Setup shows
+//! its own pages.
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::rc::Rc;
+use std::time::Duration;
+
+use ft_common::summon::Hotkey;
+use ft_prefs_core::groups::{Group, Value};
+use ft_prefs_core::palette::{Look, Palette, Shade};
+use ft_prefs_core::prefs::Prefs;
+use ft_prefs_core::table::{HotkeyId, Registrar};
+use ft_ui::picture::Picture;
+use ft_ui::setup_window::{self as ui, Card, Control, Event, Scene, SetupHandle, SetupHost, Tone};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::{PostQuitMessage, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE};
+
+use super::setup::{self, Choices, Keys};
+use crate::base64::{decode, decoded_len};
+use crate::centre::guide::PLUGINS;
+use crate::snip::{self, Standing};
+
+/// The app icon at the window's 104 units on a screen of 200 %.
+const LOGO_TEXT: &[u8] = include_bytes!("../../../../assets/brand/setup-logo-208.png.b64");
+static LOGO: [u8; decoded_len(LOGO_TEXT)] = decode(LOGO_TEXT);
+
+const TICK: Duration = Duration::from_millis(100);
+/// Every so many ticks the combinations, Windows' choice and the system's colours are looked at again.
+const LOOK_TICKS: u32 = 10;
+/// The window could not be shown.
+const NO_WINDOW: i32 = 3;
+const BAD_REQUEST: i32 = 5;
+
+mod text {
+    pub const TITLE: &str = "安装 FinalTools";
+    pub const STEPS: [&str; 4] = ["欢迎", "安装", "快捷键与截图", "完成"];
+    pub const UPDATE: &str = "更新";
+    pub const WELCOME: &str = "欢迎使用 FinalTools";
+    pub const WELCOME_TEXT: &str = "一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的插件：";
+    pub const UPDATING: &str = "更新 FinalTools";
+    pub const UPDATING_TEXT: &str = "设置、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。";
+    pub const PLUGINS_NOTE: &str = "只为当前用户安装，不需要管理员权限。插件在 FinalTools 启动后从 GitHub 下载并校验签名。";
+    pub const HERE: &str = "已安装";
+    pub const CANCEL: &str = "取消";
+    pub const INSTALL: &str = "安装";
+    pub const INSTALLING: &str = "正在安装";
+    pub const PREPARING: &str = "正在准备…";
+    pub const COPYING: &str = "正在写入文件…";
+    pub const FINISHING: &str = "正在完成…";
+    pub const FAILED: &str = "安装没有完成";
+    pub const NOT_STARTED: &str = "安装程序无法启动。";
+    pub const RETRY: &str = "重试";
+    pub const CLOSE: &str = "关闭";
+    pub const KEYS: &str = "快捷键与默认截图程序";
+    pub const KEYS_TEXT: &str = "看看这几项是否可用，状态会自动更新。都可以跳过。";
+    pub const KEYS_NOTE: &str = "以后可以在「设置 › 快速设置」里再改。";
+    pub const SUMMON: &str = "呼出快捷键";
+    pub const SUMMON_TEXT: &str = "打开 FinalTools 的输入窗";
+    pub const CAPTURE: &str = "截图快捷键";
+    pub const CAPTURE_TEXT: &str = "框选屏幕并截图";
+    pub const NO_KEY: &str = "不设置";
+    pub const FREE: &str = "已设好，可以使用";
+    pub const TAKEN: &str = "已被其他程序占用，请换一个";
+    pub const TAKEN_BACK: &str = "已被其他程序占用，将由 FinalTools 抢回使用";
+    pub const NOT_SET: &str = "未设置";
+    pub const TAKE_BACK: &str = "抢回：让 FinalTools 先收到这个快捷键";
+    pub const SNIP: &str = "Windows 默认截图程序";
+    pub const SNIP_TEXT: &str = "Windows 只允许由你本人更改：在打开的页面里找到 MS-SCREENCLIP，改为 FinalTools。";
+    pub const SNIP_OPEN: &str = "打开 Windows 设置";
+    pub const SNIP_YES: &str = "已设好：FinalTools";
+    pub const SNIP_NO: &str = "未设置：现在由其他程序截图";
+    pub const SNIP_FAILED: &str = "无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。";
+    pub const NEXT: &str = "下一步";
+    pub const DONE: &str = "FinalTools 已安装好";
+    pub const DONE_TEXT: &str = "随时按下这个快捷键，打开 FinalTools：";
+    pub const DONE_PLUGINS: &str = "选择的插件会在启动后自动下载并装好。";
+    pub const OPEN: &str = "打开 FinalTools";
+    pub fn version(v: &str) -> String {
+        format!("版本 {v}")
+    }
+    pub fn stopped(code: Option<i32>, log: &std::path::Path) -> String {
+        let code = code.map(|c| format!("（代码 {c}）")).unwrap_or_default();
+        format!("安装程序中途停止{code}。详细记录：{}", log.display())
+    }
+}
+
+/// What Setup said when it started this window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Request {
+    setup: PathBuf,
+    data: PathBuf,
+    app: PathBuf,
+    dir: Option<String>,
+    version: String,
+    asked: bool,
+    test: bool,
+    preparing: Option<isize>,
+}
+
+impl Request {
+    fn parse(text: &str) -> Option<Request> {
+        let mut r = Request::default();
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            match line.split_once('\t').unwrap_or((line, "")) {
+                ("setup", v) => r.setup = v.into(),
+                ("data", v) => r.data = v.into(),
+                ("app", v) => r.app = v.into(),
+                ("dir", v) => r.dir = (!v.is_empty()).then(|| v.to_string()),
+                ("version", v) => r.version = v.into(),
+                ("asked", _) => r.asked = true,
+                ("test", _) => r.test = true,
+                ("preparing", v) => r.preparing = v.parse().ok(),
+                _ => {}
+            }
+        }
+        [&r.setup, &r.data, &r.app].iter().all(|p| p.is_absolute()).then_some(r)
+    }
+}
+
+/// What the silent installer has said so far, a line each: `percent <n>`, `closed` (a running FinalTools was closed),
+/// `app <folder>` (the files are in place there), `failed <text>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Told {
+    percent: Option<u32>,
+    closed: bool,
+    app: Option<PathBuf>,
+    failed: Option<String>,
+}
+
+impl Told {
+    fn parse(text: &str) -> Told {
+        let mut told = Told::default();
+        // A line still being written has no end yet.
+        for line in text.split_inclusive('\n').filter(|l| l.ends_with('\n')).map(|l| l.trim_end_matches(['\r', '\n'])) {
+            match line.split_once('\t').unwrap_or((line, "")) {
+                ("percent", n) => told.percent = n.parse().ok().or(told.percent),
+                ("closed", _) => told.closed = true,
+                ("app", v) => told.app = Some(v.into()),
+                ("failed", v) => told.failed = Some(v.into()),
+                _ => {}
+            }
+        }
+        told
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Plugin {
+    here: bool,
+    on: bool,
+}
+
+/// One combination: what can be chosen, the one in force first, and whether the chosen one is free now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Row {
+    options: Vec<Option<Hotkey>>,
+    chosen: usize,
+    free: bool,
+}
+
+impl Row {
+    fn new(own: Option<Hotkey>, more: &[Hotkey]) -> Row {
+        let mut options = vec![own];
+        options.extend(more.iter().map(|hk| Some(*hk)).filter(|hk| *hk != own));
+        Row { options, chosen: 0, free: true }
+    }
+
+    fn now(&self) -> Option<Hotkey> {
+        self.options.get(self.chosen).copied().flatten()
+    }
+
+    /// Other combinations to choose from; the chosen one stays chosen while it is among them.
+    fn offer(&mut self, own: Option<Hotkey>, more: &[Hotkey]) {
+        let chosen = self.changed();
+        *self = Row { free: self.free, ..Row::new(own, more) };
+        self.chosen = chosen.and_then(|hk| self.options.iter().position(|o| *o == Some(hk))).unwrap_or(0);
+    }
+
+    /// The combination to change to, when one other than that in force is chosen.
+    fn changed(&self) -> Option<Hotkey> {
+        self.now().filter(|_| self.chosen > 0)
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.options.iter().map(|hk| hk.map_or_else(|| text::NO_KEY.to_string(), crate::hotkeys::text)).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Step {
+    Welcome,
+    Installing,
+    Failed(String),
+    Keys,
+    Done,
+}
+
+/// What the window is to do besides drawing itself, by its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Do {
+    Nothing,
+    Install,
+    /// The combinations or Windows' choice are to be looked at now.
+    Look,
+    OpenSettings,
+    /// What was chosen is written.
+    Save,
+    /// The window goes; FinalTools is started first when `true`.
+    End(bool),
+}
+
+struct State {
+    request: Request,
+    updating: bool,
+    step: Step,
+    plugins: [Plugin; PLUGINS.len()],
+    told: Told,
+    keys: Keys,
+    summon: Row,
+    capture: Row,
+    take_back: bool,
+    standing: Standing,
+    settings_failed: bool,
+}
+
+const fn combination(ctrl: bool, alt: bool, shift: bool, virtual_key: u16) -> Hotkey {
+    Hotkey { ctrl, alt, shift, win: false, virtual_key }
+}
+
+const SPACE: u16 = 0x20;
+const SUMMONS: [Hotkey; 4] = [combination(false, true, false, SPACE), combination(true, true, false, SPACE), combination(false, true, true, SPACE), combination(true, false, true, SPACE)];
+const CAPTURES: [Hotkey; 4] = [snip::KEY, combination(false, true, true, b'A' as u16), combination(true, true, false, b'S' as u16), combination(true, false, true, b'1' as u16)];
+
+/// The keys of a combination's name; the key `+` is one too.
+fn caps(name: &str) -> Vec<String> {
+    let (front, plus) = name.strip_suffix("++").map_or((name, false), |front| (front, true));
+    front.split('+').map(str::to_string).chain(plus.then(|| "+".to_string())).collect()
+}
+
+impl State {
+    fn new(request: Request) -> State {
+        let waits = setup::plugins(&request.data);
+        let plugins = std::array::from_fn(|i| {
+            let id = PLUGINS[i].0;
+            let here = request.data.join("plugins").join(id).join("plugin.json").is_file();
+            // The first is offered checked, once: what the person left out or removed since is not offered so again.
+            Plugin { here, on: here || waits.iter().any(|w| w == id) || (i == 0 && !request.asked) }
+        });
+        State {
+            updating: request.app.join("finaltools.exe").is_file(),
+            request,
+            step: Step::Welcome,
+            plugins,
+            told: Told::default(),
+            keys: Keys::default(),
+            summon: Row::default(),
+            capture: Row::default(),
+            take_back: false,
+            standing: Standing::default(),
+            settings_failed: false,
+        }
+    }
+
+    fn wanted(&self) -> Vec<String> {
+        PLUGINS.iter().zip(self.plugins).filter(|(_, p)| p.on && !p.here).map(|((id, ..), _)| id.to_string()).collect()
+    }
+
+    fn choices(&self) -> Choices {
+        Choices { summon: self.summon.changed(), capture: self.capture.changed(), take_back: self.take_back, plugins: self.wanted(), starts: 0 }
+    }
+
+    /// The silent installer ended.
+    fn ended(&mut self, code: Option<i32>, log: &Path, keys: impl FnOnce(&Path) -> Keys) {
+        if code != Some(0) || self.told.app.is_none() {
+            let why = self.told.failed.take().unwrap_or_else(|| text::stopped(code, log));
+            self.step = Step::Failed(why);
+            return;
+        }
+        self.keys = keys(&self.request.data);
+        self.summon = Row::new(self.keys.summon, &SUMMONS);
+        self.capture = Row::new(self.keys.capture, &CAPTURES);
+        self.step = Step::Keys;
+    }
+
+    fn look(&mut self, standing: Standing, free: impl Fn(Hotkey) -> bool) {
+        self.standing = standing;
+        // The capture's own combination follows Windows' choice while the person set none.
+        self.capture.offer(if standing.chosen { self.keys.capture_default } else { self.keys.capture }, &CAPTURES);
+        for row in [&mut self.summon, &mut self.capture] {
+            row.free = row.now().is_none_or(&free);
+        }
+    }
+
+    fn event(&mut self, event: Event) -> Do {
+        match (self.step.clone(), event) {
+            (Step::Welcome, Event::Control(i)) => {
+                if let Some(p) = self.plugins.get_mut(i).filter(|p| !p.here) {
+                    p.on = !p.on;
+                }
+                Do::Nothing
+            }
+            (Step::Welcome, Event::Button(1)) | (Step::Failed(_), Event::Button(1)) => {
+                self.step = Step::Installing;
+                // Kept over a second try: FinalTools was closed by the first.
+                self.told = Told { closed: self.told.closed, ..Told::default() };
+                Do::Install
+            }
+            (Step::Welcome, Event::Button(_) | Event::Close) => Do::End(false),
+            (Step::Installing, _) => Do::Nothing,
+            (Step::Failed(_), Event::Button(_) | Event::Close) => Do::End(self.told.closed),
+            (Step::Keys, Event::Choose(card, option)) => {
+                let row = if card == 0 { &mut self.summon } else { &mut self.capture };
+                if option < row.options.len() {
+                    row.chosen = option;
+                }
+                Do::Look
+            }
+            (Step::Keys, Event::Extra(0)) => {
+                self.take_back = !self.take_back;
+                Do::Look
+            }
+            (Step::Keys, Event::Control(2)) => Do::OpenSettings,
+            (Step::Keys, Event::Button(_)) => {
+                self.step = Step::Done;
+                Do::Save
+            }
+            (Step::Done, Event::Button(1)) => Do::End(true),
+            // A FinalTools that ran before the update runs after it.
+            (Step::Keys | Step::Done, Event::Button(_) | Event::Close) => Do::End(self.told.closed),
+            _ => Do::Nothing,
+        }
+    }
+
+    fn status(&self, row: &Row, taken_back: bool) -> (Tone, String) {
+        let (tone, said) = match (row.now(), row.free) {
+            (Some(hk), false) if snip::frees(hk, self.standing) => (Tone::Bad, snip::KEY_HELD),
+            (None, _) => (Tone::Open, text::NOT_SET),
+            (_, true) => (Tone::Good, text::FREE),
+            (_, false) if taken_back => (Tone::Good, text::TAKEN_BACK),
+            _ => (Tone::Bad, text::TAKEN),
+        };
+        (tone, said.to_string())
+    }
+
+    fn scene(&self) -> Scene {
+        let mut steps = text::STEPS.map(str::to_string).to_vec();
+        if self.updating {
+            steps[1] = text::UPDATE.to_string();
+        }
+        let base = Scene { version: text::version(&self.request.version), steps, closes: self.step != Step::Installing, ..Scene::default() };
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        match &self.step {
+            Step::Welcome => {
+                let cards = PLUGINS.iter().zip(self.plugins).map(|((_, name, what), p)| Card {
+                    title: name.to_string(),
+                    text: if p.here { format!("{} · {what}", text::HERE) } else { what.to_string() },
+                    control: Control::Switch { on: p.on, can: !p.here },
+                    ..Card::default()
+                });
+                let (heading, says, go) = if self.updating { (text::UPDATING, text::UPDATING_TEXT, text::UPDATE) } else { (text::WELCOME, text::WELCOME_TEXT, text::INSTALL) };
+                Scene { heading: heading.into(), text: says.into(), cards: cards.collect(), note: text::PLUGINS_NOTE.into(), buttons: words(&[text::CANCEL, go]), ..base }
+            }
+            Step::Installing => {
+                let percent = self.told.percent.unwrap_or(0);
+                let says = match self.told.percent {
+                    None => text::PREPARING,
+                    Some(p) if p < 100 => text::COPYING,
+                    Some(_) => text::FINISHING,
+                };
+                Scene { at: 1, heading: if self.updating { text::UPDATING } else { text::INSTALLING }.into(), progress: Some((percent, says.into())), ..base }
+            }
+            Step::Failed(why) => Scene { at: 1, heading: text::FAILED.into(), text: why.clone(), buttons: words(&[text::CLOSE, text::RETRY]), ..base },
+            Step::Keys => {
+                let taking = self.take_back || self.keys.take_back;
+                // Offered while it helps, and for as long as it is on.
+                let offered = !self.keys.take_back && (self.take_back || (self.summon.now().is_some() && !self.summon.free));
+                let row = |title: &str, says: &str, row: &Row, back: bool| Card {
+                    title: title.into(),
+                    text: says.into(),
+                    options: row.names(),
+                    chosen: row.chosen,
+                    status: Some(self.status(row, back)),
+                    ..Card::default()
+                };
+                let snip = Card {
+                    title: text::SNIP.into(),
+                    text: if self.settings_failed { text::SNIP_FAILED } else { text::SNIP_TEXT }.into(),
+                    control: Control::Button(text::SNIP_OPEN.into()),
+                    status: Some(if self.standing.chosen { (Tone::Good, text::SNIP_YES.into()) } else { (Tone::Open, text::SNIP_NO.into()) }),
+                    ..Card::default()
+                };
+                let summon = Card { extra: offered.then(|| (text::TAKE_BACK.to_string(), self.take_back)), ..row(text::SUMMON, text::SUMMON_TEXT, &self.summon, taking) };
+                let cards = vec![summon, row(text::CAPTURE, text::CAPTURE_TEXT, &self.capture, false), snip];
+                Scene { at: 2, heading: text::KEYS.into(), text: text::KEYS_TEXT.into(), cards, note: text::KEYS_NOTE.into(), buttons: words(&[text::NEXT]), ..base }
+            }
+            Step::Done => {
+                let keys = self.summon.now().map(|hk| caps(&crate::hotkeys::text(hk))).unwrap_or_default();
+                let plugins = if self.wanted().is_empty() { "" } else { text::DONE_PLUGINS };
+                Scene {
+                    at: 3,
+                    heading: text::DONE.into(),
+                    text: text::DONE_TEXT.into(),
+                    keys,
+                    note: format!("{plugins}{}", text::KEYS_NOTE),
+                    buttons: words(&[text::CLOSE, text::OPEN]),
+                    ..base
+                }
+            }
+        }
+    }
+}
+
+/// Whether no program holds the combination now: it is taken for a moment and given back.
+fn is_free(hk: Hotkey) -> bool {
+    let (mut system, Some(id)) = (crate::hotkeys::System { hwnd: HWND::default() }, HotkeyId::from_message(1)) else { return true };
+    let free = system.register(id, hk).is_ok();
+    if free {
+        let _ = system.unregister(id);
+    }
+    free
+}
+
+struct Host {
+    state: RefCell<State>,
+    child: RefCell<Option<Child>>,
+    window: RefCell<Option<SetupHandle>>,
+    /// Beside this program's own copy, in Setup's temporary folder.
+    told: PathBuf,
+    log: PathBuf,
+    palette: Cell<Option<Palette>>,
+    over: Cell<bool>,
+}
+
+impl SetupHost for Host {
+    fn scene(&self) -> Scene {
+        self.state.borrow().scene()
+    }
+
+    fn event(&self, event: Event) {
+        let then = self.state.borrow_mut().event(event);
+        match then {
+            Do::Nothing => {}
+            Do::Install => self.install(),
+            Do::Look => self.look(),
+            Do::OpenSettings => {
+                let registered = self.state.borrow().standing.registered;
+                let opened = snip::open_settings(registered);
+                self.state.borrow_mut().settings_failed = !opened;
+            }
+            Do::Save => self.save(),
+            Do::End(start) => {
+                if matches!(self.state.borrow().step, Step::Keys) {
+                    self.save();
+                }
+                if start {
+                    self.start();
+                }
+                self.over.set(true);
+            }
+        }
+    }
+
+    fn logo(&self) -> Option<Picture> {
+        Picture::from_encoded(&LOGO)
+    }
+}
+
+impl Host {
+    /// Starts the installer once more, silently: the person's answers are its parameters.
+    fn install(&self) {
+        let _ = std::fs::remove_file(&self.told);
+        let mut state = self.state.borrow_mut();
+        let mut setup = Command::new(&state.request.setup);
+        setup.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOSTART=1"]);
+        setup.arg(format!("/PLUGINS={}", state.wanted().join(",")));
+        setup.arg(format!("/TOLD={}", self.told.display())).arg(format!("/LOG={}", self.log.display()));
+        if let Some(dir) = &state.request.dir {
+            setup.arg(format!("/DIR={dir}"));
+        }
+        match setup.spawn() {
+            Ok(child) => *self.child.borrow_mut() = Some(child),
+            Err(e) => state.step = Step::Failed(format!("{}{e}", text::NOT_STARTED)),
+        }
+    }
+
+    /// How far the silent installer is.
+    fn watch(&self) {
+        let ended = {
+            let mut child = self.child.borrow_mut();
+            let Some(running) = child.as_mut() else { return };
+            match running.try_wait() {
+                Ok(None) => None,
+                Ok(Some(status)) => Some(status.code()),
+                Err(_) => Some(None),
+            }
+        };
+        let mut state = self.state.borrow_mut();
+        // Read after the question, so that nothing said before the end is missed.
+        if let Ok(bytes) = std::fs::read(&self.told) {
+            let told = Told::parse(&String::from_utf8_lossy(&bytes));
+            state.told = Told { closed: told.closed || state.told.closed, ..told };
+        }
+        if let Some(code) = ended {
+            *self.child.borrow_mut() = None;
+            state.ended(code, &self.log, setup::keys);
+            drop(state);
+            self.look();
+        }
+    }
+
+    fn look(&self) {
+        let (data, last) = {
+            let state = self.state.borrow();
+            if state.step != Step::Keys {
+                return;
+            }
+            (state.request.data.clone(), state.standing)
+        };
+        let standing = snip::standing(&data, last);
+        self.state.borrow_mut().look(standing, is_free);
+    }
+
+    fn save(&self) {
+        let state = self.state.borrow();
+        // Not written, FinalTools starts with what holds already, and 快速设置 has the same things.
+        let _ = setup::save(&state.request.data, &state.choices());
+    }
+
+    fn start(&self) {
+        let state = self.state.borrow();
+        let app = state.told.app.as_ref().unwrap_or(&state.request.app);
+        if !state.request.test {
+            // Its own folder, not Setup's temporary one, which goes.
+            let _ = Command::new(app.join("finaltools.exe")).current_dir(app).spawn();
+        }
+    }
+
+    /// The person's theme and accent on the system's colours, as FinalTools' own windows have them.
+    fn colours(&self, cx: &mut ft_ui::gpui::App) {
+        let prefs = match setup::group(&self.state.borrow().request.data, Group::Preferences) {
+            Value::Preferences(p) => p,
+            _ => Prefs::default(),
+        };
+        let palette = crate::theme::current(prefs.theme, prefs.accent, crate::theme::system());
+        if self.palette.replace(Some(palette)) != Some(palette) {
+            ft_ui::theme::set(cx, palette);
+            self.frame();
+        }
+    }
+
+    fn hide(&self) {
+        if let Some(window) = &*self.window.borrow() {
+            // SAFETY: this process's own window, on its thread.
+            let _ = unsafe { ShowWindow(HWND(window.hwnd() as *mut _), SW_HIDE) };
+        }
+    }
+
+    /// What the system draws of the window: round corners, and the frame's shade.
+    fn frame(&self) {
+        let window = self.window.borrow();
+        let (Some(window), Some(palette)) = (window.as_ref(), self.palette.get()) else { return };
+        let (round, dark) = (DWMWCP_ROUND, i32::from(palette.look == Look::Shaded(Shade::Dark)));
+        // SAFETY: documented attributes of this process's own window, from local values of their size.
+        let rounded = unsafe {
+            let hwnd = HWND(window.hwnd() as *mut _);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, std::ptr::from_ref(&dark).cast(), 4);
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&round).cast(), 4)
+        };
+        window.set_rounded(rounded.is_ok());
+    }
+}
+
+/// Shows the window in the middle of its screen at its own size: shown as GPUI made it, it would come up at the size
+/// the system picks. On a screen too small for it, it is as large as fits and its cards scroll.
+fn place(hwnd: HWND) {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: queries into a local of the size given, and placing this process's own window, on its thread.
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mut info);
+        let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let (left, top, right, bottom) = (info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom);
+        let fit = |want: f32, room: i32| ((want * scale).round() as i32).min(room.max(1));
+        let (w, h) = (fit(ui::SIZE.0, right - left), fit(ui::SIZE.1, bottom - top));
+        let _ = SetWindowPos(hwnd, None, left + (right - left - w) / 2, top + (bottom - top - h) / 2, w, h, SWP_NOZORDER | SWP_SHOWWINDOW);
+    }
+}
+
+/// Shows the installer's window until the person is done with it. Returns the process exit code.
+pub fn setup_ui(request: &Path) -> i32 {
+    let Some(parsed) = std::fs::read(request).ok().and_then(|b| Request::parse(&String::from_utf8_lossy(&b))) else { return BAD_REQUEST };
+    // SAFETY: set once, before any window exists.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let _apartment = super::Apartment::enter();
+    let host = Rc::new(Host {
+        state: RefCell::new(State::new(parsed)),
+        child: RefCell::default(),
+        window: RefCell::default(),
+        told: request.with_file_name("told.txt"),
+        log: std::env::temp_dir().join("FinalTools-Setup.log"),
+        palette: Cell::default(),
+        over: Cell::default(),
+    });
+    let shown = Rc::new(Cell::new(false));
+    let (for_run, for_shown) = (host.clone(), shown.clone());
+    let ran = ft_ui::run(move |cx| {
+        for_run.colours(cx);
+        let made = for_run.clone();
+        ui::open(cx, for_run.clone(), text::TITLE, move |opened| match opened {
+            Ok(window) => {
+                let hwnd = HWND(window.hwnd() as *mut _);
+                *made.window.borrow_mut() = Some(window);
+                made.frame();
+                for_shown.set(true);
+                place(hwnd);
+                let preparing = made.state.borrow().request.preparing;
+                // SAFETY: this process's own window, on its thread; the other is asked for without waiting for its
+                // process, and a handle that is no window is refused.
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                    if let Some(other) = preparing {
+                        let _ = ShowWindowAsync(HWND(other as *mut _), SW_HIDE);
+                    }
+                }
+            }
+            // SAFETY: ends this thread's message loop.
+            Err(_) => unsafe { PostQuitMessage(0) },
+        });
+        cx.spawn(async move |cx| {
+            let mut tick = 0u32;
+            loop {
+                tick = tick.wrapping_add(1);
+                cx.background_executor().timer(TICK).await;
+                if for_run.over.get() {
+                    // Asked for until the message loop ends: a quit message can be lost in GPUI, which takes messages
+                    // off the queue itself while it is behind with its tasks (seen in 2 of 36 runs, 2026-12-23).
+                    for_run.hide();
+                    cx.update(|cx| cx.quit());
+                    continue;
+                }
+                for_run.watch();
+                if tick.is_multiple_of(LOOK_TICKS) {
+                    for_run.look();
+                    cx.update(|cx| for_run.colours(cx));
+                }
+                if let Some(window) = &*for_run.window.borrow() {
+                    window.refresh();
+                }
+            }
+        })
+        .detach();
+    });
+    if ran && shown.get() { 0 } else { NO_WINDOW }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOG: &str = r"C:\t\setup.log";
+
+    fn state(asked: bool) -> State {
+        let nowhere = std::env::temp_dir().join("ft-setup-ui-nowhere");
+        State::new(Request { setup: r"C:\t\setup.exe".into(), data: nowhere.join("data"), app: nowhere.join("app"), version: "1.2.3".into(), asked, ..Request::default() })
+    }
+
+    fn installed(mut s: State) -> State {
+        assert_eq!(s.event(Event::Button(1)), Do::Install);
+        s.told.app = Some(r"C:\t\app".into());
+        let keys = Keys { summon: Some(SUMMONS[0]), capture: Some(combination(true, false, false, b'1' as u16)), capture_default: Some(combination(false, true, true, b'S' as u16)), take_back: false };
+        s.ended(Some(0), Path::new(LOG), |_| keys);
+        assert_eq!(s.step, Step::Keys);
+        s
+    }
+
+    #[test]
+    fn setups_facts_are_read_and_an_incomplete_request_is_refused() {
+        let text = "\u{feff}setup\tC:\\a b\\安装.exe\r\ndata\tC:\\d\r\napp\tC:\\p\r\ndir\t\r\nversion\t1.2.3\r\nasked\r\npreparing\t4242\r\nwhat\t1\r\n";
+        let r = Request::parse(text).unwrap();
+        assert_eq!(r, Request { setup: r"C:\a b\安装.exe".into(), data: r"C:\d".into(), app: r"C:\p".into(), dir: None, version: "1.2.3".into(), asked: true, test: false, preparing: Some(4242) });
+        assert_eq!(Request::parse("setup\tC:\\s.exe\n"), None);
+    }
+
+    #[test]
+    fn what_the_silent_installer_says_is_read_line_by_line() {
+        let told = Told::parse("closed\r\npercent\t4\r\npercent\t57\r\npercent\t9");
+        assert_eq!(told, Told { percent: Some(57), closed: true, ..Told::default() });
+        assert_eq!(Told::parse("percent\t100\napp\tC:\\程序\n").app, Some(r"C:\程序".into()));
+    }
+
+    #[test]
+    fn the_first_install_offers_tinyimg_and_a_later_one_what_is_missing_unchecked() {
+        assert_eq!(state(false).wanted(), ["tinyimg"]);
+        let mut s = state(true);
+        assert!(s.wanted().is_empty());
+        s.event(Event::Control(1));
+        assert_eq!(s.wanted(), ["imagegen"]);
+        s.event(Event::Control(1));
+        assert!(s.wanted().is_empty());
+    }
+
+    #[test]
+    fn a_taken_hotkey_is_said_and_what_was_changed_is_written() {
+        let mut s = installed(state(false));
+        s.look(Standing::default(), |hk| hk != SUMMONS[0]);
+        let card = |s: &State, i: usize| s.scene().cards[i].clone();
+        assert_eq!(card(&s, 0).status, Some((Tone::Bad, text::TAKEN.into())));
+        assert_eq!(card(&s, 0).extra, Some((text::TAKE_BACK.into(), false)));
+        assert_eq!(s.choices(), Choices { plugins: vec!["tinyimg".into()], ..Choices::default() }, "what holds already is not written");
+
+        assert_eq!(s.event(Event::Extra(0)), Do::Look);
+        assert_eq!(card(&s, 0).status, Some((Tone::Good, text::TAKEN_BACK.into())));
+        assert!(s.choices().take_back);
+        s.event(Event::Extra(0));
+
+        assert_eq!(s.event(Event::Choose(0, 1)), Do::Look);
+        assert_eq!(s.event(Event::Choose(1, 2)), Do::Look);
+        s.look(Standing::default(), |hk| hk != SUMMONS[0]);
+        assert_eq!((card(&s, 0).status, card(&s, 0).extra), (Some((Tone::Good, text::FREE.into())), None));
+        assert_eq!((s.choices().summon, s.choices().capture), (Some(SUMMONS[1]), Some(CAPTURES[1])));
+
+        assert_eq!(s.event(Event::Button(0)), Do::Save);
+        assert_eq!(s.scene().keys, ["Ctrl", "Alt", "Space"]);
+        assert_eq!(s.event(Event::Button(1)), Do::End(true));
+    }
+
+    #[test]
+    fn the_captures_own_key_follows_windows_choice() {
+        let mut s = installed(state(false));
+        s.look(Standing { registered: true, chosen: false }, |_| true);
+        assert_eq!(s.scene().cards[1].options[0], "Ctrl+1");
+        s.look(Standing { registered: true, chosen: true }, |_| true);
+        assert_eq!(s.scene().cards[1].options[0], "Alt+Shift+S");
+        assert_eq!(s.scene().cards[2].status, Some((Tone::Good, text::SNIP_YES.into())));
+        assert_eq!(s.choices().capture, None);
+    }
+
+    /// Windows' own combination is offered while the system holds it, with what frees it; freed that way it is the one
+    /// in force, so nothing is written for it.
+    #[test]
+    fn the_systems_combination_says_that_the_default_frees_it() {
+        let mut s = installed(state(false));
+        let system = |hk| hk != snip::KEY;
+        s.look(Standing { registered: true, chosen: false }, system);
+        assert_eq!(s.scene().cards[1].options[..2], ["Ctrl+1", "Alt+Shift+S"]);
+        s.event(Event::Choose(1, 1));
+        s.look(Standing { registered: true, chosen: false }, system);
+        assert_eq!(s.scene().cards[1].status, Some((Tone::Bad, snip::KEY_HELD.into())));
+        assert_eq!(s.choices().capture, Some(snip::KEY));
+        s.look(Standing { registered: true, chosen: true }, |_| true);
+        assert_eq!((s.scene().cards[1].chosen, s.scene().cards[1].status.clone()), (0, Some((Tone::Good, text::FREE.into()))));
+        assert_eq!(s.choices().capture, None);
+    }
+
+    /// Nothing ends the window while files are written; a failure says why, and FinalTools runs again if it ran.
+    #[test]
+    fn a_failed_install_says_why_and_can_be_tried_again() {
+        let mut s = state(false);
+        assert_eq!(s.event(Event::Close), Do::End(false));
+        s.event(Event::Button(1));
+        assert_eq!(s.event(Event::Close), Do::Nothing);
+        assert!(!s.scene().closes);
+        s.told = Told { closed: true, failed: Some("仍在运行".into()), ..Told::default() };
+        s.ended(Some(1), Path::new(LOG), |_| unreachable!());
+        assert_eq!((s.scene().heading.as_str(), s.scene().text.as_str()), (text::FAILED, "仍在运行"));
+        assert_eq!(s.event(Event::Button(1)), Do::Install);
+        s.ended(Some(2), Path::new(LOG), |_| unreachable!());
+        assert!(s.scene().text.contains("（代码 2）") && s.scene().text.contains(LOG));
+        assert_eq!(s.event(Event::Close), Do::End(true));
+    }
+
+    #[test]
+    fn a_combination_is_shown_key_by_key() {
+        assert_eq!(caps("Alt+Space"), ["Alt", "Space"]);
+        assert_eq!(caps("Ctrl++"), ["Ctrl", "+"]);
+        assert!(Picture::from_encoded(&LOGO).is_some());
+    }
+
+    /// Setup writes the request and the progress with the names read here.
+    #[test]
+    fn the_installer_says_what_is_read_here() {
+        let iss = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../installer/FinalTools.iss")).expect("the installer script");
+        for word in ["setup", "data", "app", "dir", "version", "asked", "test", "preparing", "percent", "closed", "failed"] {
+            assert!(iss.contains(&format!("'{word}'")), "{word}");
+        }
+        assert!(iss.contains("--setup-ui") && iss.contains("{param:TOLD|}"));
+    }
+}

@@ -81,8 +81,7 @@ fn default_capture(chosen: bool) -> Option<Hotkey> {
     if cfg!(feature = "desktop-tests") {
         return None;
     }
-    let hk = |ctrl, alt, shift, key: u8| Hotkey { ctrl, alt, shift, win: false, virtual_key: u16::from(key) };
-    Some(if chosen { hk(false, true, true, b'S') } else { hk(true, false, false, b'1') })
+    Some(if chosen { snip::KEY } else { Hotkey { ctrl: true, alt: false, shift: false, win: false, virtual_key: u16::from(b'1') } })
 }
 
 /// What the file holds for a capture key the person cleared: null and no field both stand for the default.
@@ -467,6 +466,23 @@ fn apply(edit: Edit) -> Result<(), String> {
     }
     crate::guard::request();
     result
+}
+
+/// The capture's combination as the settings in `dir` have it, by whether FinalTools is the system's screenshot program.
+pub(super) fn capture_of(dir: &Path, chosen: bool) -> Option<Hotkey> {
+    let file = FileSettings::from_file(read(dir), String::new());
+    Keys::of(&file.values, chosen).hotkeys[0]
+}
+
+/// The capture's combination as chosen in the installer, written before [`FileSettings::load`].
+pub(super) fn choose_capture(store: &crate::storage::Store, hk: Hotkey) {
+    let ctx = context("");
+    let mut next = Settings::defaults(&ctx);
+    set_key(&mut next, 0, Some(hk));
+    let saved = read(store.dir()).ok().and_then(|source| Document::read(source.as_deref()).ok()?.set(ACTIONS[0].0, &next, &ctx).ok());
+    if !saved.is_some_and(|text| store.save_shot(&text).is_ok()) {
+        log("screenshot: the hotkey chosen in the installer could not be saved");
+    }
 }
 
 /// What a result window changed. The helper hears what is stored then, which is something else if it could not be.

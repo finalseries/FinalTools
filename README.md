@@ -55,7 +55,8 @@ The windows follow the system's light, dark and high-contrast themes.
 Requires Windows 10 or 11, 64-bit (x64). No administrator rights are needed.
 
 1. Download `FinalTools-<version>-Setup.exe` from the [latest release][latest] and run it.
-2. FinalTools starts when the installer ends. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and type the name of an app.
+2. Choose the plug-ins to install with it, and check the hotkeys and the Windows screenshot app; you can skip all of it.
+3. Choose **打开 FinalTools**. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and type the name of an app.
 
 > [!WARNING]
 > The installer is not code-signed, so SmartScreen warns about it. Compare its SHA-256 with `SHA256SUMS.txt` from the same release, then choose **More info** → **Run anyway**.
@@ -77,7 +78,7 @@ There is no account. FinalTools itself goes online in two places, and each has a
 | Connection | When | Switch (on by default) |
 | --- | --- | --- |
 | Updates, from this repository's releases | At start and every six hours | Check for updates automatically |
-| Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in | Allow connecting to the plug-in store |
+| Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in; and at a start, for plug-ins you chose in the installer | Allow connecting to the plug-in store |
 
 A plug-in you install can also connect, but only to the hosts it declares; the store shows them before you install.
 

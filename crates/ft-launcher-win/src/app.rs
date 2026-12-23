@@ -83,6 +83,10 @@ mod gui;
 mod hgui;
 mod plugins;
 mod pr9;
+mod setup;
+pub use setup::setup_keys;
+mod setup_ui;
+pub use setup_ui::setup_ui;
 mod shot;
 mod shot_settings;
 pub(crate) use shot::is_shot_process;
@@ -626,7 +630,8 @@ pub fn run(opts: Options) -> i32 {
         }
         watch
     });
-    let Start { settings, clip: clip_settings, actions: action_settings, prefs, report } = store.cutoff();
+    let Start { mut settings, clip: clip_settings, actions: action_settings, mut prefs, report } = store.cutoff();
+    setup::take_hotkeys(&store, clip_settings.hotkey, &mut settings, &mut prefs);
     pr9::start_log(&opts.data_dir, prefs.verbose_log);
     // 04's PR 9: a reset clipboard group removes nothing already recorded until the person confirms it.
     pr9::hold_from(&opts.data_dir, &report);
@@ -793,8 +798,10 @@ pub fn run(opts: Options) -> i32 {
     update::start(opts.update.clone(), &opts.data_dir, opts.data_dir_given, h.hwnd);
     // Plug-ins PR 3: the store's switch on 常规, its two pages under 插件, and its state (nothing is fetched here).
     settings::general::install_store(settings::general::StoreHooks { current: plugins::store_switch_current, apply: plugins::store_switch_apply });
+    settings::install_guide(guide_watch);
     settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act, leave: plugins::leave });
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
+    plugins::take_setup(&opts.data_dir);
     shot::start(h.hwnd);
     shot_settings::install();
     // The input window's plug-ins were read before the store's start put back or cleared what an unfinished step left:
@@ -4415,21 +4422,36 @@ impl QuietSide for AppQuiet {
 /// Each row the system refused, tried again outside the page (Q3 a): each opening of the settings window and a second
 /// start. `why` goes in the log line. Changes nothing about the summon itself (SAFE-401).
 fn retry_unavailable(why: &str) {
-    let h = handles();
-    let mut changed = false;
-    for slot in with(|a| a.table.slots()).unwrap_or_default() {
-        let Some((tried, stored)) = with(|a| (a.table.retry(slot, &mut crate::hotkeys::System { hwnd: h.hwnd }), a.table.row(slot).stored)) else { break };
-        let Some(status) = tried else { continue };
+    retry_each(|slot, stored, status| {
         let result = match status {
-            RowStatus::Registered(id) => {
-                changed = true;
-                format!("registered {}", id.get())
-            }
+            RowStatus::Registered(id) => format!("registered {}", id.get()),
             RowStatus::Unavailable(_) => "taken".to_string(),
             // PR 6: a retry never runs on a yielded row (retry tries Taken and Lost only).
             RowStatus::Yielded => "yielded".to_string(),
         };
         log(&format!("hotkeys: retry {} {} ({why}): {result}", slot_name(slot), hotkey_text(stored)));
+    });
+}
+
+/// The 快速设置 page looks again, every few seconds while it shows: the hotkeys other programs hold, and the system's
+/// screenshot program. Only a change is logged.
+fn guide_watch() {
+    retry_each(|slot, stored, status| {
+        if matches!(status, RowStatus::Registered(_)) {
+            log(&format!("hotkeys: {} {} is free again and registered", slot_name(slot), hotkey_text(stored)));
+        }
+    });
+    shot_settings::follow_system();
+}
+
+fn retry_each(mut tell: impl FnMut(HotkeySlot, Hotkey, RowStatus)) {
+    let h = handles();
+    let mut changed = false;
+    for slot in with(|a| a.table.slots()).unwrap_or_default() {
+        let Some((tried, stored)) = with(|a| (a.table.retry(slot, &mut crate::hotkeys::System { hwnd: h.hwnd }), a.table.row(slot).stored)) else { break };
+        let Some(status) = tried else { continue };
+        changed |= matches!(status, RowStatus::Registered(_));
+        tell(slot, stored, status);
     }
     // PR 6: a row registered by the retry is judged against the foreground before the page reads it (A1).
     guard_evaluate("retry");

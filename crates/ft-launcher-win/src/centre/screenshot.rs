@@ -4,7 +4,7 @@ use super::{
     kit::{self, Event, FieldText, Id, Item},
 };
 use ft_common::summon::Hotkey;
-use ft_prefs_core::table::{Row, Slot, Status};
+use ft_prefs_core::table::{Row, Slot, Status, Why};
 use ft_shot_core::{
     ocr::{Languages as Installed, Layout, TextSize},
     settings::{ColorFormat, Format, Key, SaveMode, Selection, Settings},
@@ -81,7 +81,7 @@ const PICK: Id = 8300;
 const DEFAULT: Id = 8400;
 
 /// The block at the top of the page: which program Windows takes screenshots with.
-mod default_text {
+pub(super) mod default_text {
     pub const YES: &str = "Windows 的默认截图程序：FinalTools";
     pub const NO: &str = "Windows 的默认截图程序：不是 FinalTools";
     pub const CHOOSE: &str = "在 Windows 设置中选择…";
@@ -89,6 +89,11 @@ mod default_text {
     pub const NOT_LISTED: &str = "这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。请先用安装程序安装。";
     pub const FAILED: &str = "无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。";
     pub const KEY: &str = "未自行设置截图快捷键时：FinalTools 是默认截图程序则用 Alt+Shift+S，否则用 Ctrl+1。";
+}
+
+/// The capture's combination is the system's own, and another program takes Windows' screenshots.
+pub(super) fn held_by_system(hotkey: &str) -> String {
+    format!("{hotkey} {}。", crate::snip::KEY_HELD)
 }
 
 /// The capture's own combination is one the person gave to action `i`.
@@ -184,7 +189,7 @@ pub fn installed() -> bool {
     HOOKS.with(Cell::get).is_some()
 }
 
-fn current() -> Option<View> {
+pub(super) fn current() -> Option<View> {
     SHOWN.with(|v| v.borrow().clone())
 }
 
@@ -220,7 +225,7 @@ pub fn enter() {
 /// Which program the system uses is another: what is being recorded or typed stays.
 pub fn standing_changed() {
     pull();
-    if super::shows(super::PageId::Screenshot) {
+    if super::shows(super::PageId::Screenshot) || super::shows(super::PageId::Guide) {
         super::dirty();
     }
 }
@@ -231,6 +236,8 @@ pub fn refresh() {
         super::cancel_recording("screenshot settings changed");
         WARNING.with(|w| w.take());
         QUALITY.with(|q| q.replace(FieldText::new()));
+        super::dirty();
+    } else if super::shows(super::PageId::Guide) {
         super::dirty();
     }
 }
@@ -276,12 +283,21 @@ fn key(id: Id, base: Id) -> Option<Key> {
     Key::ALL.get(id.checked_sub(base)? as usize).copied()
 }
 
+/// Opens the page of Windows' settings where the default is chosen.
+pub(super) fn choose_default() {
+    if let Some((_, choose)) = DEFAULT_HOOKS.with(Cell::get) {
+        DEFAULT_FAILED.with(|f| f.set(!choose()));
+        super::dirty();
+    }
+}
+
+pub(super) fn default_failed() -> bool {
+    DEFAULT_FAILED.with(Cell::get)
+}
+
 pub fn event(event: &Event) {
     if *event == Event::Click(DEFAULT) {
-        if let Some((_, choose)) = DEFAULT_HOOKS.with(Cell::get) {
-            DEFAULT_FAILED.with(|f| f.set(!choose()));
-            super::dirty();
-        }
+        choose_default();
         return;
     }
     let Some(view) = current().filter(|v| v.enabled) else { return };
@@ -454,6 +470,7 @@ pub fn items(out: &mut Vec<Item>) {
                 } else if let Some(row) = view.rows[i] {
                     line = match row.status {
                         Status::Registered(_) | Status::Yielded => "已注册".into(),
+                        Status::Unavailable(Why::Taken) if i == 0 && crate::snip::frees(row.stored, view.standing) => held_by_system(&text),
                         Status::Unavailable(why) => hotkeys::text::unavailable(&text, why),
                     };
                 } else if let Some(why) = view.suspended.as_ref().filter(|_| i == 0 && enabled) {

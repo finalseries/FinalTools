@@ -3955,6 +3955,7 @@ mod panel_tests {
             worker: None,
             job_stop: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
+            wanted: Wanted::default(),
         };
         LIVE.with(|l| *l.borrow_mut() = Some(live));
         rescan();
@@ -5645,6 +5646,39 @@ struct Live {
     job_stop: Arc<AtomicBool>,
     /// Set at exit: a thread's result is dropped.
     cancel: Arc<AtomicBool>,
+    wanted: Wanted,
+}
+
+/// Plug-ins installed one after another without a page for each: those chosen in the installer ([`super::setup`]) and
+/// on 快速设置. Everything goes through the steps of the store page, with its checks.
+#[derive(Default)]
+struct Wanted {
+    /// Still to be fetched.
+    ids: Vec<String>,
+    now: Option<String>,
+    /// The index was asked for since the first of them.
+    asked: bool,
+    done: Vec<String>,
+    failed: Vec<String>,
+    /// The installer's own, whose outcome is said in a notice and kept in its file.
+    setup: Vec<String>,
+}
+
+impl Wanted {
+    fn busy(&self) -> bool {
+        !self.ids.is_empty() || self.now.is_some() || !self.done.is_empty() || !self.failed.is_empty()
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.now.as_deref() == Some(id) || self.ids.iter().any(|w| w == id)
+    }
+
+    fn add(&mut self, id: &str) {
+        if !self.has(id) {
+            self.failed.retain(|f| f != id);
+            self.ids.push(id.to_string());
+        }
+    }
 }
 
 thread_local! {
@@ -5793,6 +5827,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         worker: None,
         job_stop: Arc::new(AtomicBool::new(false)),
         cancel: Arc::new(AtomicBool::new(false)),
+        wanted: Wanted::default(),
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
     if !forgotten.is_empty() || !recorded.is_empty() {
@@ -5900,8 +5935,125 @@ pub(super) fn drain() {
                 with_live(|l| l.job = None);
             }
         }
+        go_on();
         changed();
     }
+}
+
+/// The plug-ins chosen in the installer that are not here yet. A development build reaches no store and leaves them.
+pub(super) fn take_setup(data_dir: &Path) {
+    if with_live(|l| l.releases.is_none()).unwrap_or(true) {
+        return;
+    }
+    let ids = super::setup::plugins(data_dir);
+    if ids.is_empty() {
+        return;
+    }
+    log(&format!("plugins: chosen in the installer: {}", ids.join(", ")));
+    with_live(|l| {
+        ids.iter().for_each(|id| l.wanted.add(id));
+        l.wanted.setup = ids;
+    });
+    go_on();
+}
+
+/// The next step of the wanted plug-ins, while no step is under way.
+fn go_on() {
+    enum Next {
+        Again,
+        Index,
+        Install(String, Version),
+        Done(Wanted, String),
+    }
+    loop {
+        let next = with_live(|l| {
+            if l.job.is_some() || !l.wanted.busy() {
+                return None;
+            }
+            let here = |id: &str| l.found.iter().any(|f| f.id == id && f.plugin.is_ok());
+            if let Some(id) = l.wanted.now.take() {
+                let ok = here(&id);
+                if ok { &mut l.wanted.done } else { &mut l.wanted.failed }.push(id);
+                return Some(Next::Again);
+            }
+            let Some(id) = l.wanted.ids.first().cloned() else {
+                let why = match (&l.index, &l.index_failed) {
+                    (None, Some(failed)) if l.line.is_empty() => failed.line(),
+                    _ => l.line.clone(),
+                };
+                return Some(Next::Done(std::mem::take(&mut l.wanted), why));
+            };
+            let listed = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).map(|e| e.version);
+            if !here(&id) && listed.is_none() && !l.wanted.asked {
+                l.wanted.asked = true;
+                return Some(Next::Index);
+            }
+            l.wanted.ids.remove(0);
+            Some(match listed {
+                _ if here(&id) => {
+                    l.wanted.done.push(id);
+                    Next::Again
+                }
+                Some(version) => {
+                    l.wanted.now = Some(id.clone());
+                    Next::Install(id, version)
+                }
+                None => {
+                    if l.index.is_some() {
+                        l.line = text::NOT_LISTED.to_string();
+                    }
+                    l.wanted.failed.push(id);
+                    Next::Again
+                }
+            })
+        })
+        .flatten();
+        match next {
+            None => return,
+            Some(Next::Again) => {}
+            Some(Next::Index) => start_index(),
+            Some(Next::Install(id, version)) => start_install(&id, version),
+            Some(Next::Done(wanted, why)) => {
+                wanted_done(&wanted, &why);
+                return;
+            }
+        }
+    }
+}
+
+/// What came of the installer's plug-ins is said once, since no page shows it; 快速设置 shows its own.
+fn wanted_done(wanted: &Wanted, why: &str) {
+    let of_setup = |ids: &[String]| ids.iter().filter(|id| wanted.setup.contains(id)).cloned().collect::<Vec<_>>();
+    let (done, failed) = (of_setup(&wanted.done), of_setup(&wanted.failed));
+    if done.is_empty() && failed.is_empty() {
+        return;
+    }
+    let Some(dir) = with_live(|l| l.record_file.parent().map(Path::to_path_buf)).flatten() else { return };
+    let left = super::setup::settled(&dir, &failed);
+    let names = |ids: &[String]| ids.iter().map(|id| format!("「{}」", settings::guide::plugin_name(id))).collect::<Vec<_>>().join("");
+    let mut said = Vec::new();
+    if !done.is_empty() {
+        said.push(format!("已装好你选择的插件{}。", names(&done)));
+    }
+    if !failed.is_empty() {
+        use super::setup::Left;
+        log(&format!("plugins: of the installer's, not installed: {} ({why}) {left:?}", failed.join(", ")));
+        match left {
+            Left::Waits { told: true } => {}
+            Left::Waits { told: false } => said.push(format!("插件{}还没有装上：{why}下次启动时会再试，也可以到「设置 › 快速设置」安装。", names(&failed))),
+            Left::GivenUp => said.push(format!("插件{}没有装上：{why}需要时可以到「设置 › 快速设置」安装。", names(&failed))),
+        }
+    }
+    if !said.is_empty() {
+        say(&said.join(""));
+    }
+}
+
+fn say(text: &str) {
+    #[cfg(not(test))]
+    super::hold_or_show(text);
+    #[cfg(test)]
+    SAID.with(|s| s.borrow_mut().push(text.to_string()));
 }
 
 /// A fetch's result into the state: a verified index replaces the one in hand and clears the failure; a failure is
@@ -5962,6 +6114,7 @@ fn installed_changed() {
 
 #[cfg(test)]
 thread_local! {
+    static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The unit tests' count of [`installed_changed`] on this thread.
     static INSTALLED_CHANGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The unit tests' stand-in for the input window in [`withdraw`].
@@ -6166,7 +6319,8 @@ fn remove(id: &str) {
 /// 允许连接插件商店 off stops it: [`store_switch_apply`]).
 pub(super) fn leave() {
     with_live(|l| {
-        if l.job == Some(Job::Index) {
+        // One that goes on to an install the person asked for is no page's.
+        if l.job == Some(Job::Index) && !l.wanted.busy() {
             l.job_stop.store(true, Ordering::SeqCst);
             log("plugins: the pages were left; the index fetch stops");
         }
@@ -6252,7 +6406,7 @@ fn now_of(l: &Live) -> PluginsNow {
     }
     let line = notes.join(" ");
     let (installed, broken) = installed_now(l);
-    PluginsNow { shot: super::shot::launcher::status(), store_allowed: l.record.store_allowed, offline, index, installed, broken, busy, line }
+    PluginsNow { shot: super::shot::launcher::status(), store_allowed: l.record.store_allowed, offline, index, installed, broken, wanted: l.wanted.now.iter().chain(&l.wanted.ids).cloned().collect(), busy, line }
 }
 
 /// The pages: the values as they stand; `None` before [`start`].
@@ -6266,6 +6420,16 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::Shot(on) => super::shot::launcher::switch(on),
         PluginsAct::Refresh => start_index(),
         PluginsAct::Install { id, version } => start_install(&id, version),
+        PluginsAct::Want(id) => {
+            with_live(|l| {
+                if !l.wanted.busy() {
+                    l.line.clear();
+                    l.wanted.asked = false;
+                }
+                l.wanted.add(&id);
+            });
+            go_on();
+        }
         PluginsAct::Remove(id) => remove(&id),
         PluginsAct::Enable(id, on) => set_enabled(&StdFs, &id, on),
         PluginsAct::Keywords(id, keywords) => {
@@ -6303,7 +6467,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), busy: None, line: String::new() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), wanted: Vec::new(), busy: None, line: String::new() })
 }
 
 /// The 常规 page: the switch as stored; `None` before [`start`].
@@ -6565,6 +6729,7 @@ mod tests {
             worker: None,
             job_stop: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
+            wanted: Wanted::default(),
         }
     }
 
@@ -6661,6 +6826,75 @@ mod tests {
 
         LIVE.with(|l| *l.borrow_mut() = None);
         drop(go_tx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The installer's plug-ins: the index is fetched and the one it lists installed, with no page open and none able to
+    /// stop it; the one it does not list is said and kept for the next start. One wanted from 快速设置 says nothing.
+    #[test]
+    fn plugins_chosen_in_the_installer_are_fetched_at_the_start() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let releases = format!("http://127.0.0.1:{}/r", listener.local_addr().unwrap().port());
+        let bytes = package(&manifest());
+        let mut e = entry_of(&manifest(), &bytes);
+        e.package.url = e.package.url.replace(R, &releases);
+        let zip = e.package.url.clone();
+        let pair = KeyPair::generate().unwrap();
+        let mut files: HashMap<String, (u32, Vec<u8>)> =
+            signed(&pair, &index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] })).into_iter().map(|(url, answer)| (url.replace(R, &releases), answer)).collect();
+        files.insert(zip, (200, bytes));
+        let origin = releases.strip_suffix("/r").unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, body) = files.get(&format!("{origin}{path}")).cloned().unwrap_or((404, Vec::new()));
+                let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("ft-plugins-setup-{}", std::process::id()));
+        let none = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), &releases).unwrap();
+        let begin = |choices: &str| {
+            let mut live = live_at(&dir, &releases, none.clone());
+            (live.index, live.key) = (None, pair.public());
+            LIVE.with(|l| *l.borrow_mut() = Some(live));
+            SAID.with(|s| s.borrow_mut().clear());
+            std::fs::write(dir.join(super::super::setup::FILE), choices).unwrap();
+        };
+        let has = || install::plugin_dir(&install::folder(&dir), "echo").join("plugin.json").exists();
+
+        begin("plugin\techo\nplugin\tghost\n");
+        take_setup(&dir);
+        assert_eq!(current().unwrap().wanted, ["echo", "ghost"]);
+        leave();
+        wait_and_drain();
+        assert_eq!(with_live(|l| l.wanted.now.clone()).unwrap().as_deref(), Some("echo"));
+        wait_and_drain();
+        assert!(has() && current().unwrap().wanted.is_empty());
+        let said = SAID.with(|s| s.borrow().clone());
+        assert!(said.len() == 1 && said[0].contains("「echo」") && said[0].contains("「ghost」") && said[0].contains(text::NOT_LISTED), "{said:?}");
+        assert_eq!(super::super::setup::plugins(&dir), ["ghost"]);
+
+        // The store switched off: nothing is asked, and the choice waits.
+        begin("plugin\techo\n");
+        with_live(|l| l.record.store_allowed = false);
+        take_setup(&dir);
+        assert!(!has() && with_live(|l| l.job.is_none()).unwrap());
+        assert_eq!(super::super::setup::plugins(&dir), ["echo"]);
+
+        // From the page.
+        begin("");
+        act(PluginsAct::Want("echo".into()));
+        act(PluginsAct::Want("echo".into()));
+        wait_and_drain();
+        wait_and_drain();
+        assert!(has() && with_live(|l| !l.wanted.busy() && l.job.is_none()).unwrap());
+        assert!(SAID.with(|s| s.borrow().is_empty()));
+        LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

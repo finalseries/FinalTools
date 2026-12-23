@@ -16,6 +16,8 @@
 //!   (https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotifyregister). No page
 //!   says that Settings sends it for every choice, so the standing is read at the page and at a capture as well.
 
+use ft_common::summon::Hotkey;
+
 /// The address the system starts the program with.
 pub const SCHEME: &str = "ms-screenclip";
 /// The name under `RegisteredApplications` and the class the scheme is registered to, as the installer writes them.
@@ -31,6 +33,18 @@ pub const WM_ASSOCIATIONS_READ: u32 = windows::Win32::UI::WindowsAndMessaging::W
 /// Whether an argument of the command line asks for a capture.
 pub fn asks(arg: &str) -> bool {
     arg.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(SCHEME))
+}
+
+/// The combination of Windows' own screenshots (the owner's rule, 2026-12-23): the system holds it while another
+/// program is its screenshot program, and it is the capture's once FinalTools is.
+pub const KEY: Hotkey = Hotkey { ctrl: false, alt: true, shift: true, win: false, virtual_key: b'S' as u16 };
+
+/// What to say of [`KEY`] while it cannot be had for that reason: another combination is not the only way out.
+pub const KEY_HELD: &str = "现在由系统截图占用，把 Windows 默认截图程序改为 FinalTools 就能用";
+
+/// Whether `hk`, which another program holds, comes free by making FinalTools the system's screenshot program.
+pub fn frees(hk: Hotkey, standing: Standing) -> bool {
+    hk == KEY && !standing.chosen
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,6 +207,13 @@ mod tests {
         for arg in ["", "ms-screenclip", "--autostart", "ms-screenclip2:x", "http://ms-screenclip:1/", r"C:\ms-screenclip"] {
             assert!(!asks(arg), "{arg}");
         }
+    }
+
+    #[test]
+    fn only_the_systems_own_combination_comes_free_with_its_default() {
+        let chosen = |chosen| Standing { registered: true, chosen };
+        assert!(frees(KEY, chosen(false)) && !frees(KEY, chosen(true)));
+        assert!(!frees(Hotkey { shift: false, ..KEY }, chosen(false)));
     }
 
     #[test]
