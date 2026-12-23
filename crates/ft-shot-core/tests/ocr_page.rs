@@ -203,6 +203,10 @@ fn chinese_marks_leave_numbers_and_addresses_alone() {
         "http://127.0.0.1:80/甲?乙=1",
         "http://localhost:8080/甲?乙=1",
         "http://名:12@例子.中国/甲?乙=1",
+        "http://a.b:12.3@example.com/甲?乙=1",
+        "http://a.bc:12@例子.中国?甲=乙!丙",
+        "http://a:b@[fe80::1%25eth0]:80/甲?乙=1",
+        &format!("http://{}@example.com/甲?乙=1", "a".repeat(1001)),
     ] {
         assert_eq!(tidy(Tidy::ChineseMarks, whole), "same");
     }
@@ -238,7 +242,9 @@ fn a_long_text_full_of_links_takes_no_time() {
     let start = std::time::Instant::now();
     assert_eq!(found(Find::Link, &text), ["https://a.cn/"]);
     assert_eq!(tidy(Tidy::ChineseMarks, &text), "same");
-    assert_eq!(tidy(Tidy::ChineseMarks, &"www.a.cn看".repeat(100_000)), "same");
+    for part in ["www.a.cn看", "www.a:1看", "www.a:1.", "www.看", "http://["] {
+        assert_eq!(tidy(Tidy::ChineseMarks, &part.repeat(50_000)), "same");
+    }
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
 
