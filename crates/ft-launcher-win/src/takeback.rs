@@ -2,11 +2,13 @@
 //! combination first, keeps it from that program and tells the launcher's window. The hook exists only while the person
 //! has the switch on and the combination could not be registered; it compares each key-down with one combination and stores, logs and passes on nothing else.
 //!
-//! How the window is told: the taken key is replaced by one nobody uses, F24 or another of F13 to F23, pressed with the
-//! modifiers that are down, and that combination is a hotkey of ours ([`RELAY_ID`]). A message posted from the hook
-//! would bring the window up without the keyboard: a process may take the foreground when it "received the last input
-//! event" (https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow), and a key the
-//! hook keeps is received by nobody. With no such key free the message is posted all the same.
+//! How the window is told: the hook posts [`WM_TAKEN`]. That alone would bring the window up without the keyboard: a
+//! process may take the foreground when it "received the last input event"
+//! (https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow), and a key the hook
+//! keeps is received by nobody. So the window then registers a hotkey of its own ([`RELAY_ID`]) for one moment, F24 or
+//! another of F13 to F23 with the modifiers that are down, presses that key itself and summons on its WM_HOTKEY. Between
+//! presses nothing but the summon is taken from anyone. When no such key is free or none comes back
+//! ([`RELAY_MS`]), the summon goes on without it.
 //!
 //! What it rests on (pages opened 2026-12-23):
 //! - "it may return a nonzero value to prevent the system from passing the message to the rest of the hook chain";
@@ -26,8 +28,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::mpsc;
-use std::thread::JoinHandle;
+use std::sync::{mpsc, Mutex, PoisonError};
 
 use ft_common::summon::Hotkey;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -39,29 +40,36 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_F24, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PostMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WM_TIMER,
+    CallNextHookEx, GetMessageW, KillTimer, PostMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION,
+    HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_SYSKEYDOWN, WM_TIMER,
 };
 
 use crate::util::log;
 
-/// Posted to the launcher's window when no relay key was free: the combination was pressed and kept from the program in
-/// front.
+/// Posted to the launcher's window: the combination was pressed and kept from the program in front.
 pub const WM_TAKEN: u32 = WM_APP + 34;
 /// WM_HOTKEY's id for the relay: the highest a program may use (RegisterHotKey's page), far above the table's.
 pub const RELAY_ID: u16 = HotkeyId::LAST;
 
+/// The launcher's window: the relay key did not come back in [`RELAY_MS`].
+pub const RELAY_TIMER: usize = 9;
+const RELAY_MS: u32 = 200;
+
 const AGAIN_MS: u32 = 60_000;
+/// To the hook's thread: take nothing more, and go once the keys kept so far are up.
+const WM_END: u32 = WM_APP + 1;
+const ENDING_MS: u32 = 50;
 
 /// The combination to take, packed; 0 takes nothing. Written by the launcher's thread, read by the hook's.
 static WANTED: AtomicU32 = AtomicU32::new(0);
 static TARGET: AtomicIsize = AtomicIsize::new(0);
-/// The key that stands in for a taken one; 0: none is ours, the message is posted instead.
-static RELAY: AtomicU32 = AtomicU32::new(0);
+/// The main keys that are down; more than one only when the combination changed meanwhile. One list for every hook: one
+/// that is ending and one put in after it see the same press.
+static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 
 thread_local! {
-    /// The hook's thread: the main keys that are down; more than one only when the combination changed meanwhile.
-    static HELD: Cell<Vec<Held>> = const { Cell::new(Vec::new()) };
+    /// The hook's thread was told to end.
+    static ENDING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Never 0 for a combination with a main key.
@@ -108,9 +116,24 @@ fn judge(wanted: u32, held: &mut Vec<Held>, vk: u16, down: bool, pressed: impl F
     if kept { Key::Take } else { Key::Pass }
 }
 
+/// A key that was kept is still down: its repeats and its release are to be kept as well.
+fn any_kept() -> bool {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|h| h.kept)
+}
+
 fn is_down(vk: VIRTUAL_KEY) -> bool {
     // SAFETY: a plain query.
     unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 }
+}
+
+fn with_modifiers_down(virtual_key: u16) -> Hotkey {
+    Hotkey {
+        ctrl: is_down(VK_CONTROL),
+        alt: is_down(VK_MENU),
+        shift: is_down(VK_SHIFT),
+        win: is_down(VK_LWIN) || is_down(VK_RWIN),
+        virtual_key,
+    }
 }
 
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -118,23 +141,12 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // SAFETY: for HC_ACTION the system passes a KBDLLHOOKSTRUCT that lives through the call.
         let vk = unsafe { (*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode } as u16;
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        let wanted = WANTED.load(Ordering::Relaxed);
-        let mut held = HELD.with(Cell::take);
-        let key = judge(wanted, &mut held, vk, down, || Hotkey {
-            ctrl: is_down(VK_CONTROL),
-            alt: is_down(VK_MENU),
-            shift: is_down(VK_SHIFT),
-            win: is_down(VK_LWIN) || is_down(VK_RWIN),
-            virtual_key: vk,
-        });
-        HELD.with(|h| h.set(held));
+        let wanted = if ENDING.get() { 0 } else { WANTED.load(Ordering::Relaxed) };
+        let key = judge(wanted, &mut HELD.lock().unwrap_or_else(PoisonError::into_inner), vk, down, || with_modifiers_down(vk));
         if key == Key::Take {
-            let relay = RELAY.load(Ordering::Relaxed) as u16;
-            if relay == 0 || !press(relay) {
-                let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
-                // SAFETY: posting numbers to our own window.
-                let _ = unsafe { PostMessageW(Some(target), WM_TAKEN, WPARAM(0), LPARAM(0)) };
-            }
+            let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
+            // SAFETY: posting numbers to our own window.
+            let _ = unsafe { PostMessageW(Some(target), WM_TAKEN, WPARAM(0), LPARAM(0)) };
         }
         if key != Key::Pass {
             return LRESULT(1);
@@ -144,8 +156,8 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
-/// `vk` down and up, with whatever modifiers are down.
-fn press(vk: u16) -> bool {
+/// `vk` down and up, with whatever modifiers are down. False: it was not put in.
+pub fn press(vk: u16) -> bool {
     let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), dwFlags: flags, ..Default::default() } },
@@ -164,7 +176,8 @@ fn take_out(hook: HHOOK) {
     let _ = unsafe { UnhookWindowsHookEx(hook) };
 }
 
-/// The hook's thread: says its id once the hook is in, then waits for the timer and the end.
+/// The hook's thread: says its id once the hook is in, then waits for the timer and the end. Told to end, it stays
+/// until every key it kept is up, so that no program gets the rest of a press it never saw begin.
 fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
     let mut hook = match put_in() {
         Ok(h) => h,
@@ -177,10 +190,18 @@ fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
     // SAFETY: a thread timer and this thread's own message loop; no window is involved.
     unsafe {
         SetTimer(None, 0, AGAIN_MS, None);
-        // The queue exists once a message function ran, so WM_QUIT posted after `ready` is not lost.
+        // The queue exists once a message function ran, so WM_END posted after `ready` is not lost.
         let _ = ready.send(Ok(GetCurrentThreadId()));
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.message == WM_TIMER {
+            if msg.message == WM_END {
+                ENDING.set(true);
+                SetTimer(None, 0, ENDING_MS, None);
+            }
+            if ENDING.get() {
+                if !any_kept() {
+                    break;
+                }
+            } else if msg.message == WM_TIMER {
                 // The new one first: there is no moment without a hook.
                 match put_in() {
                     Ok(next) => take_out(std::mem::replace(&mut hook, next)),
@@ -192,13 +213,13 @@ fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
     take_out(hook);
 }
 
-/// The hook while the switch is on; dropping it takes the hook out.
+/// The hook while the switch is on; dropping it ends the taking at once, and takes the hook out as soon as no key it
+/// kept is down. Nothing waits for that.
 pub struct TakeBack {
     id: u32,
-    thread: Option<JoinHandle<()>>,
     hwnd: HWND,
-    /// The relay as registered.
-    relay: Option<Hotkey>,
+    /// The relay hotkey is registered, and its key on the way.
+    waiting: bool,
 }
 
 impl TakeBack {
@@ -206,52 +227,67 @@ impl TakeBack {
     pub fn start(hwnd: HWND) -> Result<TakeBack, String> {
         TARGET.store(hwnd.0 as isize, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        let thread = std::thread::Builder::new().name("take-back".into()).spawn(move || hook_thread(tx)).map_err(|e| e.to_string())?;
+        std::thread::Builder::new().name("take-back".into()).spawn(move || hook_thread(tx)).map_err(|e| e.to_string())?;
         let id = rx.recv().map_err(|e| e.to_string())??;
-        Ok(TakeBack { id, thread: Some(thread), hwnd, relay: None })
+        Ok(TakeBack { id, hwnd, waiting: false })
     }
 
-    /// The combination taken from here on; `None`: every key passes. On the window's thread, whose hotkey the relay is.
+    /// The combination taken from here on; `None`: every key passes.
     pub fn want(&mut self, hk: Option<Hotkey>) {
-        let hk = hk.filter(|hk| may_take(*hk));
-        match hk {
-            Some(hk) => self.relay_for(hk),
-            None => self.drop_relay(),
-        }
-        WANTED.store(hk.map_or(0, pack), Ordering::Relaxed);
+        WANTED.store(hk.filter(|hk| may_take(*hk)).map_or(0, pack), Ordering::Relaxed);
     }
 
-    /// The relay with `hk`'s modifiers, registered once for them.
-    fn relay_for(&mut self, hk: Hotkey) {
-        if self.relay.is_some_and(|r| relays(hk).any(|other| other == r)) {
-            return;
+    /// After [`WM_TAKEN`], on the window's thread: a relay hotkey is ours from here to [`TakeBack::relayed`], and its key
+    /// is to be [`press`]ed.
+    pub fn relay(&mut self) -> Relay {
+        if self.waiting {
+            return Relay::OnTheWay;
         }
-        self.drop_relay();
+        // Whatever is down now: a modifier may be up again since the hook saw the press.
+        let like = with_modifiers_down(unpack(WANTED.load(Ordering::Relaxed)).virtual_key);
         let mut system = crate::hotkeys::System { hwnd: self.hwnd };
-        self.relay = relay_id().and_then(|id| relays(hk).find(|r| system.register(id, *r).is_ok()));
-        RELAY.store(self.relay.map_or(0, |r| u32::from(r.virtual_key)), Ordering::Relaxed);
-        if self.relay.is_none() {
+        let Some(hk) = relay_id().and_then(|id| relays(like).find(|r| system.register(id, *r).is_ok())) else {
             log("hotkeys: no key is free to relay the summon hotkey; the window may come up without the keyboard");
-        }
+            return Relay::None;
+        };
+        self.waiting = true;
+        // SAFETY: a timer of the launcher's window, on its thread.
+        unsafe { SetTimer(Some(self.hwnd), RELAY_TIMER, RELAY_MS, None) };
+        Relay::Press(hk.virtual_key)
     }
 
-    fn drop_relay(&mut self) {
-        RELAY.store(0, Ordering::Relaxed);
-        if self.relay.take().is_some() {
-            if let Some(Err(e)) = relay_id().map(|id| crate::hotkeys::System { hwnd: self.hwnd }.unregister(id)) {
-                log(&format!("hotkeys: the relay could not be released ({})", e.code));
-            }
+    /// The relay's WM_HOTKEY or [`RELAY_TIMER`] came: the hotkey is given back. False: none was waited for.
+    pub fn relayed(&mut self) -> bool {
+        if !std::mem::take(&mut self.waiting) {
+            return false;
         }
+        // SAFETY: the timer set with the hotkey.
+        let _ = unsafe { KillTimer(Some(self.hwnd), RELAY_TIMER) };
+        if let Some(Err(e)) = relay_id().map(|id| crate::hotkeys::System { hwnd: self.hwnd }.unregister(id)) {
+            log(&format!("hotkeys: the relay could not be released ({})", e.code));
+        }
+        true
     }
+}
+
+/// How a taken press goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relay {
+    /// Press this key; its WM_HOTKEY is the summon.
+    Press(u16),
+    /// An earlier press's relay has yet to arrive, and is the summon.
+    OnTheWay,
+    /// The summon goes on as it is.
+    None,
 }
 
 impl Drop for TakeBack {
     fn drop(&mut self) {
         self.want(None);
-        // SAFETY: a message with no pointers to a thread this value started and has not joined.
-        let told = unsafe { PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok();
-        if let Some(t) = self.thread.take().filter(|_| told) {
-            let _ = t.join();
+        self.relayed();
+        // SAFETY: a message with no pointers to a thread this value started.
+        if let Err(e) = unsafe { PostThreadMessageW(self.id, WM_END, WPARAM(0), LPARAM(0)) } {
+            log(&format!("hotkeys: the take-back hook could not be told to end ({e})"));
         }
     }
 }
@@ -324,6 +360,22 @@ mod tests {
         let f24 = Hotkey { virtual_key: 0x87, ..ALT_SPACE };
         assert!(relays(f24).all(|r| r != f24));
         assert!(relay_id().is_some());
+    }
+
+    /// The switch goes off and on again while the key is down: the hook that is ending (it wants nothing) and the new
+    /// one share the press, whichever the system asks first, so it is told once and wholly kept.
+    #[test]
+    fn a_press_outlives_the_hook_that_took_it() {
+        let wanted = pack(ALT_SPACE);
+        for order in [[0, wanted], [wanted, 0]] {
+            let mut held = Vec::new();
+            assert_eq!(judge(wanted, &mut held, 0x20, true, || ALT_SPACE), Key::Take);
+            // The first hook that keeps an event ends its way.
+            let mut both = |down: bool| order.iter().map(|w| judge(*w, &mut held, 0x20, down, || ALT_SPACE)).find(|k| *k != Key::Pass);
+            assert_eq!(both(true), Some(Key::Keep));
+            assert_eq!(both(false), Some(Key::Keep));
+            assert_eq!(both(true), Some(Key::Take), "the next press is the new hook's");
+        }
     }
 
     #[test]

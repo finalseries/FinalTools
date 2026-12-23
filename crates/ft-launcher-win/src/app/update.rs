@@ -836,8 +836,11 @@ mod tests {
 
     #[test]
     fn the_note_is_read_once() {
-        let dir = std::env::temp_dir().join(format!("ft-update-show-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // A folder this test made: one that is there already is somebody's.
+        let dir = (0..100)
+            .map(|n| std::env::temp_dir().join(format!("ft-update-show-{}-{n}", std::process::id())))
+            .find(|dir| std::fs::create_dir(dir).is_ok())
+            .expect("a new folder");
         assert!(!show_after_update("0.7.0", &dir));
         std::fs::write(dir.join(SHOW_FILE), format!("0.7.0\t{}\n", now_secs())).unwrap();
         assert!(show_after_update("0.7.0", &dir));

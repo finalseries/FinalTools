@@ -954,9 +954,8 @@ impl Centre {
     }
 
     /// The options of a choice, on a card.
-    fn options(&self, id: Id, options: &[Opt], selected: Option<usize>, look: &Look) -> AnyElement {
+    fn options(&self, id: Id, options: &[Opt], selected: Option<usize>, together: bool, look: &Look) -> AnyElement {
         let t = look.t;
-        let together = in_one_capsule(options);
         let pills = options.iter().enumerate().map(|(i, o)| {
             let host = self.host.clone();
             let chosen = selected == Some(i);
@@ -1069,8 +1068,9 @@ impl Centre {
                 })
             }
             Some(Item::Choice { id, label, options, selected }) => {
-                let made = self.options(*id, options, *selected, look);
-                Some(if in_one_capsule(options) {
+                let together = in_one_capsule(options);
+                let made = self.options(*id, options, *selected, together, look);
+                Some(if together {
                     flat(div()).when(!label.is_empty(), |d| d.child(name(label))).when(label.is_empty(), |d| d.justify_start()).children(buttons).child(made).into_any_element()
                 } else {
                     let head = (!label.is_empty() || !buttons.is_empty()).then(|| flat(div()).child(name(label)).children(buttons));
@@ -1461,11 +1461,11 @@ mod tests {
                 NavGroup { name: "设置".to_string(), pages: vec![page(0, "常规"), page(1, "外观")] },
                 NavGroup { name: "插件".to_string(), pages: vec![page(2, "商店")] },
             ];
-            if self.found.get() {
-                nav.clear();
-            }
             if self.long.get() {
                 nav[1].pages.extend((3..90).map(|key| page(key, "更多")));
+            }
+            if self.found.get() {
+                nav.clear();
             }
             let more = (0..if self.long.get() { 90 } else { 0 }).map(|i| Item::Switch { id: 100 + i, label: "更多".to_string(), on: false });
             let mut items = vec![

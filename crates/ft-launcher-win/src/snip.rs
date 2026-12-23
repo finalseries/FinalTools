@@ -43,7 +43,7 @@ pub struct Standing {
 
 #[cfg(not(feature = "desktop-tests"))]
 mod real {
-    use super::{Standing, CLASS, NAME, SCHEME};
+    use super::{Standing, NAME, SCHEME};
     use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
@@ -52,30 +52,36 @@ mod real {
         SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, ShellExecuteW, AL_EFFECTIVE, AT_URLPROTOCOL, SHCNE_ASSOCCHANGED,
         SHCNRF_NewDelivery, SHCNRF_ShellLevel,
     };
-    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, HANDLE, HWND, LPARAM, WPARAM};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 
-    pub fn standing(_: &std::path::Path) -> Standing {
+    pub fn standing(_: &std::path::Path, last: Standing) -> Standing {
         let name = HSTRING::from(NAME);
         // SAFETY: a query for the value's presence with constant names and no buffer.
         let registered = unsafe {
             RegGetValueW(HKEY_CURRENT_USER, w!("Software\\RegisteredApplications"), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, None, None)
+        };
+        Standing {
+            registered: if registered.is_ok() { true } else { registered != ERROR_FILE_NOT_FOUND && last.registered },
+            chosen: super::chosen(current(), last.chosen),
         }
-        .is_ok();
-        Standing { registered, chosen: current().is_some_and(|c| c.eq_ignore_ascii_case(CLASS)) }
     }
 
-    /// `IApplicationAssociationRegistration::QueryCurrentDefault` for the scheme; `None` when nothing is chosen or it
-    /// could not be asked.
-    fn current() -> Option<String> {
+    /// `IApplicationAssociationRegistration::QueryCurrentDefault` for the scheme; `Ok(None)` when it has no program.
+    fn current() -> windows::core::Result<Option<String>> {
         // SAFETY: an in-process object on a thread inside an apartment; the returned text is copied, then freed once.
         unsafe {
-            let ask: IApplicationAssociationRegistration = CoCreateInstance(&ApplicationAssociationRegistration, None, CLSCTX_INPROC_SERVER).ok()?;
-            let text = ask.QueryCurrentDefault(&HSTRING::from(SCHEME), AT_URLPROTOCOL, AL_EFFECTIVE).ok()?;
-            let class = text.to_string().ok();
+            let ask: IApplicationAssociationRegistration = CoCreateInstance(&ApplicationAssociationRegistration, None, CLSCTX_INPROC_SERVER)?;
+            let text = match ask.QueryCurrentDefault(&HSTRING::from(SCHEME), AT_URLPROTOCOL, AL_EFFECTIVE) {
+                Ok(text) => text,
+                // What the system answers for a scheme nothing is registered for (seen on Windows 11, 2026-12-23).
+                Err(e) if e.code() == ERROR_NO_ASSOCIATION.to_hresult() => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let class = text.to_string();
             CoTaskMemFree(Some(text.0 as *const _));
-            class
+            Ok(Some(class?))
         }
     }
 
@@ -141,7 +147,7 @@ mod real {
 
     pub fn heard(_: HWND, _: WPARAM, _: LPARAM) {}
 
-    pub fn standing(data_dir: &std::path::Path) -> Standing {
+    pub fn standing(data_dir: &std::path::Path, _: Standing) -> Standing {
         let text = std::fs::read_to_string(data_dir.join(super::TEST_FILE)).unwrap_or_default();
         Standing { registered: text.contains("registered"), chosen: text.contains("chosen") }
     }
@@ -157,6 +163,18 @@ mod real {
 pub const TEST_FILE: &str = "default-screenshot.txt";
 
 pub use real::{heard, open_settings, standing, Watch};
+
+/// Whether the program the system named is FinalTools. Not being told is not a no: the last answer stands.
+#[cfg(any(test, not(feature = "desktop-tests")))]
+fn chosen(current: windows::core::Result<Option<String>>, last: bool) -> bool {
+    match current {
+        Ok(class) => class.is_some_and(|c| c.eq_ignore_ascii_case(CLASS)),
+        Err(e) => {
+            crate::util::log(&format!("screenshot: the system's screenshot program could not be read ({e})"));
+            last
+        }
+    }
+}
 
 /// FinalTools' own page when Windows knows it, else the list of every program.
 fn settings_page(registered: bool) -> String {
@@ -174,6 +192,17 @@ mod tests {
         }
         for arg in ["", "ms-screenclip", "--autostart", "ms-screenclip2:x", "http://ms-screenclip:1/", r"C:\ms-screenclip"] {
             assert!(!asks(arg), "{arg}");
+        }
+    }
+
+    #[test]
+    fn a_failed_question_keeps_the_last_answer() {
+        let failed = || Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+        for last in [true, false] {
+            assert_eq!(chosen(failed(), last), last);
+            assert!(!chosen(Ok(None), last));
+            assert!(!chosen(Ok(Some("Other.App".into())), last));
+            assert!(chosen(Ok(Some(CLASS.to_lowercase())), last));
         }
     }
 

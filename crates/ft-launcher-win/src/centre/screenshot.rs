@@ -30,6 +30,8 @@ pub struct View {
     pub rows: [Option<Row>; 6],
     /// FinalTools as the system's screenshot program.
     pub standing: Standing,
+    /// Why the capture's own combination is not used, while it is not.
+    pub suspended: Option<String>,
 }
 
 pub enum Edit {
@@ -87,6 +89,11 @@ mod default_text {
     pub const NOT_LISTED: &str = "这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。请先用安装程序安装。";
     pub const FAILED: &str = "无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。";
     pub const KEY: &str = "未自行设置截图快捷键时：FinalTools 是默认截图程序则用 Alt+Shift+S，否则用 Ctrl+1。";
+}
+
+/// The capture's own combination is one the person gave to action `i`.
+pub fn suspended(hotkey: &str, i: u8) -> String {
+    format!("默认的 {hotkey} 已用于{0}，截图现在没有快捷键。请录制另一个，或更改{0}。", label(i))
 }
 
 pub fn install(current: fn() -> Option<View>, apply: fn(Edit) -> Result<(), String>) {
@@ -208,6 +215,14 @@ pub fn enter() {
     read_languages();
     WARNING.with(|w| w.take());
     QUALITY.with(|q| q.replace(FieldText::new()));
+}
+
+/// Which program the system uses is another: what is being recorded or typed stays.
+pub fn standing_changed() {
+    pull();
+    if super::shows(super::PageId::Screenshot) {
+        super::dirty();
+    }
 }
 
 pub fn refresh() {
@@ -431,6 +446,8 @@ pub fn items(out: &mut Vec<Item>) {
                         Status::Registered(_) | Status::Yielded => "已注册".into(),
                         Status::Unavailable(why) => hotkeys::text::unavailable(&text, why),
                     };
+                } else if let Some(why) = view.suspended.as_ref().filter(|_| i == 0 && enabled) {
+                    line.clone_from(why);
                 }
                 if enabled {
                     Item::Hotkey {
@@ -473,6 +490,7 @@ mod tests {
             names: Default::default(),
             rows: [None; 6],
             standing: Standing::default(),
+            suspended: None,
         }
     }
 

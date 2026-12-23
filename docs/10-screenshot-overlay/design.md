@@ -78,9 +78,11 @@ and keeps the pictures (`pin_window/manager.rs`); the host asks only for the win
 
 With no key of the person's own, a capture starts by Alt+Shift+S while FinalTools is Windows' screenshot program, and by
 Ctrl+1 while it is not (`shot_settings.rs`, `follow_system`). A hotkey is taken from every program, so Ctrl+1 no longer
-reaches a browser, say; 清除 leaves the capture without a key, and that stays so. The choice in Windows
+reaches a browser, say; 清除 leaves the capture without a key, and that stays so. When the person gave that combination
+to another action of the plug-in, theirs counts: the capture has no key, the page and a notice say so, and it is back as
+soon as the combination is free. An imported backup is read by the same rule. The choice in Windows
 is followed while FinalTools runs, by the shell's notice of a changed association (`snip.rs`); it is also read again at the
-page and at a capture.
+page and at a capture. A question Windows does not answer leaves the last answer in place.
 
 ## 7. The glass
 

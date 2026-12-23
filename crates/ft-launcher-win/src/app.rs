@@ -2212,7 +2212,7 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
         .and_then(|f| f.take(backup::SIZE_CAP + 1).read_to_end(&mut bytes))
         .map_err(|e| refused(ImportError::Unread(e.to_string())))?;
     let (b, section) = backup::decode_with_screenshot(&bytes).map_err(refused)?;
-    let screenshot = section.as_deref().map(|s| shot_settings::validate_import(&b, s, shot_settings::chosen())).transpose().map_err(refused)?;
+    let screenshot = section.as_deref().map(|s| shot_settings::validate_import(&b, s)).transpose().map_err(refused)?;
     let Some(limits) = LimitsStep::of(&b.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let base = if limits.removes() { backup::text::IMPORT_ASK_REMOVING } else { backup::text::IMPORT_ASK };
     if !confirm(&format!("{base}{}", limits.ask_line())) {
@@ -4159,8 +4159,26 @@ fn take_back_apply(on: bool) -> Result<settings::HotkeysNow, String> {
     hotkeys_current().ok_or_else(not_saved)
 }
 
-/// The take-back hook kept a press of the summon's combination from the program in front, and its relay (or
-/// [`crate::takeback::WM_TAKEN`]) says so. From here it is what the summon's WM_HOTKEY is: the same refusals, the
+/// [`crate::takeback::WM_TAKEN`]: the hook kept a press. A key of ours goes round through the system first, so that the
+/// window may take the foreground (`takeback.rs`).
+fn relay_taken() {
+    use crate::takeback::{press, Relay};
+    match with(|a| a.take_back.as_mut().map_or(Relay::None, |t| t.relay())) {
+        // Outside the borrow: the system asks the hooks before this returns.
+        Some(Relay::Press(vk)) if !press(vk) => relayed(),
+        Some(Relay::None) => on_taken(),
+        _ => {}
+    }
+}
+
+/// The key came round, or did not in time.
+fn relayed() {
+    if with(|a| a.take_back.as_mut().is_some_and(|t| t.relayed())) == Some(true) {
+        on_taken();
+    }
+}
+
+/// The take-back hook kept a press of the summon's combination from the program in front. From here it is what the summon's WM_HOTKEY is: the same refusals, the
 /// recorder first, then the summon.
 fn on_taken() {
     if summon_refused_by_dialog("the summon hotkey") {
@@ -5945,7 +5963,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_HOTKEY => {
             gui::message_taken();
             if wp.0 == usize::from(crate::takeback::RELAY_ID) {
-                on_taken();
+                relayed();
             } else {
                 on_hotkey(wp, lp);
             }
@@ -5953,7 +5971,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         crate::takeback::WM_TAKEN => {
             gui::message_taken();
-            on_taken();
+            relay_taken();
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == crate::takeback::RELAY_TIMER => {
+            relayed();
             Some(LRESULT(0))
         }
         crate::snip::WM_ASSOCIATIONS => {

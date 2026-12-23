@@ -87,11 +87,26 @@ const CLEARED: &str = "";
 
 /// The combination of each action as it is to be registered.
 fn hotkeys(s: &Settings, chosen: bool) -> [Option<Hotkey>; 6] {
-    let mut all = keys(s).map(|k| k.and_then(parse));
-    if s.capture_key.is_none() {
+    let mut all = stored(s);
+    if s.capture_key.is_none() && suspended(s, chosen).is_none() {
         all[0] = default_capture(chosen);
     }
     all
+}
+
+fn stored(s: &Settings) -> [Option<Hotkey>; 6] {
+    keys(s).map(|k| k.and_then(parse))
+}
+
+/// The capture's own combination while the person gave it to another action, and which: theirs counts, and the capture
+/// has none until one of the two changes.
+fn suspended(s: &Settings, chosen: bool) -> Option<(Hotkey, usize)> {
+    let own = default_capture(chosen).filter(|_| s.capture_key.is_none())?;
+    stored(s).iter().position(|hk| *hk == Some(own)).map(|i| (own, i))
+}
+
+fn suspended_text(s: &Settings, chosen: bool) -> Option<String> {
+    suspended(s, chosen).map(|(hk, i)| centre::screenshot::suspended(&crate::hotkeys::text(hk), i as u8))
 }
 
 /// A stored key that is neither a combination nor the capture's own way to say none.
@@ -135,7 +150,7 @@ pub(super) struct FileSettings {
 
 impl FileSettings {
     pub(super) fn load(dir: &Path) -> Self {
-        let standing = snip::standing(dir);
+        let standing = snip::standing(dir, Standing::default());
         Self { standing, ..Self::from_file(read(dir), pictures().unwrap_or_default()) }
     }
 
@@ -177,14 +192,8 @@ impl FileSettings {
     }
 }
 
-/// Whether FinalTools is the system's screenshot program now.
-pub(super) fn chosen() -> bool {
-    follow_system();
-    with(|a| a.screenshot.standing.chosen).unwrap_or(false)
-}
-
-/// `chosen` decides the capture's combination when the file names none: that one must be free as well.
-pub(super) fn validate_import(b: &Backup, text: &str, chosen: bool) -> Result<Settings, ImportError> {
+/// Only the keys the file names have to be free: the capture's own gives way to them ([`suspended`]).
+pub(super) fn validate_import(b: &Backup, text: &str) -> Result<Settings, ImportError> {
     let invalid = |name: &str, why| ImportError::Invalid {
         item: Item::Member(name.into()),
         why,
@@ -195,7 +204,7 @@ pub(super) fn validate_import(b: &Backup, text: &str, chosen: bool) -> Result<Se
     })?;
     let mut taken = vec![b.launcher.hotkey, b.clipboard.hotkey];
     taken.extend(b.prefs.command_hotkeys.iter().map(|c| c.hotkey));
-    for (i, ((key, _), hk)) in ACTIONS.iter().zip(hotkeys(&next, chosen)).enumerate() {
+    for (i, ((key, _), hk)) in ACTIONS.iter().zip(stored(&next)).enumerate() {
         if unusable(i, keys(&next)[i]) {
             return Err(invalid(key.label(), Why::Malformed));
         }
@@ -273,7 +282,7 @@ fn first_time(told: &mut std::collections::HashSet<String>, language: Option<&st
 /// or active again and as the system starts a capture. A capture key the person has not set follows it.
 pub(super) fn follow_system() {
     let changed = with(|a| {
-        let now = snip::standing(a.store.dir());
+        let now = snip::standing(a.store.dir(), a.screenshot.standing);
         let before = std::mem::replace(&mut a.screenshot.standing, now);
         (before != now).then_some(before.chosen != now.chosen && a.screenshot.values.capture_key.is_none())
     })
@@ -282,6 +291,8 @@ pub(super) fn follow_system() {
         log(&format!("screenshot: the system's screenshot program: {:?}", with(|a| a.screenshot.standing)));
         if key_moves {
             register();
+        } else {
+            centre::screenshot::standing_changed();
         }
     }
 }
@@ -317,6 +328,9 @@ pub(super) fn register() {
             .filter_map(|(i, hk)| Some((i as u8, hk?)));
         a.table.load_plugins(saved, &mut crate::hotkeys::System { hwnd: handles().hwnd });
         let mut errors = Vec::new();
+        if a.screenshot.enabled {
+            errors.extend(suspended_text(&a.screenshot.values, a.screenshot.standing.chosen).map(|t| format!("{}：{t}", ACTIONS[0].0.label())));
+        }
         for (i, (key, _)) in ACTIONS.iter().enumerate() {
             let slot = Slot::Plugin(i as u8);
             if a.table.has(slot) {
@@ -348,6 +362,7 @@ fn current() -> Option<View> {
         values: a.screenshot.values.clone(),
         names: hotkeys(&a.screenshot.values, a.screenshot.standing.chosen).map(|hk| hk.map(crate::hotkeys::text).unwrap_or_default()),
         standing: a.screenshot.standing,
+        suspended: suspended_text(&a.screenshot.values, a.screenshot.standing.chosen),
         rows: std::array::from_fn(|i| {
             let slot = Slot::Plugin(i as u8);
             a.table.has(slot).then(|| a.table.row(slot))
@@ -385,8 +400,13 @@ fn apply(edit: Edit) -> Result<(), String> {
         };
         let text = doc.set(key, &next, &ctx).map_err(|_| not_saved)?;
         let save = || a.store.save_shot(&text).map_err(|_| SaveRefused::Refused);
+        // Only this field changes, in the running snapshot as on disk.
+        let mut after = file.values.clone();
+        after.copy_from(key, &next);
+        let chosen = file.standing.chosen;
+        let moved = suspended(&file.values, chosen) != suspended(&after, chosen);
         if let Some(i) = ACTIONS.iter().position(|(k, _)| *k == key) {
-            let hk = hotkeys(&next, file.standing.chosen)[i];
+            let hk = hotkeys(&after, chosen)[i];
             let result = a
                 .table
                 .edit_plugin(i as u8, hk, &mut crate::hotkeys::System { hwnd: handles().hwnd }, save);
@@ -399,13 +419,18 @@ fn apply(edit: Edit) -> Result<(), String> {
         } else {
             save().map_err(|_| not_saved)?;
         }
-        // Update only this field in the running snapshot, as on disk.
-        file.values.copy_from(key, &next);
+        file.values = after;
         super::shot::update_save_options(&file.values);
         super::shot::update_language(&file.values);
-        Ok(())
+        Ok(moved)
     })
     .unwrap_or_else(|| Err(centre::general::text::NOT_SAVED.into()));
+    // Another action took the capture's own combination, or gave it back.
+    let result = result.map(|moved| {
+        if moved {
+            register();
+        }
+    });
     if let Err(reason) = &result {
         place_notice(reason);
     }
@@ -503,31 +528,26 @@ mod tests {
         let text = values.backup().unwrap();
         let exported = ft_prefs_core::backup::export_with_screenshot(&b, &text).unwrap();
         let (host, section) = ft_prefs_core::backup::decode_with_screenshot(exported.as_bytes()).unwrap();
-        assert_eq!(validate_import(&host, &section.unwrap(), false).unwrap(), values);
+        assert_eq!(validate_import(&host, &section.unwrap()).unwrap(), values);
         assert_eq!(
             ft_prefs_core::backup::decode_with_screenshot(ft_prefs_core::backup::encode(&b).as_bytes())
                 .unwrap()
                 .1,
             None
         );
-        assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", ""), false).is_err());
-        assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0"), false).is_err());
-        // The capture's own combination when the file names none, which another action has here.
-        #[cfg(not(feature = "desktop-tests"))]
-        {
-            values.capture_key = None;
-            values.ocr_key = Some("Ctrl+1".into());
-            assert!(validate_import(&b, &values.backup().unwrap(), false).is_err());
-            assert_eq!(validate_import(&b, &values.backup().unwrap(), true).unwrap(), values);
-            values.ocr_key = Some("Alt+Shift+S".into());
-            assert!(validate_import(&b, &values.backup().unwrap(), true).is_err());
-            assert_eq!(validate_import(&b, &values.backup().unwrap(), false).unwrap(), values);
-            values.capture_key = Some("Ctrl+Alt+Shift+F9".into());
+        assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", "")).is_err());
+        assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0")).is_err());
+        // The capture's own combination is not a value of the file: it gives way, and the file is taken.
+        values.capture_key = None;
+        for key in ["Ctrl+1", "Alt+Shift+S"] {
+            values.ocr_key = Some(key.into());
+            assert_eq!(validate_import(&b, &values.backup().unwrap()).unwrap(), values);
         }
+        values.capture_key = Some("Ctrl+Alt+Shift+F9".into());
         values.ocr_key.clone_from(&values.capture_key);
-        assert!(validate_import(&b, &values.backup().unwrap(), false).is_err());
+        assert!(validate_import(&b, &values.backup().unwrap()).is_err());
         values.ocr_key = Some(keyname::text(b.launcher.hotkey, &OemNames::NONE));
-        assert!(validate_import(&b, &values.backup().unwrap(), false).is_err());
+        assert!(validate_import(&b, &values.backup().unwrap()).is_err());
     }
 
     #[test]
@@ -564,6 +584,24 @@ mod tests {
         // No other key has a default or that way to say none.
         assert!(file(r#"{"ocr_key":""}"#).notice.is_some());
         assert!(hotkeys(&file("{}").values, true)[1..].iter().all(Option::is_none));
+    }
+
+    /// The person's own key counts; the capture's own is back as soon as it is free again.
+    #[cfg(not(feature = "desktop-tests"))]
+    #[test]
+    fn the_captures_own_key_gives_way_to_one_the_person_set() {
+        let file = |data: &str| FileSettings::from_file(Ok(Some(format!(r#"{{"v":1,"data":{data}}}"#))), r"C:\Pictures".into()).values;
+        let ctrl_1 = parse("Ctrl+1");
+        let ocr = file(r#"{"ocr_key":"Ctrl+1"}"#);
+        assert_eq!(hotkeys(&ocr, false), [None, ctrl_1, None, None, None, None]);
+        assert_eq!(suspended(&ocr, false), ctrl_1.map(|hk| (hk, 1)));
+        assert!(suspended_text(&ocr, false).unwrap().contains(Key::OcrKey.label()));
+        assert_eq!(hotkeys(&ocr, true)[..2], [parse("Alt+Shift+S"), ctrl_1]);
+        assert_eq!(suspended(&ocr, true), None);
+        // A key of the capture's that the person set or cleared is not its own one.
+        for data in [r#"{"capture_key":"","ocr_key":"Ctrl+1"}"#, r#"{"capture_key":"Ctrl+Alt+F9","ocr_key":"Ctrl+1"}"#] {
+            assert_eq!(suspended(&file(data), false), None);
+        }
     }
 
     #[test]

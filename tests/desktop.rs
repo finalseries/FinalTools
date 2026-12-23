@@ -130,8 +130,17 @@ fn a_taken_hotkey_is_taken_back_when_the_switch_is_on() {
     std::fs::write(setup.data.join("preferences.json"), r#"{"v":1,"data":{"take_back_summon":true}}"#).unwrap();
     let l = setup.start_as_written();
     front_editor_if_needed();
+    // The keys that may stand in for the taken one stay everyone's, before the press and after it.
+    let relays_free = || {
+        (0x7C..=0x87).all(|vk| {
+            // SAFETY: a thread hotkey of this test process, given back at once.
+            unsafe { RegisterHotKey(None, 0x3F03, MOD_CONTROL | MOD_ALT | MOD_SHIFT, vk).is_ok() && UnregisterHotKey(None, 0x3F03).is_ok() }
+        })
+    };
+    assert!(relays_free(), "no key is held while nothing is pressed");
     hotkey();
     l.wait_shown("the press shows the input window", |s| s.notice.is_none());
+    assert!(relays_free(), "the key that stood in for the taken one was given back");
     assert!(wait_until(WAIT, || Some(foreground()) == l.input_window()), "the input window has the foreground: {}", desk_report());
     let mut msg = MSG::default();
     // SAFETY: this thread's own queue, and the hotkey taken above.

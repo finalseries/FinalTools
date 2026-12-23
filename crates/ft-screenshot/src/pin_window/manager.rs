@@ -393,7 +393,6 @@ impl Manager {
         }
         drop(rows);
         s.scroll_to(s.scroll.get());
-        s.repaint();
     }
 }
 
@@ -492,7 +491,8 @@ impl State {
         }
     }
 
-    fn key(&self, vk: VIRTUAL_KEY) -> bool {
+    /// `repeat`: the key is held down. That walks the list, and does nothing to a pin: the one selected now is another.
+    fn key(&self, vk: VIRTUAL_KEY, repeat: bool) -> bool {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let (at, last) = (
             self.selected.get(),
@@ -508,6 +508,7 @@ impl State {
             VK_NEXT => self.select((at + page).min(last)),
             VK_HOME => self.select(0),
             VK_END => self.select(last),
+            VK_RETURN | VK_SPACE | VK_DELETE | VK_T | VK_C | VK_S if repeat => (),
             VK_RETURN => self.act(at, Act::Locate),
             VK_SPACE => self.act(at, Act::Visible),
             VK_DELETE => self.act(at, Act::Close),
@@ -788,7 +789,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             return crate::session_message(h, m, w, l);
         }
-        WM_KEYDOWN if s.key(VIRTUAL_KEY(w.0 as u16)) => (),
+        // Bit 30: the key was down before (https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keydown).
+        WM_KEYDOWN if s.key(VIRTUAL_KEY(w.0 as u16), l.0 & 1 << 30 != 0) => (),
         WM_LBUTTONDOWN => {
             let at = point(l);
             let layout = s.layout();

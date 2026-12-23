@@ -77,7 +77,9 @@ impl View {
 
     /// What is under this point of the pane stays there.
     pub fn scale_to(&mut self, scale: f64, (x, y): (f64, f64)) {
-        let scale = scale.clamp(self.whole().min(0.1), LARGEST);
+        // A pane that grew must not make a smaller scale larger.
+        let least = self.whole().min(0.1).min(self.scale);
+        let scale = scale.clamp(least, LARGEST);
         let off = (x - self.pane.0 / 2., y - self.pane.1 / 2.);
         let by = 1. / self.scale - 1. / scale;
         self.middle.0 += off.0 * by;
@@ -582,6 +584,19 @@ mod tests {
         assert!((1..=100).contains(&v.percent()));
         v.fit();
         assert_eq!(v.percent(), 15);
+    }
+
+    #[test]
+    fn zooming_out_never_enlarges() {
+        let mut v = View::new(6000, 600);
+        v.resize(300, 300);
+        v.zoom(1., (150., 150.));
+        let before = v.scale;
+        v.resize(540, 300);
+        v.zoom(-1., (270., 150.));
+        assert!(v.scale <= before);
+        v.zoom(1., (270., 150.));
+        assert!(v.scale > before);
     }
 
     #[test]

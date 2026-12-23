@@ -477,10 +477,14 @@ default) uses a low-level keyboard hook (`takeback.rs`).
   and passes everything else on at once. Nothing is stored, counted or logged about any other key.
 - **Its own thread.** The system calls the hook on the thread that set it and drops a hook that answers late
   (LowLevelKeyboardProc's page), so the hook has a thread with nothing else to do, and is set again every minute.
+  Told to end, it takes nothing more and goes once every key it kept is up, so no program gets the repeats or the
+  release of a press it never saw.
 - **The foreground.** A process may take the foreground when it received the last input event (SetForegroundWindow's
-  page). A swallowed key was received by nobody, so the hook presses a key no keyboard has (F13 to F24, whichever can be
-  registered with the summon's modifiers) with `SendInput`, and the launcher summons on that hotkey's message. When none
-  can be registered the launcher is told by a message and summons all the same, perhaps behind the window in front.
+  page). A swallowed key was received by nobody, so the hook posts a message, and the launcher then registers a key no
+  keyboard has (the first free of F24 to F13, with the modifiers that are down), presses it with `SendInput`, gives it
+  back as its hotkey message arrives, and summons. The hotkey is held only for that moment, so a program that uses such
+  a key keeps it. When none can be registered, or none arrives in 200 ms, the launcher summons all the same, perhaps
+  behind the window in front.
 - **The gates stay.** 免打扰 and the no-summon list are asked before anything is swallowed: where they say no, the key
   goes to the program in front, as REQ-420 and REQ-421 ask.
 - **What it cannot do.** A program that takes the combination by a hook of its own, without registering it, leaves the
