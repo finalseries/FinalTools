@@ -1325,6 +1325,21 @@ mod tests {
         let further = (f64::from(along + 1.0) / f64::from(f32::from(long.size.width) - 16.0) * 2e9).round() as i32;
         assert_eq!(host.told(), [slid(further, false), slid(exact, false), slid(exact, true)]);
 
+        // From a number between two steps it goes the pointer's way or stays, never the other.
+        let between = node("a", Kind::Slider { value: 70, min: 0, max: 100, step: 30, shown: false, unit: String::new(), enabled: true });
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![between] }) }));
+        redraw(cx, &view, window);
+        let long = track("a", cx);
+        let thumb = |part: f32| point(long.left() + px(8.0) + (long.size.width - px(16.0)) * part, long.center().y);
+        cx.simulate_mouse_down(thumb(0.7), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(thumb(0.7).x + px(1.0), long.center().y), left, none);
+        cx.simulate_mouse_move(thumb(0.74), left, none);
+        assert_eq!((host.told().len(), at("a", cx)), (0, 70));
+        cx.simulate_mouse_move(thumb(0.76), left, none);
+        cx.simulate_mouse_move(thumb(0.74), left, none);
+        cx.simulate_mouse_up(thumb(0.74), MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(90, false), slid(60, false), slid(60, true)]);
+
         // A track that gets shorter, or a scale that gets longer, under a thumb that is held: it goes on from its number, the
         // way the pointer goes.
         for (shown, max) in [(true, 100), (false, 200)] {

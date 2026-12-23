@@ -82,7 +82,8 @@ into sight by the least amount, by where the last frame drew it, so a long panel
 
 **A slider under the pointer.** A press on the track brings the thumb there; a press on the thumb takes it where it is, so
 it does not jump. From then on it follows the pointer, also outside the slider and the window, until the left button is let
-go; a release that went to another window is noticed at the next move or press. Each number it comes to is told once, and the last
+go; a release that went to another window is noticed at the next move or press. It never goes against the pointer: from a number between two
+steps, to the next one that way. Each number it comes to is told once, and the last
 again with `done`. The wheel over a slider scrolls the panel.
 
 **A new tree keeps the state.** A plug-in replaces its whole tree on every change, so the panel keeps by id what the

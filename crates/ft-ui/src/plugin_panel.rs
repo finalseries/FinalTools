@@ -24,6 +24,7 @@
 //! their ids and sizes; nothing about a file is read here.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -531,10 +532,15 @@ impl Panel {
             drag.grab = f64::from(f32::from(at)) - (first + room * slide.scale.part(slide.value));
         }
         drag.on = on;
-        if drag.at.replace(x) == Some(x) {
-            return false;
-        }
+        let from = drag.at.replace(x);
         let to = slide.scale.at((f64::from(f32::from(x)) - drag.grab - first) / room);
+        // Never against the pointer: the step nearest to a number between two may be the one behind it.
+        let to = match from.map(|from| x.partial_cmp(&from)) {
+            Some(Some(Ordering::Greater)) => to.max(slide.value),
+            Some(Some(Ordering::Less)) => to.min(slide.value),
+            Some(_) => slide.value,
+            None => to,
+        };
         if to == slide.value {
             return false;
         }
