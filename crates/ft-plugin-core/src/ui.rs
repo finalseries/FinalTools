@@ -65,11 +65,14 @@ pub enum Kind {
         #[serde(default)]
         style: TextStyle,
     },
-    /// A press is [`Event::Clicked`].
+    /// A press is [`Event::Clicked`]. `strong` fills it with the accent: what Enter in the input box does, or the one of
+    /// several that is on. The one that is on has nothing to do, so it is not `enabled` either; it keeps its colours.
     Button {
         label: String,
         #[serde(default = "yes")]
         enabled: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        strong: bool,
     },
     /// A single line of text the person edits. Each change is [`Event::Changed`]; Enter is [`Event::Submitted`].
     /// `masked` is for a secret such as a service key: the host draws a dot for each character instead of the text,
@@ -150,6 +153,9 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "is_false")]
         large: bool,
     },
+    /// A small picture for a row, such as a logo or a sign, in a box of the same size for all of them. It is drawn in its
+    /// own colours, so the plug-in sends one that goes with the person's theme.
+    Icon { picture: Picture },
     Divider,
 }
 
@@ -237,7 +243,7 @@ pub enum Picture {
     Sent { picture: PictureId },
 }
 
-/// What the person did to a component, named by the ids the plug-in gave.
+/// What the person did to a component, named by the ids the plug-in gave, or in the input box.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
@@ -257,6 +263,9 @@ pub enum Event {
     Chosen { id: String, option: String },
     /// Tile `tile` of gallery `id`.
     TileClicked { id: String, tile: String },
+    /// Enter in the input box, with the text there; and the Enter or click that opened the panel, when text followed the
+    /// keyword. The same text was told as [`crate::protocol::ToPlugin::Input`] before.
+    Entered { text: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,7 +473,7 @@ impl Node {
                 }
             }
             Kind::Picture { caption, .. } => text(caption, MAX_TEXT)?,
-            Kind::Divider => {}
+            Kind::Icon { .. } | Kind::Divider => {}
         }
         Ok(())
     }
@@ -514,8 +523,9 @@ mod tests {
                     ),
                     node("progress", Kind::Progress { value: Some(0.5) }),
                     node("sep", Kind::Divider),
-                    node("row", Kind::Row { children: vec![node("name", Kind::TextField { value: "x".into(), placeholder: "名称".into(), masked: false }), node("go", Kind::Button { label: "开始".into(), enabled: true })] }),
+                    node("row", Kind::Row { children: vec![node("name", Kind::TextField { value: "x".into(), placeholder: "名称".into(), masked: false }), node("go", Kind::Button { label: "开始".into(), enabled: true, strong: false })] }),
                     node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(7) }, caption: String::new(), large: false }),
+                    node("logo", Kind::Icon { picture: Picture::Sent { picture: PictureId(8) } }),
                 ],
             ),
         }
@@ -536,6 +546,7 @@ mod tests {
         let text = r#"{"root":{"id":"r","kind":"column","children":[
             {"id":"t","kind":"text","text":"hi"},
             {"id":"b","kind":"button","label":"go"},
+            {"id":"o","kind":"button","label":"on","enabled":false,"strong":true},
             {"id":"f","kind":"text_field"},
             {"id":"d","kind":"drop_zone","label":"drop"},
             {"id":"l","kind":"list","rows":[{"id":"x","title":"X"}]},
@@ -546,7 +557,8 @@ mod tests {
         let t: Tree = serde_json::from_str(text).unwrap();
         assert_eq!(t.check(), Ok(()));
         assert_eq!(t.find("t").unwrap().kind, Kind::Text { text: "hi".into(), style: TextStyle::Body });
-        assert_eq!(t.find("b").unwrap().kind, Kind::Button { label: "go".into(), enabled: true });
+        assert_eq!(t.find("b").unwrap().kind, Kind::Button { label: "go".into(), enabled: true, strong: false });
+        assert_eq!(t.find("o").unwrap().kind, Kind::Button { label: "on".into(), enabled: false, strong: true });
         assert_eq!(t.find("f").unwrap().kind, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
         assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false, slim: false });
         assert_eq!(t.find("p").unwrap().kind, Kind::Progress { value: None });

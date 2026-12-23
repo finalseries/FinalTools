@@ -36,7 +36,7 @@ use std::time::Instant;
 use ft_plugin_core::protocol::Level;
 use ft_plugin_core::ui::{self, Kind, ListRow, Node, RowButton, TextStyle, Tile, TileState, Tree};
 use gpui::{
-    canvas, div, img, prelude::*, px, relative, uniform_list, AnyElement, App, Bounds, Context, DispatchPhase, ElementId, Entity, ExternalPaths,
+    canvas, div, img, prelude::*, px, relative, uniform_list, AnyElement, App, Bounds, BoxShadow, Context, DispatchPhase, ElementId, Entity, ExternalPaths,
     FocusHandle, Focusable, FontWeight, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollHandle, ScrollStrategy, SharedString, Subscription,
     UniformListScrollHandle, Window,
 };
@@ -73,6 +73,8 @@ pub const LARGE_PICTURE_HEIGHT: f32 = 300.0;
 /// A gallery's tile: the picture's place, and the line under it.
 pub const TILE_PICTURE: f32 = 104.0;
 pub const TILE_HEIGHT: f32 = TILE_PICTURE + SMALL_LINE + 6.0;
+/// The box of an icon in a row: wide enough that a name drawn as a logo can be read.
+pub const ICON_BOX: (f32, f32) = (40.0, 24.0);
 pub const DIVIDER_HEIGHT: f32 = 1.0;
 /// The notice strip under the tree, when the plug-in sent one.
 pub const NOTICE_HEIGHT: f32 = 24.0;
@@ -159,6 +161,7 @@ fn node_height(node: &Node) -> f32 {
         Kind::Progress { .. } => PROGRESS_HEIGHT,
         Kind::Slider { .. } => SLIDER_HEIGHT,
         Kind::Picture { caption, large, .. } => picture_height(*large) + if caption.is_empty() { 0.0 } else { SMALL_LINE },
+        Kind::Icon { .. } => ICON_BOX.1,
         Kind::Divider => DIVIDER_HEIGHT,
     }
 }
@@ -229,6 +232,15 @@ fn collect_focusable(node: &Node, out: &mut Vec<String>) {
         Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => out.push(node.id.clone()),
         _ => {}
+    }
+}
+
+/// The first slider that is enabled, in the tree's order.
+pub(crate) fn first_slider(node: &Node) -> Option<&str> {
+    match &node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter().find_map(first_slider),
+        Kind::Slider { enabled: true, .. } => Some(&node.id),
+        _ => None,
     }
 }
 
@@ -344,11 +356,13 @@ enum Step {
     Prev,
 }
 
-/// A key as the window got it: its name and whether Shift was down.
+/// A key as the window got it: its name, whether Shift was down, and whether the input box has the focus and no use for
+/// Left and Right: no text, or one that Enter was pressed on and that is still selected.
 #[derive(Clone, Copy)]
 pub(crate) struct Stroke<'a> {
     pub key: &'a str,
     pub shift: bool,
+    pub box_idle: bool,
 }
 
 /// The panel's state across frames, owned by the input window.
@@ -481,8 +495,9 @@ impl Panel {
 
     /// Brings the state in line with the scene's tree: fields made or given their new value, lists given their
     /// first row when the selected one went, and the state of ids no longer there dropped. `true` when the control
-    /// that had the focus is gone, so the focus must go back to the input box.
-    pub(crate) fn sync(&mut self, scene: &PanelScene, host: &Rc<dyn InputHost>, window: &Window, cx: &mut Context<InputWindow>) -> bool {
+    /// that had the focus is gone, so the focus must go back to the input box. One that is of another kind now, such as a
+    /// button in whose place a text field came, keeps it.
+    pub(crate) fn sync(&mut self, scene: &PanelScene, host: &Rc<dyn InputHost>, window: &mut Window, cx: &mut Context<InputWindow>) -> bool {
         let held = self.drag.as_ref().map(|d| d.id.as_str());
         for (_, slide) in self.slides.iter_mut().filter(|(id, s)| s.behind && held != Some(id.as_str())) {
             (slide.value, slide.behind) = (slide.scale.value, false);
@@ -562,7 +577,7 @@ impl Panel {
             self.handles.entry(id).or_insert_with(|| cx.focus_handle());
         }
         self.tree = Some(scene.tree.clone());
-        focused.is_some_and(|id| !self.handles.contains_key(&id) && !self.fields.contains_key(&id))
+        focused.is_some_and(|id| self.focused(window, cx).is_none() && !self.focus(&id, window, cx))
     }
 
     /// The left button went down on slider `id`'s track, `at` this place in the window.
@@ -748,13 +763,15 @@ impl Panel {
     /// the window has already taken Esc, so what comes here is the rest. `None` from [`Took::Handled`] with a
     /// focus move to the box is told by the return of `moved_to_box`.
     pub(crate) fn key(&mut self, stroke: Stroke<'_>, tree: &Tree, in_box: bool, host: &Rc<dyn InputHost>, window: &mut Window, cx: &mut App) -> (Took, bool) {
-        let Stroke { key, shift } = stroke;
+        let Stroke { key, shift, box_idle } = stroke;
         let focused = if in_box { None } else { self.focused(window, cx) };
         if !in_box && focused.is_none() {
             // The focus is somewhere that is neither the box nor a control of ours: not this panel's key.
             return (Took::No, false);
         }
-        if let Some(id) = focused.as_deref() {
+        // With nothing in the box for the caret to go through, Left and Right are the first slider's.
+        let lent = if box_idle && !shift && matches!(key, "left" | "right") { first_slider(&tree.root) } else { None };
+        if let Some(id) = focused.as_deref().or(lent) {
             if let Some(to) = self.slides.get(id).and_then(|s| s.scale.key(s.value, key)) {
                 if !self.in_sight(id) {
                     // As Enter: nothing the person cannot see.
@@ -1051,11 +1068,12 @@ impl Panel {
                 };
                 div().w_full().text_size(px(size)).line_height(px(line)).text_color(colour).font_weight(weight).child(SharedString::from(text.clone())).into_any_element()
             }
-            Kind::Button { label, enabled } => {
+            Kind::Button { label, enabled, strong } => {
                 let handle = self.handles.get(&node.id).cloned();
                 let (host, id) = (host.clone(), node.id.clone());
                 let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
-                let enabled = *enabled;
+                let (enabled, strong) = (*enabled, *strong);
+                let on_accent = Hsla::from(t.selected_text);
                 let mut b = div()
                     .id(ElementId::Name(SharedString::from(format!("ft-plugin-button-{}", node.id))))
                     .h(px(BUTTON_HEIGHT))
@@ -1066,8 +1084,11 @@ impl Panel {
                     .rounded_full()
                     .border_1()
                     .border_color(t.line)
-                    .when(enabled, |d| d.raised(t))
-                    .when(focused, |d| d.border_color(look.accent))
+                    .when(enabled && !strong, |d| d.raised(t))
+                    .when(strong, |d| d.accented(t))
+                    .when(focused && !strong, |d| d.border_color(look.accent))
+                    // On the accent the keyboard is a line in the text's colour inside a ring.
+                    .when(focused && strong, |d| d.border_color(on_accent).shadow(vec![BoxShadow::new(px(0.0), px(0.0), look.accent).spread_radius(px(2.0))]))
                     .text_size(px(BODY_FONT))
                     .whitespace_nowrap()
                     .child(SharedString::from(label.clone()));
@@ -1075,13 +1096,13 @@ impl Panel {
                     b = b.track_focus(h);
                 }
                 b = if enabled {
-                    b.cursor_pointer().text_color(t.text).hover(|s| glass::lit(s, t, look.raised_hover)).on_click(cx.listener(move |this, _, window, cx| {
+                    b.cursor_pointer().text_color(if strong { on_accent } else { t.text.into() }).hover(|s| if strong { s.border_color(on_accent.opacity(0.6)) } else { glass::lit(s, t, look.raised_hover) }).on_click(cx.listener(move |this, _, window, cx| {
                         this.panel.focus(&id, window, cx);
                         host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id: id.clone() })));
                         cx.notify();
                     }))
                 } else {
-                    b.text_color(t.disabled)
+                    b.text_color(if strong { on_accent } else { t.disabled.into() })
                 };
                 b.into_any_element()
             }
@@ -1230,6 +1251,13 @@ impl Panel {
                         div().w_full().text_size(px(SMALL_FONT)).line_height(px(SMALL_LINE)).text_color(t.secondary).text_center().whitespace_nowrap().overflow_hidden().child(SharedString::from(caption.clone()))
                     }))
                     .into_any_element()
+            }
+            Kind::Icon { picture } => {
+                let found = scene.pictures.iter().find(|(k, _)| k == picture).map(|(_, p)| p.clone());
+                let (width, height) = (px(ICON_BOX.0), px(ICON_BOX.1));
+                // The picture's own proportions would be the element's, past the box, were none given.
+                let shape = ICON_BOX.0 / ICON_BOX.1;
+                div().w(width).h(height).children(found.map(|p| img(ImageSource::Render(p.0.clone())).w(width).h(height).aspect_ratio(shape).object_fit(ObjectFit::ScaleDown))).into_any_element()
             }
             Kind::Divider => div().w_full().h(px(DIVIDER_HEIGHT)).bg(t.line).into_any_element(),
         };
@@ -1668,8 +1696,8 @@ mod tests {
                 Kind::Column {
                     children: vec![
                         node("t", Kind::Text { text: "x".into(), style: TextStyle::Body }),
-                        node("off", Kind::Button { label: "x".into(), enabled: false }),
-                        node("row", Kind::Row { children: vec![node("f", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }), node("go", Kind::Button { label: "x".into(), enabled: true })] }),
+                        node("off", Kind::Button { label: "x".into(), enabled: false, strong: false }),
+                        node("row", Kind::Row { children: vec![node("f", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }), node("go", Kind::Button { label: "x".into(), enabled: true, strong: false })] }),
                         node("empty", Kind::List { rows: vec![] }),
                         node("l", Kind::List { rows: vec![ListRow { id: "a".into(), icon: None, title: "a".into(), subtitle: String::new(), right: String::new(), buttons: vec![] }] }),
                         node("zone", Kind::DropZone { label: "x".into(), accept: vec![], multiple: false, slim: false }),
@@ -1707,11 +1735,11 @@ mod tests {
     #[test]
     fn the_wanted_height_adds_the_column_and_takes_the_tallest_of_a_row() {
         let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None };
-        let one = scene(node("b", Kind::Button { label: "x".into(), enabled: true }));
+        let one = scene(node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }));
         assert_eq!(wanted_height(&one), 2.0 * PAD + BUTTON_HEIGHT);
-        let column = scene(node("c", Kind::Column { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true }), node("d", Kind::Divider)] }));
+        let column = scene(node("c", Kind::Column { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }), node("d", Kind::Divider)] }));
         assert_eq!(wanted_height(&column), 2.0 * PAD + BUTTON_HEIGHT + GAP + DIVIDER_HEIGHT);
-        let row = scene(node("r", Kind::Row { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true }), node("z", Kind::DropZone { label: "x".into(), accept: vec![], multiple: false, slim: false })] }));
+        let row = scene(node("r", Kind::Row { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }), node("z", Kind::DropZone { label: "x".into(), accept: vec![], multiple: false, slim: false })] }));
         assert_eq!(wanted_height(&row), 2.0 * PAD + ZONE_HEIGHT);
         let rows: Vec<ListRow> = (0..40).map(|i| ListRow { id: format!("r{i}"), icon: None, title: String::new(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
         let list = scene(node("l", Kind::List { rows }));
