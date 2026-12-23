@@ -195,12 +195,16 @@ impl Scale {
     }
 
     /// The number nearest to this part of the track: one a whole count of steps from `min`, or `max`.
-    fn at(&self, part: f32) -> i32 {
-        let far = f64::from(part.clamp(0.0, 1.0)) * (f64::from(self.max) - f64::from(self.min));
+    fn at(&self, part: f64) -> i32 {
+        let far = part.clamp(0.0, 1.0) * (f64::from(self.max) - f64::from(self.min));
         let stepped = (f64::from(self.min) + (far / f64::from(self.step)).round() * f64::from(self.step)).min(f64::from(self.max));
         let far = f64::from(self.min) + far;
         // Exact: every whole number of 32 bits is one of these.
         if f64::from(self.max) - far < (far - stepped).abs() { self.max } else { stepped as i32 }
+    }
+
+    fn reaches(&self, value: i32) -> bool {
+        (self.min..=self.max).contains(&value)
     }
 
     /// Where a key takes it from `value`; none for a key that is not a slider's.
@@ -446,18 +450,17 @@ impl Panel {
                 }
             }
         }
-        // Sliders: as the fields, and one the pointer holds stays under it.
+        // Sliders: as the fields, and one the pointer holds stays under it, unless it no longer goes there.
         self.slides.retain(|id, _| scales.contains_key(id));
-        if self.drag.as_ref().is_some_and(|d| !scales.get(&d.id).is_some_and(|s| s.enabled)) {
+        if self.drag.as_ref().is_some_and(|d| !scales.get(&d.id).is_some_and(|s| s.enabled && self.slides.get(&d.id).is_some_and(|slide| s.reaches(slide.value)))) {
             self.drag = None;
         }
         for (id, scale) in scales {
             let held = self.drag.as_ref().is_some_and(|d| d.id == id);
             let slide = self.slides.entry(id).or_insert(Slide { scale, value: scale.value });
-            if !held && (slide.scale.value != scale.value || !scale.enabled) {
+            if !held && (slide.scale.value != scale.value || !scale.enabled) || !scale.reaches(slide.value) {
                 slide.value = scale.value;
             }
-            slide.value = slide.value.clamp(scale.min, scale.max);
             slide.scale = scale;
         }
         // Lists: the selected row stays while it is there; otherwise the first row.
@@ -499,14 +502,14 @@ impl Panel {
     fn dragged(&mut self, x: Pixels, host: &Rc<dyn InputHost>) -> bool {
         let Some(drag) = &mut self.drag else { return false };
         let (Some(slide), Some(track)) = (self.slides.get_mut(&drag.id), self.drawn.borrow().get(&track_of(&drag.id)).copied()) else { return false };
-        let room = f32::from(track.size.width) - THUMB;
+        let room = f64::from(f32::from(track.size.width) - THUMB);
         if room <= 0.0 {
             return false;
         }
         if drag.at.replace(x) == Some(x) {
             return false;
         }
-        let to = slide.scale.at((f32::from(x - drag.grab - track.left()) - THUMB / 2.0) / room);
+        let to = slide.scale.at(f64::from(f32::from(x - drag.grab - track.left()) - THUMB / 2.0) / room);
         if to == slide.value {
             return false;
         }
@@ -1317,6 +1320,7 @@ mod tests {
         assert_eq!([0.0, 0.2, 0.3, 0.9, 0.96, 1.0].map(|p| odd.at(p)), [1, 1, 6, 11, 12, 12]);
         assert_eq!(scale(0, 7, 50).at(0.4), 0);
         assert_eq!(scale(0, 7, 50).at(0.6), 7);
+        assert_eq!(scale(0, 2_000_000_000, 1).at(90.0 / 100.0), 1_800_000_000);
         let whole = scale(i32::MIN, i32::MAX, 1);
         assert_eq!([0.0, 1.0].map(|p| whole.at(p)), [i32::MIN, i32::MAX]);
         assert_eq!([whole.part(i32::MIN), whole.part(i32::MAX), percent.part(25)], [0.0, 1.0, 0.25]);

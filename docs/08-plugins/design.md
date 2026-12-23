@@ -202,7 +202,7 @@ plug-in that redraws on every keystroke does not fight the person. An icon of a 
 A slider's `min` is under its `max`, its `value` between them and its `step` at least 1; anything else is a fault. The
 person can set `min` and each whole count of steps from it (the keys count from where the slider is), and always `max`,
 even where no step comes to it. The number follows the pointer without waiting for the plug-in, and a tree that comes while
-the person drags does not move the thumb; afterwards it moves when the tree's `value` is another than the tree before said,
+the person drags does not move the thumb, unless the slider no longer reaches it there, which ends the drag; afterwards it moves when the tree's `value` is another than the tree before said,
 like a text field's text. A `slid` that still waits for a busy plug-in gives way to a newer one of the same slider, so a
 plug-in that is slow is told fewer numbers, not late ones, and the last is always told, unless the slider meanwhile went,
 was disabled or no longer reaches it.

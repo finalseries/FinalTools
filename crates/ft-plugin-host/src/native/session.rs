@@ -360,8 +360,10 @@ impl Session {
     /// them, and neither are the numbers its sliders do not take.
     fn forget_texts(&mut self) {
         let tree = self.tree.as_ref();
-        let takes = |id: &str, value: i32| matches!(tree.and_then(|t| t.find(id)).map(|n| &n.kind), Some(Kind::Slider { min, max, enabled: true, .. }) if (*min..=*max).contains(&value));
-        self.queue.retain(|o| if let Outgoing::Message(ToPlugin::Event { event: Event::Slid { id, value, .. } }, _) = o { takes(id, *value) } else { true });
+        self.queue.retain(|o| match o {
+            Outgoing::Message(ToPlugin::Event { event: Event::Slid { id, value, .. } }, _) => tree.is_some_and(|t| t.slides_to(id, *value)),
+            _ => true,
+        });
         let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !self.shows(typed)).map(|(at, _)| at).collect();
         // From the back, so that the places before stay.
         for at in gone {

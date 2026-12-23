@@ -1276,6 +1276,30 @@ mod tests {
         cx.simulate_mouse_up(held, MouseButton::Left, none);
         assert_eq!(host.told(), [slid(50, true)]);
 
+        // The slider goes no further than here any more: it is where the plug-in has it, which hears of no number the
+        // person did not choose.
+        let to = |max| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 0, min: 0, max, step: 1, shown: true, unit: "%".into(), enabled: true })] }) };
+        *host.tree.borrow_mut() = Some(Rc::new(to(100)));
+        redraw(cx, &view, window);
+        cx.simulate_mouse_down(place(0.0), MouseButton::Left, none);
+        cx.simulate_mouse_move(place(0.8), left, none);
+        assert_eq!(host.told(), [slid(80, false)]);
+        *host.tree.borrow_mut() = Some(Rc::new(to(50)));
+        redraw(cx, &view, window);
+        assert_eq!(at("a", cx), 0);
+        cx.simulate_mouse_up(place(0.8), MouseButton::Left, none);
+        assert_eq!(host.told(), []);
+
+        // On a long scale the number is exact to the step: 90 of 100 units along.
+        let long = node("a", Kind::Slider { value: 0, min: 0, max: 2_000_000_000, step: 1, shown: false, unit: String::new(), enabled: true });
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![long] }) }));
+        redraw(cx, &view, window);
+        let long = track("a", cx);
+        let along = ((f32::from(long.size.width) - 16.0) * 0.9).round();
+        cx.simulate_click(point(long.left() + px(8.0 + along), long.center().y), none);
+        let exact = (f64::from(along) / f64::from(f32::from(long.size.width) - 16.0) * 2e9).round() as i32;
+        assert_eq!(host.told(), [slid(exact, false), slid(exact, true)]);
+
         // Taken and let go where it was, while the plug-in puts it elsewhere.
         *host.tree.borrow_mut() = Some(Rc::new(tree(41, 30)));
         redraw(cx, &view, window);

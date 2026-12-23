@@ -251,6 +251,12 @@ fn text_ok(s: &str, max: usize) -> bool {
 }
 
 impl Tree {
+    /// Whether slider `id` is there, enabled, and reaches `value`. What the person set on an older tree counts no more
+    /// otherwise.
+    pub fn slides_to(&self, id: &str, value: i32) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Slider { min, max, enabled: true, .. }) if (min..=max).contains(&&value))
+    }
+
     /// The shape check: counts, depth, ids and texts within their limits. Nothing about meaning.
     pub fn check(&self) -> Result<(), Fault> {
         let mut seen = Vec::new();
@@ -448,6 +454,14 @@ mod tests {
         for (value, min, max, step, unit) in [(0, 0, 0, 1, ""), (1, 2, 1, 1, ""), (101, 0, 100, 1, ""), (-1, 0, 100, 1, ""), (0, 0, 100, 0, ""), (0, 0, 100, 1, "123456789"), (0, 0, 100, 1, "a\nb"), (0, 0, 100, 1, "a\u{2028}b"), (0, 0, 100, 1, "\u{2029}")] {
             assert_eq!(slider(value, min, max, step, unit), Err(Fault::Slider("n".into())), "{value} {min} {max} {step} {unit}");
         }
+    }
+
+    #[test]
+    fn a_slider_that_is_there_and_enabled_goes_from_its_min_to_its_max() {
+        let tree = |enabled| Tree { root: node("n", Kind::Slider { value: 0, min: -5, max: 5, step: 1, shown: false, unit: String::new(), enabled }) };
+        assert_eq!([-6, -5, 5, 6].map(|v| tree(true).slides_to("n", v)), [false, true, true, false]);
+        assert!(!tree(false).slides_to("n", 0) && !tree(true).slides_to("m", 0));
+        assert!(!Tree { root: node("n", Kind::Divider) }.slides_to("n", 0));
     }
 
     #[test]
