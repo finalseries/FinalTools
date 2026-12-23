@@ -1433,6 +1433,8 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         use std::sync::atomic::AtomicUsize;
 
+        use ft_win_common::files::temps;
+
         use ft_actions_core::registry::{Builtin, CONTENT, NAMED};
         use ft_common::summon::Hotkeys;
         use ft_launcher_core::catalog::EntryKey;
@@ -2336,8 +2338,8 @@ mod tests {
             let h = Hand::started("f06-backoff", &pinned(10));
             std::fs::write(h.path(g), "{").unwrap();
             h.check(g).unwrap_err();
-            let block = h.dir.join("settings.json.tmp");
-            std::fs::create_dir_all(&block).unwrap();
+            let block = h.path(g);
+            temps(&block).for_each(|t| std::fs::create_dir(t).unwrap());
             let writer = h.spawn_writer();
             h.save(&pinned(13)).unwrap();
             assert!(wait_for(Duration::from_secs(5), || {
@@ -2345,7 +2347,7 @@ mod tests {
                 p.kept.len() == 1 && !p.busy && !p.files.is_empty()
             }));
             assert!(!h.shared.pending.lock().unwrap().kept[0].saved);
-            std::fs::remove_dir(&block).unwrap();
+            temps(&block).for_each(|t| std::fs::remove_dir(t).unwrap());
             let start = Instant::now();
             assert!(h.flusher().flush(Duration::from_millis(900)), "woken, not waiting out the back-off");
             assert!(start.elapsed() < Duration::from_millis(900));
@@ -2361,8 +2363,8 @@ mod tests {
         fn a_stop_with_a_failing_write_loses_it_after_the_last_try() {
             let g = Group::Preferences;
             let h = Hand::started("stop-lost", &val(g, 10));
-            let block = h.dir.join(format!("{}.tmp", g.file()));
-            std::fs::create_dir_all(&block).unwrap();
+            let block = h.path(g);
+            temps(&block).for_each(|t| std::fs::create_dir(t).unwrap());
             h.save(&val(g, 11)).unwrap();
             h.stop();
             h.spawn_writer().join().unwrap();
@@ -2370,7 +2372,7 @@ mod tests {
             assert!(p.lost && !p.busy && p.files.is_empty());
             drop(p);
             assert!(!h.flusher().flush(Duration::from_millis(100)));
-            std::fs::remove_dir(&block).unwrap();
+            temps(&block).for_each(|t| std::fs::remove_dir(t).unwrap());
             assert_eq!(h.on_disk(g), val(g, 10));
         }
 
@@ -2433,8 +2435,8 @@ mod tests {
         fn f08_the_kept_notice_says_saved_only_after_the_write_succeeded() {
             let g = Group::Launcher;
             let h = Hand::started("f08", &pinned(10));
-            let block = h.dir.join("settings.json.tmp");
-            std::fs::create_dir_all(&block).unwrap();
+            let block = h.path(g);
+            temps(&block).for_each(|t| std::fs::create_dir(t).unwrap());
             std::fs::write(h.path(g), "{").unwrap();
             h.check(g).unwrap_err();
             h.save(&pinned(11)).unwrap();
@@ -2443,7 +2445,7 @@ mod tests {
             assert_eq!(kept.len(), 1);
             assert!(!kept[0].saved);
             assert!(!h.path(g).exists());
-            std::fs::remove_dir(&block).unwrap();
+            temps(&block).for_each(|t| std::fs::remove_dir(t).unwrap());
             assert_eq!(h.round(), vec![Step::Written], "the retry writes without reading: the file was moved");
             assert!(h.take_kept().is_empty(), "renamed once, announced once");
             assert_eq!(h.on_disk(g), pinned(11));
@@ -3209,19 +3211,19 @@ mod tests {
             assert_eq!(l1_start(&h), (true, Value::Clipboard(wrote)));
         }
 
-        /// L1 (b): the first write of `clipboard.json` is refused (a folder where its temporary file goes) under the
+        /// L1 (b): the first write of `clipboard.json` is refused (folders where its temporary file goes) under the
         /// real writer loop: the record stays open while the save is unconfirmed, the old file stays; once the retry
         /// can write, the next flow's call closes it and the file holds the limits the run reported.
         #[test]
         fn l1_b_a_refused_write_keeps_the_record_until_the_retry_wrote() {
             let (h, wrote, lowered) = l1_run("l1-b");
-            let blocker = h.path(Group::Clipboard).with_extension("json.tmp");
-            std::fs::create_dir(&blocker).unwrap();
+            let blocker = h.path(Group::Clipboard);
+            temps(&blocker).for_each(|t| std::fs::create_dir(t).unwrap());
             let writer = h.spawn_writer();
             assert!(!close_journal_on_disk(&h.dir, &h.files, &h.shared, Duration::from_millis(300)));
             assert!(h.dir.join(journal::MANIFEST).exists(), "unconfirmed: the record stays");
             assert_eq!(h.on_disk(Group::Clipboard), Value::Clipboard(wrote), "the old file");
-            std::fs::remove_dir(&blocker).unwrap();
+            temps(&blocker).for_each(|t| std::fs::remove_dir(t).unwrap());
             assert!(close_journal_on_disk(&h.dir, &h.files, &h.shared, Duration::from_secs(5)), "the next flow's call, once the retry wrote");
             assert!(!h.dir.join(journal::MANIFEST).exists());
             assert_eq!(h.on_disk(Group::Clipboard), Value::Clipboard(lowered));

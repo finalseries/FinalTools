@@ -619,7 +619,7 @@ fn a_flush_after_a_stop_that_lost_a_save_fails() {
         let t = Temp::new("flush-lost");
         let store = Store::open(&t.0).unwrap();
         if blocked {
-            t.dir(&format!("{USER_DATA_FILE}.tmp"));
+            ft_win_common::files::temps(&t.0.join(USER_DATA_FILE)).for_each(|t| std::fs::create_dir(t).unwrap());
         }
         store.save_user_data(&UserData::default());
         let flusher = store.flusher();

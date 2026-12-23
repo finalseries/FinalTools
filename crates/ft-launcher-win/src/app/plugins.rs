@@ -1197,15 +1197,24 @@ type Task = Box<dyn FnMut() -> Turn>;
 impl Runner {
     /// Runs `turn` until it ends: on a thread named `name`, waiting for work (`turn(true)`), or as one of the test's
     /// loops (`turn(false)`). `false` when the thread could not start.
-    fn run(&self, name: String, mut turn: impl FnMut(bool) -> Turn + Send + 'static) -> bool {
+    fn run(&self, name: String, turn: impl FnMut(bool) -> Turn + Send + 'static) -> bool {
+        self.run_in(name, false, turn)
+    }
+
+    /// [`Runner::run`], the thread in a COM apartment of its own when `com`.
+    fn run_in(&self, name: String, com: bool, mut turn: impl FnMut(bool) -> Turn + Send + 'static) -> bool {
         match self {
-            Runner::Threads => match std::thread::Builder::new().name(name.clone()).spawn(move || while turn(true) != Turn::Ended {}) {
-                Ok(_) => true,
-                Err(e) => {
+            Runner::Threads => {
+                let thread = move || {
+                    let _apartment = com.then(crate::util::Apartment::enter);
+                    while turn(true) != Turn::Ended {}
+                };
+                let started = std::thread::Builder::new().name(name.clone()).spawn(thread);
+                if let Err(e) = &started {
                     log(&format!("plugins: the thread {name} could not start ({e})"));
-                    false
                 }
-            },
+                started.is_ok()
+            }
             #[cfg(test)]
             Runner::Steps(tasks) => {
                 tasks.borrow_mut().push(Box::new(move || turn(false)));
@@ -1633,16 +1642,12 @@ enum Out {
 /// What the loops that share one kind of work take their jobs from: whichever is free takes the next.
 type Jobs = Mutex<mpsc::Receiver<IoJob>>;
 
-/// The plug-ins' I/O loop (`plugin-io`, holding a COM apartment for Explorer) or one of the HTTP loops (`plugin-http`,
+/// The plug-ins' I/O loop (`plugin-io`, in a COM apartment for Explorer) or one of the HTTP loops (`plugin-http`,
 /// so a slow server holds up no read or write): one job a turn, its result to the window and a wake after it. A job whose
 /// generation is not the live one is not carried out (nothing is read, written, shown or sent for a session that
 /// stopped) and comes back skipped; a request on its way stops at its next round once its generation went.
-fn worker(jobs: Arc<Jobs>, live: Arc<AtomicU64>, back: mpsc::Sender<Back>, wake: Wake, system: System, com: bool) -> impl FnMut(bool) -> Turn + Send + 'static {
-    let mut apartment = None;
+fn worker(jobs: Arc<Jobs>, live: Arc<AtomicU64>, back: mpsc::Sender<Back>, wake: Wake, system: System) -> impl FnMut(bool) -> Turn + Send + 'static {
     move |block| {
-        if block && com && apartment.is_none() {
-            apartment = Some(crate::util::Apartment::enter());
-        }
         // The loops wait for a job one at a time, and none of them while it does one.
         let next = {
             let rx = jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2669,8 +2674,8 @@ impl Plugins {
     }
 
     fn start_worker(&self, name: &str, jobs: &Arc<Jobs>, com: bool) -> bool {
-        let turn = worker(jobs.clone(), self.live.clone(), self.results_to.clone(), self.wake.clone(), self.system.clone(), com);
-        self.runner.run(name.into(), turn)
+        let turn = worker(jobs.clone(), self.live.clone(), self.results_to.clone(), self.wake.clone(), self.system.clone());
+        self.runner.run_in(name.into(), com, turn)
     }
 
     /// The dropped files the tree shows as pictures and that are not decoded yet: as many as the limits let start

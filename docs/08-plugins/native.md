@@ -59,7 +59,8 @@ anything is allocated.
 is what a background plug-in, a timer or a long piece of work on a thread needs.
 
 **`done` keeps the host's order.** After handling a host message the plug-in's SDK sends `done`, and the host sends the next
-message only then. So what `PluginLoop` does now stays true: typed text waiting for a busy plug-in is merged, an event made
+message only then. Before handling one it sends `taken`: what was sent before that was sent without knowing of the message, so
+a tree or a `close` from a thread that had no panel is not taken for the panel that opens just then. So what `PluginLoop` does now stays true: typed text waiting for a busy plug-in is merged, an event made
 on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Frames sent unasked may come between, and one that
 sends them all the time is still handed what waits for it: after each look at what it sent, a waiting message goes first.
 
@@ -119,7 +120,7 @@ FinalTools, and a writer thread with a bounded queue. That code moves to `ft-win
 | Crash | The pipe closes without `quit`: the panel stays to say 插件意外退出, until the person closes it. FinalTools goes on |
 
 Fuel slices, memory and table limits go with the engine. The bounds on what a plug-in can make **the host** hold stay: frame
-sizes, pictures, requests on their way, `Books`. Answers wait for a plug-in that is still at work: they count as requests on
+sizes, pictures, requests on their way, `Books`, and the newest 4096 files written, which are the ones a `reveal` opens. Answers wait for a plug-in that is still at work: they count as requests on
 their way until it has them, and their bytes together are no more than one frame's payload. One past that is `failed`, or
 `too_large` for a response. Time a plug-in waits because FinalTools has not read what it sent is not counted against it.
 

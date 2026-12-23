@@ -979,12 +979,12 @@ mod tests {
         std::fs::create_dir_all(ft_clip_win::store::clipboard_dir(&d)).unwrap();
         let old = Record { applied: Limits { max_items: 3, ..Limits::MAX }, told: None };
         assert!(write_record(&d, old));
-        // The write goes through `clipboard-hold.json.tmp`; a folder there makes it fail.
-        let tmp = record_file(&d).with_extension("json.tmp");
-        std::fs::create_dir_all(&tmp).unwrap();
+        // With no name left for the new file the write fails.
+        let blocked = || ft_win_common::files::temps(&record_file(&d)).collect::<Vec<_>>();
+        blocked().iter().for_each(|t| std::fs::create_dir(t).unwrap());
         assert!(!write_record(&d, Record { applied: Limits::MAX, told: None }));
         assert!(!record_file(&d).exists(), "the older record is removed");
-        std::fs::remove_dir_all(&tmp).unwrap();
+        blocked().iter().for_each(|t| std::fs::remove_dir(t).unwrap());
         let ten = ClipSettings { max_items: 10, ..ClipSettings::default() };
         hold_from(&d, &[]);
         assert_eq!(engine_view(ten), Limits::MAX.on(ten), "unknown over a history: the maxima");
