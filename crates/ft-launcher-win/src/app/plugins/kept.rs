@@ -347,12 +347,17 @@ pub fn stays(data_dir: &Path, id: &str) {
 
 /// Plug-in `id` was removed: the folder its program worked in is set aside at once, so that one installed again a
 /// moment later starts with nothing. What there is to delete; none when there was no folder. One that will not move is an
-/// error, and stays noted as such ([`settle`]) until a try that moves it.
+/// error, and stays noted as such ([`settle`]) until a try that moves it. A file in it that somebody has open for a
+/// moment, as a virus scanner does, is waited for as at an install.
 pub fn set_aside(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
+    set_aside_by(data_dir, id, |from, to| StdFs.rename(from, to))
+}
+
+fn set_aside_by(data_dir: &Path, id: &str, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<Option<PathBuf>> {
     let folder = folder_of(data_dir, id);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let gone = data_dir.join(FOLDER).join(format!("{id}.{now}.{GONE}"));
-    let moved = match std::fs::rename(&folder, &gone) {
+    let moved = match rename(&folder, &gone) {
         Ok(()) => Some(gone),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
@@ -419,7 +424,8 @@ pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) -> Vec<PathBuf> 
         if path.is_dir() {
             match path.extension().and_then(|e| e.to_str()) {
                 Some(GONE) => folders.push(path),
-                None if !installed(id) => folders.extend(set_aside(data_dir, id).ok().flatten()),
+                // Tried once: the start waits for nobody, and the next one tries again.
+                None if !installed(id) => folders.extend(set_aside_by(data_dir, id, |from, to| std::fs::rename(from, to)).ok().flatten()),
                 _ => {}
             }
             continue;
@@ -743,6 +749,15 @@ mod tests {
         std::fs::write(folder.join("db"), b"old").unwrap();
         assert_eq!(settle(&dir, "p").unwrap(), None, "nothing was removed");
         let held = std::fs::File::open(folder.join("db")).unwrap();
+        // Let go of in time, it moves.
+        std::fs::create_dir_all(folder_of(&dir, "soon")).unwrap();
+        let soon = std::fs::File::create(folder_of(&dir, "soon").join("db")).unwrap();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(soon);
+        });
+        assert!(set_aside(&dir, "soon").unwrap().is_some());
+        letting_go.join().unwrap();
         assert!(set_aside(&dir, "p").is_err());
         assert!(settle(&dir, "p").is_err() && folder.join("db").exists(), "still in the way");
         sweep(&dir, &|_| false);
