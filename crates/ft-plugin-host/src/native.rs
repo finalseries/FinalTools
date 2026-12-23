@@ -367,18 +367,21 @@ impl Host {
         if self.handling.is_some() || !matches!(self.state, State::Running) {
             return;
         }
-        let now = self.inbox.state().now();
+        let mut opens = false;
         let frame = match self.session.hand_over() {
             Some(Outgoing::Message(message, payload)) => {
-                if let ToPlugin::Open { .. } = message {
-                    self.opened = Some(now);
-                }
+                opens = matches!(message, ToPlugin::Open { .. });
                 wire::to_plugin(&message, &payload)
             }
             Some(Outgoing::Own(message)) => wire::to_plugin(&message, &[]),
             Some(Outgoing::Theme(dark)) => wire::encode(&ToProcess::Theme { dark }, &[]),
             None => return,
         };
+        // Not before the frame is made: that may take a while, and is not the plug-in's time.
+        let now = self.inbox.state().now();
+        if opens {
+            self.opened = Some(now);
+        }
         self.handling = Some(now + self.limits.time_per_message);
         self.say(frame);
     }
