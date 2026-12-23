@@ -19,9 +19,9 @@
 //!
 //! These are about its process: `!where` shows the file dropped last, the working folder, the plug-in's
 //! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
-//! trees from a thread without end; `!print` prints; `!exit` ends the process; `!child` starts a program that waits and
+//! trees from a thread without end; `!print` prints; `!exit [code]` ends the process; `!child` starts a program that waits and
 //! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
-//! after.
+//! after. A plug-in with no panel is typed nothing: the command in `on-open.txt` in its folder is carried out at each `Open`.
 
 use ft_plugin_guest::core::manifest::plugin_url;
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
@@ -87,6 +87,11 @@ impl Plugin for Echo {
                     None | Some(RecordOutcome::Empty) => {}
                     Some(RecordOutcome::Data { size }) => self.typed = format!("record of {size}: {}", String::from_utf8_lossy(payload)),
                     Some(other) => self.typed = format!("record: {other:?}"),
+                }
+                if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-open.txt")) {
+                    if !self.command(&command, host) {
+                        return;
+                    }
                 }
             }
             ToPlugin::Input { text } => {
@@ -333,7 +338,8 @@ impl Echo {
                 eprintln!("nor is this");
                 self.typed = "printed".into();
             }
-            "exit" => std::process::exit(3),
+            "close" => host.close(),
+            "exit" => std::process::exit(arg.parse().unwrap_or(3)),
             "child" | "outlive" => {
                 // A program every Windows has that runs for a minute.
                 let mut command = std::process::Command::new("ping");

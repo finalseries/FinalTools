@@ -114,18 +114,27 @@ impl Keeper {
 
     /// The record as last saved, for a panel that opens. A folder without a mark is given one now, so that one put in
     /// its place later is told from it; where that fails nothing could be saved, and the plug-in is told `failed`.
+    ///
+    /// For a program that goes on and is opened again, only while the folder is the one it was started from.
     pub fn load(&mut self) -> Record {
         let _disk = disk();
-        self.opened = None;
+        let was = self.opened.take();
         let own = match self.installation() {
+            Ok(own) if was.is_some() && own != was => {
+                log(&format!("plugin {}: its folder is not the one it was started from; its record is left as it is", self.id));
+                self.opened = was;
+                return Record::Failed;
+            }
             Ok(own) => own,
             Err(e) => {
                 log(&format!("plugin {}: which installation it is could not be told ({e}); its record is left as it is", self.id));
+                self.opened = was;
                 return Record::Failed;
             }
         };
         let record = self.read(own.as_deref());
         if record == Record::Failed {
+            self.opened = was;
             return record;
         }
         match own.map_or_else(|| self.mark_folder(), Ok) {

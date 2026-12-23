@@ -145,7 +145,8 @@ after keystrokes.
   session's text, which is not in the box). A plug-in that closes itself while the window is hidden leaves the
   launcher's empty box for the next summon. The panel's memory is held until it closes, and so is the update's idle
   install (`Plugins::busy`): a restart would close the panel. The install at 退出 and at the next start is as before,
-  and ending the program ends the plug-in.
+  and ending the program ends the plug-in. A plug-in kept in the background goes on when its panel closes (`native.md`,
+  section 4).
 - **The window stays while a panel is open** (a change of 01's hide on deactivation, the coordinator's ruling of
   2026-12-19): the person opens the panel and then drags a picture in from File Explorer, whose press takes the
   activation. So while a panel is open, losing the activation to another program's window does not hide the input

@@ -3,7 +3,7 @@
 //! steps (a check or a download on a short-lived thread, the installer, `update.json`, a notice, the pages) and
 //! answers the two pages' hooks. It reaches the one address of [`ft_update_core::manifest::RELEASES`] (a test build
 //! may be pointed at a loopback server of the test's own); the launcher's only other network is a plug-in's requests
-//! (`plugins.rs`, 08-plugins), to the `https` hosts its manifest lists and never from a test build.
+//! (`plugins.rs`, 08-plugins), never from a test build.
 //!
 //! Network (rule 2): a normal build reaches [`ft_update_core::manifest::RELEASES`] unless 03's gate says it is a
 //! development build; a test build reaches only a loopback server named in its `update-test.txt`, and without one it
@@ -640,6 +640,8 @@ fn install(version: &Version, file: &Path, asked: bool) {
             log(&format!("update: {SHOW_FILE} not written ({e}); the new version starts without its window"));
         }
     }
+    // The plug-ins that run in the background end by themselves, before they are ended with this program.
+    super::with(|a| a.plugins.end_all());
     #[cfg(not(feature = "desktop-tests"))]
     let ok = match ft_update_win::installer::start(file, &log_file) {
         Ok(pid) => {
@@ -658,6 +660,7 @@ fn install(version: &Version, file: &Path, asked: bool) {
     };
     if !ok {
         let _ = std::fs::remove_file(&show);
+        super::with(|a| a.plugins.resume());
     }
     run(drive(|u, now| u.install_started(now, ok)));
 }

@@ -237,7 +237,8 @@ the page under 刷新失败 and the reason; it is never shown as freshly fetched
 FinalTools / 插件尚未更新), and for the selected row its details, the keywords, 此插件会在后台持续运行 where it does, the source,
 插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件 (`text::TRUST`), and 安装 or 更新. 已安装: 检查插件更新, the list (a mark
 尚未允许 / 状态未知 / 已停用 / 可更新; the folders that do not load after the rest, marked 无法加载 with the reason, or 需要更新插件),
-and for the selected row its details (with an update: the same lines as before a first install), the keywords field
+and for the selected row its details (with an update: the same lines as before a first install), the switch 在后台运行 for one made
+to run all the time, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
 with 保存关键字 (Enter saves too; a refusal shows under the
 field, Esc puts the saved text back) and 恢复默认关键字, then 停用/启用, 更新 and 移除…, which asks inline (确定移除…,
 移除 and 取消, the keyboard on 取消). An update (更新 on 已安装, or on an updatable row of 商店) whose new version runs

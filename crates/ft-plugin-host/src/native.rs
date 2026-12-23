@@ -139,6 +139,16 @@ impl Ender {
         let _ = self.job.end();
     }
 
+    /// What the process ended with, once it has ended.
+    pub fn exit_code(&self) -> Option<u32> {
+        self.process.exit_code()
+    }
+
+    /// The bytes of memory that are the process's alone, while it runs.
+    pub fn memory(&self) -> Option<u64> {
+        self.process.memory()
+    }
+
     /// Whether the process is gone, waiting for that up to `limit`.
     pub fn gone(&self, limit: Duration) -> bool {
         self.process.wait(Some(limit))
@@ -192,7 +202,7 @@ impl Host {
         Ok(host)
     }
 
-    /// The process's number, for `AllowSetForegroundWindow` and its memory.
+    /// The process's number, for `AllowSetForegroundWindow`.
     pub fn pid(&self) -> u32 {
         self.process.id()
     }

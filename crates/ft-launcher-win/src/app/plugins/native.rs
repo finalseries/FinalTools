@@ -83,6 +83,23 @@ impl Stop {
         ender.gone(until.saturating_duration_since(Instant::now()))
     }
 
+    fn started<R>(&self, f: impl FnOnce(&Ender) -> Option<R>) -> Option<R> {
+        match &*self.process() {
+            Process::Started(ender) => f(ender),
+            _ => None,
+        }
+    }
+
+    /// What its process ended with, once it has.
+    pub fn exit_code(&self) -> Option<u32> {
+        self.started(Ender::exit_code)
+    }
+
+    /// The bytes of memory that are its process's alone, while that runs.
+    pub fn memory(&self) -> Option<u64> {
+        self.started(Ender::memory)
+    }
+
     /// One whose process never comes as far as to be ended, for the tests.
     #[cfg(test)]
     pub fn stuck() -> Stop {
@@ -131,18 +148,12 @@ pub struct Native {
 
 impl Native {
     /// Starts the plug-in's program, working in `data_dir`, which is made if it is not there. The panel is opened with
-    /// [`Native::open`].
+    /// [`Running::open`].
     pub fn start(exe: &Path, data_dir: &Path, dark: bool, limits: Limits, stop: Stop, wake: Wake) -> Result<Native, Fault> {
         std::fs::create_dir_all(data_dir).map_err(|e| Fault::Launch(format!("its folder could not be made: {e}")))?;
         let launch = Launch { exe: exe.to_path_buf(), data_dir: data_dir.to_path_buf(), dark };
         let host = stop.start(|| Host::start(&launch, limits, move || wake()))?;
         Ok(Native { host, stop, answered: false, ended: None, quitting: false, over: false, unfinished: false })
-    }
-
-    pub fn open(&mut self, record: Option<Record>) -> Result<Vec<Action>, Fault> {
-        self.may_come_forward();
-        self.host.open(record);
-        self.more()
     }
 
     /// The person did something with the plug-in: a window it opens for that may come to the front.
@@ -186,6 +197,17 @@ impl Native {
 }
 
 impl Running for Native {
+    /// One that is open, as a plug-in with windows of its own is until it ends, is told that it closed first.
+    fn open(&mut self, record: Option<Record>) -> Result<Vec<Action>, Fault> {
+        self.may_come_forward();
+        self.host.close();
+        self.host.open(record);
+        self.more()
+    }
+    fn leave(&mut self) -> Result<Vec<Action>, Fault> {
+        self.host.close();
+        self.more()
+    }
     fn input(&mut self, text: &str) -> Result<Vec<Action>, Fault> {
         self.host.input(text);
         self.more()

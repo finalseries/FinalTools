@@ -1,7 +1,6 @@
 # 08-plugins: every plug-in is a native process (2026-12-23)
 
-State: built, but for background plug-ins, plug-ins without a panel, and what 已安装 shows of a running one (section 8, pull
-request 4). Until then `panel` and `background` are read and shown, and every plug-in runs as a panel one.
+State: built (section 8, pull requests 1 to 4). The plug-in repository's part, and with it the release, is still to come.
 
 The owner's ruling of 2026-12-23: plug-ins stop being WebAssembly modules in a sandbox and become native programs, each in
 a process of its own. There is **one kind** of plug-in: no isolated level beside a trusted one, and no second runtime.
@@ -90,10 +89,11 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 A plug-in may do its own file and network work instead of using the services. They remain because they are shorter to use and
 because both published plug-ins then need no change to their logic (section 9).
 
-**With no panel open**, a plug-in's notices still pass. A tree or a picture is dropped, and a request is answered at once with
-`missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A `reveal` that is not for the event
-being handled is passed over, since a thread may be late with one; it no longer stops the plug-in. What was read before `open`
-was handed over is not for that panel either.
+**With no panel open**, a plug-in's notices still pass. A tree or a picture is dropped, and a request is answered at once
+with `missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A background plug-in can
+`save` only with its panel open; what it gathers without one it writes in its own folder. A `reveal` that is not for the
+event being handled is passed over, since a thread may be late with one; it no longer stops the plug-in. What was read before
+`open` was handed over is not for that panel either.
 
 **The SDK, `ft-plugin-guest`.** `Plugin` and `Host` keep their shape. `ft_plugin_guest::run::<Type>()` is the whole of `main`, in
 place of the WebAssembly exports. `Plugin` gains `theme` and `quit`, which do nothing unless written. A thread reads the input,
@@ -125,11 +125,21 @@ their way until it has them, and their bytes together are no more than one frame
 
 **Background plug-ins** start after FinalTools has started and its hotkey works, never before. After a crash one is started again
 after 1, 10 and 60 seconds, then left stopped with a notice until the person starts it. Ten minutes of running clears the
-count. A summon while it runs starts nothing: the panel opens in the running process.
+count. A summon while it runs starts nothing: the panel opens in the running process. Closing the panel never ends it: at work,
+it hears of the close when it is done. Any end but one FinalTools asked for is a crash, whatever the exit code. The crash of one
+whose panel is open is said in the panel; its notices with no panel open go to the notice window, with its name.
 
-**Updating FinalTools.** `Plugins::busy` counts every living plug-in, and the automatic update waits until nothing is busy. A
-background plug-in would hold it off for ever. Only an open panel, a plug-in with a request on its way, and a store step
-count from now on; background plug-ins get `quit` before the installer starts.
+**A plug-in without a panel** (`"panel": false`) gets `open` each time it is chosen, with its record and after
+`AllowSetForegroundWindow`; chosen again while it runs, it gets `close` and `open`, and brings its window forward. FinalTools
+hides the input window, as for any entry that is started. It may `save` and `notify` as long as it runs. A tree or a picture is
+dropped, and `read`, `write` and `http` are answered as with no panel open. It runs until it ends itself: exit code 0 is a
+normal end, any other is said in the notice window. `close` from it means that it is done.
+
+**Updating FinalTools.** `Plugins::busy` holds the automatic update off while a panel is open, a plug-in has a request on its way
+or is at work, a store step is under way, or a plug-in with windows of its own runs, since the person may have work in one. A
+background plug-in at rest does not count; one with windows of its own is at rest until it is opened, and again once it sent
+`close`. Before the installer starts, and at 退出, the plug-ins that run without a panel get `quit` and two seconds. If the
+installer could not be started, the background ones are started again, but for those the person ended or that were left stopped.
 
 ## 5. Installing, and what the person is told
 
@@ -151,8 +161,13 @@ count from now on; background plug-ins get `quit` before the installer starts.
   folder on it; the one FinalTools makes is on the system's drive, which is never FAT. Marks, manifest and answer are looked at once
   more right before a start, with the program held open so that neither it nor its folder is replaced until it runs. A
   `plugins.json` that cannot be read starts nothing.
-- **已安装** shows for each running plug-in its memory and 结束, and for a background one the switch 在后台运行. The memory is
-  read only while the page is open.
+- **已安装** shows for each running plug-in its private memory and 结束, and for a background one the switch 在后台运行. The memory
+  is read every two seconds, and only while the page is open. One ended with 结束 starts again when the person opens it, or with
+  FinalTools. Switched off, 在后台运行 ends the plug-in, or lets it go on until its open panel closes; from then on it runs as if
+  its manifest did not say `background`. The answer is kept in `plugins.json` (`background`) for that installation, through its
+  updates.
+- **Before the store changes a background plug-in**, it gets `quit` and its two seconds, so that it can write what it gathered;
+  a panel one is ended at once.
 
 **What this gives up, plainly.** Any installed plug-in can read what the person can: documents, the clipboard history, and
 the records of other plug-ins. AI 生图's record holds an OpenAI key or a ChatGPT sign-in. Its encryption is for the Windows
@@ -249,7 +264,8 @@ Also tried: a plug-in's folder can be renamed while its program runs.
   answer, `done` missing, a crash before `ready`, a crash while a panel is open, a helper process gone with the job, a
   program started outside the job left alone.
 - **Store.** Each package refusal; the process gone before the first rename; a hand-made folder not started, nor a copy of one that is allowed, mark and all; the move of section 8.
-- **App.** `busy` with a background plug-in idle and at work; restarts and their end; a summon while it runs.
+- **App.** `busy` with a background plug-in idle and at work; restarts and their end; a summon while it runs; panels, crashes,
+  the switch, 结束 and the store in an order picked at random, after which no panel waits for ever and no process is left over.
 - **By hand**, before release: both plug-ins through their whole use, then an upgrade from 0.6.0 with an OpenAI key saved.
 
 Goals on the machine above: first tree in 100 ms at p95, an idle panel plug-in under 2 MB of private memory, and no plug-in process
