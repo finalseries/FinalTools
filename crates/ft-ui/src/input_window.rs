@@ -1325,6 +1325,21 @@ mod tests {
         let further = (f64::from(along + 1.0) / f64::from(f32::from(long.size.width) - 16.0) * 2e9).round() as i32;
         assert_eq!(host.told(), [slid(further, false), slid(exact, false), slid(exact, true)]);
 
+        // Held while the plug-in puts it elsewhere, the release lost, and pressed again before the next frame: the thumb is
+        // still where it is seen, so it is held, not sent there; and it goes to the plug-in's number in the end.
+        let of = |value| Tree { root: node("root", Kind::Column { children: vec![slider("a", value, true)] }) };
+        *host.tree.borrow_mut() = Some(Rc::new(of(40)));
+        redraw(cx, &view, window);
+        let thumb = place(0.4);
+        cx.simulate_mouse_down(thumb, MouseButton::Left, none);
+        *host.tree.borrow_mut() = Some(Rc::new(of(80)));
+        redraw(cx, &view, window);
+        cx.simulate_mouse_down(point(thumb.x + px(5.0), thumb.y), MouseButton::Left, none);
+        assert_eq!((host.told().len(), at("a", cx)), (0, 40));
+        cx.simulate_mouse_up(point(thumb.x + px(5.0), thumb.y), MouseButton::Left, none);
+        redraw(cx, &view, window);
+        assert_eq!((host.told().len(), at("a", cx)), (0, 80));
+
         // Taken and let go where it was, while the plug-in puts it elsewhere.
         *host.tree.borrow_mut() = Some(Rc::new(tree(41, 30)));
         redraw(cx, &view, window);

@@ -229,6 +229,9 @@ impl Scale {
 struct Slide {
     scale: Scale,
     value: i32,
+    /// The plug-in put it elsewhere while it was only held: it goes there with the next frame that finds it free, so that a
+    /// press before that frame meets the thumb where it is seen.
+    behind: bool,
 }
 
 /// Where along a track, in the window, a slider's thumb has its middle: from the first place on, and for how far. In 64
@@ -417,6 +420,10 @@ impl Panel {
     /// first row when the selected one went, and the state of ids no longer there dropped. `true` when the control
     /// that had the focus is gone, so the focus must go back to the input box.
     pub(crate) fn sync(&mut self, scene: &PanelScene, host: &Rc<dyn InputHost>, window: &Window, cx: &mut Context<InputWindow>) -> bool {
+        let held = self.drag.as_ref().map(|d| d.id.as_str());
+        for (_, slide) in self.slides.iter_mut().filter(|(id, s)| s.behind && held != Some(id.as_str())) {
+            (slide.value, slide.behind) = (slide.scale.value, false);
+        }
         if self.tree.as_ref().is_some_and(|t| Rc::ptr_eq(t, &scene.tree) || **t == *scene.tree) {
             return false;
         }
@@ -465,9 +472,9 @@ impl Panel {
         }
         for (id, scale) in scales {
             let held = self.drag.as_ref().is_some_and(|d| d.id == id);
-            let slide = self.slides.entry(id).or_insert(Slide { scale, value: scale.value });
+            let slide = self.slides.entry(id).or_insert(Slide { scale, value: scale.value, behind: false });
             if !held && (slide.scale.value != scale.value || !scale.enabled) || !scale.reaches(slide.value) {
-                slide.value = scale.value;
+                (slide.value, slide.behind) = (scale.value, false);
             }
             slide.scale = scale;
         }
@@ -522,13 +529,13 @@ impl Panel {
         if to == slide.value {
             return false;
         }
-        (slide.value, drag.told) = (to, true);
+        (slide.value, slide.behind, drag.told) = (to, false, true);
         host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Slid { id: drag.id.clone(), value: to, done: false })));
         true
     }
 
     /// The pointer let go of the thumb, if it held one: the plug-in is told where it was left. A thumb that was only held
-    /// goes where the plug-in put it meanwhile. Whether it moved.
+    /// goes where the plug-in put it meanwhile. Whether it is to be drawn again for that.
     fn let_go(&mut self, host: &Rc<dyn InputHost>) -> bool {
         let Some(drag) = self.drag.take() else { return false };
         let Some(slide) = self.slides.get_mut(&drag.id) else { return false };
@@ -536,11 +543,8 @@ impl Panel {
             host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Slid { id: drag.id, value: slide.value, done: true })));
             return false;
         }
-        let moved = slide.scale.value != drag.said;
-        if moved {
-            slide.value = slide.scale.value;
-        }
-        moved
+        slide.behind |= slide.scale.value != drag.said;
+        slide.behind
     }
 
     /// Gives the focus to control `id` of the tree (a button, a slider, a text field or a list), if it is one.
@@ -682,7 +686,7 @@ impl Panel {
                     self.reveal(id);
                 } else if self.drag.as_ref().is_none_or(|d| d.id != id) {
                     if let Some(slide) = self.slides.get_mut(id).filter(|s| s.value != to) {
-                        slide.value = to;
+                        (slide.value, slide.behind) = (to, false);
                         host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Slid { id: id.to_string(), value: to, done: true })));
                     }
                 }
