@@ -13,7 +13,7 @@ use super::{
 use crate::ocr::recognizer::Read;
 use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
-    ocr::{Document, Languages, Layout, OutOfMemory, Page, Recognition},
+    ocr::{Document, Languages, Layout, OutOfMemory, Page, Recognition, TextSize},
     region::{DesktopRect, Point},
     watch::Choice,
 };
@@ -108,6 +108,8 @@ pub(super) struct State {
     theme: Cell<Theme>,
     /// The button under the pointer.
     hot: Cell<HWND>,
+    /// The one of `text_font`. Another window may have changed the settings.
+    pub(super) size: Cell<TextSize>,
     pub(super) prefs: Rc<RefCell<Recognition>>,
     pub(super) page: RefCell<Page>,
     pub(super) installed: RefCell<Languages>,
@@ -238,7 +240,7 @@ impl ResultWindow {
         let (work, dpi) = screen(origin.center)?;
         let at = place(work, dpi);
         let font = message_font(dpi)?;
-        let text_font = message_font(scaled(dpi, &stored))?;
+        let text_font = message_font(scaled(dpi, stored.size))?;
         let theme = Theme::now();
         unsafe {
             let instance = GetModuleHandleW(None).map_err(oom)?.into();
@@ -319,6 +321,7 @@ impl ResultWindow {
                 text_font: RefCell::new(text_font),
                 theme: Cell::new(theme),
                 hot: Cell::default(),
+                size: Cell::new(stored.size),
                 prefs,
                 page: RefCell::new(read.page),
                 installed: RefCell::new(read.installed),
@@ -883,7 +886,7 @@ impl State {
 
     pub(super) fn renew_font(&self) {
         let dpi = unsafe { GetDpiForWindow(self.frame) };
-        let large = scaled(dpi, &self.prefs.borrow());
+        let large = scaled(dpi, self.size.get());
         // Without memory the old ones stay readable, only at the old size.
         if let (Ok(font), Ok(text)) = (message_font(dpi), message_font(large)) {
             let old = (self.font.replace(font), self.text_font.replace(text));
@@ -1064,8 +1067,8 @@ fn bar(area: &Area, edge: i32) -> ([RECT; 5], i32) {
 const TOOL: (i32, i32) = (70, 30);
 
 /// The resolution that makes the message font as large as the user wants it.
-fn scaled(dpi: u32, prefs: &Recognition) -> u32 {
-    dpi * prefs.size.percent() as u32 / 100
+fn scaled(dpi: u32, size: TextSize) -> u32 {
+    dpi * size.percent() as u32 / 100
 }
 
 struct Menu(HMENU);
@@ -1175,7 +1178,7 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
         // https://learn.microsoft.com/en-us/windows/win32/controls/wm-ctlcoloredit
         WM_CTLCOLOREDIT => {
             let theme = s.theme.get();
-            return LRESULT(theme.control(HDC(w.0 as *mut _), theme.text, theme.field));
+            return LRESULT(theme.control(HDC(w.0 as *mut _), theme.written, theme.field));
         }
         WM_CTLCOLORSTATIC => {
             let theme = s.theme.get();

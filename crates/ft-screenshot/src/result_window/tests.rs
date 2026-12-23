@@ -932,6 +932,25 @@ fn another_layout_is_no_edit_but_can_be_undone() {
     assert!(desk.notices().is_empty());
 }
 
+/// Next to typed letters, a layout can look like one more of them.
+#[test]
+fn another_layout_is_a_step_of_its_own() {
+    let _guard = native();
+    let desk = Desk::new("AB");
+    let edit = desk.edit();
+    select(edit, 0, -1);
+    send(edit, WM_CLEAR, 0, 0);
+    type_(edit, "A");
+    act(&desk, Act::Layout(Layout::OneLine));
+    assert!(text(edit) == "AB");
+    select(edit, 2, 2);
+    type_(edit, "C");
+    act(&desk, Act::Undo);
+    assert!(text(edit) == "AB");
+    act(&desk, Act::Undo);
+    assert!(text(edit) == "A");
+}
+
 #[test]
 fn tidying_takes_the_selection_or_everything_in_one_step() {
     let _guard = native();
@@ -970,6 +989,24 @@ fn what_was_found_is_copied_without_counting_as_the_text() {
     assert_eq!(desk.taken(), ["b@c.cn\r\nd@e.cn", "https://a.cn"]);
     assert_eq!(selection(edit), (5, 17));
     assert_eq!(desk.dirty(), (1, 1));
+}
+
+#[test]
+fn nothing_is_taken_from_a_text_that_is_no_longer_there() {
+    let _guard = native();
+    let mut desk = Desk::new("a@b.cn c@d.cn");
+    let edit = desk.edit();
+    without_memory(edit, EM_GETHANDLE, || {
+        type_(edit, "x");
+        act(&desk, Act::TakeAll(Find::Mail));
+        act(&desk, Act::Take(0..6));
+        let state = desk.results.windows[0].state();
+        state.open_menu(Tool::Find, desk.child(0, windows::core::w!("BUTTON"))).unwrap();
+    });
+    desk.poll();
+    assert!(desk.taken().is_empty());
+    let notices = desk.notices();
+    assert!(notices.len() >= 3 && notices.iter().all(|n| *n == Notice::OutOfMemory), "{notices:?}");
 }
 
 #[test]
@@ -1063,6 +1100,40 @@ fn the_text_can_have_the_whole_window_and_another_size() {
     assert_eq!(desk.results.prefs().size, TextSize::Huge);
 }
 
+#[test]
+fn each_window_keeps_its_own_size_of_the_text() {
+    use windows::Win32::Graphics::Gdi::{GetObjectW, HGDIOBJ, LOGFONTW};
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    desk.add("CD");
+    let state = |i: usize| desk.results.windows[i].state();
+    let chosen = |i: usize| {
+        let entries = state(i).entries(Tool::Settings);
+        let sizes = entries.into_iter().find_map(|e| match e {
+            Entry::Sub(_, sizes) => Some(sizes),
+            _ => None,
+        });
+        sizes.unwrap().into_iter().find_map(|e| match e {
+            Entry::Item { act: Act::Size(size), checked: true, .. } => Some(size),
+            _ => None,
+        })
+    };
+    let height = || {
+        let font = send(desk.child(1, windows::core::w!("EDIT")), WM_GETFONT, 0, 0);
+        let mut of = LOGFONTW::default();
+        let size = size_of::<LOGFONTW>() as i32;
+        unsafe { GetObjectW(HGDIOBJ(font as *mut _), size, Some(std::ptr::from_mut(&mut of).cast())) };
+        of.lfHeight
+    };
+    let (size, before) = (desk.results.prefs().size, height());
+    state(0).act(Act::Size(TextSize::Huge));
+    assert_eq!((chosen(0), chosen(1)), (Some(TextSize::Huge), Some(size)));
+    // As after a change of the scale.
+    state(1).renew_font();
+    assert_eq!(height(), before);
+    assert_eq!(desk.results.prefs().size, TextSize::Huge);
+}
+
 /// The windows share the settings, and each goes by what it shows itself.
 #[test]
 fn each_window_switches_its_own_picture_and_marks() {
@@ -1144,6 +1215,14 @@ fn a_high_contrast_theme_has_only_the_colours_of_the_system() {
     let system = Theme::system();
     assert!(system.plain && !DARK.plain);
     assert_eq!(system.quiet, system.text);
+    // Each kind of ground has its own colour for text, and only that one is
+    // sure to be seen on it.
+    use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_BTNTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT};
+    let of = |index| unsafe { GetSysColor(index) };
+    let pairs = [(system.text, COLOR_BTNTEXT), (system.written, COLOR_WINDOWTEXT), (system.field, COLOR_WINDOW)];
+    for (own, index) in pairs {
+        assert_eq!(super::theme::colour(own).0, of(index));
+    }
     // Readable without one: white on the accent, and grey on the ground.
     let light = |c: [u8; 3]| c.map(u32::from).iter().sum::<u32>();
     assert!(light(DARK.quiet) > light(DARK.ground) + 300);

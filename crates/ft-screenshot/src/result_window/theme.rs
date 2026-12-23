@@ -23,7 +23,10 @@ pub(super) struct Theme {
     pub ground: Rgb,
     /// Behind the text and around the picture.
     pub field: Rgb,
+    /// On the ground.
     pub text: Rgb,
+    /// On the field.
+    pub written: Rgb,
     pub quiet: Rgb,
     pub accent: Rgb,
     pub on_accent: Rgb,
@@ -35,6 +38,7 @@ pub(super) const DARK: Theme = Theme {
     ground: [24, 28, 38],
     field: [17, 20, 28],
     text: [240, 243, 248],
+    written: [240, 243, 248],
     quiet: [168, 176, 190],
     accent: ACCENT,
     on_accent: WHITE,
@@ -85,6 +89,7 @@ impl Theme {
             ground: of(COLOR_BTNFACE),
             field: of(COLOR_WINDOW),
             text: of(COLOR_BTNTEXT),
+            written: of(COLOR_WINDOWTEXT),
             quiet: of(COLOR_BTNTEXT),
             accent: of(COLOR_HIGHLIGHT),
             on_accent: of(COLOR_HIGHLIGHTTEXT),

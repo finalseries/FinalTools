@@ -83,16 +83,15 @@ impl Choices {
     }
 }
 
+/// Nothing chosen when there is no file; `None`, logged, for one that is not known now, which is then left as it is.
 fn read(dir: &Path) -> Option<Choices> {
     let path = dir.join(FILE);
-    if std::fs::metadata(&path).ok()?.len() > MAX_BYTES {
-        log(&format!("setup: {FILE} is not the installer's; left alone"));
-        return None;
-    }
-    match std::fs::read(&path) {
+    let bytes = std::fs::metadata(&path).and_then(|m| if m.len() > MAX_BYTES { Err(std::io::Error::other("too long for the installer's")) } else { std::fs::read(&path) });
+    match bytes {
         Ok(bytes) => Some(Choices::parse(&String::from_utf8_lossy(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Choices::default()),
         Err(e) => {
-            log(&format!("setup: {FILE} could not be read ({e})"));
+            log(&format!("setup: {FILE} could not be read ({e}); left alone"));
             None
         }
     }
@@ -108,10 +107,12 @@ pub(super) fn save(dir: &Path, c: &Choices) -> std::io::Result<()> {
     ft_win_common::files::write_replace(&path, &c.text())
 }
 
-fn write(dir: &Path, c: &Choices) {
-    if let Err(e) = save(dir, c) {
+fn write(dir: &Path, c: &Choices) -> bool {
+    let saved = save(dir, c);
+    if let Err(e) = &saved {
         log(&format!("setup: {FILE} could not be updated ({e})"));
     }
+    saved.is_ok()
 }
 
 /// The hotkeys the person chose, saved, and in `settings` and `prefs` as this start uses them. Before the hotkeys are
@@ -121,10 +122,18 @@ pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut P
     if chosen.summon.is_none() && chosen.capture.is_none() && !chosen.take_back {
         return;
     }
-    let mut left = chosen.clone();
     let others = others(store.dir());
-    left.summon = chosen.summon.filter(|hk| !others.contains(hk) && chosen.capture != Some(*hk));
-    if let Some(hotkey) = left.summon {
+    let summon = chosen.summon.filter(|hk| !others.contains(hk) && chosen.capture != Some(*hk));
+    let capture = chosen.capture.filter(|hk| !others.contains(hk) && *hk != summon.unwrap_or(settings.hotkey));
+    let mut left = Choices { summon, capture, ..chosen.clone() };
+    // The summon may get the combination that the capture gives up. Then the capture's goes first, and while that one
+    // waits, so does the summon's: only one of the two would get it.
+    let given_up = summon.is_some_and(|hk| [false, true].iter().any(|by_default| shot_settings::capture_of(store.dir(), *by_default) == Some(hk)));
+    if let Some(hk) = capture.filter(|_| given_up) {
+        left.capture = left.capture.filter(|_| !shot_settings::choose_capture(store, hk));
+    }
+    let held = given_up && left.capture.is_some();
+    if let Some(hotkey) = left.summon.filter(|_| !held) {
         let next = Settings { hotkey, ..settings.clone() };
         if store.save(Value::Launcher(next.clone())).is_ok() {
             *settings = next;
@@ -142,20 +151,25 @@ pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut P
         left.take_back = left.take_back && !prefs.take_back_summon;
     }
     // While the summon chosen with it was refused, the capture's may still be the summon's.
-    if left.summon.is_none_or(|hk| hk == settings.hotkey) {
-        left.capture = chosen.capture.filter(|hk| !others.contains(hk) && *hk != settings.hotkey);
-        if left.capture.is_some_and(|hk| shot_settings::choose_capture(store, hk)) {
-            left.capture = None;
-        }
+    if left.summon.is_none_or(|hk| hk == settings.hotkey) && left.capture.is_some_and(|hk| shot_settings::choose_capture(store, hk)) {
+        left.capture = None;
     }
     let waits = left.summon.is_some() || left.capture.is_some() || left.take_back;
     log(if waits { "setup: hotkeys chosen in the installer could not all be saved; they wait for the next start" } else { "setup: the hotkeys chosen in the installer are taken over" });
     write(store.dir(), &left);
 }
 
-/// The plug-ins the person chose and does not have yet.
+/// The plug-ins the person chose and does not have yet; none that was tried as often as it is.
 pub(super) fn plugins(dir: &Path) -> Vec<String> {
-    read(dir).map(|c| c.plugins).unwrap_or_default()
+    read(dir).filter(|c| c.starts < STARTS).map(|c| c.plugins).unwrap_or_default()
+}
+
+/// The same, for this start to fetch, which is counted first. Where it cannot be, none: without a count that is kept
+/// they would be tried for ever. [`settled`] says what came of them.
+pub(super) fn begin(dir: &Path) -> Vec<String> {
+    let Some(was) = read(dir).filter(|c| c.starts < STARTS && !c.plugins.is_empty()) else { return Vec::new() };
+    let ids = was.plugins.clone();
+    if write(dir, &Choices { starts: was.starts + 1, ..was }) { ids } else { Vec::new() }
 }
 
 /// What came of a plug-in that could not be had.
@@ -166,10 +180,11 @@ pub(super) enum Left {
     GivenUp,
 }
 
-/// The plug-ins of the installer were gone through; `failed` could not be had. Hotkeys still waiting stay.
+/// The plug-ins of the installer were gone through, after [`begin`]; `failed` could not be had. Hotkeys still waiting
+/// stay. A file that cannot be read now is left as it is: the count in it ends the tries.
 pub(super) fn settled(dir: &Path, failed: &[String]) -> Left {
-    let was = read(dir).unwrap_or_default();
-    let starts = was.starts.saturating_add(1);
+    let Some(was) = read(dir) else { return Left::Waits { told: false } };
+    let starts = was.starts;
     let left = if starts < STARTS { failed.to_vec() } else { Vec::new() };
     let gone = left.is_empty();
     write(dir, &Choices { plugins: left, starts: if gone { 0 } else { starts }, ..was });
@@ -327,6 +342,7 @@ mod tests {
         take_hotkeys(&store, &mut settings, &mut prefs);
         assert_eq!(settings.hotkey, K);
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
+        assert_eq!(begin(&dir), ["tinyimg"]);
         assert_eq!(settled(&dir, &["tinyimg".into()]), Left::Waits { told: false });
         assert_eq!(settled(&dir, &[]), Left::GivenUp);
         assert_eq!(read(&dir), Some(Choices { summon: Some(K), capture: Some(SHOT), take_back: true, ..Choices::default() }));
@@ -350,13 +366,67 @@ mod tests {
         std::fs::write(dir.join(FILE), "plugin\ttinyimg\nplugin\timagegen\n").unwrap();
         assert_eq!(plugins(&dir), ["tinyimg", "imagegen"]);
         let failed = ["imagegen".to_string()];
+        assert_eq!(begin(&dir), ["tinyimg", "imagegen"]);
         assert_eq!(settled(&dir, &failed), Left::Waits { told: false });
         assert_eq!(plugins(&dir), ["imagegen"]);
         for _ in 2..STARTS {
+            assert_eq!(begin(&dir), ["imagegen"]);
             assert_eq!(settled(&dir, &failed), Left::Waits { told: true });
         }
+        assert_eq!(begin(&dir), ["imagegen"]);
+        // The last try, and what is left of it after an end that came before it was settled.
+        assert!(plugins(&dir).is_empty() && begin(&dir).is_empty());
         assert_eq!(settled(&dir, &failed), Left::GivenUp);
         assert!(!dir.join(FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_try_that_cannot_be_counted_is_none() {
+        let dir = folder("uncounted");
+        let text = "plugin\ttinyimg\nstarts\t3\n";
+        std::fs::write(dir.join(FILE), text).unwrap();
+        let blocked = dir.join(FILE).with_extension("json.tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(begin(&dir).is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
+        std::fs::remove_dir(&blocked).unwrap();
+        assert_eq!(begin(&dir), ["tinyimg"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_left_as_it_is() {
+        let dir = folder("unread");
+        std::fs::write(dir.join(FILE), "plugin\ttinyimg\n").unwrap();
+        assert_eq!(begin(&dir), ["tinyimg"]);
+        let long = format!("summon\t{}\n{}", pack(K), "#".repeat(MAX_BYTES as usize));
+        std::fs::write(dir.join(FILE), &long).unwrap();
+        assert_eq!(settled(&dir, &[]), Left::Waits { told: false });
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), long);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The summon gets the combination that the capture gives up, so neither changes without the other.
+    #[test]
+    fn a_combination_passes_from_the_capture_to_the_summon_only_once_it_is_given_up() {
+        let dir = folder("passed");
+        let store = Store::open(&dir).unwrap();
+        assert!(shot_settings::choose_capture(&store, K));
+        let blocked = dir.join("screenshot.json.tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let text = format!("summon\t{}\ncapture\t{}\n", pack(K), pack(SHOT));
+        std::fs::write(dir.join(FILE), &text).unwrap();
+        let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
+        take_hotkeys(&store, &mut settings, &mut prefs);
+        assert_eq!(settings, Settings::default());
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
+
+        std::fs::remove_dir(&blocked).unwrap();
+        take_hotkeys(&store, &mut settings, &mut prefs);
+        assert!(settings.hotkey == K && !dir.join(FILE).exists());
+        assert_eq!(shot_settings::capture_of(&dir, false), Some(SHOT));
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

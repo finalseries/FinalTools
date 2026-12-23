@@ -214,6 +214,18 @@ impl Document {
         Ok(())
     }
 
+    /// What was typed so far is a step of its own, whatever comes next.
+    pub fn end_step(&mut self) {
+        if let Some(last) = self.undo.back_mut() {
+            last.typed = false;
+        }
+    }
+
+    /// Another one after every change of the text.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

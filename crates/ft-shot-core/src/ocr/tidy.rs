@@ -86,16 +86,17 @@ fn half(c: char) -> char {
 /// within an address, whatever its path is written in.
 fn chinese_marks(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let mut address = 0;
+    // Where the address ends that was found last.
+    let mut whole = 0;
     let at = |i: Option<usize>| i.and_then(|i| chars.get(i)).copied();
     let mut out = String::with_capacity(text.len());
     // Whether each open bracket became a Chinese one, so that its partner does too.
     let mut open = Vec::new();
     for (i, &c) in chars.iter().enumerate() {
-        if i >= address && scheme(&chars[i..], i.checked_sub(1).map(|i| chars[i])).is_some() {
-            address = i + address_len(&chars[i..]);
+        if i >= whole {
+            whole = i + address(&chars, i).unwrap_or(0);
         }
-        if i < address {
+        if i < whole {
             out.push(c);
             continue;
         }
@@ -125,17 +126,29 @@ fn chinese_marks(text: &str) -> String {
     out
 }
 
-/// What an address begins with, if one begins here.
-fn scheme<T: Copy + Into<u32>>(text: &[T], before: Option<T>) -> Option<&'static str> {
-    let ascii = |c: T| u8::try_from(c.into()).ok().filter(u8::is_ascii);
-    if before.and_then(ascii).is_some_and(|b| b.is_ascii_alphanumeric()) {
+/// How long the address is that begins at this character, if one does. All of
+/// it may be in another script than Latin: the name of the server as well as
+/// the path, the query or the fragment, which may follow the name directly.
+fn address(text: &[char], at: usize) -> Option<usize> {
+    let before = at.checked_sub(1).map(|i| text[i]);
+    if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
+    let text = &text[at..];
     let starts = |s: &&str| {
-        let mut own = text.iter().map(|c| ascii(*c));
-        s.bytes().all(|b| own.next().flatten().is_some_and(|c| c.eq_ignore_ascii_case(&b)))
+        let mut own = text.iter();
+        s.chars().all(|c| own.next().is_some_and(|o| o.eq_ignore_ascii_case(&c)))
     };
-    ["https://", "http://", "www."].into_iter().find(starts)
+    let scheme = ["https://", "http://", "www."].into_iter().find(starts)?.len();
+    // The `www.` is a part of the name.
+    let server = if text[scheme - 1] == '/' { scheme } else { 0 };
+    let mut len = server + server_len(&text[server..]);
+    if text.get(len).is_some_and(|c| "/?#".contains(*c)) {
+        len += path_len(&text[len..]);
+    }
+    // The end of the sentence is not a part of it.
+    len -= text[..len].iter().rev().take_while(|c| ".,;:!?'".contains(**c)).count();
+    (len > scheme).then_some(len)
 }
 
 /// How far the server reaches: a user, its name and a port, which ends it.
@@ -148,13 +161,17 @@ fn server_len(text: &[char]) -> usize {
     let reach = |from: usize, f: &dyn Fn(char) -> bool| from + text[from..].iter().take_while(|c| f(**c)).count();
     // Everything that is returned covers this much, so it is read only once.
     let ascii = reach(0, &plain);
-    let user = text[..ascii].iter().rposition(|c| *c == '@').map_or(0, |i| i + 1);
+    // A password has more marks. Far above what one may be long.
+    let more = |c: char| plain(c) || "!$&'*+=".contains(c);
+    let far = text.iter().take(ascii.max(200)).take_while(|c| more(**c)).count();
+    let user = text[..far].iter().rposition(|c| *c == '@').map_or(0, |i| i + 1);
+    let ascii = reach(user, &plain);
     if user == ascii && text.get(ascii) == Some(&'[') {
         let end = reach(ascii + 1, &plain);
         return if text.get(end) == Some(&']') { reach(end + 1, &|c| c == ':' || c.is_ascii_digit()) } else { ascii };
     }
     // Far above what a name in another script may have.
-    let all = ascii + text[ascii..].iter().take(300).take_while(|c| part(**c)).count();
+    let all = ascii + text[ascii..].iter().take(100).take_while(|c| part(**c)).count();
     let port = (user..all).filter(|i| text[*i] == ':').find_map(|colon| {
         let end = reach(colon + 1, &|c| c.is_ascii_digit());
         (end > colon + 1 && text.get(end).is_none_or(|c| !plain(*c))).then_some(end)
@@ -175,31 +192,26 @@ fn server_len(text: &[char]) -> usize {
     }
 }
 
-/// How far an address reaches that may have Chinese in it: up to a space,
-/// a Chinese mark or a bracket that belongs to the text around it. The end of
-/// the sentence is not a part of it.
-fn address_len(text: &[char]) -> usize {
-    let scheme = text.windows(3).take(6).position(|w| w == [':', '/', '/']).map_or(0, |i| i + 3);
-    let mut len = scheme + server_len(&text[scheme..]);
-    let path = text.get(len).is_some_and(|c| "/?#".contains(*c));
+/// How far a path reaches with its query and fragment: up to a space, a mark
+/// of a Chinese sentence or a bracket that belongs to the text around it.
+/// Anything else that is not ASCII, such as a picture character, may be in it.
+fn path_len(text: &[char]) -> usize {
+    const MARKS: &str = "，。、；：？！…—～“”‘’（）【】《》〈〉「」『』〔〕\u{200B}\u{FEFF}";
     let mut open = [0usize; 2];
-    for &c in text[len..].iter().take_while(|_| path) {
-        let known = c.is_ascii_graphic() && !"\"<>`{}|\\^".contains(c);
-        if !known && (c.is_ascii() || !c.is_alphanumeric()) {
-            break;
+    let ends = |c: char| {
+        if !c.is_ascii() {
+            return c.is_whitespace() || c.is_control() || MARKS.contains(c);
         }
+        let kind = usize::from(matches!(c, '[' | ']'));
         match c {
-            '(' => open[0] += 1,
-            '[' => open[1] += 1,
-            ')' if open[0] == 0 => break,
-            ']' if open[1] == 0 => break,
-            ')' => open[0] -= 1,
-            ']' => open[1] -= 1,
+            '(' | '[' => open[kind] += 1,
+            ')' | ']' if open[kind] == 0 => return true,
+            ')' | ']' => open[kind] -= 1,
             _ => {}
         }
-        len += 1;
-    }
-    len - text[..len].iter().rev().take_while(|c| ".,;:!?'".contains(**c)).count()
+        !c.is_ascii_graphic() || "\"<>`{}|\\^".contains(c)
+    };
+    text.iter().copied().position(ends).unwrap_or(text.len())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,67 +234,70 @@ impl Find {
 
     /// Where they are, in UTF-16 units and in order.
     pub fn all(self, text: &[u16]) -> Vec<Range<usize>> {
-        // Everything looked for is ASCII, so a unit is a character. Any other
-        // one, half of a pair included, ends what is found.
-        let bytes: Vec<u8> = text.iter().map(|&u| u8::try_from(u).map_or(0, |b| if b < 128 { b } else { 0 })).collect();
         match self {
-            Self::Link => links(&bytes),
-            Self::Mail => mails(&bytes),
-            Self::Phone => phones(&bytes),
+            Self::Link => links(text),
+            Self::Mail => mails(&units(text)),
+            Self::Phone => phones(&units(text)),
         }
     }
 }
 
-fn links(text: &[u8]) -> Vec<Range<usize>> {
+fn links(text: &[u16]) -> Vec<Range<usize>> {
+    // Half of a pair ends an address, as a control character does.
+    let chars: Vec<char> = char::decode_utf16(text.iter().copied()).map(|c| c.unwrap_or('\0')).collect();
     let mut found = Vec::new();
-    let mut at = 0;
-    while at < text.len() {
-        let rest = &text[at..];
-        let Some(scheme) = scheme(rest, at.checked_sub(1).map(|i| text[i])) else {
-            at += 1;
-            continue;
-        };
-        let inside = |b: &u8| b.is_ascii_graphic() && !b"\"<>`{}|\\^".contains(b);
-        let mut len = rest.iter().take_while(|b| inside(b)).count();
-        // The end of the sentence is not a part of it, nor is a bracket around it.
-        let count = |b: u8| rest[..len].iter().filter(|c| **c == b).count();
-        let mut round = count(b')').saturating_sub(count(b'('));
-        let mut square = count(b']').saturating_sub(count(b'['));
-        while let Some(&last) = rest[..len].last() {
-            match last {
-                b')' if round > 0 => round -= 1,
-                b']' if square > 0 => square -= 1,
-                _ if b".,;:!?'".contains(&last) => {}
-                _ => break,
-            }
-            len -= 1;
+    let (mut at, mut unit) = (0, 0);
+    while at < chars.len() {
+        let len = address(&chars, at);
+        let next = at + len.unwrap_or(1);
+        let end = unit + chars[at..next].iter().map(|c| c.len_utf16()).sum::<usize>();
+        if len.is_some() {
+            found.push(unit..end);
         }
-        if len > scheme.len() {
-            found.push(at..at + len);
-        }
-        at += len.max(1);
+        (at, unit) = (next, end);
     }
     found
 }
 
+/// A letter such as é, which belongs to the word that it is in.
+const LETTER: u8 = 0xFF;
+
+/// Mail addresses and numbers are ASCII, so for them a unit is a character.
+/// Any other one, half of a pair included, ends what is found.
+fn units(text: &[u16]) -> Vec<u8> {
+    let unit = |&u: &u16| match u {
+        0..=0x7F => u as u8,
+        // https://www.unicode.org/charts/PDF/U0080.pdf and those up to U0500
+        0xC0..=0x52F => LETTER,
+        _ => 0,
+    };
+    text.iter().map(unit).collect()
+}
+
+// https://www.rfc-editor.org/rfc/rfc5322#section-3.2.3
 fn mails(text: &[u8]) -> Vec<Range<usize>> {
     let mut found: Vec<Range<usize>> = Vec::new();
     for at in (0..text.len()).filter(|&i| text[i] == b'@') {
-        let name = |b: &&u8| b.is_ascii_alphanumeric() || b"._%+-".contains(b);
+        // A name may have `=/?{|}` and a backtick as well, but in a text they
+        // stand before one: MAIL=me@example.org.
+        let name = |b: &&u8| b.is_ascii_alphanumeric() || b"._%+-'!#$&*^~".contains(b);
         let host = |b: &&u8| b.is_ascii_alphanumeric() || b".-".contains(b);
         let mut start = at - text[..at].iter().rev().take_while(name).count();
         let mut end = at + 1 + text[at + 1..].iter().take_while(host).count();
-        // The other marks may begin a name.
-        while start < at && text[start] == b'.' {
+        let cut = text.get(end) == Some(&LETTER);
+        // A quotation mark or the like is around the name.
+        while start < at && !text[start].is_ascii_alphanumeric() && !b"_%+-".contains(&text[start]) {
             start += 1;
         }
+        // The end of a name with other letters is somebody else's.
+        let cut = cut || start.checked_sub(1).is_some_and(|i| text[i] == LETTER);
         while end > at + 1 && b".-".contains(&text[end - 1]) {
             end -= 1;
         }
         let domain = &text[at + 1..end];
         let last = domain.rsplit(|b| *b == b'.').next().unwrap_or_default();
         let whole = domain.contains(&b'.') && last.len() > 1 && last.iter().all(u8::is_ascii_alphabetic);
-        if start < at && whole && found.last().is_none_or(|f| f.end <= start) {
+        if start < at && whole && !cut && found.last().is_none_or(|f| f.end <= start) {
             found.push(start..end);
         }
     }
@@ -363,8 +378,10 @@ fn local(text: &[u8], at: usize) -> (Option<usize>, usize) {
     }
 }
 
+/// Neither more of the same nor the decimals of an amount come here.
 fn ends(text: &[u8], at: usize) -> bool {
-    text.get(at).is_none_or(|b| !b.is_ascii_alphanumeric())
+    let decimals = text.get(at) == Some(&b'.') && text.get(at + 1).is_some_and(u8::is_ascii_digit);
+    !decimals && text.get(at).is_none_or(|b| !b.is_ascii_alphanumeric())
 }
 
 /// Whether one separator and more digits come here.

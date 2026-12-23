@@ -233,7 +233,8 @@ impl State {
             Tool::Find => self.finds(),
             Tool::Settings => {
                 let prefs = self.prefs.borrow();
-                let size = |s: TextSize| marked(s.label(), Act::Size(s), s == prefs.size);
+                let used = self.size.get();
+                let size = |s: TextSize| marked(s.label(), Act::Size(s), s == used);
                 let (layout, wanted) = (self.layout_used.get(), self.wanted.borrow());
                 let language = match &*wanted {
                     None => "同系统语言".to_owned(),
@@ -292,7 +293,12 @@ impl State {
     /// Shows the menu of a tool below its button and does what was chosen.
     // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackpopupmenuex
     pub(super) fn open_menu(&self, tool: Tool, button: HWND) -> Result<(), Notice> {
+        // What is listed has to be in the text.
+        if tool == Tool::Find && !self.settled() {
+            return Ok(());
+        }
         self.settle();
+        let before = self.document.borrow().revision();
         let mut acts = Vec::new();
         let menu = build(self.entries(tool), &mut acts)?;
         let mut r = RECT::default();
@@ -303,7 +309,12 @@ impl State {
         };
         let chosen = usize::try_from(chosen).ok().and_then(|n| n.checked_sub(1));
         if let Some(act) = chosen.and_then(|n| acts.into_iter().nth(n)) {
-            self.act(act);
+            self.settle();
+            // The picture may have been read again while the menu was open.
+            let moved = self.document.borrow().revision() != before;
+            if !(moved && matches!(act, Act::Take(_))) {
+                self.act(act);
+            }
         }
         Ok(())
     }
@@ -345,6 +356,7 @@ impl State {
             }
             Act::Size(size) => {
                 self.prefer(|p| p.size = size);
+                self.size.set(size);
                 self.renew_font();
             }
             Act::KeepLayout => self.prefer(|p| p.layout = self.layout_used.get()),
@@ -375,6 +387,13 @@ impl State {
         known
     }
 
+    /// One undo takes back this and nothing else.
+    fn put(&self, range: Range<usize>, text: &[u16]) {
+        self.document.borrow_mut().end_step();
+        self.replace(range, text);
+        self.document.borrow_mut().end_step();
+    }
+
     /// The words of a page instead of the text. Edits go, but one undo brings
     /// them back. Without any, there is nothing to lose with the new text
     /// either. False, after a notice, if the text is still the old one.
@@ -388,7 +407,7 @@ impl State {
         };
         let fresh = !self.document.borrow().dirty();
         let len = self.document.borrow().text().len();
-        self.replace(0..len, &text);
+        self.put(0..len, &text);
         let shown = !self.touched.get() && self.document.borrow().text() == &text[..text.len() - 1];
         self.send(EM_SETSEL, 0, 0);
         self.send(EM_SCROLLCARET, 0, 0);
@@ -423,7 +442,7 @@ impl State {
             return self.event(Event::Notice(Notice::OutOfMemory));
         };
         let start = range.start;
-        self.replace(range, &new);
+        self.put(range, &new);
         let end = if part.is_empty() {
             start
         } else {
@@ -434,13 +453,16 @@ impl State {
     }
 
     fn take(&self, range: Range<usize>) {
+        if !self.settled() {
+            return;
+        }
         self.send(EM_SETSEL, range.start, range.end as isize);
         self.send(EM_SCROLLCARET, 0, 0);
         self.copy_selection();
     }
 
     fn take_all(&self, kind: Find) {
-        if self.copying.get() {
+        if self.copying.get() || !self.settled() {
             return;
         }
         let mut out: Vec<u16> = Vec::new();

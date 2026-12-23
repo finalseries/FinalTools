@@ -206,10 +206,12 @@ impl Page {
         });
         let mut rows: Vec<Vec<Piece>> = Vec::new();
         for piece in all {
+            // By the first one, the highest: from one to the next, a piece
+            // between two rows would make one of them.
             let same = |row: &Vec<Piece>| {
-                let last = row[row.len() - 1].at;
-                let least = last.height().min(piece.at.height());
-                piece.at.middle() - last.middle() <= least * 0.5
+                let first = row[0].at;
+                let least = first.height().min(piece.at.height());
+                piece.at.middle() - first.middle() <= least * 0.5
             };
             match rows.last_mut() {
                 Some(row) if same(row) => push(row, piece)?,

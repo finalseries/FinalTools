@@ -51,6 +51,8 @@ const LOGO_TEXT: &[u8] = include_bytes!("../../../../assets/brand/setup-logo-208
 static LOGO: [u8; decoded_len(LOGO_TEXT)] = decode(LOGO_TEXT);
 
 const TICK: Duration = Duration::from_millis(100);
+/// Setup's exit code for: the files are in place, the choices of its command line are not. This window writes them.
+const NOT_CHOSEN: i32 = 10;
 /// Every so many ticks the combinations, Windows' choice and the system's colours are looked at again.
 const LOOK_TICKS: u32 = 10;
 /// The window could not be shown.
@@ -106,6 +108,9 @@ mod text {
     pub const OPEN: &str = "打开 FinalTools";
     pub fn not_saved(why: &str) -> String {
         format!("选择没有保存：{why} 可以重试，或跳过，以后在设置里再改。")
+    }
+    pub fn not_opened(why: &str) -> String {
+        format!("FinalTools 没有打开：{why} 可以重试，或关闭后从开始菜单打开。")
     }
     pub fn version(v: &str) -> String {
         format!("版本 {v}")
@@ -270,6 +275,8 @@ struct State {
     settings_failed: bool,
     /// Why what was chosen could not be written.
     not_saved: Option<String>,
+    /// Why FinalTools could not be started at the end.
+    not_opened: Option<String>,
 }
 
 const fn combination(ctrl: bool, alt: bool, shift: bool, virtual_key: u16) -> Hotkey {
@@ -289,9 +296,11 @@ fn caps(name: &str) -> Vec<String> {
 impl State {
     fn new(request: Request) -> State {
         let waits = setup::plugins(&request.data);
+        // A broken one can be chosen, and is installed anew.
+        let whole = super::plugins::whole(&request.data);
         let plugins = std::array::from_fn(|i| {
             let id = PLUGINS[i].0;
-            let here = request.data.join("plugins").join(id).join("plugin.json").is_file();
+            let here = whole.iter().any(|w| w == id);
             // The first is offered checked, once: what the person left out or removed since is not offered so again.
             let on = match &request.plugins {
                 Some(given) => given.iter().any(|g| g == id),
@@ -312,7 +321,19 @@ impl State {
             standing: Standing::default(),
             settings_failed: false,
             not_saved: None,
+            not_opened: None,
         }
+    }
+
+    /// Whether the window goes, after FinalTools was started or was not. A failure is said on the last step; where
+    /// nothing was installed there is none to come to, and that has been said.
+    fn started(&mut self, result: Result<(), String>) -> bool {
+        self.not_opened = result.err();
+        if self.not_opened.is_some() && !matches!(self.step, Step::Failed(_)) {
+            self.step = Step::Done;
+            return false;
+        }
+        true
     }
 
     fn wanted(&self) -> Vec<String> {
@@ -355,7 +376,7 @@ impl State {
 
     /// The silent installer ended.
     fn ended(&mut self, code: Option<i32>, log: &Path, keys: impl FnOnce(&Path) -> Keys) {
-        if code != Some(0) || self.told.app.is_none() {
+        if !matches!(code, Some(0 | NOT_CHOSEN)) || self.told.app.is_none() {
             let why = self.told.failed.take().unwrap_or_else(|| text::stopped(code, log));
             self.step = Step::Failed(why);
             return;
@@ -413,6 +434,7 @@ impl State {
             (Step::Keys, Event::Button(_)) => Do::Save,
             (Step::Keys, Event::Close) if self.not_saved.is_none() => Do::SaveAndEnd(self.told.closed),
             (Step::Done, Event::Button(1)) => Do::End(true),
+            (Step::Done, Event::Button(_) | Event::Close) if self.not_opened.is_some() => Do::End(false),
             // A FinalTools that ran before the update runs after it.
             (Step::Keys | Step::Done, Event::Button(_) | Event::Close) => Do::End(self.told.closed),
             _ => Do::Nothing,
@@ -492,15 +514,12 @@ impl State {
                 let summon = if self.clash() { self.keys.summon } else { self.summon.now() };
                 let keys = summon.map(|hk| caps(&crate::hotkeys::text(hk))).unwrap_or_default();
                 let plugins = if self.wanted().is_empty() { "" } else { text::DONE_PLUGINS };
-                Scene {
-                    at: 3,
-                    heading: text::DONE.into(),
-                    text: text::DONE_TEXT.into(),
-                    keys,
-                    note: format!("{plugins}{}", text::KEYS_NOTE),
-                    buttons: words(if self.request.no_start { &[text::CLOSE] } else { &[text::CLOSE, text::OPEN] }),
-                    ..base
-                }
+                let (note, open) = match &self.not_opened {
+                    None => (format!("{plugins}{}", text::KEYS_NOTE), text::OPEN),
+                    Some(why) => (text::not_opened(why), text::RETRY),
+                };
+                let buttons = if self.request.no_start { words(&[text::CLOSE]) } else { words(&[text::CLOSE, open]) };
+                Scene { at: 3, heading: text::DONE.into(), text: text::DONE_TEXT.into(), keys, note, buttons, ..base }
             }
         }
     }
@@ -621,19 +640,20 @@ impl Host {
     }
 
     fn end(&self, start: bool) {
-        if start {
-            self.start();
+        let result = if start { self.start() } else { Ok(()) };
+        if self.state.borrow_mut().started(result) {
+            self.over.set(true);
         }
-        self.over.set(true);
     }
 
-    fn start(&self) {
+    fn start(&self) -> Result<(), String> {
         let state = self.state.borrow();
         let app = state.told.app.as_ref().unwrap_or(&state.request.app);
-        if !state.request.test && !state.request.no_start {
-            // Its own folder, not Setup's temporary one, which goes.
-            let _ = Command::new(app.join("finaltools.exe")).current_dir(app).spawn();
+        if state.request.test || state.request.no_start {
+            return Ok(());
         }
+        // Its own folder, not Setup's temporary one, which goes.
+        Command::new(app.join("finaltools.exe")).current_dir(app).spawn().map(drop).map_err(|e| e.to_string())
     }
 
     /// The person's theme and accent on the system's colours, as FinalTools' own windows have them.
@@ -963,6 +983,50 @@ mod tests {
         s.ended(Some(2), Path::new(LOG), |_| unreachable!());
         assert!(s.scene().text.contains("（代码 2）") && s.scene().text.contains(LOG));
         assert_eq!(s.event(Event::Close), Do::End(true));
+    }
+
+    #[test]
+    fn a_finaltools_that_does_not_open_is_said_and_can_be_tried_again() {
+        let mut s = installed(state(false));
+        s.saved(Ok(()));
+        assert_eq!(s.event(Event::Button(1)), Do::End(true));
+        assert!(!s.started(Err("拒绝访问。".into())));
+        assert!(s.scene().note.contains("拒绝访问。") && s.scene().buttons == [text::CLOSE, text::RETRY]);
+        s.told.closed = true;
+        assert_eq!(s.event(Event::Close), Do::End(false), "it goes without another try");
+        assert_eq!(s.event(Event::Button(1)), Do::End(true));
+        assert!(s.started(Ok(())));
+        // Closed before the last step, the window stays to say it.
+        let mut s = installed(state(false));
+        assert!(!s.started(Err("拒绝访问。".into())) && s.step == Step::Done);
+        // Nothing was installed.
+        s.step = Step::Failed(String::new());
+        assert!(s.started(Err("拒绝访问。".into())));
+    }
+
+    /// The files are in place, only what the silent installer was to write is not: this window writes it.
+    #[test]
+    fn choices_setup_could_not_write_are_left_to_this_window() {
+        let mut s = state(false);
+        s.told = Told { app: Some(r"C:\程序".into()), failed: Some("选择没有保存".into()), ..Told::default() };
+        s.ended(Some(NOT_CHOSEN), Path::new(LOG), |_| Keys::default());
+        assert_eq!(s.step, Step::Keys);
+    }
+
+    #[test]
+    fn a_broken_plugin_can_be_chosen_again() {
+        let data = std::env::temp_dir().join(format!("ft-setup-broken-{}", std::process::id()));
+        let folder = data.join("plugins").join("tinyimg");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("plugin.json"), "{").unwrap();
+        let s = State::new(Request { data: data.clone(), ..state(false).request });
+        assert!(!s.plugins[0].here && s.wanted() == ["tinyimg"]);
+        let manifest = r#"{"api":1,"id":"tinyimg","name":"TinyImg","version":"1.0.0","author":"B","keywords":["tiny"],"entry":"p.wasm"}"#;
+        std::fs::write(folder.join("plugin.json"), manifest).unwrap();
+        assert!(!State::new(s.request.clone()).plugins[0].here, "its module is missing");
+        std::fs::write(folder.join("p.wasm"), b"").unwrap();
+        assert!(State::new(s.request.clone()).plugins[0].here);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

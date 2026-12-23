@@ -41,13 +41,16 @@ How it works:
 4. What was chosen is written to `<data>\launcher\setup-choices.txt`; FinalTools takes it over at its next start
    (`app/setup.rs`), the hotkeys before the first registration, the plug-ins through the store. A hotkey goes from the
    file once its setting is on disk, a plug-in once it is there. What waits there from an earlier install is chosen
-   again at the next one. 快速设置 has the same
-   things later (`docs/04-preferences`, section 15).
+   again at the next one; hotkeys that could not be read stay as they are, but for those the person chooses anew.
+   快速设置 has the same things later (`docs/04-preferences`, section 15).
+5. 打开 FinalTools starts it. If Windows refuses, the last step stays and says why, with 重试.
 
 The colours are the system's mode, or the person's own at an update. Inno Setup's own pages have the same steps and are
 shown instead, always dark, when the window cannot be drawn, while a screen reader runs (GPUI's controls are not named
 to one here) and with `/CLASSIC=1`. A silent first install chooses TinyImg, a silent update leaves the choices alone, and
 `/PLUGINS=<id>,<id>` or `/PLUGINS=` says otherwise in either: it replaces the plug-ins of the file and leaves its hotkeys.
+A silent run whose choices cannot be written ends with exit code 10 and says `failed` before `app` in `/TOLD=`: the files
+are in place, the choices are not. The glass window goes on from there, since it writes them itself.
 In an install a person sees, `/PLUGINS=` says which are checked at first, and `/NOSTART=1` leaves 打开 FinalTools out.
 
 ## Behaviour the script rests on (Inno Setup help, opened 2026-12-18)
@@ -88,7 +91,7 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   run alone, the data root beside the install folder), twice: this version and the next patch. It installs into
   `%TEMP%\ft-installer-test-<pid>\app`, checks the files and that no uninstall entry exists; upgrades in place with the
   next version (same folder, one uninstall log, a stray file untouched); checks the choices a first install, an update and
-  `/PLUGINS=` leave, and what `/TOLD=` is told; then uninstalls three times: a foreign Run
+  `/PLUGINS=` leave, what `/TOLD=` is told, and the exit code when they cannot be written; then uninstalls three times: a foreign Run
   value and the whole data root are kept; the own Run value is removed and `/DELETEDATA=1` removes `launcher` while
   the user's file beside it and the root stay; with only `launcher` under the root, the root goes too. The folder and
   the key are removed at the end, after a failing run too (`HKCU\Software\FinalTools` only when nothing else is under

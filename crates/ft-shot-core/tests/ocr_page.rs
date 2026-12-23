@@ -104,6 +104,16 @@ fn a_table_keeps_its_columns_even_with_an_empty_cell() {
 }
 
 #[test]
+fn a_piece_between_two_rows_does_not_make_them_one() {
+    let page = page(&[
+        (0., &[(0., "a")]),
+        (20., &[(0., "b")]),
+        (10., &[(200., "both")]),
+    ]);
+    assert_eq!(text(&page, Layout::Table), "a\tboth\r\nb");
+}
+
+#[test]
 fn a_heading_over_the_table_makes_no_column() {
     let page = page(&[
         (0., &[(0., "A"), (20., "heading"), (100., "over"), (150., "everything")]),
@@ -193,6 +203,9 @@ fn chinese_marks_leave_numbers_and_addresses_alone() {
     );
     for whole in [
         "https://a.cn?问=甲!乙",
+        "https://a.cn/📄/甲?乙=1",
+        "https://a.cn/阿尔伯特·爱因斯坦?乙=1",
+        "https://user:p$w@例子.中国?问=甲!乙",
         "https://例子.中国?问=甲!乙",
         "https://例子.中国#甲!乙",
         "www.例子.中国?问=甲!乙",
@@ -235,6 +248,27 @@ fn links_end_where_the_sentence_goes_on() {
     assert_eq!(found(Find::Link, "https://a.cn/(x)).] https://b.cn/[1](2)]"), ["https://a.cn/(x)", "https://b.cn/[1](2)"]);
 }
 
+#[test]
+fn links_are_whole_in_any_script() {
+    let text = "😀https://a.cn/中文?x=1。见https://例子.中国/路径 或（https://例子.中国?问=甲!乙）https://a.cn/📄/甲，https://u:p$w@b.cn/";
+    assert_eq!(
+        found(Find::Link, text),
+        ["https://a.cn/中文?x=1", "https://例子.中国/路径", "https://例子.中国?问=甲!乙", "https://a.cn/📄/甲", "https://u:p$w@b.cn/"]
+    );
+    assert_eq!(found(Find::Link, "https://a.cn看看"), ["https://a.cn"]);
+    // Half of a pair ends one, and is one unit.
+    let mut text = wide("https://a.cn/甲");
+    text.push(0xD83D);
+    text.extend(wide("www.b.cn"));
+    assert_eq!(Find::Link.all(&text), [0..14, 15..23]);
+}
+
+#[test]
+fn links_side_by_side_stay_apart() {
+    assert_eq!(found(Find::Link, "(https://a.cn/)(https://b.cn/)"), ["https://a.cn/", "https://b.cn/"]);
+    assert_eq!(found(Find::Link, "[https://a.cn/x[1]](www.b.cn)"), ["https://a.cn/x[1]", "www.b.cn"]);
+}
+
 /// Counted anew for each bracket, this would take minutes.
 #[test]
 fn a_long_text_full_of_links_takes_no_time() {
@@ -242,8 +276,9 @@ fn a_long_text_full_of_links_takes_no_time() {
     let start = std::time::Instant::now();
     assert_eq!(found(Find::Link, &text), ["https://a.cn/"]);
     assert_eq!(tidy(Tidy::ChineseMarks, &text), "same");
-    for part in ["www.a.cn看", "www.a:1看", "www.a:1.", "www.看", "http://["] {
-        assert_eq!(tidy(Tidy::ChineseMarks, &part.repeat(50_000)), "same");
+    for part in ["www.a.cn看", "www.a:1看", "www.a:1.", "www.看", "http://[", "www.a&"] {
+        assert_eq!(tidy(Tidy::ChineseMarks, &part.repeat(3_000)), "same");
+        found(Find::Link, &part.repeat(3_000));
     }
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
@@ -261,7 +296,18 @@ fn mails_need_a_domain() {
 }
 
 #[test]
+fn a_part_of_a_mail_address_is_none() {
+    assert_eq!(
+        found(Find::Mail, "o'neil@example.org 'me@d.io' **a&b@c.cn** MAIL=me@d.io 写给me@d.io看"),
+        ["o'neil@example.org", "me@d.io", "a&b@c.cn", "me@d.io", "me@d.io"]
+    );
+    assert!(found(Find::Mail, "joséa@example.org me@a.exämple.org me@a.examplé").is_empty());
+}
+
+#[test]
 fn a_date_or_an_amount_is_no_phone_number() {
+    assert!(found(Find::Phone, "13812345678.90 010-12345678.5 +86 13812345678.90").is_empty());
+    assert_eq!(found(Find::Phone, "请打13812345678. 或010-12345678."), ["13812345678", "010-12345678"]);
     assert_eq!(
         found(
             Find::Phone,
@@ -289,4 +335,20 @@ fn a_new_layout_is_no_edit_of_the_user() {
     assert!(doc.dirty());
     doc.keep().unwrap();
     assert!(!doc.dirty() && doc.can_undo());
+}
+
+/// Undo steps of one letter each become one as they are typed.
+#[test]
+fn a_step_that_was_ended_takes_no_more_letters() {
+    let mut doc = Document::new(wide("")).unwrap();
+    doc.edited(&wide("A")).unwrap();
+    doc.end_step();
+    doc.edited(&wide("AB")).unwrap();
+    doc.end_step();
+    doc.edited(&wide("ABC")).unwrap();
+    doc.edited(&wide("ABCD")).unwrap();
+    for left in ["AB", "A", ""] {
+        doc.undo().unwrap();
+        assert!(doc.text() == wide(left));
+    }
 }

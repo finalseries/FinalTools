@@ -5941,13 +5941,19 @@ pub(super) fn drain() {
     }
 }
 
+/// The plug-ins in the data folder that can be loaded, switched off or not.
+pub(super) fn whole(data_dir: &Path) -> Vec<String> {
+    let listed = install::scan(&StdFs, &install::folder(data_dir)).unwrap_or_default();
+    listed.into_iter().filter(|f| f.plugin.is_ok()).map(|f| f.id).collect()
+}
+
 /// The plug-ins chosen in the installer that are not here yet. Where no store is reached, in a development build or
 /// with 允许连接插件商店 off, they are left, and the start does not count as a try.
 pub(super) fn take_setup(data_dir: &Path) {
     if !with_live(|l| l.releases.is_some() && l.key.is_some() && l.record.store_allowed).unwrap_or(false) {
         return;
     }
-    let ids = super::setup::plugins(data_dir);
+    let ids = super::setup::begin(data_dir);
     if ids.is_empty() {
         return;
     }

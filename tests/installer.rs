@@ -239,6 +239,28 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     install_with(&setup_next, &app, &tmp.join("setup-none.log"), &["/PLUGINS="]);
     assert_eq!(chosen().unwrap(), hotkeys, "no plug-in chosen");
 
+    // Choices that cannot be written: the files are in place, and both the exit code and `/TOLD=` say what is not.
+    let before = "plugin\timagegen\r\nsummon\t196640\r\n";
+    std::fs::write(&choices, before).unwrap();
+    let read_only = |on: bool| {
+        let mut p = std::fs::metadata(&choices).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(&choices, p).unwrap();
+    };
+    read_only(true);
+    std::fs::remove_file(&told).unwrap();
+    let log = tmp.join("setup-unwritten.log");
+    let status = Command::new(&setup_next)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PLUGINS=", &told_arg, &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())])
+        .status()
+        .expect("setup runs");
+    wait_log_closed(&log);
+    read_only(false);
+    assert_eq!(status.code(), Some(10));
+    let said = std::fs::read_to_string(&told).unwrap();
+    assert!(said.lines().any(|l| l.starts_with("failed\t")) && said.lines().any(|l| l.starts_with("app\t")), "{said}");
+    assert_eq!(std::fs::read_to_string(&choices).unwrap(), before);
+
     // Uninstall 1: a Run value that starts another copy is kept; without /DELETEDATA the data stays untouched.
     lay_out_data(&data);
     let other = format!("\"{}\" --autostart", tmp.join("elsewhere").join("finaltools.exe").display());

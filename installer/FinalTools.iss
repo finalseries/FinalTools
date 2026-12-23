@@ -172,6 +172,7 @@ zh_cn.SnipHow=Windows 只允许由你本人更改：在打开的页面里找到 
 zh_cn.SnipButton=打开 Windows 设置
 zh_cn.SnipFailed=无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。
 zh_cn.NotSaved=选择没有保存，可能是数据文件夹无法写入。可以重试，或取消保存，以后在设置里再改。
+zh_cn.NotChosen=文件已装好，但选择没有保存，可能是数据文件夹无法写入。
 zh_cn.FinishedKey=按 %1 打开 FinalTools。
 zh_cn.FinishedPlugins=选择的插件会在启动后自动下载并装好。
 zh_cn.FinishedLater=快捷键、默认截图程序和插件，以后都可以在「设置 › 快速设置」里查看和更改。
@@ -348,6 +349,8 @@ const
   MOD_NOREPEAT = $4000;
   PROBE_ID = $2A00;
   LOOK_MS = 1000;
+  { Exit code of a silent run: the files are in place, the choices of its command line could not be written. }
+  NOT_CHOSEN = 10;
   SPI_GETSCREENREADER = $0046;
   DWMWA_WINDOW_CORNER_PREFERENCE = 33;
   DWMWCP_ROUND = 2;
@@ -362,6 +365,8 @@ type
     { The combination the person chose; 0 while they leave the row to what is in force, the first of the list. The two
       can be the same for a time, as what is in force changes. }
     Wanted: Integer;
+    { The person chose in this row. }
+    Touched: Boolean;
   end;
 
 var
@@ -381,8 +386,11 @@ var
   CaptureNext: Integer;
   CaptureNextName: String;
   TakeBackOn, Chosen: Boolean;
-  { What was chosen could not be written, and the person went on. }
+  { What was chosen could not be written, and the person went on; of a silent run, that it could not be. }
   NotSaved: Boolean;
+  { The program said what is in force and what still waits. }
+  KeysRead: Boolean;
+  TakeBackTouched: Boolean;
   TakeBackBox: TNewCheckBox;
   SnipStatus: TNewStaticText;
   LookTimer: NativeUInt;
@@ -423,9 +431,16 @@ begin
   Result := AddBackslash(DataRoot) + 'launcher';
 end;
 
+{ With its module: one without it is broken, and can be installed anew. }
 function PluginHere(I: Integer): Boolean;
+var
+  Folder: String;
+  Found: TFindRec;
 begin
-  Result := FileExists(DataFolder + '\plugins\' + PluginId(I) + '\plugin.json');
+  Folder := DataFolder + '\plugins\' + PluginId(I) + '\';
+  Result := FileExists(Folder + 'plugin.json') and FindFirst(Folder + '*.wasm', Found);
+  if Result then
+    FindClose(Found);
 end;
 
 { Whether /PLUGINS= was given at all, and whether it names this one. }
@@ -439,17 +454,16 @@ begin
   Result := Pos(',' + PluginId(I) + ',', ',' + Lowercase(ExpandConstant('{param:PLUGINS|-}')) + ',') > 0;
 end;
 
-{ The plug-ins to install, in the order shown: those checked; of a silent run, those /PLUGINS names, else the default of
-  a first install. }
+{ The plug-ins to install, in the order shown: those checked; of a silent run, those /PLUGINS names, here or not, since
+  only FinalTools knows whether one that is here can be loaded, else the default of a first install. }
 function PluginWanted(I: Integer): Boolean;
 begin
-  if not WizardSilent then
-    Result := PluginBoxes[I].Checked
-  else if PluginsGiven then
+  if WizardSilent and PluginsGiven then
     Result := PluginGiven(I)
+  else if WizardSilent then
+    Result := (I = 0) and not Updating and not PluginHere(I)
   else
-    Result := (I = 0) and not Updating;
-  Result := Result and not PluginHere(I);
+    Result := PluginBoxes[I].Checked and not PluginHere(I);
 end;
 
 function ChoicesFile: String;
@@ -701,21 +715,24 @@ begin
     SayKey(Capture, 'KeyTaken', False);
 end;
 
-procedure LookAgain(Sender: TObject);
-begin
-  Look;
-end;
-
 procedure KeyChosen(Sender: TObject);
 begin
   if Sender = Summon.Combo then
   begin
+    Summon.Touched := True;
     if Summon.Combo.ItemIndex > 0 then Summon.Wanted := KeyOf(Summon) else Summon.Wanted := 0;
   end
-  else if Capture.Combo.ItemIndex > 0 then
-    Capture.Wanted := KeyOf(Capture)
   else
-    Capture.Wanted := 0;
+  begin
+    Capture.Touched := True;
+    if Capture.Combo.ItemIndex > 0 then Capture.Wanted := KeyOf(Capture) else Capture.Wanted := 0;
+  end;
+  Look;
+end;
+
+procedure TakeBackChosen(Sender: TObject);
+begin
+  TakeBackTouched := True;
   Look;
 end;
 
@@ -791,7 +808,7 @@ begin
   TakeBackBox.Parent := KeysPage.Surface;
   TakeBackBox.SetBounds(0, Below(Summon.Status, 2), KeysPage.SurfaceWidth, ScaleY(20));
   TakeBackBox.Caption := CustomMessage('TakeBack');
-  TakeBackBox.OnClick := @LookAgain;
+  TakeBackBox.OnClick := @TakeBackChosen;
   Y := NewLine(Below(TakeBackBox, 8));
   NewKeyRow(Capture, 'Capture', 'CaptureText', Y);
   Y := NewLine(Below(Capture.Status, 10));
@@ -805,7 +822,8 @@ begin
   Button.OnClick := @OpenSnipSettings;
 end;
 
-{ The combinations in force, as the installed program reads its settings (--setup-keys), else its defaults. }
+{ The combinations in force, as the installed program reads its settings (--setup-keys), else its defaults: then
+  KeysRead stays False. }
 procedure ReadKeys;
 var
   OutFile, Line, Name: String;
@@ -823,6 +841,7 @@ begin
   if Exec(ExpandConstant('{app}\finaltools.exe'), '--data-dir "' + DataFolder + '" --setup-keys "' + OutFile + '"', '', SW_HIDE, ewWaitUntilTerminated, Code)
     and (Code = 0) and LoadStringsFromFile(OutFile, Lines) then
   begin
+    KeysRead := True;
     { A capture that is not there was cleared by the person. }
     CaptureOwn := 0;
     CaptureDefault := 0;
@@ -871,16 +890,18 @@ begin
 end;
 
 { The hotkeys of an earlier install that FinalTools has not taken over yet, as they are in the file: a silent run asks
-  about none, so it leaves them. }
-procedure KeepHotkeys(var Lines: TArrayOfString);
+  about none, and where they could not be read the page does not show them, so those the person did not choose anew
+  stay. False when there is a file that cannot be read now. }
+function KeepHotkeys(var Lines: TArrayOfString): Boolean;
 var
   Was: TArrayOfString;
   I: Integer;
 begin
-  if not LoadStringsFromFile(ChoicesFile, Was) then
-    Exit;
+  Result := not FileExists(ChoicesFile) or LoadStringsFromFile(ChoicesFile, Was);
   for I := 0 to GetArrayLength(Was) - 1 do
-    if (Pos('summon' + #9, Was[I]) = 1) or (Pos('capture' + #9, Was[I]) = 1) or (Was[I] = 'take_back') then
+    if ((Pos('summon' + #9, Was[I]) = 1) and not Summon.Touched)
+      or ((Pos('capture' + #9, Was[I]) = 1) and not Capture.Touched)
+      or ((Was[I] = 'take_back') and not TakeBackTouched) then
       AddLine(Lines, Was[I]);
 end;
 
@@ -899,18 +920,20 @@ begin
   for I := 0 to PLUGINS - 1 do
     if PluginWanted(I) then
       AddLine(Lines, 'plugin' + #9 + PluginId(I));
-  if WizardSilent then
-    KeepHotkeys(Lines)
-  else
+  if WizardSilent or not KeysRead then
+    Result := KeepHotkeys(Lines);
+  if not WizardSilent then
   begin
     if (Summon.Combo.ItemIndex > 0) and not Clash then
       AddLine(Lines, 'summon' + #9 + IntToStr(KeyOf(Summon)));
-    if TakeBackBox.Checked then
+    if TakeBackBox.Checked and (KeysRead or TakeBackTouched) then
       AddLine(Lines, 'take_back');
     if (Capture.Combo.ItemIndex > 0) and not Clash then
       AddLine(Lines, 'capture' + #9 + IntToStr(KeyOf(Capture)));
   end;
-  if GetArrayLength(Lines) = 0 then
+  if not Result then
+    Log('the choices of an earlier install could not be read; they are left')
+  else if GetArrayLength(Lines) = 0 then
     Result := not FileExists(ChoicesFile) or DeleteFile(ChoicesFile)
   else
     Result := ForceDirectories(DataFolder) and SaveStringsToFile(ChoicesFile, Lines, False);
@@ -931,10 +954,18 @@ begin
       begin
         if not WizardSilent then
           ReadKeys;
-        WriteChoices;
+        NotSaved := not WriteChoices;
+        { With pages, the person is asked as the page is left. }
+        if WizardSilent and NotSaved then
+          Tell('failed', CustomMessage('NotChosen'));
         Tell('app', ExpandConstant('{app}'));
       end;
   end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  if WizardSilent and NotSaved then Result := NOT_CHOSEN else Result := 0;
 end;
 
 procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);

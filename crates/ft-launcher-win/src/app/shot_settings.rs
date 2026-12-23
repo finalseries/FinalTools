@@ -516,15 +516,16 @@ pub(super) fn from_result(prefs: Recognition) {
     centre::screenshot::standing_changed();
 }
 
-/// The file with the settings for recognitions that differ, each on its own as an edit on the page would write it.
+/// The file with the settings for recognitions that differ, each on its own as an edit on the page would write it;
+/// `None` when none does.
 fn with_recognition(source: Option<&str>, old: &Settings, next: &Settings, ctx: &Context<'_>) -> Result<Option<String>, Error> {
     Document::read(source)?;
-    let mut text = source.map(str::to_owned);
+    let mut text: Option<String> = None;
     for key in Settings::RECOGNITION {
         let mut one = old.clone();
         one.copy_from(key, next);
         if one != *old {
-            text = Some(Document::read(text.as_deref())?.set(key, next, ctx)?);
+            text = Some(Document::read(text.as_deref().or(source))?.set(key, next, ctx)?);
         }
     }
     Ok(text)
@@ -610,7 +611,7 @@ mod tests {
         let ctx = context(r"C:\Pictures");
         let old = Document::read(Some(source)).unwrap().effective(&ctx).0;
         let mut next = old.clone();
-        assert_eq!(with_recognition(Some(source), &old, &next, &ctx).unwrap().as_deref(), Some(source));
+        assert_eq!(with_recognition(Some(source), &old, &next, &ctx).unwrap(), None);
         next.set_recognition(Recognition { language: Some("ja".into()), ..Default::default() });
         let text = with_recognition(Some(source), &old, &next, &ctx).unwrap().unwrap();
         assert_eq!(text, r#"{"v":1,"data":{"quality":88, "ocr_copy":false, "extra":[  1 ],"language":"ja"}}"#);
