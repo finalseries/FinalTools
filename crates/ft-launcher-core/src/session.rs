@@ -77,6 +77,16 @@ pub struct Extension {
     pub display: &'static str,
     pub aliases: &'static [&'static str],
     pub glyph: char,
+    /// The words this row leads the results for, whatever has been learned about the others. Lower case, simplified.
+    pub leads: &'static [&'static str],
+}
+
+impl Extension {
+    /// From half of a word on: `截`, but not `s` for `screenshot`.
+    fn leads(&self, q: &Query) -> bool {
+        let typed = ft_common::han::simplify(&q.key);
+        self.leads.iter().any(|word| word.starts_with(&typed) && 2 * typed.len() >= word.len())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1945,6 +1955,10 @@ impl Session {
                 for c in after {
                     view.lines.push(Line::Action(view.actions.len()));
                     view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
+                }
+                let leader = view.lines.iter().position(|l| matches!(l, Line::Extension(e) if view.extensions[*e].extension.leads(&q)));
+                if let Some(at) = leader {
+                    view.lines[..=at].rotate_right(1);
                 }
                 if view.pick_count() == 0 {
                     view.lines.push(Line::Status(Status::NoMatch { loading }));

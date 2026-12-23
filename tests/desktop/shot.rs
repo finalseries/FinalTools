@@ -507,7 +507,7 @@ mod launcher {
     fn check_names(app: &Launcher, enabled: bool) {
         let state = search(app, "截图");
         let has = |id: &str, name: &str| state.actions.iter().any(|a| a.kind == id && a.name == name);
-        assert_eq!(has("shot|capture", "截图"), enabled);
+        assert_eq!(has("shot|capture", "FinalTools 截图"), enabled);
         assert!(has("screenshot", if enabled { "系统截图工具" } else { "截图" }));
         assert_eq!(has("shot|end", "结束截图插件"), enabled);
     }
