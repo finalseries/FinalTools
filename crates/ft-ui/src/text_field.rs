@@ -38,9 +38,17 @@ const UNDO_STEPS: usize = 200;
 /// What the field held at some moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Snapshot {
-    pub(crate) text: String,
+    text: String,
     selection: Range<usize>,
     reversed: bool,
+}
+
+impl Snapshot {
+    /// With a blank for each line break, so every place in it is where it was.
+    pub(crate) fn in_one_line(mut self) -> Snapshot {
+        self.text = self.text.replace('\n', " ");
+        self
+    }
 }
 
 /// One step of the history: the field before it (undo puts it back) and after it (redo puts that back).
@@ -145,8 +153,9 @@ impl TextField {
     /// A secret such as a service key: each character is drawn as a dot, the text cannot be copied or cut out of
     /// the field (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), and the word keys and a double click go to
     /// the ends instead of stopping at the blanks, which would tell where they are. Typing, pasting in and the
-    /// holder's own reading of the text are as before.
+    /// holder's own reading of the text are as before. A field of many lines draws no dots, so it takes no secret.
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        assert!(!(masked && self.has_lines()), "a field of many lines shows its text");
         if self.masked != masked {
             self.masked = masked;
             cx.notify();
@@ -1433,8 +1442,12 @@ mod tests {
         cx.simulate_keystrokes(window, "right left left");
         cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, "wei", None, window, cx))).unwrap();
         assert_eq!(goes_on(cx), ("abcd".into(), 1..1, 1, false));
-        field.update(cx, |f, cx| f.set_masked(true, cx));
-        assert_eq!(field.read_with(cx, |f, _| f.typed()), None);
+        let secret = cx.new(|cx| TextField::new("", px(16.0), cx));
+        secret.update(cx, |f, cx| {
+            f.set_text("abcd", cx);
+            f.set_masked(true, cx);
+        });
+        assert_eq!(secret.read_with(cx, |f, _| f.typed()), None);
     }
 
     /// A field that is made lower or narrower shows the caret still, if it did.

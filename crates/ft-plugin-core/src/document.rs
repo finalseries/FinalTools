@@ -150,6 +150,11 @@ fn inline(line: &str, style: &Span, out: &mut Vec<Span>) {
     // A mark that no later one closes is not looked for again: each line is gone through once for each mark.
     let mut unclosed = [false; 3];
     while let Some(c) = line[at..].chars().next() {
+        // Of three stars that open, the one is the outer when two of them close first; otherwise the two are.
+        let one_first = !style.bold && !style.slanted && !unclosed[2] && closes_first(line, at) == Some(2) && {
+            unclosed[2] = closing(line, at + 1, 1).is_none();
+            !unclosed[2]
+        };
         let found = match c {
             '\\' if bytes.get(at + 1).is_some_and(|b| is_mark(*b)) => {
                 plain.push(char::from(bytes[at + 1]));
@@ -161,12 +166,12 @@ fn inline(line: &str, style: &Span, out: &mut Vec<Span>) {
                 unclosed[0] = end.is_none();
                 end.filter(|end| *end > at + 1).map(|end| (at + 1..end, end + 1, Span { code: true, ..style.clone() }))
             }
-            '*' if bytes.get(at + 1) == Some(&b'*') && !style.bold && !unclosed[1] && bytes.get(at + 2).is_some_and(|b| *b != b' ') => {
+            '*' if !one_first && bytes.get(at + 1) == Some(&b'*') && !style.bold && !unclosed[1] && bytes.get(at + 2).is_some_and(|b| *b != b' ') => {
                 let end = closing(line, at + 2, 2);
                 unclosed[1] = end.is_none();
                 end.map(|end| (at + 2..end, end + 2, Span { bold: true, ..style.clone() }))
             }
-            '*' if bytes.get(at + 1) != Some(&b'*') && !style.slanted && !unclosed[2] && bytes.get(at + 1).is_some_and(|b| *b != b' ') => {
+            '*' if (one_first || bytes.get(at + 1) != Some(&b'*')) && !style.slanted && !unclosed[2] && bytes.get(at + 1).is_some_and(|b| *b != b' ') => {
                 let end = closing(line, at + 1, 1);
                 unclosed[2] = end.is_none();
                 end.map(|end| (at + 1..end, end + 1, Span { slanted: true, ..style.clone() }))
@@ -208,6 +213,20 @@ fn passed(line: &str, at: usize) -> Option<usize> {
         b'`' => line[at + 1..].find('`').filter(|n| *n > 0).map(|n| at + 1 + n + 1),
         _ => None,
     }
+}
+
+/// How many stars the next run of them has, when there are just three at `at` and that run can close some of them.
+fn closes_first(line: &str, at: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut on = at + 3;
+    if !line[at..].starts_with("***") || matches!(bytes.get(on), None | Some(b'*' | b' ')) {
+        return None;
+    }
+    while on < bytes.len() && bytes[on] != b'*' {
+        let whole = if bytes[on] == b'[' { link(line, on).map(|(.., after)| after) } else { passed(line, on) };
+        on = whole.unwrap_or(on + 1);
+    }
+    (bytes[on - 1] != b' ').then(|| bytes[on..].iter().take_while(|b| **b == b'*').count())
 }
 
 /// Where the mark of `count` stars that is open at `from` closes: at a run of just so many, not after a space, with something
@@ -315,6 +334,9 @@ mod tests {
             ("*甲 ** 乙***丙**", vec![slanted("甲 ** 乙"), bold("丙")]),
             ("**甲***乙*", vec![bold("甲"), slanted("乙")]),
             ("*甲***乙**", vec![slanted("甲"), bold("乙")]),
+            ("***甲**乙*", vec![Span { slanted: true, ..bold("甲") }, slanted("乙")]),
+            ("***甲*乙**", vec![Span { slanted: true, ..bold("甲") }, bold("乙")]),
+            ("***甲**乙", vec![bold("*甲"), plain("乙")]),
             ("***都***", vec![Span { slanted: true, ..bold("都") }]),
             ("看[这里](https://example.com/a)。", vec![plain("看"), link.clone(), plain("。")]),
             ("**[这里](https://example.com/a)**", vec![Span { bold: true, ..link }]),
@@ -369,7 +391,7 @@ mod tests {
     #[test]
     fn a_line_full_of_marks_is_read_at_once() {
         let started = std::time::Instant::now();
-        for part in ["*a ", "**a ", "*", "`", "[", "[a](", "[a](https://", "\\", "**a*", "*a**", "a* ", "***", "*[a](https://b)", "*`a`", "[`a`", "*[`"] {
+        for part in ["*a ", "**a ", "*", "`", "[", "[a](", "[a](https://", "\\", "**a*", "*a**", "a* ", "***", "*[a](https://b)", "*`a`", "[`a`", "*[`", "***a**b", "***a "] {
             let text = part.repeat(crate::ui::MAX_DOCUMENT / part.len());
             let written: usize = parse(&text).iter().flat_map(Block::spans).map(|s| s.text.len()).sum();
             assert!(written <= text.len());

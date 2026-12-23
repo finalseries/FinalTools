@@ -20,7 +20,7 @@ pub(super) struct Menu {
     /// The select or the actions it belongs to.
     pub id: String,
     /// It is the actions', not a select's.
-    acts: bool,
+    pub acts: bool,
     /// The item the keys are on.
     at: Option<String>,
     /// Where among the items that was when it was last brought into sight.

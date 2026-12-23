@@ -59,7 +59,7 @@ recorded as the frame is laid out (the headless tests click components by id thr
 
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
 out: `plugin_panel::wanted_height` adds the components up by the sizes above (a text by its line breaks, a list by
-its rows up to six, a document by about how wide its characters are). A panel that has a menu is at least 220 units high,
+its rows up to six, a document and a toggle by about how wide their characters are). A panel that has a menu is at least 220 units high,
 so that the menu has room. The app sizes the window to the input row plus that, within the placement's maximum height,
 and the panel scrolls for whatever wraps longer than the estimate.
 
@@ -90,7 +90,7 @@ first (as it did before) and, while a panel is open:
   the actions, and an action's own keys do it from anywhere. Each acts once however long it is held. The panel asks for
   these before anything else, so no field takes them.
 - **An open menu** has the focus and every key: **Up**, **Down**, **Home** and **End** move in it past what is off, **Enter** or
-  **Space** takes one, **Esc**, **Tab** and a press beside it close it, and Ctrl+K closes it again. The keys of an
+  **Space** takes one, **Esc**, **Tab** and a press beside it close it, and Ctrl+K closes it again, or goes on from a select's to the actions'. The keys of an
   action, which the menu shows, do it from there too, and close it. The focus goes back to where it was.
 - **In a text area** every key but Tab, Esc and those of the actions is the text's: Enter is a new line, Up and Down go by rows
   as they are drawn, Home and End to the ends of the row and with Ctrl of the text, Page Up and Page Down by what is in
@@ -125,8 +125,8 @@ changed replaces the text, caret at the end), a slider's number by the same rule
 keys are on in an open menu, and the panel's scroll offset. A menu whose select or actions went, or are the
 other of the two now, closes; the item is brought into sight when it is elsewhere in the menu. A focused control that is not in the new tree hands the focus back to the box; one whose id
 is another kind now keeps it, so a button can turn into the text field it is for, and back. A text field and a text area
-that take each other's place go on with what was typed by the same rule, but for more than one line, which a text field
-cannot have, and a masked text. A panel that
+that take each other's place go on with what was typed by the same rule, with a blank for each line break in a text
+field; a masked text does not go on. A panel that
 closed leaves nothing behind.
 
 ## 4. Drops

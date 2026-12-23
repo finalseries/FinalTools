@@ -2310,25 +2310,25 @@ mod tests {
     /// The menu of a select far down in a small window is inside the window, and shows the option the keys go to.
     #[gpui::test]
     fn a_long_menu_stays_in_the_window_and_scrolls(cx: &mut TestAppContext) {
-        let names: Vec<String> = (0..200).map(|i| format!("option {i}")).collect();
+        let names: Vec<String> = (0..200).map(|i| format!("option{i}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let host = PanelHost::open(column(vec![select("many", &names, "", true)]));
         let (_shared, view, window) = panel_window(cx, host.clone());
         cx.simulate_keystrokes(window, "tab space end");
         redraw(cx, &view, window);
-        let last = view.read_with(cx, |v, _| v.panel.drawn("many/menu/option 199")).unwrap();
+        let last = view.read_with(cx, |v, _| v.panel.drawn("many/menu/option199")).unwrap();
         let room = cx.update_window(window, |_, window, _| window.viewport_size()).unwrap();
         assert!(last.top() >= px(0.0) && last.bottom() <= room.height && last.right() <= room.width, "{last:?} in {room:?}");
         host.told();
         cx.simulate_keystrokes(window, "enter");
-        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: "many".into(), option: "option 199".into() })]);
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: "many".into(), option: "option199".into() })]);
     }
 
     /// A tree that comes while the menu is open: the item the keys are on is brought back into sight when it is elsewhere, and
     /// the menu of another kind with the same id is not this one.
     #[gpui::test]
     fn an_open_menu_follows_the_tree(cx: &mut TestAppContext) {
-        let names: Vec<String> = (0..40).map(|i| format!("option {i}")).collect();
+        let names: Vec<String> = (0..40).map(|i| format!("option{i}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let host = PanelHost::open(column(vec![select("m", &names, "", true)]));
         let (_shared, view, window) = panel_window(cx, host.clone());
@@ -2340,19 +2340,19 @@ mod tests {
         };
         cx.simulate_keystrokes(window, "tab space end");
         redraw(cx, &view, window);
-        assert!(inside(cx, "option 39") && !inside(cx, "option 0"));
+        assert!(inside(cx, "option39") && !inside(cx, "option0"));
         *host.tree.borrow_mut() = Some(Rc::new(column(vec![select("m", &names[..39], "", true)])));
         redraw(cx, &view, window);
-        assert_eq!(menu(cx, &view).1.as_deref(), Some("option 0"));
-        assert!(inside(cx, "option 0"), "the last one went, and the first is seen");
+        assert_eq!(menu(cx, &view).1.as_deref(), Some("option0"));
+        assert!(inside(cx, "option0"), "the last one went, and the first is seen");
         let turned: Vec<&str> = names.iter().rev().copied().collect();
         *host.tree.borrow_mut() = Some(Rc::new(column(vec![select("m", &turned, "", true)])));
         redraw(cx, &view, window);
-        assert_eq!(menu(cx, &view).1.as_deref(), Some("option 0"));
-        assert!(inside(cx, "option 0"), "it is the last now");
+        assert_eq!(menu(cx, &view).1.as_deref(), Some("option0"));
+        assert!(inside(cx, "option0"), "it is the last now");
 
         host.told();
-        let bar = Kind::Actions { actions: vec![action("option 0", "", true), action("b", "", true)] };
+        let bar = Kind::Actions { actions: vec![action("option0", "", true), action("b", "", true)] };
         *host.tree.borrow_mut() = Some(Rc::new(column(vec![node("m", bar)])));
         redraw(cx, &view, window);
         assert_eq!((menu(cx, &view).0, host.told()), (None, vec![]));
@@ -2378,9 +2378,9 @@ mod tests {
 
         // The same id as another kind of field is another field, with the text that was typed where it can have it.
         for (kind, keys, text) in [
-            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "a b left", "ab"),
-            (Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 2 }, "x enter", "ax\nb"),
-            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "c", "c"),
+            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "a b left", "ax ab b"),
+            (Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 2 }, "x enter", "ax ax\nb b"),
+            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "c", "ax ax cb b"),
         ] {
             *host.tree.borrow_mut() = Some(Rc::new(column(vec![node("note", kind)])));
             redraw(cx, &view, window);
@@ -2434,6 +2434,17 @@ mod tests {
         cx.simulate_keystrokes(window, "ctrl-enter tab enter");
         click(cx, &view, window, "do/send");
         assert_eq!((host.told(), host.keys()), (vec![], vec![]));
+
+        // From the menu of a select Ctrl+K goes on to the one of the actions, and closes that.
+        let bar = |all: Vec<pui::Action>| node("do", Kind::Actions { actions: all });
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![select("lang", &["a", "b"], "", true), bar(vec![action("send", "", true), action("copy", "", true)])])));
+        redraw(cx, &view, window);
+        click(cx, &view, window, "lang/box");
+        for open in [Some("do"), None] {
+            cx.simulate_keystrokes(window, "ctrl-k");
+            assert_eq!(menu(cx, &view).0.as_deref(), open);
+        }
+        assert_eq!((host.told(), focused_control(cx, &view, window).as_deref()), (vec![], Some("lang")));
 
         // Enter in the box is the action's, and leaves the text as it does where the plug-in is told it was entered.
         let bar = node("do", Kind::Actions { actions: vec![action("send", "", true)] });

@@ -184,7 +184,7 @@ fn node_height(node: &Node) -> f32 {
             }
         }
         Kind::Choice { .. } | Kind::Select { .. } => BUTTON_HEIGHT,
-        Kind::Toggle { label, .. } => (label.split('\n').count() as f32 * BODY_LINE).max(BUTTON_HEIGHT),
+        Kind::Toggle { label, check, .. } => parts::toggle_height(label, *check),
         Kind::TextArea { lines, .. } => parts::area_height(*lines),
         Kind::Document { text } => parts::document_height(&document::parse(text)),
         Kind::Actions { .. } => 0.0,
@@ -566,7 +566,7 @@ impl Panel {
         for (id, f) in &self.fields {
             let field = f.entity.read(cx);
             if let Some(spec) = fields.get(id).filter(|s| s.lines != field.has_lines() && s.value == f.value) {
-                turned.extend(field.typed().filter(|t| spec.lines || !t.text.contains('\n')).map(|t| (id.clone(), t)));
+                turned.extend(field.typed().map(|t| (id.clone(), if spec.lines { t } else { t.in_one_line() })));
             }
         }
         self.fields.retain(|id, f| fields.get(id).is_some_and(|spec| spec.lines == f.entity.read(cx).has_lines()));

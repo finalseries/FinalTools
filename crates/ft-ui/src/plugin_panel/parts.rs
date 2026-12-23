@@ -46,14 +46,27 @@ fn above(before: Option<&Block>, block: &Block) -> f32 {
     }
 }
 
-/// About how high a document is in a panel as wide as the launcher. Where its lines break is not known before it is laid
-/// out: a character counts as wide as its script's usually are.
+/// What a panel as wide as the launcher has room for.
+const ROOM: f32 = LAUNCHER_SURFACE.width_dip as f32 - 2.0 * MARGIN;
+
+/// About how many lines `text` takes in `width`. Where they break is not known before it is laid out: a character counts as
+/// wide as its script's usually are.
+fn lines(text: &str, font: f32, width: f32) -> f32 {
+    let wide = |line: &str| line.chars().map(|c| if c.is_ascii() { 0.55 } else { 1.0 }).sum::<f32>() * font;
+    text.split('\n').map(|line| (wide(line) / width).ceil().max(1.0)).sum()
+}
+
+/// About how high a toggle is: its label goes on in the next line where it is long, for a person has to read what they agree
+/// to.
+pub(super) fn toggle_height(label: &str, check: bool) -> f32 {
+    // The ring around the switch or the box has its room too.
+    let mark = if check { TICK_BOX } else { SWITCH.0 } + 8.0;
+    (lines(label, BODY_FONT, ROOM - mark - GAP) * BODY_LINE).max(BUTTON_HEIGHT)
+}
+
+/// About how high a document is in a panel as wide as the launcher.
 pub(super) fn document_height(blocks: &[Block]) -> f32 {
-    let width = LAUNCHER_SURFACE.width_dip as f32 - 2.0 * MARGIN;
-    let lines = |text: &str, font: f32, width: f32| -> f32 {
-        let wide = |line: &str| line.chars().map(|c| if c.is_ascii() { 0.55 } else { 1.0 }).sum::<f32>() * font;
-        text.split('\n').map(|line| (wide(line) / width).ceil().max(1.0)).sum()
-    };
+    let width = ROOM;
     let text = |spans: &[Span]| spans.iter().map(|s| s.text.as_str()).collect::<String>();
     let one = |(i, block): (usize, &Block)| {
         let high = match block {
@@ -87,10 +100,15 @@ impl Panel {
             return true;
         }
         if menu && key == "k" && !m.shift {
-            if !held {
-                self.close_menu(window, cx);
+            if held {
+                return true;
             }
-            return true;
+            // Of a select it goes on to the menu of the actions, if there is one.
+            let own = self.menu.as_ref().is_some_and(|m| m.acts);
+            self.close_menu(window, cx);
+            if own {
+                return true;
+            }
         }
         let actions = tree.actions();
         // Also while the menu is open, which shows these keys: it is done with then.
