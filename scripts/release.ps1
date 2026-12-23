@@ -269,13 +269,15 @@ if ($SkipTagCheck) {
 function Build-ReleaseBinary([string]$name) {
   Write-Host "== cargo build --release --offline --locked -p $name --bin $name"
   # The C runtime goes into the program: a new Windows has no VCRUNTIME140.dll, and the installer brings none.
-  $flags = $env:RUSTFLAGS
-  $env:RUSTFLAGS = "$flags -C target-feature=+crt-static".Trim()
+  # Cargo takes CARGO_ENCODED_RUSTFLAGS (parted by 0x1F) before RUSTFLAGS, so what either holds is carried over in it.
+  $encoded = $env:CARGO_ENCODED_RUSTFLAGS
+  $flags = @(if ($encoded) { $encoded -split [char]0x1F } else { "$env:RUSTFLAGS" -split ' ' | Where-Object { $_ } })
+  $env:CARGO_ENCODED_RUSTFLAGS = ($flags + '-C' + 'target-feature=+crt-static') -join [char]0x1F
   try {
     $messages = @(& cargo build --release --offline --locked -p $name --bin $name --message-format=json-render-diagnostics)
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)" }
   } finally {
-    $env:RUSTFLAGS = $flags
+    $env:CARGO_ENCODED_RUSTFLAGS = $encoded
   }
   foreach ($m in $messages) {
     if (-not ("$m".StartsWith('{'))) { continue }
