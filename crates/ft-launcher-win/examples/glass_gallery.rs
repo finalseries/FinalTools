@@ -2,13 +2,13 @@
 //! contents, no hotkey, no tray, no data folder, no clipboard. A picture taken of the rectangle printed shows nothing
 //! else of the desktop.
 //!
-//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|history|centre> <light|dark> [solid|contrast]
-//! [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
+//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre> <light|dark>
+//! [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
 
 use std::rc::Rc;
 use std::time::Duration;
 
-use ft_plugin_core::ui::{Kind, ListRow, Node, RowButton, TextStyle, Tile, TileState, Tree};
+use ft_plugin_core::ui::{Action, Kind, ListRow, Node, RowButton, TextStyle, Tile, TileState, Tree};
 use ft_prefs_core::palette::{Look, Palette, Shade, System, SystemColours};
 use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
 use ft_ui::gpui::{
@@ -337,6 +337,96 @@ fn panel() -> PanelScene {
             text: "一张图片读不出来，已跳过".into(),
             level: ft_plugin_core::protocol::Level::Warning,
         }),
+    }
+}
+
+/// A form with its actions, or a page of text.
+fn parts(page: bool) -> PanelScene {
+    let node = |id: &str, kind| Node {
+        id: id.into(),
+        kind,
+    };
+    let toggle = |id: &str, label: &str, on, check, enabled| {
+        node(
+            id,
+            Kind::Toggle {
+                label: label.into(),
+                on,
+                check,
+                enabled,
+            },
+        )
+    };
+    let select = |id: &str, label: &str, chosen: &str| {
+        node(
+            id,
+            Kind::Select {
+                label: label.into(),
+                options: ["简体中文", "繁體中文", "English", "日本語"]
+                    .map(|name| RowButton {
+                        id: name.into(),
+                        label: name.into(),
+                    })
+                    .to_vec(),
+                chosen: chosen.into(),
+                placeholder: "选一种语言".into(),
+                enabled: true,
+            },
+        )
+    };
+    let action = |id: &str, label: &str, shortcut: &str, enabled, danger| Action {
+        id: id.into(),
+        label: label.into(),
+        shortcut: shortcut.into(),
+        enabled,
+        danger,
+    };
+    let form = || {
+        vec![
+            node(
+                "note",
+                Kind::TextArea {
+                    value: "第一行\n第二行写得长一些，长到这一行放不下，就会自己折到下面一行去，和平常的输入框一样。\n第三行\n第四行".into(),
+                    placeholder: "写点什么".into(),
+                    lines: 4,
+                },
+            ),
+            node(
+                "languages",
+                Kind::Row {
+                    children: vec![select("from", "从", "简体中文"), select("to", "到", "")],
+                },
+            ),
+            toggle("speak", "翻译后朗读", true, false, true),
+            toggle("history", "保存到历史", false, false, true),
+            toggle("off", "离线翻译（还没有下载）", true, false, false),
+            toggle("agree", "我知道文字会送到翻译服务", true, true, true),
+            toggle("later", "以后不再提醒", false, true, true),
+        ]
+    };
+    let text = "# 今天的天气\n**多云**，*傍晚有雨*，出门带伞。详细的在 [天气网站](https://example.com/weather)。\n\n## 注意\n- 气温 `18 °C` 到 `24 °C`\n  - 早晚温差大，多带一件外套，尤其是要在外面待到晚上的时候\n1. 先看地铁有没有停运\n2. 再决定几点走\n\n> 数据每小时更新一次。\n\n```\ncurl https://example.com/weather?city=上海\n```\n---\n### 来源\n由插件整理。";
+    let mut children = if page {
+        vec![node("text", Kind::Document { text: text.into() })]
+    } else {
+        form()
+    };
+    children.push(node(
+        "actions",
+        Kind::Actions {
+            actions: vec![
+                action("run", if page { "复制" } else { "翻译" }, "", true, false),
+                action("copy", "复制译文", "ctrl+shift+c", true, false),
+                action("speak", "朗读", "ctrl+r", false, false),
+                action("clear", "清空历史", "ctrl+shift+d", true, true),
+            ],
+        },
+    ));
+    PanelScene {
+        tree: Rc::new(Tree {
+            root: node("root", Kind::Column { children }),
+        }),
+        pictures: Vec::new(),
+        notice: None,
     }
 }
 
@@ -718,6 +808,7 @@ fn main() {
         Accent::Preset(Preset::Blue),
         system,
     );
+    let with_menu = surface == "menu";
     let ran = ft_ui::run(move |cx| {
         theme::set(cx, palette);
         backdrop(cx, move |cx| match surface.as_str() {
@@ -747,6 +838,17 @@ fn main() {
                     show(h.hwnd(), 640.0, 440.0, &palette);
                 },
             ),
+            "form" | "menu" | "page" => input::open(
+                cx,
+                Rc::new(Input {
+                    panel: Some(parts(surface == "page")),
+                }),
+                move |h| {
+                    let h = h.expect("the window");
+                    h.set_rounded(true);
+                    show(h.hwnd(), 640.0, 500.0, &palette);
+                },
+            ),
             _ => input::open(cx, Rc::new(Input { panel: None }), move |h| {
                 let h = h.expect("the window");
                 h.set_rounded(true);
@@ -759,6 +861,17 @@ fn main() {
                 );
             }),
         });
+        // The key goes to the program's own windows, not through the system: the form opens its actions with it.
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1_500))
+                .await;
+            let key = gpui::Keystroke::parse("ctrl-k").expect("a key");
+            for window in cx.update(|cx| cx.windows()).into_iter().filter(|_| with_menu) {
+                let _ = window.update(cx, |_, window, cx| window.dispatch_keystroke(key.clone(), cx));
+            }
+        })
+        .detach();
         cx.spawn(async move |cx| {
             cx.background_executor()
                 .timer(Duration::from_secs(seconds))

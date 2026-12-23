@@ -191,14 +191,28 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `progress` | `value` 0 to 1, or none for a bar that only moves | |
 | `slider` | `value`, `min` (default 0), `max` (default 100), `step` (default 1), all whole numbers of 32 bits; `shown` (default off: the number is written at the right, with `unit` after it), `unit` (8 characters, one line), `enabled` (default on) | `slid { id, value, done }`: `done` is false while the person drags, true once they let go and for each key |
 | `choice` | `label`, `options: [{ id, label }]` (1 to 16), `chosen` (an option's id, or empty), `enabled` (default on) | `chosen { id, option }` when another is chosen |
+| `select` | `label`, `options: [{ id, label }]` (1 to 200), `chosen` (an option's id, or empty), `placeholder` (what stands there while none is chosen), `enabled` (default on) | `chosen { id, option }` when another is chosen |
+| `toggle` | `label`, `on` (default off), `check` (default off: a box with a tick instead of a switch), `enabled` (default on) | `switched { id, on }`: what it is to be |
+| `text_area` | `value`, `placeholder`, `lines` (1 to 16 in sight, default 4) | `changed { id, value }` on each edit; `submitted { id, value }` on Ctrl+Enter, on a panel without `actions` |
+| `document` | `text` (up to 32,768 characters), formatted as below | `link_clicked { id, link }`: the address |
+| `actions` | `actions: [{ id, label, shortcut, enabled, danger }]` (1 to 24; `shortcut` empty or as below, `enabled` default on, `danger` default off) | `acted { id, action }` |
 | `gallery` | `tiles: [{ id, picture?, label, state }]` (up to 200; `state` is `ready`, `busy` or `failed`), `columns` (1 to 8), `chosen` (a tile's id, or empty) | `tile_clicked { id, tile }` for a press, an arrow key that goes to the tile, and Enter |
 | `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about) | |
 | `divider` | | |
 
-Limits: 2,000 components, 16 deep, texts of 4,096 characters (a text field's value 65,536), control characters
-other than a line break refused everywhere and a line break refused in a text field. The plug-in replaces the whole
+**A component, once released, stays.** From the first release that has them, components, their fields and their events are
+only added to: none is taken away, renamed or made to mean something else, and a field added later has a default that
+does what was done before it. So a plug-in goes on working on every later FinalTools without being built again.
+`ft-plugin-core/tests/released.jsonl` holds one of each as it is on the wire, and a test reads every line; a line is added to it
+for what is new, and none is changed. The other way round, a plug-in made for a later FinalTools than the person has: a
+component of a `kind` this one does not know is drawn as a line that says so, a field it does not know is passed over, and
+the rest of the panel works.
+
+Limits: 2,000 components (each block of a document counts as one), 16 deep, texts of 4,096 characters (the value of a text
+field or a text area 65,536), control characters other than a line break refused everywhere and a line break refused in a
+text field. A line break is `\n` alone, both ways. The plug-in replaces the whole
 tree on each change: trees are a panel's worth, and a whole tree is simpler on both sides than a diff. The host keeps
-the caret and the text a person is typing in a text field whose `value` did not change between two trees, so a
+the caret and the text a person is typing in a text field or a text area whose `value` did not change between two trees, so a
 plug-in that redraws on every keystroke does not fight the person. An icon of a list row is a `picture` source too.
 
 A slider's `min` is under its `max`, its `value` between them and its `step` at least 1; anything else is a fault. The
@@ -211,8 +225,27 @@ was disabled or no longer reaches it.
 
 A choice is for a few options the person should see all at once, instead of a button that goes on to the next one. A choice
 and a gallery mark what the tree says is chosen and nothing else, so a plug-in that takes the choice answers with a tree
-that has it, and one that does not leaves the old one marked. An event for an option or a tile the newest tree does not
-have is not handed on.
+that has it, and one that does not leaves the old one marked. A select and a toggle do the same; a select is for more
+options than a choice has room for. An event for an option, a tile, a toggle, an action or a link the newest tree does not
+have, or has switched off, is not handed on.
+
+**Actions.** What can be done on the panel, said once: at most one `actions` in a tree, wherever in it, and it is drawn as a
+bar under the panel that does not scroll. The first action is the main one: a button, which Ctrl+Enter presses from
+anywhere and Enter from the input box. All of them are in a menu, which Ctrl+K opens. So a person who knows one plug-in
+knows where to look in the next. A `shortcut` is `ctrl+` or `ctrl+shift+` and a lower-case letter or a digit, and does its
+action wherever the focus is; the keys that edit a text (Ctrl+A, C, X, V, Z, Y, Ctrl+Shift+Z), Ctrl+K and Ctrl+M
+are refused, and so is one shortcut for two actions. `danger` is for an action that takes something away for good.
+
+**A document's text** is written with a few marks, most of them Markdown's; it is not Markdown, and there is no HTML in it.
+- A line that starts with `# `, `## ` or `### ` is a heading, with `- ` an item, with `1. ` (any number) a numbered item, with
+  `> ` a quote; two spaces before an item put it one step in, three steps at most. `---` alone is a line across. Three
+  backticks, alone or with a word after them, begin and end code.
+- Any other line is text. A line break is kept, and an empty line ends the paragraph.
+- In a line: `**bold**`, `*slanted*`, `` `code` `` and `[words](https://address)`. A backslash before a mark makes it a
+  plain character, and so does leaving it open to the end of its line: no text is a fault for its marks.
+
+A picture between the texts is a `picture` between two documents. A press on a link tells the plug-in, which opens it, or
+does something else, as for any other event; links have no keys yet, so what matters should be an action too.
 
 ## 5. The host: `ft-plugin-host`
 

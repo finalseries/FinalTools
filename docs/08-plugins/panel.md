@@ -30,7 +30,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 
 | Component | Drawn as |
 | --- | --- |
-| `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a text field, drop zone, list, progress bar, slider or text stretches and a button keeps its width; what stretches gets at least 64 units, and what has no room beside the others goes on under them |
+| `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a button and a divider keep their width and everything else stretches; what stretches gets at least 64 units, and what has no room beside the others goes on under them |
 | `text` | `body` 15 px in the text colour, `title` 17 px semibold, `hint` 12 px in the secondary colour; line breaks are kept, long lines wrap |
 | `button` | 30 units high, a hairline border, the label; the border takes the accent while it has the focus; disabled is drawn in the disabled colour and takes no click |
 | `text_field` | The crate's own `text_field` (caret, selection, clipboard, undo, the input method) in a 30 unit bordered box, the value's length limit the model's. A `masked` one (a secret such as a service key) draws a dot for each character; its text cannot be copied or cut out (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), the word keys and a double click go to the ends rather than stopping at blanks, and the plug-in still gets the value in its events. A new tree can switch it either way; the typed text stays |
@@ -39,9 +39,18 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `progress` | A 6 unit track in the placeholder colour with the accent filling `value` of it; with no value a third of the track sweeps across every 1.4 s |
 | `slider` | 30 units high: the same 6 unit track, filled with the accent up to a round 16 unit thumb, which has a ring in the text colour while the slider has the focus; the number and its unit at the right when `shown`, in a width that fits the longest, so the track does not change its length, but cut off where the track would get under 64 units; disabled is drawn in the disabled colour and takes no press |
 | `choice` | The label in the hint style, then the options side by side in one raised frame, 30 units high and higher where they go on in the next line; the chosen one is a pill of the accent, the frame's border takes the accent while it has the focus. A label over 40% of the width is cut off, and so is an option wider than the frame |
+| `select` | The label as a choice's, then a raised box 30 units high with what is chosen, or the placeholder in the secondary colour, and an arrow at its right; the border takes the accent while it has the focus. Its options are a menu under the box, as wide as the box |
+| `toggle` | 30 units high: the label, and a 36 by 20 switch at the right end; with `check` an 18 unit box with a tick, before the label. On, the switch or the box is filled with the accent. All of it takes the press; a ring in the text colour is around the switch while it has the focus |
+| `text_area` | A raised box `lines` text lines high. The text wraps and scrolls inside it, with a bar at the right while there is more than fits; the wheel over it scrolls it, and at its end the panel |
+| `document` | Its blocks under each other: headings of 20, 17 and 15 px semibold, text of 15 px, a dot or a number before an item, a line at the left of a quote, code in Consolas 13 px in a raised box, where a long line wraps; links underlined in the mark colour |
+| `actions` | A bar 44 units high under the panel, off the scrolling part, with a hairline over it: at the right the first action as a pill of the accent (a `danger` one is not filled, its words are in the warning colour), with `Ctrl+Enter` in it, and before it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
+| a kind this program does not know | One line in the hint style: 这一部分要用更新版本的 FinalTools 才能显示 |
 | `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus. It does not scroll by itself |
 | `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there |
 | `divider` | A hairline in the border colour |
+
+**The menu** of a select or of the actions lies over the panel, inside the window, with 8 items in sight and scrolling for
+the rest. What is under it takes no press or wheel while it is open. One is open at most.
 
 The panel has a 12 unit margin, scrolls as a whole when the tree is taller than the window, and ends with a 24 unit
 notice strip when the plug-in sent a `notify` (warnings and errors in the warning colour). Every component's box is
@@ -49,12 +58,13 @@ recorded as the frame is laid out (the headless tests click components by id thr
 
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
 out: `plugin_panel::wanted_height` adds the components up by the sizes above (a text by its line breaks, a list by
-its rows up to six). The app sizes the window to the input row plus that, within the placement's maximum height,
+its rows up to six, a document by about how wide its characters are). A panel that has a menu is at least 220 units high,
+so that the menu has room. The app sizes the window to the input row plus that, within the placement's maximum height,
 and the panel scrolls for whatever wraps longer than the estimate.
 
 ## 3. Keyboard and focus
 
-The focus is GPUI's own. The input box, the enabled buttons, sliders and choices, the text fields, the lists with rows and the galleries with tiles are the stops,
+The focus is GPUI's own. The input box, the enabled buttons, sliders, choices, selects and toggles, the text fields and areas, the lists with rows and the galleries with tiles are the stops,
 in the tree's order, each control with a focus handle the panel keeps by its id. The input window takes every key
 first (as it did before) and, while a panel is open:
 
@@ -69,8 +79,20 @@ first (as it did before) and, while a panel is open:
 - **Left** and **Right** in a choice choose the option beside. In a gallery the four arrows choose the tile beside, above or
   below, which is brought into sight; Up from its first row and Down from its last go on to the next control. Both go from
   what the tree says is chosen. **Enter** in a gallery tells the chosen tile again, once it is in sight, and in a choice does nothing; with none chosen neither tells anything.
+- **Space** and **Enter** switch a focused toggle and open a focused select's menu, once however long they are held, and only
+  while it is in sight, as for a button below.
+- **The first action** is done by **Ctrl+Enter** from anywhere, and by **Enter** in the input box; **Ctrl+K** opens the menu of
+  the actions, and an action's own keys do it from anywhere. Each acts once however long it is held. The panel asks for
+  these before anything else, so no field takes them.
+- **An open menu** has the focus and every key: **Up**, **Down**, **Home** and **End** move in it past what is off, **Enter** or
+  **Space** takes one, **Esc**, **Tab** and a press beside it close it, and Ctrl+K closes it again. The focus goes back to where it was.
+- **In a text area** every key but Tab, Esc and those of the actions is the text's: Enter is a new line, Up and Down go by rows
+  as they are drawn, Home and End to the ends of the row and with Ctrl of the text, Page Up and Page Down by what is in
+  sight. Ctrl+Enter submits it when the panel has no actions.
+- **Page Up** and **Page Down** in the input box scroll the panel, and so do **Up** and **Down** when it has no control to go to: a
+  page of text is read with the keys alone. A link in a document is for the pointer only.
 - **Enter**, once however long it is held, presses the focused button, submits the focused text field (`submitted` with its text), or takes the
-  chosen row (`row_clicked`) or row button (`row_button`); in the input box it is told to the host, which does
+  chosen row (`row_clicked`) or row button (`row_button`); in the input box of a panel without actions it is told to the host, which does
   nothing with it while a panel is open. A focused control scrolled out of sight since it took the focus (by the
   wheel) is not pressed: Enter scrolls it back into sight first. In a list, what must be in sight is the selected
   row itself, not the list around it: the row wholly inside the list's own scrolling area and inside the panel. A
@@ -92,9 +114,9 @@ steps, to the next one that way. Each number it comes to is told once, and the l
 again with `done`. The wheel over a slider scrolls the panel.
 
 **A new tree keeps the state.** A plug-in replaces its whole tree on every change, so the panel keeps by id what the
-tree does not say: a text field's text and caret while the tree's `value` is the one it had before (a `value` that
-changed replaces the text, caret at the end), a slider's number by the same rule, a list's selected row and chosen button, the focused control, and the
-panel's scroll offset. A focused control that is not in the new tree hands the focus back to the box. A panel that
+tree does not say: the text and caret of a text field or a text area while the tree's `value` is the one it had before (a `value` that
+changed replaces the text, caret at the end), a slider's number by the same rule, a list's selected row and chosen button, the focused control, the item the
+keys are on in an open menu, and the panel's scroll offset. A menu whose select or actions went closes. A focused control that is not in the new tree hands the focus back to the box. A panel that
 closed leaves nothing behind.
 
 ## 4. Drops
@@ -380,6 +402,11 @@ all of them at once); a piece past it is refused as one past its own limit is.
   the ends; the zone's extensions by name alone (nothing looked at on disk),
   the tab stops, the wanted height, the five picture kinds (a TIFF, which GPUI's decoders read, is refused) and the
   size bound.
+- `ft-ui`, the parts of a form and a page: a toggle and a select told once by the pointer and by the keys, not when off or out
+  of sight; the menu's keys, its focus given back, a tree that changes under it; the first action by Enter in the box and
+  Ctrl+Enter elsewhere, the shortcuts, none of them while a key is held; a text area's rows, its keys, its undo, its scrolling
+  and the panel's past its end; a document's link told, its height; the bar under the panel however far it is scrolled; the
+  line for a kind that is not known. In `ft-plugin-core`: `released.jsonl` read line by line, a document's marks, every limit.
 - `ft-launcher-win`: the keyword match and its marks, the arrow keys over rows and picks, the mock through the whole
   path on its own thread (opened with a first input, a dropped file numbered and read back, its preview decoded, a
   row button, the sent picture, its own close), a fault stopping a plug-in, 正在打开插件… until the first tree, the

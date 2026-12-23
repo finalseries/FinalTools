@@ -785,7 +785,10 @@ fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
 pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
     match event {
         pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })),
-        pui::Event::Changed { id, .. } | pui::Event::Submitted { id, .. } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::TextField { .. })),
+        pui::Event::Changed { id, .. } | pui::Event::Submitted { id, .. } => tree.takes_text(id),
+        pui::Event::Switched { id, .. } => tree.switches(id),
+        pui::Event::Acted { id, action } => tree.acts(id, action),
+        pui::Event::LinkClicked { id, link } => tree.links_to(id, link),
         pui::Event::Slid { id, value, .. } => tree.slides_to(id, *value),
         pui::Event::Chosen { id, option } => tree.offers(id, option),
         pui::Event::TileClicked { id, tile } => tree.has_tile(id, tile),

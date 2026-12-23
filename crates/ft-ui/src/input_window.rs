@@ -320,7 +320,8 @@ impl InputWindow {
                 this.host.event(InputEvent::TextChanged(text));
             }
         });
-        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel: Panel::new(), panel_tree: None, panel_kept: false, backdrop: Backdrop::default(), _field_changes: changes }
+        let panel = Panel::new(field.focus_handle(cx), cx);
+        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -355,8 +356,13 @@ impl InputWindow {
                 // The input method's key (REQ-54).
                 return;
             }
+            if self.panel.command(&event.keystroke, held, &tree, in_box, &self.host, window, cx) {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let key = event.keystroke.key.as_str();
-            if key == "enter" && held && !in_box {
+            if key == "enter" && held && !in_box && !self.panel.in_lines(window, cx) {
                 // Held down it is one press: what a button or a field does each time may cost the person something.
                 cx.stop_propagation();
                 return;
@@ -2021,5 +2027,247 @@ mod tests {
         assert_eq!(mark_ranges("Visual Studio Code", &[0, 7, 14]), vec![0..1, 7..8, 14..15]);
         assert_eq!(mark_ranges("QQ音乐", &[0, 1, 2, 3]), vec![0..8]);
         assert_eq!(mark_ranges("abc", &[9]), Vec::<Range<usize>>::new());
+    }
+
+    fn toggle(id: &str, on: bool, check: bool, enabled: bool) -> Node {
+        node(id, Kind::Toggle { label: "声音".into(), on, check, enabled })
+    }
+
+    fn select(id: &str, options: &[&str], chosen: &str, enabled: bool) -> Node {
+        node(id, Kind::Select { label: "语言".into(), options: options.iter().map(|o| RowButton { id: (*o).into(), label: (*o).into() }).collect(), chosen: chosen.into(), placeholder: "选一个".into(), enabled })
+    }
+
+    fn area(id: &str, value: &str) -> Node {
+        node(id, Kind::TextArea { value: value.into(), placeholder: "写点什么".into(), lines: 3 })
+    }
+
+    fn action(id: &str, shortcut: &str, enabled: bool) -> pui::Action {
+        pui::Action { id: id.into(), label: id.into(), shortcut: shortcut.into(), enabled, danger: false }
+    }
+
+    fn column(children: Vec<Node>) -> Tree {
+        Tree { root: node("root", Kind::Column { children }) }
+    }
+
+    fn click(cx: &mut TestAppContext, view: &Entity<InputWindow>, window: gpui::AnyWindowHandle, id: &str) {
+        let at = centre_of(cx, view, id);
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
+    }
+
+    fn menu(cx: &TestAppContext, view: &Entity<InputWindow>) -> (Option<String>, Option<String>) {
+        view.read_with(cx, |v, _| (v.panel.menu_of().map(str::to_string), v.panel.menu_at().map(str::to_string)))
+    }
+
+    /// A toggle says what it is to be by a press anywhere on it, Space or Enter, and is drawn as the tree has it.
+    #[gpui::test]
+    fn a_toggle_is_flipped_by_a_press_and_by_the_keys(cx: &mut TestAppContext) {
+        let host = PanelHost::open(column(vec![toggle("a", false, false, true), toggle("b", true, true, true), toggle("off", true, false, false)]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let switched = |id: &str, on| PanelEvent::Component(pui::Event::Switched { id: id.into(), on });
+        host.told();
+        for id in ["a", "b", "off"] {
+            click(cx, &view, window, id);
+        }
+        assert_eq!(host.told(), [switched("a", true), switched("b", false)]);
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("b"));
+        cx.simulate_keystrokes(window, "space enter up space");
+        assert_eq!(host.told(), [switched("b", false), switched("b", false), switched("a", true)], "until the tree says another");
+        cx.simulate_keystrokes(window, "down tab");
+        assert!(box_focused(cx, &view, window), "one that is off is no stop");
+    }
+
+    /// A select opens under a press or a key and tells an option other than the chosen one; Esc and a press beside it close
+    /// the menu alone.
+    #[gpui::test]
+    fn a_select_opens_its_options_and_tells_another_one(cx: &mut TestAppContext) {
+        let tree = |options: &[&str], chosen: &str| column(vec![select("lang", options, chosen, true), select("off", &["x"], "", false), node("go", Kind::Button { label: "开始".into(), enabled: true })]);
+        let host = PanelHost::open(tree(&["a", "b", "c"], "b"));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let chosen = |option: &str| PanelEvent::Component(pui::Event::Chosen { id: "lang".into(), option: option.into() });
+        host.told();
+        click(cx, &view, window, "off/box");
+        assert_eq!(menu(cx, &view), (None, None));
+        click(cx, &view, window, "lang/box");
+        assert_eq!(menu(cx, &view), (Some("lang".into()), Some("b".into())), "on the chosen one");
+        click(cx, &view, window, "lang/menu/c");
+        assert_eq!((host.told(), menu(cx, &view).0), (vec![chosen("c")], None));
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("lang"));
+
+        cx.simulate_keystrokes(window, "enter up up enter");
+        assert_eq!(host.told(), [chosen("a")], "no further than the first");
+        cx.simulate_keystrokes(window, "space enter");
+        assert_eq!((host.told(), menu(cx, &view).0), (vec![], None), "the chosen one again is nothing new");
+        cx.simulate_keystrokes(window, "space escape");
+        assert_eq!((host.keys(), menu(cx, &view).0), (vec![], None), "the panel stays open");
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("lang"));
+
+        // A press beside the menu closes it and presses nothing.
+        cx.simulate_keystrokes(window, "space");
+        let go = centre_of(cx, &view, "go");
+        let bottom = view.read_with(cx, |v, _| v.panel.view_bounds()).bottom() - px(2.0);
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(point(go.x, bottom), Modifiers::none());
+        assert_eq!((host.told(), menu(cx, &view).0), (vec![], None));
+
+        // The options changed under the menu: it stays, on one that is there; with the select gone it goes, and the box has
+        // the keys.
+        cx.simulate_keystrokes(window, "space");
+        *host.tree.borrow_mut() = Some(Rc::new(tree(&["c", "d"], "")));
+        redraw(cx, &view, window);
+        assert_eq!(menu(cx, &view), (Some("lang".into()), Some("c".into())));
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![])));
+        redraw(cx, &view, window);
+        assert_eq!(menu(cx, &view).0, None);
+        assert!(box_focused(cx, &view, window));
+    }
+
+    /// The menu of a select far down in a small window is inside the window, and shows the option the keys go to.
+    #[gpui::test]
+    fn a_long_menu_stays_in_the_window_and_scrolls(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..200).map(|i| format!("option {i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let host = PanelHost::open(column(vec![select("many", &names, "", true)]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        cx.simulate_keystrokes(window, "tab space end");
+        redraw(cx, &view, window);
+        let last = view.read_with(cx, |v, _| v.panel.drawn("many/menu/option 199")).unwrap();
+        let room = cx.update_window(window, |_, window, _| window.viewport_size()).unwrap();
+        assert!(last.top() >= px(0.0) && last.bottom() <= room.height && last.right() <= room.width, "{last:?} in {room:?}");
+        host.told();
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: "many".into(), option: "option 199".into() })]);
+    }
+
+    /// In a text area Enter is a new line and the arrows are its own; Ctrl+Enter submits it, Tab leaves it.
+    #[gpui::test]
+    fn a_text_area_has_enter_and_the_arrows_for_itself(cx: &mut TestAppContext) {
+        let host = PanelHost::open(column(vec![area("note", ""), node("go", Kind::Button { label: "开始".into(), enabled: true })]));
+        let (shared, view, window) = panel_window(cx, host.clone());
+        cx.simulate_keystrokes(window, "tab a enter b up x");
+        assert_eq!(view.read_with(cx, |v, cx| v.panel_field_text("note", cx)).as_deref(), Some("ax\nb"));
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("note"));
+        host.told();
+        cx.simulate_keystrokes(window, "ctrl-enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Submitted { id: "note".into(), value: "ax\nb".into() })]);
+        let enter = gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("enter").unwrap(), is_held: true, prefer_character_input: false };
+        gpui::VisualTestContext::from_window(window, cx).simulate_event(enter);
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Changed { id: "note".into(), value: "ax\n\nb".into() })], "a key held down writes on");
+        cx.simulate_keystrokes(window, "tab");
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("go"));
+        assert_eq!(*shared.text.borrow(), "");
+
+        // The same id as another kind of field is another field.
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![node("note", Kind::TextField { value: "一行".into(), placeholder: String::new(), masked: false })])));
+        redraw(cx, &view, window);
+        assert_eq!(view.read_with(cx, |v, cx| v.panel_field_text("note", cx)).as_deref(), Some("一行"));
+    }
+
+    /// The first action is taken by its button, by Ctrl+Enter anywhere and by Enter in the box; the others by their keys and
+    /// in the menu, which passes over one that is off.
+    #[gpui::test]
+    fn actions_are_taken_from_the_bar_the_menu_and_by_their_keys(cx: &mut TestAppContext) {
+        let tree = |first: bool| column(vec![area("note", ""), node("do", Kind::Actions { actions: vec![action("send", "", first), action("copy", "ctrl+shift+c", true), action("off", "ctrl+d", false), action("drop", "ctrl+1", true)] })]);
+        let host = PanelHost::open(tree(true));
+        let (shared, view, window) = panel_window(cx, host.clone());
+        let acted = |action: &str| PanelEvent::Component(pui::Event::Acted { id: "do".into(), action: action.into() });
+        host.told();
+        click(cx, &view, window, "do/send");
+        cx.simulate_keystrokes(window, "enter ctrl-enter ctrl-shift-c ctrl-d ctrl-c");
+        assert_eq!(host.told(), [acted("send"), acted("send"), acted("send"), acted("copy")]);
+        assert_eq!(host.keys(), []);
+        cx.simulate_keystrokes(window, "tab a ctrl-enter ctrl-1");
+        assert_eq!(host.told()[1..], [acted("send"), acted("drop")], "in a text area too, and nothing is submitted");
+
+        cx.simulate_keystrokes(window, "ctrl-k");
+        assert_eq!(menu(cx, &view), (Some("do".into()), Some("send".into())));
+        cx.simulate_keystrokes(window, "x down down enter");
+        assert_eq!((host.told(), focused_control(cx, &view, window).as_deref()), (vec![acted("drop")], Some("note")), "the letter went nowhere");
+        assert_eq!(*shared.text.borrow(), "");
+        click(cx, &view, window, "do/menu");
+        click(cx, &view, window, "do/menu/off");
+        assert_eq!((host.told(), menu(cx, &view).0.as_deref()), (vec![], Some("do")), "one that is off is not taken");
+        click(cx, &view, window, "do/menu/copy");
+        assert_eq!((host.told(), menu(cx, &view).0), (vec![acted("copy")], None));
+
+        *host.tree.borrow_mut() = Some(Rc::new(tree(false)));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "ctrl-enter tab enter");
+        click(cx, &view, window, "do/send");
+        assert_eq!((host.told(), host.keys()), (vec![], vec![]));
+    }
+
+    /// An action may cost something, so keys held down are one press, in the box, with Ctrl and in the menu.
+    #[gpui::test]
+    fn an_action_is_taken_once_while_its_keys_are_held(cx: &mut TestAppContext) {
+        let host = PanelHost::open(column(vec![node("do", Kind::Actions { actions: vec![action("send", "", true), action("copy", "ctrl+d", true)] })]));
+        let (_shared, _view, window) = panel_window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        host.told();
+        for keys in ["enter", "ctrl-enter", "ctrl-d"] {
+            for is_held in [false, true, true] {
+                cx.simulate_event(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse(keys).unwrap(), is_held, prefer_character_input: false });
+            }
+            assert_eq!(host.told().len(), 1, "{keys}");
+        }
+        // The Enter that opened something is not the one that takes an item of it.
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_event(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("enter").unwrap(), is_held: true, prefer_character_input: false });
+        assert_eq!(host.told(), []);
+    }
+
+    /// The menu is over when a step covers the panel, and when the box takes the focus.
+    #[gpui::test]
+    fn a_menu_does_not_outlast_its_focus(cx: &mut TestAppContext) {
+        let host = PanelHost::open(column(vec![node("do", Kind::Actions { actions: vec![action("send", "", true), action("copy", "", true)] })]));
+        let (shared, view, window) = panel_window(cx, host.clone());
+        cx.simulate_keystrokes(window, "ctrl-k");
+        host.covered.set(true);
+        redraw(cx, &view, window);
+        host.covered.set(false);
+        redraw(cx, &view, window);
+        assert_eq!(menu(cx, &view).0, None);
+        assert!(box_focused(cx, &view, window));
+        cx.simulate_keystrokes(window, "ctrl-k");
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(point(px(300.0), px(INPUT_HEIGHT / 2.0)), Modifiers::none());
+        redraw(cx, &view, window);
+        assert_eq!(menu(cx, &view).0, None);
+        cx.simulate_keystrokes(window, "q");
+        assert_eq!(*shared.text.borrow(), "q");
+    }
+
+    /// A page is drawn from its blocks, a press on a link tells its address, and with no control in the panel the arrows and
+    /// the page keys scroll it from the box.
+    #[gpui::test]
+    fn a_document_scrolls_and_tells_its_links(cx: &mut TestAppContext) {
+        let text = format!("[去看看](https://example.com/a)\n\n# 标题\n- 一\n- **二**\n\n> 引\n\n```\nlet a = 1;\n```\n---\n{}", "长长的一段。\n\n".repeat(60));
+        let host = PanelHost::open(column(vec![node("page", Kind::Document { text }), node("later", Kind::Unknown)]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let page = view.read_with(cx, |v, _| v.panel.drawn("page")).unwrap();
+        assert!(page.size.height > px(60.0 * 21.0), "{page:?}");
+        centre_of(cx, &view, "later");
+        host.told();
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(point(page.left() + px(6.0), page.top() + px(10.0)), Modifiers::none());
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::LinkClicked { id: "page".into(), link: "https://example.com/a".into() })]);
+        let mut down = |keys: &str| {
+            cx.simulate_keystrokes(window, keys);
+            -f32::from(view.read_with(cx, |v, _| v.panel.scroll_offset()).y)
+        };
+        let line = down("down");
+        assert!(line > 0.0);
+        assert!(down("pagedown") > line + 21.0);
+        assert_eq!(down("pageup pageup up"), 0.0);
+    }
+
+    /// The actions are a bar under the panel wherever they are in the tree, and leave no gap there.
+    #[gpui::test]
+    fn the_actions_are_under_the_panel(cx: &mut TestAppContext) {
+        let button = |id: &str| node(id, Kind::Button { label: id.into(), enabled: true });
+        let host = PanelHost::open(column(vec![button("one"), node("do", Kind::Actions { actions: vec![action("send", "", true)] }), button("two")]));
+        let (_shared, view, _window) = panel_window(cx, host);
+        let place = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+        assert_eq!(place("two").top() - place("one").bottom(), px(crate::plugin_panel::GAP));
+        let (view, bar) = (view.read_with(cx, |v, _| v.panel.view_bounds()), place("do"));
+        assert!(bar.top() >= view.bottom() && bar.size.height == px(crate::plugin_panel::ACTIONS_HEIGHT), "{bar:?} {view:?}");
+        let send = place("do/send");
+        assert!(send.top() > bar.top() && send.bottom() < bar.bottom() && send.right() < bar.right(), "{send:?} {bar:?}");
     }
 }

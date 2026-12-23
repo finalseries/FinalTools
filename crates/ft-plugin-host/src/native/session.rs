@@ -44,7 +44,7 @@ enum Pending {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Typed {
     Input,
-    /// In the panel's text field with this id.
+    /// In the panel's text field or text area with this id.
     Field(String),
     /// The panel's slider with this id.
     Slider(String),
@@ -351,7 +351,7 @@ impl Session {
     fn shows(&self, typed: &Typed) -> bool {
         match typed {
             Typed::Input => true,
-            Typed::Field(id) => self.tree.as_ref().and_then(|t| t.find(id)).is_some_and(|n| matches!(n.kind, Kind::TextField { .. })),
+            Typed::Field(id) => self.tree.as_ref().is_some_and(|t| t.takes_text(id)),
             Typed::Slider(id) => self.tree.as_ref().and_then(|t| t.find(id)).is_some_and(|n| matches!(n.kind, Kind::Slider { enabled: true, .. })),
         }
     }
