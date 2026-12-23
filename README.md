@@ -16,6 +16,11 @@
 
 </div>
 
+<!-- block:callouts · preview -->
+> [!IMPORTANT]
+> **FinalTools is very new and changing quickly.** Expect rough edges, and expect things to change between versions.
+> If something breaks or could work better, please [open an issue][new-issue]. Every report helps improve it. Thank you.
+
 <!-- block:demo · light and dark pair -->
 <div align="center">
 
@@ -52,8 +57,7 @@ Requires Windows 10 or 11, 64-bit (x64). No administrator rights are needed.
 1. Download `FinalTools-<version>-Setup.exe` from the [latest release][latest] and run it.
 2. FinalTools starts when the installer ends. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and type the name of an app.
 
-<!-- block:callouts · important -->
-> [!IMPORTANT]
+> [!WARNING]
 > The installer is not code-signed, so SmartScreen warns about it. Compare its SHA-256 with `SHA256SUMS.txt` from the same release, then choose **More info** → **Run anyway**.
 
 <details>
@@ -118,6 +122,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 [latest]: https://github.com/finalseries/FinalTools/releases/latest
 [releases]: https://github.com/finalseries/FinalTools/releases
 [issues]: https://github.com/finalseries/FinalTools/issues
+[new-issue]: https://github.com/finalseries/FinalTools/issues/new
 [plugins]: https://github.com/finalseries/FinalTools-plugins
 [cleanroom]: https://github.com/finalseries/cleanroom-ai
 [release-badge]: https://img.shields.io/github/v/release/finalseries/FinalTools
