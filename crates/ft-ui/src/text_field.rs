@@ -37,8 +37,8 @@ const UNDO_STEPS: usize = 200;
 
 /// What the field held at some moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Snapshot {
-    text: String,
+pub(crate) struct Snapshot {
+    pub(crate) text: String,
     selection: Range<usize>,
     reversed: bool,
 }
@@ -243,17 +243,19 @@ impl TextField {
     }
 
     /// What the person typed and where the caret is, for the field that comes in place of this one: none for a secret.
-    pub(crate) fn typed(&self) -> Option<(String, Range<usize>)> {
-        let end = self.text.len();
-        (!self.masked).then(|| if self.composing() { (self.committed(), end..end) } else { (self.text.clone(), self.selection.clone()) })
+    /// Without what an input method still holds, the caret where that began.
+    pub(crate) fn typed(&self) -> Option<Snapshot> {
+        let now = match &self.marked {
+            Some(m) => Snapshot { text: self.committed(), selection: m.start..m.start, reversed: false },
+            None => self.snapshot(),
+        };
+        (!self.masked).then_some(now)
     }
 
     /// Goes on with what [`TextField::typed`] said of another field.
-    pub(crate) fn go_on_with(&mut self, (text, selection): (String, Range<usize>), cx: &mut Context<Self>) {
-        self.set_text(&text, cx);
-        if self.text.is_char_boundary(selection.start) && self.text.is_char_boundary(selection.end) {
-            self.selection = selection;
-        }
+    pub(crate) fn go_on_with(&mut self, typed: Snapshot, cx: &mut Context<Self>) {
+        self.restore(typed);
+        cx.notify();
     }
 
     /// Selects the whole text for the person, so that what is typed next takes its place.
@@ -1411,6 +1413,28 @@ mod tests {
         assert_eq!(scrolled(cx, &field).0, 7.0 * 24.0);
         cx.simulate_keystrokes(window, "ctrl-home");
         assert_eq!(scrolled(cx, &field).0, 0.0);
+    }
+
+    /// Another field goes on with the text, the selection and the way it was made; of a composition it has nothing, and the
+    /// caret is where that began. A secret goes nowhere.
+    #[gpui::test]
+    fn what_was_typed_goes_on_in_another_field(cx: &mut TestAppContext) {
+        let (field, window) = page(cx, "abcd", true);
+        let goes_on = |cx: &mut TestAppContext| {
+            let typed = field.read_with(cx, |f, _| f.typed()).unwrap();
+            let other = cx.new(|cx| TextField::new("", px(16.0), cx));
+            other.update(cx, |f, cx| {
+                f.go_on_with(typed, cx);
+                (f.text().to_string(), f.selection.clone(), f.caret(), f.composing())
+            })
+        };
+        cx.simulate_keystrokes(window, "left shift-left shift-left");
+        assert_eq!(goes_on(cx), ("abcd".into(), 1..3, 1, false));
+        cx.simulate_keystrokes(window, "right left left");
+        cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, "wei", None, window, cx))).unwrap();
+        assert_eq!(goes_on(cx), ("abcd".into(), 1..1, 1, false));
+        field.update(cx, |f, cx| f.set_masked(true, cx));
+        assert_eq!(field.read_with(cx, |f, _| f.typed()), None);
     }
 
     /// A field that is made lower or narrower shows the caret still, if it did.

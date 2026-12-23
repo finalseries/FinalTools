@@ -566,7 +566,7 @@ impl Panel {
         for (id, f) in &self.fields {
             let field = f.entity.read(cx);
             if let Some(spec) = fields.get(id).filter(|s| s.lines != field.has_lines() && s.value == f.value) {
-                turned.extend(field.typed().filter(|(text, _)| spec.lines || !text.contains('\n')).map(|t| (id.clone(), t)));
+                turned.extend(field.typed().filter(|t| spec.lines || !t.text.contains('\n')).map(|t| (id.clone(), t)));
             }
         }
         self.fields.retain(|id, f| fields.get(id).is_some_and(|spec| spec.lines == f.entity.read(cx).has_lines()));
