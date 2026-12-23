@@ -69,6 +69,8 @@ enum Reply {
     Dispatched(u64, bool),
     Notice(HostNotice),
     Languages(Option<Languages>),
+    /// Changed in a result window.
+    Recognition(ft_shot_core::ocr::Recognition),
     Confirm(EventSource, bool),
     Close,
     #[cfg(feature = "shot-test-actions")]
@@ -214,10 +216,10 @@ impl<C: Child> Supervisor<C> {
         // Snapshot the wait first. When it is signalled, all the child's
         // writes precede this drain. Otherwise check again next iteration.
         let exited = self.child.as_ref().is_some_and(Child::exited);
-        // Before a Ready in the pipe, which passes the language on and then
+        // Before a Ready in the pipe, which passes these settings on and then
         // the pending Run.
         let command = match command {
-            Some(Command::Control(event @ Event::Language(_))) => {
+            Some(Command::Control(event @ Event::Recognition(_))) => {
                 self.handle(now, event, None);
                 None
             }
@@ -380,6 +382,7 @@ impl<C: Child> Supervisor<C> {
                     Error::InvalidMessage => "shot.invalid_message",
                 }),
                 Effect::Languages(list) => (self.reply)(Reply::Languages(list)),
+                Effect::Recognition(prefs) => (self.reply)(Reply::Recognition(prefs)),
                 Effect::Notify(notice) => (self.reply)(Reply::Notice(notice)),
                 Effect::Confirm {
                     source,
@@ -651,9 +654,9 @@ pub(super) fn update_save_options(settings: &ft_shot_core::settings::Settings) {
     });
 }
 
-/// Not part of `update_save_options`: the helper cannot ask for this one.
-pub(super) fn update_language(settings: &ft_shot_core::settings::Settings) {
-    submit(Command::Control(Event::Language(settings.language.clone())));
+/// Not part of `update_save_options`: the helper cannot ask for these.
+pub(super) fn update_recognition(settings: &ft_shot_core::settings::Settings) {
+    submit(Command::Control(Event::Recognition(settings.recognition())));
 }
 
 pub(super) fn stop() {
@@ -706,6 +709,7 @@ pub(super) fn on_reply() {
                 crate::centre::screenshot::ask_languages();
             }
             Reply::Languages(list) => crate::centre::screenshot::answer_languages(list),
+            Reply::Recognition(prefs) => super::shot_settings::from_result(prefs),
             Reply::Dispatched(ticket, accepted) => {
                 use ft_launcher_core::session::ActionOutcome;
                 super::action_finished(
@@ -1019,13 +1023,30 @@ mod tests {
         host().0.ready(0);
     }
 
+    fn prefs(tag: Option<&str>) -> ft_shot_core::ocr::Recognition {
+        ft_shot_core::ocr::Recognition {
+            language: tag.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_change_in_a_result_window_reaches_the_settings_and_does_not_come_back() {
+        let (mut s, replies) = host();
+        s.ready(0);
+        s.peer().say(FromHelper::Recognition(prefs(Some("ja"))));
+        s.step(1, None);
+        assert!(matches!(replies.try_recv(), Ok(Reply::Recognition(p)) if p == prefs(Some("ja"))));
+        s.step(2, Some(Command::Control(Event::Recognition(prefs(Some("ja"))))));
+        s.step(3, Some(Command::Control(Event::Recognition(prefs(None)))));
+        assert_eq!(s.peer().recv(), ToHelper::Recognition(prefs(None)));
+    }
+
     #[test]
     fn a_language_changed_during_startup_arrives_before_the_first_run() {
         let (mut s, _replies) = host();
-        let set = |tag: Option<&str>| Command::Control(Event::Language(tag.map(str::to_owned)));
-        let told = |tag: Option<&str>| ToHelper::Language {
-            tag: tag.map(str::to_owned),
-        };
+        let set = |tag| Command::Control(Event::Recognition(prefs(tag)));
+        let told = |tag| ToHelper::Recognition(prefs(tag));
         s.step(0, Some(set(None)));
         assert!(s.child.is_none());
         s.step(1, Some(Command::Run(run(1))));
@@ -1044,15 +1065,14 @@ mod tests {
     #[test]
     fn a_language_changed_as_the_helper_gets_ready_is_the_only_one_sent() {
         let (mut s, _replies) = host();
-        let set = |tag: &str| Command::Control(Event::Language(Some(tag.to_owned())));
+        let set = |tag| Command::Control(Event::Recognition(prefs(Some(tag))));
         s.step(0, Some(set("en-US")));
         s.step(1, Some(Command::Run(run(1))));
         assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
         // Both wait for the same turn of the worker.
         s.peer().say(FromHelper::Ready {});
         s.step(2, Some(set("ja")));
-        let tag = Some("ja".to_owned());
-        assert_eq!(s.peer().recv(), ToHelper::Language { tag });
+        assert_eq!(s.peer().recv(), ToHelper::Recognition(prefs(Some("ja"))));
         assert_eq!(s.peer().recv(), run(1));
     }
 

@@ -14,6 +14,45 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
 | Program folder | `%LOCALAPPDATA%\Programs\FinalTools` | `finaltools.exe`, the two licence files, `unins000.exe`/`.dat`. |
 | User data | `%LOCALAPPDATA%\FinalTools\launcher` | Unchanged: `storage::default_data_dir` does not depend on where the exe is, so an installed copy and an earlier loose copy share it. |
 
+## What a person sees (2026-12-23)
+
+The owner's request: the installer in the program's own liquid glass, the plug-ins to choose, and a step for the hotkeys
+and Windows' screenshot program that shows how each stands and forces nothing.
+
+| Step | On it |
+|---|---|
+| 欢迎 | TinyImg, on at the first install, and AI 生图, off. A plug-in that is there already is shown and not offered; at a later install nothing is on that the person left out or removed since |
+| 安装 | How far it is; nothing ends the window meanwhile. A failure says why, with 重试 |
+| 快捷键与截图 | The summon and the capture's combination, each with a few others to change to; whether each is free (taken for a moment with `RegisterHotKey` and given back) and whether FinalTools is Windows' screenshot program, looked at again every second. 抢回 is offered while another program holds the summon. Alt+Shift+S, which the system holds while another program is its screenshot program, says that choosing FinalTools below frees it (`snip::frees`; the settings pages say it too). A combination something else of FinalTools has, the clipboard history's among them, is not offered, since FinalTools is closed and it would look free; one chosen for both is said to be the same and not written |
+| 完成 | The combination FinalTools will have, 打开 FinalTools. It comes once the choices are written; if they cannot be, the step before says why, with 重试 and 跳过 |
+
+How it works:
+
+1. Setup, started by a person, unpacks `finaltools.exe` into its temporary folder and runs it with `--setup-ui <file>`
+   (`InitializeSetup`; `ft-launcher-win`, `app/setup_ui.rs`, which describes the file). It waits for its end and then
+   ends too, with Inno Setup's exit code 1, since its own wizard never ran. Programs that install FinalTools read an
+   exit code from silent runs, where nothing of this happens. Between the two a small window says 正在准备: Windows' virus
+   scan holds a program it does not know for some seconds (3 to 4 on the owner's machine, 2026-12-23), and the glass
+   window hides it as it comes up.
+2. That window runs the same Setup again with `/VERYSILENT`, the path every update takes and `tests/installer.rs` runs,
+   with `/PLUGINS=` for what was chosen and `/TOLD=<file>` for a file Setup appends to: `percent`, `closed`, `failed`,
+   `app`. The log is `%TEMP%\FinalTools-Setup.log`.
+3. The hotkeys come after the files: a FinalTools that ran is closed by then and no longer holds them.
+4. What was chosen is written to `<data>\launcher\setup-choices.txt`; FinalTools takes it over at its next start
+   (`app/setup.rs`), the hotkeys before the first registration, the plug-ins through the store. A hotkey goes from the
+   file once its setting is on disk, a plug-in once it is there. What waits there from an earlier install is chosen
+   again at the next one; hotkeys that could not be read stay as they are, but for those the person chooses anew.
+   快速设置 has the same things later (`docs/04-preferences`, section 15).
+5. 打开 FinalTools starts it. If Windows refuses, the last step stays and says why, with 重试.
+
+The colours are the system's mode, or the person's own at an update. Inno Setup's own pages have the same steps and are
+shown instead, always dark, when the window cannot be drawn, while a screen reader runs (GPUI's controls are not named
+to one here) and with `/CLASSIC=1`. A silent first install chooses TinyImg, a silent update leaves the choices alone, and
+`/PLUGINS=<id>,<id>` or `/PLUGINS=` says otherwise in either: it replaces the plug-ins of the file and leaves its hotkeys.
+A silent run whose choices cannot be written ends with exit code 10 and says `failed` before `app` in `/TOLD=`: the files
+are in place, the choices are not. The glass window goes on from there, since it writes them itself.
+In an install a person sees, `/PLUGINS=` says which are checked at first, and `/NOSTART=1` leaves 打开 FinalTools out.
+
 ## Behaviour the script rests on (Inno Setup help, opened 2026-12-18)
 
 - `PrivilegesRequired=lowest`: "Setup will not request to be run with administrative privileges ... and will always run
@@ -24,7 +63,7 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
   Manager alone would end the launcher by force after 30 s ("An application that does not respond to a shutdown
   request is forced to shut down within 30 seconds", RmShutdown), since the launcher answers `WM_ENDSESSION` by
   flushing, not by exiting. `RestartApplications=no`: the restart is the `[Run]` entry (`postinstall nowait`, no
-  `skipifsilent`), so the new version starts after a silent update too; the wizard shows it as a checked box.
+  `skipifsilent`), so the new version starts after a silent update too; the wizard shows it as a checked box. The glass window passes `/NOSTART=1` and starts it itself.
 - The startup entry (04's REQ-410) is never written by the installer. On uninstall the Run value `FinalTools` is
   deleted only when its command's executable is `{app}\finaltools.exe` (the same reading as `startup::exe_of`);
   an entry that starts another copy is kept and 04's page keeps saying 开机启动的是另一个位置的 FinalTools。
@@ -51,7 +90,8 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
   `FinalToolsTest`, `CreateUninstallRegKey=no`, no `[Icons]`, no `[Run]`, a window class nothing uses, a Run key of this
   run alone, the data root beside the install folder), twice: this version and the next patch. It installs into
   `%TEMP%\ft-installer-test-<pid>\app`, checks the files and that no uninstall entry exists; upgrades in place with the
-  next version (same folder, one uninstall log, a stray file untouched); then uninstalls three times: a foreign Run
+  next version (same folder, one uninstall log, a stray file untouched); checks the choices a first install, an update and
+  `/PLUGINS=` leave, what `/TOLD=` is told, and the exit code when they cannot be written; then uninstalls three times: a foreign Run
   value and the whole data root are kept; the own Run value is removed and `/DELETEDATA=1` removes `launcher` while
   the user's file beside it and the root stay; with only `launcher` under the root, the root goes too. The folder and
   the key are removed at the end, after a failing run too (`HKCU\Software\FinalTools` only when nothing else is under
@@ -66,7 +106,7 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
 
 1. Run the real installer: SmartScreen shows its warning for an unsigned, not yet known file (更多信息 → 仍要运行);
    compare the SHA-256 with `SHA256SUMS.txt`.
-2. The wizard is in Simplified Chinese; the program lands in `%LOCALAPPDATA%\Programs\FinalTools`; the Start menu
+2. The window is FinalTools' own, in Simplified Chinese; with `/CLASSIC=1` the dark wizard has the same steps; the program lands in `%LOCALAPPDATA%\Programs\FinalTools`; the Start menu
    has FinalTools; 关于 shows the version; Explorer's Details tab on `finaltools.exe` shows it.
 3. Install over a running FinalTools: it closes before the files are replaced and starts again at the end.
 4. 开机启动 on, sign out and in: the installed copy starts.

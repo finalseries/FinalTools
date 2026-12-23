@@ -333,6 +333,7 @@ impl Manager {
             )
             .map_err(oom)?;
             let window = Window(h);
+            crate::platform::set_icon(h);
             // Not on every Windows 10. The bar is light there.
             // https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
             let dark = BOOL::from(true);

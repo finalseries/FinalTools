@@ -6,14 +6,17 @@ mod focus;
 mod picture;
 #[cfg(test)]
 mod tests;
+mod theme;
+mod tools;
 mod window;
 
 pub use copy::{adapter, Commit};
 pub use window::message_font;
 
+use crate::ocr::recognizer::Read;
 use ft_screenshot::pin::PinImage;
-use ft_shot_core::{notice::Notice, region::Point, wire::State};
-use std::sync::Mutex;
+use ft_shot_core::{notice::Notice, ocr::Recognition, region::Point, wire::State};
+use std::{cell::RefCell, rc::Rc, sync::Mutex};
 use window::ResultWindow;
 use windows::{
     core::PCWSTR,
@@ -67,6 +70,9 @@ pub struct Origin {
 pub struct Results {
     windows: Vec<ResultWindow>,
     commit: Commit,
+    /// Shared with the windows, which change them.
+    prefs: Rc<RefCell<Recognition>>,
+    last: u64,
 }
 
 impl Results {
@@ -74,21 +80,85 @@ impl Results {
         Self {
             windows: Vec::new(),
             commit,
+            prefs: Rc::default(),
+            last: 0,
         }
     }
 
+    pub fn prefs(&self) -> Recognition {
+        self.prefs.borrow().clone()
+    }
+
+    /// For the windows from now on. Those that are open keep their look.
+    pub fn set_prefs(&mut self, prefs: Recognition) {
+        self.prefs.replace(prefs);
+    }
+
     /// Nothing is visible if this fails.
-    pub fn open(&mut self, text: Vec<u16>, image: PinImage, origin: &Origin) -> Result<(), Notice> {
+    pub fn open(&mut self, read: Read, image: PinImage, origin: &Origin) -> Result<(), Notice> {
         self.windows
             .try_reserve(1)
             .map_err(|_| Notice::OutOfMemory)?;
-        let window = ResultWindow::new(text, image, origin)?;
+        self.last += 1;
+        let window = ResultWindow::new(self.last, read, image, origin, self.prefs.clone())?;
         // Unit tests must not get in anyone's way. The walks cover this.
         if !cfg!(test) {
             window.show(origin.from);
         }
+        window.copy_if_wanted();
         self.windows.push(window);
         Ok(())
+    }
+
+    /// As if the user had chosen this in the last window.
+    #[cfg(test)]
+    pub fn ask(&self, language: Option<&str>) {
+        let window = self.windows.last().expect("a window");
+        let language = language.map(str::to_owned);
+        window.state().act(tools::Act::Language(language));
+    }
+
+    /// As if the user had closed all of them.
+    #[cfg(test)]
+    pub fn close_all(&mut self) {
+        self.windows.clear();
+    }
+
+    fn find(&mut self, id: u64) -> Option<&mut ResultWindow> {
+        self.windows.iter_mut().find(|w| w.id == id)
+    }
+
+    pub fn contains(&self, id: u64) -> bool {
+        self.windows.iter().any(|w| w.id == id)
+    }
+
+    /// A window whose picture is to be read again, in which language, and the
+    /// picture. Call until None. Each one waits for `reread` or `unread`.
+    pub fn asked(&mut self) -> Option<(u64, Option<String>, &PinImage)> {
+        let window = self.windows.iter_mut().find(|w| w.asked.is_some())?;
+        let language = window.asked.take()?;
+        Some((window.id, language, window.image()))
+    }
+
+    /// Nothing was started for it. The text stays as it is.
+    pub fn unread(&mut self, id: u64) {
+        if let Some(window) = self.find(id) {
+            window.read_ended();
+        }
+    }
+
+    pub fn reread(
+        &mut self,
+        id: u64,
+        result: Result<Read, Notice>,
+        notify: &mut dyn FnMut(Notice),
+    ) {
+        let Some(window) = self.find(id) else { return };
+        window.read_ended();
+        match result {
+            Ok(read) => window.read(read),
+            Err(notice) => notify(notice),
+        }
     }
 
     /// Call before translating a message. True if a prompt used it.

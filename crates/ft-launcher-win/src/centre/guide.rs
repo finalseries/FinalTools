@@ -1,0 +1,270 @@
+//! 快速设置: the few things to set once, each with how it stands and what to press, all on one page. The installer's last
+//! step has the same ones (`installer/FinalTools.iss`); here they can be looked at again at any time. Nothing on it has
+//! to be set, and nothing is set by it alone: every button leads to the page, the Windows setting or the store that
+//! does it.
+//!
+//! While the page shows, the app is asked to look again every [`EVERY_MS`]: a combination another program let go of and
+//! a default chosen in Windows appear without a click.
+
+use ft_prefs_core::table::{Status, Why};
+
+use super::hotkeys::{self, HotkeysNow, ID_TAKE_BACK};
+use super::kit::{self, Event, Id, Item};
+use super::plugins::{self, PluginsAct, PluginsNow};
+use super::screenshot::{self, View};
+use super::PageId;
+use crate::snip;
+
+pub const EVERY_MS: u32 = 2000;
+
+const ID_SUMMON: Id = 8500;
+const ID_CAPTURE: Id = 8501;
+const ID_DEFAULT: Id = 8502;
+const ID_STORE: Id = 8503;
+const ID_PLUGIN: Id = 8510;
+
+/// The plug-ins offered here and in the installer, which names them the same: the store's id, the name, what it does.
+pub const PLUGINS: [(&str, &str, &str); 2] = [
+    ("tinyimg", "TinyImg", "在本机压缩图片，不上传"),
+    ("imagegen", "AI 生图", "用文字生成图片，需要 ChatGPT 账号或 OpenAI API 密钥，提示词会发送给 OpenAI"),
+];
+
+pub mod text {
+    pub const TITLE: &str = "快速设置";
+    pub const NOTE: &str = "常用的几项是否设好，都在这里。每一项都可以不设；状态会自动更新。";
+    pub const DEFAULT: &str = "Windows 默认截图程序";
+    pub const PLUGINS: &str = "推荐插件";
+    pub const CHANGE: &str = "更改快捷键…";
+    pub const CHOOSE: &str = "在 Windows 设置中选择…";
+    pub const STORE: &str = "打开插件商店";
+    pub const DEFAULT_YES: &str = "已设好：FinalTools。";
+    pub const DEFAULT_NO: &str = "未设置：现在由其他程序截图。设好后，系统的截图按键和按钮会打开 FinalTools。";
+    pub const NOT_REGISTERED: &str = "这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。";
+    pub const SHOT_OFF: &str = "截图与贴图已停用，启用后才有截图快捷键。";
+    pub const NO_CAPTURE: &str = "未设置：现在没有截图快捷键。";
+    pub const ALL_SET: &str = "全部设好了。";
+    pub fn set(hotkey: &str) -> String {
+        format!("已设好：{hotkey}。")
+    }
+    pub fn open(n: usize) -> String {
+        format!("还有 {n} 项可以设置。")
+    }
+}
+
+/// How one thing stands, and the line that says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum State {
+    Set(String),
+    /// Not set, which is as good a choice.
+    Open(String),
+    /// Set, and it does not work.
+    Broken(String),
+}
+
+impl State {
+    fn item(&self) -> Item {
+        match self {
+            State::Set(t) => kit::text(t),
+            State::Open(t) => kit::note(t),
+            State::Broken(t) => kit::warn(t),
+        }
+    }
+}
+
+fn summon(now: &HotkeysNow) -> State {
+    let name = crate::hotkeys::text(now.summon.stored);
+    match now.summon.status {
+        Status::Registered(_) | Status::Yielded => State::Set(text::set(&name)),
+        Status::Unavailable(_) if now.taking => State::Set(hotkeys::text::taken_back(&name)),
+        Status::Unavailable(why) => State::Broken(hotkeys::text::unavailable(&name, why)),
+    }
+}
+
+fn capture(view: &View) -> State {
+    if !view.enabled {
+        return State::Open(text::SHOT_OFF.into());
+    }
+    if let Some(why) = &view.suspended {
+        return State::Broken(why.clone());
+    }
+    match view.rows[0] {
+        None => State::Open(text::NO_CAPTURE.into()),
+        Some(row) => match row.status {
+            Status::Registered(_) | Status::Yielded => State::Set(text::set(&view.names[0])),
+            Status::Unavailable(Why::Taken) if snip::frees(row.stored, view.standing) => State::Broken(screenshot::held_by_system(&view.names[0])),
+            Status::Unavailable(why) => State::Broken(hotkeys::text::unavailable(&view.names[0], why)),
+        },
+    }
+}
+
+fn default(view: &View) -> State {
+    match (view.standing.chosen, view.standing.registered) {
+        (true, _) => State::Set(text::DEFAULT_YES.into()),
+        (false, true) => State::Open(text::DEFAULT_NO.into()),
+        (false, false) => State::Open(text::NOT_REGISTERED.into()),
+    }
+}
+
+pub fn plugin_name(id: &str) -> &str {
+    PLUGINS.iter().find(|(p, ..)| *p == id).map_or(id, |(_, name, _)| name)
+}
+
+fn has(now: &PluginsNow, id: &str) -> bool {
+    now.installed.iter().any(|p| p.id == id)
+}
+
+/// What a click on the page asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuideSaid {
+    Nothing,
+    Page(PageId),
+    TakeBack,
+    /// Done here; the page shows it.
+    Done,
+}
+
+pub fn said(event: &Event) -> GuideSaid {
+    let Event::Click(id) = *event else { return GuideSaid::Nothing };
+    match id {
+        ID_SUMMON => GuideSaid::Page(PageId::Hotkeys),
+        ID_CAPTURE => GuideSaid::Page(PageId::Screenshot),
+        ID_STORE => GuideSaid::Page(PageId::PluginStore),
+        ID_TAKE_BACK => GuideSaid::TakeBack,
+        ID_DEFAULT => {
+            screenshot::choose_default();
+            GuideSaid::Done
+        }
+        _ => match id.checked_sub(ID_PLUGIN).and_then(|i| PLUGINS.get(i as usize)) {
+            Some((plugin, ..)) => {
+                plugins::act(PluginsAct::Want((*plugin).into()));
+                GuideSaid::Done
+            }
+            None => GuideSaid::Nothing,
+        },
+    }
+}
+
+/// `said` is why 抢回 could not be switched.
+pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&PluginsNow>, said: Option<&str>, out: &mut Vec<Item>) {
+    out.push(kit::note(text::NOTE));
+    let first = out.len();
+    let mut open = 0;
+    let mut state = |s: State, out: &mut Vec<Item>| {
+        open += usize::from(!matches!(s, State::Set(_)));
+        out.push(s.item());
+    };
+    if let Some(now) = now {
+        out.push(kit::heading(hotkeys::text::SUMMON));
+        state(summon(now), out);
+        if now.take_back || matches!(now.summon.status, Status::Unavailable(Why::Taken | Why::Lost)) {
+            out.push(kit::switch(ID_TAKE_BACK, hotkeys::text::TAKE_BACK, now.take_back));
+            out.push(kit::warn(said.unwrap_or(if now.failed { hotkeys::text::TAKE_BACK_FAILED } else { "" })));
+        }
+        out.push(kit::buttons([kit::button(ID_SUMMON, text::CHANGE)]));
+    }
+    if let Some(view) = view {
+        out.push(kit::heading(screenshot::label(0)));
+        state(capture(view), out);
+        out.push(kit::buttons([kit::button(ID_CAPTURE, text::CHANGE)]));
+        out.push(kit::heading(text::DEFAULT));
+        state(default(view), out);
+        if screenshot::default_failed() {
+            out.push(kit::warn(screenshot::default_text::FAILED));
+        } else if view.standing.registered && !view.standing.chosen {
+            out.push(kit::note(screenshot::default_text::HOW));
+        }
+        out.push(kit::buttons([kit::button(ID_DEFAULT, text::CHOOSE)]));
+    }
+    if let Some(now) = plugins {
+        out.push(kit::heading(text::PLUGINS));
+        for (i, (id, name, what)) in PLUGINS.iter().enumerate() {
+            out.push(kit::text(&format!("{name}：{what}。")));
+            let (label, can) = if has(now, id) {
+                (ft_plugin_store::text::INSTALLED_MARK, false)
+            } else if now.wanted.iter().any(|w| w == id) {
+                ("正在安装…", false)
+            } else {
+                (ft_plugin_store::text::INSTALL, now.store_allowed && now.offline.is_none())
+            };
+            out.push(kit::buttons([kit::button_if(ID_PLUGIN + i as Id, label, can)]));
+        }
+        let why = if !now.store_allowed { ft_plugin_store::text::STORE_OFF } else { now.offline.as_deref().unwrap_or(&now.line) };
+        out.push(kit::note(why));
+        out.push(kit::buttons([kit::button(ID_STORE, text::STORE)]));
+    }
+    out.insert(first, kit::text(&if open == 0 { text::ALL_SET.to_string() } else { text::open(open) }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snip::Standing;
+    use ft_common::summon::Hotkey;
+    use ft_prefs_core::table::{HotkeyId, Row};
+    use ft_shot_core::settings::{Context, Settings};
+
+    fn row(status: Status) -> Row {
+        Row { stored: Hotkey::DEFAULT, status }
+    }
+
+    fn held() -> Status {
+        Status::Registered(HotkeyId::from_message(1).unwrap())
+    }
+
+    fn hot(status: Status, taking: bool) -> HotkeysNow {
+        HotkeysNow { summon: row(status), history: row(held()), take_back: taking, taking, failed: false }
+    }
+
+    fn view(chosen: bool, status: Option<Status>) -> View {
+        View {
+            values: Settings::defaults(&Context { pictures: "", installed: &|_| true }),
+            names: std::array::from_fn(|_| "Ctrl+1".to_string()),
+            enabled: true,
+            rows: std::array::from_fn(|i| status.filter(|_| i == 0).map(row)),
+            standing: Standing { registered: true, chosen },
+            suspended: None,
+        }
+    }
+
+    fn shown(now: &HotkeysNow, view: &View) -> Vec<Item> {
+        let mut out = Vec::new();
+        items(Some(now), Some(view), None, None, &mut out);
+        out
+    }
+
+    #[test]
+    fn the_page_counts_what_is_not_set_and_says_how_each_stands() {
+        let all = shown(&hot(held(), false), &view(true, Some(held())));
+        assert_eq!(all[1], kit::text(text::ALL_SET));
+        assert!(all.contains(&kit::text(text::DEFAULT_YES)) && all.contains(&kit::text("已设好：Ctrl+1。")));
+        assert!(!all.iter().any(|i| matches!(i, Item::Switch { .. })), "nothing to take back");
+
+        let none = shown(&hot(Status::Unavailable(Why::Taken), false), &view(false, None));
+        assert_eq!(none[1], kit::text(&text::open(3)));
+        assert!(none.iter().any(|i| matches!(i, Item::Switch { id: ID_TAKE_BACK, on: false, .. })));
+        assert!(none.contains(&kit::note(text::DEFAULT_NO)) && none.contains(&kit::note(text::NO_CAPTURE)));
+
+        // Taken back counts as set.
+        assert!(matches!(summon(&hot(Status::Unavailable(Why::Taken), true)), State::Set(_)));
+        assert!(matches!(capture(&view(true, Some(Status::Unavailable(Why::Taken)))), State::Broken(_)));
+        assert!(matches!(capture(&View { enabled: false, ..view(true, None) }), State::Open(_)));
+    }
+
+    #[test]
+    fn its_buttons_lead_to_the_pages() {
+        assert_eq!(said(&Event::Click(ID_SUMMON)), GuideSaid::Page(PageId::Hotkeys));
+        assert_eq!(said(&Event::Click(ID_CAPTURE)), GuideSaid::Page(PageId::Screenshot));
+        assert_eq!(said(&Event::Click(ID_STORE)), GuideSaid::Page(PageId::PluginStore));
+        assert_eq!(said(&Event::Click(ID_TAKE_BACK)), GuideSaid::TakeBack);
+        assert_eq!(said(&Event::Click(ID_PLUGIN + 9)), GuideSaid::Nothing);
+    }
+
+    /// The installer names the same plug-ins, the first of them chosen.
+    #[test]
+    fn the_installer_offers_the_same_plugins() {
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../installer/FinalTools.iss")).expect("the installer script");
+        for (id, name, _) in PLUGINS {
+            assert!(script.contains(&format!("'{id}'")) && script.contains(name), "{id}");
+        }
+    }
+}

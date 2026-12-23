@@ -9,7 +9,7 @@ pub const INSTALLED: &str = "已安装";
 
 /// The store switch on 常规 and the line under it.
 pub const SWITCH: &str = "允许连接插件商店";
-pub const SWITCH_NOTE: &str = "打开商店页、点击「刷新」或检查插件更新时连接 GitHub 获取插件列表与插件包，不上报任何使用情况。关闭后不会连接插件商店。";
+pub const SWITCH_NOTE: &str = "打开商店页、点击「刷新」、检查插件更新、安装插件，或启动时补装安装程序里选的插件，会连接 GitHub 获取插件列表与插件包，不上报任何使用情况。关闭后不会连接插件商店。";
 pub const STORE_OFF: &str = "已关闭「允许连接插件商店」，不会连接商店。可在「设置 › 常规」开启。";
 
 pub const SEARCH: &str = "搜索插件";

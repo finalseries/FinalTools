@@ -138,9 +138,15 @@ fn compile(scratch: &Scratch, version: &str, exe: &Path, out: &Path) -> PathBuf 
 }
 
 fn install(setup: &Path, app: &Path, log: &Path) {
+    install_with(setup, app, log, &[]);
+}
+
+fn install_with(setup: &Path, app: &Path, log: &Path, extra: &[&str]) {
     run(
         "setup",
-        Command::new(setup).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())]),
+        Command::new(setup)
+            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())])
+            .args(extra),
     );
     wait_log_closed(log);
     assert!(app.join("finaltools.exe").is_file(), "the launcher was installed");
@@ -202,6 +208,12 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     assert!(app.join("LICENSE-MIT").is_file() && app.join("LICENSE-APACHE").is_file(), "the licences");
     assert!(reg(&["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FinalToolsTest_is1"]).is_none(), "no uninstall entry");
 
+    // The choices for the next start: a first silent install has the default plug-in.
+    let data = tmp.join("testdata");
+    let choices = data.join("launcher").join("setup-choices.txt");
+    let chosen = || std::fs::read_to_string(&choices).ok().map(|t| t.lines().map(str::to_string).collect::<Vec<_>>());
+    assert_eq!(chosen().as_deref(), Some(&["plugin\ttinyimg".to_string()][..]));
+
     // An upgrade in place: the next version over the first, into the same folder, one uninstall log.
     std::fs::write(app.join("stale.txt"), b"not ours").unwrap();
     install(&setup_next, &app, &tmp.join("setup-upgrade.log"));
@@ -209,8 +221,47 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     let after = names(&app);
     assert_eq!(after, ["LICENSE-APACHE", "LICENSE-MIT", "finaltools.exe", "stale.txt", "unins000.dat", "unins000.exe"], "one uninstall log, nothing doubled");
 
+    // What an earlier install left there is not a silent update's; one run by the installer's own window, as here, is
+    // given what the person chose, and says how far it is.
+    std::fs::write(&choices, "plugin\timagegen\r\n").unwrap();
+    install(&setup_next, &app, &tmp.join("setup-again.log"));
+    assert_eq!(chosen().as_deref(), Some(&["plugin\timagegen".to_string()][..]), "a silent update touches no choice");
+    // Hotkeys of an install after which FinalTools was not started yet stay as the plug-ins are replaced.
+    std::fs::write(&choices, "plugin\timagegen\r\nstarts\t2\r\nsummon\t196640\r\ncapture\t393281\r\ntake_back\r\n").unwrap();
+    let hotkeys = ["summon\t196640", "capture\t393281", "take_back"];
+    let told = tmp.join("told 安装.txt");
+    let told_arg = format!("/TOLD={}", told.display());
+    install_with(&setup_next, &app, &tmp.join("setup-told.log"), &["/PLUGINS=tinyimg,imagegen", &told_arg]);
+    assert_eq!(chosen().unwrap(), [&["plugin\ttinyimg", "plugin\timagegen"][..], &hotkeys].concat());
+    let said = std::fs::read_to_string(&told).expect("the installation said how far it is");
+    assert!(said.lines().any(|l| l == "percent\t100"), "{said}");
+    assert_eq!(said.lines().last(), Some(format!("app\t{}", app.display()).as_str()), "{said}");
+    install_with(&setup_next, &app, &tmp.join("setup-none.log"), &["/PLUGINS="]);
+    assert_eq!(chosen().unwrap(), hotkeys, "no plug-in chosen");
+
+    // Choices that cannot be written: the files are in place, and both the exit code and `/TOLD=` say what is not.
+    let before = "plugin\timagegen\r\nsummon\t196640\r\n";
+    std::fs::write(&choices, before).unwrap();
+    let read_only = |on: bool| {
+        let mut p = std::fs::metadata(&choices).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(&choices, p).unwrap();
+    };
+    read_only(true);
+    std::fs::remove_file(&told).unwrap();
+    let log = tmp.join("setup-unwritten.log");
+    let status = Command::new(&setup_next)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PLUGINS=", &told_arg, &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())])
+        .status()
+        .expect("setup runs");
+    wait_log_closed(&log);
+    read_only(false);
+    assert_eq!(status.code(), Some(10));
+    let said = std::fs::read_to_string(&told).unwrap();
+    assert!(said.lines().any(|l| l.starts_with("failed\t")) && said.lines().any(|l| l.starts_with("app\t")), "{said}");
+    assert_eq!(std::fs::read_to_string(&choices).unwrap(), before);
+
     // Uninstall 1: a Run value that starts another copy is kept; without /DELETEDATA the data stays untouched.
-    let data = tmp.join("testdata");
     lay_out_data(&data);
     let other = format!("\"{}\" --autostart", tmp.join("elsewhere").join("finaltools.exe").display());
     scratch.key.set(&other);

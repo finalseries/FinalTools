@@ -1,6 +1,6 @@
 //! A stand-in that never touches the system. Only for tests and acceptance runs.
 use super::engine::{Engine, Failure, Installed, Picture, Stop};
-use ft_shot_core::ocr::Language;
+use ft_shot_core::ocr::{Area, Language, Page};
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -63,6 +63,29 @@ pub fn picture(text: &str, font_px: u32) -> Option<Picture> {
     Picture::new(width as u32, height as u32, bgra)
 }
 
+/// The text as if it had been read from a picture: ten pixels a letter.
+pub fn page(text: &str) -> Page {
+    let mut page = Page::default();
+    for (row, line) in text.lines().enumerate() {
+        let mut left = 0.;
+        for word in line.split(' ') {
+            let units: Vec<u16> = word.encode_utf16().collect();
+            let right = left + 10. * units.len() as f32;
+            let top = 30. * row as f32;
+            let at = Area {
+                left,
+                top,
+                right,
+                bottom: top + 20.,
+            };
+            page.word(&units, at).expect("memory");
+            left = right + 10.;
+        }
+        page.end_line();
+    }
+    page
+}
+
 pub fn blank(width: u32, height: u32) -> Option<Picture> {
     let len = width as usize * height as usize * 4;
     Picture::new(width, height, vec![255; len])
@@ -82,16 +105,15 @@ impl Engine for Fake {
         })
     }
 
-    fn recognize(&self, _: &str, picture: Picture, stop: &Arc<Stop>) -> Result<Vec<u16>, Failure> {
+    fn recognize(&self, _: &str, picture: Picture, stop: &Arc<Stop>) -> Result<Page, Failure> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         drop(picture);
         std::thread::sleep(self.delay);
         match self.outcome {
-            Outcome::Text(text) => Ok(text.encode_utf16().collect()),
-            Outcome::Lines(n) => Ok("一二三四五六七八九十一二三四五六七八九十\r\n"
-                .repeat(n)
-                .encode_utf16()
-                .collect()),
+            Outcome::Text(text) => Ok(page(text)),
+            Outcome::Lines(n) => Ok(page(
+                &"一二三四五六七八九十一二三四五六七八九十\n".repeat(n),
+            )),
             Outcome::Fail(failure) => Err(failure),
             Outcome::Never => {
                 stop.wait();

@@ -4,7 +4,7 @@ use super::{
     engine::{Engine, Failure, Installed, Picture, Stop},
     Runtime,
 };
-use ft_shot_core::ocr::{Languages, Text};
+use ft_shot_core::ocr::{Area, Languages, Page};
 use std::sync::{mpsc, Arc};
 use windows::{
     core::{Error, Interface, HSTRING},
@@ -51,12 +51,12 @@ impl Engine for System {
         language: &str,
         picture: Picture,
         stop: &Arc<Stop>,
-    ) -> Result<Vec<u16>, Failure> {
+    ) -> Result<Page, Failure> {
         let _runtime = Runtime::enter()?;
         let bitmap = bitmap(picture)?;
         let language = Language::CreateLanguage(&HSTRING::from(language))?;
         let engine = OcrEngine::TryCreateFromLanguage(&language)?;
-        text(&run(&engine, &bitmap, stop)?)
+        page(&run(&engine, &bitmap, stop)?)
     }
 }
 
@@ -164,16 +164,24 @@ fn run(
     Ok(rx.recv().map_err(|_| Failure::Failed)??)
 }
 
-fn text(result: &OcrResult) -> Result<Vec<u16>, Failure> {
-    let mut text = Text::default();
+/// https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrword.boundingrect
+fn page(result: &OcrResult) -> Result<Page, Failure> {
+    let mut page = Page::default();
     let lines = result.Lines()?;
     for line in 0..lines.Size()? {
         let words = lines.GetAt(line)?.Words()?;
         for word in 0..words.Size()? {
-            let word = words.GetAt(word)?.Text()?;
-            text.word(&word).map_err(|_| Failure::Memory)?;
+            let word = words.GetAt(word)?;
+            let r = word.BoundingRect()?;
+            let at = Area {
+                left: r.X,
+                top: r.Y,
+                right: r.X + r.Width,
+                bottom: r.Y + r.Height,
+            };
+            (page.word(&word.Text()?, at)).map_err(|_| Failure::Memory)?;
         }
-        text.end_line();
+        page.end_line();
     }
-    Ok(text.finish())
+    Ok(page)
 }

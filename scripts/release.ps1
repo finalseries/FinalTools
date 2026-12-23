@@ -289,14 +289,21 @@ $iscc = Find-Iscc
 Write-Host "ISCC: $iscc"
 $out = Join-Path $root $OutDir
 New-Item -ItemType Directory -Force $out | Out-Null
-$b64 = (Get-Content -Raw "$root\assets\brand\app-icon.ico.b64") -replace '\s', ''
-$ico = Join-Path $out "app-icon.ico"
-[IO.File]::WriteAllBytes($ico, [Convert]::FromBase64String($b64))
+# A brand picture, committed as base64 text, as the file ISCC reads.
+function Expand-Brand([string]$name) {
+  $file = Join-Path $out $name
+  $b64 = (Get-Content -Raw "$root\assets\brand\$name.b64") -replace '\s', ''
+  [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($b64))
+  return $file
+}
+$ico = Expand-Brand "app-icon.ico"
+$side = "$(Expand-Brand 'setup-side-202.png'),$(Expand-Brand 'setup-side-403.png')"
+$corner = "$(Expand-Brand 'setup-corner-58.png'),$(Expand-Brand 'setup-corner-124.png')"
 $setupName = "FinalTools-$version-Setup.exe"
 $setup = Join-Path $out $setupName
 if (Test-Path $setup) { Remove-Item $setup -Force }
 Invoke-Checked "ISCC installer\FinalTools.iss" {
-  & $iscc "/DAppVersion=$version" "/DExePath=$exe" "/DShotPath=$shot" "/DSetupIcon=$ico" "/O$out" /Qp "$root\installer\FinalTools.iss"
+  & $iscc "/DAppVersion=$version" "/DExePath=$exe" "/DShotPath=$shot" "/DSetupIcon=$ico" "/DSideImages=$side" "/DCornerImages=$corner" "/O$out" /Qp "$root\installer\FinalTools.iss"
 }
 if (-not (Test-Path $setup)) { throw "ISCC produced no $setup" }
 

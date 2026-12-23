@@ -3,6 +3,7 @@
 //! clipboard, and every message goes to the helper started here.
 use ft_shot_core::{
     notice::Notice,
+    ocr::Recognition,
     settings::{Context, Settings},
     wire::{body_len, Action, FromHelper, State, ToHelper, VERSION},
 };
@@ -108,14 +109,21 @@ impl Host {
         self.run(Action::Ocr, trigger, language)
     }
 
+    fn language(&mut self, tag: Option<&str>) {
+        self.send(ToHelper::Recognition(Recognition {
+            language: tag.map(str::to_owned),
+            ..Recognition::default()
+        }));
+    }
+
     fn run(&mut self, action: Action, trigger: HWND, language: Option<&str>) -> Instant {
         let mut settings = Settings::defaults(&Context {
             pictures: r"C:\Pictures",
             installed: &|_| true,
         });
-        settings.language = language.map(str::to_owned);
         // Exact coordinates must not depend on other windows.
         settings.detect_windows = false;
+        self.language(language);
         let start = Instant::now();
         self.send(ToHelper::Run {
             action,
@@ -572,8 +580,7 @@ fn pin(user: HWND, other: HWND) {
     let pin = host.windows(PIN)[0];
     activate(user);
     for (tag, invalid) in [(Some("ja"), true), (None, false)] {
-        let tag = tag.map(str::to_owned);
-        host.send(ToHelper::Language { tag });
+        host.language(tag);
         // A message from the host closes an open menu, so let it arrive first.
         host.quiet(200);
         host.choose(pin);

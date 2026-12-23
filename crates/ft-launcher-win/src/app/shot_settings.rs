@@ -11,7 +11,10 @@ use ft_prefs_core::{
     keyname::{self, OemNames},
     table::{Edited, HotkeyTable, Registrar, SaveRefused, Slot, Status},
 };
-use ft_shot_core::settings::{Context, Document, Error, Settings};
+use ft_shot_core::{
+    ocr::Recognition,
+    settings::{Context, Document, Error, Settings},
+};
 use crate::{
     snip::{self, Standing},
     util::log,
@@ -78,8 +81,7 @@ fn default_capture(chosen: bool) -> Option<Hotkey> {
     if cfg!(feature = "desktop-tests") {
         return None;
     }
-    let hk = |ctrl, alt, shift, key: u8| Hotkey { ctrl, alt, shift, win: false, virtual_key: u16::from(key) };
-    Some(if chosen { hk(false, true, true, b'S') } else { hk(true, false, false, b'1') })
+    Some(if chosen { snip::KEY } else { Hotkey { ctrl: true, alt: false, shift: false, win: false, virtual_key: u16::from(b'1') } })
 }
 
 /// What the file holds for a capture key the person cleared: null and no field both stand for the default.
@@ -248,14 +250,14 @@ pub(super) fn imported(next: Settings) {
         a.table.load_plugins([], &mut crate::hotkeys::System { hwnd: handles().hwnd });
         a.screenshot.values = next;
         super::shot::update_save_options(&a.screenshot.values);
-        super::shot::update_language(&a.screenshot.values);
+        super::shot::update_recognition(&a.screenshot.values);
     });
 }
 
 pub(super) fn install() {
     with(|a| {
         super::shot::update_save_options(&a.screenshot.values);
-        super::shot::update_language(&a.screenshot.values);
+        super::shot::update_recognition(&a.screenshot.values);
     });
     centre::screenshot::install(current, apply);
     centre::screenshot::install_default(follow_system, choose_default);
@@ -451,7 +453,7 @@ fn apply(edit: Edit) -> Result<(), String> {
         }
         file.values = after;
         super::shot::update_save_options(&file.values);
-        super::shot::update_language(&file.values);
+        super::shot::update_recognition(&file.values);
         again = was.suspended != keys.suspended;
         Ok(())
     })
@@ -464,6 +466,69 @@ fn apply(edit: Edit) -> Result<(), String> {
     }
     crate::guard::request();
     result
+}
+
+/// The capture's combination as the settings in `dir` have it, by whether FinalTools is the system's screenshot program.
+pub(super) fn capture_of(dir: &Path, chosen: bool) -> Option<Hotkey> {
+    let file = FileSettings::from_file(read(dir), String::new());
+    Keys::of(&file.values, chosen).hotkeys[0]
+}
+
+/// The combinations of the other actions, as the settings in `dir` have them.
+pub(super) fn others_of(dir: &Path) -> Vec<Hotkey> {
+    stored(&FileSettings::from_file(read(dir), String::new()).values).into_iter().skip(1).flatten().collect()
+}
+
+/// The capture's combination as chosen in the installer, written before [`FileSettings::load`]. False, logged, when it
+/// could not be.
+pub(super) fn choose_capture(store: &crate::storage::Store, hk: Hotkey) -> bool {
+    let ctx = context("");
+    let mut next = Settings::defaults(&ctx);
+    set_key(&mut next, 0, Some(hk));
+    let saved = read(store.dir()).ok().and_then(|source| Document::read(source.as_deref()).ok()?.set(ACTIONS[0].0, &next, &ctx).ok());
+    let saved = saved.is_some_and(|text| store.save_shot(&text).is_ok());
+    if !saved {
+        log("screenshot: the hotkey chosen in the installer could not be saved");
+    }
+    saved
+}
+
+/// What a result window changed. The helper hears what is stored then, which is something else if it could not be.
+pub(super) fn from_result(prefs: Recognition) {
+    let stored = with(|a| {
+        let file = &mut a.screenshot;
+        let mut next = file.values.clone();
+        next.set_recognition(prefs);
+        let result = read(a.store.dir())
+            .map_err(|_| UNREADABLE)
+            .and_then(|source| with_recognition(source.as_deref(), &file.values, &next, &context(&file.pictures)).map_err(|_| UNREADABLE))
+            .and_then(|text| text.map_or(Ok(()), |text| a.store.save_shot(&text)).map_err(|_| centre::general::text::NOT_SAVED));
+        if result.is_ok() {
+            file.values = next;
+        }
+        super::shot::update_recognition(&file.values);
+        result
+    });
+    if let Some(Err(reason)) = stored {
+        place_notice(reason);
+    }
+    // Only the values: what is being recorded or typed on the page stays.
+    centre::screenshot::standing_changed();
+}
+
+/// The file with the settings for recognitions that differ, each on its own as an edit on the page would write it;
+/// `None` when none does.
+fn with_recognition(source: Option<&str>, old: &Settings, next: &Settings, ctx: &Context<'_>) -> Result<Option<String>, Error> {
+    Document::read(source)?;
+    let mut text: Option<String> = None;
+    for key in Settings::RECOGNITION {
+        let mut one = old.clone();
+        one.copy_from(key, next);
+        if one != *old {
+            text = Some(Document::read(text.as_deref().or(source))?.set(key, next, ctx)?);
+        }
+    }
+    Ok(text)
 }
 
 pub(super) fn press(key: u8) {
@@ -538,6 +603,20 @@ mod tests {
         assert_eq!(fixed, source.replace("gif", "png"));
         let fixed = Document::read(Some(&fixed)).unwrap().reset(Key::CaptureKey, &ctx).unwrap();
         assert!(FileSettings::from_file(Ok(Some(fixed)), file.pictures).notice.is_none());
+    }
+
+    #[test]
+    fn a_change_in_a_result_window_writes_only_what_it_changed() {
+        let source = r#"{"v":1,"data":{"quality":88, "ocr_copy":true, "extra":[  1 ]}}"#;
+        let ctx = context(r"C:\Pictures");
+        let old = Document::read(Some(source)).unwrap().effective(&ctx).0;
+        let mut next = old.clone();
+        assert_eq!(with_recognition(Some(source), &old, &next, &ctx).unwrap(), None);
+        next.set_recognition(Recognition { language: Some("ja".into()), ..Default::default() });
+        let text = with_recognition(Some(source), &old, &next, &ctx).unwrap().unwrap();
+        assert_eq!(text, r#"{"v":1,"data":{"quality":88, "ocr_copy":false, "extra":[  1 ],"language":"ja"}}"#);
+        assert_eq!(Document::read(Some(&text)).unwrap().effective(&ctx), (next.clone(), vec![]));
+        assert!(with_recognition(Some("{"), &old, &next, &ctx).is_err());
     }
 
     #[test]

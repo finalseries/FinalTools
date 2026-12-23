@@ -91,7 +91,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
                 save::receive(id, previous, options);
             }
             ToHelper::Languages {} => ocr::report_languages(),
-            ToHelper::Run { .. } | ToHelper::AnnotatePrefs(_) | ToHelper::Language { .. } => {
+            ToHelper::Run { .. } | ToHelper::AnnotatePrefs(_) | ToHelper::Recognition(_) => {
                 if tx.send(message).is_err()
                     || unsafe {
                         PostMessageW(Some(HWND(control as *mut _)), RUN, WPARAM(0), LPARAM(0))
@@ -122,7 +122,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     };
     #[cfg(feature = "shot-test-actions")]
     let mut recognition = acceptance::entries(control, &mut board);
-    let mut language = None;
+    let mut recognition_prefs = recognition.prefs();
     let mut capture: Option<std::rc::Rc<overlay::Overlay>> = None;
     let mut annotate_prefs = AnnotatePrefs::default();
     let mut custom_colors = [0u32; 16];
@@ -174,8 +174,9 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         annotate_prefs = prefs;
                         continue;
                     }
-                    ToHelper::Language { tag } => {
-                        language = tag;
+                    ToHelper::Recognition(prefs) => {
+                        recognition_prefs = prefs.clone();
+                        recognition.set_prefs(prefs);
                         continue;
                     }
                     ToHelper::Run {
@@ -216,8 +217,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     // Reported once the picture is taken, to stay out of it.
                     let mut notices = Vec::new();
                     let wanted = purpose != Purpose::Ocr
-                        || recognition
-                            .begin_capture(settings.language.as_deref(), &mut |n| notices.push(n));
+                        || recognition.begin_capture(&mut |n| notices.push(n));
                     if !wanted {
                         for n in notices {
                             report(FromHelper::Notice(n));
@@ -281,7 +281,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         if let Some(active) = &capture {
             let mut result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
             if result == Ok(false) && !active.paused() {
-                result = recognition.capture(active, language.as_deref(), time, &mut notify);
+                result = recognition.capture(active, time, &mut notify);
             }
             let prefs = active.prefs();
             if prefs != annotate_prefs {
@@ -309,7 +309,12 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             desk.poll(&mut board, capture.is_some(), time, &mut notify);
         }
         let copying = board.poll_copies(time);
-        let copying = recognition.poll(&board, language.as_deref(), time, &mut notify) || copying;
+        let copying = recognition.poll(&board, time, &mut notify) || copying;
+        let prefs = recognition.prefs();
+        if prefs != recognition_prefs {
+            recognition_prefs = prefs.clone();
+            report(FromHelper::Recognition(prefs));
+        }
         #[cfg(feature = "shot-test-actions")]
         let copying = screen.poll(time) || copying;
         if copying {

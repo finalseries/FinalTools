@@ -175,9 +175,9 @@ impl Walk {
                 from: self.origin,
                 back: self.origin,
             };
-            let opened = result.and_then(|text| {
+            let opened = result.and_then(|read| {
                 let image = self.image.take().ok_or(Notice::OcrFailed)?;
-                self.results.open(text, image, &origin)
+                self.results.open(read, image, &origin)
             });
             if let Err(notice) = opened {
                 notify(notice);
