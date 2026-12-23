@@ -2383,7 +2383,7 @@ mod tests {
     /// in the menu, which passes over one that is off.
     #[gpui::test]
     fn actions_are_taken_from_the_bar_the_menu_and_by_their_keys(cx: &mut TestAppContext) {
-        let tree = |first: bool| column(vec![area("note", ""), node("do", Kind::Actions { actions: vec![action("send", "", first), action("copy", "ctrl+shift+c", true), action("off", "ctrl+d", false), action("drop", "ctrl+1", true)] })]);
+        let tree = |first: bool| column(vec![area("note", ""), node("do", Kind::Actions { actions: vec![action("send", "", first), action("copy", "ctrl+shift+c", true), action("off", "ctrl+d", false), action("drop", "ctrl+shift+k", true)] })]);
         let host = PanelHost::open(tree(true));
         let (shared, view, window) = panel_window(cx, host.clone());
         let acted = |action: &str| PanelEvent::Component(pui::Event::Acted { id: "do".into(), action: action.into() });
@@ -2392,7 +2392,7 @@ mod tests {
         cx.simulate_keystrokes(window, "enter ctrl-enter ctrl-shift-c ctrl-d ctrl-c");
         assert_eq!(host.told(), [acted("send"), acted("send"), acted("send"), acted("copy")]);
         assert_eq!(host.keys(), []);
-        cx.simulate_keystrokes(window, "tab a ctrl-enter ctrl-1");
+        cx.simulate_keystrokes(window, "tab a ctrl-enter ctrl-shift-k");
         assert_eq!(host.told()[1..], [acted("send"), acted("drop")], "in a text area too, and nothing is submitted");
 
         cx.simulate_keystrokes(window, "ctrl-k");
@@ -2402,7 +2402,7 @@ mod tests {
         assert_eq!(*shared.text.borrow(), "");
         cx.simulate_keystrokes(window, "ctrl-k ctrl-d");
         assert_eq!((host.told(), menu(cx, &view).0.as_deref()), (vec![], Some("do")), "the keys of one that is off");
-        for (keys, action) in [("ctrl-1", "drop"), ("ctrl-k ctrl-enter", "send")] {
+        for (keys, action) in [("ctrl-shift-k", "drop"), ("ctrl-k ctrl-enter", "send")] {
             cx.simulate_keystrokes(window, keys);
             assert_eq!((host.told(), menu(cx, &view).0), (vec![acted(action)], None), "the keys the menu shows");
         }

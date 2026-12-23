@@ -161,7 +161,7 @@ fn inline(line: &str, style: &Span, out: &mut Vec<Span>) {
                 unclosed[0] = end.is_none();
                 end.filter(|end| *end > at + 1).map(|end| (at + 1..end, end + 1, Span { code: true, ..style.clone() }))
             }
-            '*' if bytes.get(at + 1) == Some(&b'*') && !style.bold && !unclosed[1] => {
+            '*' if bytes.get(at + 1) == Some(&b'*') && !style.bold && !unclosed[1] && bytes.get(at + 2).is_some_and(|b| *b != b' ') => {
                 let end = closing(line, at + 2, 2);
                 unclosed[1] = end.is_none();
                 end.map(|end| (at + 2..end, end + 2, Span { bold: true, ..style.clone() }))
@@ -228,8 +228,9 @@ fn closing(line: &str, from: usize, count: usize) -> Option<usize> {
             // Of three, the first close what is inside.
             return Some(at + if run < 3 { 0 } else if count == 2 { 1 } else if inner { 2 } else { 0 });
         }
-        if run == 2 && !(inner && bytes[at - 1] == b' ') {
-            inner = !inner;
+        if run == 2 {
+            // As where it is read: one opens before a character and closes after one.
+            inner = if inner { bytes[at - 1] == b' ' } else { bytes.get(at + 2).is_some_and(|b| *b != b' ') };
         }
         at += run.max(1);
     }
@@ -310,6 +311,7 @@ mod tests {
             ("*甲 **乙***", vec![slanted("甲 "), Span { slanted: true, ..bold("乙") }]),
             ("*甲 **乙** 丙*", vec![slanted("甲 "), Span { slanted: true, ..bold("乙") }, slanted(" 丙")]),
             ("**甲 *乙***", vec![bold("甲 "), Span { slanted: true, ..bold("乙") }]),
+            ("*甲 ** 乙***丙**", vec![slanted("甲 ** 乙"), bold("丙")]),
             ("***都***", vec![Span { slanted: true, ..bold("都") }]),
             ("看[这里](https://example.com/a)。", vec![plain("看"), link.clone(), plain("。")]),
             ("**[这里](https://example.com/a)**", vec![Span { bold: true, ..link }]),
@@ -347,7 +349,7 @@ mod tests {
 
     #[test]
     fn what_is_no_mark_is_text() {
-        for text in ["2 * 3 * 4", "**", "****", "a ** b", "*没关", "**没关", "`没关", "``", "[x]", "[](https://a.b)", "[x](file:///c:/a)", "[x](javascript:1)", "[x](https://)", "[x](https://a b)", "[x](https://a", "a*"] {
+        for text in ["2 * 3 * 4", "**", "****", "a ** b", "a ** b**", "*没关", "**没关", "`没关", "``", "[x]", "[](https://a.b)", "[x](file:///c:/a)", "[x](javascript:1)", "[x](https://)", "[x](https://a b)", "[x](https://a", "a*"] {
             assert_eq!(spans(text), [plain(text)], "{text}");
         }
         assert_eq!(spans(r"\*a\* \`b\` \[c](https://a.b) c:\d"), [plain(r"*a* `b` [c](https://a.b) c:\d")]);

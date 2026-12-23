@@ -86,7 +86,7 @@ impl Panel {
             self.menu_key(key, held, tree, host, window, cx);
             return true;
         }
-        if menu && key == "k" {
+        if menu && key == "k" && !m.shift {
             if !held {
                 self.close_menu(window, cx);
             }

@@ -248,7 +248,7 @@ are refused, and so is one shortcut for two actions. `danger` is for an action t
   `> ` a quote; two spaces before an item put it one step in, three steps at most. `---` alone is a line across. Three
   backticks, alone or with a word after them, begin and end code.
 - Any other line is text. A line break is kept, and an empty line ends the paragraph.
-- In a line: `**bold**`, `*slanted*`, `` `code` `` and `[words](https://address)`. A backslash before a mark makes it a
+- In a line: `**bold**`, `*slanted*`, `` `code` `` and `[words](https://address)`, stars with no space just inside them. A backslash before a mark makes it a
   plain character, and so does leaving it open to the end of its line: no text is a fault for its marks.
 
 A picture between the texts is a `picture` between two documents. A press on a link tells the plug-in, which opens it, or
