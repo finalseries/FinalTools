@@ -362,7 +362,7 @@ impl InputWindow {
                 return;
             }
             if self.panel.command(&event.keystroke, held, &tree, in_box, &self.host, window, cx) {
-                if in_box && event.keystroke.key == "enter" {
+                if in_box && event.keystroke.key == "enter" && !held && tree.actions().is_some_and(|(_, all)| all[0].enabled) {
                     // The first action took the text as `entered` would have been told it.
                     self.entered = true;
                     self.select_entered(&tree, cx);
@@ -2400,6 +2400,12 @@ mod tests {
         cx.simulate_keystrokes(window, "x down down enter");
         assert_eq!((host.told(), focused_control(cx, &view, window).as_deref()), (vec![acted("drop")], Some("note")), "the letter went nowhere");
         assert_eq!(*shared.text.borrow(), "");
+        cx.simulate_keystrokes(window, "ctrl-k ctrl-d");
+        assert_eq!((host.told(), menu(cx, &view).0.as_deref()), (vec![], Some("do")), "the keys of one that is off");
+        for (keys, action) in [("ctrl-1", "drop"), ("ctrl-k ctrl-enter", "send")] {
+            cx.simulate_keystrokes(window, keys);
+            assert_eq!((host.told(), menu(cx, &view).0), (vec![acted(action)], None), "the keys the menu shows");
+        }
         click(cx, &view, window, "do/menu");
         click(cx, &view, window, "do/menu/off");
         assert_eq!((host.told(), menu(cx, &view).0.as_deref()), (vec![], Some("do")), "one that is off is not taken");
@@ -2420,6 +2426,11 @@ mod tests {
         cx.simulate_keystrokes(window, "3 enter right 5");
         let slid = PanelEvent::Component(pui::Event::Slid { id: "a".into(), value: 41, done: true });
         assert_eq!((host.told(), host.keys(), shared.text.borrow().as_str()), (vec![acted("send"), slid], vec![], "5"));
+        let bar = node("do", Kind::Actions { actions: vec![action("send", "", false)] });
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![slider("a", 40, true), bar])));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "enter 6");
+        assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "56"), "nothing took the text");
     }
 
     /// An action may cost something, so keys held down are one press, in the box, with Ctrl and in the menu.

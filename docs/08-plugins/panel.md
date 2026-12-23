@@ -90,7 +90,8 @@ first (as it did before) and, while a panel is open:
   the actions, and an action's own keys do it from anywhere. Each acts once however long it is held. The panel asks for
   these before anything else, so no field takes them.
 - **An open menu** has the focus and every key: **Up**, **Down**, **Home** and **End** move in it past what is off, **Enter** or
-  **Space** takes one, **Esc**, **Tab** and a press beside it close it, and Ctrl+K closes it again. The focus goes back to where it was.
+  **Space** takes one, **Esc**, **Tab** and a press beside it close it, and Ctrl+K closes it again. The keys of an
+  action, which the menu shows, do it from there too, and close it. The focus goes back to where it was.
 - **In a text area** every key but Tab, Esc and those of the actions is the text's: Enter is a new line, Up and Down go by rows
   as they are drawn, Home and End to the ends of the row and with Ctrl of the text, Page Up and Page Down by what is in
   sight. Ctrl+Enter submits it when the panel has no actions.

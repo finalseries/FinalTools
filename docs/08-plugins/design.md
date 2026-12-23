@@ -237,7 +237,8 @@ have, or has switched off, is not handed on.
 
 **Actions.** What can be done on the panel, said once: at most one `actions` in a tree, wherever in it, and it is drawn as a
 bar under the panel that does not scroll. The first action is the main one: a button, which Ctrl+Enter presses from
-anywhere and Enter from the input box. All of them are in a menu, which Ctrl+K opens. So a person who knows one plug-in
+anywhere and Enter from the input box. When there are more, all of them are in a menu, which Ctrl+K
+opens; one alone is its button and has no menu. So a person who knows one plug-in
 knows where to look in the next. A `shortcut` is `ctrl+` or `ctrl+shift+` and a lower-case letter or a digit, and does its
 action wherever the focus is; the keys that edit a text (Ctrl+A, C, X, V, Z, Y, Ctrl+Shift+Z), Ctrl+K and Ctrl+M
 are refused, and so is one shortcut for two actions. `danger` is for an action that takes something away for good.

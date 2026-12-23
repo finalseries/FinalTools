@@ -1290,12 +1290,13 @@ mod tests {
     /// A field of many lines, 200 wide and three rows high, with the keyboard in it when `focused`.
     struct Page {
         field: Entity<TextField>,
+        size: (f32, f32),
     }
 
     impl Render for Page {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let colours = FieldColours { text: gpui::black(), placeholder: gpui::black(), selection: gpui::black(), selected_text: gpui::white(), caret: gpui::black() };
-            div().size_full().child(div().w(px(200.0)).h(px(72.0)).text_size(px(16.0)).line_height(px(24.0)).child(TextField::element(&self.field, colours, cx)))
+            div().size_full().child(div().w(px(self.size.0)).h(px(self.size.1)).text_size(px(16.0)).line_height(px(24.0)).child(TextField::element(&self.field, colours, cx)))
         }
     }
 
@@ -1309,7 +1310,7 @@ mod tests {
             if focused {
                 window.focus(&field.focus_handle(cx), cx);
             }
-            Page { field }
+            Page { field, size: (200.0, 72.0) }
         });
         cx.run_until_parked();
         let field = window.root(cx).expect("the window's view").read_with(cx, |p, _| p.field.clone());
@@ -1395,6 +1396,31 @@ mod tests {
         cx.simulate_input(window, "x");
         assert_eq!(scrolled(cx, &field).0, 7.0 * 24.0);
         cx.simulate_keystrokes(window, "ctrl-home");
+        assert_eq!(scrolled(cx, &field).0, 0.0);
+    }
+
+    /// A field that is made lower or narrower shows the caret still, if it did.
+    #[gpui::test]
+    fn the_caret_stays_in_sight_in_a_field_of_another_size(cx: &mut TestAppContext) {
+        let words = "word ".repeat(12);
+        let (field, window) = page(cx, &format!("{words}\nend"), true);
+        let sized = |cx: &mut TestAppContext, wide: f32, high: f32| {
+            window.downcast::<Page>().unwrap().update(cx, |p, _, cx| {
+                p.size = (wide, high);
+                cx.notify();
+            }).unwrap();
+            cx.run_until_parked();
+        };
+        // The caret is on the last row, so the field is seen to its end, whatever its size.
+        for (wide, high) in [(200.0, 24.0), (200.0, 120.0), (100.0, 120.0), (100.0, 48.0)] {
+            sized(cx, wide, high);
+            let (down, rows) = scrolled(cx, &field);
+            assert_eq!(down, (rows as f32 * 24.0 - high).max(0.0), "{wide} {high}");
+        }
+        // One the wheel left behind is not brought back by that.
+        let event = gpui::ScrollEvent { position: point(px(20.0), px(20.0)), delta: gpui::ScrollDelta::Lines(point(0.0, 100.0)), ..Default::default() };
+        gpui::VisualTestContext::from_window(window, cx).simulate_event(event);
+        sized(cx, 100.0, 24.0);
         assert_eq!(scrolled(cx, &field).0, 0.0);
     }
 

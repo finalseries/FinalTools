@@ -99,6 +99,9 @@ impl Panel {
             scroll.scroll_to_item(at);
         }
         let back = self.focused(window, cx);
+        // Where the items were in a menu before this one says nothing of these.
+        let own = item_of(id, "");
+        self.drawn.borrow_mut().retain(|place, _| !place.starts_with(&own));
         self.menu = Some(Menu { id: id.into(), acts: is_actions(tree, id), at: at.map(|at| items[at].id.clone()), shown: at, back, scroll });
         window.focus(&self.menu_focus, cx);
     }
@@ -146,8 +149,8 @@ impl Panel {
             "enter" | "space" if !held => {
                 if let Some(at) = at {
                     let (place, view) = (self.drawn.borrow().get(&item_of(&menu.id, &items[at].id)).copied(), menu.scroll.bounds());
-                    if place.is_some_and(|p| p.top() < view.top() - px(0.5) || p.bottom() > view.bottom() + px(0.5)) {
-                        // The wheel took it out of sight: nothing the person cannot see.
+                    if place.is_none_or(|p| p.top() < view.top() - px(0.5) || p.bottom() > view.bottom() + px(0.5)) {
+                        // Not drawn yet, or the wheel took it out of sight: nothing the person cannot see.
                         menu.scroll.scroll_to_item(at);
                         return;
                     }

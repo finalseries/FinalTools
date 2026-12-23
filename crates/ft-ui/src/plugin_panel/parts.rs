@@ -81,17 +81,22 @@ impl Panel {
         if m.alt || m.platform {
             return false;
         }
-        if self.menu.is_some() {
-            if m.control && key == "k" && !held {
+        let menu = self.menu.is_some();
+        if menu && !m.control {
+            self.menu_key(key, held, tree, host, window, cx);
+            return true;
+        }
+        if menu && key == "k" {
+            if !held {
                 self.close_menu(window, cx);
-            } else if !m.control {
-                self.menu_key(key, held, tree, host, window, cx);
             }
             return true;
         }
         let actions = tree.actions();
-        let act = |of: &str, action: &ui::Action| {
+        // Also while the menu is open, which shows these keys: it is done with then.
+        let mut act = |of: &str, action: &ui::Action| {
             if action.enabled && !held {
+                self.close_menu(window, cx);
                 host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Acted { id: of.into(), action: action.id.clone() })));
             }
         };
@@ -104,18 +109,21 @@ impl Panel {
         }
         if m.control {
             if let Some((of, all)) = actions {
+                let of_key = |a: &&ui::Action| ui::shortcut(&a.shortcut).is_some_and(|(shift, c)| shift == m.shift && key.chars().eq([c]));
+                if let Some(action) = all.iter().find(of_key) {
+                    act(of, action);
+                    return true;
+                }
                 if key == "k" && !m.shift && all.len() > 1 {
                     if !held {
                         self.open_menu(of, tree, window, cx);
                     }
                     return true;
                 }
-                let of_key = |a: &&ui::Action| ui::shortcut(&a.shortcut).is_some_and(|(shift, c)| shift == m.shift && key.chars().eq([c]));
-                if let Some(action) = all.iter().find(of_key) {
-                    act(of, action);
-                    return true;
-                }
             }
+        }
+        if menu {
+            return true;
         }
         if in_box {
             return false;

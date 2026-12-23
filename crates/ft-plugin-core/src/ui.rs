@@ -164,7 +164,7 @@ pub enum Kind {
     Document { text: String },
     /// What can be done on this panel, the first of them the main one. At most one in a tree, and wherever it is there, it is
     /// drawn as a bar under the panel that does not scroll: the first as a button, which Ctrl+Enter presses anywhere and
-    /// Enter in the input box, the rest in a menu, which Ctrl+K opens. Each is [`Event::Acted`].
+    /// Enter in the input box, all of them, when there are more, in a menu, which Ctrl+K opens. Each is [`Event::Acted`].
     Actions { actions: Vec<Action> },
     /// Pictures side by side in `columns`, as many rows as they take. A press on a tile, and an arrow key that moves to it,
     /// is [`Event::TileClicked`]; the host marks the tile `chosen` names (empty for none), as with a choice.

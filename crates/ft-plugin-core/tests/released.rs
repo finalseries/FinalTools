@@ -52,7 +52,12 @@ fn every_component_and_event_has_a_line() {
                 }
                 snake.push(c.to_ascii_lowercase());
             }
-            let found = LINES.lines().any(|l| l.starts_with("{\"event\"") == of.contains("Event") && l.contains(&format!("\"kind\":\"{snake}\"")));
+            // Of its own: one inside another component says nothing when that line is about the other.
+            let found = LINES.lines().any(|l| {
+                let line: Value = serde_json::from_str(l).unwrap();
+                let own = if of.contains("Event") { line.get("event") } else { Some(&line) };
+                own.and_then(|o| o.get("kind")) == Some(&Value::from(snake.as_str()))
+            });
             assert!(found, "{name} has no line in released.jsonl");
         }
     }

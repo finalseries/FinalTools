@@ -215,6 +215,8 @@ fn passed(line: &str, at: usize) -> Option<usize> {
 fn closing(line: &str, from: usize, count: usize) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut at = from;
+    // For one star: two that opened inside it and are not closed yet.
+    let mut inner = false;
     while at < bytes.len() {
         let whole = if bytes[at] == b'[' { link(line, at).map(|(.., after)| after) } else { passed(line, at) };
         if let Some(after) = whole {
@@ -223,8 +225,11 @@ fn closing(line: &str, from: usize, count: usize) -> Option<usize> {
         }
         let run = bytes[at..].iter().take_while(|b| **b == b'*').count();
         if (run == count || run == 3) && at > from && bytes[at - 1] != b' ' {
-            // Of three, the first closes the one inside.
-            return Some(if run == 3 && count == 2 { at + 1 } else { at });
+            // Of three, the first close what is inside.
+            return Some(at + if run < 3 { 0 } else if count == 2 { 1 } else if inner { 2 } else { 0 });
+        }
+        if run == 2 && !(inner && bytes[at - 1] == b' ') {
+            inner = !inner;
         }
         at += run.max(1);
     }
@@ -302,6 +307,9 @@ mod tests {
         for (text, wanted) in [
             ("a **b** *c* `d*`", vec![plain("a "), bold("b"), plain(" "), slanted("c"), plain(" "), Span { code: true, ..plain("d*") }]),
             ("**粗*斜*粗**", vec![bold("粗"), Span { slanted: true, ..bold("斜") }, bold("粗")]),
+            ("*甲 **乙***", vec![slanted("甲 "), Span { slanted: true, ..bold("乙") }]),
+            ("*甲 **乙** 丙*", vec![slanted("甲 "), Span { slanted: true, ..bold("乙") }, slanted(" 丙")]),
+            ("**甲 *乙***", vec![bold("甲 "), Span { slanted: true, ..bold("乙") }]),
             ("***都***", vec![Span { slanted: true, ..bold("都") }]),
             ("看[这里](https://example.com/a)。", vec![plain("看"), link.clone(), plain("。")]),
             ("**[这里](https://example.com/a)**", vec![Span { bold: true, ..link }]),

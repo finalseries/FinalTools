@@ -273,6 +273,11 @@ impl Element for Rows {
             let focused = field.focus.is_focused(window);
             let caret = field.caret();
             let Some(area) = &mut field.area else { return };
+            // Another size wraps it in other rows and shows fewer of them: a caret that was seen stays so.
+            if let Some(old) = field.bounds.filter(|old| focused && old.size != bounds.size) {
+                let top = area.row_height * area.row_of(caret) as f32 - area.down;
+                area.follow |= top >= px(-0.5) && top + area.row_height <= old.size.height + px(0.5);
+            }
             let width = (bounds.size.width - px(RIGHT)).max(px(1.0));
             let laid = area.laid.take().filter(|l| l.width == width && l.font == font);
             if laid.is_none() {
