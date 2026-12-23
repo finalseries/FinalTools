@@ -5,6 +5,7 @@ use crate::{
     capture::Shot,
     overlay::{Background, Overlay},
 };
+use ft_screenshot::pin::PinImage;
 use ft_shot_core::{notice::Notice, ocr::Source};
 
 impl Entries {
@@ -32,6 +33,7 @@ impl Entries {
             // Also after a cancelled one, from which the overlay goes on.
             self.recognizer.cancel(Source::Capture);
             self.captured = None;
+            self.reading = None;
             return Ok(false);
         }
         let selection = overlay.take_selection();
@@ -53,9 +55,10 @@ impl Entries {
             }
             // The window is there before the overlay goes. If there is none,
             // the overlay stays for another try.
-            (Ok(()), Some(result)) => {
-                result.and_then(|text| self.results.open(text, &overlay.origin()))
-            }
+            (Ok(()), Some(result)) => result.and_then(|text| {
+                let image = self.reading.take().ok_or(Notice::OcrFailed)?;
+                self.results.open(text, image, &overlay.origin())
+            }),
         };
         if let Err(notice) = ended {
             overlay.start_over();
@@ -68,10 +71,13 @@ impl Entries {
     fn start_capture(&mut self, shot: Shot, now: u64) -> Result<(), Notice> {
         let ready = self.ready.clone().ok_or(Notice::OcrFailed)?;
         let (width, height) = (shot.rect.width() as u32, shot.rect.height() as u32);
-        let picture = Picture::new(width, height, shot.bgra).ok_or(Notice::OcrFailed)?;
+        // The result shows the same pixels beside the text.
+        let image = PinImage::from_vec(width, height, shot.bgra)?;
+        let picture = Picture::new(width, height, image.clone_bgra()).ok_or(Notice::OcrFailed)?;
         let started = self
             .recognizer
             .start(Source::Capture, ready, picture, now)?;
+        self.reading = Some(image);
         started.then_some(()).ok_or(Notice::OcrFailed)
     }
 
@@ -80,5 +86,6 @@ impl Entries {
         self.recognizer.cancel(Source::Capture);
         self.ready = None;
         self.captured = None;
+        self.reading = None;
     }
 }

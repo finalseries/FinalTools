@@ -6,9 +6,10 @@ use super::{
     recognizer::{Ready, Recognizer},
 };
 use crate::{
-    pin_window::{MenuProvider, PinBoard},
+    pin_window::{MenuProvider, Original, PinBoard},
     result_window::{Commit, Origin, Results},
 };
+use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
     notice::Notice,
     ocr::Source,
@@ -70,6 +71,8 @@ pub struct Entries {
     /// Checked at the start of a capture, for every selection in it.
     pub(super) ready: Option<Ready>,
     pub(super) captured: Option<Outcome>,
+    /// The selection that is being read, for its result.
+    pub(super) reading: Option<PinImage>,
 }
 
 impl Entries {
@@ -82,6 +85,7 @@ impl Entries {
             ended: Vec::new(),
             ready: None,
             captured: None,
+            reading: None,
         }
     }
 
@@ -145,7 +149,9 @@ impl Entries {
         for (id, result) in std::mem::take(&mut self.ended) {
             self.end(board, id);
             let Some(pin) = board.place(id) else { continue };
-            if let Err(notice) = result.and_then(|text| self.open(text, &pin)) {
+            let image = |(bgra, w, h, _): Original| PinImage::from_arc(w, h, bgra);
+            let image = board.pin_image(id).ok_or(Notice::OcrFailed).and_then(image);
+            if let Err(notice) = result.and_then(|text| self.open(text, image?, &pin)) {
                 notify(notice);
             }
         }
@@ -203,7 +209,7 @@ impl Entries {
         board.refresh_menu(id);
     }
 
-    fn open(&mut self, text: Vec<u16>, pin: &Place) -> Result<(), Notice> {
+    fn open(&mut self, text: Vec<u16>, image: PinImage, pin: &Place) -> Result<(), Notice> {
         let r = pin.content;
         let origin = Origin {
             center: Point {
@@ -213,7 +219,7 @@ impl Entries {
             from: pin.window,
             back: unsafe { GetForegroundWindow() },
         };
-        self.results.open(text, &origin)
+        self.results.open(text, image, &origin)
     }
 
     pub fn merge_state(&self, mut state: State) -> State {

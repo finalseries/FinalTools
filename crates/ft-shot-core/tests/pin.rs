@@ -693,6 +693,12 @@ fn menu_and_keyboard_share_copy_gate_recovery_and_extension_availability() {
             },
             Separator,
             Action {
+                command: Manage,
+                label: "管理贴图…",
+                enabled: true,
+                checked: false
+            },
+            Action {
                 command: Close,
                 label: "关闭 (Esc)",
                 enabled: true,
@@ -752,4 +758,41 @@ fn menu_and_keyboard_share_copy_gate_recovery_and_extension_availability() {
             Dispatch(id, command)
         );
     }
+}
+
+#[test]
+fn the_list_of_pins_reaches_hidden_and_lost_ones() {
+    let layout = displays();
+    let mut p = PinCollection::default();
+    let a = p.create(100, 80, at(100, 100), false).unwrap();
+    let b = p.create(100, 80, at(120, 100), false).unwrap();
+    assert_eq!(p.set_hidden(Some(a), true), Hide(vec![a]));
+    assert_eq!(p.set_hidden(Some(a), true), Hide(vec![]));
+    assert_eq!(cmd(&mut p, a, Command::ToggleTopmost), Ignored);
+    let options = MenuOptions::default();
+    assert_eq!(
+        p.manage(a, Command::ToggleTopmost, options, &layout),
+        Update(a)
+    );
+    assert!(p.get(a).unwrap().topmost && p.get(a).unwrap().user_hidden);
+    assert_eq!(p.manage(a, Command::Copy, options, &layout), Ignored);
+    assert_eq!(
+        p.manage(a, Command::Save, options, &layout),
+        Dispatch(a, Command::Save)
+    );
+    assert_eq!(p.set_hidden(None, false), Show(vec![a]));
+
+    // Where it can be seen it stays. A last pixel at the edge is not enough.
+    let before = *p.get(b).unwrap();
+    assert_eq!(p.reveal(b, &layout), Update(b));
+    assert_eq!(p.get(b), Some(&before));
+    let bounds = layout.bounds();
+    let far = Point {
+        x: bounds.right - 1,
+        y: bounds.bottom - 1,
+    };
+    p.interact(b, PinInput::DragTo(far), &layout);
+    p.reveal(b, &layout);
+    let r = p.get(b).unwrap().content_rect();
+    assert_eq!(layout.primary_work().intersection(r), Some(r));
 }

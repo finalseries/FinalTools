@@ -685,3 +685,63 @@ fn a_transparent_clipboard_picture_keeps_its_alpha_on_every_way_out() {
     assert_eq!((jpeg.width(), jpeg.height()), (width, height));
     assert!(!jpeg.color().has_alpha());
 }
+
+#[test]
+fn the_manager_lists_every_pin_and_works_on_hidden_ones() {
+    use crate::pin_window::manager::Event;
+    let (_guard, mut b, rx) = setup();
+    // Without pins it opens too, and keeps the helper running.
+    b.handle_run(Action::ManagePins, 0, true);
+    assert!(b.manager.is_none());
+    b.handle_run(Action::ManagePins, 0, false);
+    let h = b.manager.as_ref().unwrap().hwnd();
+    let state = b.merge_state(State::default());
+    assert!(state.manager && !state.idle() && !state.needs_confirmation());
+    b.handle_run(Action::ManagePins, 0, false);
+    assert_eq!(b.manager.as_ref().unwrap().hwnd(), h);
+
+    let first = b.create_centered(image(20, 20), true).unwrap();
+    let second = b.create_centered(image(24, 20), true).unwrap();
+    b.drain_inputs();
+    let key = |b: &mut PinBoard, vk: VIRTUAL_KEY| {
+        unsafe { SendMessageW(h, WM_KEYDOWN, Some(WPARAM(vk.0 as usize)), None) };
+        b.drain_inputs();
+    };
+    // The newest is on top of the list.
+    key(&mut b, VK_SPACE);
+    assert!(b.view(second).user_hidden && !b.view(first).user_hidden);
+    // What the pin itself no longer takes, the list still does.
+    command(&mut b, second, Command::ToggleTopmost);
+    assert!(b.view(second).topmost);
+    key(&mut b, VK_T);
+    assert!(!b.view(second).topmost && b.view(second).user_hidden);
+    key(&mut b, VK_RETURN);
+    assert!(b.view(second).visible());
+    key(&mut b, VK_DOWN);
+    key(&mut b, VK_SPACE);
+    assert!(b.view(first).user_hidden);
+    b.manage(Event::Hide(None, false));
+    assert_eq!(b.visible_content_rects().len(), 2);
+    b.manage(Event::Hide(None, true));
+    assert!(b.visible_content_rects().is_empty());
+
+    // Closing everything asks first, and nothing works meanwhile.
+    b.manage(Event::CloseAll);
+    b.manage(Event::Hide(None, false));
+    key(&mut b, VK_DELETE);
+    assert!(b.visible_content_rects().is_empty() && b.contains(first));
+    answer(&mut b, 2);
+    key(&mut b, VK_DELETE);
+    assert!(!b.contains(first) && b.contains(second));
+    // The neighbour takes its place.
+    key(&mut b, VK_DELETE);
+    assert!(!b.contains(second));
+
+    // Also from the menu of a pin.
+    key(&mut b, VK_ESCAPE);
+    assert!(b.manager.is_none() && !unsafe { IsWindow(Some(h)) }.as_bool());
+    let id = b.create_centered(image(20, 20), true).unwrap();
+    command(&mut b, id, Command::Manage);
+    assert!(b.manager.is_some());
+    assert!(rx.try_recv().is_err());
+}

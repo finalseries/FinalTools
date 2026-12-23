@@ -14,7 +14,7 @@ use crate::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -86,6 +86,8 @@ pub enum Action {
     PinFile,
     TogglePins,
     ClosePins,
+    /// The window that lists every pin.
+    ManagePins,
     #[cfg(feature = "shot-test-actions")]
     TestOverlay,
     #[cfg(feature = "shot-test-actions")]
@@ -169,6 +171,8 @@ pub struct State {
     pub recognizing: bool,
     /// A picture is on its way to a pin, from the clipboard or a file.
     pub loading: bool,
+    /// The window that lists the pins is open, even over none.
+    pub manager: bool,
 }
 
 impl State {
@@ -182,6 +186,7 @@ impl State {
             && !self.dialog
             && !self.recognizing
             && !self.loading
+            && !self.manager
     }
 }
 

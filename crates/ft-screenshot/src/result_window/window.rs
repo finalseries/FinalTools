@@ -1,10 +1,14 @@
-//! One result: a system edit control, a button and its document. The window
-//! procedures record what the user wants. `poll` acts on it after dispatch.
+//! One result: the picture on the left, on the right a system edit control
+//! with its document and a button. The line between them can be moved. The
+//! window procedures record what the user wants. `poll` acts on it after dispatch.
 use super::{
     confirm::Confirm,
     copy::{Commit, Writing},
-    focus, Class, Notice, Origin, Window,
+    focus,
+    picture::{self, Picture},
+    Class, Notice, Origin, Window,
 };
+use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
     ocr::{Document, OutOfMemory},
     region::{DesktopRect, Point},
@@ -40,6 +44,9 @@ use windows::{
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.OcrResult");
 const TITLE: PCWSTR = w!("文字识别结果");
 const COPY: usize = 100;
+/// The gap between the sides, in logical pixels, and the least of each side.
+const DIVIDER: i32 = 7;
+const LEAST: i32 = 180;
 // https://learn.microsoft.com/windows/win32/dataxchg/standard-clipboard-formats
 const CF_UNICODETEXT: u32 = 13;
 
@@ -67,6 +74,13 @@ pub(super) struct ResultWindow {
 
 struct State {
     frame: HWND,
+    /// The windows go before this, and with them what they paint.
+    picture: Picture,
+    pane: Cell<HWND>,
+    /// The part of the width that the picture has.
+    share: Cell<f32>,
+    /// While the divider is dragged: from its left edge to the pointer.
+    dividing: Cell<Option<i32>>,
     label: HWND,
     edit: HWND,
     button: HWND,
@@ -89,8 +103,8 @@ struct State {
 /// The size and position on the picture's screen, in physical pixels.
 pub(super) fn place(work: DesktopRect, dpi: u32) -> DesktopRect {
     let px = |n: i32| (n * dpi as i32 + 48) / 96;
-    let width = px(560).min(work.width());
-    let height = px(400).min(work.height());
+    let width = px(960).min(work.width());
+    let height = px(560).min(work.height());
     let left = work.left + (work.width() - width) / 2;
     let top = work.top + (work.height() - height) / 2;
     DesktopRect {
@@ -176,7 +190,7 @@ fn terminated(text: &[u16]) -> Result<Vec<u16>, OutOfMemory> {
 impl ResultWindow {
     /// Hidden until `show`.
     // https://learn.microsoft.com/en-us/windows/win32/controls/edit-control-styles
-    pub fn new(text: Vec<u16>, origin: &Origin) -> Result<Self, Notice> {
+    pub fn new(text: Vec<u16>, image: PinImage, origin: &Origin) -> Result<Self, Notice> {
         static REGISTERED: Class = Class::new();
         REGISTERED.register(CLASS, Some(frame_proc))?;
         let oom = |_| Notice::OutOfMemory;
@@ -203,6 +217,7 @@ impl ResultWindow {
             )
             .map_err(oom)?;
             let window = Window(frame);
+            Class::double_clicks(frame);
             let child = |ex, class, label, style: WINDOW_STYLE, id: usize| {
                 CreateWindowExW(
                     ex,
@@ -238,6 +253,10 @@ impl ResultWindow {
             let button = child(plain, w!("BUTTON"), w!("复制"), style, COPY)?;
             let state = Rc::new(State {
                 frame,
+                picture: Picture::new(image),
+                pane: Cell::default(),
+                share: Cell::new(0.5),
+                dividing: Cell::new(None),
                 label,
                 edit,
                 button,
@@ -291,6 +310,7 @@ impl ResultWindow {
                     return Err(Notice::OutOfMemory);
                 }
             }
+            s.pane.set(s.picture.window(frame)?);
             s.set_font();
             s.layout();
             Ok(result)
@@ -300,6 +320,10 @@ impl ResultWindow {
     #[cfg(test)]
     pub fn hwnd(&self) -> HWND {
         self.window.0
+    }
+    #[cfg(test)]
+    pub fn view(&self) -> picture::View {
+        self.state.picture.view()
     }
     #[cfg(test)]
     pub fn prompt(&self) -> Option<HWND> {
@@ -569,6 +593,7 @@ impl State {
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         match vk {
             VK_ESCAPE => self.event(Event::Close),
+            VK_TAB if !ctrl && shift => self.move_focus(self.pane.get()),
             VK_TAB if !ctrl => self.move_focus(self.button),
             VK_A if ctrl => self.select_all(),
             VK_Z if ctrl => self.step(!shift),
@@ -657,6 +682,7 @@ impl State {
             let (font, redraw) = (WPARAM(font.0 as usize), LPARAM(1));
             unsafe { SendMessageW(h, WM_SETFONT, Some(font), Some(redraw)) };
         }
+        self.picture.set_font(self.pane.get(), font);
     }
 
     fn renew_font(&self) {
@@ -668,18 +694,57 @@ impl State {
         }
     }
 
+    fn px(&self, n: i32) -> i32 {
+        (n * unsafe { GetDpiForWindow(self.frame) } as i32 + 48) / 96
+    }
+
+    fn width(&self) -> i32 {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.frame, &mut r);
+        }
+        r.right
+    }
+
+    /// The left edge of the divider. Neither side goes below its least width.
+    fn divider(&self) -> i32 {
+        let (width, least) = (self.width(), self.px(LEAST));
+        let most = (width - self.px(DIVIDER) - least).max(0);
+        ((width as f32 * self.share.get()) as i32).clamp(least.min(most), most)
+    }
+
+    fn divide(&self, left: i32) {
+        self.share
+            .set((left as f32 + 0.5) / self.width().max(1) as f32);
+        self.layout();
+    }
+
+    /// The pointer is between the two sides.
+    fn on_divider(&self, x: i32) -> bool {
+        let left = self.divider();
+        (left..left + self.px(DIVIDER)).contains(&x)
+    }
+
     fn layout(&self) {
         unsafe {
-            let dpi = GetDpiForWindow(self.frame) as i32;
-            let px = |n: i32| (n * dpi + 48) / 96;
+            let px = |n| self.px(n);
             let mut r = RECT::default();
             let _ = GetClientRect(self.frame, &mut r);
+            let divider = self.divider();
+            let left = divider + px(DIVIDER);
             let (gap, width, height) = (px(10), px(88), px(30));
             let top = (r.bottom - gap - height).max(0);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE;
             for (h, x, y, w, h_) in [
                 (self.label, 0, 0, 0, 0),
-                (self.edit, 0, 0, r.right, (top - gap).max(0)),
+                (self.pane.get(), 0, 0, divider, r.bottom),
+                (
+                    self.edit,
+                    left,
+                    0,
+                    (r.right - left).max(0),
+                    (top - gap).max(0),
+                ),
                 (
                     self.button,
                     (r.right - gap - width).max(0),
@@ -750,7 +815,10 @@ unsafe extern "system" fn button_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
     if m == WM_KEYDOWN {
         match VIRTUAL_KEY(w.0 as u16) {
             VK_ESCAPE => s.event(Event::Close),
-            VK_TAB if !shortcut_ctrl() => s.move_focus(s.edit),
+            VK_TAB if !shortcut_ctrl() => {
+                let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                s.move_focus(if back { s.edit } else { s.pane.get() });
+            }
             VK_RETURN if !repeated(l) => s.copy(Take::All),
             VK_RETURN => {}
             _ => return CallWindowProcW(s.button_proc.get(), h, m, w, l),
@@ -779,12 +847,55 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
         WM_COMMAND if l.0 == s.button.0 as isize && (w.0 >> 16) as u32 == BN_CLICKED => {
             s.copy(Take::All);
         }
+        // What the picture has no use for.
+        picture::UNUSED_KEY => match VIRTUAL_KEY(w.0 as u16) {
+            VK_ESCAPE => s.event(Event::Close),
+            VK_TAB if !shortcut_ctrl() => {
+                let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                s.move_focus(if back { s.button } else { s.edit });
+            }
+            _ => {}
+        },
+        WM_LBUTTONDOWN => {
+            let x = l.0 as i16 as i32;
+            if s.on_divider(x) {
+                s.dividing.set(Some(x - s.divider()));
+                SetCapture(h);
+            }
+        }
+        WM_MOUSEMOVE => {
+            if let Some(offset) = s.dividing.get() {
+                s.divide(l.0 as i16 as i32 - offset);
+            }
+        }
+        WM_LBUTTONUP if s.dividing.take().is_some() => _ = ReleaseCapture(),
+        WM_CAPTURECHANGED => s.dividing.set(None),
+        // Back to two halves.
+        WM_LBUTTONDBLCLK if s.on_divider(l.0 as i16 as i32) => {
+            s.share.set(0.5);
+            s.layout();
+        }
+        WM_SETCURSOR if w.0 == h.0 as usize && l.0 as u32 & 0xffff == HTCLIENT => {
+            let mut at = POINT::default();
+            let _ = GetCursorPos(&mut at);
+            let _ = ScreenToClient(h, &mut at);
+            let shape = if s.on_divider(at.x) {
+                IDC_SIZEWE
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(cursor) = LoadCursorW(None, shape) {
+                SetCursor(Some(cursor));
+            }
+            return LRESULT(1);
+        }
         WM_CLOSE => s.event(Event::Close),
         WM_SIZE => s.layout(),
         // Activation gives the focus to the frame. Hand it on to where it was.
         WM_ACTIVATE => {
             let focus = GetFocus();
-            if w.0 as u16 as u32 == WA_INACTIVE && [s.edit, s.button].contains(&focus) {
+            if w.0 as u16 as u32 == WA_INACTIVE && [s.edit, s.button, s.pane.get()].contains(&focus)
+            {
                 s.focus.set(focus);
             }
             return crate::session_message(h, m, w, l);
@@ -797,8 +908,8 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             let work = work_area(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
             let limits = &mut *(l.0 as *mut MINMAXINFO);
             limits.ptMinTrackSize = POINT {
-                x: px(320).min(work.map_or(i32::MAX, DesktopRect::width)),
-                y: px(200).min(work.map_or(i32::MAX, DesktopRect::height)),
+                x: px(480).min(work.map_or(i32::MAX, DesktopRect::width)),
+                y: px(240).min(work.map_or(i32::MAX, DesktopRect::height)),
             };
         }
         // https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged

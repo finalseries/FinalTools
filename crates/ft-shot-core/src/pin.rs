@@ -195,6 +195,11 @@ impl PinCollection {
         self.pins.iter().map(|p| &p.view).find(|v| v.id == id)
     }
 
+    /// In no particular order.
+    pub fn views(&self) -> impl Iterator<Item = &PinView> {
+        self.pins.iter().map(|p| &p.view)
+    }
+
     pub fn total_count(&self) -> u32 {
         self.pins.len().try_into().unwrap_or(u32::MAX)
     }
@@ -285,8 +290,52 @@ impl PinCollection {
         else {
             return PinEffect::Ignored;
         };
+        self.act(i, input, layout)
+    }
+
+    /// From the list of the pins, where also a hidden one can be used.
+    pub fn manage(
+        &mut self,
+        id: PinId,
+        command: Command,
+        options: MenuOptions<'_>,
+        layout: &DisplayLayout,
+    ) -> PinEffect {
+        let at = self.pins.iter().position(|p| p.view.id == id);
+        match at.filter(|_| !self.confirming) {
+            Some(i) => self.act(i, PinInput::Command(command, options), layout),
+            None => PinEffect::Ignored,
+        }
+    }
+
+    /// Puts a pin in front, and back onto a screen if hardly any of it is on one.
+    pub fn reveal(&mut self, id: PinId, layout: &DisplayLayout) -> PinEffect {
+        let at = self.pins.iter().position(|p| p.view.id == id);
+        let Some(i) = at.filter(|_| !self.confirming) else {
+            return PinEffect::Ignored;
+        };
+        let mut pin = self.pins.remove(i);
+        let v = &mut pin.view;
+        let (width, height) = v.display_size();
+        let enough = |r: DesktopRect| r.width() >= width.min(48) && r.height() >= height.min(48);
+        let seen = |m: &DisplayMonitor| m.work.intersection(v.content_rect()).is_some_and(enough);
+        if !layout.monitors().iter().any(seen) {
+            let work = layout.primary_work();
+            let start = |from: i32, room: i32, size: i32| from + ((room - size) / 2).max(0);
+            let target = Point {
+                x: start(work.left, work.width(), width),
+                y: start(work.top, work.height(), height),
+            };
+            v.place(target, layout);
+        }
+        self.insert_on_top(pin);
+        PinEffect::Update(id)
+    }
+
+    fn act(&mut self, i: usize, input: PinInput<'_>, layout: &DisplayLayout) -> PinEffect {
         let pin = &mut self.pins[i];
         let v = &mut pin.view;
+        let id = v.id;
         match input {
             PinInput::Raise => {
                 let pin = self.pins.remove(i);
@@ -360,8 +409,17 @@ impl PinCollection {
             return PinEffect::Notify(Notice::NoPins);
         }
         let hide = self.pins.iter().any(|p| !p.view.user_hidden);
+        self.set_hidden(None, hide)
+    }
+
+    /// Shows or hides one pin, or all of them.
+    pub fn set_hidden(&mut self, only: Option<PinId>, hide: bool) -> PinEffect {
+        if self.confirming {
+            return PinEffect::Ignored;
+        }
         let mut changed = Vec::new();
-        for pin in &mut self.pins {
+        let chosen = |p: &&mut Pin| only.is_none_or(|id| p.view.id == id);
+        for pin in self.pins.iter_mut().filter(chosen) {
             let v = &mut pin.view;
             let visible = v.visible();
             v.user_hidden = hide;

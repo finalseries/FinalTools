@@ -78,7 +78,7 @@ fn select(h: HWND, action: Selection) -> Instant {
     mouse(h, WM_LBUTTONDOWN, 300, 100);
     let (x, y) = if action == Selection::Toolbar {
         mouse(h, WM_LBUTTONUP, 500, 250);
-        let (x, y) = below(h, 500, 250, PIN);
+        let (x, y) = below(h, [300, 500, 250], PIN);
         mouse(h, WM_LBUTTONDOWN, x, y);
         (x, y)
     } else {

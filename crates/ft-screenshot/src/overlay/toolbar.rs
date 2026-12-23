@@ -124,10 +124,9 @@ fn at(dpi: u32, n: i32) -> i32 {
 fn main_row(recovery: bool) -> impl Iterator<Item = (Piece, i32)> {
     let button = |b| (Piece::Button(b), BUTTON);
     let tools = [
-        Button::Pointer,
+        Button::Tool(Tool::Arrow),
         Button::Tool(Tool::Rect),
         Button::Tool(Tool::Ellipse),
-        Button::Tool(Tool::Arrow),
         Button::Tool(Tool::Line),
         Button::Tool(Tool::Freehand),
         Button::Tool(Tool::Text),
@@ -155,7 +154,10 @@ fn main_row(recovery: bool) -> impl Iterator<Item = (Piece, i32)> {
         .map(button),
     )
     .chain(recovery.then_some(button(Button::SaveAs)))
-    .chain([rule, button(Button::Cancel), (Piece::Space, 8)])
+    // The way back to the picture itself ends the row, away from the tools
+    // that draw.
+    .chain([rule, button(Button::Cancel), rule, button(Button::Pointer)])
+    .chain([(Piece::Space, 8)])
 }
 
 fn sub_row(sub: Sub) -> impl Iterator<Item = (Piece, i32)> {
@@ -523,12 +525,8 @@ pub(super) fn for_purpose(
     if r.intersection(selection).is_some() {
         // Over the picture: away from the edge, with room for a name below.
         let up = at(dpi, TIP + 2 * GAP) - gap;
-        let left = at(dpi, 12).min((r.left - screen.left).max(0));
         if r.top - up >= screen.top && r.bottom >= screen.bottom - gap {
             (r.top, r.bottom) = (r.top - up, r.bottom - up);
-        }
-        if r.right > screen.right - left {
-            (r.left, r.right) = (r.left - left, r.right - left);
         }
     }
     let main = at(dpi, MAIN).max(1);

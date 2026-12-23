@@ -18,7 +18,7 @@ fn prefs() -> AnnotatePrefs {
 
 #[test]
 fn v4_only_accepts_rgb_and_known_thickness_in_both_directions() {
-    assert_eq!(VERSION, 11);
+    assert_eq!(VERSION, 12);
     for version in 1..=3 {
         assert_eq!(handshake(version), FromHelper::Mismatch {});
     }
