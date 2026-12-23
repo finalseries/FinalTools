@@ -554,8 +554,8 @@ impl Session {
                 }
                 match self.written.get(&file) {
                     Some(path) => Action::Reveal { path: path.clone() },
-                    // From before the ones that are kept, as far as can be told.
-                    None if self.forgotten.is_some_and(|last| file <= last) => return Ok(None),
+                    // From before the ones that are kept, as far as can be told: a file dropped on this panel is none.
+                    None if self.forgotten.is_some_and(|last| file <= last) && !self.files.contains_key(&file) => return Ok(None),
                     None => return Err(Fault::Reveal(file)),
                 }
             }
@@ -1090,6 +1090,7 @@ mod tests {
         };
         let first = first.unwrap();
         assert_eq!(reveal(first), Ok(None));
+        assert_eq!(reveal(given), Err(Fault::Reveal(given)), "dropped, and still there");
         assert_eq!(reveal(FileId(first.0 + 10)), Ok(Some(Action::Reveal { path: r"C:\out\10.png".into() })));
         assert_eq!(reveal(FileId(u32::MAX)), Err(Fault::Reveal(FileId(u32::MAX))));
     }
