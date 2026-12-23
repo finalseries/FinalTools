@@ -20,6 +20,7 @@ spdx MIT
 spdx Apache-2.0
 
 copyright The FinalTools contributors
+copyright yohaneowo and the FinalTools contributors
 
 license-file LICENSE-MIT
 license-file LICENSE-APACHE
