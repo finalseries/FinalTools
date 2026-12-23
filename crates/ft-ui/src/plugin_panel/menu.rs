@@ -216,7 +216,7 @@ impl Panel {
                             }))
                     })
                     .children(tick)
-                    .child(div().flex_auto().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(item.label.clone())))
+                    .child(div().flex_auto().min_w_0().overflow_hidden().text_ellipsis().child(one_line(&item.label)))
                     .children((!item.keys.is_empty()).then(|| div().flex_none().text_size(px(SMALL_FONT)).text_color(keys).child(SharedString::from(item.keys.clone()))))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if item.enabled {

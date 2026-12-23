@@ -230,7 +230,7 @@ impl Panel {
             .text_size(px(BODY_FONT))
             .text_color(colour)
             .whitespace_nowrap()
-            .child(div().flex_auto().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(now.map_or(placeholder, |o| &o.label).to_string())))
+            .child(div().flex_auto().min_w_0().overflow_hidden().text_ellipsis().child(one_line(now.map_or(placeholder, |o| &o.label))))
             .child(div().flex_none().font_family(GLYPH_FONT).text_size(px(10.0)).text_color(if enabled { t.secondary } else { t.disabled }).child(SharedString::from(CHEVRON)))
             .children(menu.map(|m| div().absolute().left_0().top(px(BUTTON_HEIGHT + 2.0)).child(m)));
         if let Some(h) = &handle {
@@ -245,7 +245,7 @@ impl Panel {
             }));
         }
         let named = (!label.is_empty()).then(|| {
-            div().flex_none().max_w(relative(0.4)).overflow_hidden().text_ellipsis().text_size(px(SMALL_FONT)).text_color(t.secondary).whitespace_nowrap().child(SharedString::from(label.to_string()))
+            div().flex_none().max_w(relative(0.4)).overflow_hidden().text_ellipsis().text_size(px(SMALL_FONT)).text_color(t.secondary).whitespace_nowrap().child(one_line(label))
         });
         div().w_full().flex().flex_row().items_center().gap(px(GAP)).children(named).child(shape).into_any_element()
     }
@@ -323,7 +323,7 @@ impl Panel {
                 .border_color(t.line)
                 .text_size(px(BODY_FONT))
                 .whitespace_nowrap()
-                .child(div().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(label.to_string())))
+                .child(div().min_w_0().overflow_hidden().text_ellipsis().child(one_line(label)))
                 .child(div().flex_none().text_size(px(SMALL_FONT)).child(SharedString::from(keys.to_string())))
         };
         let first = &actions[0];
