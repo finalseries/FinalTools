@@ -23,26 +23,34 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::process::{self, FromProcess, ToProcess, API, MAX_FRAME};
+use ft_plugin_core::process::{self, FromProcess, ToProcess, MAX_FRAME};
 use ft_plugin_core::protocol::{self, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToPlugin, WriteOutcome};
 use ft_plugin_core::ui::{Event, Tree};
-use ft_plugin_core::wire;
+use ft_plugin_core::{wire, API};
 use ft_win_common::child::{self, Job, Process, Writer};
 
-use crate::session::{Action, Dropped, Record};
-use crate::Limits;
+use crate::{Action, Dropped, Limits, Record};
+pub use session::MAX_PICTURES;
 use session::{Outgoing, Sent, Session};
 
 /// How long a plug-in has to end after it was told to.
 pub const QUIT_GRACE: Duration = Duration::from_secs(2);
 /// Requests of one plug-in the program may be at work on, those answered but not handed over yet included.
 pub const MAX_REQUESTS: usize = 256;
+/// What the person did that may wait for the plug-in to get done; more is passed over.
+const MAX_EVENTS: usize = 64;
 /// Frames read and not taken yet; their bytes together are bounded by [`MAX_FRAME`].
 const MAX_WAITING: usize = 64;
-/// How long Windows has for a process that was ended, before the host stops waiting to see it gone.
+/// How long Windows has for a process that was ended, before the host says that it is not gone.
 const LAST_WAIT: Duration = Duration::from_secs(5);
 /// How long the reader has, on its clock, for what a process that ended left in the pipe.
 const LAST_READ: Duration = Duration::from_secs(1);
+
+/// A time to wait that is longer is this, so that when it is over can be told.
+const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// What the person is told when something they typed or dropped is longer than a frame holds.
+pub const TOO_LONG: &str = "内容过长，插件没有收到，请减少后再试";
 
 /// What to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +69,9 @@ pub enum Step {
     Action(Action),
     /// The plug-in is done with the last thing it was handed; everything it sent while at it came before this.
     Done,
+    /// It was ended, for this, and Windows has not got rid of it after seconds: its files may still be in use. Nothing
+    /// more comes but [`Step::Ended`], if it goes after all.
+    NotGone(End),
     /// The last step. The process has ended.
     Ended(End),
 }
@@ -110,9 +121,28 @@ enum State {
     Running,
     /// Told to end, and ended after this.
     Quitting(Instant),
-    /// Ended; waiting to see it gone, and no longer than this.
-    Ending(End, Instant),
+    /// Ended; waiting to see it gone. After this, if it is still to come, that is said not to be so.
+    Ending(End, Option<Instant>),
     Over,
+}
+
+/// Ends a plug-in's process from any thread, also while another has its [`Host`].
+#[derive(Clone)]
+pub struct Ender {
+    process: Arc<Process>,
+    job: Arc<Job>,
+}
+
+impl Ender {
+    /// Ends the process now, with everything it started. The host hears of it as of a plug-in that ended on its own.
+    pub fn end(&self) {
+        let _ = self.job.end();
+    }
+
+    /// Whether the process is gone, waiting for that up to `limit`.
+    pub fn gone(&self, limit: Duration) -> bool {
+        self.process.wait(Some(limit))
+    }
 }
 
 /// One running plug-in. Dropping it ends the process at once, with everything it started.
@@ -134,7 +164,10 @@ pub struct Host {
 
 impl Host {
     /// Starts the program. An error means that nothing runs.
-    pub fn start(launch: &Launch, limits: Limits, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Host> {
+    pub fn start(launch: &Launch, mut limits: Limits, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Host> {
+        for time in [&mut limits.time_to_start, &mut limits.time_per_message] {
+            *time = (*time).min(LONGEST);
+        }
         let data_dir = launch.data_dir.to_str().ok_or(io::ErrorKind::InvalidInput)?.to_string();
         let job = Arc::new(Job::leavable()?);
         // From here on a return ends the process with the job.
@@ -144,13 +177,15 @@ impl Host {
         let threads = || std::thread::Builder::new();
         let to = inbox.clone();
         let reader = threads().name("plugin-reader".into()).spawn(move || read(started.incoming, &to))?;
-        let (watched, its_job, to) = (process.clone(), job.clone(), inbox.clone());
+        let (watched, its_job, to, writer) = (process.clone(), job.clone(), inbox.clone(), started.outgoing.clone());
         threads().name("plugin-watcher".into()).spawn(move || {
             watched.wait(None);
             // What it started ends with it, and lets go of the pipe if it holds it.
             let _ = its_job.end();
             to.exited();
             let_go(&reader);
+            // Neither is what it reads of use, though a program it left behind may hold that pipe as well.
+            writer.stop();
         })?;
         let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0, opened: None };
         host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark }, &[]));
@@ -162,9 +197,19 @@ impl Host {
         self.process.id()
     }
 
-    /// Whether the plug-in has something to do or waits for an answer: starting, handling, or with a request open.
+    pub fn ender(&self) -> Ender {
+        Ender { process: self.process.clone(), job: self.job.clone() }
+    }
+
+    /// Whether the plug-in has yet to get done with something it was told: starting, or handling, as it is while more
+    /// waits for it. One that was ended is at it until [`Step::Ended`] says so: what it was told never got done.
+    pub fn at_work(&self) -> bool {
+        matches!(self.state, State::Starting(_) | State::Ending(..)) || self.handling.is_some()
+    }
+
+    /// Whether the plug-in is at work or waits for an answer.
     pub fn busy(&self) -> bool {
-        matches!(self.state, State::Starting(_)) || self.handling.is_some() || self.session.has_work()
+        self.at_work() || self.session.has_work()
     }
 
     /// Whether the panel is open, to the program.
@@ -269,7 +314,8 @@ impl Host {
         match self.state {
             State::Starting(at) => Some(at + self.inbox.paused()),
             State::Running => self.handling.map(|at| at + self.inbox.paused()),
-            State::Quitting(at) | State::Ending(_, at) => Some(at),
+            State::Quitting(at) => Some(at),
+            State::Ending(_, at) => at,
             State::Over => None,
         }
     }
@@ -282,14 +328,21 @@ impl Host {
             match &self.state {
                 State::Over => return None,
                 State::Ending(end, at) => {
-                    if !self.process.exited() && Instant::now() < *at {
+                    let end = end.clone();
+                    if self.process.exited() {
+                        self.state = State::Over;
+                        return Some(Step::Ended(end));
+                    }
+                    if at.is_none_or(|at| Instant::now() < at) {
                         return None;
                     }
-                    let end = end.clone();
-                    self.state = State::Over;
-                    return Some(Step::Ended(end));
+                    self.state = State::Ending(end.clone(), None);
+                    return Some(Step::NotGone(end));
                 }
                 State::Starting(_) | State::Running | State::Quitting(_) => {}
+            }
+            if self.session.take_untold() {
+                return Some(Step::Action(Action::Notify { text: TOO_LONG.into(), level: protocol::Level::Warning }));
             }
             match self.inbox.take() {
                 Taken::Frame(frame) => match self.receive(frame) {
@@ -297,6 +350,8 @@ impl Host {
                     Ok(None) => {}
                     Err(fault) => self.finish(End::Fault(fault)),
                 },
+                // It closed the pipe first and still has its time: the watcher tells when it is gone.
+                Taken::Over { .. } if matches!(self.state, State::Quitting(until) if Instant::now() < until) && !self.process.exited() => return None,
                 Taken::Over { broken } => self.finish(match self.state {
                     State::Quitting(_) => End::Quit,
                     _ if broken => End::Fault(Fault::Stream),
@@ -334,10 +389,7 @@ impl Host {
                 if let State::Starting(_) = self.state {
                     return Err(Fault::Order);
                 }
-                let sent = match self.opened {
-                    Some(opened) if number >= opened => if number >= self.handed { Sent::Since } else { Sent::BeforeTheMessage },
-                    _ => Sent::BeforeThePanel,
-                };
+                let sent = Sent { in_panel: self.opened.is_some_and(|opened| number >= opened), since: number >= self.handed };
                 let action = self.session.receive(message, payload, sent)?;
                 // It may have closed the panel, or left an answer to hand over.
                 self.hand_over();
@@ -412,7 +464,7 @@ impl Host {
         let _ = self.job.end();
         self.inbox.forget();
         self.session.drop_waiting();
-        (self.state, self.handling) = (State::Ending(end, Instant::now() + LAST_WAIT), None);
+        (self.state, self.handling) = (State::Ending(end, Some(Instant::now() + LAST_WAIT)), None);
     }
 }
 
@@ -765,8 +817,62 @@ mod tests {
         says(&host, &FromProcess::Done);
         says(&host, &FromProcess::Done);
         assert_eq!(host.next(), Some(Step::Done), "with \"a\"; \"b\" is handed over");
+        assert_eq!(ended(&mut host), End::Fault(Fault::Order));
+    }
+
+    /// How it ended, once it is gone: at the first look, or a moment later.
+    fn ended(host: &mut Host) -> End {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match host.next() {
+                Some(Step::Ended(end)) => return end,
+                None if Instant::now() < until => std::thread::sleep(Duration::from_millis(1)),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_that_does_not_go_is_said_to_be_there_until_it_is_gone() {
+        let mut host = opened();
+        host.state = State::Ending(End::Quit, Some(Instant::now()));
+        assert_eq!(host.next(), Some(Step::NotGone(End::Quit)));
+        assert_eq!((host.next(), host.due()), (None, None), "said once");
+        assert!(host.at_work() && !host.ender().gone(Duration::ZERO));
+        host.ender().end();
+        assert_eq!(ended(&mut host), End::Quit);
+        assert!(host.ender().gone(Duration::ZERO) && host.next().is_none());
+    }
+
+    #[test]
+    fn a_plug_in_that_closes_its_pipe_first_still_has_its_time_to_end() {
+        let mut host = opened();
+        host.quit();
+        host.inbox.over(false);
         assert_eq!(host.next(), None);
-        assert!(matches!(host.state, State::Ending(End::Fault(Fault::Order), _)));
+        assert!(matches!(host.state, State::Quitting(_)) && !host.process.exited());
+        host.ender().end();
+        assert_eq!(ended(&mut host), End::Quit);
+
+        let mut host = opened();
+        host.quit();
+        host.inbox.over(false);
+        host.state = State::Quitting(Instant::now());
+        assert_eq!(ended(&mut host), End::Quit, "and no more than that");
+    }
+
+    #[test]
+    fn a_number_used_twice_at_once_is_a_fault_though_the_first_was_answered() {
+        let mut host = opened();
+        for _ in 0..2 {
+            says_to(&host, &protocol::FromPlugin::Save { request: RequestId(1) });
+        }
+        // Without a record the first is answered by the host itself, and at once.
+        assert_eq!(ended(&mut host), End::Fault(Fault::Request(RequestId(1))));
+    }
+
+    fn says_to(host: &Host, message: &protocol::FromPlugin) {
+        assert!(host.inbox.put(wire::encode(message, &[])));
     }
 
     #[test]
@@ -774,6 +880,9 @@ mod tests {
         let mut host = opened();
         host.input(&"x".repeat(wire::MAX_JSON + 1));
         assert!(host.handling.is_none());
+        assert_eq!(host.next(), Some(Step::Action(Action::Notify { text: TOO_LONG.into(), level: protocol::Level::Warning })));
+        host.event(Event::Clicked { id: "apply".into() });
+        assert!(host.handling.is_none() && host.next().is_none(), "nothing is done with the text before");
         host.input("y");
         assert!(host.handling.is_some());
     }

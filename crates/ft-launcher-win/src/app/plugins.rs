@@ -1,10 +1,11 @@
 //! Plug-ins in the input window (08-plugins, pull request 2): the plug-in rows a typed keyword brings up, the open
 //! plug-in's panel, and what passes between the panel and the plug-in.
 //!
-//! A plug-in runs in `ft-plugin-host`'s [`Session`], on a thread of its own ([`Running`]); this module carries out
-//! the session's [`Action`]s (a tree to draw, a picture, a notice, a file to read or write, a folder to show, a
-//! close) and hands it the person's input, the panel's events and the files dropped on the panel. The installed
-//! plug-ins come from the data folder's `plugins/<id>/` ([`Installed`]); the test builds add the mock ([`mock`]).
+//! A plug-in is a process of its own ([`native`], `docs/08-plugins/native.md`), looked after by a thread of its own here
+//! ([`Running`]; "the session" below is what stands there for the plug-in). This module carries out its [`Action`]s (a tree
+//! to draw, a picture, a notice, a file to read or write, a folder to show, a close) and hands it the person's input, the
+//! panel's events and the files dropped on the panel. The installed plug-ins come from the data folder's `plugins/<id>/`
+//! ([`Installed`]); the test builds add the mock ([`mock`]).
 //!
 //! **Rows.** Keywords, names, ids and bilingual terms can find a plug-in. Exact matches select the
 //! first row. A first-word match passes the rest to the plug-in, while a whole-name match consumes the line.
@@ -15,17 +16,17 @@
 //! of the text is sent as `Input`), the session is left as it was, and Esc or Backspace on an empty box closes the
 //! panel; nothing but the person, the plug-in or the store closes it (a hide keeps it). Closing tells the plug-in
 //! (`Close`) when it is idle and stops it ([`Stop`]) when it is at work, and a plug-in that does not finish its
-//! `Close` in [`CLOSE_GRACE`] is stopped then:
-//! the plug-in's thread always ends within a fuel slice of that. A plug-in that runs out of time
-//! (`Trap::Time`) leaves its panel up with 插件处理超时，已停止 until the person closes it; any other fault stops
-//! it and closes the panel, as the design says. The panel's events are checked against the tree on screen before
+//! `Close` in [`CLOSE_GRACE`] is stopped then: its process ends, and everything it started. A plug-in that ran out of time,
+//! ended by itself or did not start leaves its panel up to say so until the person closes it; any other fault stops it and
+//! closes the panel, as the design says. The panel's events are checked against the tree on screen before
 //! they are handed on ([`event_fits`]).
 //!
-//! **Threads.** The plug-in's own thread runs the session; files are read, written and decoded, and folders shown, on
-//! the plug-ins' I/O thread, and HTTP requests go out on their HTTP threads, [`MAX_REQUESTS`] side by side (through
+//! **Threads.** The plug-in's own thread starts its process and speaks with it; files are read, written and decoded, and
+//! folders shown, on the plug-ins' I/O thread, and HTTP requests go out on their HTTP threads, [`MAX_REQUESTS`] side by side (through
 //! the update module's WinHTTP, no redirect followed), within limits per panel; a closed panel's requests are
 //! cancelled. What a plug-in asks to keep ([`kept`]) is written on its own thread. They wake the window's
-//! thread, which takes the results ([`Plugins::poll`]). Nothing here blocks the window's thread on a plug-in.
+//! thread, which takes the results ([`Plugins::poll`]). Nothing here blocks the window's thread on a plug-in, except the
+//! store before it changes one ([`Plugins::withdraw`]): its process has to be gone, which takes a moment.
 //!
 //! **Installed plug-ins** are read at the start and again after `app::plugins_changed` ([`Plugins::rescan`], on a
 //! thread of its own): the rows follow, and an open panel whose plug-in was removed or switched off closes with the
@@ -94,7 +95,7 @@ use ft_plugin_core::protocol::{FileId, FileOutcome, Header, HttpOutcome, Level, 
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::url::Url;
 use ft_plugin_core::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
-use ft_plugin_host::{Action, Dropped, Engine, Fault, Limits, LoadError, Session, Stop, Trap};
+use ft_plugin_host::{Action, Dropped, Limits};
 use ft_ui::input_window::{Line as SceneLine, Marked};
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
@@ -102,11 +103,15 @@ use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 mod kept;
 #[cfg(any(test, feature = "desktop-tests"))]
 pub mod mock;
+mod native;
 
 use kept::Keeper;
+use native::Native;
+pub use native::{Fault, Stop};
 
-/// A plug-in at work on its own thread: `ft-plugin-host`'s [`Session`], or the mock of the test builds. The calls
-/// are the session's own; each returns what the program is to do, or the fault that stopped the plug-in.
+/// A plug-in as its loop runs it: a process ([`native`]), or the mock of the test builds. Each call returns what the
+/// program is to do, or the fault that stopped the plug-in. A process answers later: while it is [`Running::at_work`]
+/// nothing more is told, and [`Running::more`] gives what comes.
 pub trait Running: Send {
     fn input(&mut self, text: &str) -> Result<Vec<Action>, Fault>;
     fn event(&mut self, event: pui::Event) -> Result<Vec<Action>, Fault>;
@@ -115,50 +120,45 @@ pub trait Running: Send {
     fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault>;
     fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault>;
     fn saved(&mut self, request: RequestId, outcome: SaveOutcome) -> Result<Vec<Action>, Fault>;
+    fn theme(&mut self, _dark: bool) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+    /// The panel closed: the last call. The plug-in is over once it is not at work with it any more.
     fn close(&mut self) -> Result<Vec<Action>, Fault>;
+    /// Whether it is not done with what it was told last.
+    fn at_work(&self) -> bool {
+        false
+    }
+    /// What the plug-in did since, asked for or not: after its wake ([`Start::wake`]), and at [`Running::due`].
+    fn more(&mut self) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+    /// When to ask for [`Running::more`] though no wake came.
+    fn due(&self) -> Option<Instant> {
+        None
+    }
     /// The bytes of a picture the plug-in sent.
     fn picture(&self, id: PictureId) -> Option<Vec<u8>>;
     /// A file dropped on the panel, by the number the plug-in knows it by.
     fn file(&self, id: FileId) -> Option<Dropped>;
 }
 
-impl Running for Session {
-    fn input(&mut self, text: &str) -> Result<Vec<Action>, Fault> {
-        Session::input(self, text)
-    }
-    fn event(&mut self, event: pui::Event) -> Result<Vec<Action>, Fault> {
-        Session::event(self, event)
-    }
-    fn drop_files(&mut self, zone: &str, files: Vec<Dropped>) -> Result<Vec<Action>, Fault> {
-        Session::drop_files(self, zone, files)
-    }
-    fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) -> Result<Vec<Action>, Fault> {
-        Session::file_read(self, request, outcome, bytes)
-    }
-    fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault> {
-        Session::written(self, request, outcome)
-    }
-    fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault> {
-        Session::http(self, request, outcome, body)
-    }
-    fn saved(&mut self, request: RequestId, outcome: SaveOutcome) -> Result<Vec<Action>, Fault> {
-        Session::saved(self, request, outcome)
-    }
-    fn close(&mut self) -> Result<Vec<Action>, Fault> {
-        Session::close(self)
-    }
-    fn picture(&self, id: PictureId) -> Option<Vec<u8>> {
-        Session::picture(self, id).map(<[u8]>::to_vec)
-    }
-    fn file(&self, id: FileId) -> Option<Dropped> {
-        Session::file(self, id).cloned()
-    }
+/// What a plug-in is started with, on its own thread.
+pub struct Start<'a> {
+    /// The one the window keeps.
+    pub stop: Stop,
+    /// Where its record is, for this panel.
+    pub keeper: Option<&'a mut Keeper>,
+    /// Told when there is [`Running::more`].
+    pub wake: Wake,
+    pub dark: bool,
+    /// The plug-in's earlier openings that may still run: it shares its folder with them, so it waits for them.
+    pub before: Vec<Stop>,
 }
 
-/// What starts a plug-in, run on the plug-in's own thread (the module is read and compiled there, never on the
-/// window's): under the [`Stop`] the window keeps, and with the record its panel's [`Keeper`] reads, it gives the running
-/// plug-in and the actions of its `Open`.
-pub type Opener = Box<dyn FnOnce(Stop, Option<&mut Keeper>) -> Result<(Box<dyn Running>, Vec<Action>), Fault> + Send>;
+/// Starts a plug-in, on the plug-in's own thread (a file is looked at there, never on the window's): the running plug-in
+/// and what came of its `Open` until then.
+pub type Opener = Box<dyn FnOnce(Start) -> Result<(Box<dyn Running>, Vec<Action>), Fault> + Send>;
 
 /// The plug-ins there are to run. `Send`: a rescan reads them on a thread of its own ([`Plugins::rescan`]).
 pub trait Runtime: Send {
@@ -182,35 +182,56 @@ const MAX_ICON: u64 = 1 << 20;
 pub const DISABLED_FILE: &str = "disabled.txt";
 
 /// The plug-ins installed in the data folder, as the store finds them (`ft_plugin_store::install::scan`, so a folder
-/// the 插件 pages show as one that does not load is no row here): `plugins/<id>/plugin.json` beside its module, each
-/// manifest read and checked, its id the folder's name, its module there; not on the list of the ones switched off
-/// ([`Disabled`]); with the keywords the person chose on the 已安装 page (`plugins.json`) when they belong to this
-/// installation. Read at the start and on each rescan; the session checks the manifest again when it opens one.
+/// the 插件 pages show as one that does not load is no row here): `plugins/<id>/plugin.json` beside its program, each
+/// manifest read and checked, its id the folder's name, its program there; allowed to run ([`Found::may_run`]); not on
+/// the list of the ones switched off ([`LastRead`]); with the keywords the person chose on the 已安装 page
+/// (`plugins.json`) when they belong to this installation. Read at the start and on each rescan.
 pub struct Installed {
-    engine: Arc<Engine>,
     limits: Limits,
     plugins: Vec<Plugin>,
-    folders: Vec<PathBuf>,
+    /// The folder of each, as it was when it was let through.
+    found: Vec<Found>,
     data_dir: PathBuf,
+}
+
+/// `plugins.json` as the store wrote it; none when it cannot be read.
+fn settings_in(data_dir: &Path) -> Option<Record> {
+    install::read_record(&StdFs, &data_dir.join(record::FILE)).ok()?.ok()
+}
+
+/// Whether `f` may run by those settings; without them nothing may, since only they say what the store put there and
+/// what the person allowed.
+fn may_run(f: &Found, settings: Option<&Record>) -> bool {
+    settings.is_some_and(|r| f.may_run(r))
+}
+
+/// The program `exe`, held: while this is open nobody writes to it, deletes it or renames a folder it is in.
+fn hold(exe: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0).open(exe)
+}
+
+/// Whether plug-in `was.id` is still the one that was let through, by its manifest and its marks, and may still run. The
+/// list may be old by the time a row is opened, and a folder put there by hand may have been replaced since, by one the
+/// person allowed nothing.
+fn still_let_through(data_dir: &Path, was: &Found) -> bool {
+    let now = install::look(&StdFs, &install::folder(data_dir), &was.id);
+    now.as_ref() == Some(was) && may_run(was, settings_in(data_dir).as_ref())
 }
 
 impl Installed {
     /// The plug-ins in the data folder, the list of the ones switched off read for the first time (the tests).
     #[cfg(test)]
     pub fn scan(data_dir: &Path, limits: Limits) -> Installed {
-        Installed::scan_with(data_dir, limits, &Disabled::default())
+        Installed::scan_with(data_dir, limits, &LastRead::default())
     }
 
-    /// The plug-ins in the data folder, the list of the ones switched off read again through `off`, which keeps the
-    /// last list read when this read fails.
-    pub fn scan_with(data_dir: &Path, limits: Limits, off: &Disabled) -> Installed {
+    /// The plug-ins in the data folder, the list of the ones switched off and the settings read again through `last`,
+    /// which keeps what was read last when this read fails.
+    pub fn scan_with(data_dir: &Path, limits: Limits, last: &LastRead) -> Installed {
         let root = install::folder(data_dir);
-        let off = off.read(&root);
-        // The person's keywords: `plugins.json` as the store wrote it; none when it cannot be read.
-        let record = match install::read_record(&StdFs, &data_dir.join(record::FILE)) {
-            Ok(Ok(r)) => Some(r),
-            _ => None,
-        };
+        let off = last.switched_off(&root);
+        let record = last.settings(data_dir);
         let listed = match install::scan(&StdFs, &root) {
             Ok(listed) => listed,
             Err(e) => {
@@ -220,27 +241,32 @@ impl Installed {
                 Vec::new()
             }
         };
-        let mut found: Vec<(Plugin, PathBuf)> = Vec::new();
+        let mut found: Vec<(Plugin, Found)> = Vec::new();
         for f in listed {
-            match f.plugin {
+            match f.plugin.clone() {
                 Err(why) => log(&format!("plugins: {}: {why}; not loaded", f.id)),
                 Ok(p) if off.contains(&p.id) => log(&format!("plugins: {}: switched off", f.id)),
+                Ok(_) if !may_run(&f, record.as_ref()) => log(&format!("plugins: {}: not from the store and not allowed yet; not loaded", f.id)),
                 Ok(mut p) => {
                     if let Some(k) = record.as_ref().and_then(|r| chosen_keywords(r, &f.id, f.mark.as_deref())) {
                         p.keywords = k;
                     }
-                    found.push((p, install::plugin_dir(&root, &f.id)));
+                    found.push((p, f));
                 }
             }
         }
         found.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-        let mut installed = Installed { engine: Arc::new(Engine::new()), limits, plugins: Vec::new(), folders: Vec::new(), data_dir: data_dir.to_path_buf() };
-        (installed.plugins, installed.folders) = found.into_iter().unzip();
+        let mut installed = Installed { limits, plugins: Vec::new(), found: Vec::new(), data_dir: data_dir.to_path_buf() };
+        (installed.plugins, installed.found) = found.into_iter().unzip();
         installed
     }
 
-    fn folder(&self, id: &str) -> Option<(&Plugin, &PathBuf)> {
-        self.plugins.iter().zip(&self.folders).find(|(p, _)| p.id == id)
+    fn of(&self, id: &str) -> Option<(&Plugin, &Found)> {
+        self.plugins.iter().zip(&self.found).find(|(p, _)| p.id == id)
+    }
+
+    fn folder(&self, id: &str) -> PathBuf {
+        install::plugin_dir(&install::folder(&self.data_dir), id)
     }
 }
 
@@ -285,15 +311,28 @@ pub fn read_switched_off(plugins_dir: &Path) -> Result<BTreeSet<String>, String>
     Ok(String::from_utf8_lossy(&bytes).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
 
-/// The list of the plug-ins switched off as last read. A read that fails (the file locked while the store writes
-/// it, or past its limit) keeps the last list read, with the reason in the log, rather than switching every
-/// plug-in on; before any list was read, that is no plug-in switched off.
+/// The list of the plug-ins switched off and `plugins.json` as last read. A read that fails (the file locked while the
+/// store writes it, or past its limit) keeps what was read last, with the reason in the log, rather than switching every
+/// plug-in on, or taking every row away; before any list was read, that is no plug-in switched off, and before any
+/// settings were, none.
 #[derive(Default)]
-pub struct Disabled(std::sync::Mutex<BTreeSet<String>>);
+pub struct LastRead {
+    off: std::sync::Mutex<BTreeSet<String>>,
+    settings: std::sync::Mutex<Option<Record>>,
+}
 
-impl Disabled {
-    pub fn read(&self, plugins_dir: &Path) -> BTreeSet<String> {
-        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+impl LastRead {
+    fn settings(&self, data_dir: &Path) -> Option<Record> {
+        let mut last = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        match settings_in(data_dir) {
+            Some(record) => *last = Some(record),
+            None => log(&format!("plugins: {} could not be read; {}", record::FILE, if last.is_some() { "the last one read stays" } else { "no plug-in is started" })),
+        }
+        last.clone()
+    }
+
+    pub fn switched_off(&self, plugins_dir: &Path) -> BTreeSet<String> {
+        let mut last = self.off.lock().unwrap_or_else(|e| e.into_inner());
         match read_switched_off(plugins_dir) {
             Ok(off) => *last = off,
             Err(why) => log(&format!("plugins: {DISABLED_FILE} could not be read ({why}); the last list read stays")),
@@ -308,40 +347,51 @@ impl Runtime for Installed {
     }
 
     fn icon(&self, id: &str) -> Option<Vec<u8>> {
-        let (p, folder) = self.folder(id)?;
-        read_bounded(&folder.join(p.icon.as_ref()?), MAX_ICON).ok()
+        let (p, _) = self.of(id)?;
+        read_bounded(&self.folder(id).join(p.icon.as_ref()?), MAX_ICON).ok()
     }
 
     fn opener(&self, id: &str) -> Option<Opener> {
-        let (plugin, folder) = self.folder(id)?;
-        let (plugin, wasm, engine, limits) = (plugin.clone(), folder.join(&plugin.entry), self.engine.clone(), self.limits);
-        Some(Box::new(move |stop: Stop, mut keeper: Option<&mut Keeper>| {
-            if stop.is_stopped() {
-                return Err(Fault::Trap(Trap::Cancelled));
+        let (plugin, was) = self.of(id)?;
+        let (exe, was, data_dir, limits) = (self.folder(id).join(&plugin.entry), was.clone(), self.data_dir.clone(), self.limits);
+        Some(Box::new(move |start: Start| {
+            let failed = |why: &str| Err(Fault::Launch(why.into()));
+            if !all_gone(&start.before, CLOSE_GRACE) {
+                start.before.iter().for_each(Stop::stop);
+                if !all_gone(&start.before, STOP_WITHIN) {
+                    return failed("the one opened before has not ended, and works in the same folder");
+                }
             }
-            // The record first, and with it which installation this is: the module read after it is that one's.
-            let record = keeper.as_mut().map(|k| k.load());
-            let bytes = read_bounded(&wasm, limits.wasm_bytes as u64).map_err(|e| match std::fs::metadata(&wasm) {
-                Ok(m) if m.len() > limits.wasm_bytes as u64 => Fault::Load(LoadError::TooLarge(m.len() as usize)),
-                _ => Fault::Load(LoadError::Invalid(format!("the module could not be read: {e}"))),
-            })?;
-            // Stopped while the module was read (the store withdrew the plug-in to change its files): nothing opens.
-            if stop.is_stopped() {
-                return Err(Fault::Trap(Trap::Cancelled));
-            }
-            if keeper.is_some_and(|k| !k.in_place()) {
-                return Err(Fault::Load(LoadError::Invalid("its folder was replaced while it was opened".into())));
-            }
-            let (session, actions) = match record {
-                Some(record) => Session::open_with_record(&engine, plugin, &bytes, limits, stop, record)?,
-                None => Session::open_with(&engine, plugin, &bytes, limits, stop)?,
+            // From here until it was started, what is looked at is what is started.
+            let held = match hold(&exe) {
+                Ok(held) => held,
+                Err(e) => return failed(&format!("its program could not be opened: {e}")),
             };
-            Ok((Box::new(session) as Box<dyn Running>, actions))
+            if !still_let_through(&data_dir, &was) {
+                log(&format!("plugin {}: its folder is not the one that was let through; not started, the plug-ins are read again", was.id));
+                installed_changed();
+                return failed("its folder was replaced since it was read");
+            }
+            match kept::settle(&data_dir, &was.id) {
+                Ok(left) => discard(left.into_iter().collect()),
+                Err(e) => return failed(&format!("what a removed installation left is in the way: {e}")),
+            }
+            let data_dir = kept::folder_of(&data_dir, &was.id);
+            // The record first, and with it which installation this is: the program started after it is that one's.
+            let mut keeper = start.keeper;
+            let record = keeper.as_mut().map(|k| k.load());
+            let mut plugin = Native::start(&exe, &data_dir, start.dark, limits, start.stop, start.wake)?;
+            if keeper.is_some_and(|k| !k.in_place()) {
+                return failed("its folder was replaced while it was opened");
+            }
+            drop(held);
+            let actions = plugin.open(record)?;
+            Ok((Box::new(plugin) as Box<dyn Running>, actions))
         }))
     }
 
     fn keeper(&self, id: &str) -> Option<Keeper> {
-        self.folder(id).map(|(p, _)| Keeper::new(&self.data_dir, &p.id))
+        self.of(id).map(|(p, _)| Keeper::new(&self.data_dir, &p.id))
     }
 }
 
@@ -405,7 +455,7 @@ impl System {
             downloads: Arc::new(downloads_folder),
             reveal: Arc::new(reveal_in_folder),
             http: Arc::new(move |job: &HttpJob, cancelled: &dyn Fn() -> bool| {
-                // The session let only `https` to a listed host through; anything else is refused here too.
+                // The host let only `https` through; anything else is refused here too.
                 if !job.target.secure {
                     return Some((HttpOutcome::Refused, Vec::new()));
                 }
@@ -420,8 +470,7 @@ impl System {
     }
 }
 
-/// A plug-in's HTTP request as the session let it through: `target` is the address as `ft_plugin_core::url` read it,
-/// its host one the manifest lists.
+/// A plug-in's HTTP request as the host let it through: `target` is the address as `ft_plugin_core::url` read it.
 #[derive(Clone, Debug)]
 pub struct HttpJob {
     pub method: Method,
@@ -524,6 +573,10 @@ pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
 pub const TIMED_OUT: &str = "插件处理超时，已停止";
 /// What the panel says when its plug-in was stopped by the program while the panel stayed.
 pub const CANCELLED: &str = "插件已停止";
+/// What the panel says when its plug-in's program ended on its own.
+pub const EXITED: &str = "插件意外退出";
+/// What the panel says when its plug-in's program did not start.
+pub const NOT_STARTED: &str = "插件无法启动";
 /// What the panel shows while its plug-in starts and has sent no tree yet.
 const STARTING: &str = "正在打开插件…";
 
@@ -726,7 +779,8 @@ struct Stamp {
     tree: u64,
 }
 
-/// Told from the plug-ins' threads after each result, so the window's thread takes it ([`Plugins::poll`]).
+/// Told from the plug-ins' threads after each result, so the window's thread takes it ([`Plugins::poll`]); and from a
+/// plug-in's process, so that its loop looks ([`Start::wake`]).
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// The files of a drop, looked at on the plug-ins' I/O thread, never the window's (a network drive or thousands of
@@ -903,7 +957,12 @@ enum Call {
     Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
     Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8>, held: Option<Held> },
     Saved { request: RequestId, outcome: SaveOutcome },
+    Theme(bool),
     Close,
+    /// Not the plug-in's to hear: it did something ([`Start::wake`]).
+    Look,
+    /// Nor this: the window took what the loop sent last.
+    Taken,
 }
 
 /// An action of the session's as the window's thread takes it: what the session alone knows (a dropped file's path,
@@ -1080,15 +1139,16 @@ impl Runner {
     }
 }
 
-/// A plug-in's own loop, on its own thread: starts the plug-in, then hands its session the window's calls in order
-/// and sends back what each gave. A newer input replaces one still waiting. A component's event or a drop is checked
-/// against the latest tree the session gave before it is handed on, whatever tree the window showed when it was
-/// made: one that no longer fits (the button it names was disabled since, the row went) is dropped, so the session
-/// never gets an event of a tree it has replaced. When the loop ends (a `Close`, the plug-in's own close, a fault,
+/// A plug-in's own loop, on its own thread: starts the plug-in, then hands it the window's calls in order, the next once
+/// it is done with the last, and sends back what it did, for a call or unasked. A newer input replaces one still
+/// waiting. A component's event or a drop is checked
+/// against the latest tree the plug-in gave before it is handed on, whatever tree the window showed when it was
+/// made: one that no longer fits (the button it names was disabled since, the row went) is dropped, so the plug-in
+/// never gets an event of a tree it has replaced. What a plug-in sends is taken no faster than the window takes it
+/// ([`Call::Taken`]): past that its process waits, and so do the window's calls. When the panel is over (a `Close`, the plug-in's own close, a fault,
 /// the window gone), its generation stops being the live one at once, before the window hears of it, so nothing
-/// queued for the session is carried out after; the session (the module and its memory) goes with the loop, and so
-/// do the calls still waiting for it, with what they held. What the session asks for is counted in its `books` here,
-/// before it is handed on.
+/// queued for it is carried out after; the calls still waiting go, with what they held, and the loop ends once the
+/// plug-in did. What the plug-in asks for is counted in its `books` here, before it is handed on.
 struct PluginLoop {
     gen: u64,
     id: String,
@@ -1096,6 +1156,10 @@ struct PluginLoop {
     opener: Option<Opener>,
     keeper: Option<Keeper>,
     stop: Stop,
+    dark: bool,
+    before: Vec<Stop>,
+    /// For the plug-in's process; gone with the opener, so that without one the loop ends with the window's end.
+    looks: Option<mpsc::Sender<Call>>,
     calls: mpsc::Receiver<Call>,
     back: mpsc::Sender<Back>,
     wake: Wake,
@@ -1105,6 +1169,17 @@ struct PluginLoop {
     running: Option<Box<dyn Running>>,
     latest: Latest,
     waiting: VecDeque<Call>,
+    /// Calls handed to the plug-in that it is not done with.
+    owed: usize,
+    /// The plug-in did something not looked at yet.
+    look: bool,
+    /// The last turn looked: a call that waits goes next, so that a plug-in that does something all the time is still
+    /// told what the window has for it.
+    looked: bool,
+    /// The window has not taken what was sent last.
+    untaken: bool,
+    /// The panel is over; the plug-in is told to close and ends.
+    closing: bool,
     ended: bool,
     _alive: Alive,
 }
@@ -1117,42 +1192,59 @@ impl PluginLoop {
         }
         if let Some(opener) = self.opener.take() {
             // Closed before it started: it is not started at all.
-            if self.live.load(Ordering::Acquire) != self.gen {
+            if !self.is_live() {
                 return self.finish();
             }
-            return match opener(self.stop.clone(), self.keeper.as_mut()) {
+            let looks = self.looks.take();
+            let wake: Wake = Arc::new(move || {
+                let _ = looks.as_ref().map(|l| l.send(Call::Look));
+            });
+            let start = Start { stop: self.stop.clone(), keeper: self.keeper.as_mut(), wake, dark: self.dark, before: std::mem::take(&mut self.before) };
+            return match opener(start) {
                 Ok((running, actions)) => {
-                    let s = steps(&*running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
-                    let ends = s.iter().any(|s| matches!(s, Step::Close));
                     self.running = Some(running);
-                    self.answer(1, Ok(s), ends)
+                    self.came(1, Ok(actions))
                 }
-                Err(fault) => self.answer(1, Err(fault), true),
+                Err(fault) => self.came(1, Err(fault)),
             };
         }
-        if self.waiting.is_empty() {
-            let got = if block {
-                self.calls.recv().ok()
-            } else {
-                match self.calls.try_recv() {
-                    Ok(c) => Some(c),
-                    Err(mpsc::TryRecvError::Empty) => return Turn::Idle,
-                    Err(mpsc::TryRecvError::Disconnected) => None,
-                }
+        if !self.may_look() && !self.may_hand_on() {
+            use mpsc::{RecvTimeoutError, TryRecvError};
+            let due = self.running.as_ref().filter(|_| self.may_take()).and_then(|r| r.due());
+            let got = match due {
+                _ if !block => self.calls.try_recv(),
+                None => self.calls.recv().map_err(|_| TryRecvError::Disconnected),
+                Some(at) => self.calls.recv_timeout(at.saturating_duration_since(Instant::now())).map_err(|e| match e {
+                    RecvTimeoutError::Timeout => TryRecvError::Empty,
+                    RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+                }),
             };
             match got {
-                Some(c) => self.waiting.push_back(c),
-                None => return self.finish(),
+                Ok(call) => self.sort(call),
+                Err(TryRecvError::Empty) => return if block { Turn::Did } else { Turn::Idle },
+                Err(TryRecvError::Disconnected) => return self.finish(),
             }
         }
-        self.waiting.extend(self.calls.try_iter());
-        let Some(mut call) = self.waiting.pop_front() else { return Turn::Idle };
+        while let Ok(call) = self.calls.try_recv() {
+            self.sort(call);
+        }
+        if self.may_look() && !(self.looked && self.may_hand_on()) {
+            (self.look, self.looked) = (false, true);
+            let Some(running) = self.running.as_mut() else { return self.finish() };
+            let result = running.more();
+            return self.came(0, result);
+        }
+        // Until then the look before still counts as the last: more to look at may come while the window takes its time.
+        if !self.may_hand_on() {
+            return Turn::Did;
+        }
+        self.looked = false;
+        let Some(mut call) = self.waiting.pop_front() else { return Turn::Did };
         let mut n = 1;
         while matches!(call, Call::Input(_)) && matches!(self.waiting.front(), Some(Call::Input(_))) {
             call = self.waiting.pop_front().expect("an input waits");
             n += 1;
         }
-        let Some(running) = self.running.as_mut() else { return self.finish() };
         let closing = matches!(call, Call::Close);
         // Stopped before its `Close` began (the store withdrew it during the close's grace): the close is not begun.
         if closing && self.stop.is_stopped() {
@@ -1160,11 +1252,13 @@ impl PluginLoop {
             return self.finish();
         }
         // The window let go of this generation (closed the panel, the plug-in was removed or stopped): nothing but
-        // the `Close` it sent is handed to the session any more, and nothing is told back; what the call held goes.
-        if !closing && self.live.load(Ordering::Acquire) != self.gen {
+        // the `Close` it sent is handed on any more, and nothing is told back; what the call held goes.
+        if !closing && !self.is_live() {
             return Turn::Did;
         }
-        // An answer's count is let go as soon as the session took it, before what it asks for in return is counted.
+        let Some(running) = self.running.as_mut() else { return self.finish() };
+        // An answer's count is let go as soon as the plug-in's host took it, before what it asks for in return is
+        // counted.
         let mut taken: Option<Held> = None;
         let result = match call {
             Call::Input(text) => running.input(&text),
@@ -1194,47 +1288,115 @@ impl PluginLoop {
                 running.http(request, outcome, body)
             }
             Call::Saved { request, outcome } => running.saved(request, outcome),
-            Call::Close => running.close(),
+            Call::Theme(dark) => running.theme(dark),
+            Call::Close => {
+                self.closing = true;
+                running.close()
+            }
+            // Told apart as they came.
+            Call::Look | Call::Taken => Ok(Vec::new()),
         };
         drop(taken);
-        match result {
-            Ok(actions) => {
-                let s = steps(&**running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
-                let ends = closing || s.iter().any(|s| matches!(s, Step::Close));
-                self.answer(n, Ok(s), ends)
-            }
-            Err(fault) => self.answer(n, Err(fault), true),
+        self.came(n, result)
+    }
+
+    /// A call as it came: the ones for the loop itself carried out, the others waiting for the plug-in.
+    fn sort(&mut self, call: Call) {
+        match call {
+            Call::Look => self.look = true,
+            Call::Taken => self.untaken = false,
+            // The panel is over: what it held goes.
+            _ if self.closing => {}
+            call => self.waiting.push_back(call),
         }
     }
 
-    /// Tells the window what came of `calls` calls. When the plug-in ends with them, its generation stops being the
-    /// live one first.
-    fn answer(&mut self, calls: usize, result: Result<Vec<Step>, Fault>, ends: bool) -> Turn {
-        if ends {
-            self.end_generation();
+    fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire) == self.gen
+    }
+
+    fn at_work(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.at_work())
+    }
+
+    /// Whether the window took what it was sent, or takes nothing any more.
+    fn may_take(&self) -> bool {
+        !self.untaken || !self.is_live()
+    }
+
+    /// Whether a call waits and may be handed to the plug-in: it is done with the last, and what it does for this one
+    /// has room as well.
+    fn may_hand_on(&self) -> bool {
+        !self.waiting.is_empty() && !self.at_work() && self.may_take()
+    }
+
+    /// Whether there is something to look at, and room for it.
+    fn may_look(&self) -> bool {
+        let due = || self.running.as_ref().and_then(|r| r.due()).is_some_and(|at| at <= Instant::now());
+        self.may_take() && (self.look || due())
+    }
+
+    /// What the plug-in did, `calls` more of the window's calls handed to it: told to the window, those calls with it
+    /// once the plug-in is done with them.
+    fn came(&mut self, calls: usize, result: Result<Vec<Action>, Fault>) -> Turn {
+        self.owed += calls;
+        let actions = match result {
+            Ok(actions) => actions,
+            Err(fault) => {
+                if self.closing {
+                    log(&format!("plugin {}: stopped as it closed; {fault:?}", self.id));
+                } else {
+                    self.tell(Err(fault), true);
+                }
+                return self.finish();
+            }
+        };
+        let Some(running) = self.running.as_deref() else { return self.finish() };
+        let s = steps(running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
+        if self.closing {
+            // The panel is gone: the window has no use for what still comes, and nothing would hold it back.
+        } else if s.iter().any(|s| matches!(s, Step::Close)) {
+            self.tell(Ok(s), true);
+            // It closed its panel itself, and has the same time to end as when the person does.
+            self.closing = true;
+            self.waiting.clear();
+            if let Some(Err(fault)) = self.running.as_mut().map(|r| r.close()) {
+                log(&format!("plugin {}: stopped; {fault:?}", self.id));
+                return self.finish();
+            }
+        } else if !s.is_empty() || (self.owed > 0 && !self.at_work()) {
+            self.tell(Ok(s), false);
         }
-        if self.back.send(Back::Plugin { gen: self.gen, calls, result }).is_ok() {
-            (self.wake)();
-        }
-        if ends {
-            self.ended = true;
-            self.running = None;
-            self.let_go();
-            return Turn::Ended;
+        if self.closing && !self.at_work() {
+            return self.finish();
         }
         Turn::Did
     }
 
-    /// The window let go of the plug-in: the loop ends with nothing more to tell.
+    /// Tells the window what came, and of the calls the plug-in is done with. When the panel ends with it, its
+    /// generation stops being the live one first.
+    fn tell(&mut self, result: Result<Vec<Step>, Fault>, ends: bool) {
+        if ends {
+            self.end_generation();
+        }
+        let calls = if ends || !self.at_work() { std::mem::take(&mut self.owed) } else { 0 };
+        if self.back.send(Back::Plugin { gen: self.gen, calls, result }).is_ok() {
+            self.untaken = true;
+            (self.wake)();
+        }
+    }
+
+    /// The plug-in is over, or goes now: the loop ends with nothing more to tell.
     fn finish(&mut self) -> Turn {
         self.end_generation();
         self.ended = true;
         self.running = None;
+        self.stop.stop();
         self.let_go();
         Turn::Ended
     }
 
-    /// The loop ended: the calls waiting for the session go, and what they held with them.
+    /// The loop ended: the calls waiting for the plug-in go, and what they held with them.
     fn let_go(&mut self) {
         self.waiting.clear();
         self.calls.try_iter().for_each(drop);
@@ -1642,9 +1804,10 @@ pub struct Plugins {
     /// The plug-ins the store is changing or has changed on disk ([`Plugins::withdraw`]), each with the last rescan
     /// started before: their rows are not shown and cannot be opened until a list read after that comes.
     withheld: Vec<(String, u64)>,
-    /// The plug-ins told `Close` whose grace has not run out ([`Plugins::close`]), by id, with their `Stop`: a
-    /// withdraw stops them at once.
+    /// The plug-ins whose panel is gone and that may still run, by id: a withdraw stops them at once, and one opened
+    /// again waits for them.
     closing: Vec<(String, Stop)>,
+    dark: bool,
     open: Option<Open>,
     /// Among the plug-in rows shown for the typed text, the selected one; `None` while the session's own selection
     /// shows.
@@ -1701,6 +1864,7 @@ impl Plugins {
             scans: 0,
             withheld: Vec::new(),
             closing: Vec::new(),
+            dark: false,
             open: None,
             selected: None,
             icons,
@@ -1767,32 +1931,35 @@ impl Plugins {
     /// once (`Stop`): its generation ends, so what is queued for it and an opener still on its way are dropped, and
     /// the old module does not run on while its files are replaced. Its rows are withheld from the list as it was
     /// read (not shown, not opened) until a list read after this comes ([`Plugins::rescan`], which the store asks for
-    /// once its step is done): the manifest of the old list never goes with a module of the new.
-    pub fn withdraw(&mut self, id: &str) -> Outcome {
+    /// once its step is done): the manifest of the old list never goes with a module of the new. With the outcome,
+    /// whether no process of it is left: while one is, its files are not to be changed.
+    pub fn withdraw(&mut self, id: &str) -> (Outcome, bool) {
         let at = self.scans;
         match self.withheld.iter_mut().find(|(w, _)| w == id) {
             Some(w) => w.1 = at,
             None => self.withheld.push((id.to_string(), at)),
         }
         self.selected = None;
-        // Closed a moment ago and still in its close's grace: stopped now, before the store changes its files, and a
-        // `Close` not yet begun is not begun.
-        self.closing.retain(|(w, stop)| {
-            if w == id {
-                if !stop.is_stopped() {
-                    log(&format!("plugin {id}: the store changes it during its close's grace; stopped at once"));
-                }
-                stop.stop();
-                return false;
-            }
-            !stop.is_stopped()
-        });
-        if self.open_plugin().is_some_and(|p| p.id == id) {
+        let open = self.open_plugin().is_some_and(|p| p.id == id);
+        if open {
             log(&format!("plugin {id}: the store changes it while its panel is open; the panel closes and it is stopped"));
             self.end();
-            return Outcome { closed: true, rows_changed: true };
         }
-        Outcome { closed: false, rows_changed: true }
+        // Closed a moment ago and still in its close's grace: stopped now, before the store changes its files, and a
+        // `Close` not yet begun is not begun. A program that still ran would go on, unseen, beside the new one.
+        for (_, stop) in self.closing.iter().filter(|(w, _)| w == id) {
+            if !stop.is_stopped() {
+                log(&format!("plugin {id}: the store changes it during its close's grace; stopped at once"));
+            }
+            stop.stop();
+        }
+        let stops: Vec<Stop> = self.closing.iter().filter(|(w, _)| w == id).map(|(_, stop)| stop.clone()).collect();
+        let gone = all_gone(&stops, STOP_WITHIN);
+        if !gone {
+            log(&format!("plugin {id}: its process has not ended after {STOP_WITHIN:?}; the store is told, and changes none of its files"));
+        }
+        self.closing.retain(still_there);
+        (Outcome { closed: open, rows_changed: true }, gone)
     }
 
     /// The selected plug-in row.
@@ -1856,7 +2023,9 @@ impl Plugins {
         // Before this panel's plug-in reads its record: a save of an earlier one is on disk by then or not done.
         let newest = self.newest.entry(id.clone()).or_default().clone();
         newest.store(gen, Ordering::Release);
-        let stop = Stop::new();
+        let stop = Stop::default();
+        self.closing.retain(still_there);
+        let before = self.closing.iter().filter(|(w, _)| *w == id).map(|(_, stop)| stop.clone()).collect();
         let (calls, rx) = mpsc::channel::<Call>();
         let books = Arc::new(Books::default());
         self.alive.fetch_add(1, Ordering::AcqRel);
@@ -1867,6 +2036,9 @@ impl Plugins {
             opener: Some(opener),
             keeper,
             stop: stop.clone(),
+            dark: self.dark,
+            before,
+            looks: Some(calls.clone()),
             calls: rx,
             back: self.results_to.clone(),
             wake: self.wake.clone(),
@@ -1875,6 +2047,11 @@ impl Plugins {
             running: None,
             latest: Latest::default(),
             waiting: VecDeque::new(),
+            owed: 0,
+            look: false,
+            looked: false,
+            untaken: false,
+            closing: false,
             ended: false,
             _alive: Alive(self.alive.clone()),
         };
@@ -1918,6 +2095,13 @@ impl Plugins {
         }
     }
 
+    /// The program's look is dark, or not: an open plug-in is told, and one opened later starts with it.
+    pub fn set_dark(&mut self, dark: bool) {
+        if std::mem::replace(&mut self.dark, dark) != dark {
+            self.call(Call::Theme(dark));
+        }
+    }
+
     /// The text of the box while the panel is open: the plug-in's input.
     pub fn input(&mut self, text: &str) -> Outcome {
         self.call(Call::Input(text.to_string()));
@@ -1954,48 +2138,50 @@ impl Plugins {
 
     /// The person closes the panel (Esc, Backspace on the empty box, the ×, Alt+F4): the session's generation ends at
     /// once (nothing queued for it is carried out), a plug-in at work is stopped at once, and an idle one is told
-    /// `Close` and stopped if it is not done in [`CLOSE_GRACE`] (at once when the grace's thread cannot start). Its
-    /// thread ends within a fuel slice of the stop, and the session goes with it. What the panel held goes now.
-    /// Nothing when none is open.
+    /// `Close` and stopped if it is not done in [`CLOSE_GRACE`] (at once when the grace's thread cannot start). What the
+    /// panel held goes now. Nothing when none is open.
     pub fn close(&mut self) {
-        let Some(open) = self.open.take() else { return };
-        self.live.store(0, Ordering::Release);
-        let id = self.runtime.plugins().get(open.index).map(|p| p.id.clone()).unwrap_or_default();
-        match open.calls {
-            None => log(&format!("plugin {id}: closed")),
-            Some(_) if open.busy > 0 => {
-                open.stop.stop();
-                log(&format!("plugin {id}: closed while at work; stopped"));
-            }
-            Some(calls) => {
-                if calls.send(Call::Close).is_ok() {
-                    self.closing.retain(|(_, stop)| !stop.is_stopped());
-                    self.closing.push((id.clone(), open.stop.clone()));
-                    let mut grace = Some(open.stop.clone());
-                    let started = self.runner.run("plugin close".into(), move |block| {
-                        if block {
-                            std::thread::sleep(CLOSE_GRACE);
-                        }
-                        if let Some(stop) = grace.take() {
-                            stop.stop();
-                        }
-                        Turn::Ended
-                    });
-                    if !started {
-                        open.stop.stop();
-                        log(&format!("plugin {id}: the grace for its close could not start; stopped at once"));
-                    }
-                }
+        let Some(open) = self.open.as_ref() else { return };
+        let id = self.open_id_or_empty();
+        match &open.calls {
+            Some(calls) if open.busy == 0 => {
+                let told = calls.send(Call::Close).is_ok();
                 log(&format!("plugin {id}: closed"));
+                self.end_within(if told { CLOSE_GRACE } else { Duration::ZERO });
+            }
+            calls => {
+                log(&format!("plugin {id}: closed{}", if calls.is_some() { " while at work; stopped" } else { "" }));
+                self.end();
             }
         }
     }
 
-    /// The panel goes without a word to the plug-in: it closed itself or stopped, or was removed; it is stopped.
+    /// The panel goes and the plug-in is stopped, without a word to it.
     fn end(&mut self) {
-        if let Some(open) = self.open.take() {
-            self.live.store(0, Ordering::Release);
+        self.end_within(Duration::ZERO);
+    }
+
+    /// The panel goes, and the plug-in is stopped if it has not ended after `grace`.
+    fn end_within(&mut self, grace: Duration) {
+        let id = self.open_id_or_empty();
+        let Some(open) = self.open.take() else { return };
+        self.live.store(0, Ordering::Release);
+        self.closing.retain(still_there);
+        self.closing.push((id.clone(), open.stop.clone()));
+        if grace.is_zero() {
+            return open.stop.stop();
+        }
+        let stop = open.stop.clone();
+        let started = self.runner.run("plugin close".into(), move |block| {
+            if block {
+                std::thread::sleep(grace);
+            }
+            stop.stop();
+            Turn::Ended
+        });
+        if !started {
             open.stop.stop();
+            log(&format!("plugin {id}: the grace for its close could not start; stopped at once"));
         }
     }
 
@@ -2109,6 +2295,8 @@ impl Plugins {
             Back::Plugin { gen, calls, result } => {
                 let Some(o) = self.open.as_mut().filter(|o| o.gen == gen && o.calls.is_some()) else { return Outcome::default() };
                 o.busy = o.busy.saturating_sub(calls);
+                // Before it is carried out: a plug-in that is over by then does not read it, and that is no failure.
+                let _ = o.calls.as_ref().map(|c| c.send(Call::Taken));
                 match result {
                     Ok(steps) => {
                         for step in steps {
@@ -2127,15 +2315,18 @@ impl Plugins {
         }
     }
 
-    /// The plug-in stopped, and its generation with it. Out of time, the panel stays to say so (and so does a stop
-    /// the program made while the panel stayed), and what was on its way for it is let go; any other fault closes it.
+    /// The plug-in stopped, and its generation with it. Out of time, gone on its own or not started, the panel stays to
+    /// say so (and so does a stop the program made while the panel stayed), and what was on its way for it is let go;
+    /// any other fault closes it.
     fn fault(&mut self, fault: Fault) -> Outcome {
         let id = self.open_id_or_empty();
         let text = match fault {
-            Fault::Trap(Trap::Time) => TIMED_OUT,
-            Fault::Trap(Trap::Cancelled) => CANCELLED,
-            other => {
-                log(&format!("plugin {id}: stopped; {other:?}"));
+            Fault::Time => TIMED_OUT,
+            Fault::Cancelled => CANCELLED,
+            Fault::Exited => EXITED,
+            Fault::Launch(_) => NOT_STARTED,
+            Fault::Host(why) => {
+                log(&format!("plugin {id}: stopped; {why:?}"));
                 self.end();
                 return Outcome { closed: true, ..Outcome::default() };
             }
@@ -2359,7 +2550,7 @@ impl Plugins {
             Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
             Step::Close => {
                 log(&format!("plugin {id}: closed itself"));
-                self.end();
+                self.end_within(CLOSE_GRACE);
                 return Outcome { closed: true, ..Outcome::default() };
             }
         }
@@ -2397,6 +2588,17 @@ impl Drop for Plugins {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Whether no process of these runs, waiting for that up to `limit` for all of them together.
+fn all_gone(stops: &[Stop], limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    stops.iter().all(|s| s.is_gone(until.saturating_duration_since(Instant::now())))
+}
+
+/// Whether a plug-in whose panel is gone may still run, or is yet to be told that it closed.
+fn still_there((_, stop): &(String, Stop)) -> bool {
+    !(stop.is_stopped() && stop.is_gone(Duration::ZERO))
 }
 
 /// Whether `now` is the plug-in `was` read again, not another version of it: the same manifest, whatever its keywords
@@ -2441,7 +2643,6 @@ mod panel_tests {
     use std::sync::Mutex;
     use std::time::Instant;
 
-    use ft_plugin_core::manifest::Files;
     use ft_plugin_core::version::Version;
     use ft_plugin_core::API;
 
@@ -2459,9 +2660,9 @@ mod panel_tests {
             author: "t".into(),
             description: String::new(),
             keywords: keywords.iter().map(|k| k.to_string()).collect(),
-            entry: "p.wasm".into(),
-            files: Files { read: true, write: false },
-            net: vec![],
+            entry: "p.exe".into(),
+            panel: true,
+            background: false,
             icon: None,
         }
     }
@@ -2563,7 +2764,7 @@ mod panel_tests {
         fn opener(&self, _: &str) -> Option<Opener> {
             let script = self.1.borrow_mut().take()?;
             let (seen, files, pictures) = (self.2.clone(), self.3.clone(), self.4.clone());
-            Some(Box::new(move |stop: Stop, _| {
+            Some(Box::new(move |Start { stop, .. }| {
                 let mut s = Scripted { script, seen, files, next_file: 0, pictures, stop };
                 let first = s.got(Got::Open)?;
                 Ok((Box::new(s) as Box<dyn Running>, first))
@@ -2810,7 +3011,7 @@ mod panel_tests {
             vec![plugin("bad", &["bad"])],
             Box::new(|m, _| match m {
                 Got::Open => Ok(vec![ui(node("r", Kind::Divider))]),
-                Got::Input(_) => Err(Fault::Bytes),
+                Got::Input(_) => Err(Fault::Host(ft_plugin_host::Fault::Replies)),
                 _ => Ok(Vec::new()),
             }),
         );
@@ -3132,7 +3333,7 @@ mod panel_tests {
         let mut h = scripted(Box::new(|m, ctx| match m {
             Got::Close => loop {
                 if ctx.stop.is_stopped() {
-                    return Err(Fault::Trap(Trap::Cancelled));
+                    return Err(Fault::Cancelled);
                 }
                 std::thread::sleep(Duration::from_millis(5));
             },
@@ -3258,13 +3459,14 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The installed plug-ins: each folder's checked manifest, its id the folder's name, its module there, none
-    /// switched off; the others are left out (one whose module is missing among them, as the store shows it).
+    /// The installed plug-ins: each folder's checked manifest, its id the folder's name, its program there, none
+    /// switched off or put there by hand; the others are left out (one whose program is missing among them, as the store
+    /// shows it).
     #[test]
     fn the_installed_plugins_are_read_from_the_data_folder() {
         let data = temp_dir("installed");
         let root = data.join("plugins");
-        let manifest = |id: &str, extra: &str| format!(r#"{{"api":1,"id":"{id}","name":"N","version":"0.1.0","author":"t","keywords":["{id}"],"entry":"p.wasm"{extra}}}"#);
+        let manifest = |id: &str, extra: &str| format!(r#"{{"api":2,"id":"{id}","name":"N","version":"0.1.0","author":"t","keywords":["{id}"],"entry":"p.exe"{extra}}}"#);
         for (folder, text) in [("ok", manifest("ok", r#","icon":"icon.png""#)), ("named", manifest("other", "")), ("off", manifest("off", "")), ("bad", "{".to_string())] {
             std::fs::create_dir_all(root.join(folder)).unwrap();
             std::fs::write(root.join(folder).join("plugin.json"), text).unwrap();
@@ -3272,8 +3474,18 @@ mod panel_tests {
         let mut icon = Vec::new();
         image_png(&mut icon);
         std::fs::write(root.join("ok").join("icon.png"), &icon).unwrap();
+        std::fs::create_dir_all(root.join("by-hand")).unwrap();
+        std::fs::write(root.join("by-hand").join("plugin.json"), manifest("by-hand", "")).unwrap();
+        std::fs::write(root.join("by-hand").join("p.exe"), b"MZ").unwrap();
         for folder in ["ok", "named", "off"] {
-            std::fs::write(root.join(folder).join("p.wasm"), b"\0asm\x01\0\0\0").unwrap();
+            std::fs::write(root.join(folder).join(install::MARK), b"1").unwrap();
+            std::fs::write(root.join(folder).join("p.exe"), b"MZ").unwrap();
+            by_store(&data, folder, "1");
+        }
+        // The store's mark, in a folder the store knows nothing of.
+        std::fs::create_dir_all(root.join("copied")).unwrap();
+        for (name, bytes) in [("plugin.json", manifest("copied", "").as_bytes()), ("p.exe", b"MZ"), (install::MARK, b"1")] {
+            std::fs::write(root.join("copied").join(name), bytes).unwrap();
         }
         let gone = root.join("gone");
         std::fs::create_dir_all(&gone).unwrap();
@@ -3292,71 +3504,558 @@ mod panel_tests {
     /// Round 2: a list of the plug-ins switched off that cannot be read (here, past its limit) leaves the last list
     /// read in force rather than switching every plug-in on; no file at all is no plug-in switched off.
     #[test]
+    fn a_program_that_is_held_stays_what_and_where_it_is() {
+        let data = temp_dir("held");
+        install(&data, "spin");
+        let folder = data.join("plugins").join("spin");
+        let held = hold(&folder.join("p.exe")).unwrap();
+        assert!(std::fs::rename(&folder, data.join("away")).is_err() && std::fs::remove_file(folder.join("p.exe")).is_err());
+        assert!(std::fs::OpenOptions::new().write(true).open(folder.join("p.exe")).is_err());
+        drop(held);
+        std::fs::rename(&folder, data.join("away")).unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Without the settings nobody knows what the store put there: nothing is started, unless they were read before.
+    #[test]
+    fn settings_that_cannot_be_read_start_nothing_new() {
+        let data = temp_dir("no-settings");
+        install(&data, "spin");
+        let file = data.join(record::FILE);
+        let good = std::fs::read(&file).unwrap();
+        let last = LastRead::default();
+        let listed = |last: &LastRead| Installed::scan_with(&data, Limits::default(), last).plugins().len();
+        assert_eq!(listed(&last), 1);
+        std::fs::write(&file, b"{").unwrap();
+        assert_eq!((listed(&last), listed(&LastRead::default())), (1, 0));
+        let was = install::look(&StdFs, &data.join("plugins"), "spin").unwrap();
+        assert!(!still_let_through(&data, &was), "though the row is there");
+        std::fs::write(&file, good).unwrap();
+        assert!(still_let_through(&data, &was));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn an_unreadable_switched_off_list_keeps_the_last_one() {
         let data = temp_dir("disabled");
         let root = data.join("plugins");
         std::fs::create_dir_all(&root).unwrap();
-        let off = Disabled::default();
-        assert_eq!(off.read(&root), BTreeSet::new(), "no file");
+        let off = LastRead::default();
+        assert_eq!(off.switched_off(&root), BTreeSet::new(), "no file");
         std::fs::write(root.join(DISABLED_FILE), "a\nb\n").unwrap();
-        assert_eq!(off.read(&root), BTreeSet::from(["a".to_string(), "b".to_string()]));
+        assert_eq!(off.switched_off(&root), BTreeSet::from(["a".to_string(), "b".to_string()]));
         std::fs::write(root.join(DISABLED_FILE), vec![b'x'; MAX_MANIFEST as usize + 1]).unwrap();
         assert!(read_switched_off(&root).is_err());
-        assert_eq!(off.read(&root), BTreeSet::from(["a".to_string(), "b".to_string()]), "the last list read");
+        assert_eq!(off.switched_off(&root), BTreeSet::from(["a".to_string(), "b".to_string()]), "the last list read");
         std::fs::write(root.join(DISABLED_FILE), "c").unwrap();
-        assert_eq!(off.read(&root), BTreeSet::from(["c".to_string()]));
+        assert_eq!(off.switched_off(&root), BTreeSet::from(["c".to_string()]));
         std::fs::remove_file(root.join(DISABLED_FILE)).unwrap();
-        assert_eq!(off.read(&root), BTreeSet::new(), "removed: none switched off");
+        assert_eq!(off.switched_off(&root), BTreeSet::new(), "removed: none switched off");
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// A plug-in module that spins in `ft_handle` from its first message, written byte by byte, installed in a data
-    /// folder of the test's.
-    fn spinning_plugin(name: &str) -> PathBuf {
+    /// A program that reads its input and says nothing: a plug-in that never gets ready, at work until it is stopped.
+    fn silent_program() -> Vec<u8> {
+        std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe")).unwrap()
+    }
+
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/plugins/echo/built.rs"));
+
+    /// The example plug-in's program, built once per test run.
+    fn echo_program() -> &'static Path {
+        static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        EXE.get_or_init(built_echo)
+    }
+
+    /// The example plug-in installed as `echo` in a data folder of the test's own.
+    fn echo_installed(name: &str) -> PathBuf {
         let data = temp_dir(name);
-        let folder = data.join("plugins").join("spin");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("plugin.json"), r#"{"api":1,"id":"spin","name":"Spin","version":"0.1.0","author":"t","keywords":["spin"],"entry":"spin.wasm"}"#).unwrap();
-        std::fs::write(folder.join("spin.wasm"), wasm::spinning()).unwrap();
+        install_program(&data, "echo", &std::fs::read(echo_program()).unwrap());
         data
     }
 
-    /// #61 through the real host: a module that spins past the time for one message is ended by the host, and the
-    /// panel says so and stays.
-    #[test]
-    fn the_host_ends_a_spinning_plugin_and_the_panel_says_it_timed_out() {
-        let data = spinning_plugin("spin-time");
-        let limits = Limits { fuel_per_slice: 100_000, time_per_message: Duration::from_millis(300), ..Limits::default() };
-        let mut p = Plugins::new(Box::new(Installed::scan(&data, limits)), quiet());
-        assert!(p.open_row(0, "spin").is_some());
-        assert!(!p.settle().closed);
-        assert!(p.is_open());
-        assert_eq!(p.panel_scene().unwrap().notice, Some(Notice { text: TIMED_OUT.into(), level: Level::Error }));
-        threads_end(&p, Duration::from_secs(5));
-        p.close();
-        let _ = std::fs::remove_dir_all(&data);
+    fn native(data: &Path, limits: Limits) -> Plugins {
+        Plugins::new(Box::new(Installed::scan(data, limits)), quiet())
     }
 
-    /// #61 through the real host: closing the panel while the module spins (with the default two minutes for a
-    /// message) stops it at once.
+    /// What the example plug-in shows where the typed text is.
+    fn echoed(p: &Plugins) -> String {
+        match p.panel_scene().unwrap().tree.find("typed").map(|n| n.kind.clone()) {
+            Some(Kind::Text { text, .. }) => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn notice(p: &Plugins) -> Option<String> {
+        p.panel_scene().unwrap().notice.map(|n| n.text)
+    }
+
+    /// Takes results until `done` holds.
+    fn until(p: &mut Plugins, done: impl Fn(&Plugins) -> bool) {
+        while !done(p) {
+            one(p);
+        }
+    }
+
+    /// The whole way through a real process: it opens with what was typed, takes a dropped file, reads it through the
+    /// program, sends trees nobody asked for, ends by itself when its panel closes, and finds what it saved again.
     #[test]
-    fn closing_stops_a_spinning_plugin_in_the_host() {
-        let data = spinning_plugin("spin-stop");
-        let mut p = Plugins::new(Box::new(Installed::scan(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() })), quiet());
-        assert!(p.open_row(0, "spin").is_some());
-        std::thread::sleep(Duration::from_millis(300));
+    fn a_native_plugin_runs_in_its_panel_and_ends_with_it() {
+        let data = echo_installed("native-panel");
+        let mut p = native(&data, Limits::default());
+        assert!(p.open_row(0, "echo hello").is_some());
+        p.settle();
+        assert_eq!(echoed(&p), "hello");
+        let file = data.join("a.txt");
+        std::fs::write(&file, b"12345").unwrap();
+        drop_on(&mut p, "drop", vec![file.clone()]);
+        p.settle();
+        let Some(Kind::List { rows }) = p.panel_scene().unwrap().tree.find("files").map(|n| n.kind.clone()) else { panic!() };
+        assert!(rows.len() == 1 && rows[0].title == "a.txt" && rows[0].subtitle.contains('5'), "{rows:?}");
+        p.input("!where");
+        p.settle();
+        let own = data.join(kept::FOLDER).join("echo").display().to_string();
+        assert_eq!(echoed(&p), format!("{}|{own}|{own}|false", file.display()), "it works in a folder of its own");
+        p.set_dark(true);
+        p.input("!where");
+        p.settle();
+        assert!(echoed(&p).ends_with("|true"), "told of the theme");
+        p.input("!tick 3");
+        p.settle();
+        until(&mut p, |p| p.panel_scene().unwrap().tree.root.id == "ticked");
+        p.input("!save a key ;");
+        p.settle();
+        assert!(echoed(&p).ends_with("Saved"), "{}", echoed(&p));
+        p.close();
+        let took = threads_end(&p, Duration::from_secs(10));
+        assert!(took < CLOSE_GRACE, "it ended by itself: {took:?}");
+        assert!(p.closing.iter().all(|c| !still_there(c)));
+
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        assert_eq!(echoed(&p), "record of 5: a key");
+        drop(p);
+        gone(&data);
+    }
+
+    /// The data folder of a test goes, once the processes that worked in it have.
+    fn gone(data: &Path) {
+        let t = Instant::now();
+        while std::fs::remove_dir_all(data).is_err() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A plug-in past the time for one message is ended by the host; one that ends by itself, and one that does not get
+    /// as far as its first answer, are said to have: each time the panel stays to say so.
+    #[test]
+    fn the_panel_says_how_a_native_plugin_ended() {
+        let data = echo_installed("native-ends");
+        install_program(&data, "no-program", b"MZ not one");
+        install_program(&data, "silent", &silent_program());
+        let short = Limits { time_per_message: Duration::from_secs(1), ..Limits::default() };
+        for (typed, limits, said) in [
+            ("echo !spin", short, TIMED_OUT),
+            ("echo !exit", Limits::default(), EXITED),
+            ("echo !trap", Limits::default(), EXITED),
+            ("no-program", Limits::default(), NOT_STARTED),
+            ("silent", Limits { time_to_start: Duration::from_millis(100), ..Limits::default() }, NOT_STARTED),
+        ] {
+            let mut p = native(&data, limits);
+            assert!(p.open_row(0, typed).is_some(), "{typed}");
+            assert!(!p.settle().closed && p.is_open(), "{typed}");
+            assert_eq!(notice(&p).as_deref(), Some(said), "{typed}");
+            threads_end(&p, Duration::from_secs(5));
+            p.close();
+            assert!(!p.is_open());
+        }
+        // What breaks the host's rules closes the panel.
+        let mut p = native(&data, Limits::default());
+        assert!(p.open_row(0, "echo !bad").is_some());
+        assert!(p.settle().closed && !p.is_open());
+        gone(&data);
+    }
+
+    /// Closing the panel of a plug-in at work ends its process at once, however long the host would have waited. One
+    /// opened again right away waits for the one before to be gone: they share a folder.
+    #[test]
+    fn closing_stops_a_spinning_plugin_and_the_next_one_waits_for_it() {
+        let data = echo_installed("native-stop");
+        let mut p = native(&data, Limits::default());
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        p.input("!spin");
+        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(p.alive.load(Ordering::Acquire), 1, "still spinning");
+        let stop = p.open.as_ref().unwrap().stop.clone();
+        assert!(!stop.is_gone(Duration::ZERO));
+        assert!(p.open_row(0, "echo").is_none(), "a panel is open");
+        assert!(p.open_index(0, "again"));
+        p.settle();
+        assert!(stop.is_gone(Duration::ZERO), "before the next one started");
+        assert_eq!(echoed(&p), "again");
+        p.close();
+        threads_end(&p, Duration::from_secs(5));
+        gone(&data);
+    }
+
+    /// A plug-in that sends without end holds up neither the window nor its own end.
+    #[test]
+    fn a_native_plugin_that_goes_on_sending_is_taken_as_fast_as_the_window_takes_it() {
+        let data = echo_installed("native-chatter");
+        let mut p = native(&data, Limits::default());
+        assert!(p.open_row(0, "echo !chatter").is_some());
+        p.settle();
+        std::thread::sleep(Duration::from_millis(300));
+        let came: Vec<Back> = std::iter::from_fn(|| p.results.try_recv().ok()).collect();
+        assert!(came.len() <= 1, "{} waiting for the window", came.len());
+        came.into_iter().for_each(|b| {
+            p.take(b);
+        });
+        // What is typed meanwhile gets there.
+        p.input("!tick 1");
+        until(&mut p, |p| p.panel_scene().unwrap().notice.is_some());
         p.close();
         let took = threads_end(&p, Duration::from_secs(10));
         assert!(took < Duration::from_secs(5), "{took:?}");
-        let _ = std::fs::remove_dir_all(&data);
+        gone(&data);
+    }
+
+    /// A folder put there by hand runs once it was allowed, and no longer once it is another: replaced after the list was
+    /// read, it is neither started nor marked.
+    #[test]
+    fn a_folder_replaced_since_it_was_let_through_is_not_started() {
+        let data = echo_installed("native-replaced");
+        let folder = data.join("plugins").join("echo");
+        std::fs::remove_file(folder.join(install::MARK)).unwrap();
+        let allow = |allowance: Option<String>| {
+            let mut record = Record::default();
+            if let Some(a) = allowance {
+                record.allow("echo", a);
+            }
+            install::write_record(&StdFs, &data.join(record::FILE), &record).unwrap();
+        };
+        kept::marked(&data, "echo").unwrap();
+        allow(install::look(&StdFs, &data.join("plugins"), "echo").unwrap().allowance());
+        let opens = |p: &mut Plugins| {
+            assert!(p.open_row(0, "echo").is_some());
+            p.settle();
+            let said = notice(p);
+            p.close();
+            threads_end(p, Duration::from_secs(10));
+            said
+        };
+        assert_eq!(opens(&mut native(&data, Limits::default())), None, "it runs");
+        // Another folder in its place, the same but for the mark.
+        let mut p = native(&data, Limits::default());
+        let (mark, before) = (std::fs::read(folder.join(install::KEPT)).unwrap(), told());
+        std::fs::remove_file(folder.join(install::KEPT)).unwrap();
+        std::fs::remove_dir_all(data.join(kept::FOLDER)).unwrap();
+        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED));
+        assert!(!folder.join(install::KEPT).exists() && !data.join(kept::FOLDER).exists(), "left as it is");
+        assert_eq!(told(), before, "asked for on the plug-in's thread");
+        std::fs::write(folder.join(install::KEPT), mark).unwrap();
+        let mut p = native(&data, Limits::default());
+        // A copy of it, mark and all, in its place.
+        let away = data.join("away");
+        let copy = |from: &Path, to: &Path| {
+            std::fs::create_dir(to).unwrap();
+            for f in std::fs::read_dir(from).unwrap().flatten() {
+                std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+            }
+        };
+        std::fs::rename(&folder, &away).unwrap();
+        copy(&away, &folder);
+        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED));
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::rename(&away, &folder).unwrap();
+        // The one that was allowed, and no longer is.
+        let mut p = native(&data, Limits::default());
+        allow(None);
+        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED));
+        gone(&data);
+    }
+
+    /// Two processes of one plug-in never work in its folder at once: one that outlasts its grace is ended first, and
+    /// where that does not come about the new one is not started.
+    #[test]
+    fn a_plugin_is_not_started_beside_one_that_does_not_end() {
+        let data = echo_installed("native-beside");
+        let installed = Installed::scan(&data, Limits::default());
+        let start = |stop: &Stop, before: Vec<Stop>| installed.opener("echo").unwrap()(Start { stop: stop.clone(), keeper: None, wake: Arc::new(|| {}), dark: false, before });
+        let (first, second, third) = (Stop::default(), Stop::default(), Stop::default());
+        let _running = start(&first, Vec::new()).unwrap();
+        assert!(!first.is_gone(Duration::ZERO));
+        let running = start(&second, vec![first.clone()]).unwrap();
+        assert!(first.is_gone(Duration::ZERO) && !second.is_gone(Duration::ZERO));
+        assert!(matches!(start(&third, vec![Stop::stuck()]), Err(Fault::Launch(_))));
+        assert!(third.is_gone(Duration::ZERO), "never started");
+        drop(running);
+        gone(&data);
+    }
+
+    /// What a removed installation left and could not be put away is not the next one's: it is not started before.
+    #[test]
+    fn a_plugin_does_not_start_in_the_folder_of_a_removed_one() {
+        let data = echo_installed("native-stale");
+        let old = kept::folder_of(&data, "echo");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("db"), b"old").unwrap();
+        let held = std::fs::File::open(old.join("db")).unwrap();
+        assert!(kept::set_aside(&data, "echo").is_err());
+        let mut p = native(&data, Limits::default());
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        assert_eq!(notice(&p).as_deref(), Some(NOT_STARTED));
+        p.close();
+        drop(held);
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        assert_eq!(notice(&p), None);
+        assert!(old.is_dir() && !old.join("db").exists());
+        p.close();
+        threads_end(&p, Duration::from_secs(10));
+        gone(&data);
+    }
+
+    /// The store changes nothing of a plug-in whose process will not go, and says so; the next try does it.
+    #[test]
+    fn the_store_leaves_a_plugin_alone_whose_process_does_not_end() {
+        let data = temp_dir("store-still-runs");
+        store_over(&data);
+        install_package(&spinning_package("spin", "0.1.0", "Spin"), "Spin");
+        let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
+        p.closing.push(("spin".into(), Stop::stuck()));
+        let p = Rc::new(RefCell::new(p));
+        let line = || current().unwrap().line;
+        let version = || with_live(|l| l.found[0].plugin.as_ref().unwrap().version.to_string()).unwrap();
+        let _seen = window_withdraws(&p, String::new);
+        install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+        assert_eq!((line(), version()), (text::install_failed(text::STILL_RUNS), "0.1.0".into()));
+        act(PluginsAct::Remove("spin".into()));
+        assert_eq!((line(), version()), (text::remove_failed(text::STILL_RUNS), "0.1.0".into()));
+        act(PluginsAct::Enable("spin".into(), false));
+        assert_eq!(line(), text::OFF_STILL_RUNS);
+        assert_eq!(read_switched_off(&data.join("plugins")), Ok(BTreeSet::from(["spin".to_string()])), "off all the same");
+        act(PluginsAct::Enable("spin".into(), true));
+        assert_eq!(line(), "");
+        p.borrow_mut().closing.clear();
+        install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+        assert_eq!(version(), "0.2.0");
+        // Installed anew, nothing of the one before may be in the way.
+        let folder = kept::folder_of(&data, "spin");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("db"), b"old").unwrap();
+        let held = std::fs::File::open(folder.join("db")).unwrap();
+        act(PluginsAct::Remove("spin".into()));
+        install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+        assert_eq!(line(), text::install_failed(text::DATA_HELD));
+        assert!(!data.join("plugins").join("spin").exists());
+        // Nor over a folder that was put there by hand meanwhile.
+        install_program(&data, "spin", &silent_program());
+        install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+        assert_eq!((line(), version()), (text::install_failed(text::DATA_HELD), "0.1.0".into()));
+        drop(held);
+        install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+        assert!(version() == "0.2.0" && !folder.exists());
+        no_withdraw();
+        LIVE.with(|l| *l.borrow_mut() = None);
+        gone(&data);
+    }
+
+    /// While the window has not taken what came, nothing more is asked of the plug-in, whatever the window sent.
+    #[test]
+    fn the_windows_calls_wait_until_it_took_what_came() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let script: Script = Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))]));
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p").is_some());
+        let turns = || (0..5).for_each(|_| {
+            turn_at(&tasks, 0);
+        });
+        turns();
+        p.input("a");
+        p.set_dark(true);
+        turns();
+        assert_eq!(*seen.lock().unwrap(), [Got::Open], "its first tree is not taken yet");
+        let back = p.results.try_recv().unwrap();
+        p.take(back);
+        turns();
+        assert_eq!(seen.lock().unwrap().len(), 2, "one more, and what came of it waits");
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        assert_eq!(seen.lock().unwrap()[1], Got::Input("a".into()));
+        p.input("b");
+        p.close();
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        assert!(tasks.borrow().is_empty(), "a panel that closed waits for nothing");
+    }
+
+    /// A plug-in that does something all the time is told what the window has for it all the same.
+    #[test]
+    fn a_plugin_with_something_new_all_the_time_still_gets_the_windows_calls() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let script: Script = Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))]));
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p").is_some());
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        let look = |p: &Plugins| p.open.as_ref().unwrap().calls.as_ref().unwrap().send(Call::Look).unwrap();
+        p.input("a");
+        for _ in 0..2 {
+            look(&p);
+            turn_at(&tasks, 0);
+        }
+        assert_eq!(*seen.lock().unwrap(), [Got::Open, Got::Input("a".into())]);
+        // Nor when the next comes each time before the window took the last.
+        look(&p);
+        p.input("b");
+        turn_at(&tasks, 0);
+        let back = p.results.try_recv().unwrap();
+        p.take(back);
+        turn_at(&tasks, 0);
+        for _ in 0..2 {
+            p.open.as_ref().unwrap().calls.as_ref().unwrap().send(Call::Look).unwrap();
+            turn_at(&tasks, 0);
+        }
+        assert_eq!(seen.lock().unwrap().last(), Some(&Got::Input("b".into())));
+        p.close();
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+    }
+
+    /// Before the store changes a plug-in's files its process is gone, whatever it was at.
+    #[test]
+    fn a_withdrawn_native_plugins_process_is_gone_at_once() {
+        let data = echo_installed("native-withdraw");
+        for typed in ["echo", "echo !spin"] {
+            let mut p = native(&data, Limits::default());
+            assert!(p.open_row(0, typed).is_some());
+            until(&mut p, |p| p.panel_scene().is_some_and(|s| s.tree.find("typed").is_some()));
+            let stop = p.open.as_ref().unwrap().stop.clone();
+            assert!(!stop.is_gone(Duration::ZERO));
+            let (out, ended) = p.withdraw("echo");
+            assert!(out.closed && ended);
+            assert!(stop.is_gone(Duration::ZERO), "{typed}");
+            std::fs::rename(data.join("plugins").join("echo"), data.join("moved")).unwrap();
+            std::fs::rename(data.join("moved"), data.join("plugins").join("echo")).unwrap();
+            threads_end(&p, Duration::from_secs(5));
+        }
+        gone(&data);
+    }
+
+    /// Moving over (`docs/08-plugins/native.md`, section 8): a plug-in made for the sandbox with a record of its own, a
+    /// start of this program, the store's update, and the record is there when the new one opens.
+    #[test]
+    fn a_record_from_before_the_plugins_were_programs_is_there_after_the_update() {
+        let data = temp_dir("native-move");
+        let folder = data.join("plugins").join("echo");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = r#"{"api":1,"id":"echo","name":"Echo","version":"0.1.0","author":"t","keywords":["echo"],"entry":"echo.wasm","permissions":{"files":["read"]}}"#;
+        std::fs::write(folder.join("plugin.json"), old).unwrap();
+        std::fs::write(folder.join("echo.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(folder.join(install::MARK), b"17").unwrap();
+        let mut keeper = Keeper::new(&data, "echo");
+        keeper.load();
+        assert_eq!(keeper.save(b"key", &|| true), SaveOutcome::Saved);
+
+        start("0.0.0", true, &data, true, HWND::default());
+        let (loaded, broken) = with_live(|l| installed_now(l)).unwrap();
+        assert!(loaded.is_empty() && broken.len() == 1 && broken[0].outdated, "{broken:?}");
+        assert!(Installed::scan(&data, Limits::default()).plugins().is_empty(), "it is not started");
+        install_package(&package_of("echo", "0.2.0", "Echo", &std::fs::read(echo_program()).unwrap()), "Echo");
+        let mut p = native(&data, Limits::default());
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        assert_eq!(echoed(&p), "record of 3: key");
+        drop(p);
+        LIVE.with(|l| *l.borrow_mut() = None);
+        gone(&data);
+    }
+
+    /// A folder put there by hand is shown and not started, until the person allows it; the answer is kept.
+    #[test]
+    fn a_folder_put_there_by_hand_is_started_once_the_person_allows_it() {
+        let data = temp_dir("native-hand");
+        install(&data, "hand");
+        std::fs::remove_file(data.join("plugins").join("hand").join(install::MARK)).unwrap();
+        store_over(&data);
+        let shown = || with_live(|l| installed_now(l).0.iter().map(|p| (p.hand_made, p.may_run)).collect::<Vec<_>>()).unwrap();
+        let listed = || Installed::scan(&data, Limits::default()).plugins().len();
+        assert_eq!((shown(), listed()), (vec![(true, false)], 0));
+        let before = told();
+        allow_shown("hand");
+        assert!(told() > before);
+        assert_eq!((shown(), listed()), (vec![(true, true)], 1));
+        // Another folder in its place is not the one allowed.
+        std::fs::remove_dir_all(data.join("plugins").join("hand")).unwrap();
+        install(&data, "hand");
+        std::fs::remove_file(data.join("plugins").join("hand").join(install::MARK)).unwrap();
+        assert_eq!(listed(), 0);
+        // Allowing the one the page showed allows no other, and marks none.
+        let folder = data.join("plugins").join("hand");
+        rescan();
+        let place = current().unwrap().installed[0].place.clone();
+        for changed in ["another folder", "another program"] {
+            if changed == "another folder" {
+                std::fs::rename(&folder, data.join("away")).unwrap();
+                install(&data, "hand");
+                std::fs::remove_file(folder.join(install::MARK)).unwrap();
+            } else {
+                std::fs::write(folder.join("plugin.json"), std::fs::read_to_string(folder.join("plugin.json")).unwrap().replace("0.1.0", "0.1.1")).unwrap();
+            }
+            let place = if changed == "another folder" { place.clone() } else { current().unwrap().installed[0].place.clone() };
+            act(PluginsAct::Allow { id: "hand".into(), place });
+            assert_eq!(current().unwrap().line, text::FOLDER_CHANGED, "{changed}");
+            assert_eq!((shown(), listed()), (vec![(true, false)], 0), "{changed}");
+            assert!(!folder.join(install::KEPT).exists(), "{changed}");
+        }
+        // One with a mark of the store's that the store did not put there is asked about as well.
+        std::fs::write(folder.join(install::MARK), b"99").unwrap();
+        rescan();
+        assert_eq!((shown(), listed()), (vec![(true, false)], 0));
+        allow_shown("hand");
+        assert_eq!((shown(), listed()), (vec![(true, true)], 1));
+        LIVE.with(|l| *l.borrow_mut() = None);
+        gone(&data);
+    }
+
+    /// The folder a plug-in's program works in goes with the plug-in, and a start takes away what is left of those gone.
+    #[test]
+    fn a_plugins_own_folder_goes_with_it() {
+        let data = temp_dir("native-folder");
+        store_over(&data);
+        let of = |id: &str| {
+            let folder = kept::folder_of(&data, id);
+            std::fs::create_dir_all(folder.join("deep")).unwrap();
+            std::fs::write(folder.join("deep").join("db"), b"x").unwrap();
+            folder
+        };
+        install_package(&spinning_package("spin", "0.1.0", "Spin"), "Spin");
+        install_package(&spinning_package("stay", "0.1.0", "Stay"), "Stay");
+        let (spin, stay, stray) = (of("spin"), of("stay"), of("stray"));
+        install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+        assert!(spin.join("deep").join("db").exists(), "an update leaves it");
+        act(PluginsAct::Remove("spin".into()));
+        assert!(!spin.exists(), "at once, so that one installed again starts with nothing");
+        LIVE.with(|l| *l.borrow_mut() = None);
+        start("0.0.0", true, &data, true, HWND::default());
+        let left = || std::fs::read_dir(data.join(kept::FOLDER)).unwrap().count();
+        let t = Instant::now();
+        while left() > 1 {
+            assert!(t.elapsed() < Duration::from_secs(10), "deleted on a thread of its own");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stay.join("deep").join("db").exists() && !stray.exists());
+        LIVE.with(|l| *l.borrow_mut() = None);
+        gone(&data);
     }
 
     /// The test builds list the installed plug-ins and then the mock; an id listed already is not listed twice, and
     /// each opens from its own runtime.
     #[test]
     fn a_chain_lists_each_runtimes_plugins_once() {
-        let data = spinning_plugin("chain");
+        let data = temp_dir("chain");
+        install(&data, "spin");
         let chain = Chain::new(vec![Box::new(Installed::scan(&data, Limits::default())), Box::new(mock::MockRuntime::new()), Box::new(mock::MockRuntime::new())]);
         assert_eq!(chain.plugins().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["spin", mock::ID]);
         assert!(chain.opener("spin").is_some() && chain.opener(mock::ID).is_some() && chain.opener("none").is_none());
@@ -3717,7 +4416,7 @@ mod panel_tests {
         p.close();
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"kept".to_vec()));
 
-        let (stop, newest, some) = (Stop::new(), AtomicU64::new(3), Some(keeper.clone()));
+        let (stop, newest, some) = (Stop::default(), AtomicU64::new(3), Some(keeper.clone()));
         assert_eq!(keeping(&some, &stop, &newest, 3)(b"closed since"), SaveOutcome::Saved);
         newest.store(4, Ordering::SeqCst);
         assert_eq!(keeping(&some, &stop, &newest, 3)(b"another panel"), SaveOutcome::Failed);
@@ -3744,7 +4443,7 @@ mod panel_tests {
         p.close();
         run_dry(&mut p, &tasks, &mut |_, _| {});
         assert_eq!(p.live.load(Ordering::SeqCst), 0, "no panel is open");
-        assert_eq!(keeping(&Some(keeper.clone()), &Stop::new(), &newest, first)(b"older"), SaveOutcome::Failed);
+        assert_eq!(keeping(&Some(keeper.clone()), &Stop::default(), &newest, first)(b"older"), SaveOutcome::Failed);
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"newer".to_vec()));
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -3755,9 +4454,10 @@ mod panel_tests {
         for mark in [ft_plugin_store::install::MARK, ft_plugin_store::install::KEPT] {
             let data = temp_dir("saved-mark");
             install(&data, "spin");
+            std::fs::remove_file(data.join("plugins").join("spin").join(ft_plugin_store::install::MARK)).unwrap();
             let file = data.join("plugins").join("spin").join(mark);
             std::fs::create_dir(&file).unwrap();
-            let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("listed");
+            let keeper = || Keeper::new(&data, "spin");
             let mut unread = keeper();
             assert_eq!(unread.load(), ft_plugin_host::Record::Failed, "{mark}");
             assert_eq!(unread.save(b"x", &|| true), SaveOutcome::Failed, "{mark}");
@@ -3773,6 +4473,7 @@ mod panel_tests {
         let data = temp_dir("saved-own");
         install(&data, "spin");
         kept::put(&data, "spin", "17");
+        by_store(&data, "spin", "17");
         let installed = Installed::scan(&data, Limits::default());
         let (mut one, mut other) = (installed.keeper("spin").unwrap(), installed.keeper("spin").unwrap());
         assert_eq!(one.load(), ft_plugin_host::Record::Empty);
@@ -3792,6 +4493,8 @@ mod panel_tests {
         let data = temp_dir("saved-hand");
         store_over(&data);
         install(&data, "spin");
+        std::fs::remove_file(data.join("plugins").join("spin").join(install::MARK)).unwrap();
+        allow_shown("spin");
         let keeper = || Installed::scan(&data, Limits::default()).keeper("spin").expect("installed");
         let mut first = keeper();
         assert_eq!(first.load(), ft_plugin_host::Record::Empty);
@@ -3835,11 +4538,34 @@ mod panel_tests {
     }
 
     fn install(data: &Path, id: &str) {
+        install_program(data, id, &silent_program());
+    }
+
+    /// Plug-in `id` as the store leaves it, with this program.
+    fn install_program(data: &Path, id: &str, program: &[u8]) {
         let folder = data.join("plugins").join(id);
         std::fs::create_dir_all(&folder).unwrap();
-        let text = format!(r#"{{"api":1,"id":"{id}","name":"{id} 插件","version":"0.1.0","author":"t","keywords":["{id}"],"entry":"spin.wasm"}}"#);
+        let text = format!(r#"{{"api":2,"id":"{id}","name":"{id} 插件","version":"0.1.0","author":"t","keywords":["{id}"],"entry":"p.exe"}}"#);
         std::fs::write(folder.join("plugin.json"), text).unwrap();
-        std::fs::write(folder.join("spin.wasm"), wasm::spinning()).unwrap();
+        std::fs::write(folder.join("p.exe"), program).unwrap();
+        std::fs::write(folder.join(install::MARK), b"1").unwrap();
+        by_store(data, id, "1");
+    }
+
+    /// `plugins.json` says the store made the installation `mark` of `id`.
+    fn by_store(data: &Path, id: &str, mark: &str) {
+        let file = data.join(record::FILE);
+        let mut record = install::read_record(&StdFs, &file).unwrap().unwrap();
+        let place = StdFs.place(&data.join("plugins").join(id)).unwrap();
+        record.plugins.entry(id.into()).or_default().placed = Some(install::folder_name(mark, &place));
+        install::write_record(&StdFs, &file, &record).unwrap();
+    }
+
+    /// The person allows the folder of `id` as the page shows it now.
+    fn allow_shown(id: &str) {
+        rescan();
+        let place = current().unwrap().installed.iter().find(|p| p.id == id).unwrap().place.clone();
+        act(PluginsAct::Allow { id: id.into(), place });
     }
 
     /// Takes results until the rescan's comes (a stopped plug-in's last word may come first); its outcome.
@@ -3905,7 +4631,7 @@ mod panel_tests {
         let data = temp_dir("rescan-open");
         install(&data, "spin");
         install(&data, "stay");
-        let mut p = Plugins::scanned_with(scan_of(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() }), quiet(), loopback_system());
+        let mut p = Plugins::scanned_with(scan_of(&data, Limits::default()), quiet(), loopback_system());
         assert!(p.open_row(0, "stay").is_some());
         std::thread::sleep(Duration::from_millis(200));
         install(&data, "new");
@@ -3941,7 +4667,7 @@ mod panel_tests {
             key: None,
             plugins_dir: ft_plugin_store::install::folder(data),
             record_file: data.join(record::FILE),
-            record: Record::default(),
+            record: read_record(&data.join(record::FILE)).0,
             record_known: true,
             record_unsaved: false,
             found: Vec::new(),
@@ -3961,10 +4687,14 @@ mod panel_tests {
         rescan();
     }
 
-    /// A verified package of plug-in `id` at `version`, named `name`, whose module spins in `ft_handle`.
+    /// A verified package of plug-in `id` at `version`, named `name`, whose program is at work until it is stopped.
     fn spinning_package(id: &str, version: &str, name: &str) -> Package {
-        let text = format!(r#"{{"api":1,"id":"{id}","name":"{name}","version":"{version}","author":"t","keywords":["{id}"],"entry":"spin.wasm"}}"#);
-        let bytes = ft_plugin_store::zip::write(&[("plugin.json", text.as_bytes()), ("spin.wasm", &wasm::spinning())], true);
+        package_of(id, version, name, &silent_program())
+    }
+
+    fn package_of(id: &str, version: &str, name: &str, program: &[u8]) -> Package {
+        let text = format!(r#"{{"api":2,"id":"{id}","name":"{name}","version":"{version}","author":"t","keywords":["{id}"],"entry":"p.exe"}}"#);
+        let bytes = ft_plugin_store::zip::write(&[("plugin.json", text.as_bytes()), ("p.exe", program)], false);
         package::read(&bytes).unwrap()
     }
 
@@ -3986,11 +4716,10 @@ mod panel_tests {
         p.lines(text, MAX_ROWS).into_iter().filter_map(|l| if let SceneLine::Row { name, .. } = l { Some(name.text) } else { None }).collect()
     }
 
-    /// The plug-ins as the app reads them (the list of the ones switched off kept between reads), with a small fuel
-    /// slice so a spinning plug-in is stopped at once.
+    /// The plug-ins as the app reads them (the list of the ones switched off kept between reads).
     fn app_scan(data: &Path) -> Scan {
-        let (data, off) = (data.to_path_buf(), Arc::new(Disabled::default()));
-        Arc::new(move || Box::new(Installed::scan_with(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() }, &off)) as Box<dyn Runtime>)
+        let (data, off) = (data.to_path_buf(), Arc::new(LastRead::default()));
+        Arc::new(move || Box::new(Installed::scan_with(&data, Limits::default(), &off)) as Box<dyn Runtime>)
     }
 
     /// #60 wiring: a plug-in the store installed shows in the input window's rows, with no restart.
@@ -4074,7 +4803,7 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// #60 wiring: a folder the 已安装 page shows as one that does not load (`BrokenNow`: here its module is missing)
+    /// #60 wiring: a folder the 已安装 page shows as one that does not load (`BrokenNow`: here its program is missing)
     /// has no row; the others do.
     #[test]
     fn a_folder_the_store_shows_as_broken_has_no_row() {
@@ -4083,7 +4812,7 @@ mod panel_tests {
         install_package(&spinning_package("fine", "0.1.0", "Fine"), "Fine");
         let broken = data.join("plugins").join("broken");
         std::fs::create_dir_all(&broken).unwrap();
-        std::fs::write(broken.join("plugin.json"), r#"{"api":1,"id":"broken","name":"Broken","version":"0.1.0","author":"t","keywords":["broken"],"entry":"gone.wasm"}"#).unwrap();
+        std::fs::write(broken.join("plugin.json"), r#"{"api":2,"id":"broken","name":"Broken","version":"0.1.0","author":"t","keywords":["broken"],"entry":"gone.exe"}"#).unwrap();
         rescan();
         let shown_broken: Vec<String> = with_live(|l| installed_now(l).1.into_iter().map(|b| b.id).collect()).unwrap();
         assert_eq!(shown_broken, ["broken"], "the page shows it as one that does not load");
@@ -4138,10 +4867,11 @@ mod panel_tests {
         let (p, into) = (p.clone(), seen.clone());
         WITHDRAW.with(|w| {
             *w.borrow_mut() = Some(Box::new(move |id: &str| {
-                let out = p.borrow_mut().withdraw(id);
+                let (out, gone) = p.borrow_mut().withdraw(id);
                 let threads = matches!(p.borrow().runner, Runner::Threads);
                 let ended = if threads { threads_end(&p.borrow(), Duration::from_secs(10)) } else { Duration::ZERO };
                 into.borrow_mut().push((id.to_string(), out, ended, on_disk()));
+                gone
             }))
         });
         seen
@@ -4228,11 +4958,11 @@ mod panel_tests {
         fn opener(&self, id: &str) -> Option<Opener> {
             let inner = self.0.opener(id)?;
             let seen = self.1.clone();
-            Some(Box::new(move |stop: Stop, keeper| {
-                let r = inner(stop, keeper);
+            Some(Box::new(move |start: Start| {
+                let r = inner(start);
                 seen.lock().unwrap().push(match &r {
                     Ok(_) => "opened",
-                    Err(Fault::Trap(Trap::Cancelled)) => "cancelled",
+                    Err(Fault::Cancelled) => "cancelled",
                     Err(_) => "failed",
                 });
                 r
@@ -4249,7 +4979,7 @@ mod panel_tests {
         store_over(&data);
         install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
         let seen: Arc<Mutex<Vec<&'static str>>> = Arc::default();
-        let installed = Installed::scan_with(&data, Limits { fuel_per_slice: 100_000, ..Limits::default() }, &Disabled::default());
+        let installed = Installed::scan_with(&data, Limits::default(), &LastRead::default());
         let (p, tasks) = Plugins::stepped(Box::new(Watched(Box::new(installed), seen.clone())), System::real(), None);
         let p = Rc::new(RefCell::new(p));
         assert!(p.borrow_mut().open_row(0, "spin").is_some());
@@ -4305,7 +5035,7 @@ mod panel_tests {
             let mut h = scripted(Box::new(|m, ctx| match m {
                 Got::Close => loop {
                     if ctx.stop.is_stopped() {
-                        return Err(Fault::Trap(Trap::Cancelled));
+                        return Err(Fault::Cancelled);
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 },
@@ -4389,7 +5119,7 @@ mod panel_tests {
         let words: Vec<String> = (0..8).map(|k| format!("{k}{}", "w".repeat(30))).collect();
         with_live(|l| {
             for i in 0..5000 {
-                l.record.plugins.insert(format!("q{i:060}"), record::Settings { keywords: Some(words.clone()), install: None });
+                l.record.plugins.insert(format!("q{i:060}"), record::Settings { keywords: Some(words.clone()), install: None, ..Default::default() });
             }
         });
         assert!(record::encode(&with_live(|l| l.record.clone()).unwrap()).len() > record::MAX_FILE);
@@ -4410,7 +5140,8 @@ mod panel_tests {
         let mark = std::fs::read_to_string(data.join("plugins").join("kw").join(ft_plugin_store::install::MARK)).unwrap();
         for bad in [vec!["has space".to_string()], vec!["a".to_string(), "a".to_string()], Vec::new()] {
             let mut r = Record::default();
-            r.plugins.insert("kw".into(), record::Settings { keywords: Some(bad.clone()), install: Some(mark.clone()) });
+            let placed = with_live(|l| l.record.settings("kw").placed).unwrap();
+            r.plugins.insert("kw".into(), record::Settings { keywords: Some(bad.clone()), install: Some(mark.clone()), placed, ..Default::default() });
             std::fs::write(data.join(record::FILE), record::encode(&r)).unwrap();
             let p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
             assert_eq!(row_names(&p, "kw"), ["Kw"], "{bad:?}: the manifest's keyword");
@@ -4462,71 +5193,65 @@ mod panel_tests {
     }
 
     /// Round 2, item 7: a plug-in out of time (or stopped) ends its generation with it: the write, the 打开所在文件夹
-    /// and the HTTP request its session asked for just before are not carried out, whether the window had handed
-    /// them to the I/O and HTTP threads before the plug-in stopped or took them after, and what they held is let go.
+    /// and the HTTP request its session asked for just before are not carried out, though the window had handed
+    /// them to the I/O and HTTP threads before the plug-in stopped, and what they held is let go.
     #[test]
     fn nothing_queued_is_carried_out_after_the_plugin_stops() {
         for timed in [true, false] {
-            for window_first in [true, false] {
-                let ran: Arc<Mutex<Vec<&'static str>>> = Arc::default();
-                let (r1, r2, r3) = (ran.clone(), ran.clone(), ran.clone());
-                let dir = temp_dir("gen-stop");
-                let into = dir.clone();
-                let system = System {
-                    downloads: Arc::new(move || {
-                        r1.lock().unwrap().push("write");
-                        Some(into.clone())
-                    }),
-                    reveal: Arc::new(move |_: &Path| r2.lock().unwrap().push("reveal")),
-                    http: Arc::new(move |_: &HttpJob, _: &dyn Fn() -> bool| {
-                        r3.lock().unwrap().push("http");
-                        Some((HttpOutcome::Unreachable, Vec::new()))
-                    }),
-                };
-                let shown = dir.join("a.txt");
-                let script: Script = Box::new(move |got, _| match got {
-                    Got::Open => Ok(vec![ui(node(
-                        "root",
-                        Kind::Column { children: vec![node("go", Kind::Button { label: "go".into(), enabled: true }), node("spin", Kind::Button { label: "s".into(), enabled: true })] },
-                    ))]),
-                    Got::Event(pui::Event::Clicked { id }) if id == "go" => Ok(vec![
-                        Action::Write { request: RequestId(1), name: "a.txt".into(), bytes: b"a".to_vec(), beside: None },
-                        Action::Reveal { path: shown.clone() },
-                        http_action(2, Method::Post, 9, "/", b"body"),
-                    ]),
-                    Got::Event(pui::Event::Clicked { id }) if id == "spin" => Err(Fault::Trap(if timed { Trap::Time } else { Trap::Cancelled })),
-                    _ => Ok(vec![]),
-                });
-                let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
-                let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen, files, pictures));
-                let (mut p, tasks) = Plugins::stepped(runtime, system, None);
-                assert!(p.open_row(0, "p").is_some());
-                run_dry(&mut p, &tasks, &mut |_, _| {});
-                assert!(p.open.as_ref().unwrap().tree.is_some());
-                p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "go".into() }));
-                p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "spin".into() }));
-                assert_eq!(tasks.borrow().len(), 1, "only the plug-in's loop so far");
-                assert_eq!(turn_at(&tasks, 0), Turn::Did, "go");
-                if window_first {
-                    // The window hands the write, the folder and the request on before the plug-in stops.
-                    p.poll();
-                    assert_eq!(p.pending, 3);
-                    assert_eq!(turn_at(&tasks, 0), Turn::Ended, "spin: the plug-in stops");
-                } else {
-                    // The plug-in stops before the window took what go asked for.
-                    assert_eq!(turn_at(&tasks, 0), Turn::Ended, "spin: the plug-in stops");
-                    assert_eq!(p.live.load(Ordering::Acquire), 0, "its generation ended with it, before the window heard");
-                }
-                run_dry(&mut p, &tasks, &mut |_, _| {});
-                assert_eq!(*ran.lock().unwrap(), Vec::<&str>::new(), "timed {timed}, window first {window_first}");
-                let o = p.open.as_ref().unwrap();
-                assert_eq!(o.notice.as_ref().unwrap().text, if timed { TIMED_OUT } else { CANCELLED });
-                o.settled().unwrap();
-                assert_eq!(p.pending, 0);
-                assert!(!dir.join("a.txt").exists());
-                p.close();
-                let _ = std::fs::remove_dir_all(&dir);
-            }
+            let ran: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+            let (r1, r2, r3) = (ran.clone(), ran.clone(), ran.clone());
+            let dir = temp_dir("gen-stop");
+            let into = dir.clone();
+            let system = System {
+                downloads: Arc::new(move || {
+                    r1.lock().unwrap().push("write");
+                    Some(into.clone())
+                }),
+                reveal: Arc::new(move |_: &Path| r2.lock().unwrap().push("reveal")),
+                http: Arc::new(move |_: &HttpJob, _: &dyn Fn() -> bool| {
+                    r3.lock().unwrap().push("http");
+                    Some((HttpOutcome::Unreachable, Vec::new()))
+                }),
+            };
+            let shown = dir.join("a.txt");
+            let script: Script = Box::new(move |got, _| match got {
+                Got::Open => Ok(vec![ui(node(
+                    "root",
+                    Kind::Column { children: vec![node("go", Kind::Button { label: "go".into(), enabled: true }), node("spin", Kind::Button { label: "s".into(), enabled: true })] },
+                ))]),
+                Got::Event(pui::Event::Clicked { id }) if id == "go" => Ok(vec![
+                    Action::Write { request: RequestId(1), name: "a.txt".into(), bytes: b"a".to_vec(), beside: None },
+                    Action::Reveal { path: shown.clone() },
+                    http_action(2, Method::Post, 9, "/", b"body"),
+                ]),
+                Got::Event(pui::Event::Clicked { id }) if id == "spin" => Err(if timed { Fault::Time } else { Fault::Cancelled }),
+                _ => Ok(vec![]),
+            });
+            let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+            let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen, files, pictures));
+            let (mut p, tasks) = Plugins::stepped(runtime, system, None);
+            assert!(p.open_row(0, "p").is_some());
+            run_dry(&mut p, &tasks, &mut |_, _| {});
+            assert!(p.open.as_ref().unwrap().tree.is_some());
+            p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "go".into() }));
+            p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "spin".into() }));
+            assert_eq!(tasks.borrow().len(), 1, "only the plug-in's loop so far");
+            assert_eq!(turn_at(&tasks, 0), Turn::Did, "go");
+            assert_eq!(turn_at(&tasks, 0), Turn::Idle, "spin waits until the window took what go asked for");
+            // The window hands the write, the folder and the request on before the plug-in stops.
+            p.poll();
+            assert_eq!(p.pending, 3);
+            assert_eq!(turn_at(&tasks, 0), Turn::Ended, "spin: the plug-in stops");
+            assert_eq!(p.live.load(Ordering::Acquire), 0, "its generation ended with it, before the window heard");
+            run_dry(&mut p, &tasks, &mut |_, _| {});
+            assert_eq!(*ran.lock().unwrap(), Vec::<&str>::new(), "timed {timed}");
+            let o = p.open.as_ref().unwrap();
+            assert_eq!(o.notice.as_ref().unwrap().text, if timed { TIMED_OUT } else { CANCELLED });
+            o.settled().unwrap();
+            assert_eq!(p.pending, 0);
+            assert!(!dir.join("a.txt").exists());
+            p.close();
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -5079,7 +5804,7 @@ mod panel_tests {
             }
             if !matches!(handed, Handed::Close) && self.rng.chance(3) {
                 self.world.stop(self.session);
-                return Err(Fault::Trap(if self.rng.chance(50) { Trap::Time } else { Trap::Cancelled }));
+                return Err(if self.rng.chance(50) { Fault::Time } else { Fault::Cancelled });
             }
             let s = self.session;
             let mut out = Vec::new();
@@ -5208,7 +5933,7 @@ mod panel_tests {
         fn opener(&self, _: &str) -> Option<Opener> {
             let session = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
             let (world, seed) = (self.world.clone(), self.seed);
-            Some(Box::new(move |_: Stop, _| {
+            Some(Box::new(move |_: Start| {
                 let mut png = Vec::new();
                 image_png(&mut png);
                 let mut f = Fuzzed {
@@ -5384,71 +6109,6 @@ mod panel_tests {
             let _ = std::fs::remove_dir_all(&out);
         }
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// Modules written byte by byte for the host tests.
-    mod wasm {
-        fn leb(mut n: u32, out: &mut Vec<u8>) {
-            loop {
-                let b = (n & 0x7f) as u8;
-                n >>= 7;
-                if n == 0 {
-                    out.push(b);
-                    return;
-                }
-                out.push(b | 0x80);
-            }
-        }
-
-        fn vec_of(bytes: &[u8]) -> Vec<u8> {
-            let mut v = Vec::new();
-            leb(bytes.len() as u32, &mut v);
-            v.extend_from_slice(bytes);
-            v
-        }
-
-        fn section(id: u8, count: u32, body: &[u8], out: &mut Vec<u8>) {
-            let mut payload = Vec::new();
-            leb(count, &mut payload);
-            payload.extend_from_slice(body);
-            out.push(id);
-            out.extend(vec_of(&payload));
-        }
-
-        fn code(body: &[u8]) -> Vec<u8> {
-            let mut b = vec![0x00];
-            b.extend_from_slice(body);
-            b.push(0x0b);
-            vec_of(&b)
-        }
-
-        fn export(name: &str, kind: u8, index: u32, out: &mut Vec<u8>) {
-            out.extend(vec_of(name.as_bytes()));
-            out.push(kind);
-            leb(index, out);
-        }
-
-        /// The ABI's four exports: `memory`, `ft_api` answering the API, `ft_alloc` answering 1024, and `ft_handle`
-        /// spinning for ever (`loop br 0 end`).
-        pub fn spinning() -> Vec<u8> {
-            let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-            // Types: () -> i32, (i32) -> i32, (i32, i32) -> ().
-            let types = [vec![0x60, 0x00, 0x01, 0x7f], vec![0x60, 0x01, 0x7f, 0x01, 0x7f], vec![0x60, 0x02, 0x7f, 0x7f, 0x00]];
-            section(1, 3, &types.concat(), &mut out);
-            section(3, 3, &[0, 1, 2], &mut out);
-            section(5, 1, &[0x00, 0x01], &mut out);
-            let mut exports = Vec::new();
-            export("memory", 0x02, 0, &mut exports);
-            export("ft_api", 0x00, 0, &mut exports);
-            export("ft_alloc", 0x00, 1, &mut exports);
-            export("ft_handle", 0x00, 2, &mut exports);
-            section(7, 4, &exports, &mut out);
-            let mut api = vec![0x41];
-            leb(ft_plugin_core::API, &mut api);
-            let codes = [code(&api), code(&[0x41, 0x80, 0x08]), code(&[0x03, 0x40, 0x0c, 0x00, 0x0b])];
-            section(10, 3, &codes.concat(), &mut out);
-            out
-        }
     }
 
     /// A small PNG, written by hand: the signature, a header, one row of three red pixels, the end.
@@ -5793,7 +6453,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         log(&format!("plugins: {id} taken off {}: its folder is gone", install::DISABLED));
     }
     if unknown.is_empty() && cleaned.pending.is_empty() {
-        kept::sweep(data_dir, &|id| found.iter().any(|f| f.id == id));
+        discard(kept::sweep(data_dir, &|id| found.iter().any(|f| f.id == id)));
     }
     let disabled = read_disabled(&StdFs, &plugins_dir);
     for f in &found {
@@ -5836,6 +6496,16 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
     }
 }
 
+/// The folders of plug-ins that are gone, deleted on a thread of their own: they may hold much.
+fn discard(folders: Vec<PathBuf>) {
+    if folders.is_empty() {
+        return;
+    }
+    if let Err(e) = std::thread::Builder::new().name("ft-plugins-folder".into()).spawn(move || folders.iter().for_each(|f| kept::discard(f))) {
+        log(&format!("plugins: the folders of plug-ins that are gone are left to the next start ({e})"));
+    }
+}
+
 fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
     LIVE.with(|l| l.borrow_mut().as_mut().map(f))
 }
@@ -5872,16 +6542,15 @@ fn rescan_with(fs: &dyn Fs) {
 /// 停用 (`on` false) or 启用 of an installed plug-in: `plugins/disabled.txt` written whole; a write that fails leaves
 /// the plug-in as it was and says so. The list as written is what the pages show, even if the reread after it fails.
 fn set_enabled(fs: &dyn Fs, id: &str, on: bool) {
-    if !on {
-        withdraw(id);
-    }
+    // One that does not end now is kept off all the same, for the next start too: this changes none of its files.
+    let still_runs = !on && !withdraw(id);
     let result = with_live(|l| l.found.iter().any(|f| f.id == id).then(|| install::set_disabled(fs, &l.plugins_dir, id, !on))).flatten();
     match result {
         Some(Ok(list)) => {
             log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
             with_live(|l| {
                 l.disabled = Some(list);
-                l.line.clear();
+                l.line = if still_runs { text::OFF_STILL_RUNS.to_string() } else { String::new() };
             });
         }
         Some(Err(e)) => {
@@ -6105,8 +6774,9 @@ fn index_now(fetching: bool, index: &Option<(Index, u64)>, failed: &Option<Fetch
 /// told.
 fn install_package(package: &Package, name: &str) {
     let had = with_live(|l| l.found.iter().any(|f| f.id == package.plugin.id && f.plugin.is_ok())).unwrap_or(false);
-    withdraw(&package.plugin.id);
-    let result = with_live(|l| install::install_recorded(&StdFs, &l.plugins_dir, &mut l.record, package, &nonce())).unwrap_or_else(|| Err(install::Failure::Folder("no state".into())));
+    let result = ready_for(&package.plugin.id).and_then(|()| {
+        with_live(|l| install::install_recorded(&StdFs, &l.plugins_dir, &mut l.record, package, &nonce())).unwrap_or_else(|| Err(install::Failure::Folder("no state".into()))).map_err(|e| e.to_string())
+    });
     match result {
         Ok(_) => {
             let v = package.plugin.version;
@@ -6116,11 +6786,26 @@ fn install_package(package: &Package, name: &str) {
         }
         Err(e) => {
             log(&format!("plugins: {} not installed: {e}", package.plugin.id));
-            with_live(|l| l.line = text::install_failed(&e.to_string()));
+            with_live(|l| l.line = text::install_failed(&e));
         }
     }
     rescan();
     installed_changed();
+}
+
+/// Before plug-in `id` is installed or updated: it does not run, and an installation that is not an update of one that is
+/// there finds nothing of an earlier one. Why not, for the page.
+fn ready_for(id: &str) -> Result<(), String> {
+    if !withdraw(id) {
+        return Err(text::STILL_RUNS.into());
+    }
+    let Some(plugins_dir) = with_live(|l| l.plugins_dir.clone()) else { return Ok(()) };
+    let Some(data_dir) = plugins_dir.parent() else { return Ok(()) };
+    let anew = std::fs::symlink_metadata(install::plugin_dir(&plugins_dir, id)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    // Over a folder that is there, only what is known to be a removed one's: that folder may have come by hand since.
+    let left = if anew { kept::set_aside(data_dir, id) } else { kept::settle(data_dir, id) };
+    discard(left.map_err(|_| text::DATA_HELD.to_string())?.into_iter().collect());
+    Ok(())
 }
 
 /// A step of the store's changed the installed plug-ins (installed, updated, removed, switched off or on, keywords
@@ -6144,20 +6829,19 @@ thread_local! {
 
 /// The unit tests' stand-in for the input window's withdraw.
 #[cfg(test)]
-type WithdrawHook = Box<dyn FnMut(&str)>;
+type WithdrawHook = Box<dyn FnMut(&str) -> bool>;
 
 /// A step of the store's is about to change plug-in `id` on disk (install or update, removal, 停用): before it
 /// does, on the window's thread, the input window stops the plug-in's open panel and withholds its rows until the
-/// plug-ins are read again ([`Plugins::withdraw`]). The unit tests call their stand-in instead.
-fn withdraw(id: &str) {
+/// plug-ins are read again ([`Plugins::withdraw`]). `false` when its process is still there: then nothing of its files is
+/// changed, and the person may try again. The unit tests call their stand-in instead.
+#[must_use]
+fn withdraw(id: &str) -> bool {
     #[cfg(not(test))]
-    super::gui::withdraw_plugin(id);
+    let gone = super::gui::withdraw_plugin(id);
     #[cfg(test)]
-    WITHDRAW.with(|w| {
-        if let Some(f) = w.borrow_mut().as_mut() {
-            f(id);
-        }
-    });
+    let gone = WITHDRAW.with(|w| w.borrow_mut().as_mut().is_none_or(|f| f(id)));
+    gone
 }
 
 /// The pages follow the state, and a test build writes it.
@@ -6287,8 +6971,11 @@ fn start_install(id: &str, version: Version) {
 /// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held
 /// ([`install::remove_recorded`]); and what was kept for it ([`kept`]).
 fn remove(id: &str) {
-    if with_live(|l| l.job.is_none()).unwrap_or(false) {
-        withdraw(id);
+    if with_live(|l| l.job.is_none()).unwrap_or(false) && !withdraw(id) {
+        log(&format!("plugins: {id} not removed: its process is still there"));
+        with_live(|l| l.line = text::remove_failed(text::STILL_RUNS));
+        rescan();
+        return installed_changed();
     }
     let Some(result) = with_live(|l| {
         if l.job.is_some() {
@@ -6297,13 +6984,22 @@ fn remove(id: &str) {
         }
         let name = l.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
         // Asked while the folder is there: what is kept goes only if this installation saved it.
-        let kept = l.plugins_dir.parent().map(Path::to_path_buf).and_then(|data_dir| Some((kept::mark_of(&data_dir, id)?, data_dir)));
-        Some((install::remove_recorded(&StdFs, &l.plugins_dir, &mut l.record, id, &nonce()), name, kept))
+        let data_dir = l.plugins_dir.parent().map(Path::to_path_buf).unwrap_or_default();
+        let kept = kept::mark_of(&data_dir, id);
+        let result = kept::leaves(&data_dir, id).map_err(|e| e.to_string()).and_then(|noted| {
+            install::remove_recorded(&StdFs, &l.plugins_dir, &mut l.record, id, &nonce()).map_err(|e| {
+                if noted {
+                    kept::stays(&data_dir, id);
+                }
+                e.to_string()
+            })
+        });
+        Some((result, name, kept, data_dir))
     })
     .flatten() else {
         return;
     };
-    let (result, name, kept) = result;
+    let (result, name, kept, data_dir) = result;
     match result {
         Ok(how) => {
             log(&format!(
@@ -6314,8 +7010,10 @@ fn remove(id: &str) {
                     Removed::Deferred => "; some of its files are held and go at the next start",
                 }
             ));
+            // One that will not move now has to before another installation of it runs ([`kept::settle`]).
+            discard(kept::set_aside(&data_dir, id).ok().flatten().into_iter().collect());
             with_live(|l| {
-                if let Some((mark, data_dir)) = kept {
+                if let Some(mark) = kept {
                     // Not waited for: one that does not come to it is left to the next start's sweep.
                     let of = id.to_string();
                     if let Err(e) = std::thread::Builder::new().name("ft-plugins-record".into()).spawn(move || kept::remove(&data_dir, &of, &mark)) {
@@ -6328,8 +7026,61 @@ fn remove(id: &str) {
         }
         Err(e) => {
             log(&format!("plugins: {id} not removed: {e}"));
-            with_live(|l| l.line = text::remove_failed(&e.to_string()));
+            with_live(|l| l.line = text::remove_failed(&e));
         }
+    }
+    rescan();
+    installed_changed();
+}
+
+/// What is written down when the person allows the folder of `id` that the page showed at `place`, which is marked for
+/// it; none when it is not that folder any more.
+fn allowance(l: &Live, id: &str, place: &str) -> std::io::Result<Option<String>> {
+    let Some(data_dir) = l.plugins_dir.parent().filter(|_| l.record_known) else { return Err(std::io::Error::other("the settings of the plug-ins are not known")) };
+    let look = || install::look(&StdFs, &l.plugins_dir, id);
+    let Some(shown) = l.found.iter().find(|f| f.id == id && f.place.as_deref().unwrap_or_default() == place) else { return Ok(None) };
+    if shown.place.is_none() {
+        return Err(std::io::Error::other("the disk does not tell the folder from another"));
+    }
+    if look().as_ref() != Some(shown) {
+        return Ok(None);
+    }
+    kept::marked(data_dir, id)?;
+    // Again, for one that came in between and has the mark now: the same but for the mark is the one shown.
+    Ok(look().filter(|now| *shown == Found { kept: shown.kept.clone(), ..now.clone() }).and_then(|now| now.allowance()))
+}
+
+/// The person allowed the plug-in `id`, whose folder was not put there by the store: that folder, the one the page showed
+/// at `place`, is started from now on. An answer that could not be kept is none.
+fn allow(id: &str, place: &str) {
+    let Some(allowance) = with_live(|l| allowance(l, id, place)) else { return };
+    let changed = matches!(allowance, Ok(None));
+    let kept = match allowance {
+        Ok(Some(a)) => {
+            with_live(|l| l.record.allow(id, a));
+            save_record()
+        }
+        Ok(None) => {
+            log(&format!("plugins: {id} not allowed: its folder is not the one that was shown"));
+            false
+        }
+        Err(e) => {
+            log(&format!("plugins: {id} not allowed: {e}"));
+            false
+        }
+    };
+    with_live(|l| {
+        if kept {
+            l.line.clear();
+        } else {
+            if let Some(s) = l.record.plugins.get_mut(id) {
+                s.allowed = None;
+            }
+            l.line = if changed { text::FOLDER_CHANGED } else { text::NOT_SAVED }.to_string();
+        }
+    });
+    if kept {
+        log(&format!("plugins: {id}, not from the store, allowed to run"));
     }
     rescan();
     installed_changed();
@@ -6388,12 +7139,15 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
                     enabled: l.disabled.as_ref().map(|d| !d.contains(&f.id)),
-                    files: p.files,
-                    net: p.net.clone(),
+                    background: p.background,
+                    // Without the settings that cannot be told, and the line says that nothing runs.
+                    hand_made: l.record_known && !f.from_store(&l.record),
+                    may_run: !l.record_known || f.may_run(&l.record),
+                    place: f.place.clone().unwrap_or_default(),
                     update: ft_plugin_store::catalog::update_for(p, index).cloned(),
                 });
             }
-            Err(why) => broken.push(BrokenNow { id: f.id.clone(), why: why.clone(), entry: index.iter().find(|e| e.id == f.id).cloned() }),
+            Err(why) => broken.push(BrokenNow { id: f.id.clone(), why: why.clone(), outdated: f.outdated, entry: index.iter().find(|e| e.id == f.id).cloned() }),
         }
     }
     (loaded, broken)
@@ -6453,6 +7207,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
         PluginsAct::Remove(id) => remove(&id),
         PluginsAct::Enable(id, on) => set_enabled(&StdFs, &id, on),
+        PluginsAct::Allow { id, place } => allow(&id, &place),
         PluginsAct::Keywords(id, keywords) => {
             // Keywords that are the manifest's own are no choice of the person's: they stay the default, and follow
             // the manifest when an update changes it.
@@ -6552,7 +7307,7 @@ pub(super) fn test_lines() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_plugin_core::manifest::{self, Manifest, Permissions};
+    use ft_plugin_core::manifest::{self, Manifest};
     use ft_update_win::crypto::KeyPair;
     use std::collections::HashMap;
 
@@ -6567,15 +7322,19 @@ mod tests {
             author: "FinalTools".into(),
             description: "Shows the files you drop on it.".into(),
             keywords: vec!["echo".into()],
-            entry: "echo.wasm".into(),
-            permissions: Permissions::default(),
+            entry: "echo.exe".into(),
+            permissions: Default::default(),
+            panel: true,
+            background: false,
             icon: None,
         }
     }
 
     fn package(m: &Manifest) -> Vec<u8> {
         let text = manifest::encode(m);
-        ft_plugin_store::zip::write(&[(manifest::FILE, text.as_bytes()), (&m.entry, b"\0asm\x01\0\0\0")], true)
+        // Any program there is: none of these is started.
+        let program = std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe")).unwrap();
+        ft_plugin_store::zip::write(&[(manifest::FILE, text.as_bytes()), (&m.entry, &program)], true)
     }
 
     fn entry_of(m: &Manifest, bytes: &[u8]) -> index::EntryFile {
@@ -6587,7 +7346,9 @@ mod tests {
             description: m.description.clone(),
             api: m.api,
             keywords: m.keywords.clone(),
-            permissions: m.permissions.clone(),
+            permissions: Default::default(),
+            panel: m.panel,
+            background: m.background,
             icon: None,
             package: index::PackageFile { url: format!("{R}/download/echo-v{}/echo.zip", m.version), size: bytes.len() as u64, sha256: ft_update_core::hex::encode(&ft_update_win::crypto::sha256(bytes).unwrap()) },
         }
@@ -7142,6 +7903,9 @@ mod tests {
         }
         fn dir_names(&self, p: &Path) -> std::io::Result<Vec<String>> {
             StdFs.dir_names(p)
+        }
+        fn place(&self, p: &Path) -> std::io::Result<String> {
+            StdFs.place(p)
         }
     }
 

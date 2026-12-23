@@ -1,11 +1,11 @@
 //! Plug-ins PR 3: the store through the real launcher, against a server of the test's own on 127.0.0.1 that stands
 //! in for the plug-in repository (`store-test.txt` in the data folder points the test build at it; a normal build
 //! never reads that file). The index is signed with a key pair made in the test, never the owner's. The plug-in is a
-//! shell: a manifest and an empty WebAssembly module. As the update's tests, `open_page` summons the GPUI input
+//! shell: a manifest and a program of the system's that is no plug-in. As the update's tests, `open_page` summons the GPUI input
 //! window by its hotkey, types the pinyin of 设置 and presses Enter, then drives the management centre through
 //! `WM_TEST_FORM` and `WM_TEST_SETTINGS` and reads its state lines.
 
-use ft_launcher_win::app::plugin_core::manifest::{self, FileAccess, Manifest, Permissions};
+use ft_launcher_win::app::plugin_core::manifest::{self, Manifest};
 use ft_launcher_win::app::plugin_store::index::{self, EntryFile, File, PackageFile};
 use ft_launcher_win::app::plugin_store::{install, record, text, zip};
 use ft_launcher_win::app::update_core::hex;
@@ -41,20 +41,23 @@ fn shell_manifest() -> Manifest {
         author: "FinalTools".into(),
         description: "走查用的空壳插件。".into(),
         keywords: vec!["shell".into(), "空壳".into()],
-        entry: "shell.wasm".into(),
-        permissions: Permissions { files: vec![FileAccess::Read], net: vec![] },
+        entry: "shell.exe".into(),
+        permissions: Default::default(),
+        panel: true,
+        background: false,
         icon: None,
     }
 }
 
-/// Version 0.2.0 of the shell plug-in, which asks for more: it also writes files and reaches `api.example.com`.
+/// Version 0.2.0 of the shell plug-in, which starts to run all the time.
 fn newer_manifest() -> Manifest {
-    Manifest { version: "0.2.0".into(), permissions: Permissions { files: vec![FileAccess::Read, FileAccess::Write], net: vec!["api.example.com".into()] }, ..shell_manifest() }
+    Manifest { version: "0.2.0".into(), background: true, ..shell_manifest() }
 }
 
 fn package_of(m: &Manifest) -> Vec<u8> {
     let text = manifest::encode(m);
-    zip::write(&[(manifest::FILE, text.as_bytes()), ("shell.wasm", b"\0asm\x01\0\0\0"), ("LICENSE", b"MIT OR Apache-2.0")], true)
+    let program = std::fs::read(std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe")).unwrap();
+    zip::write(&[(manifest::FILE, text.as_bytes()), ("shell.exe", &program), ("LICENSE", b"MIT OR Apache-2.0")], true)
 }
 
 fn package() -> Vec<u8> {
@@ -77,6 +80,8 @@ fn signed_index_of(pair: &KeyPair, releases: &str, m: &Manifest, path: &str, pac
         api: m.api,
         keywords: m.keywords.clone(),
         permissions: m.permissions.clone(),
+        panel: m.panel,
+        background: m.background,
         icon: None,
         package: PackageFile { url: format!("{releases}{}", &path["/releases".len()..]), size: package.len() as u64, sha256: hex::encode(&crypto::sha256(package).unwrap()) },
     };
@@ -227,9 +232,9 @@ fn read_record(setup: &Setup) -> Option<record::Record> {
 }
 
 /// The store through the pages: nothing fetched at start; 商店 opened fetches the index and its signature once and
-/// lists the shell plug-in; its row shows the permissions and the sandbox note; 安装 fetches the package and puts
+/// lists the shell plug-in; its row shows where it comes from and what a plug-in can do; 安装 fetches the package and puts
 /// it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查插件更新 finds 0.2.0,
-/// which asks for more: its permissions, what it adds, the source and the sandbox note are shown, 更新 asks again
+/// which starts to run all the time: that, the source and what a plug-in can do are shown, 更新 asks again
 /// and fetches nothing until 确认更新; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
 /// the folder and the entry; a folder that does not load (found by the rescan after the removal) stands apart with
 /// the reason, no version and nothing to enable, says the list has nothing to reinstall it from, and 移除 removes it;
@@ -258,11 +263,11 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert_eq!(server.paths(), vec![INDEX_PATH.to_string(), SIG_PATH.to_string()]);
     let m = query(&l, &setup, "the list and the status", |m| m.values().any(|v| v.starts_with("插件列表已更新")));
     assert!(says(&m, text::SOURCE), "{m:?}");
-    // The row chosen: the details, the permissions, the sandbox note.
+    // The row chosen: the details, and what a plug-in can do.
     choose(&l, ids::STORE_LIST, 0);
-    let m = query(&l, &setup, "the details", |m| says(m, text::SANDBOX));
+    let m = query(&l, &setup, "the details", |m| says(m, text::TRUST));
     assert!(headed(&m, "空壳插件") && says(&m, "版本 0.1.0") && says(&m, "作者：FinalTools"), "{m:?}");
-    assert!(says(&m, "权限：读取你交给它的文件"), "{m:?}");
+    assert!(!says(&m, text::BACKGROUND), "{m:?}");
     capture(&l, "store-details");
     // 安装: the package fetched, verified and installed.
     click(&l, ids::INSTALL);
@@ -270,7 +275,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert_eq!(s.line, text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 }));
     assert_eq!(server.paths(), vec![INDEX_PATH.to_string(), SIG_PATH.to_string(), PACKAGE_PATH.to_string()]);
     let folder = install::folder(&setup.data).join("shell");
-    assert!(folder.join(manifest::FILE).is_file() && folder.join("shell.wasm").is_file() && folder.join("LICENSE").is_file(), "the files under plugins/shell");
+    assert!(folder.join(manifest::FILE).is_file() && folder.join("shell.exe").is_file() && folder.join("LICENSE").is_file(), "the files under plugins/shell");
     assert!(!install::folder(&setup.data).join(install::STAGING).join("shell-").exists());
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.plugins.contains_key("shell"))), "plugins.json has the plug-in");
     query(&l, &setup, "the row marked installed", |m| m.values().any(|v| v == text::INSTALLED_MARK) || says(m, text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 })));
@@ -278,8 +283,8 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     // 已安装: the row; 停用 then 启用; the keywords.
     show_page(&l, &setup, text::INSTALLED);
     choose(&l, ids::INSTALLED_LIST, 0);
-    let m = query(&l, &setup, "the installed details", |m| says(m, "权限：读取你交给它的文件"));
-    assert!(headed(&m, "空壳插件") && says(&m, "版本 0.1.0"), "{m:?}");
+    let m = query(&l, &setup, "the installed details", |m| says(m, "版本 0.1.0"));
+    assert!(headed(&m, "空壳插件"), "{m:?}");
     click(&l, ids::ENABLE);
     wait_store(&l, &setup, "disabled", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "off"));
     let disabled = install::folder(&setup.data).join(install::DISABLED);
@@ -288,7 +293,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     wait_store(&l, &setup, "enabled again", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "on"));
     assert!(wait_until(WAIT, || std::fs::read_to_string(&disabled).is_ok_and(|t| t.is_empty())), "plugins/disabled.txt no longer lists it");
 
-    // 检查插件更新: 0.2.0 is listed, with a write permission and a host the installed version does not have.
+    // 检查插件更新: 0.2.0 is listed, which runs all the time, as the installed version does not.
     let newer = newer_manifest();
     let newer_package = package_of(&newer);
     let (index2, sig2) = signed_index_of(&pair, &server.releases(), &newer, NEWER_PATH, &newer_package);
@@ -297,9 +302,8 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(wait_until(WAIT, || server.paths().len() == 5), "the index and its signature fetched again: {:?}", server.paths());
     wait_store(&l, &setup, "the newer index taken", |s| s.index == "ready:1" && s.job == "idle");
     choose(&l, ids::INSTALLED_LIST, 0);
-    let m = query(&l, &setup, "the update's permissions", |m| says(m, "新版本 0.2.0 的权限：读取你交给它的文件；在你同意的位置写出文件；连接 api.example.com"));
-    assert!(says(&m, "已安装 0.1.0，可更新到 0.2.0") && says(&m, "权限：读取你交给它的文件"), "{m:?}");
-    assert!(says(&m, "新版本新增的权限：在你同意的位置写出文件；连接 api.example.com") && says(&m, text::SOURCE) && says(&m, text::SANDBOX), "{m:?}");
+    let m = query(&l, &setup, "what the update does", |m| says(m, text::BACKGROUND));
+    assert!(says(&m, "已安装 0.1.0，可更新到 0.2.0") && says(&m, text::SOURCE) && says(&m, text::TRUST), "{m:?}");
     capture(&l, "installed-update-details");
     // 更新 asks first, and nothing is fetched until 确认更新.
     let v020 = ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 2, patch: 0 };
@@ -486,6 +490,11 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
         for e in std::fs::read_dir(from).unwrap().flatten() {
             std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
         }
+        // As the store leaves one it installed, which starts without being asked about.
+        std::fs::write(to.join(install::MARK), "1").unwrap();
+        let mut r = record::Record::default();
+        r.plugins.insert(m.id.clone(), record::Settings { install: Some("1".into()), placed: Some(install::folder_name("1", &install::Fs::place(&install::StdFs, &to).unwrap())), ..Default::default() });
+        std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
         (m.id.clone(), m.keywords[0].clone(), m.name.clone())
     });
     let l = setup.start_test_build();
@@ -502,7 +511,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     open_page(&l, &setup, text::STORE);
     wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:1" && s.job == "idle");
     choose(&l, ids::STORE_LIST, 0);
-    query(&l, &setup, "the details", |m| says(m, text::SANDBOX));
+    query(&l, &setup, "the details", |m| says(m, text::TRUST));
     click(&l, ids::INSTALL);
     wait_store(&l, &setup, "installed", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "on"));
     capture(&l, "shell-installed");

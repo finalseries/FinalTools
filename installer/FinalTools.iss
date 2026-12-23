@@ -336,6 +336,10 @@ end;
 
 const
   PLUGINS = 2;
+  { The host API of the plug-ins, and the most bytes of a plugin.json that are read: API and MAX_MANIFEST of
+    crates/ft-plugin-core, which a test there holds against these. }
+  PLUGIN_API = '2';
+  MAX_MANIFEST = 65536;
   { Combinations as ft-launcher-win's takeback::pack makes them: the key, and a bit for each modifier. }
   WITH_CTRL = $10000;
   WITH_ALT = $20000;
@@ -431,16 +435,98 @@ begin
   Result := AddBackslash(DataRoot) + 'launcher';
 end;
 
-{ With its module: one without it is broken, and can be installed anew. }
+{ What plugin.json says of its program: "entry" of its outermost object, where "api" beside it is the one this version of
+  FinalTools runs; or nothing, as when the file is cut short or longer than FinalTools reads. Read byte by byte: the file is
+  UTF-8, and every sign that counts here is ASCII. }
+function PluginEntry(Manifest: String): String;
+var
+  Json: AnsiString;
+  Text, Key, Entry, Api: String;
+  I, C, Depth, Size: Integer;
+  Value: Boolean;
+begin
+  Result := '';
+  if not FileSize(Manifest, Size) then
+    Exit;
+  if Size > MAX_MANIFEST then
+    Exit;
+  if not LoadStringFromFile(Manifest, Json) then
+    Exit;
+  Key := '';
+  Entry := '';
+  Api := '';
+  Depth := 0;
+  Value := False;
+  I := 1;
+  while I <= Length(Json) do
+  begin
+    C := Ord(Json[I]);
+    if (C = 123) or (C = 91) then        { an object or a list begins }
+      Depth := Depth + 1
+    else if (C = 125) or (C = 93) then   { and ends }
+      Depth := Depth - 1
+    else if C = 58 then                  { a colon: the value of the name before it }
+      Value := True
+    else if C = 44 then                  { a comma: the next name }
+      Value := False
+    else if C = 34 then                  { a text, up to the next quotation mark that is not escaped }
+    begin
+      Text := '';
+      I := I + 1;
+      while I <= Length(Json) do
+      begin
+        C := Ord(Json[I]);
+        if C = 34 then
+          Break;
+        if C = 92 then                   { a backslash: the sign after it, or with a u its number in 4 digits }
+        begin
+          I := I + 1;
+          if I > Length(Json) then
+            Exit;
+          C := Ord(Json[I]);
+          if C = 117 then
+          begin
+            if I + 4 > Length(Json) then
+              Exit;
+            C := StrToIntDef('$' + Chr(Ord(Json[I + 1])) + Chr(Ord(Json[I + 2])) + Chr(Ord(Json[I + 3])) + Chr(Ord(Json[I + 4])), -1);
+            if C < 0 then
+              Exit;
+            I := I + 4;
+          end
+          else if (C <> 34) and (C <> 47) and (C <> 92) then
+            C := 32;                     { a line break or the like, which no name has }
+        end;
+        Text := Text + Chr(C);
+        I := I + 1;
+      end;
+      if I > Length(Json) then
+        Exit;
+      if Depth = 1 then
+      begin
+        if not Value then
+          Key := Text
+        else if Key = 'entry' then
+          Entry := Text
+        else if Key = 'api' then
+          Exit;                          { a text is no number }
+      end;
+    end
+    else if (C > 32) and (Depth = 1) and Value and (Key = 'api') then
+      Api := Api + Chr(C);
+    I := I + 1;
+  end;
+  if (Depth = 0) and (Api = PLUGIN_API) then
+    Result := Entry;
+end;
+
+{ With its program: one without it is broken, or was made for another version, and can be installed anew. }
 function PluginHere(I: Integer): Boolean;
 var
-  Folder: String;
-  Found: TFindRec;
+  Folder, Entry: String;
 begin
   Folder := DataFolder + '\plugins\' + PluginId(I) + '\';
-  Result := FileExists(Folder + 'plugin.json') and FindFirst(Folder + '*.wasm', Found);
-  if Result then
-    FindClose(Found);
+  Entry := PluginEntry(Folder + 'plugin.json');
+  Result := (ExtractFileExt(Entry) = '.exe') and (ExtractFileName(Entry) = Entry) and FileExists(Folder + Entry);
 end;
 
 { Whether /PLUGINS= was given at all, and whether it names this one. }

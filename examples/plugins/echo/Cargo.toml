@@ -5,10 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "The example plug-in: a drop zone and a list; each dropped file's name, size and bytes read. Built for wasm32-unknown-unknown and as a Windows program, and run both ways by the host crate's tests."
-
-[lib]
-crate-type = ["cdylib", "rlib"]
+description = "The example plug-in: a drop zone and a list; each dropped file's name, size and bytes read. Built and run by the tests of the host crate and of the launcher."
 
 # Not the library's name: the two would write one .pdb.
 [[bin]]

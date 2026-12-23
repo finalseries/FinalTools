@@ -556,13 +556,13 @@ fn plugin_outcome(out: plugins::Outcome) {
 }
 
 /// #60's store is about to change plug-in `id` on disk: before it does, its open panel closes with the plug-in
-/// stopped, and its rows go until the plug-ins are read again ([`plugins::Plugins::withdraw`]). On the window's
-/// thread, from the store's step (the unit tests stand in for it).
+/// stopped, and its rows go until the plug-ins are read again ([`plugins::Plugins::withdraw`]). Whether no process of it
+/// is left. On the window's thread, from the store's step (the unit tests stand in for it).
 #[cfg_attr(test, allow(dead_code))]
-pub(super) fn withdraw_plugin(id: &str) {
-    if let Some(out) = with(|a| a.plugins.withdraw(id)) {
-        plugin_outcome(out);
-    }
+pub(super) fn withdraw_plugin(id: &str) -> bool {
+    let Some((out, gone)) = with(|a| a.plugins.withdraw(id)) else { return true };
+    plugin_outcome(out);
+    gone
 }
 
 /// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in.

@@ -1,5 +1,5 @@
-//! The mock plug-in of the test builds: a plug-in written in Rust that stands where the host's session stands
-//! ([`Running`]), so the panel can be driven and walked through without a WebAssembly module. It echoes: the typed
+//! The mock plug-in of the test builds: a plug-in written in Rust that stands where an installed one's process stands
+//! ([`Running`]), so the panel can be driven and walked through without one. It echoes: the typed
 //! input, the files dropped on it (each read back through the program, its size shown), the text submitted in its
 //! field, how many characters its masked field holds; it sends a picture of its own on request, writes a file next
 //! to the last dropped one and shows its folder, runs out of time on 超时, works until it is stopped on 忙, and closes
@@ -10,14 +10,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::manifest::{Files, Plugin};
+use ft_plugin_core::manifest::Plugin;
 use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, SaveOutcome, WriteOutcome};
 use ft_plugin_core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_core::version::Version;
 use ft_plugin_core::API;
-use ft_plugin_host::{Action, Dropped, Fault, Stop, Trap};
+use ft_plugin_host::{Action, Dropped};
 
-use super::{Keeper, Opener, Running, Runtime};
+use super::{Fault, Opener, Running, Runtime, Start, Stop};
 
 pub const ID: &str = "mock-echo";
 /// Typed in the input window to summon it: an ASCII word and a Chinese one (an input method passes the Chinese one
@@ -50,9 +50,9 @@ impl MockRuntime {
             author: "FinalTools".into(),
             description: "测试用：回显输入、拖入的文件与提交的文字。".into(),
             keywords: KEYWORDS.iter().map(|k| k.to_string()).collect(),
-            entry: "mock.wasm".into(),
-            files: Files { read: true, write: true },
-            net: Vec::new(),
+            entry: "mock.exe".into(),
+            panel: true,
+            background: false,
             icon: None,
         };
         MockRuntime { plugins: vec![plugin] }
@@ -70,7 +70,7 @@ impl Runtime for MockRuntime {
 
     fn opener(&self, id: &str) -> Option<Opener> {
         (id == ID).then(|| {
-            Box::new(|stop: Stop, _: Option<&mut Keeper>| {
+            Box::new(|Start { stop, .. }: Start| {
                 let mock = Mock { stop, ..Mock::default() };
                 let first = vec![Action::Ui(mock.tree())];
                 Ok((Box::new(mock) as Box<dyn Running>, first))
@@ -124,17 +124,17 @@ impl Running for Mock {
                 "reveal" => out.extend(self.written.clone().map(|path| Action::Reveal { path })),
                 "timeout" => {
                     std::thread::sleep(TIMEOUT_AFTER);
-                    return Err(Fault::Trap(Trap::Time));
+                    return Err(Fault::Time);
                 }
                 "busy" => {
                     let start = Instant::now();
                     while start.elapsed() < BUSY_FOR {
                         if self.stop.is_stopped() {
-                            return Err(Fault::Trap(Trap::Cancelled));
+                            return Err(Fault::Cancelled);
                         }
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    return Err(Fault::Trap(Trap::Time));
+                    return Err(Fault::Time);
                 }
                 "close" => return Ok(vec![Action::Close]),
                 _ => {}

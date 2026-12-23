@@ -15,3 +15,7 @@ ft-update-core = { path = "../ft-update-core", version = "0.0.0" }
 miniz_oxide = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# What tells one folder from another (`install::StdFs`).
+[target.'cfg(windows)'.dependencies]
+ft-win-common = { path = "../ft-win-common", version = "0.0.0" }

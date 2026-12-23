@@ -1,6 +1,6 @@
 //! What the host keeps for a plug-in that is a process, and what it does with each message of it: no process and no time
-//! here, so all of it is tested in memory. Unlike the sandbox's [`crate::Session`] there is no permission to refuse. What
-//! stays bounded is what a plug-in can make the *host* hold, and what it can throw at the person.
+//! here, so all of it is tested in memory. Nothing is refused for want of a permission: there are none. What is bounded is
+//! what a plug-in can make the *host* hold, and what it can throw at the person.
 //!
 //! **The panel.** It is open to the plug-in from the moment `Open` is handed to it until the panel closes, whichever side
 //! closes it. Outside of that a tree or a picture is dropped and a request is answered at once with the outcome that says
@@ -11,14 +11,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ft_plugin_core::manifest;
-use ft_plugin_core::process::API;
 use ft_plugin_core::protocol::{self, FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, WriteOutcome};
 use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
-use ft_plugin_core::wire;
+use ft_plugin_core::{wire, API};
 
-use super::{Fault, MAX_REQUESTS};
-use crate::session::{has_extension, Action, Dropped, Record, MAX_PICTURES};
-use crate::Limits;
+use super::{Fault, MAX_EVENTS, MAX_REQUESTS};
+use crate::{Action, Dropped, Limits, Record};
+
+/// Pictures a panel may have at once (their bytes together are bounded by [`Limits::picture_bytes`]).
+pub const MAX_PICTURES: usize = 64;
 
 /// Something to hand the plug-in once it is done with what it has.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,11 +32,11 @@ pub(crate) enum Outgoing {
 
 /// How much of what the plug-in was handed it can have known when it sent something: what was read before is no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Sent {
-    BeforeThePanel,
-    BeforeTheMessage,
-    /// After it was handed the message it is at work on.
-    Since,
+pub(crate) struct Sent {
+    /// After it was handed the last `Open`.
+    pub(crate) in_panel: bool,
+    /// After it was handed the last message there was.
+    pub(crate) since: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +45,24 @@ enum Pending {
     Write,
     Http,
     Save,
+}
+
+/// Where the person typed a text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Typed {
+    Input,
+    /// In the panel's text field with this id.
+    Field(String),
+}
+
+impl Typed {
+    fn of(message: &ToPlugin) -> Option<Typed> {
+        match message {
+            ToPlugin::Input { .. } => Some(Typed::Input),
+            ToPlugin::Event { event: Event::Changed { id, .. } | Event::Submitted { id, .. } } => Some(Typed::Field(id.clone())),
+            _ => None,
+        }
+    }
 }
 
 impl Pending {
@@ -80,6 +99,13 @@ pub(crate) struct Session {
     saves: bool,
     /// The plug-in is handling an event and has not revealed a file for it.
     may_reveal: bool,
+    /// The request the plug-in was handed the answer to last, if the last thing it was handed is one.
+    answered: Option<RequestId>,
+    /// Where a text was longer than a frame holds: until the plug-in has the next one from each, what the person does is
+    /// not told, for it would be done with a text the person no longer sees.
+    unheard: Vec<Typed>,
+    /// The person is yet to be told that something was not.
+    untold: bool,
     queue: VecDeque<Outgoing>,
 }
 
@@ -99,6 +125,9 @@ impl Session {
             picture_bytes: 0,
             saves: false,
             may_reveal: false,
+            answered: None,
+            unheard: Vec::new(),
+            untold: false,
             queue: VecDeque::new(),
         }
     }
@@ -130,8 +159,28 @@ impl Session {
 
     /// The next thing to hand the plug-in, which is taken as handed over with this.
     pub(crate) fn hand_over(&mut self) -> Option<Outgoing> {
-        let next = self.queue.pop_front()?;
+        let next = loop {
+            let mut next = self.queue.pop_front()?;
+            let Outgoing::Message(message, _) = &mut next else { break next };
+            if let Some(typed) = Typed::of(message) {
+                self.unheard.retain(|u| *u != typed);
+            }
+            if self.unheard.is_empty() {
+                break next;
+            }
+            match message {
+                // The text gets there, and nothing is done with it yet.
+                ToPlugin::Event { event: Event::Submitted { id, value } } => {
+                    let event = Event::Changed { id: std::mem::take(id), value: std::mem::take(value) };
+                    *message = ToPlugin::Event { event };
+                    break next;
+                }
+                ToPlugin::Event { event } if !matches!(event, Event::Changed { .. }) => self.forget_files(&next),
+                _ => break next,
+            }
+        };
         self.may_reveal = matches!(next, Outgoing::Message(ToPlugin::Event { .. }, _));
+        self.answered = if let Outgoing::Message(message, _) | Outgoing::Own(message) = &next { answers(message) } else { None };
         if let Outgoing::Message(ToPlugin::Open { .. }, _) = next {
             self.told = true;
         }
@@ -183,22 +232,49 @@ impl Session {
         self.shut(!waiting);
     }
 
-    /// This was longer than a frame may be: a response is told as too large, and anything else is passed over.
+    /// This was longer than a frame may be: a response is told as too large, and anything else is passed over, which the
+    /// person is told of when it was theirs.
     pub(crate) fn too_long(&mut self, message: ToPlugin) {
         self.may_reveal = false;
         if let ToPlugin::Http { request, .. } = message {
             self.queue.push_front(Outgoing::Message(ToPlugin::Http { request, outcome: HttpOutcome::TooLarge }, Vec::new()));
+            return;
+        }
+        let typed = Typed::of(&message);
+        if typed.as_ref().is_some_and(|t| !self.shows(t)) {
+            // Its field went meanwhile, and the text with it: there is nothing left to mend.
+            return;
+        }
+        self.untold |= matches!(message, ToPlugin::Input { .. } | ToPlugin::Event { .. });
+        self.unheard.extend(typed);
+        self.forget_files(&Outgoing::Message(message, Vec::new()));
+    }
+
+    /// Whether something the person did was passed over as too long, since this was asked last.
+    pub(crate) fn take_untold(&mut self) -> bool {
+        std::mem::take(&mut self.untold)
+    }
+
+    /// The plug-in was not told of these: it cannot name them.
+    fn forget_files(&mut self, dropped: &Outgoing) {
+        if let Outgoing::Message(ToPlugin::Event { event: Event::Dropped { files, .. } }, _) = dropped {
+            for f in files {
+                self.files.remove(&f.file);
+            }
         }
     }
 
     /// The plug-in ends: nothing more is handed to it, and it waits for nothing.
     pub(crate) fn drop_waiting(&mut self) {
+        self.untold = false;
         self.queue.clear();
         self.requests.clear();
     }
 
     fn shut(&mut self, tell: bool) {
         (self.open, self.told, self.may_reveal) = (false, false, false);
+        self.unheard.clear();
+        self.untold = false;
         self.tree = None;
         self.files.clear();
         self.pictures.clear();
@@ -222,20 +298,83 @@ impl Session {
 
     pub(crate) fn input(&mut self, text: &str) {
         if self.open {
-            self.send(ToPlugin::Input { text: text.to_string() }, Vec::new());
+            self.text(Typed::Input, ToPlugin::Input { text: text.to_string() });
         }
     }
 
-    /// Files dropped go through [`Session::drop_files`], which numbers them.
+    /// What is typed while a text from there still waits takes its place: the plug-in is told the whole of it each time.
+    /// One with something done after it stays, for that was done with that text.
+    ///
+    /// Beyond [`MAX_EVENTS`] too, or what is done next would be done with a text the person no longer sees: by one at most
+    /// for each place there is to type in, since nothing but texts comes then, and the ones of a field that went go with it
+    /// ([`Session::forget_texts`]).
+    fn text(&mut self, from: Typed, message: ToPlugin) {
+        let same = self.last_texts().enumerate().find_map(|(n, (at, typed))| (typed == from).then_some((n, at)));
+        match same {
+            Some((0, at)) => self.queue[at] = Outgoing::Message(message, Vec::new()),
+            // Texts from elsewhere came between: this is the newest now.
+            Some((_, at)) => {
+                self.queue.remove(at);
+                self.send(message, Vec::new());
+            }
+            None if self.has_room_for_an_event() || self.shows(&from) => self.send(message, Vec::new()),
+            None => {}
+        }
+    }
+
+    /// The texts that wait with nothing done after them, the newest first: where in the queue, and from where.
+    fn last_texts(&self) -> impl Iterator<Item = (usize, Typed)> + '_ {
+        let waiting = self.queue.iter().enumerate().rev().filter_map(|(at, o)| match o {
+            Outgoing::Message(m @ (ToPlugin::Input { .. } | ToPlugin::Event { .. }), _) => Some((at, m)),
+            _ => None,
+        });
+        waiting.map_while(|(at, m)| if matches!(m, ToPlugin::Event { event: Event::Submitted { .. } }) { None } else { Some((at, Typed::of(m)?)) })
+    }
+
+    /// Whether there is such a place to type in now.
+    fn shows(&self, typed: &Typed) -> bool {
+        match typed {
+            Typed::Input => true,
+            Typed::Field(id) => self.tree.as_ref().is_some_and(|t| t.find(id).is_some()),
+        }
+    }
+
+    /// The tree is another: the texts of fields it does not have are nobody's any more, unless something was done with
+    /// them.
+    fn forget_texts(&mut self) {
+        let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !self.shows(typed)).map(|(at, _)| at).collect();
+        // From the back, so that the places before stay.
+        for at in gone {
+            self.queue.remove(at);
+        }
+        let unheard = std::mem::take(&mut self.unheard);
+        self.unheard = unheard.into_iter().filter(|typed| self.shows(typed)).collect();
+    }
+
+    /// Files dropped go through [`Session::drop_files`], which numbers them. Passed over when [`MAX_EVENTS`] wait, but for
+    /// a field's text.
     pub(crate) fn event(&mut self, event: Event) {
-        if self.open && !matches!(event, Event::Dropped { .. }) {
+        if !self.open || matches!(event, Event::Dropped { .. }) {
+            return;
+        }
+        if let Event::Changed { id, .. } = &event {
+            self.text(Typed::Field(id.clone()), ToPlugin::Event { event });
+        } else if self.has_room_for_an_event() {
             self.send(ToPlugin::Event { event }, Vec::new());
         }
     }
 
+    fn has_room_for_an_event(&self) -> bool {
+        self.queue.iter().filter(|o| matches!(o, Outgoing::Message(ToPlugin::Input { .. } | ToPlugin::Event { .. }, _))).count() < MAX_EVENTS
+    }
+
     /// Files dropped on the drop zone `zone`: the ones its `accept` takes (and only the first unless `multiple`) are
-    /// numbered and told to the plug-in, with their paths. Nothing when the zone is not in the tree or takes none.
+    /// numbered and told to the plug-in, with their paths. Nothing when the zone is not in the tree or takes none, or
+    /// when [`MAX_EVENTS`] wait.
     pub(crate) fn drop_files(&mut self, zone: &str, files: Vec<Dropped>) {
+        if !self.has_room_for_an_event() {
+            return;
+        }
         let Some(Kind::DropZone { accept, multiple, .. }) = self.tree.as_ref().and_then(|t| t.find(zone)).map(|n| &n.kind) else {
             return;
         };
@@ -329,19 +468,22 @@ impl Session {
         Ok(own)
     }
 
-    /// Whether the plug-in still waits for the answer to a request it gave this number.
-    fn is_asked(&self, theirs: RequestId) -> bool {
-        self.requests.values().any(|(open, _)| *open == theirs)
+    /// Whether the plug-in still waited for the answer to a request it gave this number when it sent another: one it had
+    /// not been handed then is as good as open. That is the last thing it was handed at most, for it was done with
+    /// everything before that, and said so after what it had sent till then.
+    fn is_asked(&self, theirs: RequestId, sent: Sent) -> bool {
+        (!sent.since && self.answered == Some(theirs))
+            || self.requests.values().any(|(open, _)| *open == theirs)
             || self.queue.iter().any(|o| matches!(o, Outgoing::Message(m, _) | Outgoing::Own(m) if answers(m) == Some(theirs)))
     }
 
     /// One message of the plug-in's, asked for or not: what the program is to do about it, if anything.
     pub(crate) fn receive(&mut self, message: FromPlugin, payload: &[u8], sent: Sent) -> Result<Option<Action>, Fault> {
         message.check(payload.len()).map_err(Fault::Message)?;
-        if let Some(request) = asks(&message).filter(|r| self.is_asked(*r)) {
+        if let Some(request) = asks(&message).filter(|r| self.is_asked(*r, sent)) {
             return Err(Fault::Request(request));
         }
-        if !self.told || sent == Sent::BeforeThePanel {
+        if !self.told || !sent.in_panel {
             return match message {
                 FromPlugin::Notify { text, level } => Ok(Some(Action::Notify { text, level })),
                 FromPlugin::Read { request, .. } => self.answer(Pending::Read.failed(request)),
@@ -354,6 +496,7 @@ impl Session {
         let action = match message {
             FromPlugin::Ui { tree } => {
                 self.tree = Some(tree.clone());
+                self.forget_texts();
                 Action::Ui(tree)
             }
             FromPlugin::Read { request, file } => {
@@ -390,7 +533,7 @@ impl Session {
             }
             // A `Reveal` opens a window on the person's screen: once for something the person did, and not later.
             FromPlugin::Reveal { file } => {
-                if sent != Sent::Since || !std::mem::take(&mut self.may_reveal) {
+                if !sent.since || !std::mem::take(&mut self.may_reveal) {
                     return Ok(None);
                 }
                 Action::Reveal { path: self.written.get(&file).cloned().ok_or(Fault::Reveal(file))? }
@@ -403,6 +546,11 @@ impl Session {
         };
         Ok(Some(action))
     }
+}
+
+/// Whether `name` ends in `.` and `extension`, letter case aside, with something before it.
+fn has_extension(name: &str, extension: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, e)| !stem.is_empty() && e.eq_ignore_ascii_case(extension))
 }
 
 /// The number of the request this is.
@@ -427,6 +575,10 @@ mod tests {
     use ft_plugin_core::protocol::{Level, Method};
     use ft_plugin_core::ui::Node;
 
+    const SINCE: Sent = Sent { in_panel: true, since: true };
+    const BEFORE_THE_MESSAGE: Sent = Sent { in_panel: true, since: false };
+    const BEFORE_THE_PANEL: Sent = Sent { in_panel: false, since: false };
+
     fn tree() -> Tree {
         Tree { root: Node { id: "drop".into(), kind: Kind::DropZone { label: "drop".into(), accept: vec!["png".into()], multiple: true } } }
     }
@@ -439,7 +591,7 @@ mod tests {
     }
 
     fn ask(s: &mut Session, message: FromPlugin) -> Option<Action> {
-        s.receive(message, &[], Sent::Since).unwrap()
+        s.receive(message, &[], SINCE).unwrap()
     }
 
     /// Opened, with its tree, and nothing waiting.
@@ -475,7 +627,7 @@ mod tests {
         let file = drop_one(&mut s);
         let Some(Action::Read { request, path, .. }) = ask(&mut s, read(70, file)) else { panic!() };
         assert_eq!(path, dropped("a.PNG").path);
-        assert_eq!(s.receive(read(70, file), &[], Sent::Since), Err(Fault::Request(RequestId(70))), "still open");
+        assert_eq!(s.receive(read(70, file), &[], SINCE), Err(Fault::Request(RequestId(70))), "still open");
         s.saved(request, SaveOutcome::Saved);
         assert!(s.hand_over().is_none(), "an answer of another kind is not one");
         s.file_read(request, FileOutcome::Data { size: 9 }, vec![1, 2, 3]);
@@ -493,14 +645,14 @@ mod tests {
         let Some(Action::Http { target, wait, after, .. }) = ask(&mut s, http) else { panic!() };
         assert_eq!((target.host.as_str(), wait.as_secs(), after.as_secs()), ("any.example", u64::from(protocol::DEFAULT_WAIT), 2));
         let write = FromPlugin::Write { request: RequestId(2), name: "a.png".into(), beside: None };
-        assert!(matches!(s.receive(write, b"x", Sent::Since), Ok(Some(Action::Write { .. }))));
+        assert!(matches!(s.receive(write, b"x", SINCE), Ok(Some(Action::Write { .. }))));
     }
 
     #[test]
     fn a_reveal_is_one_for_each_event_and_passed_over_at_any_other_time() {
         let mut s = opened();
         let write = FromPlugin::Write { request: RequestId(1), name: "a.png".into(), beside: None };
-        let Ok(Some(Action::Write { request, .. })) = s.receive(write, b"x", Sent::Since) else { panic!() };
+        let Ok(Some(Action::Write { request, .. })) = s.receive(write, b"x", SINCE) else { panic!() };
         s.written(request, Ok(r"C:\out\a (1).png".into()));
         let ToPlugin::Written { outcome: WriteOutcome::Written { file, name }, .. } = handed(&mut s) else { panic!() };
         assert_eq!(name, "a (1).png");
@@ -509,7 +661,7 @@ mod tests {
         let click = || Event::Clicked { id: "x".into() };
         s.event(click());
         handed(&mut s);
-        assert_eq!(s.receive(reveal.clone(), &[], Sent::BeforeTheMessage), Ok(None), "sent before the click, and taken after");
+        assert_eq!(s.receive(reveal.clone(), &[], BEFORE_THE_MESSAGE), Ok(None), "sent before the click, and taken after");
         assert_eq!(ask(&mut s, reveal.clone()), Some(Action::Reveal { path: r"C:\out\a (1).png".into() }));
         assert_eq!(ask(&mut s, reveal.clone()), None, "a second one");
         s.event(click());
@@ -522,7 +674,7 @@ mod tests {
         assert_eq!(ask(&mut s, reveal), None, "for an event it was not told");
         s.event(click());
         handed(&mut s);
-        assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[], Sent::Since), Err(Fault::Reveal(FileId(99))));
+        assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[], SINCE), Err(Fault::Reveal(FileId(99))));
     }
 
     #[test]
@@ -530,7 +682,7 @@ mod tests {
         let mut s = opened();
         let file = drop_one(&mut s);
         let Some(Action::Read { request: old, .. }) = ask(&mut s, read(1, file)) else { panic!() };
-        s.receive(FromPlugin::Picture { picture: PictureId(1) }, &[0; 10], Sent::Since).unwrap();
+        s.receive(FromPlugin::Picture { picture: PictureId(1) }, &[0; 10], SINCE).unwrap();
         s.input("typed and not handed over");
         s.close();
         s.close();
@@ -562,7 +714,7 @@ mod tests {
         assert!(s.is_open());
         handed(&mut s);
         for message in [FromPlugin::Ui { tree: tree() }, FromPlugin::Close] {
-            assert_eq!(s.receive(message, &[], Sent::BeforeThePanel), Ok(None), "read before the panel opened, and taken after");
+            assert_eq!(s.receive(message, &[], BEFORE_THE_PANEL), Ok(None), "read before the panel opened, and taken after");
         }
         assert!(s.is_open() && s.tree().is_none());
         assert!(ask(&mut s, FromPlugin::Ui { tree: tree() }).is_some());
@@ -593,7 +745,7 @@ mod tests {
         for i in 0..64 {
             assert_eq!(ask(&mut s, read(i, FileId(1))), None);
         }
-        assert_eq!(s.receive(read(64, FileId(1)), &[], Sent::Since), Err(Fault::Replies));
+        assert_eq!(s.receive(read(64, FileId(1)), &[], SINCE), Err(Fault::Replies));
     }
 
     #[test]
@@ -602,14 +754,14 @@ mod tests {
             let mut s = Session::new(Limits::default());
             s.open(record);
             s.hand_over();
-            assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new", Sent::Since).unwrap().is_some(), saves);
+            assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new", SINCE).unwrap().is_some(), saves);
         }
         let mut s = Session::new(Limits { frame_bytes: wire::HEADER + wire::MAX_JSON + 10, ..Limits::default() });
         s.open(Some(Record::Data(vec![1; 11])));
         assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Open { api: API, record: Some(RecordOutcome::Failed) }, vec![])), "longer than this host hands over");
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new", Sent::Since), Ok(None));
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new", SINCE), Ok(None));
         let mut s = opened();
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], Sent::Since), Ok(None));
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], SINCE), Ok(None));
         assert_eq!(handed(&mut s), ToPlugin::Saved { request: RequestId(1), outcome: SaveOutcome::TooLarge });
     }
 
@@ -626,21 +778,21 @@ mod tests {
     fn so_many_requests_may_be_open() {
         let mut s = opened();
         for i in 0..MAX_REQUESTS as u32 {
-            assert!(s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", Sent::Since).unwrap().is_some());
+            assert!(s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", SINCE).unwrap().is_some());
         }
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", Sent::Since), Err(Fault::Requests));
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", SINCE), Err(Fault::Requests));
     }
 
     #[test]
     fn answers_not_handed_over_count_as_requests_and_their_bytes_are_bounded() {
         let mut s = opened();
         for i in 0..MAX_REQUESTS as u32 {
-            let Some(Action::Save { request, .. }) = s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", Sent::Since).unwrap() else { panic!() };
+            let Some(Action::Save { request, .. }) = s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", SINCE).unwrap() else { panic!() };
             s.saved(request, SaveOutcome::Saved);
         }
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", Sent::Since), Err(Fault::Requests));
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", SINCE), Err(Fault::Requests));
         handed(&mut s);
-        assert!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", Sent::Since).is_ok());
+        assert!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", SINCE).is_ok());
 
         let mut s = Session::new(Limits { frame_bytes: wire::HEADER + wire::MAX_JSON + 10, ..Limits::default() });
         s.open(None);
@@ -664,23 +816,223 @@ mod tests {
         let file = drop_one(&mut s);
         let Some(Action::Read { request, .. }) = ask(&mut s, read(1, file)) else { panic!() };
         let again = Err(Fault::Request(RequestId(1)));
-        assert_eq!(s.receive(read(1, FileId(99)), &[], Sent::Since), again, "a file that is not there");
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], Sent::Since), again);
+        assert_eq!(s.receive(read(1, FileId(99)), &[], SINCE), again, "a file that is not there");
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], SINCE), again);
         s.file_read(request, FileOutcome::Missing, vec![]);
-        assert_eq!(s.receive(read(1, file), &[], Sent::Since), again, "answered, and the answer not handed over");
+        assert_eq!(s.receive(read(1, file), &[], SINCE), again, "answered, and the answer not handed over");
         handed(&mut s);
-        assert!(s.receive(read(1, file), &[], Sent::Since).is_ok());
+        assert!(s.receive(read(1, file), &[], SINCE).is_ok());
+    }
+
+    #[test]
+    fn a_number_used_again_before_its_answer_was_handed_over_is_one_still_open() {
+        let mut s = opened();
+        let file = drop_one(&mut s);
+        let Some(Action::Read { request, .. }) = ask(&mut s, read(1, file)) else { panic!() };
+        s.done();
+        s.file_read(request, FileOutcome::Missing, vec![]);
+        handed(&mut s);
+        // Two with one number were on their way; the second is looked at once the first is answered.
+        assert_eq!(s.receive(read(1, file), &[], BEFORE_THE_MESSAGE), Err(Fault::Request(RequestId(1))));
+        assert!(matches!(ask(&mut s, read(1, file)), Some(Action::Read { .. })), "but it may be, once it has the answer");
+        // With no panel the answer is the host's own.
+        let mut s = Session::new(Limits::default());
+        assert_eq!(s.receive(read(2, file), &[], BEFORE_THE_PANEL), Ok(None));
+        handed(&mut s);
+        assert_eq!(s.receive(read(2, file), &[], BEFORE_THE_PANEL), Err(Fault::Request(RequestId(2))));
+        assert_eq!(s.receive(read(2, file), &[], Sent { in_panel: false, since: true }), Ok(None));
+    }
+
+    #[test]
+    fn what_is_typed_while_the_plug_in_is_at_work_takes_the_place_of_what_waits() {
+        let mut s = opened();
+        for text in ["a", "ab", "abc"] {
+            s.input(text);
+        }
+        for (id, value) in [("x", "1"), ("x", "12"), ("y", "2")] {
+            s.event(Event::Changed { id: id.into(), value: value.into() });
+        }
+        s.input("d");
+        let changed = |id: &str, value: &str| ToPlugin::Event { event: Event::Changed { id: id.into(), value: value.into() } };
+        for expected in [changed("x", "12"), changed("y", "2"), ToPlugin::Input { text: "d".into() }] {
+            assert_eq!(handed(&mut s), expected);
+        }
+        assert!(!s.has_work());
+    }
+
+    #[test]
+    fn so_many_events_may_wait_and_the_newest_text_among_them() {
+        let mut s = opened();
+        for i in 0..3 * MAX_EVENTS {
+            s.input(&i.to_string());
+            s.event(Event::Clicked { id: "x".into() });
+            s.drop_files("drop", vec![dropped("a.png")]);
+        }
+        assert!(s.queue.len() <= MAX_EVENTS + 1, "{}", s.queue.len());
+        assert!(s.files.len() <= MAX_EVENTS, "one that is not told is not kept");
+        let texts: Vec<_> = s.queue.iter().filter_map(|o| if let Outgoing::Message(ToPlugin::Input { text }, _) = o { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts.last(), Some(&(3 * MAX_EVENTS - 1).to_string()));
+
+        // What was done with a text is told after that text, however full it is, and with answers in between.
+        let mut s = opened();
+        let click = || Event::Clicked { id: "apply".into() };
+        s.input("one");
+        (0..2 * MAX_EVENTS).for_each(|_| s.event(click()));
+        s.input("two");
+        s.receive(read(1, FileId(99)), &[], SINCE).unwrap();
+        s.input("three");
+        s.event(click());
+        assert_eq!(handed(&mut s), ToPlugin::Input { text: "one".into() });
+        for _ in 1..MAX_EVENTS {
+            assert_eq!(handed(&mut s), ToPlugin::Event { event: click() });
+        }
+        assert_eq!(handed(&mut s), ToPlugin::Input { text: "three".into() });
+        assert!(matches!(handed(&mut s), ToPlugin::File { .. }) && !s.has_work());
+    }
+
+    /// The tree now has components with these ids.
+    fn show(s: &mut Session, ids: &[&str]) {
+        let children = ids.iter().map(|id| Node { id: id.to_string(), ..tree().root }).collect();
+        ask(s, FromPlugin::Ui { tree: Tree { root: Node { id: "all".into(), kind: Kind::Column { children } } } });
+    }
+
+    /// Handed over, and found to be too long.
+    fn refused(s: &mut Session) {
+        let message = handed(s);
+        s.too_long(message);
+    }
+
+    #[test]
+    fn nothing_is_done_with_the_text_before_one_that_was_too_long() {
+        let click = || Event::Clicked { id: "apply".into() };
+        let mut s = opened();
+        s.input("long");
+        s.event(click());
+        s.event(Event::Changed { id: "other".into(), value: "x".into() });
+        s.drop_files("drop", vec![dropped("a.png")]);
+        s.input("short");
+        s.event(click());
+        refused(&mut s);
+        assert!(s.take_untold() && !s.take_untold());
+        assert!(matches!(handed(&mut s), ToPlugin::Event { event: Event::Changed { .. } }));
+        assert_eq!(handed(&mut s), ToPlugin::Input { text: "short".into() });
+        assert!(s.files.is_empty(), "the drop was not told either");
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: click() });
+
+        // A field's, until its next text or until it is gone.
+        for gone in [false, true] {
+            show(&mut s, &["f"]);
+            s.event(Event::Submitted { id: "f".into(), value: "long".into() });
+            refused(&mut s);
+            s.event(click());
+            assert!(s.hand_over().is_none());
+            if gone {
+                ask(&mut s, FromPlugin::Ui { tree: tree() });
+            } else {
+                s.event(Event::Changed { id: "f".into(), value: "ok".into() });
+                handed(&mut s);
+            }
+            s.event(click());
+            assert_eq!(handed(&mut s), ToPlugin::Event { event: click() }, "{gone}");
+        }
+    }
+
+    #[test]
+    fn each_text_that_was_too_long_has_to_be_mended() {
+        let click = || Event::Clicked { id: "apply".into() };
+        let mut s = opened();
+        show(&mut s, &["f"]);
+        s.input("long");
+        s.event(Event::Changed { id: "f".into(), value: "long".into() });
+        refused(&mut s);
+        refused(&mut s);
+        s.event(Event::Submitted { id: "f".into(), value: "ok".into() });
+        s.event(click());
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Changed { id: "f".into(), value: "ok".into() } }, "its text, and no more");
+        assert!(s.hand_over().is_none(), "the other's is not mended");
+        s.input("ok");
+        assert_eq!(handed(&mut s), ToPlugin::Input { text: "ok".into() });
+        s.event(click());
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: click() });
+    }
+
+    #[test]
+    fn the_newest_text_of_every_field_waits_though_nothing_else_has_room() {
+        let changed = |id: &str, value: &str| Event::Changed { id: id.into(), value: value.into() };
+        let click = || Event::Clicked { id: "apply".into() };
+        let mut s = opened();
+        show(&mut s, &["a", "b"]);
+        s.event(changed("a", "before"));
+        (0..2 * MAX_EVENTS).for_each(|_| s.event(click()));
+        for n in 0..50 {
+            s.event(changed("a", &format!("a{n}")));
+            s.event(changed("b", &format!("b{n}")));
+            s.input(&n.to_string());
+        }
+        s.event(click());
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: changed("a", "before") }, "the clicks were made with it");
+        for _ in 1..MAX_EVENTS {
+            assert_eq!(handed(&mut s), ToPlugin::Event { event: click() });
+        }
+        s.event(click());
+        let last: Vec<_> = std::iter::from_fn(|| s.has_work().then(|| handed(&mut s))).collect();
+        let text = |event| ToPlugin::Event { event };
+        assert_eq!(last, [text(changed("a", "a49")), text(changed("b", "b49")), ToPlugin::Input { text: "49".into() }, text(click())]);
+    }
+
+    #[test]
+    fn a_text_whose_field_went_while_it_waited_needs_no_mending() {
+        let mut s = opened();
+        // Something was done with it, so it is still told.
+        s.event(Event::Changed { id: "gone".into(), value: "long".into() });
+        s.event(Event::Clicked { id: "apply".into() });
+        ask(&mut s, FromPlugin::Ui { tree: tree() });
+        refused(&mut s);
+        assert!(!s.take_untold());
+        assert!(matches!(handed(&mut s), ToPlugin::Event { event: Event::Clicked { .. } }));
+    }
+
+    #[test]
+    fn texts_of_fields_that_come_and_go_do_not_pile_up() {
+        let changed = |id: &str| Event::Changed { id: id.into(), value: "x".into() };
+        let mut s = opened();
+        s.input("typed");
+        for n in 0..3 * MAX_EVENTS {
+            let id = format!("f{n}");
+            show(&mut s, &[&id, "stays"]);
+            s.event(changed(&id));
+            s.event(changed("stays"));
+        }
+        let last = format!("f{}", 3 * MAX_EVENTS - 1);
+        let rest: Vec<_> = std::iter::from_fn(|| s.has_work().then(|| handed(&mut s))).collect();
+        assert_eq!(rest, [ToPlugin::Input { text: "typed".into() }, ToPlugin::Event { event: changed(&last) }, ToPlugin::Event { event: changed("stays") }]);
+        // Nor does one that is nowhere, once there is no room.
+        (0..MAX_EVENTS).for_each(|_| s.event(Event::Clicked { id: "apply".into() }));
+        s.event(changed("nowhere"));
+        assert_eq!(s.queue.len(), MAX_EVENTS);
+    }
+
+    #[test]
+    fn files_the_plug_in_was_not_told_of_are_not_kept() {
+        let mut s = opened();
+        drop_one(&mut s);
+        for _ in 0..3 {
+            s.drop_files("drop", vec![dropped("a.png"), dropped("b.png")]);
+            refused(&mut s);
+        }
+        assert_eq!(s.files.len(), 1);
+        assert!(s.take_untold());
     }
 
     #[test]
     fn pictures_are_bounded_by_number_and_by_bytes() {
         let mut s = opened();
         for i in 0..MAX_PICTURES as u32 {
-            s.receive(FromPlugin::Picture { picture: PictureId(i) }, &[1], Sent::Since).unwrap();
+            s.receive(FromPlugin::Picture { picture: PictureId(i) }, &[1], SINCE).unwrap();
         }
-        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(999) }, &[1], Sent::Since), Err(Fault::Pictures));
-        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &[1, 2], Sent::Since), Ok(Some(Action::Picture(PictureId(0)))));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(999) }, &[1], SINCE), Err(Fault::Pictures));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &[1, 2], SINCE), Ok(Some(Action::Picture(PictureId(0)))));
         assert_eq!(s.picture_bytes(), MAX_PICTURES + 1);
-        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &vec![0; Limits::default().picture_bytes], Sent::Since), Err(Fault::Pictures));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &vec![0; Limits::default().picture_bytes], SINCE), Err(Fault::Pictures));
     }
 }

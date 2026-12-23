@@ -1,16 +1,14 @@
-# 08-plugins: every plug-in is a native process (design, 2026-12-23)
+# 08-plugins: every plug-in is a native process (2026-12-23)
 
-State: design. Built so far: the process code of section 4 (`ft-win-common::child`, which the screenshot helper uses too), and
-the protocol, the SDK and the host of sections 3 and 4 (`ft-plugin-core::process`, `ft-plugin-guest::run`,
-`ft-plugin-host::native`). The program still runs WebAssembly plug-ins.
+State: built, but for background plug-ins, plug-ins without a panel, and what 已安装 shows of a running one (section 8, pull
+request 4). Until then `panel` and `background` are read and shown, and every plug-in runs as a panel one.
 
 The owner's ruling of 2026-12-23: plug-ins stop being WebAssembly modules in a sandbox and become native programs, each in
 a process of its own. There is **one kind** of plug-in: no isolated level beside a trusted one, and no second runtime.
 Safety rests on the store (open source, review, the owner's signature), not on a technical fence.
 
-This replaces `design.md`'s sections 5 to 7 (the module ABI, the engine, the sandbox) and the `permissions` of its sections
-2 and 3. The interface tree (section 4), the panel (`panel.md`) and the store's index, package and install steps
-(`store.md`) stay, with the changes listed here.
+It replaced the module ABI, the engine, the sandbox and the permissions. The interface tree (`design.md`, section 4), the
+panel (`panel.md`) and the store's index, package and install steps (`store.md`) stay, with the changes listed here.
 
 Sources: this repository, measurements of its own plug-ins (section 9), and Microsoft's documentation where named.
 
@@ -40,7 +38,7 @@ section 4 reuses.
 | --- | --- | --- |
 | `api` | 1 | 2. Nothing else loads |
 | `entry` | A `.wasm` file | A `.exe` file, same name rules |
-| `permissions` | `files`, `net` | Gone. A manifest or index entry with a non-empty one is refused, so nobody takes it for a limit |
+| `permissions` | `files`, `net` | Gone. A manifest or index entry with any name in it is refused, also one with an empty list, so nobody takes it for a limit |
 | `panel` | | `true` by default. `false`: choosing the row starts the plug-in and hides the input window |
 | `background` | | `false` by default. `true`: kept running with FinalTools, unless the person turns that off |
 
@@ -63,7 +61,12 @@ is what a background plug-in, a timer or a long piece of work on a thread needs.
 
 **`done` keeps the host's order.** After handling a host message the plug-in's SDK sends `done`, and the host sends the next
 message only then. So what `PluginLoop` does now stays true: typed text waiting for a busy plug-in is merged, an event made
-on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Frames sent unasked may come between.
+on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Frames sent unasked may come between, and one that
+sends them all the time is still handed what waits for it: after each look at what it sent, a waiting message goes first.
+
+**A text or a drop longer than a frame** is not handed over, and the person is told 内容过长，插件没有收到，请减少后再试. Until
+the plug-in has the next text from each field that had one, a click or a drop is not handed over either: it would be done with a text
+the person no longer sees. A text submitted meanwhile is handed over as one that changed.
 
 | Host to plug-in, new | |
 | --- | --- |
@@ -96,6 +99,7 @@ was handed over is not for that panel either.
 place of the WebAssembly exports. `Plugin` gains `theme` and `quit`, which do nothing unless written. A thread reads the input,
 so a busy plug-in can ask `Host::quitting()`. `Host::remote()` gives a handle other threads may send through. What the plug-in
 prints goes nowhere instead of into the frames. A panic is written to `data_dir/crash.txt`, since standard error goes nowhere.
+A message longer than a frame may be ends the process the same way, on any thread: nobody would answer it.
 
 ## 4. The process
 
@@ -107,12 +111,12 @@ FinalTools, and a writer thread with a bounded queue. That code moves to `ft-win
 | Command | The full path of `entry` in the plug-in's folder, no shell, no search, no console window |
 | Working folder | The data folder. Never the plug-in's own: a working folder is held open, and the installer could not rename it |
 | Job | One per plug-in, `KILL_ON_JOB_CLOSE`, so its own helpers (an `ffmpeg`) end with it and nothing outlives FinalTools |
-| Leaving the job | `BREAKAWAY_OK`, so a program the person meant to keep open can be started outside it. The SDK's call for it is `outlive`; without it, closing a panel would close that program |
+| Leaving the job | `BREAKAWAY_OK`, so a program the person meant to keep open can be started outside it. The SDK's call for it is `outlive`, which takes the program's other creation flags as well, since a command has one set of them; without it, closing a panel would close that program |
 | Foreground | `AllowSetForegroundWindow` for the plug-in's process before `open` and before an event, as for the screenshot process |
 | Close | `close` (not to one still at work), then `quit`, then two seconds (today's `CLOSE_GRACE`), then the job is ended |
 | Start | No `ready` for 30 seconds: it is ended |
-| Hang | No `done` for 120 seconds (today's limit): 插件没有响应, and it is ended. Closing its panel ends a busy panel plug-in at once, as now |
-| Crash | The pipe closes without `quit`: the panel closes with 插件意外退出. FinalTools goes on |
+| Hang | No `done` for 120 seconds (today's limit): 插件处理超时，已停止, and it is ended; the panel stays to say so. Closing its panel ends a busy panel plug-in at once, as now |
+| Crash | The pipe closes without `quit`: the panel stays to say 插件意外退出, until the person closes it. FinalTools goes on |
 
 Fuel slices, memory and table limits go with the engine. The bounds on what a plug-in can make **the host** hold stay: frame
 sizes, pictures, requests on their way, `Books`. Answers wait for a plug-in that is still at work: they count as requests on
@@ -129,16 +133,24 @@ count from now on; background plug-ins get `quit` before the installer starts.
 
 ## 5. Installing, and what the person is told
 
-- **Package.** `entry` must begin with `MZ` and be a 64-bit Windows program, in place of the `\0asm` check. The limits stay
+- **Package.** `entry` must begin with `MZ` and be a 64-bit Windows program, whole and laid out to be loaded. The limits stay
   (64 MiB a file, 96 MiB in all). Other files may lie beside it, DLLs among them.
 - **Before any change on disk** the process is ended and its exit waited for. `withdraw` stops it today without waiting, which
   was enough while the module was only read into memory. A running program does not stop the folder's rename (tried,
-  section 9), so without the wait the old version would run on, unseen, beside the new one.
+  section 9), so without the wait the old version would run on, unseen, beside the new one. Where the process does not go,
+  nothing is changed and the person is told to try again. A rename does fail while the virus
+  scanner reads a program just written, so it is tried again for up to two seconds.
 - **What the store says.** 插件在沙盒中运行，只能读取你交给它的文件 is no longer true and goes, here and in both READMEs. In its place,
   before 安装: **插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。** A background plug-in adds: 会在后台持续运行.
 - **An update that becomes a background plug-in** asks first, as an update that added permissions did.
-- **A folder put there by hand** (no `.install` mark from the store) is listed with 不是从商店安装 and is not started until the
-  person allows it once. The answer is kept in `plugins.json` with that folder's mark.
+- **A folder the store did not put there** is listed with 不是从商店安装 and is not started until the person allows it once.
+  Which ones the store made is what `plugins.json` says (`placed`), not the mark in the folder: a folder copied from
+  elsewhere brings its mark along. The answer is for the folder the page showed and no other: one that changed since is not
+  allowed but shown again. Both `placed` and the answer hold the folder's mark and its place on the disk (volume, file number
+  and time of making, which a rename keeps and a copy has not). FAT has no such number, so plug-ins do not run from a data
+  folder on it; the one FinalTools makes is on the system's drive, which is never FAT. Marks, manifest and answer are looked at once
+  more right before a start, with the program held open so that neither it nor its folder is replaced until it runs. A
+  `plugins.json` that cannot be read starts nothing.
 - **已安装** shows for each running plug-in its memory and 结束, and for a background one the switch 在后台运行. The memory is
   read only while the page is open.
 
@@ -150,7 +162,10 @@ account, so it does not keep out a program that runs as that account (`panel.md`
 
 `plugin-data/<id>/` in the data folder, made at the first `hello`: for a database or a cache, which the 8 MiB record is not
 for. It is the plug-in's to fill. It is removed with the plug-in, by the rules that remove `plugin-data/<id>.bin`, and only
-after the process has ended. It is not part of a settings backup.
+after the process has ended. Before a removal, the installation it belongs to (its mark and its folder's place) is written to
+`plugin-data/<id>.stale`; where that fails, nothing is removed. The note goes with the folder. While it is there, no
+other installation is made over it or started before the folder is away, whatever kept it from being moved; and
+a removal cut short before it began leaves the plug-in its folder. It is not part of a settings backup.
 
 ## 7. Publishing: the program people run is the source that was reviewed
 
@@ -228,12 +243,12 @@ Also tried: a plug-in's folder can be renamed while its program runs.
 
 ## 10. Tests
 
-- **Model.** API 2 manifests off each rule; a non-empty `permissions` refused; an index with both APIs read by the old rules and
+- **Model.** API 2 manifests off each rule; a `permissions` with anything in it refused; an index with both APIs read by the old rules and
   the new.
 - **Host**, with the echo program: messages split across reads, a length over the limit, a frame unasked in the middle of an
   answer, `done` missing, a crash before `ready`, a crash while a panel is open, a helper process gone with the job, a
   program started outside the job left alone.
-- **Store.** Each package refusal; the process gone before the first rename; a hand-made folder not started; the move of section 8.
+- **Store.** Each package refusal; the process gone before the first rename; a hand-made folder not started, nor a copy of one that is allowed, mark and all; the move of section 8.
 - **App.** `busy` with a background plug-in idle and at work; restarts and their end; a summon while it runs.
 - **By hand**, before release: both plug-ins through their whole use, then an upgrade from 0.6.0 with an OpenAI key saved.
 

@@ -1,5 +1,5 @@
 //! A plug-in store of one's own, for the walk by hand (`docs/08-plugins/store.md`, section 8): a key pair made here,
-//! a shell plug-in (an empty WebAssembly module) packed and listed in a signed index, all written into the folder
+//! a shell plug-in (a manifest, and this example's own program under it) packed and listed in a signed index, all written into the folder
 //! given, and served on a loopback port until the process is ended. The lines printed go into `store-test.txt` in
 //! the data folder of a `desktop-tests` build.
 //!
@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 
-use ft_plugin_core::manifest::{self, FileAccess, Manifest, Permissions};
+use ft_plugin_core::manifest::{self, Manifest};
 use ft_plugin_store::index::{self, EntryFile, File, PackageFile};
 use ft_plugin_store::zip;
 use ft_update_core::hex;
@@ -28,21 +28,25 @@ fn main() {
     let port = listener.local_addr().expect("the address").port();
     let releases = format!("http://127.0.0.1:{port}/r");
 
-    // The shell plug-in: a manifest and an empty module, with a licence file, deflated.
+    // The shell plug-in: a manifest and a program that is no plug-in (this one: started without a folder it ends at
+    // once), with a licence file, deflated.
     let m = Manifest {
         api: ft_plugin_core::API,
         id: "shell".into(),
         name: "空壳插件".into(),
         version: "0.1.0".into(),
         author: "FinalTools".into(),
-        description: "走查用的空壳插件：只有清单和一个空模块。".into(),
+        description: "走查用的空壳插件：只有清单和一个不会响应的程序。".into(),
         keywords: vec!["shell".into(), "空壳".into()],
-        entry: "shell.wasm".into(),
-        permissions: Permissions { files: vec![FileAccess::Read], net: vec![] },
+        entry: "shell.exe".into(),
+        permissions: Default::default(),
+        panel: true,
+        background: false,
         icon: None,
     };
     let text = manifest::encode(&m);
-    let package = zip::write(&[(manifest::FILE, text.as_bytes()), ("shell.wasm", b"\0asm\x01\0\0\0"), ("LICENSE", b"MIT OR Apache-2.0")], true);
+    let program = std::env::current_exe().and_then(std::fs::read).expect("this program's own file");
+    let package = zip::write(&[(manifest::FILE, text.as_bytes()), ("shell.exe", &program), ("LICENSE", b"MIT OR Apache-2.0")], true);
     let entry = EntryFile {
         id: m.id.clone(),
         name: m.name.clone(),
@@ -52,6 +56,8 @@ fn main() {
         api: m.api,
         keywords: m.keywords.clone(),
         permissions: m.permissions.clone(),
+        panel: m.panel,
+        background: m.background,
         icon: None,
         package: PackageFile { url: format!("{releases}/download/shell-v0.1.0/shell-0.1.0.zip"), size: package.len() as u64, sha256: hex::encode(&sha256(&package).expect("a hash")) },
     };

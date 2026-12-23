@@ -1,6 +1,7 @@
 //! What a plug-in asked the program to keep for it (`Save`, handed back with the next `Open`): one file a plug-in,
 //! `plugin-data/<id>.bin` in the data folder, beside `plugins/` and not in it, since an update replaces the plug-in's
-//! own folder whole.
+//! own folder whole. Beside it `plugin-data/<id>/`, which the plug-in's program works in and fills as it likes; it goes
+//! with the plug-in, as the file does.
 //!
 //! The file is encrypted for the person's Windows account (DPAPI, with the plug-in's id mixed in): it may hold a key
 //! the person typed. Inside, the bytes follow the mark of the installation that saved them
@@ -44,6 +45,11 @@ fn disk() -> MutexGuard<'static, ()> {
     DISK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether this is a mark of this module's.
+fn is_own(mark: &str) -> bool {
+    mark.strip_prefix(OWN).is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Where one plug-in's record is, and the installation it belongs to: one panel's, which reads the record when it
 /// opens and saves it after.
 #[derive(Clone, Debug)]
@@ -61,6 +67,11 @@ fn file_of(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join(FOLDER).join(format!("{id}.bin"))
 }
 
+/// The folder plug-in `id`'s program works in.
+pub fn folder_of(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join(FOLDER).join(id)
+}
+
 impl Keeper {
     pub fn new(data_dir: &Path, id: &str) -> Keeper {
         let folder = install::plugin_dir(&install::folder(data_dir), id);
@@ -71,13 +82,12 @@ impl Keeper {
     /// installer's; `None` when neither was made yet. An error when that cannot be told: a record saved under no mark would be taken for another
     /// installation's once the mark is read again.
     fn installation(&self) -> io::Result<Option<String>> {
-        let longest = OWN.len() + 32;
-        match StdFs.read(&self.folder.join(OWN_MARK), longest) {
+        match StdFs.read(&self.folder.join(OWN_MARK), OWN.len() + 32) {
             Ok(bytes) => String::from_utf8(bytes)
                 .ok()
-                .filter(|m| m.len() == longest && m.strip_prefix(OWN).is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit())))
+                .filter(|m| is_own(m))
                 .map(Some)
-                .ok_or_else(|| io::Error::other(format!("{OWN_MARK} in its folder is not a mark"))),
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{OWN_MARK} in its folder is not a mark"))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => install::read_mark(&StdFs, &self.folder),
             Err(e) => Err(e),
         }
@@ -251,6 +261,142 @@ pub fn mark_of(data_dir: &Path, id: &str) -> Option<String> {
     Keeper::new(data_dir, id).installation().ok().flatten()
 }
 
+/// The mark in the folder of plug-in `id`, which the person allows to run; one of this module's is made if there is none.
+pub fn marked(data_dir: &Path, id: &str) -> io::Result<String> {
+    let _disk = disk();
+    let keeper = Keeper::new(data_dir, id);
+    keeper.installation()?.map_or_else(|| keeper.mark_folder(), Ok)
+}
+
+/// What a folder set aside ends with, after the plug-in's id and a number.
+const GONE: &str = "gone";
+/// The note beside a folder a program works in: the installation that was to be removed, whose folder it is
+/// ([`installed_as`]), or [`REMOVED`]. Under any other installation nothing works in it until it is away.
+const STALE: &str = "stale";
+/// In the note: whose it is is gone for certain, or never had a mark. No installation is this.
+const REMOVED: &str = "-";
+/// Longer than any note.
+const MAX_NOTE: usize = 128;
+
+fn stale_of(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join(FOLDER).join(format!("{id}.{STALE}"))
+}
+
+/// Plug-in `id` as it is installed now: its mark, and which folder it is, for a copy put in its place later brings the
+/// mark along. None when it has no mark, or one that is none.
+fn installed_as(data_dir: &Path, id: &str) -> io::Result<Option<String>> {
+    let keeper = Keeper::new(data_dir, id);
+    match keeper.installation() {
+        Ok(Some(mark)) => Ok(Some(install::folder_name(&mark, &StdFs.place(&keeper.folder)?))),
+        Ok(None) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether this is what [`installed_as`] says of some plug-in, whole.
+fn is_installed_as(of: &str) -> bool {
+    of.split_once(' ').is_some_and(|(mark, place)| (is_own(mark) || install::is_mark(mark)) && ft_win_common::files::is_place(place))
+}
+
+/// The note, if there is one; what is not text is none that [`settle`] understands.
+fn noted(data_dir: &Path, id: &str) -> io::Result<Option<String>> {
+    match StdFs.read(&stale_of(data_dir, id), MAX_NOTE) {
+        Ok(bytes) => Ok(Some(String::from_utf8(bytes).unwrap_or_default())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The note written whole, over the one before.
+fn note(data_dir: &Path, id: &str, of: &str) -> io::Result<()> {
+    let stale = stale_of(data_dir, id);
+    let temp = data_dir.join(FOLDER).join(format!("{id}.{STALE}.tmp"));
+    let done = std::fs::File::create(&temp).and_then(|mut f| f.write_all(of.as_bytes()).and_then(|()| f.sync_all())).and_then(|()| move_over(&temp, &stale));
+    if done.is_err() {
+        if let Err(e) = delete(&temp) {
+            log(&format!("plugins: what a failed note on {id} left could not be deleted ({e})"));
+        }
+    }
+    done
+}
+
+/// Plug-in `id` is about to be removed: whose the folder is that its program worked in is written down first, so that no
+/// later installation is given it, whatever keeps it from being set aside then. An error when that cannot be, or whose it
+/// is cannot be told now: the plug-in is not to be removed. Whether a note was made: a removal that does not come about takes it back then ([`stays`]).
+pub fn leaves(data_dir: &Path, id: &str) -> io::Result<bool> {
+    let there = match std::fs::symlink_metadata(folder_of(data_dir, id)) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    // One that is there already is of an installation before this one, which never worked in the folder then.
+    if !there || noted(data_dir, id)?.is_some() {
+        return Ok(false);
+    }
+    note(data_dir, id, installed_as(data_dir, id)?.as_deref().unwrap_or(REMOVED)).map(|()| true)
+}
+
+/// Plug-in `id` was not removed after all: its folder stays its own.
+pub fn stays(data_dir: &Path, id: &str) {
+    // One that will not go does no harm: it names the installation that is there.
+    if let Err(e) = delete(&stale_of(data_dir, id)) {
+        log(&format!("plugins: the note on the folder of {id} could not be deleted ({e})"));
+    }
+}
+
+/// Plug-in `id` was removed: the folder its program worked in is set aside at once, so that one installed again a
+/// moment later starts with nothing. What there is to delete; none when there was no folder. One that will not move is an
+/// error, and stays noted as such ([`settle`]) until a try that moves it. A file in it that somebody has open for a
+/// moment, as a virus scanner does, is waited for as at an install.
+pub fn set_aside(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
+    set_aside_by(data_dir, id, |from, to| StdFs.rename(from, to))
+}
+
+fn set_aside_by(data_dir: &Path, id: &str, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<Option<PathBuf>> {
+    let folder = folder_of(data_dir, id);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let gone = data_dir.join(FOLDER).join(format!("{id}.{now}.{GONE}"));
+    let moved = match rename(&folder, &gone) {
+        Ok(()) => Some(gone),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            log(&format!("plugins: the folder of {id} could not be set aside ({e}); tried again before anything works in it"));
+            // Not even a copy of the removed one, mark and all, is given it. The note made before the removal does for
+            // every other.
+            if let Err(e) = note(data_dir, id, REMOVED) {
+                log(&format!("plugins: that could not be written down ({e})"));
+            }
+            return Err(e);
+        }
+    };
+    // One that stayed would have the next installation's folder taken for the old one.
+    delete(&stale_of(data_dir, id))?;
+    Ok(moved)
+}
+
+/// Before the program of plug-in `id` works in its folder: one of a removed installation goes, as by [`set_aside`]. An
+/// error when it is still there, or whose it is cannot be told, as from a note this program does not understand: the
+/// plug-in is not to be started, and its folder stays until the plug-in is removed.
+pub fn settle(data_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
+    let Some(of) = noted(data_dir, id)? else { return Ok(None) };
+    if of != REMOVED && !is_installed_as(&of) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the note on its folder is not one"));
+    }
+    if installed_as(data_dir, id)? == Some(of) {
+        // Its removal was cut short before it began.
+        return delete(&stale_of(data_dir, id)).map(|()| None);
+    }
+    set_aside(data_dir, id)
+}
+
+/// A folder set aside goes, on the thread that calls. What stays is left to the next start.
+pub fn discard(folder: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(folder) {
+        log(&format!("plugins: {} could not be deleted ({e}); tried again at the next start", folder.display()));
+    }
+}
+
 /// The installation `mark` of the plug-in was removed: the record it saved goes, and no other, since the plug-in may be
 /// installed again by now. One that will not go now, or of which it cannot be told whose it is, is left to the next
 /// start ([`sweep`]). It waits for another plug-in's read or write to end, so not on the window's thread.
@@ -267,15 +413,28 @@ pub fn remove(data_dir: &Path, id: &str, mark: &str) {
     }
 }
 
-/// At a start that knows every plug-in there is: the records of the others go, and what a cut write left.
-pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) {
+/// At a start that knows every plug-in there is: the records of the others go, and what a cut write left. The folders to
+/// [`discard`], theirs and those set aside before, are given back: that may take a while.
+pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     let _disk = disk();
-    let Ok(entries) = std::fs::read_dir(data_dir.join(FOLDER)) else { return };
+    let mut folders = Vec::new();
+    let Ok(entries) = std::fs::read_dir(data_dir.join(FOLDER)) else { return folders };
     for path in entries.flatten().map(|e| e.path()) {
         let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        if path.is_dir() {
+            match path.extension().and_then(|e| e.to_str()) {
+                Some(GONE) => folders.push(path),
+                // Tried once: the start waits for nobody, and the next one tries again.
+                None if !installed(id) => folders.extend(set_aside_by(data_dir, id, |from, to| std::fs::rename(from, to)).ok().flatten()),
+                _ => {}
+            }
+            continue;
+        }
         let gone = match path.extension().and_then(|e| e.to_str()) {
             Some("bin") => !installed(id),
             Some("tmp") => true,
+            // Its folder may still be there, and is then looked at too: written again when it does not move.
+            Some(STALE) => !installed(id) && std::fs::symlink_metadata(folder_of(data_dir, id)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
             _ => false,
         };
         if gone {
@@ -285,6 +444,7 @@ pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) {
             }
         }
     }
+    folders
 }
 
 /// Whether a record that failed to decrypt with `e` is lost for good: damaged (cut to a few bytes, it is no valid
@@ -578,6 +738,107 @@ mod tests {
         k.save(b"new", &always);
         assert_eq!(k.save(b"old", &|| false), SaveOutcome::Failed);
         assert_eq!(k.load(), Record::Data(b"new".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_does_not_move_is_kept_in_mind_until_it_does() {
+        let dir = data("stale");
+        let folder = folder_of(&dir, "p");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("db"), b"old").unwrap();
+        assert_eq!(settle(&dir, "p").unwrap(), None, "nothing was removed");
+        let held = std::fs::File::open(folder.join("db")).unwrap();
+        // Let go of in time, it moves.
+        std::fs::create_dir_all(folder_of(&dir, "soon")).unwrap();
+        let soon = std::fs::File::create(folder_of(&dir, "soon").join("db")).unwrap();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(soon);
+        });
+        assert!(set_aside(&dir, "soon").unwrap().is_some());
+        letting_go.join().unwrap();
+        assert!(set_aside(&dir, "p").is_err());
+        assert!(settle(&dir, "p").is_err() && folder.join("db").exists(), "still in the way");
+        sweep(&dir, &|_| false);
+        assert!(settle(&dir, "p").is_err(), "a start does not forget it either");
+        drop(held);
+        let gone = settle(&dir, "p").unwrap().expect("it moved");
+        assert!(gone.join("db").exists() && !folder.exists());
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(settle(&dir, "p").unwrap(), None, "the next installation's stays");
+        assert_eq!(set_aside(&dir, "none").unwrap(), None);
+        // A removed one's is nobody's, not even a copy's that has its mark.
+        put(&dir, "p", "17");
+        assert!(leaves(&dir, "p").unwrap());
+        let held = std::fs::File::create(folder.join("db")).unwrap();
+        assert!(set_aside(&dir, "p").is_err());
+        drop(held);
+        assert!(settle(&dir, "p").unwrap().is_some());
+        std::fs::create_dir_all(&folder).unwrap();
+        // One that never moved, and whose plug-in did not come back, is gone with the next start.
+        std::fs::write(stale_of(&dir, "q"), REMOVED).unwrap();
+        sweep(&dir, &|id| id == "p");
+        assert!(!stale_of(&dir, "q").exists() && folder.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whose the folder is is known before the removal, so nothing that fails after it gives the folder to another.
+    #[test]
+    fn a_removal_notes_whose_the_folder_is_before_it_begins() {
+        let dir = data("leaves");
+        put(&dir, "p", "17");
+        assert!(!leaves(&dir, "p").unwrap() && !dir.join(FOLDER).exists(), "no folder, no note");
+        let folder = folder_of(&dir, "p");
+        std::fs::create_dir_all(&folder).unwrap();
+        leaves(&dir, "p").unwrap();
+        let first = noted(&dir, "p").unwrap().unwrap();
+        assert!(first.starts_with("17 "), "{first}");
+        // Cut short before the removal, or failed: the folder is still its own.
+        assert_eq!((settle(&dir, "p").unwrap(), noted(&dir, "p").unwrap()), (None, None));
+        assert!(leaves(&dir, "p").unwrap());
+        stays(&dir, "p");
+        assert!(folder.exists() && noted(&dir, "p").unwrap().is_none());
+        // Cut short after it: the next installation's is a new one.
+        leaves(&dir, "p").unwrap();
+        put(&dir, "p", "18");
+        assert!(!leaves(&dir, "p").unwrap());
+        assert_eq!(noted(&dir, "p").unwrap(), Some(first), "still the one before's");
+        assert!(settle(&dir, "p").unwrap().is_some() && !folder.exists());
+        // Also when that is a copy of the one before, mark and all.
+        std::fs::create_dir_all(&folder).unwrap();
+        leaves(&dir, "p").unwrap();
+        let its = install::plugin_dir(&install::folder(&dir), "p");
+        std::fs::rename(&its, dir.join("away")).unwrap();
+        put(&dir, "p", "18");
+        assert!(settle(&dir, "p").unwrap().is_some() && !folder.exists());
+        std::fs::create_dir_all(&folder).unwrap();
+        // A note that is none moves nothing, until the plug-in is removed.
+        let good = installed_as(&dir, "p").unwrap().unwrap();
+        for odd in ["", "18", "18 ", " ", &good[1..], &good[..good.len() - 1], &format!("{good} "), &good.replace(' ', "x ")] {
+            std::fs::write(stale_of(&dir, "p"), odd).unwrap();
+            let kept = settle(&dir, "p").is_err() && !leaves(&dir, "p").unwrap() && folder.exists();
+            // Without its first digit the mark is another's.
+            assert_eq!(kept, odd != &good[1..], "{odd:?}");
+            std::fs::create_dir_all(&folder).unwrap();
+        }
+        std::fs::write(stale_of(&dir, "p"), b"\xff 1").unwrap();
+        assert!(settle(&dir, "p").is_err());
+        assert!(set_aside(&dir, "p").unwrap().is_some() && noted(&dir, "p").unwrap().is_none());
+        // While whose it is cannot be told nothing is removed, and nothing noted.
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::remove_file(its.join(install::MARK)).unwrap();
+        std::fs::create_dir(its.join(install::MARK)).unwrap();
+        assert!(leaves(&dir, "p").is_err() && noted(&dir, "p").unwrap().is_none());
+        std::fs::remove_dir_all(&its).unwrap();
+        put(&dir, "p", "18");
+        // Without the note there is no removal.
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir(dir.join(FOLDER).join("p.stale.tmp")).unwrap();
+        assert!(leaves(&dir, "p").is_err() && settle(&dir, "p").unwrap().is_none());
+        std::fs::create_dir(stale_of(&dir, "p")).unwrap();
+        assert!(leaves(&dir, "p").is_err() && settle(&dir, "p").is_err(), "one that cannot be read");
+        assert!(folder.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

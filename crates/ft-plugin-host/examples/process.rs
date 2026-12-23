@@ -9,8 +9,7 @@ fn main() {
     use std::sync::mpsc::{channel, Receiver};
     use std::time::{Duration, Instant};
 
-    use ft_plugin_host::native::{Host, Launch, Step};
-    use ft_plugin_host::Limits;
+    use ft_plugin_host::{Host, Launch, Limits, Step};
 
     let exe = std::env::args_os().nth(1).expect("the program of a plug-in");
     let exe = std::path::absolute(exe).unwrap();
@@ -22,7 +21,7 @@ fn main() {
         loop {
             match host.next() {
                 Some(Step::Done) => return,
-                Some(Step::Ended(end)) => panic!("{end:?}"),
+                Some(Step::NotGone(end) | Step::Ended(end)) => panic!("{end:?}"),
                 Some(Step::Action(_)) => {}
                 None => drop(woken.recv_timeout(Duration::from_secs(1))),
             }
@@ -59,7 +58,7 @@ fn main() {
         // As someone types: the two processes are at rest in between.
         std::thread::sleep(Duration::from_millis(20));
         let began = Instant::now();
-        host.input(&i.to_string());
+        host.input(&(i % 10).to_string());
         done(&mut host, &woken);
         trips.push(began.elapsed());
     }

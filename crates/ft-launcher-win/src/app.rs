@@ -663,7 +663,10 @@ pub fn run(opts: Options) -> i32 {
     }
     let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
-    let resolved = theme::current(prefs.theme, prefs.accent, theme::system());
+    let look = theme::system();
+    let resolved = theme::current(prefs.theme, prefs.accent, look);
+    let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize));
+    plugins.set_dark(dark(&prefs, look));
     let palette: theme::Palette = resolved.into();
     crate::dialogs::palette_changed(palette, resolved.disabled.into());
     settings::palette_changed(palette, resolved.look == ft_prefs_core::palette::Look::HighContrast);
@@ -694,7 +697,7 @@ pub fn run(opts: Options) -> i32 {
     let startup = opts.startup;
     let app = App {
         session,
-        plugins: plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize)),
+        plugins,
         covered_input: None,
         history,
         table,
@@ -1085,6 +1088,11 @@ fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System) -> settings
         shade: ft_prefs_core::palette::shade(p.theme, system.dark),
         high_contrast: system.high_contrast.is_some(),
     }
+}
+
+/// Whether the program's look is dark, for the plug-ins.
+fn dark(p: &Prefs, system: ft_prefs_core::palette::System) -> bool {
+    appearance_now(p, system).shade == ft_prefs_core::palette::Shade::Dark
 }
 
 /// The hub of the 外观 page: one edit, applied against the values the page showed under the store's generation
@@ -5183,10 +5191,10 @@ fn set_text(text: &str) {
 /// the start and again after [`plugins_changed`], and in the test builds the mock after them.
 fn plugin_scan(data_dir: &std::path::Path) -> plugins::Scan {
     let data_dir = data_dir.to_path_buf();
-    // The list of the plug-ins switched off as last read, kept from one read to the next.
-    let off = plugins::Disabled::default();
+    // The list of the plug-ins switched off and their settings as last read, kept from one read to the next.
+    let last = plugins::LastRead::default();
     Arc::new(move || {
-        let installed = plugins::Installed::scan_with(&data_dir, ft_plugin_host::Limits::default(), &off);
+        let installed = plugins::Installed::scan_with(&data_dir, ft_plugin_host::Limits::default(), &last);
         #[cfg(feature = "desktop-tests")]
         {
             Box::new(plugins::Chain::new(vec![Box::new(installed), Box::new(plugins::mock::MockRuntime::new())])) as Box<dyn plugins::Runtime>
@@ -5899,6 +5907,7 @@ fn refresh_palette() {
     let high_contrast = resolved.look == ft_prefs_core::palette::Look::HighContrast;
     settings::appearance_changed(&appearance_now(&prefs, system));
     let changed = with(|a| {
+        a.plugins.set_dark(dark(&prefs, system));
         if a.palette == palette {
             return false;
         }
@@ -7913,10 +7922,13 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(
             folder.join("plugin.json"),
-            r#"{"api":1,"id":"late","name":"Late","version":"0.1.0","author":"t","keywords":["late"],"entry":"p.wasm"}"#,
+            r#"{"api":2,"id":"late","name":"Late","version":"0.1.0","author":"t","keywords":["late"],"entry":"p.exe"}"#,
         )
         .unwrap();
-        std::fs::write(folder.join("p.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(folder.join("p.exe"), b"MZ").unwrap();
+        std::fs::write(folder.join(".install"), b"1").unwrap();
+        let placed = format!("1 {}", ft_win_common::files::place(&folder).unwrap());
+        std::fs::write(data.join("plugins.json"), format!(r#"{{"v":1,"data":{{"store_allowed":true,"plugins":{{"late":{{"placed":"{placed}"}}}}}}}}"#)).unwrap();
         assert_eq!(scan().plugins().len(), before + 1, "read again, the new one is there");
         let _ = std::fs::remove_dir_all(&data);
     }

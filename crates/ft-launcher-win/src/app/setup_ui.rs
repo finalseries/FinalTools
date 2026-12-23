@@ -1021,10 +1021,10 @@ mod tests {
         std::fs::write(folder.join("plugin.json"), "{").unwrap();
         let s = State::new(Request { data: data.clone(), ..state(false).request });
         assert!(!s.plugins[0].here && s.wanted() == ["tinyimg"]);
-        let manifest = r#"{"api":1,"id":"tinyimg","name":"TinyImg","version":"1.0.0","author":"B","keywords":["tiny"],"entry":"p.wasm"}"#;
+        let manifest = r#"{"api":2,"id":"tinyimg","name":"TinyImg","version":"1.0.0","author":"B","keywords":["tiny"],"entry":"p.exe"}"#;
         std::fs::write(folder.join("plugin.json"), manifest).unwrap();
-        assert!(!State::new(s.request.clone()).plugins[0].here, "its module is missing");
-        std::fs::write(folder.join("p.wasm"), b"").unwrap();
+        assert!(!State::new(s.request.clone()).plugins[0].here, "its program is missing");
+        std::fs::write(folder.join("p.exe"), b"").unwrap();
         assert!(State::new(s.request.clone()).plugins[0].here);
         let _ = std::fs::remove_dir_all(&data);
     }

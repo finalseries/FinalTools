@@ -5,7 +5,7 @@
 
 # FinalTools
 
-**A native Windows utility in Rust: app launcher, clipboard history, screenshots and sandboxed plug-ins, each one shortcut or a few letters away.**
+**A native Windows utility in Rust: app launcher, clipboard history, screenshots and plug-ins, each one shortcut or a few letters away.**
 
 [Download][latest] · [Features][features] · [Updates and privacy][privacy] · [Report a bug][issues]
 
@@ -43,7 +43,7 @@
 | Clipboard history | Keeps copied text, pictures and files, with search, pinning and a preview; skips what an app marks as private | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
 | Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers | <kbd>Ctrl</kbd>+<kbd>1</kbd>, or type `Screenshot` in the launcher |
 | Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
-| Plug-ins | Runs WebAssembly plug-ins in a sandbox: only the files you hand them, only the hosts they declare | Plug-ins → Store in the management centre |
+| Plug-ins | Adds small tools from a reviewed, signed store. A plug-in is a program that runs as you and can reach your files, your network and your other programs, so install only the ones you trust | Plug-ins → Store in the management centre |
 
 Click the logo in the launcher to open the management centre. Every shortcut can be changed there, under Settings → Shortcuts, and the screenshot one under Functions → Screenshots and pins. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
 Menu names in this README are translations of the Simplified Chinese interface.

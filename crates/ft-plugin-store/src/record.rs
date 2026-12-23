@@ -26,6 +26,13 @@ pub struct Settings {
     /// before the mark existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<String>,
+    /// The folder the store itself made or updated ([`crate::install::folder_name`]): it runs without being asked
+    /// about. Unlike `install` it is never taken from what a folder says of itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed: Option<String>,
+    /// The folder put there by hand that the person allowed to run ([`crate::install::Found::allowance`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<String>,
 }
 
 fn yes() -> bool {
@@ -65,6 +72,11 @@ impl Record {
         s.install = install.map(str::to_string);
         s.keywords = keywords;
         Ok(())
+    }
+
+    /// The person allowed the folder of `id` that `allowance` names to run.
+    pub fn allow(&mut self, id: &str, allowance: String) {
+        self.plugins.entry(id.to_string()).or_default().allowed = Some(allowance);
     }
 
     /// The plug-in's settings go with it.
