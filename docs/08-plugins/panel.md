@@ -51,7 +51,8 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `divider` | A hairline in the border colour |
 
 **The menu** of a select or of the actions lies over the panel, inside the window, with 8 items in sight and scrolling for
-the rest. What is under it takes no press or wheel while it is open. One is open at most.
+the rest. What is under it takes no press or wheel while it is open. One is open at most. The item the keys or the
+pointer are on has the accent under it; a `danger` one keeps the warning colour then and gets a border in it instead.
 
 The panel has a 12 unit margin, scrolls as a whole when the tree is taller than the window, and ends with a 24 unit
 notice strip when the plug-in sent a `notify` (warnings and errors in the warning colour). Every component's box is
@@ -87,12 +88,13 @@ first (as it did before) and, while a panel is open:
 - **Space** and **Enter** switch a focused toggle and open a focused select's menu, once however long they are held, and only
   while it is in sight, as for a button below.
 - **The first action** is done by **Ctrl+Enter** from anywhere, and by **Enter** in the input box; **Ctrl+K** opens the menu of
-  the actions, and an action's own keys do it from anywhere. Each acts once however long it is held. The panel asks for
+  the actions, and an action's own keys do it from anywhere. Each acts once however long it is held, and what is held on
+  writes nothing where the focus is then. The panel asks for
   these before anything else, so no field takes them.
 - **An open menu** has the focus and every key: **Up**, **Down**, **Home** and **End** move in it past what is off, **Enter** or
   **Space** takes one, **Esc**, **Tab** and a press beside it close it, and Ctrl+K closes it again, or goes on from a select's to the actions'. The keys of an
   action, which the menu shows, do it from there too, and close it. The focus goes back to where it was.
-- **In a text area** every key but Tab, Esc and those of the actions is the text's: Enter is a new line, Up and Down go by rows
+- **In a text area** every key but Tab, Esc and those of the actions is the text's: Enter is a new line (a step of its own to undo), Up and Down go by rows
   as they are drawn, Home and End to the ends of the row and with Ctrl of the text, Page Up and Page Down by what is in
   sight. Ctrl+Enter submits it when the panel has no actions.
 - **Page Up** and **Page Down** in the input box scroll the panel, and so do **Up** and **Down** when it has no control to go to: a

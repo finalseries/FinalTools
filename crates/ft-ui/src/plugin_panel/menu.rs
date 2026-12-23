@@ -68,6 +68,19 @@ fn shown_keys(keys: &str) -> String {
     shortcut(keys).map_or_else(String::new, |(shift, key)| format!("Ctrl+{}{}", if shift { "Shift+" } else { "" }, key.to_ascii_uppercase()))
 }
 
+/// How an item is drawn: its text, what is under it, and its border. One that takes something away stays in the warning
+/// colour when it is the one Enter takes, and is marked by a border instead of the accent, which that colour is not read on.
+fn looks(item: &Item, at: bool, t: &Theme, accent: Hsla) -> (Hsla, Hsla, Hsla) {
+    let none = gpui::transparent_black();
+    match (item.enabled, item.danger, at) {
+        (false, ..) => (t.disabled.into(), none, none),
+        (_, true, true) => (t.warning.into(), t.hover, t.warning.into()),
+        (_, true, false) => (t.warning.into(), none, none),
+        (_, false, true) => (t.selected_text.into(), accent, none),
+        (_, false, false) => (t.text.into(), none, none),
+    }
+}
+
 /// Where a key goes among the items from `at`: only to one that is on.
 fn moved(items: &[Item], at: Option<usize>, key: &str) -> Option<usize> {
     let on = |i: &usize| items[*i].enabled;
@@ -202,12 +215,7 @@ impl Panel {
             .enumerate()
             .map(|(i, item)| {
                 let at = menu.at.as_ref() == Some(&item.id);
-                let colour: Hsla = match &item {
-                    Item { enabled: false, .. } => t.disabled.into(),
-                    _ if at => t.selected_text.into(),
-                    Item { danger: true, .. } => t.warning.into(),
-                    _ => t.text.into(),
-                };
+                let (colour, under, border) = looks(&item, at, &t, look.accent);
                 let keys: Hsla = if at || !item.enabled { colour } else { t.secondary.into() };
                 let (tree, host, own) = (tree.clone(), host.clone(), item.id.clone());
                 let tick = ticks.then(|| div().flex_none().w(px(16.0)).font_family(GLYPH_FONT).text_size(px(SMALL_FONT)).when(item.chosen, |d| d.child(SharedString::from(TICK))));
@@ -217,7 +225,10 @@ impl Panel {
                     .child(recorder(self.drawn.clone(), item_of(id, &item.id)))
                     .flex_none()
                     .h(px(ITEM_HEIGHT))
-                    .px(px(10.0))
+                    .px(px(9.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(under)
                     .flex()
                     .items_center()
                     .gap(px(GAP))
@@ -225,7 +236,6 @@ impl Panel {
                     .text_size(px(BODY_FONT))
                     .text_color(colour)
                     .whitespace_nowrap()
-                    .when(at && item.enabled, |d| d.bg(look.accent))
                     .when(item.enabled, |d| {
                         d.cursor_pointer()
                             // The mark goes with the pointer once it moves, as it does with the keys.
@@ -288,6 +298,24 @@ mod tests {
         assert_eq!([to(None, "home"), to(None, "end"), to(None, "up"), to(None, "down")], [Some(1), Some(3), Some(3), Some(1)]);
         assert_eq!([to(Some(1), "down"), to(Some(3), "down"), to(Some(3), "up"), to(Some(1), "up")], [Some(3), Some(3), Some(1), Some(1)]);
         assert_eq!(moved(&all[..1], None, "home"), None);
+    }
+
+    #[test]
+    fn an_item_that_takes_something_away_warns_also_when_it_is_the_one() {
+        use ft_actions_core::tools::Rgb;
+        use ft_prefs_core::palette::{Palette, System, SystemColours};
+        let item = |enabled, danger| Item { id: String::new(), label: String::new(), keys: String::new(), enabled, danger, chosen: false };
+        let system = SystemColours { window: Rgb(0, 0, 0), window_text: Rgb(255, 255, 255), gray_text: Rgb(0, 255, 0), highlight: Rgb(0, 255, 255), highlight_text: Rgb(0, 0, 0) };
+        for high_contrast in [None, Some(system)] {
+            let prefs = ft_prefs_core::prefs::Prefs::default();
+            let t = Theme::from(Palette::resolve(prefs.theme, prefs.accent, System { dark: false, high_contrast, transparency: false }));
+            let warning = Hsla::from(t.warning);
+            let of = |enabled, danger, at| looks(&item(enabled, danger), at, &t, t.accent.0);
+            assert_eq!((of(true, true, false).0, of(true, true, true).0), (warning, warning));
+            assert_eq!(of(true, true, true).2, warning, "it is marked");
+            assert_eq!(of(true, false, true).1, t.accent.0);
+            assert_eq!(of(false, true, true).0, Hsla::from(t.disabled));
+        }
     }
 
     #[test]

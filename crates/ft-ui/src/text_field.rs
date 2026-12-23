@@ -258,11 +258,13 @@ impl TextField {
     /// What the person typed and where the caret is, for the field that comes in place of this one: none for a secret.
     /// Without what an input method still holds, the caret where that began.
     pub(crate) fn typed(&self) -> Option<Snapshot> {
-        let now = match &self.marked {
+        if self.masked {
+            return None;
+        }
+        Some(match &self.marked {
             Some(m) => Snapshot { text: self.committed(), selection: m.start..m.start, reversed: false },
             None => self.snapshot(),
-        };
-        (!self.masked).then_some(now)
+        })
     }
 
     /// Goes on with what [`TextField::typed`] said of another field.
@@ -1360,8 +1362,39 @@ mod tests {
         assert_eq!((text(cx, &field), scrolled(cx, &field).1), ("ab\n\nc".into(), 3));
         cx.update_window(window, |_, _, cx| field.update(cx, |f, cx| f.paste_text("1\r\n2\r3\t4\u{1b}\u{0}", cx))).unwrap();
         assert_eq!(text(cx, &field), "ab\n\nc1\n2\n3    4", "nothing in it that a tree may not have");
-        cx.simulate_keystrokes(window, "ctrl-z");
-        assert_eq!(text(cx, &field), "ab\n\nc");
+        for before in ["ab\n\nc", "ab\n\n", "ab\n", "ab", ""] {
+            cx.simulate_keystrokes(window, "ctrl-z");
+            assert_eq!(text(cx, &field), before);
+        }
+    }
+
+    /// An input method asks where its text is as soon as it has changed it, before a frame has scrolled to it.
+    #[gpui::test]
+    fn an_input_method_hears_where_the_text_will_be(cx: &mut TestAppContext) {
+        let (field, window) = page(cx, "1\n2\n3", true);
+        let long = "word ".repeat(12);
+        let told = cx
+            .update_window(window, |_, window, cx| {
+                field.update(cx, |f, cx| {
+                    f.replace_and_mark_text_in_range(None, &long, None, window, cx);
+                    let bounds = f.bounds.unwrap();
+                    let at = 5 + long.len();
+                    f.bounds_for_range(at..at, bounds, window, cx).unwrap()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (now, bounds) = cx
+            .update_window(window, |_, window, cx| {
+                field.update(cx, |f, cx| {
+                    let (bounds, at) = (f.bounds.unwrap(), 5 + long.len());
+                    (f.bounds_for_range(at..at, bounds, window, cx).unwrap(), bounds)
+                })
+            })
+            .unwrap();
+        assert!(scrolled(cx, &field).0 > 0.0, "it went on below");
+        assert_eq!(told, now);
+        assert!(told.top() >= bounds.top() && told.bottom() <= bounds.bottom(), "{told:?} in {bounds:?}");
     }
 
     /// Up and Down keep the place across the rows, also past a short one; past the first and the last row they go to the ends

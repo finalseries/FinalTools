@@ -204,6 +204,9 @@ pub struct InputWindow {
     panel_kept: bool,
     /// The plug-in was told of Enter with the text that is in the box.
     entered: bool,
+    /// The key that was pressed for the panel and is not let go of yet, as far as is known: held on, it is no press of what
+    /// has the focus by then.
+    spent: Option<String>,
     backdrop: Backdrop,
     _field_changes: Subscription,
 }
@@ -324,7 +327,7 @@ impl InputWindow {
             }
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -353,6 +356,12 @@ impl InputWindow {
         }
         let m = event.keystroke.modifiers;
         let held = event.is_held;
+        if !held {
+            self.spent = None;
+        } else if self.spent.as_ref() == Some(&event.keystroke.key) {
+            cx.stop_propagation();
+            return;
+        }
         if let Some(tree) = self.panel_tree.clone() {
             // The panel is open: the box or one of the panel's controls has the focus.
             let in_box = self.field.read(cx).focus_handle(cx).is_focused(window);
@@ -362,6 +371,10 @@ impl InputWindow {
                 return;
             }
             if self.panel.command(&event.keystroke, held, &tree, in_box, &self.host, window, cx) {
+                // Those that move in a menu go on while they are held.
+                if !held && !matches!(event.keystroke.key.as_str(), "up" | "down" | "home" | "end") {
+                    self.spent = Some(event.keystroke.key.clone());
+                }
                 if in_box && event.keystroke.key == "enter" && !held && tree.actions().is_some_and(|(_, all)| all[0].enabled) {
                     // The first action took the text as `entered` would have been told it.
                     self.entered = true;
@@ -386,6 +399,9 @@ impl InputWindow {
                 "tab" | "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "enter" if !m.control && !m.alt => {
                     let (took, to_box) = self.panel.key(Stroke { key, shift: m.shift, box_idle: in_box && (empty || self.entered && self.field.read(cx).offered()) }, &tree, in_box, &self.host, window, cx);
                     if took == Took::Handled {
+                        if key == "enter" && !held {
+                            self.spent = Some(key.into());
+                        }
                         if to_box {
                             window.focus(&self.field.focus_handle(cx), cx);
                         }
@@ -2369,6 +2385,7 @@ mod tests {
         host.told();
         cx.simulate_keystrokes(window, "ctrl-enter");
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Submitted { id: "note".into(), value: "ax\nb".into() })]);
+        cx.simulate_keystrokes(window, "left right");
         let enter = gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("enter").unwrap(), is_held: true, prefer_character_input: false };
         gpui::VisualTestContext::from_window(window, cx).simulate_event(enter);
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Changed { id: "note".into(), value: "ax\n\nb".into() })], "a key held down writes on");
@@ -2398,6 +2415,44 @@ mod tests {
         *host.tree.borrow_mut() = Some(Rc::new(column(vec![node("note", Kind::TextField { value: "一行".into(), placeholder: String::new(), masked: false })])));
         redraw(cx, &view, window);
         assert_eq!(view.read_with(cx, |v, cx| v.panel_field_text("note", cx)).as_deref(), Some("一行"));
+    }
+
+    /// The key that took something in a menu or pressed a button writes nothing in the text area that has the focus then,
+    /// however long it is held; the next press does.
+    #[gpui::test]
+    fn a_key_held_after_it_did_something_writes_nothing(cx: &mut TestAppContext) {
+        let key = |keys: &'static str, is_held| gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse(keys).unwrap(), is_held, prefer_character_input: false };
+        let bar = node("bar", Kind::Actions { actions: vec![action("a", "", true), action("b", "ctrl+d", true)] });
+        let host = PanelHost::open(column(vec![area("note", ""), bar]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let note = |cx: &TestAppContext| view.read_with(cx, |v, cx| v.panel_field_text("note", cx)).unwrap();
+        cx.simulate_keystrokes(window, "tab x ctrl-k");
+        let menu_open = menu(cx, &view).0;
+        assert_eq!(menu_open.as_deref(), Some("bar"));
+        // The keys as they come when Ctrl is let go of first are there too.
+        for (first, then) in [("enter", "enter"), ("ctrl-enter", "enter"), ("ctrl-d", "d")] {
+            let mut window_cx = gpui::VisualTestContext::from_window(window, cx);
+            window_cx.simulate_event(key(first, false));
+            window_cx.simulate_event(key(then, true));
+            window_cx.simulate_event(key(then, true));
+            assert_eq!(note(cx), "x", "{first}");
+            assert_eq!(focused_control(cx, &view, window).as_deref(), Some("note"));
+        }
+        cx.simulate_keystrokes(window, "enter");
+        gpui::VisualTestContext::from_window(window, cx).simulate_event(key("enter", true));
+        assert_eq!(note(cx), "x\n\n");
+
+        // A button that a text area takes the place of.
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![node("go", Kind::Button { label: "开始".into(), enabled: true, strong: false })])));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "tab");
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("go"));
+        gpui::VisualTestContext::from_window(window, cx).simulate_event(key("enter", false));
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![area("go", "")])));
+        redraw(cx, &view, window);
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("go"));
+        gpui::VisualTestContext::from_window(window, cx).simulate_event(key("enter", true));
+        assert_eq!(view.read_with(cx, |v, cx| v.panel_field_text("go", cx)).as_deref(), Some(""));
     }
 
     /// The first action is taken by its button, by Ctrl+Enter anywhere and by Enter in the box; the others by their keys and

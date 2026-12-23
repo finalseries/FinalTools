@@ -58,6 +58,16 @@ impl Area {
         (self.row_height * self.rows.len() as f32 - view).max(px(0.0))
     }
 
+    /// How far the text is moved up in a field `high`, with the caret in sight if it is to be followed.
+    fn moved_up(&self, caret: usize, high: Pixels) -> Pixels {
+        let mut down = self.down;
+        if self.follow {
+            let top = self.row_height * self.row_of(caret) as f32;
+            down = down.min(top).max(top + self.row_height - high);
+        }
+        down.min(self.most(high)).max(px(0.0))
+    }
+
     /// The row the place `at` is drawn on.
     fn row_of(&self, at: usize) -> usize {
         let row = self.rows.partition_point(|r| r.range.start <= at).saturating_sub(1);
@@ -163,8 +173,11 @@ impl TextField {
             return false;
         }
         if key == "enter" {
-            self.replace(self.selection.clone(), "\n", Step::Typing, cx);
+            self.replace(self.selection.clone(), "\n", Step::Other, cx);
             return true;
+        }
+        if !matches!(key, "home" | "end" | "up" | "down" | "pageup" | "pagedown") {
+            return false;
         }
         self.lay_out(window);
         let (caret, view) = (self.caret(), self.bounds.map_or(px(0.0), |b| b.size.height));
@@ -211,12 +224,13 @@ impl TextField {
         }
     }
 
-    /// Where the text `range` is drawn, as far as the row it starts on: an input method puts its window there.
+    /// Where the text `range` is drawn, as far as the row it starts on: an input method puts its window there. It may ask
+    /// before the frame that follows the caret, and gets what that will have.
     pub(super) fn area_bounds(&mut self, range: &Range<usize>, bounds: Bounds<Pixels>, window: &Window) -> Option<Bounds<Pixels>> {
         self.lay_out(window);
         let area = self.area.as_ref()?;
         let row = area.row_of(range.start);
-        let top = bounds.top() + area.row_height * row as f32 - area.down;
+        let top = bounds.top() + area.row_height * row as f32 - area.moved_up(self.caret(), bounds.size.height);
         Some(Bounds::from_corners(point(bounds.left() + area.x_of(row, range.start), top), point(bounds.left() + area.x_of(row, range.end), top + area.row_height)))
     }
 
@@ -291,12 +305,9 @@ impl Element for Rows {
             area.focused = focused;
             field.lay_out(window);
             let Some(area) = &mut field.area else { return };
-            if std::mem::take(&mut area.follow) {
-                let top = row_height * area.row_of(caret) as f32;
-                area.down = area.down.min(top).max(top + row_height - bounds.size.height);
-            }
+            area.down = area.moved_up(caret, bounds.size.height);
+            area.follow = false;
             let most = area.most(bounds.size.height);
-            area.down = area.down.min(most).max(px(0.0));
             area.place.set((bounds, area.down, most));
             field.bounds = Some(bounds);
         });
