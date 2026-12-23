@@ -1590,6 +1590,7 @@ fn finish_close() {
     crate::guard::close();
     // The keyboard hook goes with it.
     drop(with(|a| a.take_back.take()));
+    with(|a| a.plugins.end_all());
     // PR B: the person's 退出 installs a downloaded update as FinalTools exits (decision 20); then a download under
     // way is stopped and its partial file removed before the windows go.
     update::at_exit();
@@ -6257,6 +6258,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if wp.0 != 0 {
                 shot::session(true);
                 update::session_ending();
+                // Told only: Windows waits for them as for any program.
+                with(|a| a.plugins.quit_all());
                 // One wait in all: the data, then the log, within the one limit; nothing before them waits.
                 let until = Instant::now() + FLUSH_WITHIN;
                 guarded("mailboxes", || drain_for_save(until));

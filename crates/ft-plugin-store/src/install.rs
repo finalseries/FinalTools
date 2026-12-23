@@ -684,13 +684,24 @@ pub fn set_keywords(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str, 
     if let Some(k) = &keywords {
         record::check_keywords(k).map_err(KeywordsFailure::Refused)?;
     }
+    let mark = installed_mark(fs, plugins, id)?;
+    record.set_keywords(id, keywords, mark.as_deref()).map_err(KeywordsFailure::Refused)
+}
+
+/// Whether plug-in `id` runs all the time, set in `record` for the installation on disk, as [`set_keywords`] does.
+pub fn set_background(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str, on: bool) -> Result<(), KeywordsFailure> {
+    record.set_background(id, on, installed_mark(fs, plugins, id)?.as_deref());
+    Ok(())
+}
+
+/// The mark of plug-in `id` as it stands; none for a folder that has none.
+fn installed_mark(fs: &dyn Fs, plugins: &Path, id: &str) -> Result<Option<String>, KeywordsFailure> {
     if !is_id(id) {
         return Err(KeywordsFailure::Absent);
     }
     let s = Standing::of(fs, plugins, id).map_err(|f| KeywordsFailure::Unknown(f.to_string()))?;
     let dir = s.current().ok_or(KeywordsFailure::Absent)?;
-    let mark = read_mark(fs, &dir).map_err(|e| KeywordsFailure::Unknown(format!("{}: {e}", dir.display())))?;
-    record.set_keywords(id, keywords, mark.as_deref()).map_err(KeywordsFailure::Refused)
+    read_mark(fs, &dir).map_err(|e| KeywordsFailure::Unknown(format!("{}: {e}", dir.display())))
 }
 
 /// What a start settled and found.

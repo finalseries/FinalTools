@@ -17,7 +17,7 @@ ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
 # The plug-in protocol the input window's panel speaks (08-plugins).
 ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
 ft-plugin-store = { path = "../ft-plugin-store", version = "0.0.0" }
-# Runs the plug-ins: the WebAssembly engine and the session around each (08-plugins).
+# Runs the plug-ins: a process of its own for each, and the session around it (08-plugins).
 ft-plugin-host = { path = "../ft-plugin-host", version = "0.0.0" }
 ft-prefs-core = { path = "../ft-prefs-core", version = "0.0.0" }
 ft-shot-core = { path = "../ft-shot-core", version = "0.0.0" }

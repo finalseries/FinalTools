@@ -75,6 +75,9 @@ const WM_CENTRE_CHECKED: u32 = WM_APP + 30;
 const WM_CENTRE_MORE: u32 = WM_APP + 31;
 /// The window's timer while 快速设置 shows.
 const GUIDE_TIMER: usize = 0x4654_4755;
+/// The timer that has the 已安装 page of the plug-ins look again at what runs, on while it shows.
+const RUNNING_TIMER: usize = 0x4654_5055;
+const RUNNING_EVERY_MS: u32 = 2000;
 
 /// How the window is reached.
 pub enum Entry {
@@ -368,6 +371,12 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_TIMER if wp.0 == GUIDE_TIMER => {
             guide_look();
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == RUNNING_TIMER => {
+            if shows(PageId::PluginsInstalled) && plugins::look() {
+                dirty();
+            }
             Some(LRESULT(0))
         }
         // The window is never destroyed by a close: the close is this module's to carry out, in its own message.
@@ -1004,6 +1013,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
     if id == PageId::Hotkeys {
         hotkeys_retry();
     }
+    watch(RUNNING_TIMER, RUNNING_EVERY_MS, id == PageId::PluginsInstalled);
     guide_watch(id == PageId::Guide);
     if id == PageId::Guide {
         guide_look();
@@ -1013,13 +1023,17 @@ fn enter_page(id: PageId, now: Current) -> bool {
 
 /// The timer that has 快速设置 looked at again, on while the page shows.
 fn guide_watch(on: bool) {
+    watch(GUIDE_TIMER, guide::EVERY_MS, on);
+}
+
+fn watch(timer: usize, every_ms: u32, on: bool) {
     let Some(hwnd) = hwnd() else { return };
     // SAFETY: a timer of our own window, answered in its procedure; ending one that is not on does nothing.
     unsafe {
         if on {
-            SetTimer(Some(hwnd), GUIDE_TIMER, guide::EVERY_MS, None);
+            SetTimer(Some(hwnd), timer, every_ms, None);
         } else {
-            let _ = KillTimer(Some(hwnd), GUIDE_TIMER);
+            let _ = KillTimer(Some(hwnd), timer);
         }
     }
 }
@@ -1072,6 +1086,7 @@ fn hide_now() {
     more::forget();
     plugins::leave();
     guide_watch(false);
+    watch(RUNNING_TIMER, RUNNING_EVERY_MS, false);
     // Sketch 3.2: the window's going ends a recording, on every path.
     if end_hotkeys_page() {
         log("settings: recording ended (window closed)");

@@ -28,6 +28,11 @@ pub const CHECK_UPDATES: &str = "检查插件更新";
 /// Before every install and update.
 pub const TRUST: &str = "插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。";
 pub const BACKGROUND: &str = "此插件会在后台持续运行。";
+/// The switch of an installed plug-in that is made to.
+pub const STAYS: &str = "在后台运行";
+/// One that is to run all the time and does not: it crashed too often, or the person ended it.
+pub const NOT_RUNNING: &str = "目前没有运行。从输入窗打开它，或重新启动 FinalTools，就会再次运行。";
+pub const END: &str = "结束";
 pub const SOURCE: &str = "来源：GitHub 上的 finalseries/FinalTools-plugins，由 FinalTools 的发布密钥签名。";
 
 pub const LOADING: &str = "正在获取插件列表…";
@@ -82,6 +87,11 @@ pub const NOT_LISTED: &str = "商店列表里没有这个插件。";
 pub const NOT_IN_STORE: &str = "商店列表里没有这个插件，无法重新安装；可以移除它。";
 pub const REINSTALL_NEEDS_LIST: &str = "获取插件列表后可以重新安装（点击「检查插件更新」）；也可以移除它。";
 pub const DOWNLOAD_STOPPED: &str = "已停止下载插件包。";
+
+/// An installed plug-in runs, with so many bytes of memory of its own, when that is known.
+pub fn running(memory: Option<u64>) -> String {
+    memory.map_or_else(|| "正在运行。".into(), |bytes| format!("正在运行，占用内存 {:.1} MB。", bytes as f64 / f64::from(1 << 20)))
+}
 
 pub fn http(status: u32) -> String {
     format!("未能获取插件列表：GitHub 返回了 {status}。")

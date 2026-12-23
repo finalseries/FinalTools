@@ -532,6 +532,17 @@ fn plugin_results() {
     if let Some(out) = with(|a| a.plugins.poll()).flatten() {
         plugin_outcome(out);
     }
+    for text in with(|a| a.plugins.take_said()).unwrap_or_default() {
+        super::show_notice(&text);
+    }
+}
+
+/// 结束 on the 已安装 page ([`plugins::Plugins::end_plugin`]).
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn end_plugin(id: &str) {
+    if let Some(out) = with(|a| a.plugins.end_plugin(id)) {
+        plugin_outcome(out);
+    }
 }
 
 /// What a change of the plug-ins did to the panel, drawn: the panel left when it closed, otherwise the rows for the
@@ -565,10 +576,14 @@ pub(super) fn withdraw_plugin(id: &str) -> bool {
     gone
 }
 
-/// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in.
+/// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in. One
+/// without a panel has the foreground for a window of its own instead, as an entry that is started has.
 fn open_plugin_row(row: usize) {
     let text = with(|a| a.session.text().to_string()).unwrap_or_default();
     if let Some(rest) = with(|a| a.plugins.open_row(row, &text)).flatten() {
+        if !with(|a| a.plugins.is_open()).unwrap_or(true) {
+            return dispatch(Event::ToolOpened { hand_back: false });
+        }
         if let Some(i) = input() {
             i.set_text(&rest);
         }

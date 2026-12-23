@@ -80,7 +80,7 @@ There is no account. FinalTools itself goes online in two places, and each has a
 | Updates, from this repository's releases | At start and every six hours | Check for updates automatically |
 | Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in; and at a start, for plug-ins you chose in the installer | Allow connecting to the plug-in store |
 
-A plug-in you install can also connect, but only to the hosts it declares; the store shows them before you install.
+A plug-in you install is a program of its own and can connect wherever it wants. One made to run in the background starts with FinalTools; you can turn that off, or end it, under Plug-ins → Installed.
 
 An installed copy downloads a new version in the background and verifies it against a signed manifest. It installs when the computer has been idle for five minutes with no FinalTools window open, or when you exit.
 To decide yourself, turn off "Install updates automatically (when idle or on exit)" and use "Restart to update" under Settings → About. The full rules are in the [update design][update-design] and the [store design][store-design].

@@ -52,6 +52,40 @@ impl Process {
         unsafe { WaitForSingleObject(HANDLE(self.handle.as_raw_handle()), limit) == WAIT_OBJECT_0 }
     }
 
+    /// What it ended with; none while it runs, or when Windows does not say.
+    pub fn exit_code(&self) -> Option<u32> {
+        use windows::Win32::System::Threading::GetExitCodeProcess;
+        if !self.exited() {
+            return None;
+        }
+        let mut code = 0;
+        // SAFETY: the process handle is owned throughout the call, which writes one number.
+        // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess
+        unsafe { GetExitCodeProcess(HANDLE(self.handle.as_raw_handle()), &mut code) }.ok()?;
+        Some(code)
+    }
+
+    /// The bytes of memory that are its alone; none once it ended.
+    pub fn memory(&self) -> Option<u64> {
+        use windows::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = size_of_val(&counters) as u32;
+        // SAFETY: the process handle is owned throughout the call, which fills the larger of the two
+        // structures it takes, told apart by the size.
+        // https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo
+        unsafe {
+            GetProcessMemoryInfo(
+                HANDLE(self.handle.as_raw_handle()),
+                std::ptr::from_mut(&mut counters).cast(),
+                size,
+            )
+        }
+        .ok()?;
+        (!self.exited()).then_some(counters.PrivateUsage as u64)
+    }
+
     /// Asks Windows to end it. It has ended once [`Process::exited`] says so.
     pub fn kill(&self) -> io::Result<()> {
         use windows::Win32::System::Threading::TerminateProcess;
@@ -392,6 +426,19 @@ mod tests {
         started.incoming.read_to_string(&mut said).unwrap();
         assert!(said.contains("got hello"), "{said:?}");
         wait(&started.process);
+    }
+
+    #[test]
+    fn a_process_tells_its_memory_while_it_runs_and_its_code_after() {
+        let (path, line) = cmd("/d /q /c set /p x=& exit 7");
+        let started = start(&path, line, None, None, "test-writer").unwrap();
+        assert_eq!(started.process.exit_code(), None);
+        let memory = started.process.memory().unwrap();
+        assert!((64 << 10..1 << 30).contains(&memory), "{memory}");
+        started.outgoing.enqueue(b"\r\n".to_vec()).unwrap();
+        wait(&started.process);
+        assert_eq!(started.process.exit_code(), Some(7));
+        assert_eq!(started.process.memory(), None);
     }
 
     #[test]

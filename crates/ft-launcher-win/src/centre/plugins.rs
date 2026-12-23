@@ -54,6 +54,8 @@ pub mod ids {
     pub const SHOT: Id = 1624;
     pub const RESUME_SHOT: Id = 1625;
     pub const ALLOW: Id = 1626;
+    pub const STAYS: Id = 1627;
+    pub const END: Id = 1628;
 }
 
 /// The index as the app holds it.
@@ -83,8 +85,13 @@ pub struct InstalledNow {
     /// Whether it is on; `None` when the list of plug-ins turned off could not be read (状态未知: shown neither on nor
     /// off, and 启用/停用 not offered).
     pub enabled: Option<bool>,
-    /// It runs all the time.
+    /// It is made to run all the time.
     pub background: bool,
+    /// And does, as far as the person is concerned.
+    pub stays: bool,
+    pub running: bool,
+    /// The bytes of memory of its own while it runs, when Windows says.
+    pub memory: Option<u64>,
     /// Its folder was not made by the store.
     pub hand_made: bool,
     /// Which folder that is, of all there ever were under its name.
@@ -139,6 +146,10 @@ pub enum PluginsAct {
     Want(String),
     Remove(String),
     Enable(String, bool),
+    /// Whether the plug-in, made to run all the time, does.
+    Background(String, bool),
+    /// End the plug-in's process.
+    End(String),
     /// Start the plug-in from now on, though the store did not install it: the folder the page showed, by its `place`.
     Allow { id: String, place: String },
     /// The person's keywords, or `None` for the manifest's.
@@ -229,6 +240,13 @@ pub fn refresh() {
     let Some(now) = (h.current)() else { return };
     with_live(|l| l.now = now);
     settle_selection();
+}
+
+/// The 已安装 page looks again at what runs, now and then; whether anything it shows is another.
+pub(super) fn look() -> bool {
+    let before = with_live(|l| l.now.clone());
+    refresh();
+    with_live(|l| l.now.clone()) != before
 }
 
 pub fn forget() {
@@ -524,6 +542,19 @@ fn installed_event(event: &Event) -> bool {
             }
             true
         }
+        Event::Click(ids::STAYS) => {
+            let stays = |id: &String| with_live(|l| l.now.installed.iter().find(|p| &p.id == id && p.background).map(|p| p.stays)).flatten();
+            if let Some((id, on)) = loaded().and_then(|id| stays(&id).map(|on| (id, on))) {
+                act(PluginsAct::Background(id, !on));
+            }
+            true
+        }
+        Event::Click(ids::END) => {
+            if let Some(id) = loaded().filter(|id| with_live(|l| l.now.installed.iter().any(|p| &p.id == id && p.running)).unwrap_or(false)) {
+                act(PluginsAct::End(id));
+            }
+            true
+        }
         Event::Click(ids::ALLOW) => {
             let waits = |id: String| with_live(|l| l.now.installed.iter().find(|p| p.id == id && !p.may_run).map(|p| p.place.clone())).flatten().map(|place| PluginsAct::Allow { id, place });
             if let Some(allow) = loaded().filter(|_| free()).and_then(waits) {
@@ -765,9 +796,14 @@ fn installed_items(l: &Live, out: &mut Vec<Item>) {
         if !p.description.is_empty() {
             out.push(kit::text(&p.description));
         }
-        // Said once: with the update, below, when that one runs all the time as well.
-        if p.background && !p.update.as_ref().is_some_and(|e| e.background) {
-            out.push(kit::text(text::BACKGROUND));
+        if p.background {
+            out.push(kit::switch(ids::STAYS, text::STAYS, p.stays));
+        }
+        if p.running {
+            out.push(kit::text(&text::running(p.memory)));
+            out.push(kit::buttons([kit::button(ids::END, text::END)]));
+        } else if p.background && p.stays && p.may_run && p.enabled == Some(true) {
+            out.push(kit::note(text::NOT_RUNNING));
         }
         if p.hand_made {
             out.push(kit::note(text::HAND_MADE));
@@ -890,6 +926,9 @@ pub(crate) mod tests {
             custom_keywords: false,
             enabled: Some(true),
             background: false,
+            stays: true,
+            running: false,
+            memory: None,
             hand_made: false,
             place: "1".into(),
             may_run: true,
@@ -939,6 +978,16 @@ pub(crate) mod tests {
             PluginsAct::Enable(id, on) => {
                 if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
                     p.enabled = Some(on);
+                }
+            }
+            PluginsAct::Background(id, on) => {
+                if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
+                    p.stays = on;
+                }
+            }
+            PluginsAct::End(id) => {
+                if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
+                    (p.running, p.memory) = (false, None);
                 }
             }
             PluginsAct::Allow { id, .. } => {
@@ -1496,15 +1545,54 @@ pub(crate) mod tests {
 
     #[test]
     fn that_a_plug_in_runs_all_the_time_is_said_once() {
-        for (runs, will, times) in [(true, None, 1), (true, Some(true), 1), (true, Some(false), 1), (false, Some(true), 1), (false, Some(false), 0)] {
+        for (runs, will, times) in [(true, None, 0), (true, Some(true), 1), (true, Some(false), 0), (false, Some(true), 1), (false, Some(false), 0)] {
             let mut n = now();
             n.installed = vec![InstalledNow { background: runs, update: will.map(|b| entry_with("echo", "0.2.0", b)), ..installed_now("echo", "0.1.0") }];
             with_fake(n, move || {
                 assert!(create(PageId::PluginsInstalled));
                 assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
                 assert_eq!(texts(&items_now()).iter().filter(|t| *t == text::BACKGROUND).count(), times, "{runs} {will:?}");
+                // Of the one installed the switch says it.
+                assert_eq!(items_now().contains(&kit::switch(ids::STAYS, text::STAYS, true)), runs, "{runs} {will:?}");
             });
         }
+    }
+
+    #[test]
+    fn what_runs_shows_its_memory_and_can_be_ended() {
+        let mut n = now();
+        n.installed = vec![InstalledNow { background: true, running: true, memory: Some(3 << 19), ..installed_now("echo", "0.1.0") }, installed_now("unit", "0.1.0")];
+        with_fake(n, || {
+            assert!(create(PageId::PluginsInstalled));
+            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
+            assert!(texts(&items_now()).contains(&"正在运行，占用内存 1.5 MB。".to_string()));
+            assert!(event(&Event::Click(ids::END)));
+            assert_eq!(asked(), [PluginsAct::End("echo".into())]);
+            assert!(texts(&items_now()).contains(&text::NOT_RUNNING.to_string()) && button(&items_now(), ids::END).is_none());
+            assert!(event(&Event::Click(ids::END)));
+            assert_eq!(asked(), [], "there is nothing to end");
+            assert!(event(&Event::Click(ids::STAYS)));
+            assert_eq!(asked(), [PluginsAct::Background("echo".into(), false)]);
+            assert!(!texts(&items_now()).contains(&text::NOT_RUNNING.to_string()));
+            // One that has a panel alone has neither.
+            assert!(event(&Event::Select(ids::INSTALLED_LIST, 1)));
+            assert!(event(&Event::Click(ids::STAYS)) && event(&Event::Click(ids::END)));
+            assert_eq!(asked(), []);
+        });
+    }
+
+    #[test]
+    fn the_page_is_drawn_again_only_when_what_it_shows_changed() {
+        let mut n = now();
+        n.installed = vec![InstalledNow { running: true, memory: Some(1), ..installed_now("echo", "0.1.0") }];
+        with_fake(n, || {
+            assert!(create(PageId::PluginsInstalled));
+            assert!(!look());
+            let mut n = current().unwrap();
+            n.installed[0].memory = Some(2);
+            set(n);
+            assert!(look() && !look());
+        });
     }
 
     #[test]

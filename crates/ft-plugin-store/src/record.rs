@@ -33,6 +33,9 @@ pub struct Settings {
     /// The folder put there by hand that the person allowed to run ([`crate::install::Found::allowance`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed: Option<String>,
+    /// Whether a plug-in that runs all the time does (在后台运行); `None` means that it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
 }
 
 fn yes() -> bool {
@@ -65,13 +68,28 @@ impl Record {
         if let Some(k) = &keywords {
             check_keywords(k)?;
         }
+        self.of_installation(id, install).keywords = keywords;
+        Ok(())
+    }
+
+    /// The settings of `id`, those of the installation `install` from here on.
+    fn of_installation(&mut self, id: &str, install: Option<&str>) -> &mut Settings {
         let s = self.plugins.entry(id.to_string()).or_default();
         if s.install.is_some() && s.install.as_deref() != install {
             *s = Settings::default();
         }
         s.install = install.map(str::to_string);
-        s.keywords = keywords;
-        Ok(())
+        s
+    }
+
+    /// The person switched 在后台运行 of `id`, as installed with the mark `install`.
+    pub fn set_background(&mut self, id: &str, on: bool, install: Option<&str>) {
+        self.of_installation(id, install).background = (!on).then_some(false);
+    }
+
+    /// Whether `id`, installed with the mark `install`, runs all the time if it is made to: unless the person said not.
+    pub fn in_background(&self, id: &str, install: Option<&str>) -> bool {
+        self.plugins.get(id).is_none_or(|s| s.background != Some(false) || s.install.as_deref() != install)
     }
 
     /// The person allowed the folder of `id` that `allowance` names to run.
@@ -163,6 +181,21 @@ mod tests {
         assert_eq!(decode(r#"{"v":2,"data":{}}"#), Err(DecodeError::Format(2)));
         r.forget("echo");
         assert!(!r.plugins.contains_key("echo") && r.plugins.contains_key("unit"));
+    }
+
+    #[test]
+    fn a_plugin_runs_in_the_background_until_the_person_says_not_for_that_installation() {
+        let mut r = Record::default();
+        assert!(r.in_background("e", Some("1")));
+        r.set_keywords("e", Some(vec!["k".into()]), Some("1")).unwrap();
+        r.set_background("e", false, Some("1"));
+        assert!(!r.in_background("e", Some("1")) && r.in_background("e", Some("2")));
+        assert!(r.settings("e").keywords.is_some(), "the keywords stay");
+        assert_eq!(decode(&encode(&r)), Ok(r.clone()));
+        r.set_background("e", true, Some("1"));
+        assert!(r.in_background("e", Some("1")) && !encode(&r).contains("background"));
+        r.set_background("hand-made", false, None);
+        assert!(!r.in_background("hand-made", None));
     }
 
     #[test]
