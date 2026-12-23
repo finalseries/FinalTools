@@ -33,6 +33,12 @@ pub const MAX_ROW_BUTTONS: usize = 4;
 pub const MAX_ACCEPT: usize = 32;
 /// The longest unit a slider writes after its number, in characters.
 pub const MAX_UNIT: usize = 8;
+/// Options of one choice.
+pub const MAX_OPTIONS: usize = 16;
+/// Tiles in one gallery.
+pub const MAX_TILES: usize = 200;
+/// Tiles side by side in a gallery.
+pub const MAX_COLUMNS: u8 = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tree {
@@ -78,13 +84,36 @@ pub enum Kind {
     },
     /// Where files are dropped (or chosen through the host's file dialog, when the host offers one). `accept` lists
     /// the extensions taken, lower case without the dot; empty takes any file. A drop is [`Event::Dropped`], with
-    /// only the files whose extension is accepted; with `multiple` off the host hands over the first one.
+    /// only the files whose extension is accepted; with `multiple` off the host hands over the first one. A panel with one
+    /// drop zone takes a drop anywhere for it. `slim` is one line high, for a panel where dropping is not the first thing.
     DropZone {
         label: String,
         #[serde(default)]
         accept: Vec<String>,
         #[serde(default)]
         multiple: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        slim: bool,
+    },
+    /// A few options side by side, one of them chosen: all are seen, and one press sets any. `label` is before them.
+    /// Another chosen is [`Event::Chosen`]; the host marks what the tree says, so the plug-in answers with a tree.
+    /// `chosen` is an option's id, or empty for none.
+    Choice {
+        #[serde(default)]
+        label: String,
+        options: Vec<RowButton>,
+        #[serde(default)]
+        chosen: String,
+        #[serde(default = "yes")]
+        enabled: bool,
+    },
+    /// Pictures side by side in `columns`, as many rows as they take. A press on a tile, and an arrow key that moves to it,
+    /// is [`Event::TileClicked`]; the host marks the tile `chosen` names (empty for none), as with a choice.
+    Gallery {
+        tiles: Vec<Tile>,
+        columns: u8,
+        #[serde(default)]
+        chosen: String,
     },
     /// Rows like the input window's result rows. A press on a row is [`Event::RowClicked`]; a press on a row's
     /// button is [`Event::RowButton`].
@@ -113,11 +142,13 @@ pub enum Kind {
         enabled: bool,
     },
     /// A picture the plug-in sent ([`crate::protocol::FromPlugin::Picture`]) or a file the person dropped, scaled to
-    /// fit; `caption` under it, if any.
+    /// fit; `caption` under it, if any. `large` is for a picture that is what the panel is about.
     Picture {
         picture: Picture,
         #[serde(default)]
         caption: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        large: bool,
     },
     Divider,
 }
@@ -171,6 +202,31 @@ pub struct RowButton {
     pub label: String,
 }
 
+/// One picture of a gallery, or the place of one that is not there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tile {
+    /// Unique within its gallery.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Picture>,
+    /// One line under the picture.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub state: TileState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileState {
+    #[default]
+    Ready,
+    /// Being made: something moves on it.
+    Busy,
+    /// It did not come: the label is in the warning colour.
+    Failed,
+}
+
 /// Where a picture's bytes come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
@@ -197,6 +253,10 @@ pub enum Event {
     Dropped { id: String, files: Vec<DroppedFile> },
     RowClicked { list: String, row: String },
     RowButton { list: String, row: String, button: String },
+    /// Another option of choice `id`.
+    Chosen { id: String, option: String },
+    /// Tile `tile` of gallery `id`.
+    TileClicked { id: String, tile: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +294,10 @@ pub enum Fault {
     Accept(String),
     /// More rows than [`MAX_ROWS`], or more buttons on a row than [`MAX_ROW_BUTTONS`].
     Rows(String),
+    /// A choice of no options or more than [`MAX_OPTIONS`], or whose `chosen` is none of them.
+    Choice(String),
+    /// More tiles than [`MAX_TILES`], no columns or more than [`MAX_COLUMNS`], or a `chosen` that is none of the tiles.
+    Gallery(String),
 }
 
 /// An id as a plug-in writes it.
@@ -246,6 +310,21 @@ pub fn is_extension(s: &str) -> bool {
     (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+/// Ids as a plug-in writes them, none twice.
+fn unique<'a>(ids: impl Iterator<Item = &'a str>) -> Result<(), Fault> {
+    let mut seen: Vec<&str> = Vec::new();
+    for id in ids {
+        if !is_id(id) {
+            return Err(Fault::Id(id.into()));
+        }
+        if seen.contains(&id) {
+            return Err(Fault::Duplicate(id.into()));
+        }
+        seen.push(id);
+    }
+    Ok(())
+}
+
 fn text_ok(s: &str, max: usize) -> bool {
     s.chars().count() <= max && !s.chars().any(|c| c.is_control() && c != '\n')
 }
@@ -255,6 +334,16 @@ impl Tree {
     /// otherwise.
     pub fn slides_to(&self, id: &str, value: i32) -> bool {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Slider { min, max, enabled: true, .. }) if (min..=max).contains(&&value))
+    }
+
+    /// Whether choice `id` is there, enabled, and has `option`.
+    pub fn offers(&self, id: &str, option: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Choice { options, enabled: true, .. }) if options.iter().any(|o| o.id == option))
+    }
+
+    /// Whether gallery `id` is there and has `tile`.
+    pub fn has_tile(&self, id: &str, tile: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Gallery { tiles, .. }) if tiles.iter().any(|t| t.id == tile))
     }
 
     /// The shape check: counts, depth, ids and texts within their limits. Nothing about meaning.
@@ -353,6 +442,27 @@ impl Node {
                     return Err(Fault::Slider(self.id.clone()));
                 }
             }
+            Kind::Choice { label, options, chosen, .. } => {
+                text(label, MAX_TEXT)?;
+                if !(1..=MAX_OPTIONS).contains(&options.len()) {
+                    return Err(Fault::Choice(self.id.clone()));
+                }
+                unique(options.iter().map(|o| o.id.as_str()))?;
+                options.iter().try_for_each(|o| text(&o.label, MAX_TEXT))?;
+                if !chosen.is_empty() && !options.iter().any(|o| o.id == *chosen) {
+                    return Err(Fault::Choice(self.id.clone()));
+                }
+            }
+            Kind::Gallery { tiles, columns, chosen } => {
+                if tiles.len() > MAX_TILES || !(1..=MAX_COLUMNS).contains(columns) {
+                    return Err(Fault::Gallery(self.id.clone()));
+                }
+                unique(tiles.iter().map(|t| t.id.as_str()))?;
+                tiles.iter().try_for_each(|t| text(&t.label, MAX_TEXT))?;
+                if !chosen.is_empty() && !tiles.iter().any(|t| t.id == *chosen) {
+                    return Err(Fault::Gallery(self.id.clone()));
+                }
+            }
             Kind::Picture { caption, .. } => text(caption, MAX_TEXT)?,
             Kind::Divider => {}
         }
@@ -388,7 +498,7 @@ mod tests {
                 "root",
                 vec![
                     node("title", Kind::Text { text: "Echo".into(), style: TextStyle::Title }),
-                    node("drop", Kind::DropZone { label: "拖图片到这里".into(), accept: vec!["png".into(), "jpg".into()], multiple: true }),
+                    node("drop", Kind::DropZone { label: "拖图片到这里".into(), accept: vec!["png".into(), "jpg".into()], multiple: true, slim: false }),
                     node(
                         "files",
                         Kind::List {
@@ -405,7 +515,7 @@ mod tests {
                     node("progress", Kind::Progress { value: Some(0.5) }),
                     node("sep", Kind::Divider),
                     node("row", Kind::Row { children: vec![node("name", Kind::TextField { value: "x".into(), placeholder: "名称".into(), masked: false }), node("go", Kind::Button { label: "开始".into(), enabled: true })] }),
-                    node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(7) }, caption: String::new() }),
+                    node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(7) }, caption: String::new(), large: false }),
                 ],
             ),
         }
@@ -438,11 +548,47 @@ mod tests {
         assert_eq!(t.find("t").unwrap().kind, Kind::Text { text: "hi".into(), style: TextStyle::Body });
         assert_eq!(t.find("b").unwrap().kind, Kind::Button { label: "go".into(), enabled: true });
         assert_eq!(t.find("f").unwrap().kind, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
-        assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false });
+        assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false, slim: false });
         assert_eq!(t.find("p").unwrap().kind, Kind::Progress { value: None });
         assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
-        assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new() });
+        assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new(), large: false });
         assert!(serde_json::from_str::<Tree>(r#"{"root":{"id":"r","kind":"window"}}"#).is_err());
+    }
+
+    fn option(id: &str) -> RowButton {
+        RowButton { id: id.into(), label: id.to_uppercase() }
+    }
+
+    #[test]
+    fn a_choice_has_options_and_what_it_says_is_chosen_is_one() {
+        let choice = |ids: &[&str], chosen: &str, enabled| Tree { root: node("c", Kind::Choice { label: "形状".into(), options: ids.iter().map(|i| option(i)).collect(), chosen: chosen.into(), enabled }) };
+        assert_eq!(choice(&["a", "b"], "b", true).check(), Ok(()));
+        assert_eq!(choice(&["a"], "", true).check(), Ok(()), "none chosen yet");
+        for (ids, chosen) in [(&[][..], ""), (&["a", "b"], "c"), (&["a"; MAX_OPTIONS + 1], "a")] {
+            assert_eq!(choice(ids, chosen, true).check(), Err(Fault::Choice("c".into())));
+        }
+        assert_eq!(choice(&["a", "a"], "a", true).check(), Err(Fault::Duplicate("a".into())));
+        assert_eq!(choice(&["a b"], "", true).check(), Err(Fault::Id("a b".into())));
+        let t = choice(&["a", "b"], "b", true);
+        assert_eq!([t.offers("c", "a"), t.offers("c", "x"), t.offers("d", "a"), choice(&["a"], "", false).offers("c", "a")], [true, false, false, false]);
+        assert_eq!(serde_json::from_str::<Tree>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+    }
+
+    #[test]
+    fn a_gallery_has_columns_and_what_it_says_is_chosen_is_a_tile() {
+        let tile = |id: &str| Tile { id: id.into(), picture: Some(Picture::Sent { picture: PictureId(1) }), label: String::new(), state: TileState::Busy };
+        let gallery = |tiles: Vec<Tile>, columns, chosen: &str| Tree { root: node("g", Kind::Gallery { tiles, columns, chosen: chosen.into() }) };
+        assert_eq!(gallery(vec![], 4, "").check(), Ok(()));
+        let t = gallery(vec![tile("a"), tile("b")], 4, "a");
+        assert_eq!(t.check(), Ok(()));
+        assert_eq!([t.has_tile("g", "b"), t.has_tile("g", "c"), t.has_tile("h", "a")], [true, false, false]);
+        assert_eq!(serde_json::from_str::<Tree>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+        for (tiles, columns, chosen) in [(vec![tile("a")], 0, ""), (vec![tile("a")], MAX_COLUMNS + 1, ""), (vec![tile("a")], 1, "b"), ((0..=MAX_TILES).map(|i| tile(&i.to_string())).collect(), 1, "")] {
+            assert_eq!(gallery(tiles, columns, chosen).check(), Err(Fault::Gallery("g".into())));
+        }
+        assert_eq!(gallery(vec![tile("a"), tile("a")], 2, "").check(), Err(Fault::Duplicate("a".into())));
+        let plain: Tree = serde_json::from_str(r#"{"root":{"id":"g","kind":"gallery","columns":2,"tiles":[{"id":"a"}]}}"#).unwrap();
+        assert_eq!(plain.root.kind, Kind::Gallery { tiles: vec![Tile { id: "a".into(), picture: None, label: String::new(), state: TileState::Ready }], columns: 2, chosen: String::new() });
     }
 
     #[test]
@@ -526,7 +672,7 @@ mod tests {
         assert_eq!(field(&"v".repeat(MAX_VALUE + 1), ""), Err(Fault::Text("f".into())));
         assert_eq!(field("a\nb", ""), Err(Fault::Text("f".into())), "a text field is one line");
         assert_eq!(field("", "a\nb"), Err(Fault::Text("f".into())));
-        let caption = Tree { root: node("i", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "x\u{1}".into() }) };
+        let caption = Tree { root: node("i", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "x\u{1}".into(), large: false }) };
         assert_eq!(caption.check(), Err(Fault::Text("i".into())));
     }
 
@@ -555,7 +701,7 @@ mod tests {
 
     #[test]
     fn accepted_extensions_are_lower_case_without_the_dot_and_distinct() {
-        let zone = |accept: Vec<&str>| Tree { root: node("d", Kind::DropZone { label: "drop".into(), accept: accept.into_iter().map(String::from).collect(), multiple: false }) }.check();
+        let zone = |accept: Vec<&str>| Tree { root: node("d", Kind::DropZone { label: "drop".into(), accept: accept.into_iter().map(String::from).collect(), multiple: false, slim: false }) }.check();
         assert_eq!(zone(vec![]), Ok(()));
         assert_eq!(zone(vec!["png", "jpg", "jpeg", "webp", "7z"]), Ok(()));
         for bad in [".png", "PNG", "", "tar.gz", "png ", "abcdefghijklmnopq"] {

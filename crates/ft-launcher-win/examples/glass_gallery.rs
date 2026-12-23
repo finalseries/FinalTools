@@ -8,7 +8,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use ft_plugin_core::ui::{Kind, ListRow, Node, RowButton, TextStyle, Tree};
+use ft_plugin_core::ui::{Kind, ListRow, Node, RowButton, TextStyle, Tile, TileState, Tree};
 use ft_prefs_core::palette::{Look, Palette, Shade, System, SystemColours};
 use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
 use ft_ui::gpui::{
@@ -255,6 +255,7 @@ fn panel() -> PanelScene {
                 label: "把图片拖到这里".into(),
                 accept: Vec::new(),
                 multiple: true,
+                slim: true,
             },
         ),
         node(
@@ -272,6 +273,39 @@ fn panel() -> PanelScene {
                     row("a", "海边.png", "1.8 MB"),
                     row("b", "山顶.png", "2.4 MB"),
                 ],
+            },
+        ),
+        node(
+            "shape",
+            Kind::Choice {
+                label: "格式".into(),
+                options: ["PNG", "JPG", "WebP"]
+                    .map(|name| RowButton {
+                        id: name.into(),
+                        label: name.into(),
+                    })
+                    .to_vec(),
+                chosen: "JPG".into(),
+                enabled: true,
+            },
+        ),
+        node(
+            "gallery",
+            Kind::Gallery {
+                tiles: [
+                    ("one", "正在压缩", TileState::Busy),
+                    ("two", "海边.png", TileState::Ready),
+                    ("three", "读不出来", TileState::Failed),
+                ]
+                .map(|(id, label, state)| Tile {
+                    id: id.into(),
+                    picture: None,
+                    label: label.into(),
+                    state,
+                })
+                .to_vec(),
+                columns: 4,
+                chosen: "two".into(),
             },
         ),
         node("bar", Kind::Progress { value: Some(0.62) }),

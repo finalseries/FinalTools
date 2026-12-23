@@ -140,7 +140,7 @@ impl Running for Mock {
                 _ => {}
             },
             Event::Changed { id, value } if id == "key" => self.key_chars = value.chars().count(),
-            Event::Changed { .. } | Event::Slid { .. } => {}
+            Event::Changed { .. } | Event::Slid { .. } | Event::Chosen { .. } | Event::TileClicked { .. } => {}
             Event::Submitted { id, value } if id == "name" => self.submitted.push(value),
             Event::Submitted { .. } => {}
             Event::Dropped { .. } => {}
@@ -247,9 +247,9 @@ impl Mock {
             .collect();
         let last = self.files.keys().last().copied();
         let preview = if self.sent_picture {
-            Some(node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "插件发来的图".into() }))
+            Some(node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "插件发来的图".into(), large: false }))
         } else {
-            last.map(|f| node("preview", Kind::Picture { picture: Picture::File { file: f }, caption: self.files[&f].name.clone() }))
+            last.map(|f| node("preview", Kind::Picture { picture: Picture::File { file: f }, caption: self.files[&f].name.clone(), large: false }))
         };
         let progress = if self.files.is_empty() { None } else { Some((self.files.len() as f32 / 4.0).min(1.0)) };
         let mut children = vec![
@@ -285,6 +285,7 @@ impl Mock {
                     label: "把图片拖到这里（png、jpg、gif、bmp、webp）".into(),
                     accept: ["png", "jpg", "jpeg", "gif", "bmp", "webp"].iter().map(|e| e.to_string()).collect(),
                     multiple: true,
+                    slim: false,
                 },
             ),
             node("files", Kind::List { rows }),

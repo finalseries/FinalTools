@@ -186,11 +186,13 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `text` | `text`, `style` (`body`, `title`, `hint`) | |
 | `button` | `label`, `enabled` (default on) | `clicked { id }` |
 | `text_field` | `value`, `placeholder` (one line each), `masked` (default off, left out when off: for a secret such as a service key, the host draws a dot per character and the text cannot be copied or cut out of the field; the plug-in still gets the value in its events) | `changed { id, value }` on each edit; `submitted { id, value }` on Enter |
-| `drop_zone` | `label`, `accept` (extensions, lower case, no dot; empty takes any), `multiple` | `dropped { id, files: [{ file, name, size }] }`, only the accepted files; one file when `multiple` is off |
+| `drop_zone` | `label`, `accept` (extensions, lower case, no dot; empty takes any), `multiple`, `slim` (default off: one line high) | `dropped { id, files: [{ file, name, size }] }`, only the accepted files; one file when `multiple` is off |
 | `list` | `rows: [{ id, icon?, title, subtitle, right, buttons: [{ id, label }] }]` (up to 1,000 rows, 4 buttons a row) | `row_clicked { list, row }`, `row_button { list, row, button }` |
 | `progress` | `value` 0 to 1, or none for a bar that only moves | |
 | `slider` | `value`, `min` (default 0), `max` (default 100), `step` (default 1), all whole numbers of 32 bits; `shown` (default off: the number is written at the right, with `unit` after it), `unit` (8 characters, one line), `enabled` (default on) | `slid { id, value, done }`: `done` is false while the person drags, true once they let go and for each key |
-| `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption` | |
+| `choice` | `label`, `options: [{ id, label }]` (1 to 16), `chosen` (an option's id, or empty), `enabled` (default on) | `chosen { id, option }` when another is chosen |
+| `gallery` | `tiles: [{ id, picture?, label, state }]` (up to 200; `state` is `ready`, `busy` or `failed`), `columns` (1 to 8), `chosen` (a tile's id, or empty) | `tile_clicked { id, tile }` for a press, an arrow key that goes to the tile, and Enter |
+| `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about) | |
 | `divider` | | |
 
 Limits: 2,000 components, 16 deep, texts of 4,096 characters (a text field's value 65,536), control characters
@@ -206,6 +208,11 @@ the person drags does not move the thumb, unless the slider no longer reaches it
 like a text field's text. A `slid` that still waits for a busy plug-in gives way to a newer one of the same slider, so a
 plug-in that is slow is told fewer numbers, not late ones, and the last is always told, unless the slider meanwhile went,
 was disabled or no longer reaches it.
+
+A choice is for a few options the person should see all at once, instead of a button that goes on to the next one. A choice
+and a gallery mark what the tree says is chosen and nothing else, so a plug-in that takes the choice answers with a tree
+that has it, and one that does not leaves the old one marked. An event for an option or a tile the newest tree does not
+have is not handed on.
 
 ## 5. The host: `ft-plugin-host`
 

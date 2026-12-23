@@ -34,11 +34,13 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `text` | `body` 15 px in the text colour, `title` 17 px semibold, `hint` 12 px in the secondary colour; line breaks are kept, long lines wrap |
 | `button` | 30 units high, a hairline border, the label; the border takes the accent while it has the focus; disabled is drawn in the disabled colour and takes no click |
 | `text_field` | The crate's own `text_field` (caret, selection, clipboard, undo, the input method) in a 30 unit bordered box, the value's length limit the model's. A `masked` one (a secret such as a service key) draws a dot for each character; its text cannot be copied or cut out (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), the word keys and a double click go to the ends rather than stopping at blanks, and the plug-in still gets the value in its events. A new tree can switch it either way; the typed text stays |
-| `drop_zone` | 88 units high, a dashed border, the label centred; the border takes the accent and the box the hover tint while files are dragged over it |
+| `drop_zone` | 88 units high, a dashed border, the label centred; the border takes the accent and the box the hover tint while files are dragged over it; a `slim` one is 34 units high in the small font. When it is the tree's only one, files dragged anywhere over the panel light up both, the zone being maybe out of sight, and are dropped on it |
 | `list` | Rows 44 units high like the result rows (an icon when any row has one, the title over the subtitle, the right-hand text, the row buttons), at most 6 rows tall and scrolling for the rest (`uniform_list`, so a thousand rows cost what six do); the selected row is filled with the accent while the list has the focus, and the chosen row button is outlined |
 | `progress` | A 6 unit track in the placeholder colour with the accent filling `value` of it; with no value a third of the track sweeps across every 1.4 s |
 | `slider` | 30 units high: the same 6 unit track, filled with the accent up to a round 16 unit thumb, which has a ring in the text colour while the slider has the focus; the number and its unit at the right when `shown`, in a width that fits the longest, so the track does not change its length, but cut off where the track would get under 64 units; disabled is drawn in the disabled colour and takes no press |
-| `picture` | 160 units high, scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there |
+| `choice` | The label in the hint style, then the options side by side in one raised frame, 30 units high and higher where they go on in the next line; the chosen one is a pill of the accent, the frame's border takes the accent while it has the focus |
+| `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus. It does not scroll by itself |
+| `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there |
 | `divider` | A hairline in the border colour |
 
 The panel has a 12 unit margin, scrolls as a whole when the tree is taller than the window, and ends with a 24 unit
@@ -52,7 +54,7 @@ and the panel scrolls for whatever wraps longer than the estimate.
 
 ## 3. Keyboard and focus
 
-The focus is GPUI's own. The input box, the enabled buttons and sliders, the text fields and the lists with rows are the stops,
+The focus is GPUI's own. The input box, the enabled buttons, sliders and choices, the text fields, the lists with rows and the galleries with tiles are the stops,
 in the tree's order, each control with a focus handle the panel keeps by its id. The input window takes every key
 first (as it did before) and, while a panel is open:
 
@@ -64,7 +66,10 @@ first (as it did before) and, while a panel is open:
   a tree that reorders the row's buttons leaves the same one chosen (one that went makes the row the choice).
 - **Left** and **Right** move a focused slider one step, **Page Down** and **Page Up** ten, **Home** and **End** to its ends.
   One that is out of sight is brought back by the first key, which does not move it.
-- **Enter** presses the focused button, submits the focused text field (`submitted` with its text), or takes the
+- **Left** and **Right** in a choice choose the option beside. In a gallery the four arrows choose the tile beside, above or
+  below, which is brought into sight; Up from its first row and Down from its last go on to the next control. Both go from
+  what the tree says is chosen. **Enter** in a gallery tells the chosen tile again.
+- **Enter**, once however long it is held, presses the focused button, submits the focused text field (`submitted` with its text), or takes the
   chosen row (`row_clicked`) or row button (`row_button`); in the input box it is told to the host, which does
   nothing with it while a panel is open. A focused control scrolled out of sight since it took the focus (by the
   wheel) is not pressed: Enter scrolls it back into sight first. In a list, what must be in sight is the selected
