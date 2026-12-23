@@ -201,12 +201,18 @@ fn chinese_marks_leave_numbers_and_addresses_alone() {
         "https://[::1]/甲?乙=1",
         "https://[2001:db8::1]:8443?甲=乙!丙",
         "http://127.0.0.1:80/甲?乙=1",
+        "http://localhost:8080/甲?乙=1",
+        "http://名:12@例子.中国/甲?乙=1",
     ] {
         assert_eq!(tidy(Tidy::ChineseMarks, whole), "same");
     }
     assert_eq!(
         tidy(Tidy::ChineseMarks, "http://127.0.0.1看看,好吗?https://[::1]看看,好吗?https://[甲?乙"),
         "http://127.0.0.1看看，好吗？https://[::1]看看，好吗？https://[甲？乙"
+    );
+    assert_eq!(
+        tidy(Tidy::ChineseMarks, "http://localhost:8080看看?请确认http://localhost看看?请 http://例子.中国:80看看?请"),
+        "http://localhost:8080看看？请确认http://localhost看看？请 http://例子.中国:80看看？请"
     );
 }
 
@@ -227,11 +233,12 @@ fn links_end_where_the_sentence_goes_on() {
 
 /// Counted anew for each bracket, this would take minutes.
 #[test]
-fn many_brackets_behind_a_link_take_no_time() {
+fn a_long_text_full_of_links_takes_no_time() {
     let text = format!("https://a.cn/{}", ")".repeat(400_000));
     let start = std::time::Instant::now();
     assert_eq!(found(Find::Link, &text), ["https://a.cn/"]);
     assert_eq!(tidy(Tidy::ChineseMarks, &text), "same");
+    assert_eq!(tidy(Tidy::ChineseMarks, &"www.a.cn看".repeat(100_000)), "same");
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
 

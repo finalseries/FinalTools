@@ -138,10 +138,13 @@ fn scheme<T: Copy + Into<u32>>(text: &[T], before: Option<T>) -> Option<&'static
     ["https://", "http://", "www."].into_iter().find(starts)
 }
 
-/// How far the name of the server and its port reach. Chinese right behind a
-/// name that is whole without it, such as `a.cn`, is the text going on, unless
-/// a path comes after it.
+/// How far the name of the server and its port reach. A port ends it. Chinese
+/// right behind a name that is whole without it, such as `a.cn`, is the text
+/// going on, unless a path comes after it.
 fn server_len(text: &[char]) -> usize {
+    // Far above what a name may have, and the same text is not read to its end
+    // for every address in it.
+    let text = &text[..text.len().min(1000)];
     let part = |c: char| c.is_alphanumeric() || ".-_~:@%".contains(c);
     let reach = |from: usize, f: &dyn Fn(char) -> bool| from + text[from..].iter().take_while(|c| f(**c)).count();
     // https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2
@@ -150,11 +153,21 @@ fn server_len(text: &[char]) -> usize {
         return if text.get(end) == Some(&']') { reach(end + 1, &|c| c == ':' || c.is_ascii_digit()) } else { 0 };
     }
     let (ascii, all) = (reach(0, &|c| c.is_ascii() && part(c)), reach(0, &part));
+    let port = (0..all).filter(|i| text[*i] == ':').find_map(|colon| {
+        let end = reach(colon + 1, &|c| c.is_ascii_digit());
+        // Else it is a password, or the text of a name.
+        let last = text.get(end).is_none_or(|c| !(c.is_ascii() && part(*c)) || *c == '.');
+        (end > colon + 1 && last).then_some(end)
+    });
+    if let Some(end) = port {
+        return end;
+    }
     let name = &text[..ascii];
     let name = name.strip_prefix(&['w', 'w', 'w', '.']).unwrap_or(name);
-    // The last label of a whole one is a country, a kind, a number or a port.
+    // The last label of a whole one is a country, a kind or a number.
     let last = name.rsplit(|c| *c == '.').next().unwrap_or_default();
     let whole = last.len() < name.len() && (last.len() > 1 || last.iter().any(char::is_ascii_digit));
+    let whole = whole || name == ['l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'];
     if whole && text.get(all) != Some(&'/') {
         ascii
     } else {
