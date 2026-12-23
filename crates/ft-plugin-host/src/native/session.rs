@@ -138,6 +138,12 @@ impl Session {
         self.queue.push_back(Outgoing::Message(message, payload));
     }
 
+    /// Whether an answer with so many bytes may wait with the others: together they are no more than one alone may be.
+    fn has_room(&self, bytes: usize) -> bool {
+        let waiting: usize = self.queue.iter().map(|o| if let Outgoing::Message(_, payload) = o { payload.len() } else { 0 }).sum();
+        waiting + bytes <= self.payload_limit()
+    }
+
     /// The panel opens. Without a record the program keeps none. Nothing when it is open.
     pub(crate) fn open(&mut self, record: Option<Record>) {
         if self.open {
@@ -244,6 +250,7 @@ impl Session {
         let Some(request) = self.answered(request, Pending::Read) else { return };
         let (outcome, bytes) = match outcome {
             FileOutcome::Data { size } if bytes.len() > self.payload_limit() => (FileOutcome::TooLarge { size }, Vec::new()),
+            FileOutcome::Data { .. } if !self.has_room(bytes.len()) => (FileOutcome::Failed, Vec::new()),
             FileOutcome::Data { .. } => (FileOutcome::Data { size: bytes.len() as u64 }, bytes),
             other => (other, Vec::new()),
         };
@@ -271,7 +278,7 @@ impl Session {
     pub(crate) fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) {
         let Some(request) = self.answered(request, Pending::Http) else { return };
         let (outcome, body) = match outcome {
-            HttpOutcome::Response { .. } if body.len() > self.payload_limit() => (HttpOutcome::TooLarge, Vec::new()),
+            HttpOutcome::Response { .. } if body.len() > self.payload_limit() || !self.has_room(body.len()) => (HttpOutcome::TooLarge, Vec::new()),
             HttpOutcome::Response { status, headers } => (HttpOutcome::Response { status, headers }, body),
             other => (other, Vec::new()),
         };
@@ -292,12 +299,11 @@ impl Session {
         Ok(None)
     }
 
-    /// The plug-in's request as the program's work: the number the program is to answer.
+    /// The plug-in's request as the program's work: the number the program is to answer. An answer the plug-in has not been
+    /// handed counts as open, or one that asks and never gets done could have any number of them kept.
     fn begin(&mut self, theirs: RequestId, pending: Pending) -> Result<RequestId, Fault> {
-        if self.requests.values().any(|(open, _)| *open == theirs) {
-            return Err(Fault::Request(theirs));
-        }
-        if self.requests.len() >= MAX_REQUESTS {
+        let waiting = self.queue.iter().filter(|o| matches!(o, Outgoing::Message(m, _) if answers(m).is_some())).count();
+        if self.requests.len() + waiting >= MAX_REQUESTS {
             return Err(Fault::Requests);
         }
         let own = RequestId(self.next_request);
@@ -306,10 +312,20 @@ impl Session {
         Ok(own)
     }
 
-    /// One message of the plug-in's, asked for or not: what the program is to do about it, if anything.
-    pub(crate) fn receive(&mut self, message: FromPlugin, payload: &[u8]) -> Result<Option<Action>, Fault> {
+    /// Whether the plug-in still waits for the answer to a request it gave this number.
+    fn is_asked(&self, theirs: RequestId) -> bool {
+        self.requests.values().any(|(open, _)| *open == theirs)
+            || self.queue.iter().any(|o| matches!(o, Outgoing::Message(m, _) | Outgoing::Own(m) if answers(m) == Some(theirs)))
+    }
+
+    /// One message of the plug-in's, asked for or not: what the program is to do about it, if anything. `of_this_panel` is
+    /// false for one that was on its way before the panel opened.
+    pub(crate) fn receive(&mut self, message: FromPlugin, payload: &[u8], of_this_panel: bool) -> Result<Option<Action>, Fault> {
         message.check(payload.len()).map_err(Fault::Message)?;
-        if !self.told {
+        if let Some(request) = asks(&message).filter(|r| self.is_asked(*r)) {
+            return Err(Fault::Request(request));
+        }
+        if !self.told || !of_this_panel {
             return match message {
                 FromPlugin::Notify { text, level } => Ok(Some(Action::Notify { text, level })),
                 FromPlugin::Read { request, .. } => self.answer(Pending::Read.failed(request)),
@@ -373,6 +389,22 @@ impl Session {
     }
 }
 
+/// The number of the request this is.
+fn asks(message: &FromPlugin) -> Option<RequestId> {
+    match message {
+        FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } => Some(*request),
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+    }
+}
+
+/// The number of the request this answers.
+fn answers(message: &ToPlugin) -> Option<RequestId> {
+    match message {
+        ToPlugin::File { request, .. } | ToPlugin::Written { request, .. } | ToPlugin::Http { request, .. } | ToPlugin::Saved { request, .. } => Some(*request),
+        ToPlugin::Open { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::Close => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,7 +423,7 @@ mod tests {
     }
 
     fn ask(s: &mut Session, message: FromPlugin) -> Option<Action> {
-        s.receive(message, &[]).unwrap()
+        s.receive(message, &[], true).unwrap()
     }
 
     /// Opened, with its tree, and nothing waiting.
@@ -427,7 +459,7 @@ mod tests {
         let file = drop_one(&mut s);
         let Some(Action::Read { request, path, .. }) = ask(&mut s, read(70, file)) else { panic!() };
         assert_eq!(path, dropped("a.PNG").path);
-        assert_eq!(s.receive(read(70, file), &[]), Err(Fault::Request(RequestId(70))), "still open");
+        assert_eq!(s.receive(read(70, file), &[], true), Err(Fault::Request(RequestId(70))), "still open");
         s.saved(request, SaveOutcome::Saved);
         assert!(s.hand_over().is_none(), "an answer of another kind is not one");
         s.file_read(request, FileOutcome::Data { size: 9 }, vec![1, 2, 3]);
@@ -445,14 +477,14 @@ mod tests {
         let Some(Action::Http { target, wait, after, .. }) = ask(&mut s, http) else { panic!() };
         assert_eq!((target.host.as_str(), wait.as_secs(), after.as_secs()), ("any.example", u64::from(protocol::DEFAULT_WAIT), 2));
         let write = FromPlugin::Write { request: RequestId(2), name: "a.png".into(), beside: None };
-        assert!(matches!(s.receive(write, b"x"), Ok(Some(Action::Write { .. }))));
+        assert!(matches!(s.receive(write, b"x", true), Ok(Some(Action::Write { .. }))));
     }
 
     #[test]
     fn a_reveal_is_one_for_each_event_and_passed_over_at_any_other_time() {
         let mut s = opened();
         let write = FromPlugin::Write { request: RequestId(1), name: "a.png".into(), beside: None };
-        let Ok(Some(Action::Write { request, .. })) = s.receive(write, b"x") else { panic!() };
+        let Ok(Some(Action::Write { request, .. })) = s.receive(write, b"x", true) else { panic!() };
         s.written(request, Ok(r"C:\out\a (1).png".into()));
         let ToPlugin::Written { outcome: WriteOutcome::Written { file, name }, .. } = handed(&mut s) else { panic!() };
         assert_eq!(name, "a (1).png");
@@ -469,7 +501,7 @@ mod tests {
         assert_eq!(ask(&mut s, reveal), None, "after the event was handled");
         s.event(click());
         handed(&mut s);
-        assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[]), Err(Fault::Reveal(FileId(99))));
+        assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[], true), Err(Fault::Reveal(FileId(99))));
     }
 
     #[test]
@@ -477,7 +509,7 @@ mod tests {
         let mut s = opened();
         let file = drop_one(&mut s);
         let Some(Action::Read { request: old, .. }) = ask(&mut s, read(1, file)) else { panic!() };
-        s.receive(FromPlugin::Picture { picture: PictureId(1) }, &[0; 10]).unwrap();
+        s.receive(FromPlugin::Picture { picture: PictureId(1) }, &[0; 10], true).unwrap();
         s.input("typed and not handed over");
         s.close();
         s.close();
@@ -508,6 +540,10 @@ mod tests {
         assert_eq!(ask(&mut s, FromPlugin::Close), None);
         assert!(s.is_open());
         handed(&mut s);
+        for message in [FromPlugin::Ui { tree: tree() }, FromPlugin::Close] {
+            assert_eq!(s.receive(message, &[], false), Ok(None), "read before the panel opened, and taken after");
+        }
+        assert!(s.is_open() && s.tree().is_none());
         assert!(ask(&mut s, FromPlugin::Ui { tree: tree() }).is_some());
         assert_eq!(ask(&mut s, FromPlugin::Close), Some(Action::Close));
         assert!(!s.is_open() && !s.has_work(), "the plug-in closed it: it is not told");
@@ -536,7 +572,7 @@ mod tests {
         for i in 0..64 {
             assert_eq!(ask(&mut s, read(i, FileId(1))), None);
         }
-        assert_eq!(s.receive(read(64, FileId(1)), &[]), Err(Fault::Replies));
+        assert_eq!(s.receive(read(64, FileId(1)), &[], true), Err(Fault::Replies));
     }
 
     #[test]
@@ -545,10 +581,10 @@ mod tests {
             let mut s = Session::new(Limits::default());
             s.open(record);
             s.hand_over();
-            assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new").unwrap().is_some(), saves);
+            assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new", true).unwrap().is_some(), saves);
         }
         let mut s = opened();
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1]), Ok(None));
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], true), Ok(None));
         assert_eq!(handed(&mut s), ToPlugin::Saved { request: RequestId(1), outcome: SaveOutcome::TooLarge });
     }
 
@@ -556,20 +592,61 @@ mod tests {
     fn so_many_requests_may_be_open() {
         let mut s = opened();
         for i in 0..MAX_REQUESTS as u32 {
-            assert!(s.receive(FromPlugin::Save { request: RequestId(i) }, b"x").unwrap().is_some());
+            assert!(s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", true).unwrap().is_some());
         }
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x"), Err(Fault::Requests));
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", true), Err(Fault::Requests));
+    }
+
+    #[test]
+    fn answers_not_handed_over_count_as_requests_and_their_bytes_are_bounded() {
+        let mut s = opened();
+        for i in 0..MAX_REQUESTS as u32 {
+            let Some(Action::Save { request, .. }) = s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", true).unwrap() else { panic!() };
+            s.saved(request, SaveOutcome::Saved);
+        }
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", true), Err(Fault::Requests));
+        handed(&mut s);
+        assert!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", true).is_ok());
+
+        let mut s = Session::new(Limits { frame_bytes: wire::HEADER + wire::MAX_JSON + 10, ..Limits::default() });
+        s.open(None);
+        handed(&mut s);
+        ask(&mut s, FromPlugin::Ui { tree: tree() });
+        let file = drop_one(&mut s);
+        let mut outcomes = Vec::new();
+        for (i, size) in [6, 4, 1].into_iter().enumerate() {
+            let Some(Action::Read { request, .. }) = ask(&mut s, read(i as u32, file)) else { panic!() };
+            s.file_read(request, FileOutcome::Data { size }, vec![0; size as usize]);
+        }
+        while let Some(Outgoing::Message(ToPlugin::File { outcome, .. }, _)) = s.hand_over() {
+            outcomes.push(outcome);
+        }
+        assert_eq!(outcomes, [FileOutcome::Data { size: 6 }, FileOutcome::Data { size: 4 }, FileOutcome::Failed]);
+    }
+
+    #[test]
+    fn a_number_still_waited_for_is_not_used_again_whatever_would_come_of_it() {
+        let mut s = opened();
+        let file = drop_one(&mut s);
+        let Some(Action::Read { request, .. }) = ask(&mut s, read(1, file)) else { panic!() };
+        let again = Err(Fault::Request(RequestId(1)));
+        assert_eq!(s.receive(read(1, FileId(99)), &[], true), again, "a file that is not there");
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], true), again);
+        s.file_read(request, FileOutcome::Missing, vec![]);
+        assert_eq!(s.receive(read(1, file), &[], true), again, "answered, and the answer not handed over");
+        handed(&mut s);
+        assert!(s.receive(read(1, file), &[], true).is_ok());
     }
 
     #[test]
     fn pictures_are_bounded_by_number_and_by_bytes() {
         let mut s = opened();
         for i in 0..MAX_PICTURES as u32 {
-            s.receive(FromPlugin::Picture { picture: PictureId(i) }, &[1]).unwrap();
+            s.receive(FromPlugin::Picture { picture: PictureId(i) }, &[1], true).unwrap();
         }
-        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(999) }, &[1]), Err(Fault::Pictures));
-        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &[1, 2]), Ok(Some(Action::Picture(PictureId(0)))));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(999) }, &[1], true), Err(Fault::Pictures));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &[1, 2], true), Ok(Some(Action::Picture(PictureId(0)))));
         assert_eq!(s.picture_bytes(), MAX_PICTURES + 1);
-        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &vec![0; Limits::default().picture_bytes]), Err(Fault::Pictures));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &vec![0; Limits::default().picture_bytes], true), Err(Fault::Pictures));
     }
 }

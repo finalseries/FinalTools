@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{self, FileOutcome, WriteOutcome};
 use ft_plugin_core::ui::{self, Event, Kind};
+use ft_plugin_core::wire;
 use ft_plugin_host::native::{End, Fault, Host, Launch, Step, QUIT_GRACE};
 use ft_plugin_host::{Action, Dropped, Limits, Record};
 
@@ -284,6 +285,49 @@ fn a_plug_in_that_breaks_the_rules_is_ended() {
         run.host.input(command);
         assert_eq!(run.ended(), End::Fault(fault), "{command}");
     }
+}
+
+#[test]
+fn a_word_that_came_too_late_does_not_count_though_the_program_looks_later_still() {
+    let late = |run: &Run| {
+        run.woken.recv_timeout(Duration::from_secs(20)).unwrap();
+    };
+    let mut run = Run::of(echo(), "late-ready", Limits { time_to_start: Duration::ZERO, ..Limits::default() });
+    late(&run);
+    assert_eq!(run.ended(), End::Fault(Fault::Start));
+
+    let mut run = Run::of(echo(), "late-done", Limits { time_per_message: Duration::ZERO, ..Limits::default() });
+    late(&run);
+    // The answer to it is `Done` and nothing else.
+    run.host.theme(true);
+    assert_eq!(run.host.next(), None, "`Ready` was taken, and the theme handed over");
+    late(&run);
+    assert_eq!(run.ended(), End::Fault(Fault::Time));
+}
+
+#[test]
+fn a_frame_over_the_limit_of_this_host_is_not_read() {
+    let mut run = Run::open("oversize", Limits { frame_bytes: 64 << 10, ..Limits::default() });
+    run.host.input("!pictures 1 100");
+    assert_eq!(run.ended(), End::Fault(Fault::Wire(wire::Error::Oversize)));
+}
+
+#[test]
+fn a_plug_in_that_goes_on_sending_is_ended_in_time_and_holds_up_nobody() {
+    let mut run = Run::open("chatter", Limits::default());
+    run.type_in("!chatter");
+    run.host.close();
+    run.done();
+    // Trees for no panel come to nothing, and there is no end of them.
+    for _ in 0..20 {
+        let began = Instant::now();
+        assert_eq!(run.host.next(), None);
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+    let began = Instant::now();
+    run.host.quit();
+    assert_eq!(run.ended(), End::Quit);
+    assert!(began.elapsed() < QUIT_GRACE + Duration::from_secs(2));
 }
 
 #[test]

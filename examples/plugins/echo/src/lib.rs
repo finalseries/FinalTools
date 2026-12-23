@@ -19,9 +19,10 @@
 //! `!forget ;` forgets it.
 //!
 //! As a process (`main.rs`) it has more of them: `!where` shows the file dropped last, the working folder, the plug-in's
-//! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!print` prints;
-//! `!exit` ends the process; `!child` starts a program that waits and shows its number, `!outlive` one that stays when
-//! the plug-in ends; `!later <file>` reveals from a thread, a moment after.
+//! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
+//! trees from a thread without end; `!print` prints; `!exit` ends the process; `!child` starts a program that waits and
+//! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
+//! after.
 
 use ft_plugin_guest::core::manifest::plugin_url;
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
@@ -293,6 +294,13 @@ impl Echo {
                     remote.ui(Tree { root: Node { id: "ticked".into(), kind: Kind::Divider } });
                 });
                 self.typed = "ticking".into();
+            }
+            "chatter" => {
+                let (remote, tree) = (host.remote(), self.tree());
+                std::thread::spawn(move || loop {
+                    remote.ui(tree.clone());
+                });
+                self.typed = "chattering".into();
             }
             "later" => {
                 let (file, _) = file_and_count(arg);

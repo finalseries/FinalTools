@@ -4,11 +4,12 @@
 //!
 //! **Nothing here waits.** The program says what happened ([`Host::open`], [`Host::input`], an answer...), which is queued
 //! and handed over one at a time as the plug-in gets done, and takes what came back with [`Host::next`] until there is
-//! none. `wake` is called, on a thread of this module's, whenever there may be more; [`Host::due`] says when to look
-//! again though nothing came. So a plug-in at work, or hung, holds up nobody, and is ended by dropping its host.
+//! none. `wake` is called, on a thread of this module's or by [`Host::next`] itself, whenever there may be more;
+//! [`Host::due`] says when to look again though nothing came. So a plug-in at work, or hung, holds up nobody, and is ended by dropping its host.
 //!
 //! **Three threads a plug-in:** one writes, one reads, one waits for the process to end. What was read and not yet taken
-//! is bounded; past that the plug-in waits in its own write.
+//! is bounded; past that the plug-in waits in its own write. That wait is the program's doing, so the plug-in's time does
+//! not run during it: [`State::Starting`] and `handling` are on the reader's clock ([`Waiting::now`]).
 
 mod session;
 
@@ -22,7 +23,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::process::{self, FromProcess, ToProcess, API, MAX_FRAME};
-use ft_plugin_core::protocol::{self, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, WriteOutcome};
+use ft_plugin_core::protocol::{self, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToPlugin, WriteOutcome};
 use ft_plugin_core::ui::{Event, Tree};
 use ft_plugin_core::wire;
 use ft_win_common::child::{self, Job, Process, Writer};
@@ -33,12 +34,14 @@ use session::{Outgoing, Session};
 
 /// How long a plug-in has to end after it was told to.
 pub const QUIT_GRACE: Duration = Duration::from_secs(2);
-/// Requests the program may be at work on for one plug-in.
+/// Requests of one plug-in the program may be at work on, those answered but not handed over yet included.
 pub const MAX_REQUESTS: usize = 256;
 /// Frames read and not taken yet; their bytes together are bounded by [`MAX_FRAME`].
 const MAX_WAITING: usize = 64;
 /// How long Windows has for a process that was ended, before the host stops waiting to see it gone.
 const LAST_WAIT: Duration = Duration::from_secs(5);
+/// How long the reader has, on its clock, for what a process that ended left in the pipe.
+const LAST_READ: Duration = Duration::from_secs(1);
 
 /// What to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +104,7 @@ pub enum Fault {
 }
 
 enum State {
-    /// Until `Ready`, and no longer than this.
+    /// Until `Ready`, and no longer than this on the reader's clock.
     Starting(Instant),
     Running,
     /// Told to end, and ended after this.
@@ -120,8 +123,10 @@ pub struct Host {
     session: Session,
     limits: Limits,
     state: State,
-    /// When the time is up for what the plug-in is handling.
+    /// When the time is up for what the plug-in is handling, on the reader's clock.
     handling: Option<Instant>,
+    /// When `Open` was handed over last, on that clock: what was read before is not for this panel.
+    opened: Option<Instant>,
 }
 
 impl Host {
@@ -143,7 +148,7 @@ impl Host {
             let _ = its_job.end();
             to.exited();
         })?;
-        let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None };
+        let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, opened: None };
         host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark }, &[]));
         Ok(host)
     }
@@ -246,6 +251,7 @@ impl Host {
             self.say(wire::to_plugin(&close, &[]));
         }
         self.say(wire::encode(&ToProcess::Quit, &[]));
+        self.inbox.hush();
         (self.state, self.handling) = (State::Quitting(Instant::now() + QUIT_GRACE), None);
     }
 
@@ -258,8 +264,9 @@ impl Host {
     /// When [`Host::next`] is to be called though nothing came.
     pub fn due(&self) -> Option<Instant> {
         match self.state {
-            State::Starting(at) | State::Quitting(at) | State::Ending(_, at) => Some(at),
-            State::Running => self.handling,
+            State::Starting(at) => Some(at + self.inbox.paused()),
+            State::Running => self.handling.map(|at| at + self.inbox.paused()),
+            State::Quitting(at) | State::Ending(_, at) => Some(at),
             State::Over => None,
         }
     }
@@ -267,7 +274,8 @@ impl Host {
     /// The next thing the plug-in did, or none until `wake` or [`Host::due`].
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<Step> {
-        loop {
+        // Frames that come to nothing are passed over here, but not without end: a plug-in may send them faster than that.
+        for _ in 0..=MAX_WAITING {
             match &self.state {
                 State::Over => return None,
                 State::Ending(end, at) => {
@@ -281,7 +289,6 @@ impl Host {
                 State::Starting(_) | State::Running | State::Quitting(_) => {}
             }
             match self.inbox.take() {
-                Taken::Frame(_, _) if matches!(self.state, State::Quitting(_)) => {}
                 Taken::Frame(frame, came) => match self.receive(&frame, came) {
                     Ok(Some(step)) => return Some(step),
                     Ok(None) => {}
@@ -304,20 +311,28 @@ impl Host {
                 }
             }
         }
+        (self.inbox.wake)();
+        None
     }
 
     /// One frame. `came` is when it was read, so that a program late to look does not count against the plug-in.
     fn receive(&mut self, frame: &[u8], came: Instant) -> Result<Option<Step>, Fault> {
+        // A plug-in that never gets done while it goes on sending is one that hangs all the same.
+        match self.state {
+            State::Starting(until) if came >= until => return Err(Fault::Start),
+            _ if self.handling.is_some_and(|until| came >= until) => return Err(Fault::Time),
+            _ => {}
+        }
+        if frame.len() > self.limits.frame_bytes {
+            return Err(Fault::Wire(wire::Error::Oversize));
+        }
         match wire::from_plugin(frame) {
             Ok((message, payload)) => {
                 if let State::Starting(_) = self.state {
                     return Err(Fault::Order);
                 }
-                // A plug-in that never gets done while it goes on sending is one that hangs all the same.
-                if self.handling.is_some_and(|until| came >= until) {
-                    return Err(Fault::Time);
-                }
-                let action = self.session.receive(message, payload)?;
+                let of_this_panel = self.opened.is_some_and(|at| came > at);
+                let action = self.session.receive(message, payload, of_this_panel)?;
                 // It may have closed the panel, or left an answer to hand over.
                 self.hand_over();
                 Ok(action.map(Step::Action))
@@ -352,13 +367,19 @@ impl Host {
         if self.handling.is_some() || !matches!(self.state, State::Running) {
             return;
         }
+        let now = self.inbox.state().now();
         let frame = match self.session.hand_over() {
-            Some(Outgoing::Message(message, payload)) => wire::to_plugin(&message, &payload),
+            Some(Outgoing::Message(message, payload)) => {
+                if let ToPlugin::Open { .. } = message {
+                    self.opened = Some(now);
+                }
+                wire::to_plugin(&message, &payload)
+            }
             Some(Outgoing::Own(message)) => wire::to_plugin(&message, &[]),
             Some(Outgoing::Theme(dark)) => wire::encode(&ToProcess::Theme { dark }, &[]),
             None => return,
         };
-        self.handling = Some(Instant::now() + self.limits.time_per_message);
+        self.handling = Some(now + self.limits.time_per_message);
         self.say(frame);
     }
 
@@ -401,14 +422,34 @@ struct Inbox {
 struct Waiting {
     frames: VecDeque<(Vec<u8>, Instant)>,
     bytes: usize,
-    /// The reader has one more frame than there is room for.
-    full: bool,
+    /// Since when the reader has one more frame than there is room for.
+    since: Option<Instant>,
+    /// How long it waited for room before that, all together.
+    paused: Duration,
     /// Nothing more will be read.
     over: bool,
     /// Because what came is not frames.
     broken: bool,
-    /// Nobody will take what comes.
+    /// What comes is thrown away, and the reader goes on for the end.
+    hushed: bool,
+    /// Nobody will take what comes, nor the end.
     forgotten: bool,
+}
+
+impl Waiting {
+    /// The reader's clock, which stands still while it waits for room.
+    fn now(&self) -> Instant {
+        self.since.unwrap_or_else(Instant::now) - self.paused
+    }
+
+    fn full(&self, more: usize) -> bool {
+        !self.frames.is_empty() && (self.frames.len() >= MAX_WAITING || self.bytes + more > MAX_FRAME)
+    }
+
+    fn clear(&mut self) {
+        self.frames = VecDeque::new();
+        self.bytes = 0;
+    }
 }
 
 enum Taken {
@@ -422,17 +463,23 @@ impl Inbox {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits for room; false when nobody is there to take it.
+    /// Waits for room; false when nobody is there to take any more.
     fn put(&self, frame: Vec<u8>) -> bool {
-        let came = Instant::now();
         let mut state = self.state();
-        while !state.forgotten && !state.frames.is_empty() && (state.frames.len() >= MAX_WAITING || state.bytes + frame.len() > MAX_FRAME) {
-            state.full = true;
+        let came = state.now();
+        while !state.forgotten && !state.hushed && state.full(frame.len()) {
+            state.since.get_or_insert_with(Instant::now);
             state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
-        state.full = false;
-        if state.forgotten {
+        if let Some(since) = state.since.take() {
+            state.paused += since.elapsed();
+            self.changed.notify_all();
+        }
+        if state.forgotten || state.over {
             return false;
+        }
+        if state.hushed {
+            return true;
         }
         state.bytes += frame.len();
         state.frames.push_back((frame, came));
@@ -449,18 +496,40 @@ impl Inbox {
         (self.wake)();
     }
 
-    /// The process is gone. The reader has what it wrote last in a moment; it gets no longer than that, for the pipe may
-    /// be held by a program that was started outside the job.
+    /// The process is gone. The reader has what it wrote last in a moment, once there is room for it; it gets no longer
+    /// than that, for the pipe may be held by a program that was started outside the job.
     fn exited(&self) {
         (self.wake)();
-        let state = self.state();
-        let wait = |s: &mut Waiting| !s.over && !s.forgotten;
-        let (state, _) = self.changed.wait_timeout_while(state, Duration::from_secs(1), wait).unwrap_or_else(PoisonError::into_inner);
-        let over = state.over;
-        drop(state);
-        if !over {
-            self.over(false);
+        let mut state = self.state();
+        let until = state.now() + LAST_READ;
+        while !state.over && !state.forgotten {
+            let left = until.saturating_duration_since(state.now());
+            state = if left.is_zero() {
+                state.over = true;
+                state
+            } else if state.since.is_some() {
+                self.changed.wait(state).unwrap_or_else(PoisonError::into_inner)
+            } else {
+                self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0
+            };
         }
+        drop(state);
+        (self.wake)();
+    }
+
+    /// How long the reader has waited for room, all together.
+    fn paused(&self) -> Duration {
+        let state = self.state();
+        state.paused + state.since.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+
+    /// Nothing but the end is of interest from now on.
+    fn hush(&self) {
+        let mut state = self.state();
+        state.hushed = true;
+        state.clear();
+        drop(state);
+        self.changed.notify_all();
     }
 
     fn take(&self) -> Taken {
@@ -471,7 +540,7 @@ impl Inbox {
             self.changed.notify_all();
             return Taken::Frame(frame, came);
         }
-        if state.over && !state.full {
+        if state.over {
             Taken::Over { broken: state.broken }
         } else {
             Taken::Nothing
@@ -481,8 +550,7 @@ impl Inbox {
     fn forget(&self) {
         let mut state = self.state();
         state.forgotten = true;
-        state.frames = VecDeque::new();
-        state.bytes = 0;
+        state.clear();
         drop(state);
         self.changed.notify_all();
     }
@@ -537,6 +605,66 @@ mod tests {
         }
         reader.join().unwrap();
         assert_eq!(seen, 3 * MAX_WAITING);
+    }
+
+    #[test]
+    fn a_wait_for_room_is_not_the_plug_ins_time_and_does_not_end_the_reading() {
+        let to = inbox();
+        for _ in 0..MAX_WAITING {
+            assert!(to.put(vec![1]));
+        }
+        let (reader, watcher) = (to.clone(), to.clone());
+        let reader = std::thread::spawn(move || {
+            assert!(reader.put(vec![2]) && reader.put(vec![3]));
+            reader.over(false);
+        });
+        while to.state().since.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (stood, began) = (to.state().now(), Instant::now());
+        let watcher = std::thread::spawn(move || watcher.exited());
+        // The process is long gone when the program takes the first frame.
+        std::thread::sleep(LAST_READ + Duration::from_millis(200));
+        assert_eq!(to.state().now(), stood);
+        assert!(!to.state().over && to.paused() >= LAST_READ);
+        let mut last = Vec::new();
+        loop {
+            match to.take() {
+                Taken::Frame(frame, came) => {
+                    assert!(came < began + LAST_READ, "stamped as if the reader had not waited");
+                    last = frame;
+                }
+                Taken::Nothing => std::thread::sleep(Duration::from_millis(1)),
+                Taken::Over { broken } => break assert!(!broken),
+            }
+        }
+        assert_eq!(last, [3], "nothing it wrote is lost");
+        reader.join().unwrap();
+        watcher.join().unwrap();
+    }
+
+    #[test]
+    fn a_pipe_somebody_else_holds_is_not_read_for_ever() {
+        let to = inbox();
+        to.exited();
+        assert!(matches!(to.take(), Taken::Over { broken: false }));
+        assert!(!to.put(vec![1]), "the reader ends");
+        assert!(matches!(to.take(), Taken::Over { .. }));
+    }
+
+    #[test]
+    fn a_hushed_reader_goes_on_and_keeps_nothing() {
+        let to = inbox();
+        for _ in 0..MAX_WAITING {
+            assert!(to.put(vec![1]));
+        }
+        to.hush();
+        for _ in 0..2 * MAX_WAITING {
+            assert!(to.put(vec![1]));
+        }
+        assert!(matches!(to.take(), Taken::Nothing) && to.state().bytes == 0);
+        to.over(false);
+        assert!(matches!(to.take(), Taken::Over { .. }));
     }
 
     #[test]

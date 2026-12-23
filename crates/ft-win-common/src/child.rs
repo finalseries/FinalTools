@@ -39,7 +39,10 @@ impl Process {
             System::Threading::{WaitForSingleObject, INFINITE},
         };
         let limit = limit.map_or(INFINITE, |d| {
-            u32::try_from(d.as_millis()).unwrap_or(INFINITE - 1)
+            // The largest number means no limit at all to Windows.
+            u32::try_from(d.as_millis())
+                .unwrap_or(INFINITE)
+                .min(INFINITE - 1)
         });
         // SAFETY: the process handle is owned throughout the wait.
         unsafe { WaitForSingleObject(HANDLE(self.handle.as_raw_handle()), limit) == WAIT_OBJECT_0 }

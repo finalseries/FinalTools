@@ -89,7 +89,8 @@ because both published plug-ins then need no change to their logic (section 9).
 
 **With no panel open**, a plug-in's notices still pass. A tree or a picture is dropped, and a request is answered at once with
 `missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A `reveal` that is not for the event
-being handled is passed over, since a thread may be late with one; it no longer stops the plug-in.
+being handled is passed over, since a thread may be late with one; it no longer stops the plug-in. What was read before `open`
+was handed over is not for that panel either.
 
 **The SDK, `ft-plugin-guest`.** `Plugin` and `Host` keep their shape. `ft_plugin_guest::run::<Type>()` is the whole of `main`, in
 place of the WebAssembly exports. `Plugin` gains `theme` and `quit`, which do nothing unless written. A thread reads the input,
@@ -114,7 +115,9 @@ FinalTools, and a writer thread with a bounded queue. That code moves to `ft-win
 | Crash | The pipe closes without `quit`: the panel closes with 插件意外退出. FinalTools goes on |
 
 Fuel slices, memory and table limits go with the engine. The bounds on what a plug-in can make **the host** hold stay: frame
-sizes, pictures, requests on their way, `Books`.
+sizes, pictures, requests on their way, `Books`. Answers wait for a plug-in that is still at work: they count as requests on
+their way until it has them, and their bytes together are no more than one frame's payload. One past that is `failed`, or
+`too_large` for a response. Time a plug-in waits because FinalTools has not read what it sent is not counted against it.
 
 **Background plug-ins** start after FinalTools has started and its hotkey works, never before. After a crash one is started again
 after 1, 10 and 60 seconds, then left stopped with a notice until the person starts it. Ten minutes of running clears the
