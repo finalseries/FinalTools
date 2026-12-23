@@ -12,7 +12,8 @@ which builds offline from the lockfile, runs the non-desktop tests, builds `targ
 and `SHA256SUMS.txt`, writes and signs `FinalTools-update.json` (the release signing key is read from the maintainer's
 1Password with one `op read`; `-SkipSign` for a dry run without it), and prints the publish command.
 
-Publishing is a separate, explicit step, which uploads all three files:
+Publishing is a separate, explicit step, which uploads all three files and then has the website
+([finalseries.app](https://github.com/finalseries/finalseries.app)) built again, so that it shows the new version:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Publish -Notes <release notes file>
