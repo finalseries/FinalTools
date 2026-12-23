@@ -398,7 +398,7 @@ mod tests {
         let dir = folder("uncounted");
         let text = "plugin\ttinyimg\nstarts\t3\n";
         std::fs::write(dir.join(FILE), text).unwrap();
-        let blocked = dir.join(FILE).with_extension("json.tmp");
+        let blocked = dir.join(format!("{FILE}.tmp"));
         std::fs::create_dir_all(&blocked).unwrap();
         assert!(begin(&dir).is_empty());
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);

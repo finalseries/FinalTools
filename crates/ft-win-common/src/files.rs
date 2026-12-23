@@ -1,14 +1,24 @@
 //! File helpers: a write that replaces a file whole, and setting aside a file that could not be used.
 
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Write as _};
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Writes `text` to a temporary file beside `path` (its extension replaced by `json.tmp`), then renames it
-/// over `path`.
+/// Writes `text` to a temporary file beside `path` (its name and `.tmp`), then renames it over `path`. One at a time in
+/// this process. Another process that writes the same file meanwhile fails, or makes this one fail: nobody writes into, or
+/// renames, a temporary file that is being written.
 pub fn write_replace(path: &Path, text: &str) -> io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut tmp = path.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_os_string();
+    tmp.push(".tmp");
+    let tmp = path.with_file_name(tmp);
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    drop(file);
     std::fs::rename(&tmp, path)
 }
 
@@ -55,5 +65,35 @@ pub fn set_aside(path: &Path) -> PathBuf {
             };
         }
         n += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_written_at_once_get_their_own_text_whole() {
+        let dir = std::env::temp_dir().join(format!("ft-write-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = |name: &str, n: usize| format!("{name} {n} ").repeat(2000 + n);
+        std::thread::scope(|s| {
+            for name in ["a.json", "a.txt", "a", "a.json"] {
+                let dir = &dir;
+                s.spawn(move || (0..50).for_each(|n| write_replace(&dir.join(name), &text(name, n)).unwrap()));
+            }
+        });
+        for name in ["a.json", "a.txt", "a"] {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), text(name, 49));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no temporary file is left");
+        // Another process at the same file.
+        let theirs = OpenOptions::new().write(true).create(true).truncate(true).open(dir.join("a.json.tmp")).unwrap();
+        assert!(write_replace(&dir.join("a.json"), "x").is_err());
+        write_replace(&dir.join("a.txt"), &text("a.txt", 49)).unwrap();
+        drop(theirs);
+        assert_eq!(std::fs::read_to_string(dir.join("a.json")).unwrap(), text("a.json", 49));
+        write_replace(&dir.join("a.json"), "x").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
