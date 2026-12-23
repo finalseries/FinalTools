@@ -1857,6 +1857,8 @@ struct Open {
     tree: Option<Rc<Tree>>,
     /// The number of the tree on screen.
     tree_number: u64,
+    /// The text of the box as the plug-in was last told.
+    input: String,
     /// The dropped files the trees named as pictures, by the numbers the session gave them, with their sizes then.
     files: HashMap<FileId, (PathBuf, u64)>,
     /// The pictures the plug-in sent, decoded, each holding its count; `fresh` while no tree came since it arrived (a
@@ -2241,6 +2243,7 @@ impl Plugins {
             busy: 1,
             tree: None,
             tree_number: 0,
+            input: rest.to_string(),
             files: HashMap::new(),
             sent: HashMap::new(),
             newest: HashMap::new(),
@@ -2251,7 +2254,7 @@ impl Plugins {
         });
         if !rest.is_empty() {
             self.call(Call::Input(rest.to_string()));
-            self.entered(rest);
+            self.entered();
         }
         true
     }
@@ -2320,14 +2323,19 @@ impl Plugins {
 
     /// The text of the box while the panel is open: the plug-in's input.
     pub fn input(&mut self, text: &str) -> Outcome {
+        if let Some(open) = self.open.as_mut() {
+            open.input = text.to_string();
+        }
         self.call(Call::Input(text.to_string()));
         Outcome::default()
     }
 
-    /// Enter in the box while the panel is open, with the text there.
-    pub fn entered(&mut self, text: &str) {
-        let tree = self.open.as_ref().map_or(0, |o| o.tree_number);
-        self.call(Call::Event { event: pui::Event::Entered { text: text.to_string() }, tree });
+    /// Enter in the box while the panel is open. Its text is the one last told as [`Plugins::input`], since both come in the
+    /// order of the person's keys: the box itself may hold what was typed after them by now.
+    pub fn entered(&mut self) {
+        let Some(open) = &self.open else { return };
+        let (text, tree) = (open.input.clone(), open.tree_number);
+        self.call(Call::Event { event: pui::Event::Entered { text }, tree });
     }
 
     /// What the person did in the panel. Checked against the tree on screen first: an event for a component that
@@ -3186,13 +3194,13 @@ mod panel_tests {
         // Enter in the box needs no tree, which this plug-in never gave, and comes after what was typed before it.
         h.p.input("a");
         h.p.input("ab");
-        h.p.entered("ab");
+        h.p.entered();
         h.p.input("abc");
         h.p.settle();
         let last = h.seen.lock().unwrap().split_off(3);
         assert!(last.ends_with(&[Got::Input("ab".into()), entered("ab"), Got::Input("abc".into())]), "{last:?}");
         h.p.close();
-        h.p.entered("ab");
+        h.p.entered();
         h.p.settle();
         assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Close));
     }

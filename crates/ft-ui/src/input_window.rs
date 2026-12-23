@@ -368,7 +368,7 @@ impl InputWindow {
                     return;
                 }
                 "tab" | "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "enter" if !m.control && !m.alt => {
-                    let (took, to_box) = self.panel.key(Stroke { key, shift: m.shift, box_idle: in_box && (empty || self.entered && self.field.read(cx).all_selected()) }, &tree, in_box, &self.host, window, cx);
+                    let (took, to_box) = self.panel.key(Stroke { key, shift: m.shift, box_idle: in_box && (empty || self.entered && self.field.read(cx).offered()) }, &tree, in_box, &self.host, window, cx);
                     if took == Took::Handled {
                         if to_box {
                             window.focus(&self.field.focus_handle(cx), cx);
@@ -426,7 +426,7 @@ impl InputWindow {
     /// place.
     fn select_entered(&mut self, tree: &ft_plugin_core::ui::Tree, cx: &mut Context<Self>) {
         if self.entered && first_slider(&tree.root).is_some() {
-            self.field.update(cx, |f, cx| f.select_all(cx));
+            self.field.update(cx, |f, cx| f.offer(cx));
         }
     }
 
@@ -1541,7 +1541,12 @@ mod tests {
         assert_eq!(shared.text.borrow().as_str(), "5");
         cx.simulate_keystrokes(window, "0 ctrl-a left");
         assert_eq!(host.told(), [], "selected by the person, for the caret");
-        cx.simulate_keystrokes(window, "enter end left backspace");
+        // Also one that Enter was pressed on and that the person then selected again, by a key or by the pointer.
+        cx.simulate_keystrokes(window, "enter end ctrl-a left enter ctrl-a right enter shift-right left enter end shift-home left");
+        assert_eq!(host.told(), []);
+        cx.simulate_keystrokes(window, "enter right");
+        assert_eq!(host.told(), [slid(43)]);
+        cx.simulate_keystrokes(window, "end left backspace");
         assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "0"));
 
         *host.tree.borrow_mut() = Some(Rc::new(with("off")));

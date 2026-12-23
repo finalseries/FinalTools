@@ -653,8 +653,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
             }
             ui::Key::Enter => {
                 if !held {
-                    let text = gui::box_text();
-                    with(|a| a.plugins.entered(&text));
+                    with(|a| a.plugins.entered());
                 }
             }
             ui::Key::Up | ui::Key::Down => {}

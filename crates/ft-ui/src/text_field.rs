@@ -87,6 +87,8 @@ pub struct TextField {
     /// How far the text is moved left so the caret stays in view.
     scroll: Pixels,
     selecting: bool,
+    /// The holder selected the whole text ([`TextField::offer`]), and the person has selected nothing else since.
+    offered: bool,
 }
 
 impl EventEmitter<TextFieldEvent> for TextField {}
@@ -117,6 +119,7 @@ impl TextField {
             bounds: None,
             scroll: px(0.0),
             selecting: false,
+            offered: false,
         }
     }
 
@@ -225,6 +228,7 @@ impl TextField {
         }
         self.selection = self.text.len()..self.text.len();
         self.reversed = false;
+        self.offered = false;
         self.before_composition = None;
         self.undo.clear();
         self.redo.clear();
@@ -232,15 +236,22 @@ impl TextField {
         cx.notify();
     }
 
-    /// Selects the whole text, so that what is typed next takes its place.
-    pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        self.selection = 0..self.text.len();
-        self.reversed = false;
-        cx.notify();
+    /// Selects the whole text for the person, so that what is typed next takes its place.
+    pub fn offer(&mut self, cx: &mut Context<Self>) {
+        self.select_all(cx);
+        self.offered = true;
     }
 
-    pub fn all_selected(&self) -> bool {
-        self.selection == (0..self.text.len())
+    /// The text is selected as [`TextField::offer`] left it: not by the person.
+    pub fn offered(&self) -> bool {
+        self.offered && self.selection == (0..self.text.len())
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selection = 0..self.text.len();
+        self.reversed = false;
+        self.offered = false;
+        cx.notify();
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -357,12 +368,14 @@ impl TextField {
     }
 
     fn move_to(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.offered = false;
         self.selection = at..at;
         self.reversed = false;
         cx.notify();
     }
 
     fn select_to(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.offered = false;
         if self.reversed {
             self.selection.start = at;
         } else {
@@ -528,6 +541,7 @@ impl TextField {
         self.selecting = true;
         let at = self.index_at(event.position);
         if event.click_count >= 2 {
+            self.offered = false;
             self.selection = self.previous_word(self.next(at).min(self.text.len()))..self.next_word(at);
             self.reversed = false;
             cx.notify();
