@@ -25,7 +25,7 @@
 #      manifest for a local dry run; it is refused together with -Publish. Optional -MinimumVersion X.Y.Z signs
 #      the v1 line plus "minimum_version=X.Y.Z\n" separately, keeping the v1 signature for older clients;
 #   9. with -Publish: `gh release create v<version> <installer> <checksums> <manifest> -R finalseries/FinalTools
-#      --verify-tag --title --notes-file`.
+#      --verify-tag --title --notes-file`, then the website is built again so that it shows the new version.
 # Without -Publish the script prints that command and ends. Nothing here writes the clipboard.
 [CmdletBinding()]
 param(
@@ -43,6 +43,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
 $Repo = 'finalseries/FinalTools'
+# The website reads the version and the download link from the latest release when it is built.
+$SiteRepo = 'finalseries/finalseries.app'
 # The private half of the release key, in the owner's 1Password (decision 18): PKCS#8 DER, base64, in a concealed
 # field. The public half is in crates\ft-update-core\src\key.rs. Not a secret: a reference, readable only with the
 # owner's 1Password unlocked.
@@ -337,6 +339,13 @@ if ($Publish) {
     gh release create $tag @assets -R $Repo --verify-tag --title "FinalTools $version" --notes-file $Notes
   }
   Write-Host "published: https://github.com/$Repo/releases/tag/$tag"
+  # The release is out by now, so a failure here is told and does not fail the script.
+  gh workflow run deploy.yml -R $SiteRepo
+  if ($LASTEXITCODE -eq 0) {
+    Write-Host "website   : rebuilding https://finalseries.app"
+  } else {
+    Write-Warning "The website still shows the previous version. Run: gh workflow run deploy.yml -R $SiteRepo"
+  }
 } else {
   Write-Host ""
   if ($SkipTagCheck) {
