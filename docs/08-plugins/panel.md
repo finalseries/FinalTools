@@ -30,7 +30,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 
 | Component | Drawn as |
 | --- | --- |
-| `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a text field, drop zone, list, progress bar, slider or text stretches and a button keeps its width; what has no room beside the others goes on under them |
+| `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a text field, drop zone, list, progress bar, slider or text stretches and a button keeps its width; what stretches gets at least 64 units, and what has no room beside the others goes on under them |
 | `text` | `body` 15 px in the text colour, `title` 17 px semibold, `hint` 12 px in the secondary colour; line breaks are kept, long lines wrap |
 | `button` | 30 units high, a hairline border, the label; the border takes the accent while it has the focus; disabled is drawn in the disabled colour and takes no click |
 | `text_field` | The crate's own `text_field` (caret, selection, clipboard, undo, the input method) in a 30 unit bordered box, the value's length limit the model's. A `masked` one (a secret such as a service key) draws a dot for each character; its text cannot be copied or cut out (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), the word keys and a double click go to the ends rather than stopping at blanks, and the plug-in still gets the value in its events. A new tree can switch it either way; the typed text stays |

@@ -61,8 +61,9 @@ pub const PROGRESS_HEIGHT: f32 = 6.0;
 pub const SLIDER_HEIGHT: f32 = 30.0;
 /// A slider's thumb, a circle.
 const THUMB: f32 = 16.0;
-/// The shortest a slider's track gets: where there is no room for both, the number beside it is cut off instead.
-const TRACK: f32 = 4.0 * THUMB;
+/// The least width in a row of what stretches there, and of a slider's track: where there is no room for both, the number
+/// beside it is cut off instead.
+const LEAST: f32 = 64.0;
 pub const PICTURE_HEIGHT: f32 = 160.0;
 pub const DIVIDER_HEIGHT: f32 = 1.0;
 /// The notice strip under the tree, when the plug-in sent one.
@@ -885,8 +886,7 @@ impl Panel {
                         let stretches = matches!(c.kind, Kind::TextField { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Slider { .. } | Kind::Text { .. });
                         let el = self.node(c, scene, host, look, window, cx, animate);
                         if stretches {
-                            let least = if let Kind::Slider { .. } = c.kind { TRACK } else { 0.0 };
-                            div().flex_1().min_w(px(least)).child(el).into_any_element()
+                            div().flex_1().min_w(px(LEAST)).child(el).into_any_element()
                         } else {
                             div().flex_none().max_w_full().child(el).into_any_element()
                         }
@@ -1011,7 +1011,7 @@ impl Panel {
                     .id(ElementId::Name(SharedString::from(format!("ft-plugin-slider-{}", node.id))))
                     .relative()
                     .flex_1()
-                    .min_w(px(TRACK))
+                    .min_w(px(LEAST))
                     .h(px(SLIDER_HEIGHT))
                     .flex()
                     .items_center()

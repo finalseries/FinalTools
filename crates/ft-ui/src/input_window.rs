@@ -1373,6 +1373,26 @@ mod tests {
         }
     }
 
+    /// Where the sliders of a row take all of its width but nothing, what else stretches there goes under them.
+    #[gpui::test]
+    fn a_field_among_sliders_keeps_its_width(cx: &mut TestAppContext) {
+        let field = |id: &str| node(id, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
+        for sliders in 20..32 {
+            let mut children: Vec<_> = (0..sliders).map(|i| slider(&format!("s{i}"), 50, true)).collect();
+            children.insert(3, field("early"));
+            children.extend([field("late"), node("text", Kind::Text { text: "名称".into(), style: TextStyle::Body })]);
+            let ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
+            let host = PanelHost::open(Tree { root: node("root", Kind::Row { children }) });
+            let (_shared, view, _) = panel_window(cx, host);
+            let drawn = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+            let whole = drawn("root");
+            for id in ids {
+                let at = drawn(&id);
+                assert!(at.size.width >= px(64.0) && at.right() <= whole.right(), "{sliders} {id}: {at:?} in {whole:?}");
+            }
+        }
+    }
+
     /// The keys move the slider that has the focus, each telling its number once, and go past one that is switched off;
     /// one out of sight is brought back first.
     #[gpui::test]
