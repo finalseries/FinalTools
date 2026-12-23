@@ -362,6 +362,8 @@ impl Session {
         let tree = self.tree.as_ref();
         self.queue.retain(|o| match o {
             Outgoing::Message(ToPlugin::Event { event: Event::Slid { id, value, .. } }, _) => tree.is_some_and(|t| t.slides_to(id, *value)),
+            // Of many lines, for what is a field of one now: it goes whatever was done with it.
+            Outgoing::Message(ToPlugin::Event { event: Event::Changed { id, value } | Event::Submitted { id, value } }, _) => !tree.is_some_and(|t| t.takes_text(id) && !t.takes_value(id, value)),
             _ => true,
         });
         let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !matches!(typed, Typed::Slider(_)) && !self.shows(typed)).map(|(at, _)| at).collect();
@@ -1101,6 +1103,20 @@ mod tests {
         refused(&mut s);
         assert!(!s.take_untold());
         assert!(matches!(handed(&mut s), ToPlugin::Event { event: Event::Clicked { .. } }));
+    }
+
+    #[test]
+    fn lines_typed_in_a_text_area_are_not_told_to_the_field_in_its_place() {
+        let mut s = opened();
+        for value in ["一", "一\n二"] {
+            s.event(Event::Changed { id: "f".into(), value: value.into() });
+            s.event(Event::Submitted { id: "f".into(), value: value.into() });
+        }
+        show(&mut s, &["f"]);
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Changed { id: "f".into(), value: "一".into() } });
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Submitted { id: "f".into(), value: "一".into() } });
+        s.event(Event::Clicked { id: "x".into() });
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Clicked { id: "x".into() } });
     }
 
     #[test]

@@ -1346,6 +1346,8 @@ mod tests {
         assert_eq!([goes("ctrl-home"), goes("right right right right"), goes("down"), goes("down"), goes("down")], [0, 4, 8, 13, 17]);
         assert_eq!([goes("home"), goes("end"), goes("up"), goes("up"), goes("up")], [9, 17, 8, 6, 0]);
         assert_eq!([goes("end"), goes("ctrl-end"), goes("pageup"), goes("pagedown")], [6, 17, 6, 17]);
+        cx.simulate_keystrokes(window, "ctrl-home right right right right down left right down");
+        assert_eq!(caret(cx, &field), 10, "Left and Right begin a new way down");
         cx.simulate_keystrokes(window, "home shift-up");
         assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 7..9);
     }

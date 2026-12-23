@@ -121,7 +121,8 @@ again with `done`. The wheel over a slider scrolls the panel.
 **A new tree keeps the state.** A plug-in replaces its whole tree on every change, so the panel keeps by id what the
 tree does not say: the text and caret of a text field or a text area while the tree's `value` is the one it had before (a `value` that
 changed replaces the text, caret at the end), a slider's number by the same rule, a list's selected row and chosen button, the focused control, the item the
-keys are on in an open menu, and the panel's scroll offset. A menu whose select or actions went closes. A focused control that is not in the new tree hands the focus back to the box; one whose id
+keys are on in an open menu, and the panel's scroll offset. A menu whose select or actions went, or are the
+other of the two now, closes; the item is brought into sight when it is elsewhere in the menu. A focused control that is not in the new tree hands the focus back to the box; one whose id
 is another kind now keeps it, so a button can turn into the text field it is for, and back. A panel that
 closed leaves nothing behind.
 

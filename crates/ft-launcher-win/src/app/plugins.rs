@@ -785,7 +785,7 @@ fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
 pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
     match event {
         pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })),
-        pui::Event::Changed { id, .. } | pui::Event::Submitted { id, .. } => tree.takes_text(id),
+        pui::Event::Changed { id, value } | pui::Event::Submitted { id, value } => tree.takes_value(id, value),
         pui::Event::Switched { id, .. } => tree.switches(id),
         pui::Event::Acted { id, action } => tree.acts(id, action),
         pui::Event::LinkClicked { id, link } => tree.links_to(id, link),
@@ -3394,6 +3394,9 @@ mod panel_tests {
         let slider = |max, enabled| Kind::Slider { value: 0, min: 0, max, step: 1, shown: false, unit: String::new(), enabled };
         let slid = |value| pui::Event::Slid { id: "s".into(), value, done: true };
         let one = |enabled| Tree { root: node("s", slider(50, enabled)) };
+        let line = Tree { root: node("s", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }) };
+        let typed = |value: &str| pui::Event::Changed { id: "s".into(), value: value.into() };
+        assert!(event_fits(&line, &typed("a")) && !event_fits(&line, &typed("a\nb")), "typed when it was a text area");
         assert!(event_fits(&one(true), &slid(50)) && !event_fits(&one(true), &slid(51)) && !event_fits(&one(false), &slid(50)));
         let full = move || {
             node(

@@ -19,8 +19,12 @@ const TICK: &str = "\u{e73e}";
 pub(super) struct Menu {
     /// The select or the actions it belongs to.
     pub id: String,
+    /// It is the actions', not a select's.
+    acts: bool,
     /// The item the keys are on.
     at: Option<String>,
+    /// Where among the items that was when it was last brought into sight.
+    shown: Option<usize>,
     /// The control that had the focus before; none for the input box.
     back: Option<String>,
     scroll: ScrollHandle,
@@ -50,6 +54,10 @@ fn items(tree: &Tree, id: &str) -> Option<Vec<Item>> {
         }
         _ => None,
     }
+}
+
+fn is_actions(tree: &Tree, id: &str) -> bool {
+    matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Actions { .. }))
 }
 
 /// The keys of the first action, whatever others it has.
@@ -91,7 +99,7 @@ impl Panel {
             scroll.scroll_to_item(at);
         }
         let back = self.focused(window, cx);
-        self.menu = Some(Menu { id: id.into(), at: at.map(|at| items[at].id.clone()), back, scroll });
+        self.menu = Some(Menu { id: id.into(), acts: is_actions(tree, id), at: at.map(|at| items[at].id.clone()), shown: at, back, scroll });
         window.focus(&self.menu_focus, cx);
     }
 
@@ -106,9 +114,13 @@ impl Panel {
     /// The tree is another: the menu goes when what it belongs to has none any more, and stays on an item that is there.
     pub(super) fn follow_menu(&mut self, tree: &Tree, window: &mut Window, cx: &mut App) {
         let Some(menu) = &mut self.menu else { return };
-        let Some(items) = items(tree, &menu.id) else { return self.close_menu(window, cx) };
-        if !items.iter().any(|i| i.enabled && Some(&i.id) == menu.at.as_ref()) {
-            menu.at = moved(&items, None, "home").map(|at| items[at].id.clone());
+        // Another kind's menu with the same id is another menu: what Enter was going to do is not what it does there.
+        let Some(items) = items(tree, &menu.id).filter(|_| menu.acts == is_actions(tree, &menu.id)) else { return self.close_menu(window, cx) };
+        let at = items.iter().position(|i| i.enabled && Some(&i.id) == menu.at.as_ref()).or_else(|| moved(&items, None, "home"));
+        menu.at = at.map(|at| items[at].id.clone());
+        if at != menu.shown {
+            menu.shown = at;
+            at.into_iter().for_each(|at| menu.scroll.scroll_to_item(at));
         }
     }
 
@@ -128,11 +140,17 @@ impl Panel {
             "up" | "down" | "home" | "end" => {
                 if let Some(to) = moved(&items, at, key) {
                     menu.scroll.scroll_to_item(to);
-                    menu.at = Some(items[to].id.clone());
+                    (menu.at, menu.shown) = (Some(items[to].id.clone()), Some(to));
                 }
             }
             "enter" | "space" if !held => {
                 if let Some(at) = at {
+                    let (place, view) = (self.drawn.borrow().get(&item_of(&menu.id, &items[at].id)).copied(), menu.scroll.bounds());
+                    if place.is_some_and(|p| p.top() < view.top() - px(0.5) || p.bottom() > view.bottom() + px(0.5)) {
+                        // The wheel took it out of sight: nothing the person cannot see.
+                        menu.scroll.scroll_to_item(at);
+                        return;
+                    }
                     let item = items[at].clone();
                     self.take_item(&item, tree, host, window, cx);
                 }

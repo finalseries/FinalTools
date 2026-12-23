@@ -458,6 +458,11 @@ impl Tree {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::TextField { .. } | Kind::TextArea { .. }))
     }
 
+    /// Whether `value` can have been typed in `id`: no line break in a text field, which a text area may have been before it.
+    pub fn takes_value(&self, id: &str, value: &str) -> bool {
+        self.takes_text(id) && (!value.contains('\n') || matches!(self.find(id).map(|n| &n.kind), Some(Kind::TextArea { .. })))
+    }
+
     /// Whether toggle `id` is there and enabled.
     pub fn switches(&self, id: &str) -> bool {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Toggle { enabled: true, .. }))
@@ -775,6 +780,8 @@ mod tests {
             assert_eq!(area("", lines).check(), Err(Fault::Lines("a".into())));
         }
         assert!(area("", 1).takes_text("a") && !area("", 1).takes_text("b"));
+        let field = Tree { root: node("a", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }) };
+        assert_eq!([area("", 1).takes_value("a", "一\n二"), field.takes_value("a", "一\n二"), field.takes_value("a", "一"), field.takes_value("b", "一")], [true, false, true, false]);
     }
 
     #[test]

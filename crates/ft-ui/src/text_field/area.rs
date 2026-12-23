@@ -108,7 +108,7 @@ impl TextField {
     /// The person moved the caret or changed the text.
     pub(super) fn follow(&mut self) {
         if let Some(area) = &mut self.area {
-            (area.follow, area.row_end) = (true, None);
+            (area.follow, area.row_end, area.goal) = (true, None, None);
         }
     }
 

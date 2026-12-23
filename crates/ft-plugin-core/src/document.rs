@@ -151,7 +151,7 @@ fn inline(line: &str, style: &Span, out: &mut Vec<Span>) {
     let mut unclosed = [false; 3];
     while let Some(c) = line[at..].chars().next() {
         let found = match c {
-            '\\' if bytes.get(at + 1).is_some_and(|b| matches!(b, b'\\' | b'*' | b'`' | b'[' | b']' | b'#' | b'>' | b'-')) => {
+            '\\' if bytes.get(at + 1).is_some_and(|b| is_mark(*b)) => {
                 plain.push(char::from(bytes[at + 1]));
                 at += 2;
                 continue;
@@ -162,12 +162,12 @@ fn inline(line: &str, style: &Span, out: &mut Vec<Span>) {
                 end.filter(|end| *end > at + 1).map(|end| (at + 1..end, end + 1, Span { code: true, ..style.clone() }))
             }
             '*' if bytes.get(at + 1) == Some(&b'*') && !style.bold && !unclosed[1] => {
-                let end = closing(bytes, at + 2, 2);
+                let end = closing(line, at + 2, 2);
                 unclosed[1] = end.is_none();
                 end.map(|end| (at + 2..end, end + 2, Span { bold: true, ..style.clone() }))
             }
             '*' if bytes.get(at + 1) != Some(&b'*') && !style.slanted && !unclosed[2] && bytes.get(at + 1).is_some_and(|b| *b != b' ') => {
-                let end = closing(bytes, at + 1, 1);
+                let end = closing(line, at + 1, 1);
                 unclosed[2] = end.is_none();
                 end.map(|end| (at + 1..end, end + 1, Span { slanted: true, ..style.clone() }))
             }
@@ -195,13 +195,30 @@ fn inline(line: &str, style: &Span, out: &mut Vec<Span>) {
     push(out, Span { text: plain, ..style.clone() });
 }
 
+/// Whether a backslash before `b` makes it a plain character.
+fn is_mark(b: u8) -> bool {
+    matches!(b, b'\\' | b'*' | b'`' | b'[' | b']' | b'#' | b'>' | b'-')
+}
+
+/// Where what begins at `at` ends when no mark in it counts: a character with a backslash before it, or code.
+fn passed(line: &str, at: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    match bytes[at] {
+        b'\\' if bytes.get(at + 1).is_some_and(|b| is_mark(*b)) => Some(at + 2),
+        b'`' => line[at + 1..].find('`').filter(|n| *n > 0).map(|n| at + 1 + n + 1),
+        _ => None,
+    }
+}
+
 /// Where the mark of `count` stars that is open at `from` closes: at a run of just so many, not after a space, with something
-/// before it.
-fn closing(bytes: &[u8], from: usize, count: usize) -> Option<usize> {
+/// before it, and not inside code or a link.
+fn closing(line: &str, from: usize, count: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
     let mut at = from;
     while at < bytes.len() {
-        if bytes[at] == b'\\' {
-            at += 2;
+        let whole = if bytes[at] == b'[' { link(line, at).map(|(.., after)| after) } else { passed(line, at) };
+        if let Some(after) = whole {
+            at = after;
             continue;
         }
         let run = bytes[at..].iter().take_while(|b| **b == b'*').count();
@@ -216,18 +233,28 @@ fn closing(bytes: &[u8], from: usize, count: usize) -> Option<usize> {
 
 /// The link that begins at `at`: where its words are, its address, and where it ends.
 fn link(line: &str, at: usize) -> Option<(std::ops::Range<usize>, String, usize)> {
-    let bytes = line.as_bytes();
     let from = at + 1;
-    let words = bytes[from..].iter().take(MAX_LABEL).position(|b| matches!(b, b']' | b'[')).filter(|n| *n > 0)?;
-    let open = from + words;
-    if bytes.get(open..open + 2)? != b"](" {
-        return None;
+    let (mut open, mut count) = (from, 0);
+    loop {
+        let c = line[open..].chars().next().filter(|c| *c != '[')?;
+        if c == ']' {
+            break;
+        }
+        let next = passed(line, open).unwrap_or(open + c.len_utf8());
+        count += line[open..next].chars().count();
+        if count > MAX_LABEL {
+            return None;
+        }
+        open = next;
     }
     let start = open + 2;
-    let length = bytes[start..].iter().take(MAX_ADDRESS + 1).position(|b| matches!(b, b')' | b'(' | b' '))?;
-    let address = line.get(start..start + length).filter(|_| bytes[start + length] == b')')?;
+    if count == 0 || !line[open..].starts_with("](") {
+        return None;
+    }
+    let (length, end) = line[start..].char_indices().take(MAX_ADDRESS + 1).find(|(_, c)| matches!(c, ')' | '(' | ' '))?;
+    let address = &line[start..start + length];
     let rest = address.strip_prefix("https://").or_else(|| address.strip_prefix("http://"))?;
-    (!rest.is_empty() && !address.chars().any(|c| c.is_control() || c.is_whitespace())).then(|| (from..open, address.to_string(), start + length + 1))
+    (end == ')' && !rest.is_empty() && !address.chars().any(|c| c.is_control() || c.is_whitespace())).then(|| (from..open, address.to_string(), start + length + 1))
 }
 
 #[cfg(test)]
@@ -283,6 +310,33 @@ mod tests {
         }
     }
 
+    /// What is inside code or an address closes nothing outside it, and a backslash counts in a link's words too.
+    #[test]
+    fn marks_do_not_reach_into_code_links_and_escapes() {
+        let to = |address: &str, span: Span| Span { link: Some(address.into()), ..span };
+        for (text, wanted) in [
+            ("*详见[说明](https://a.b/x*y)*", vec![slanted("详见"), to("https://a.b/x*y", slanted("说明"))]),
+            ("**看`a**b`吧**", vec![bold("看"), Span { code: true, ..bold("a**b") }, bold("吧")]),
+            (r"[甲\]乙](https://a.b)", vec![to("https://a.b", plain("甲]乙"))]),
+            (r"[甲\](https://a.b)", vec![plain("[甲](https://a.b)")]),
+            (r"[甲\\](https://a.b)", vec![to("https://a.b", plain(r"甲\"))]),
+            ("[a`]`](https://a.b)", vec![to("https://a.b", plain("a")), to("https://a.b", Span { code: true, ..plain("]") })]),
+        ] {
+            assert_eq!(spans(text), wanted, "{text}");
+        }
+    }
+
+    /// The limits are in characters, whatever their bytes, and what is just as long as allowed is a link.
+    #[test]
+    fn a_link_may_be_as_long_as_its_limits() {
+        let linked = |words: String, address: String| parse(&format!("[{words}]({address})")).iter().flat_map(Block::spans).any(|s| s.link.is_some());
+        let address = |c: &str, length: usize| format!("https://{}", c.repeat(length - 8));
+        for c in ["a", "说"] {
+            assert_eq!([MAX_LABEL, MAX_LABEL + 1].map(|n| linked(c.repeat(n), address("a", 20))), [true, false], "{c}");
+            assert_eq!([MAX_ADDRESS, MAX_ADDRESS + 1].map(|n| linked("x".into(), address(c, n))), [true, false], "{c}");
+        }
+    }
+
     #[test]
     fn what_is_no_mark_is_text() {
         for text in ["2 * 3 * 4", "**", "****", "a ** b", "*没关", "**没关", "`没关", "``", "[x]", "[](https://a.b)", "[x](file:///c:/a)", "[x](javascript:1)", "[x](https://)", "[x](https://a b)", "[x](https://a", "a*"] {
@@ -302,7 +356,7 @@ mod tests {
     #[test]
     fn a_line_full_of_marks_is_read_at_once() {
         let started = std::time::Instant::now();
-        for part in ["*a ", "**a ", "*", "`", "[", "[a](", "[a](https://", "\\", "**a*", "*a**", "a* ", "***"] {
+        for part in ["*a ", "**a ", "*", "`", "[", "[a](", "[a](https://", "\\", "**a*", "*a**", "a* ", "***", "*[a](https://b)", "*`a`", "[`a`", "*[`"] {
             let text = part.repeat(crate::ui::MAX_DOCUMENT / part.len());
             let written: usize = parse(&text).iter().flat_map(Block::spans).map(|s| s.text.len()).sum();
             assert!(written <= text.len());

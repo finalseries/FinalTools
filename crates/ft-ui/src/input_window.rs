@@ -2321,6 +2321,40 @@ mod tests {
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: "many".into(), option: "option 199".into() })]);
     }
 
+    /// A tree that comes while the menu is open: the item the keys are on is brought back into sight when it is elsewhere, and
+    /// the menu of another kind with the same id is not this one.
+    #[gpui::test]
+    fn an_open_menu_follows_the_tree(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..40).map(|i| format!("option {i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let host = PanelHost::open(column(vec![select("m", &names, "", true)]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let inside = |cx: &mut TestAppContext, item: &str| {
+            let place = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+            let (item, first) = (place(&format!("m/menu/{item}")), place("m/box"));
+            // Eight at most are in sight, under the box.
+            item.top() >= first.bottom() && item.bottom() <= first.bottom() + px(8.0 * 30.0 + 14.0)
+        };
+        cx.simulate_keystrokes(window, "tab space end");
+        redraw(cx, &view, window);
+        assert!(inside(cx, "option 39") && !inside(cx, "option 0"));
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![select("m", &names[..39], "", true)])));
+        redraw(cx, &view, window);
+        assert_eq!(menu(cx, &view).1.as_deref(), Some("option 0"));
+        assert!(inside(cx, "option 0"), "the last one went, and the first is seen");
+        let turned: Vec<&str> = names.iter().rev().copied().collect();
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![select("m", &turned, "", true)])));
+        redraw(cx, &view, window);
+        assert_eq!(menu(cx, &view).1.as_deref(), Some("option 0"));
+        assert!(inside(cx, "option 0"), "it is the last now");
+
+        host.told();
+        let bar = Kind::Actions { actions: vec![action("option 0", "", true), action("b", "", true)] };
+        *host.tree.borrow_mut() = Some(Rc::new(column(vec![node("m", bar)])));
+        redraw(cx, &view, window);
+        assert_eq!((menu(cx, &view).0, host.told()), (None, vec![]));
+    }
+
     /// In a text area Enter is a new line and the arrows are its own; Ctrl+Enter submits it, Tab leaves it.
     #[gpui::test]
     fn a_text_area_has_enter_and_the_arrows_for_itself(cx: &mut TestAppContext) {
