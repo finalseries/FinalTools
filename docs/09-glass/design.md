@@ -20,7 +20,7 @@ window did: the history preview's info line, and with it the room a picture is f
 - **Ground.** A window is a pane: what is behind it shows through, blurred live by the system, under a tint of the
   theme. Light falls on it from above.
 - **Edge.** A hairline border with a line of light just inside its top, and a fainter one inside its bottom.
-- **Raised glass.** Controls, fields, lists, the rail and the preview are a second, thicker pane on the first.
+- **Raised glass.** Controls, fields, lists, cards and the preview are a second, thicker pane on the first.
 - **Accent.** What is selected or on is a filled, opaque pill with its own light and a small shadow.
 - **Shapes.** Buttons, chips and choices are capsules. Cards have corners of 12 units, rows and fields of 9. A
   borderless window has the 8 the system gives it: blur is cut to the system's own corners, and only those.
@@ -37,7 +37,7 @@ window did: the history preview's info line, and with it the room a picture is f
 | Input window | The input row on the ground, the attached content as a capsule, the selected line a pill inset from the edges |
 | Plug-in panel | Capsule buttons, raised fields and lists, a rounded progress bar; a field's placeholder is now in the secondary colour, since the old one fell short of 4.5:1 |
 | History window | The selected filter as a capsule, the others as one under the pointer; rows as in the input window; the preview on a raised card behind the pane's content, its info line 36 units high, from 24, to clear the card's corners |
-| Management centre | The rail a pane of its own standing off the window's edges (the rail is 76 units wide, from 64, so that 剪贴板历史 fits in its pill), the pages as pills, every control restyled, the title bar in the tint's colour |
+| Management centre | The input window's row at the top and its edge around; the pages in a column on the ground, the one shown as a pill; settings on raised cards. A card is the one raised layer its texts may lie on, so a control on it has an outline and no pane of its own |
 | Notice | Rounded by the system |
 
 Not changed: the menus, the prompts and the small tools (Win32, `docs/07-gpui`, section 3) and the screenshot
@@ -74,13 +74,14 @@ Two rules in `ft_ui::glass` keep the windows inside what is checked:
 | High contrast | The system's window colour; borders at full strength, no light, no shadow, no hover layer: a line of the system's highlight inside the shape says where the pointer is. Selected text in a field is the system's highlight pair |
 
 A hidden window is told of a change of material at once, not at its next frame, so it does not come up in the old one.
-GPUI turns the management centre's title bar with the system's mode; the bar is put back to the palette's after it.
+GPUI turns the frame the system draws around the management centre with the system's mode; it is put back to the
+palette's after it.
 
 ## 5. Where it lives
 
 | Part | Place |
 | --- | --- |
-| Material, layers, text colours, the title bar's colour | `ft-prefs-core`, `glass.rs` |
+| Material, layers, text colours | `ft-prefs-core`, `glass.rs` |
 | Glass or solid | `Palette::material`, from `System::transparency` (`palette.rs`) |
 | Reading the system's switch | `ft-launcher-win`, `theme.rs`, the one reader of the system's look |
 | The theme's colours for GPUI | `ft-ui`, `theme.rs` |

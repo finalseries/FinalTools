@@ -659,7 +659,7 @@ pub fn run(opts: Options) -> i32 {
     let resolved = theme::current(prefs.theme, prefs.accent, theme::system());
     let palette: theme::Palette = resolved.into();
     crate::dialogs::palette_changed(palette, resolved.disabled.into());
-    settings::palette_changed(palette, resolved.look == ft_prefs_core::palette::Look::HighContrast, ft_prefs_core::glass::caption(&resolved).map(Into::into));
+    settings::palette_changed(palette, resolved.look == ft_prefs_core::palette::Look::HighContrast);
     // The palette installed now is the one `refresh_palette` compares with: a first refresh that resolves the same look
     // ends no menu, closes no window info and repaints nothing.
     LAST_RESOLVED.with(|l| l.set(Some(resolved)));
@@ -3220,15 +3220,14 @@ fn run_tool(ticket: u64, tool: Tool) {
         // through the entry with no foreground precondition, the tray's (C2).
         Tool::Settings => {
             retry_unavailable("settings opened");
-            let palette = with(|a| a.palette);
             let entry = if front == h.input { settings::Entry::Action { launcher: h.input } } else { settings::Entry::Tray { launcher: h.input } };
-            let started = match palette.and_then(|p| settings::Look::at(h.input, p)) {
+            let started = match settings_look() {
                 None => Started::Failed(Failure::Refused),
                 Some(look) => settings::open(
                     entry,
                     None,
                     look,
-                    settings::Hooks { run: settings_run, current: settings_current },
+                    settings::Hooks { run: settings_run, current: settings_current, back: settings_back },
                     || tool_opened(showing, false),
                 ),
             };
@@ -3251,6 +3250,18 @@ fn settings_run() {
 /// The values the settings window shows.
 fn settings_current() -> Option<settings::Current> {
     with(|a| settings::Current { launcher: a.session.settings().clone() })
+}
+
+/// How the management centre looks and where it goes: over the launcher's place.
+fn settings_look() -> Option<settings::Look> {
+    let (palette, over) = with(|a| (a.palette, a.session.placement().map(|p| POINT { x: p.x + p.width / 2, y: p.y })))?;
+    settings::Look::at(handles().input, palette, over)
+}
+
+/// The way back from the management centre: the input window comes up, as from the tray.
+fn settings_back() {
+    log("settings: back to the input window");
+    summon_from_tray(Mode::Launcher);
 }
 
 /// Where window info goes: on the launcher's place, at its width, in its palette.
@@ -4415,10 +4426,9 @@ fn open_settings_at(entry: fn(HWND) -> settings::Entry, page: Option<settings::P
         settings::Entry::Notice { .. } => "notice",
         _ => "tray",
     };
-    let palette = with(|a| a.palette);
-    let started = match palette.and_then(|p| settings::Look::at(h.input, p)) {
+    let started = match settings_look() {
         None => Started::Failed(Failure::Refused),
-        Some(look) => settings::open(entry, page, look, settings::Hooks { run: settings_run, current: settings_current }, || {}),
+        Some(look) => settings::open(entry, page, look, settings::Hooks { run: settings_run, current: settings_current, back: settings_back }, || {}),
     };
     log(&format!("settings ({from}): {started:?}"));
 }
@@ -5846,7 +5856,7 @@ fn refresh_palette() {
     if changed {
         // GPUI's windows, the history's among them, are all drawn again with it.
         gui::set_palette(resolved);
-        settings::palette_changed(palette, high_contrast, ft_prefs_core::glass::caption(&resolved).map(Into::into));
+        settings::palette_changed(palette, high_contrast);
         // Ends a tracked menu of ours (R6) and redraws an open prompt (R15).
         crate::dialogs::palette_changed(palette, resolved.disabled.into());
         invalidate_notice();

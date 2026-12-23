@@ -700,37 +700,6 @@ fn write_record(file: &Path, text: &str) -> std::io::Result<()> {
     r
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_recent_click_for_this_version_shows_the_window() {
-        for (text, shows) in [
-            ("0.7.0\t1000\n", true),
-            ("0.7.0\t100\n", true),
-            ("0.7.0\t99\n", false),
-            ("0.7.0\t1001\n", false),
-            ("0.6.0\t1000\n", false),
-            ("0.7.0", false),
-            ("", false),
-        ] {
-            assert_eq!(asked_to_show(text, "0.7.0", 1000), shows, "{text:?}");
-        }
-    }
-
-    #[test]
-    fn the_note_is_read_once() {
-        let dir = std::env::temp_dir().join(format!("ft-update-show-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(!show_after_update("0.7.0", &dir));
-        std::fs::write(dir.join(SHOW_FILE), format!("0.7.0\t{}\n", now_secs())).unwrap();
-        assert!(show_after_update("0.7.0", &dir));
-        assert!(!show_after_update("0.7.0", &dir));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 // ------------------------------------------------------------------------------------------------ the pages' hooks
 
 /// The 常规 page: the switches as stored; `None` before [`start`], when the page shows none.
@@ -842,4 +811,35 @@ pub(super) fn test_lines() -> String {
         out.push_str(&format!("update_line\t{}\n", esc(&l)));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_recent_click_for_this_version_shows_the_window() {
+        for (text, shows) in [
+            ("0.7.0\t1000\n", true),
+            ("0.7.0\t100\n", true),
+            ("0.7.0\t99\n", false),
+            ("0.7.0\t1001\n", false),
+            ("0.6.0\t1000\n", false),
+            ("0.7.0", false),
+            ("", false),
+        ] {
+            assert_eq!(asked_to_show(text, "0.7.0", 1000), shows, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_note_is_read_once() {
+        let dir = std::env::temp_dir().join(format!("ft-update-show-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!show_after_update("0.7.0", &dir));
+        std::fs::write(dir.join(SHOW_FILE), format!("0.7.0\t{}\n", now_secs())).unwrap();
+        assert!(show_after_update("0.7.0", &dir));
+        assert!(!show_after_update("0.7.0", &dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

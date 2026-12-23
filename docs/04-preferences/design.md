@@ -10,7 +10,8 @@ startup entry and the 常规 page (section 5); PR 4 adds the theme mode, the acc
 (`crates/ft-ui/src/centre.rs`) with a rail of functions (指令, 剪贴板历史, 插件, 设置) and the pages under each, hosted
 by `crates/ft-launcher-win/src/centre/` (one file per page where this document says `settings/…`; `centre/page.rs`
 keeps the page order of section 13). What each page shows and does, the fields, the hub, the recorder, the tray, the
-theme, the backup and the diagnostics are as the sections below say; the window itself, its classic controls, its
+theme, the backup and the diagnostics are as the sections below say (section 14 has what the window became on
+2026-12-23); the window itself, its classic controls, its
 geometry and the desktop tests through it (including K-431 of section 4, whose `WM_RENDERER_RELEASE` is gone) are
 not. `docs/07-gpui/design.md` has the arrangement and what is set aside.
 
@@ -420,10 +421,11 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
 - **Register before save, release last.** The order makes "没有哪一刻新旧都不可用" (REQ-416) hold by construction, and every
   refusal leaves the row as it was. The only time both ids are held is between the new registration and the old
   release.
-- **No hook.** A low-level keyboard hook would see combinations another program holds, but it is a system-wide filter
+- **No hook to record.** A low-level keyboard hook would see combinations another program holds, but it is a system-wide filter
   in the input path of every program. The recorder works from the key messages that reach the field and from our own
-  `WM_HOTKEY`; what that costs is section 7.2's first list. The release proof kept with the plans checks that neither
-  build imports `SetWindowsHookExW` or `SetWindowsHookExA`.
+  `WM_HOTKEY`; what that costs is section 7.2's first list. Since 2026-12-23 the program does have such a hook for one
+  other purpose, off until the person asks for it (section 7.3), so the release proof kept with the plans that neither
+  build imports `SetWindowsHookExW` holds for `ft-screenshot.exe` only.
 - **The modifier state of each message.** "An application calls GetKeyState in response to a keyboard-input message.
   This function retrieves the state of the key when the input message was generated." So a modifier held before the
   field was armed counts, and two Shift keys are one Shift. The recorder remembers no key from one message to the
@@ -463,6 +465,27 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
   generation check, so a hand edit accepted between its drain and its save can be written over until the next drain
   queues it again. PR 5's own path does not have this, since its one save is the guarded one and the echo's save is
   dropped. The sealed path is left until a PR that changes it anyway.
+
+### 7.3 Taking the summon hotkey back (2026-12-23)
+
+The owner's request: another program that registered Alt+Space first should not keep it. `RegisterHotKey` fails for a
+combination another program registered, so the switch 被其他程序占用时抢回呼出快捷键 on 快捷键 (`take_back_summon`, off by
+default) uses a low-level keyboard hook (`takeback.rs`).
+
+- **What it sees and keeps.** The hook exists only while the switch is on and the stored summon hotkey is of a usable
+  form. It compares each key with that one combination, swallows the main key's press and its release when they match,
+  and passes everything else on at once. Nothing is stored, counted or logged about any other key.
+- **Its own thread.** The system calls the hook on the thread that set it and drops a hook that answers late
+  (LowLevelKeyboardProc's page), so the hook has a thread with nothing else to do, and is set again every minute.
+- **The foreground.** A process may take the foreground when it received the last input event (SetForegroundWindow's
+  page). A swallowed key was received by nobody, so the hook presses a key no keyboard has (F13 to F24, whichever can be
+  registered with the summon's modifiers) with `SendInput`, and the launcher summons on that hotkey's message. When none
+  can be registered the launcher is told by a message and summons all the same, perhaps behind the window in front.
+- **The gates stay.** 免打扰 and the no-summon list are asked before anything is swallowed: where they say no, the key
+  goes to the program in front, as REQ-420 and REQ-421 ask.
+- **What it cannot do.** The keys typed into a window of a program run as administrator do not reach the hook of one that
+  is not; the page says so.
+- Test builds take back only their own test hotkey, never Alt+Space.
 
 ### 7.2 Limits
 
@@ -1201,5 +1224,28 @@ overwritten.
 The owner's final order (2026-12-17), in `PageId::ALL`: 常规, 输入窗, 外观, 快捷键, 免打扰, 剪贴板历史, 动作, 指令, 数据,
 关于. The window opens on the first page it lists and lists a page only when the app installed its hooks
 (`pages_shown`), keeping this order; the test command for a page (`WM_TEST_SETTINGS` 6) takes its row in that list. In the management
-centre the same ten pages are reached through the rail (`centre/page.rs`): 指令 holds 指令 and 动作, 剪贴板历史 holds
-剪贴板历史, 设置 holds the other seven in this order (数据 second to last, 关于 last), and the avatar opens 关于.
+centre the same ten pages are in one column (`centre/page.rs`): the group 设置 holds seven in this order (数据 second to
+last, 关于 last), 功能 holds 指令, 动作, 剪贴板历史 and the screenshots' page, 插件 the store's two. The logo opens 关于.
+
+## 14. The input window grown larger (2026-12-23)
+
+The owner's request: settings not in a separate, old-looking window but as part of the input window, larger where it
+needs to be. The centre keeps being a window of its own, as REQ-402 asks (a taskbar button, Alt+Tab, movable,
+minimised and closed on its own, the input and history windows summoned as ever while it is open). What changed is what
+it looks like and where it comes from:
+
+- **One row at the top of both.** The logo, a chip and the box are drawn by the same code (`ft-ui`, `bar.rs`). In the
+  centre the chip says 设置 with a × and the box searches the settings. There is no title bar; the row moves the window,
+  its borders size it, and a double click on the row maximises it.
+- **It opens over the input window**: the same top edge, about the same middle, kept inside the work area (`placed`). It
+  keeps the size the person gave it until the program ends.
+- **Back and closed are two things.** The × of the chip, and Esc that no field, recording or drag took, lead back: the
+  centre goes and the input window comes up. The × at the right end, Alt+F4 and the system menu close it and nothing comes
+  up. Either way a refused value keeps the window open, as REQ-404 and REQ-405 ask. The input window comes up after the
+  centre is hidden, so that what it hands the foreground back to later is the program the person came from.
+- **The search** (`PageId::found`) goes by the pages' titles and the names of what is set on them, with 01's matcher, so
+  the pinyin and its initials find them too. The column keeps the pages found and says which setting it was. Enter opens
+  the first, the arrows walk the column.
+- **Cards.** A page is still a plain list of items. `ft_ui::centre::parts` lays them out: a heading or a gap begins a
+  block, a setting and the buttons right after it share a line, the texts after those are its notes, a list is a card of
+  its own. No page had to be rewritten for it, and a test checks that no item gets lost.

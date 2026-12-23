@@ -146,20 +146,23 @@ pub fn picked(id: Id, option: Option<usize>, now: &Settings) -> Option<Change> {
     Some(Change::Edit(edit))
 }
 
+/// The names of the page's settings, in its order.
+pub const LABELS: [&str; 6] = ["呼出位置", "输入保留时间", "搜索本机应用", "显示最近区", "固定区显示数量", "最近区显示数量"];
+
 pub fn items(now: &Settings, out: &mut Vec<Item>) {
     let positions: Vec<&str> = POSITIONS.iter().map(|p| position_label(*p)).collect();
     let retentions: Vec<&str> = RETENTION.iter().map(|r| retention_label(*r)).collect();
-    out.push(kit::choice(ID_POSITION, "呼出位置", &positions, Some(position_index(now.summon_position))));
-    out.push(kit::choice(ID_RETENTION, "输入保留时间", &retentions, retention_index(now.input_retention)));
+    out.push(kit::choice(ID_POSITION, LABELS[0], &positions, Some(position_index(now.summon_position))));
+    out.push(kit::choice(ID_RETENTION, LABELS[1], &retentions, retention_index(now.input_retention)));
     out.push(Item::Gap);
-    out.push(kit::switch(ID_SEARCH, "搜索本机应用", now.search_local_apps));
-    out.push(kit::switch(ID_RECENTS, "显示最近区", now.show_recents));
+    out.push(kit::switch(ID_SEARCH, LABELS[2], now.search_local_apps));
+    out.push(kit::switch(ID_RECENTS, LABELS[3], now.show_recents));
     out.push(Item::Gap);
     STATE.with(|s| {
         let s = s.borrow();
-        out.push(s.pinned.hinted(ID_PINNED, "固定区显示数量", &hint_text(LimitField::Pinned)));
+        out.push(s.pinned.hinted(ID_PINNED, LABELS[4], &hint_text(LimitField::Pinned)));
         out.push(kit::warn(&s.reasons[0]));
-        out.push(s.recents.hinted(ID_RECENTS_LIMIT, "最近区显示数量", &hint_text(LimitField::Recents)));
+        out.push(s.recents.hinted(ID_RECENTS_LIMIT, LABELS[5], &hint_text(LimitField::Recents)));
         out.push(kit::warn(&s.reasons[1]));
     });
 }

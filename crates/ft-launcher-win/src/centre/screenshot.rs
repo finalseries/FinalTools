@@ -57,12 +57,15 @@ pub enum Languages {
     Failed,
 }
 
+/// Asks for the default program to be read again, and opens the Settings page where it is chosen (false when that failed).
+type DefaultHooks = (fn(), fn() -> bool);
+
 thread_local! {
     static LANGUAGES: RefCell<Languages> = const { RefCell::new(Languages::Unknown) };
     static ASK: Cell<Option<fn() -> Languages>> = const { Cell::new(None) };
     static SHOWN: RefCell<Option<View>> = const { RefCell::new(None) };
     static HOOKS: Cell<Option<Hooks>> = const { Cell::new(None) };
-    static DEFAULT_HOOKS: Cell<Option<(fn(), fn() -> bool)>> = const { Cell::new(None) };
+    static DEFAULT_HOOKS: Cell<Option<DefaultHooks>> = const { Cell::new(None) };
     /// The Settings page could not be opened.
     static DEFAULT_FAILED: Cell<bool> = const { Cell::new(false) };
     static QUALITY: RefCell<FieldText> = const { RefCell::new(FieldText::new()) };

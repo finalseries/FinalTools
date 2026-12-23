@@ -3,8 +3,8 @@
 //! hotkey with the input window hidden (`command_hotkeys`), 04's K-412 and K-416 over programs the test starts
 //! itself (`quiet`), a hand edit of `preferences.json` while running (`preferences`), K-427's refused backups
 //! through the test command (`backup`), two checks of the notice capture with no window (`notice`), and the brand
-//! icon (`desktop/brand.rs`). The update (`desktop/update.rs`) is the one exception: it summons the GPUI input window
-//! by its hotkey, types the pinyin of 设置 and presses Enter, then drives the management centre through its test
+//! icon (`desktop/brand.rs`). The update (`desktop/update.rs`) and the settings window grown from the input window are
+//! the exceptions: they summon the GPUI input window by its hotkey, type the pinyin of 设置 and press Enter, then drive the management centre through its test
 //! commands. The tests that typed into, clicked and read the old Win32 input, settings and clipboard history
 //! windows, the small tools and the tray went with those windows: all three are drawn by `ft-ui` now (GPUI), and no
 //! further keyboard-and-mouse automation of the new windows has been built.
@@ -140,6 +140,61 @@ fn a_taken_hotkey_is_taken_back_when_the_switch_is_on() {
         let _ = UnregisterHotKey(None, 0x3F02);
     }
     assert!(!heard, "the program that holds the hotkey did not get the press");
+    l.quit();
+}
+
+/// The settings window is the input window grown larger: its picture has the input window's top edge and middle, with
+/// no title bar over it. Esc leads back: the input window comes up in front as the settings window goes; a close leaves
+/// neither. A size the person gave it is kept for the next time.
+#[test]
+fn the_settings_window_grows_from_the_input_window_and_escape_leads_back() {
+    use ft_launcher_win::windows::Win32::Foundation::{HWND, POINT, RECT};
+    use ft_launcher_win::windows::Win32::Graphics::Gdi::ClientToScreen;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER};
+    fn whole(h: HWND) -> RECT {
+        let mut r = RECT::default();
+        // SAFETY: a plain query of the launcher's window into a local.
+        unsafe { GetWindowRect(h, &mut r) }.expect("the window's rectangle");
+        r
+    }
+    fn picture(h: HWND) -> RECT {
+        let (mut r, mut at) = (RECT::default(), POINT::default());
+        // SAFETY: plain queries of the launcher's window into locals.
+        unsafe {
+            GetClientRect(h, &mut r).expect("the client area");
+            assert!(ClientToScreen(h, &mut at).as_bool());
+        }
+        RECT { left: at.x, top: at.y, right: at.x + r.right, bottom: at.y + r.bottom }
+    }
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("grown");
+    let l = setup.start();
+    let centre = desktop::update::open_page(&l, &setup, "输入窗");
+    let grown = picture(centre);
+    assert_eq!(whole(centre).top, grown.top, "no title bar");
+    // SAFETY: sizing the launcher's own window by a rectangle of this test.
+    unsafe { SetWindowPos(centre, None, 0, 0, 1000, 640, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.expect("sized");
+    let sized = picture(centre);
+    tap(VK_ESCAPE);
+    l.wait_shown("Esc leads back to the input window", |_| true);
+    assert!(wait_until(WAIT, || !is_shown(centre) && Some(foreground()) == l.input_window()), "the input window alone, in front\n{}", desk_report());
+    let from = whole(foreground());
+    assert_eq!(grown.top, from.top, "the input window's top edge: {from:?} {grown:?}");
+    assert!((grown.left + grown.right - from.left - from.right).abs() <= 2, "about its middle: {from:?} {grown:?}");
+    assert!(grown.right - grown.left > from.right - from.left && grown.bottom > from.bottom, "larger: {from:?} {grown:?}");
+    // Esc empties the box, which still holds what found the page, then puts the input window away: the foreground goes
+    // back to the program that had it before all this, not to the hidden settings window.
+    tap(VK_ESCAPE);
+    l.wait("the box is empty", |s| s.text.is_empty());
+    tap(VK_ESCAPE);
+    assert!(wait_until(WAIT, || !l.shown() && pid_of(foreground()) != l.pid()), "put away\n{}", desk_report());
+    assert_eq!(desktop::update::open_page(&l, &setup, "输入窗"), centre);
+    let again = picture(centre);
+    assert_eq!((again.right - again.left, again.bottom - again.top), (sized.right - sized.left, sized.bottom - sized.top), "the size it was left at");
+    desktop::update::close_settings(&l);
+    assert!(!l.shown(), "a close brings nothing up");
     l.quit();
 }
 

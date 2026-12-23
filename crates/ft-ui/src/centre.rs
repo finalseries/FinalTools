@@ -1,55 +1,75 @@
-//! The management centre (04-preferences' settings centre, grown into one window for every function): a narrow rail of
-//! icons on the far left, one function each, with the avatar under them; beside it the function shown, with a column
-//! of its pages when it has more than one.
+//! The management centre (04-preferences' settings centre, grown into one window for every function): the input window
+//! grown larger. At its top lies the input window's own row, with the box searching the settings; under it a column
+//! of every page, in named groups, and beside that the page shown, its settings on cards.
 //!
 //! As the input window, this window draws what its host says and decides nothing. A page is a list of plain
-//! [`Item`]s: texts, switches, choices, text fields, lists, buttons. Each frame asks the host for the [`Scene`]; what
-//! the person does goes back as an [`Event`]. The host places, shows and hides the native window; the window is made
-//! hidden once and kept for the life of the program.
+//! [`Item`]s: texts, switches, choices, text fields, lists, buttons; how they come to lie on cards is this module's
+//! ([`parts`]). Each frame asks the host for the [`Scene`]; what the person does goes back as an [`Event`]. The host
+//! places, shows and hides the native window; the window is made hidden once and kept for the life of the program.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
-    FontWeight, Focusable, Hsla, ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
+    div, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    FontWeight, Focusable, Hsla, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
+use crate::bar;
 use crate::glass::{self, Backdrop, Glassy};
 use crate::listing;
 use crate::picture::Picture;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
-/// The rail's width and the height of one of its icons, in logical units.
-pub const RAIL: f32 = 76.0;
-pub const RAIL_ITEM: f32 = 60.0;
-/// The column of a function's pages: its width and a row's height.
-pub const TABS: f32 = 148.0;
-pub const TAB_ITEM: f32 = 34.0;
-/// The space around the page.
-pub const PAGE_PAD: f32 = 24.0;
-/// The avatar's side.
-pub const AVATAR: f32 = 36.0;
-/// The window's size when first shown, and its smallest.
-pub const DEFAULT_SIZE: (f32, f32) = (920.0, 640.0);
-pub const MIN_SIZE: (f32, f32) = (640.0, 420.0);
+/// The column of pages: its width, a row's height (a row with a second line is higher) and a group's name's.
+pub const NAV: f32 = 196.0;
+const NAV_ROW: f32 = 34.0;
+const NAV_ROW_TWO: f32 = 46.0;
+const NAV_NAME: f32 = 28.0;
+/// The space around the page, and the widest its cards get.
+const PAGE_PAD: f32 = 24.0;
+const PAGE_WIDE: f32 = 760.0;
+/// The window's size when first shown, and its smallest: the input window's row included, no frame.
+pub const DEFAULT_SIZE: (f32, f32) = (920.0, 660.0);
+pub const MIN_SIZE: (f32, f32) = (680.0, 420.0);
 
 const FONT: f32 = 14.0;
 const SMALL: f32 = 12.0;
 const LINE: f32 = 22.0;
+/// A note under a setting, and a button on a card.
+const NOTE: f32 = 12.5;
+const NOTE_LINE: f32 = 18.0;
 const CONTROL: f32 = 30.0;
 const ROW: f32 = 30.0;
 const ROW_TWO: f32 = 46.0;
-const FIELD_WIDTH: f32 = 240.0;
-/// The rail's own piece of glass stands off the window's edges by this much, inside the rail's width.
-const RAIL_INSET: f32 = 6.0;
+const FIELD_WIDTH: f32 = 220.0;
+/// Inside a card: the space beside its rows, above and below each, and the height of a button on a row's line.
+const CARD_PAD: f32 = 14.0;
+const CARD_ROW_PAD: f32 = 8.0;
+const CARD_BUTTON: f32 = 26.0;
+/// The widest a hint may be to stand on its field's line, estimated as the options below are.
+const HINT_WIDE: f32 = 190.0;
+/// How many rows high an empty list is, at the most: room for the line that says so.
+const EMPTY_ROWS: u8 = 2;
+/// The most a choice's options may take, in logical units as estimated from their labels, to lie in one capsule on
+/// the setting's own line.
+const SEGMENTS_WIDE: f32 = 400.0;
 /// The corners of a field: a card's would be a capsule's at its height.
 const FIELD_RADIUS: f32 = 9.0;
 
 /// What names a control of a page to the host.
 pub type Id = u32;
+
+/// The box at the top of the window, as the host hears of it: [`Event::Focus`], [`Event::Blur`] and [`Event::Enter`]
+/// carry it. No page's control has this number.
+pub const SEARCH: Id = Id::MAX;
+
+/// What the empty box says.
+const SEARCH_SAYS: &str = "搜索设置";
+/// What the column says when the box's text finds no page.
+const NOTHING_FOUND: &str = "没有匹配的设置";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
@@ -130,27 +150,33 @@ pub enum Item {
     Box { text: String, rows: u8 },
 }
 
-/// One function on the rail: a glyph of the system's icon font and its name.
+/// One page in the column.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rail {
+pub struct NavPage {
+    /// What names the page to the host ([`Event::Page`]).
+    pub key: u32,
+    /// A glyph of the system's icon font.
     pub glyph: char,
     pub label: String,
+    /// A second line: what on the page the box's text found. Empty when there is nothing to say.
+    pub note: String,
     pub selected: bool,
 }
 
-/// One page of the function shown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Tab {
-    pub label: String,
-    pub selected: bool,
+/// Pages of one kind under the name of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NavGroup {
+    pub name: String,
+    pub pages: Vec<NavPage>,
 }
 
 /// Everything one frame draws.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scene {
-    pub rail: Vec<Rail>,
-    /// The pages of the function shown; none when it has one page only.
-    pub tabs: Vec<Tab>,
+    /// What the chip in the top row says is open.
+    pub chip: String,
+    /// The pages there are to choose from, or those the box's text finds.
+    pub nav: Vec<NavGroup>,
     /// Which page this is: text fields and scroll positions belong to one page and go with it.
     pub page: u32,
     pub title: String,
@@ -163,9 +189,18 @@ pub struct Scene {
 /// What the person did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Rail(usize),
-    Tab(usize),
-    Avatar,
+    /// A page of the column, by its key.
+    Page(u32),
+    /// The page this many places down (or up, below 0) in the column: an arrow key in the box.
+    Step(i32),
+    /// The brand logo in the top row.
+    Logo,
+    /// The committed text of the box, after the person changed it.
+    Search(String),
+    /// Back to where the centre was opened from: the × of the chip, or Esc that nothing else took.
+    Leave,
+    /// The window's close button.
+    Close,
     /// A switch, a button or a hotkey field.
     Click(Id),
     /// Option `usize` of a choice.
@@ -201,8 +236,8 @@ pub trait CentreHost {
     /// Called from inside GPUI's handling of an input message: the host must not show, hide, move, size or
     /// activate a window, or open a dialog, before it returns (queue the event and act on it from its own message).
     fn event(&self, event: Event);
-    /// The avatar for a box `side_px` physical pixels wide.
-    fn avatar(&self, side_px: u32) -> Option<Picture>;
+    /// The brand logo for a box `side_px` physical pixels wide.
+    fn logo(&self, side_px: u32) -> Option<Picture>;
 }
 
 struct FieldSlot {
@@ -300,7 +335,13 @@ pub struct Centre {
     /// for as long as it is.
     focus_given: Option<(Id, u32)>,
     scroll: ScrollHandle,
-    avatar: Option<(u32, Picture)>,
+    nav_scroll: ScrollHandle,
+    logo: Option<(u32, Picture)>,
+    /// The box in the top row.
+    search: Entity<TextField>,
+    _search_heard: [Subscription; 3],
+    /// The system rounds the native window's corners.
+    rounded: bool,
     /// A row of a sortable list being dragged.
     drag: Option<Dragging>,
     backdrop: Backdrop,
@@ -337,29 +378,51 @@ impl CentreHandle {
         }
     }
 
+    /// The window comes up now: the box is empty and has the keyboard, as the input window's.
+    pub fn comes_up(&self) {
+        self.soon(|this, window, cx| {
+            this.search.update(cx, |f, cx| f.set_text("", cx));
+            window.focus(&this.search.focus_handle(cx), cx);
+        });
+    }
+
+    /// Whether the system rounds the native window's corners: the edge drawn follows them.
+    pub fn set_rounded(&self, rounded: bool) {
+        self.soon(move |this, _, cx| {
+            this.rounded = rounded;
+            cx.notify();
+        });
+    }
+
+    /// Does `what` to the window right after the message in hand.
+    fn soon(&self, what: impl FnOnce(&mut Centre, &mut Window, &mut Context<Centre>) + 'static) {
+        let window = self.window;
+        self.cx
+            .spawn(async move |cx| {
+                let _ = window.update(cx, what);
+            })
+            .detach();
+    }
+
     /// Ends a drag of a list row with nothing dropped: the window lost the keyboard or the pointer's capture, so no
     /// release of the drag will reach it. Carried out right after the message in hand, never during it: the
     /// capture the window gives up as it handles a release must not take that release's drop with it.
     pub fn cancel_drag(&self) {
-        let window = self.window;
-        self.cx
-            .spawn(async move |cx| {
-                let _ = window.update(cx, |this, window, cx| {
-                    this.cancel_drag(window, cx);
-                });
-            })
-            .detach();
+        self.soon(|this, window, cx| {
+            this.cancel_drag(window, cx);
+        });
     }
 }
 
-/// Makes the management centre, hidden: an ordinary window with the system's title bar (04's REQ-402). As the input
+/// Makes the management centre, hidden: an ordinary window of the taskbar that can be sized, maximised and minimised,
+/// with the input window's row where a title bar would be. As the input
 /// window, it exists a moment later: `ready` gets the handle then, and the host shows the window with the native
 /// handle. A close asked of it is the host's to take (the window is never closed by GPUI).
 pub fn open(cx: &mut App, host: Rc<dyn CentreHost>, title: &str, ready: impl FnOnce(gpui::Result<CentreHandle>) + 'static) {
     let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some(SharedString::from(title.to_string())), appears_transparent: false, traffic_light_position: None }),
+        titlebar: Some(TitlebarOptions { title: Some(SharedString::from(title.to_string())), appears_transparent: true, traffic_light_position: None }),
         focus: false,
         show: false,
         kind: WindowKind::Normal,
@@ -425,8 +488,137 @@ fn button_focus(cx: &mut Context<Centre>) -> FocusHandle {
     cx.focus_handle().tab_index(0).tab_stop(true)
 }
 
+/// The keys of the box in the top row that are not text: Enter goes to the page found first, the arrows walk the
+/// column, Esc empties the box and, once it is empty, is the window's.
+fn search_key(event: &KeyDownEvent, field: &Entity<TextField>, host: &Rc<dyn CentreHost>, cx: &mut App) {
+    // A key during a composition is the input method's.
+    if field.read(cx).composing() || event.keystroke.modifiers.modified() {
+        return;
+    }
+    match event.keystroke.key.as_str() {
+        "enter" => host.event(Event::Enter(SEARCH)),
+        "down" => host.event(Event::Step(1)),
+        "up" => host.event(Event::Step(-1)),
+        "escape" if !field.read(cx).text().is_empty() => {
+            field.update(cx, |f, cx| f.set_text("", cx));
+            host.event(Event::Search(String::new()));
+        }
+        _ => return,
+    }
+    cx.stop_propagation();
+}
+
+/// One line of a card: a setting (or a text that stands for one), the buttons that belong to it, and the notes under
+/// it. All are places in [`Scene::items`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Line {
+    main: Option<usize>,
+    buttons: Option<usize>,
+    notes: Vec<usize>,
+}
+
+/// How a page's items lie on it, top to bottom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    /// A block's title, on the ground.
+    Title(usize),
+    /// Settings, each a line of one card.
+    Card(Vec<Line>),
+    /// Texts and buttons with no setting among them, on the ground.
+    Loose(Vec<usize>),
+    /// A list or a box of text, which is a card of its own.
+    Own(usize),
+}
+
+/// The parts of a page, each with whether a new block begins at it. The items between two titles, gaps, lists or
+/// boxes make one card when a setting is among them, or a text its buttons act on, with what comes before the first of
+/// those above the card; nothing an item says is left out but an empty text.
+fn parts(items: &[Item]) -> Vec<(bool, Part)> {
+    fn flush(run: &mut Vec<usize>, apart: &mut bool, items: &[Item], out: &mut Vec<(bool, Part)>) {
+        if run.is_empty() {
+            return;
+        }
+        let mut run = std::mem::take(run);
+        let is_text = |at: &usize| matches!(items[*at], Item::Text { .. });
+        let setting = |at: &usize| matches!(items[*at], Item::Switch { .. } | Item::Choice { .. } | Item::Field { .. } | Item::Hotkey { .. });
+        let acted_on = run.windows(2).any(|w| is_text(&w[0]) && matches!(items[w[1]], Item::Buttons(_)));
+        if !run.iter().any(setting) && !acted_on {
+            out.push((std::mem::take(apart), Part::Loose(run)));
+            return;
+        }
+        // What stands before the card's first setting belongs to none: buttons of the list above, a text about the block.
+        let first = (0..run.len()).find(|i| setting(&run[*i]) || (is_text(&run[*i]) && run.get(i + 1).is_some_and(|next| matches!(items[*next], Item::Buttons(_)))));
+        let rest = run.split_off(first.unwrap_or(0));
+        if !run.is_empty() {
+            out.push((std::mem::take(apart), Part::Loose(run)));
+        }
+        out.push((std::mem::take(apart), Part::Card(lines(&rest, items))));
+    }
+    let (mut out, mut run, mut apart) = (Vec::new(), Vec::new(), false);
+    for (at, item) in items.iter().enumerate() {
+        match item {
+            Item::Text { text, .. } if text.is_empty() => {}
+            Item::Heading(_) => {
+                flush(&mut run, &mut apart, items, &mut out);
+                out.push((true, Part::Title(at)));
+                apart = false;
+            }
+            Item::Gap => {
+                flush(&mut run, &mut apart, items, &mut out);
+                apart = true;
+            }
+            Item::List { .. } | Item::Box { .. } => {
+                flush(&mut run, &mut apart, items, &mut out);
+                out.push((std::mem::take(&mut apart), Part::Own(at)));
+            }
+            _ => run.push(at),
+        }
+    }
+    flush(&mut run, &mut apart, items, &mut out);
+    out
+}
+
+/// The lines of a card made of these items: a setting begins one, and so does a text right before buttons; the
+/// buttons right after either are on its line, and the texts after that are its notes.
+fn lines(run: &[usize], items: &[Item]) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    for (i, &at) in run.iter().enumerate() {
+        let before_buttons = run.get(i + 1).is_some_and(|next| matches!(items[*next], Item::Buttons(_)));
+        match (&items[at], out.last_mut()) {
+            (Item::Text { .. }, Some(line)) if !before_buttons => line.notes.push(at),
+            (Item::Buttons(_), Some(line)) if line.buttons.is_none() && line.notes.is_empty() => line.buttons = Some(at),
+            (Item::Buttons(_), _) => out.push(Line { buttons: Some(at), ..Line::default() }),
+            _ => out.push(Line { main: Some(at), ..Line::default() }),
+        }
+    }
+    out
+}
+
+/// About how wide `label` is drawn at the page's font: a character of an East Asian script fills a square of it, any
+/// other about half.
+fn about_wide(label: &str) -> f32 {
+    label.chars().map(|c| if c.is_ascii() { FONT * 0.56 } else { FONT }).sum()
+}
+
+/// Whether a choice's options lie in one capsule on the setting's own line: short ones without colours.
+fn in_one_capsule(options: &[Opt]) -> bool {
+    options.iter().all(|o| o.swatch.is_none()) && options.iter().map(|o| about_wide(&o.label) + 26.0).sum::<f32>() <= SEGMENTS_WIDE
+}
+
 impl Centre {
     pub fn new(host: Rc<dyn CentreHost>, window: &mut Window, cx: &mut Context<Centre>) -> Centre {
+        let search = cx.new(|cx| TextField::new(SEARCH_SAYS, px(bar::FIELD_FONT), cx).tab_stop());
+        let told = host.clone();
+        let typed = cx.subscribe(&search, move |_: &mut Centre, field, event: &TextFieldEvent, cx| {
+            if matches!(event, TextFieldEvent::Changed) {
+                told.event(Event::Search(field.read(cx).committed()));
+            }
+        });
+        let focus = search.focus_handle(cx);
+        let told = host.clone();
+        let got = cx.on_focus(&focus, window, move |_: &mut Centre, _, _| told.event(Event::Focus(SEARCH)));
+        let told = host.clone();
+        let lost = cx.on_blur(&focus, window, move |_: &mut Centre, _, _| told.event(Event::Blur(SEARCH)));
         // Another window taking the foreground during a drag: no release of it will reach this one.
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
@@ -441,7 +633,11 @@ impl Centre {
             buttons: HashMap::new(),
             focus_given: None,
             scroll: ScrollHandle::new(),
-            avatar: None,
+            nav_scroll: ScrollHandle::new(),
+            logo: None,
+            search,
+            _search_heard: [typed, got, lost],
+            rounded: false,
             drag: None,
             backdrop: Backdrop::default(),
             _activation: activation,
@@ -540,304 +736,360 @@ impl Centre {
         }
     }
 
-    fn avatar_for(&mut self, scale: f32) -> Option<Picture> {
-        let side = (AVATAR * scale).round().max(1.0) as u32;
-        if self.avatar.as_ref().map(|(s, _)| *s) != Some(side) {
-            self.avatar = self.host.avatar(side).map(|p| (side, p));
+    fn logo_for(&mut self, scale: f32) -> Option<Picture> {
+        let side = (bar::LOGO * scale).round().max(1.0) as u32;
+        if self.logo.as_ref().map(|(s, _)| *s) != Some(side) {
+            self.logo = self.host.logo(side).map(|p| (side, p));
         }
-        self.avatar.as_ref().map(|(_, p)| p.clone())
+        self.logo.as_ref().map(|(_, p)| p.clone())
     }
 
-    fn rail(&mut self, scene: &Scene, look: &Look, scale: f32) -> impl IntoElement {
+    /// The input window's row: the logo, what is open with the × that leaves it, the box, and the window's close.
+    fn top(&mut self, scene: &Scene, look: &Look, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = look.t;
-        let avatar = self.avatar_for(scale);
-        let host = self.host.clone();
-        let icons = scene.rail.iter().enumerate().map(|(i, r)| {
-            let host = self.host.clone();
-            option(("ft-rail", i), look, r.selected, move |_| host.event(Event::Rail(i)))
-                .mx(px(3.0))
-                .my(px(2.0))
-                .h(px(RAIL_ITEM - 4.0))
-                .flex_none()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(2.0))
-                .rounded(px(glass::CARD_RADIUS))
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .when(r.selected, |d| d.accented(&t).text_color(look.on_accent))
-                .when(!r.selected, |d| d.text_color(t.secondary).hover(|s| glass::lit(s, &t, look.hover)))
-                .child(div().font_family(GLYPH_FONT).text_size(px(20.0)).line_height(px(24.0)).child(SharedString::from(r.glyph.to_string())))
-                .child(div().text_size(px(11.0)).line_height(px(14.0)).whitespace_nowrap().child(shared(&r.label)))
-        });
-        div()
-            .relative()
-            .w(px(RAIL))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .p(px(RAIL_INSET))
-            .pr_0()
+        let logo = self.logo_for(scale);
+        let (for_logo, for_chip, for_close, for_keys) = (self.host.clone(), self.host.clone(), self.host.clone(), self.host.clone());
+        let keys = self.search.clone();
+        bar::row()
+            .child(glass::hairline(&t, bar::MARGIN).bottom_0())
+            .children(logo.map(|p| bar::logo(&p, move || for_logo.event(Event::Logo))))
+            .child(bar::chip(&t, &scene.chip, Some(move || for_chip.event(Event::Leave))))
+            .child(bar::field(&t, &self.search, cx).on_key_down(move |event: &KeyDownEvent, _, cx| search_key(event, &keys, &for_keys, cx)))
             .child(
-                div()
-                    .absolute()
-                    .top(px(RAIL_INSET))
-                    .bottom(px(RAIL_INSET))
-                    .left(px(RAIL_INSET))
-                    .right_0()
-                    .rounded(px(glass::CARD_RADIUS + 3.0))
-                    .raised(&t),
-            )
-            .children(icons)
-            .child(div().flex_1())
-            .child(
-                pressable(("ft-avatar", 0), look, move |_| host.event(Event::Avatar))
-                    .mx(px(3.0))
-                    .my(px(2.0))
-                    .h(px(RAIL_ITEM - 4.0))
-                    .rounded(px(glass::CARD_RADIUS))
+                pressable(("ft-close", 0), look, move |_| for_close.event(Event::Close))
+                    .debug_selector(|| "ft-close".into())
+                    .occlude()
                     .flex_none()
+                    .ml(px(bar::GAP))
+                    .size(px(CONTROL))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded_full()
                     .border_1()
                     .border_color(gpui::transparent_black())
+                    .font_family(GLYPH_FONT)
+                    .text_size(px(11.0))
                     .hover(|s| glass::lit(s, &t, look.hover))
-                    .child(match avatar {
-                        Some(p) => img(ImageSource::Render(p.0.clone())).size(px(AVATAR)).rounded_full().into_any_element(),
-                        None => div().size(px(AVATAR)).rounded_full().bg(t.blank).into_any_element(),
-                    }),
+                    // ChromeClose.
+                    .child("\u{E8BB}"),
             )
     }
 
-    fn tabs(&self, scene: &Scene, look: &Look) -> Option<impl IntoElement> {
-        if scene.tabs.is_empty() {
-            return None;
-        }
+    /// The column of pages.
+    fn nav(&self, scene: &Scene, look: &Look) -> impl IntoElement {
         let t = look.t;
-        let rows = scene.tabs.iter().enumerate().map(|(i, tab)| {
-            let host = self.host.clone();
-            option(("ft-tab", i), look, tab.selected, move |_| host.event(Event::Tab(i)))
-                .h(px(TAB_ITEM))
-                .flex_none()
-                .flex()
-                .items_center()
-                .px(px(12.0))
-                .rounded(px(glass::ROW_RADIUS))
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .whitespace_nowrap()
-                .when(tab.selected, |d| d.accented(&t).text_color(look.on_accent))
-                .when(!tab.selected, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.hover)))
-                .child(shared(&tab.label))
-        });
-        Some(div().w(px(TABS)).h_full().flex_none().flex().flex_col().gap(px(2.0)).p(px(8.0)).children(rows))
-    }
-
-    fn label(text: &str, look: &Look) -> Option<Div> {
-        (!text.is_empty()).then(|| div().text_color(look.t.text).child(shared(text)))
-    }
-
-    fn item(&mut self, at: usize, scene: &Rc<Scene>, look: &Look, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = look.t;
-        let host = self.host.clone();
-        let made = match &scene.items[at] {
-            Item::Heading(text) => div().pt(px(4.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(shared(text)).into_any_element(),
-            Item::Text { text, tone } => {
-                if text.is_empty() {
-                    return None;
-                }
-                let colour = match tone {
-                    Tone::Text => t.text,
-                    Tone::Secondary => t.secondary,
-                    Tone::Warning => t.warning,
-                };
-                div().w_full().text_color(colour).child(shared(text)).into_any_element()
-            }
-            Item::Gap => div().h(px(10.0)).flex_none().into_any_element(),
-            Item::Switch { id, label, on } => {
-                let (id, on) = (*id, *on);
-                // On, the pair of a selected row, which reads in every accent. Off, an empty track: under high contrast
-                // an outline alone, in the system's colours.
-                let bead = if on { look.on_accent } else if t.high_contrast { t.text.into() } else { gpui::white() };
-                let knob = div().w(px(20.0)).h(px(16.0)).rounded_full().bg(bead).shadow(vec![BoxShadow::new(px(0.0), px(1.0), t.shadow).blur_radius(px(2.0))]);
-                let track = div()
-                    .w(px(40.0))
-                    .h(px(22.0))
+        let groups = scene.nav.iter().map(|g| {
+            let rows = g.pages.iter().map(|p| {
+                let (host, key) = (self.host.clone(), p.key);
+                let (first, second): (Hsla, Hsla) = if p.selected { (look.on_accent, look.on_accent) } else { (t.text.into(), t.secondary.into()) };
+                option(("ft-nav", key as usize), look, p.selected, move |_| host.event(Event::Page(key)))
+                    .debug_selector(move || format!("ft-nav-{key}"))
+                    .h(px(if p.note.is_empty() { NAV_ROW } else { NAV_ROW_TWO }))
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .px(px(2.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(t.edge)
-                    .when(!on && !t.high_contrast, |d| d.bg(t.blank))
-                    .when(on, |d| d.accented(&t).justify_end())
-                    .child(knob);
-                pressable(("ft-switch", id as usize), look, move |_| host.event(Event::Click(id)))
-                    .min_h(px(CONTROL))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    // Room for the keyboard's border around the track, which stays in line with the page's edge.
-                    .px(px(6.0))
-                    .ml(px(-7.0))
+                    .px(px(10.0))
                     .rounded(px(glass::ROW_RADIUS))
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .hover(|s| glass::lit(s, &t, look.hover))
-                    .child(track)
-                    .child(div().text_color(t.text).child(shared(label)))
+                    .when(p.selected, |d| d.accented(&t))
+                    .when(!p.selected, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
+                    .child(div().flex_none().font_family(GLYPH_FONT).text_size(px(16.0)).line_height(px(20.0)).text_color(second).child(SharedString::from(p.glyph.to_string())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .child(div().overflow_hidden().text_ellipsis().line_height(px(18.0)).text_color(first).child(shared(&p.label)))
+                            .children((!p.note.is_empty()).then(|| div().overflow_hidden().text_ellipsis().text_size(px(SMALL)).line_height(px(16.0)).text_color(second).child(shared(&p.note)))),
+                    )
+            });
+            let name = (!g.name.is_empty()).then(|| div().h(px(NAV_NAME)).flex_none().flex().items_end().pb(px(4.0)).px(px(10.0)).text_size(px(SMALL)).line_height(px(16.0)).text_color(t.secondary).child(shared(&g.name)));
+            div().flex_none().flex().flex_col().gap(px(2.0)).children(name).children(rows)
+        });
+        let nothing = scene.nav.iter().all(|g| g.pages.is_empty()).then(|| div().p(px(10.0)).text_color(t.secondary).child(NOTHING_FOUND));
+        div()
+            .relative()
+            .w(px(NAV))
+            .h_full()
+            .flex_none()
+            .child(
+                div()
+                    .id("ft-nav-column")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.nav_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(8.0))
+                    .pt(px(4.0))
+                    .children(groups)
+                    .children(nothing),
+            )
+            .child(listing::bar_of_scroll(self.nav_scroll.clone(), &t))
+            .child(div().absolute().top_0().bottom_0().right_0().w(px(1.0)).bg(t.line))
+    }
+
+    /// The shape of a control: on the ground a piece of glass of its own; on a card, which is one already, an outline.
+    fn shape<S: Styled + gpui::prelude::FluentBuilder>(shape: S, on_card: bool, t: &Theme) -> S {
+        if on_card {
+            shape.border_1().border_color(t.edge)
+        } else {
+            shape.raised(t)
+        }
+    }
+
+    /// A text of the page: a note is smaller than what it is a note to.
+    fn text(item: &Item, look: &Look) -> Option<AnyElement> {
+        let Item::Text { text, tone } = item else { return None };
+        let t = look.t;
+        let made = div().w_full();
+        let made = match tone {
+            Tone::Text => made.text_color(t.text),
+            Tone::Secondary => made.text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary),
+            Tone::Warning => made.text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.warning),
+        };
+        Some(made.child(shared(text)).into_any_element())
+    }
+
+    /// The buttons of one item.
+    fn buttons(&mut self, item: &Item, on_card: bool, look: &Look, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Item::Buttons(buttons) = item else { return Vec::new() };
+        let t = look.t;
+        let mut made = Vec::with_capacity(buttons.len());
+        for b in buttons {
+            let host = self.host.clone();
+            let id = b.id;
+            let base = |d: Stateful<Div>| {
+                let d = d.debug_selector(move || format!("ft-item-{id}")).flex_none().flex().items_center().justify_center().rounded_full().whitespace_nowrap();
+                if on_card {
+                    d.h(px(CARD_BUTTON)).px(px(11.0)).text_size(px(NOTE)).line_height(px(NOTE_LINE))
+                } else {
+                    d.h(px(CONTROL)).px(px(14.0))
+                }
+            };
+            made.push(if b.enabled {
+                // Its own focus handle, a Tab stop as every pressable is: the host can name the button.
+                let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
+                // The button the host gave the keyboard to shows it, however the keyboard got there: Enter presses it.
+                let named = self.focus_given.is_some_and(|(given, _)| given == id) && focus.is_focused(window);
+                Self::shape(base(pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id)))), on_card, &t)
+                    .track_focus(&focus)
+                    .when(named, |d| d.border_color(look.accent))
+                    .text_color(t.text)
+                    .hover(|s| glass::lit(s, &t, if on_card { look.hover } else { look.raised_hover }))
+                    .child(shared(&b.label))
                     .into_any_element()
-            }
-            Item::Choice { id, label, options, selected } => {
-                let id = *id;
-                let pills = options.iter().enumerate().map(|(i, o)| {
-                    let host = host.clone();
-                    let chosen = *selected == Some(i);
-                    option(("ft-choice", (id as usize) << 8 | i), look, chosen, move |_| host.event(Event::Choose(id, i)))
-                        .h(px(CONTROL))
+            } else {
+                base(div().id(("ft-button", id as usize))).border_1().border_color(t.line).text_color(t.disabled).child(shared(&b.label)).into_any_element()
+            });
+        }
+        made
+    }
+
+    /// A switch's track with its knob.
+    fn track(on: bool, look: &Look) -> Div {
+        let t = look.t;
+        // On, the pair of a selected row, which reads in every accent. Off, an empty track: under high contrast an
+        // outline alone, in the system's colours.
+        let bead = if on { look.on_accent } else if t.high_contrast { t.text.into() } else { gpui::white() };
+        let knob = div().size(px(16.0)).rounded_full().bg(bead).shadow(vec![BoxShadow::new(px(0.0), px(1.0), t.shadow).blur_radius(px(2.0))]);
+        div()
+            .w(px(40.0))
+            .h(px(22.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(2.0))
+            .rounded_full()
+            .border_1()
+            .border_color(t.edge)
+            .when(!on && !t.high_contrast, |d| d.bg(t.blank))
+            .when(on, |d| d.accented(&t).justify_end())
+            .child(knob)
+    }
+
+    /// The options of a choice, on a card.
+    fn options(&self, id: Id, options: &[Opt], selected: Option<usize>, look: &Look) -> AnyElement {
+        let t = look.t;
+        let together = in_one_capsule(options);
+        let pills = options.iter().enumerate().map(|(i, o)| {
+            let host = self.host.clone();
+            let chosen = selected == Some(i);
+            option(("ft-choice", (id as usize) << 8 | i), look, chosen, move |_| host.event(Event::Choose(id, i)))
+                .h(px(if together { CONTROL - 6.0 } else { CONTROL }))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(12.0))
+                .rounded_full()
+                .whitespace_nowrap()
+                .border_1()
+                .border_color(if together { gpui::transparent_black() } else { t.edge })
+                .when(chosen, |d| d.accented(&t).text_color(look.on_accent))
+                .when(!chosen, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.hover)))
+                .children(o.swatch.map(|(r, g, b)| {
+                    // The chosen one lies on a pill of its own colour: a ring with a dot in it.
+                    div()
+                        .size(px(12.0))
                         .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if chosen { look.on_accent } else { t.edge })
+                        .bg(gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)))
+                        .when(chosen, |d| d.child(div().size(px(6.0)).rounded_full().bg(look.on_accent)))
+                }))
+                .child(shared(&o.label))
+        });
+        if together {
+            div().flex_none().flex().flex_row().items_center().gap(px(2.0)).p(px(2.0)).rounded_full().border_1().border_color(t.edge).children(pills).into_any_element()
+        } else {
+            div().flex().flex_row().flex_wrap().gap(px(6.0)).children(pills).into_any_element()
+        }
+    }
+
+    /// The box of a text field, on a card.
+    fn field_box(&self, id: Id, wide: bool, look: &Look, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let t = look.t;
+        let field = self.fields.get(&id)?.field.clone();
+        let focused = field.focus_handle(cx).is_focused(window);
+        let (host, keys) = (self.host.clone(), field.clone());
+        Some(
+            div()
+                .debug_selector(move || format!("ft-item-{id}"))
+                .h(px(CONTROL))
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .rounded(px(FIELD_RADIUS))
+                .border_1()
+                .border_color(if focused { look.accent } else { t.edge })
+                .text_size(px(FONT))
+                .line_height(px(20.0))
+                .when(wide, |d| d.w_full())
+                .when(!wide, |d| d.w(px(FIELD_WIDTH)).flex_none())
+                .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                    // A key during a composition is the input method's.
+                    if keys.read(cx).composing() || event.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    match event.keystroke.key.as_str() {
+                        "enter" => host.event(Event::Enter(id)),
+                        "escape" => host.event(Event::Escape(id)),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                })
+                .child(TextField::element(&field, t.field(), cx)),
+        )
+    }
+
+    /// One line of a card: what is set on the left, how on the right, the notes under both. What takes the card's
+    /// whole width (a long field, options that wrap) lies under its name.
+    fn line(&mut self, line: &Line, scene: &Rc<Scene>, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = look.t;
+        let items = &scene.items;
+        let buttons = line.buttons.map(|at| self.buttons(&items[at], true, look, window, cx)).unwrap_or_default();
+        let name = |label: &str| div().flex_1().min_w(px(96.0)).text_color(t.text).child(shared(label));
+        let flat = |d: Div| d.w_full().flex().flex_row().flex_wrap().items_center().justify_end().gap(px(8.0)).min_h(px(CONTROL));
+        let main = line.main.map(|at| &items[at]);
+        let first: Option<AnyElement> = match main {
+            None => (!buttons.is_empty()).then(|| flat(div()).justify_start().children(buttons).into_any_element()),
+            Some(Item::Switch { id, label, on }) => {
+                let (host, id, on) = (self.host.clone(), *id, *on);
+                let switch = |d: Stateful<Div>| d.debug_selector(move || format!("ft-item-{id}")).border_1().border_color(gpui::transparent_black());
+                let act = move |_: &mut App| host.event(Event::Click(id));
+                Some(if buttons.is_empty() {
+                    // The whole line switches. Room for the keyboard's border around it, outside the card's text edge.
+                    switch(pressable(("ft-switch", id as usize), look, act))
+                        .mx(px(-7.0))
+                        .px(px(6.0))
+                        .min_h(px(CONTROL))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
-                        .px(px(12.0))
-                        .rounded_full()
-                        .whitespace_nowrap()
-                        .when(chosen, |d| d.accented(&t).text_color(look.on_accent))
-                        .when(!chosen, |d| d.raised(&t).text_color(t.text).hover(|s| glass::lit(s, &t, look.raised_hover)))
-                        .children(o.swatch.map(|(r, g, b)| {
-                            // The chosen one lies on a pill of its own colour: a ring with a dot in it.
-                            div()
-                                .size(px(12.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .border_1()
-                                .border_color(if chosen { look.on_accent } else { t.edge })
-                                .bg(gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)))
-                                .when(chosen, |d| d.child(div().size(px(6.0)).rounded_full().bg(look.on_accent)))
-                        }))
-                        .child(shared(&o.label))
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .children(Self::label(label, look))
-                    .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(pills))
-                    .into_any_element()
+                        .gap(px(12.0))
+                        .rounded(px(glass::ROW_RADIUS))
+                        .hover(|s| glass::lit(s, &t, look.hover))
+                        .child(name(label))
+                        .child(Self::track(on, look))
+                        .into_any_element()
+                } else {
+                    let track = switch(pressable(("ft-switch", id as usize), look, act)).p(px(2.0)).mr(px(-3.0)).rounded_full().child(Self::track(on, look));
+                    flat(div()).child(name(label)).children(buttons).child(track).into_any_element()
+                })
             }
-            Item::Field { id, label, hint, wide, .. } => {
-                let id = *id;
-                let slot = self.fields.get(&id)?;
-                let field = slot.field.clone();
-                let focused = field.focus_handle(cx).is_focused(window);
-                let keys = field.clone();
-                let boxed = div()
+            Some(Item::Choice { id, label, options, selected }) => {
+                let made = self.options(*id, options, *selected, look);
+                Some(if in_one_capsule(options) {
+                    flat(div()).when(!label.is_empty(), |d| d.child(name(label))).when(label.is_empty(), |d| d.justify_start()).children(buttons).child(made).into_any_element()
+                } else {
+                    let head = (!label.is_empty() || !buttons.is_empty()).then(|| flat(div()).child(name(label)).children(buttons));
+                    div().flex().flex_col().gap(px(6.0)).children(head).child(made).into_any_element()
+                })
+            }
+            Some(Item::Field { id, label, hint, wide, .. }) => self.field_box(*id, *wide, look, window, cx).map(|boxed| {
+                let short = about_wide(hint) <= HINT_WIDE;
+                let hint = (!hint.is_empty()).then(|| div().flex_none().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(shared(hint)));
+                if *wide {
+                    let below = (!buttons.is_empty()).then(|| flat(div()).children(buttons));
+                    let named = (!label.is_empty()).then(|| div().text_color(t.text).child(shared(label)));
+                    div().flex().flex_col().gap(px(6.0)).children(named).child(boxed).children(hint).children(below).into_any_element()
+                } else {
+                    // A short hint stands before the box; a long one would push the box off the line, and lies under it.
+                    let (beside, under) = if short { (hint, None) } else { (None, hint) };
+                    let first = flat(div()).when(!label.is_empty(), |d| d.child(name(label))).when(label.is_empty(), |d| d.justify_start()).children(beside).children(buttons).child(boxed);
+                    div().flex().flex_col().gap(px(4.0)).child(first).children(under).into_any_element()
+                }
+            }),
+            Some(Item::Hotkey { id, label, text, recording }) => {
+                let (host, id) = (self.host.clone(), *id);
+                let keys = pressable(("ft-hotkey", id as usize), look, move |_| host.event(Event::Click(id)))
+                    .debug_selector(move || format!("ft-item-{id}"))
+                    .w(px(FIELD_WIDTH))
                     .h(px(CONTROL))
+                    .flex_none()
                     .flex()
                     .items_center()
+                    .justify_center()
                     .px(px(8.0))
                     .rounded(px(FIELD_RADIUS))
-                    .raised(&t)
-                    .when(focused, |d| d.border_color(look.accent))
-                    .text_size(px(FONT))
-                    .line_height(px(20.0))
-                    .when(*wide, |d| d.w_full())
-                    .when(!*wide, |d| d.w(px(FIELD_WIDTH)).flex_none())
-                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                        // A key during a composition is the input method's.
-                        if keys.read(cx).composing() || event.keystroke.modifiers.modified() {
-                            return;
-                        }
-                        match event.keystroke.key.as_str() {
-                            "enter" => host.event(Event::Enter(id)),
-                            "escape" => host.event(Event::Escape(id)),
-                            _ => return,
-                        }
-                        cx.stop_propagation();
-                    })
-                    .child(TextField::element(&field, t.field(), cx));
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .children(Self::label(label, look))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(boxed)
-                            .children((!hint.is_empty()).then(|| div().flex_none().text_color(t.secondary).child(shared(hint)))),
-                    )
-                    .into_any_element()
+                    .border_1()
+                    .border_color(if *recording { look.accent } else { t.edge })
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .when(*recording, |d| d.text_color(t.secondary))
+                    .when(!*recording, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.hover)))
+                    .child(shared(text));
+                Some(flat(div()).child(name(label)).children(buttons).child(keys).into_any_element())
             }
-            Item::Hotkey { id, label, text, recording } => {
-                let id = *id;
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .children(Self::label(label, look))
-                    .child(
-                        pressable(("ft-hotkey", id as usize), look, move |_| host.event(Event::Click(id)))
-                            .w(px(FIELD_WIDTH))
-                            .h(px(CONTROL))
-                            .flex()
-                            .items_center()
-                            .px(px(8.0))
-                            .rounded(px(FIELD_RADIUS))
-                            .raised(&t)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .when(*recording, |d| d.border_color(look.accent).text_color(t.secondary))
-                            .when(!*recording, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.raised_hover)))
-                            .child(shared(text)),
-                    )
-                    .into_any_element()
-            }
-            Item::Buttons(buttons) => {
-                let mut made = Vec::with_capacity(buttons.len());
-                for b in buttons {
-                    let host = host.clone();
-                    let id = b.id;
-                    let base = |d: Stateful<Div>| {
-                        d.h(px(CONTROL)).flex_none().flex().items_center().justify_center().px(px(14.0)).rounded_full().border_1().border_color(t.edge).whitespace_nowrap()
-                    };
-                    made.push(if b.enabled {
-                        // Its own focus handle, a Tab stop as every pressable is: the host can name the button.
-                        let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
-                        // The button the host gave the keyboard to shows it, however the keyboard got there: Enter
-                        // presses it.
-                        let named = self.focus_given.is_some_and(|(given, _)| given == id) && focus.is_focused(window);
-                        base(pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id))))
-                            .track_focus(&focus)
-                            .raised(&t)
-                            .when(named, |d| d.border_color(look.accent))
-                            .text_color(t.text)
-                            .hover(|s| glass::lit(s, &t, look.raised_hover))
-                            .child(shared(&b.label))
-                    } else {
-                        base(div().id(("ft-button", id as usize))).border_color(t.line).text_color(t.disabled).child(shared(&b.label))
-                    });
-                }
-                div().flex().flex_row().flex_wrap().gap(px(8.0)).children(made).into_any_element()
-            }
+            // A text its buttons act on.
+            Some(text) => Some(flat(div()).child(div().flex_1().min_w(px(180.0)).children(Self::text(text, look))).children(buttons).into_any_element()),
+        };
+        let notes = line.notes.iter().filter_map(|at| Self::text(&items[*at], look));
+        div().w_full().flex().flex_col().gap(px(4.0)).px(px(CARD_PAD)).py(px(CARD_ROW_PAD)).children(first).children(notes).into_any_element()
+    }
+
+    /// A list or a box of text: a card of its own.
+    fn own(&mut self, at: usize, scene: &Rc<Scene>, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = look.t;
+        let host = self.host.clone();
+        let made = match &scene.items[at] {
             Item::List { id, rows, selected, visible, two_lines, empty, sortable } => {
                 let (id, selected, two_lines, sortable) = (*id, *selected, *two_lines, *sortable);
                 let row_height = if two_lines { ROW_TWO } else { ROW };
-                let height = row_height * f32::from((*visible).max(1)) + 2.0;
-                let frame = |d: Stateful<Div>| d.w_full().h(px(height)).flex_none().rounded(px(glass::CARD_RADIUS)).raised(&t).overflow_hidden();
+                let shown = if rows.is_empty() { (*visible).min(EMPTY_ROWS) } else { *visible };
+                let height = row_height * f32::from(shown.max(1)) + 2.0;
+                let frame = |d: Stateful<Div>| d.debug_selector(move || format!("ft-item-{id}")).w_full().h(px(height)).flex_none().rounded(px(glass::CARD_RADIUS)).raised(&t).overflow_hidden();
                 if rows.is_empty() {
                     return Some(
                         frame(div().id(("ft-list-empty", id as usize)))
@@ -979,8 +1231,48 @@ impl Centre {
                 .text_color(t.secondary)
                 .child(shared(text))
                 .into_any_element(),
+            _ => return None,
         };
         Some(made)
+    }
+
+    fn part(&mut self, part: &Part, scene: &Rc<Scene>, look: &Look, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = look.t;
+        match part {
+            Part::Title(at) => {
+                let Item::Heading(text) = &scene.items[*at] else { return None };
+                Some(div().px(px(2.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(shared(text)).into_any_element())
+            }
+            Part::Card(lines) => {
+                let made: Vec<AnyElement> = lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| div().relative().w_full().when(i > 0, |d| d.child(glass::hairline(&t, CARD_PAD).top_0())).child(self.line(l, scene, look, window, cx)).into_any_element())
+                    .collect();
+                Some(div().w_full().flex().flex_col().py(px(4.0)).rounded(px(glass::CARD_RADIUS)).raised(&t).children(made).into_any_element())
+            }
+            Part::Loose(run) => {
+                let made: Vec<AnyElement> = run
+                    .iter()
+                    .filter_map(|at| match &scene.items[*at] {
+                        item @ Item::Buttons(_) => Some(div().flex().flex_row().flex_wrap().gap(px(8.0)).children(self.buttons(item, false, look, window, cx)).into_any_element()),
+                        text => Self::text(text, look),
+                    })
+                    .collect();
+                Some(div().w_full().flex().flex_col().gap(px(6.0)).px(px(2.0)).children(made).into_any_element())
+            }
+            Part::Own(at) => self.own(*at, scene, look, cx),
+        }
+    }
+}
+
+/// Whether button `id` is in `part`.
+fn has_button(part: &Part, items: &[Item], id: Id) -> bool {
+    let has = |at: usize| matches!(&items[at], Item::Buttons(buttons) if buttons.iter().any(|b| b.id == id));
+    match part {
+        Part::Card(lines) => lines.iter().filter_map(|l| l.buttons).any(has),
+        Part::Loose(run) => run.iter().copied().any(has),
+        Part::Title(_) | Part::Own(_) => false,
     }
 }
 
@@ -1008,8 +1300,8 @@ impl Render for Centre {
         }
         self.fields.retain(|id, _| scene.items.iter().any(|i| matches!(i, Item::Field { id: shown, .. } if shown == id)));
         self.sync_fields(&scene, window, cx);
-        let rail = self.rail(&scene, &look, window.scale_factor());
-        let tabs = self.tabs(&scene, &look);
+        let top = self.top(&scene, &look, window.scale_factor(), cx);
+        let nav = self.nav(&scene, &look);
         // A button the host names for the first time gets the keyboard before the items are made, so that it draws
         // with it in this frame.
         let asked = scene.focus.is_some_and(|(_, number)| self.focus_given.is_none_or(|(_, given)| given != number));
@@ -1021,19 +1313,19 @@ impl Render for Centre {
                 window.focus(&focus, cx);
             }
         }
-        // The page's children, top to bottom: the title, then each item that draws something. The scroll handle
-        // names them by their place.
-        let title = (!scene.title.is_empty()).then(|| div().pb(px(6.0)).text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title)).into_any_element());
+        // The page's children, top to bottom: the title, then each part that draws something. The scroll handle names
+        // them by their place.
+        let title = (!scene.title.is_empty()).then(|| div().px(px(2.0)).pb(px(4.0)).text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title)).into_any_element());
         let mut wanted = None;
         let mut children: Vec<AnyElement> = title.into_iter().collect();
-        for at in 0..scene.items.len() {
-            let Some(item) = self.item(at, &scene, &look, window, cx) else { continue };
-            if let (Some((id, _)), Item::Buttons(buttons)) = (scene.focus, &scene.items[at]) {
-                if buttons.iter().any(|b| b.id == id) {
-                    wanted = Some(children.len());
-                }
+        for (apart, part) in parts(&scene.items) {
+            let Some(made) = self.part(&part, &scene, &look, window, cx) else { continue };
+            if scene.focus.is_some_and(|(id, _)| has_button(&part, &scene.items, id)) {
+                wanted = Some(children.len());
             }
-            children.push(item);
+            // More room above a block than between the parts of one.
+            let apart = apart && !children.is_empty();
+            children.push(div().when(apart, |d| d.pt(px(10.0))).child(made).into_any_element());
         }
         if let (true, Some(child)) = (asked, wanted) {
             self.scroll.scroll_to_item(child);
@@ -1053,14 +1345,14 @@ impl Render for Centre {
             .flex_col()
             .gap(px(10.0))
             .p(px(PAGE_PAD))
-            .children(children.into_iter().map(|child| div().w_full().max_w(px(760.0)).flex_none().child(child)));
+            .children(children.into_iter().map(|child| div().w_full().max_w(px(PAGE_WIDE)).flex_none().child(child)));
         div()
             .id("ft-centre")
             .key_context("FtCentre")
             .relative()
             .size_full()
             .flex()
-            .flex_row()
+            .flex_col()
             .overflow_hidden()
             .font_family(UI_FONT)
             .text_size(px(FONT))
@@ -1079,6 +1371,11 @@ impl Render for Centre {
                     cx.stop_propagation();
                     return;
                 }
+                if event.keystroke.key == "escape" && !m.modified() {
+                    this.host.event(Event::Leave);
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "tab" && !m.control && !m.alt && !m.platform {
                     if m.shift {
                         window.focus_prev(cx);
@@ -1089,12 +1386,19 @@ impl Render for Centre {
                 }
             }))
             .child(glass::ground(&t))
-            // Where the title bar, which nothing shows through, meets the glass.
-            .child(glass::hairline(&t, 0.0).top_0())
-            .child(rail)
-            .children(tabs)
-            .child(page)
-            .child(listing::bar_of_scroll(self.scroll.clone(), &t))
+            .child(top)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(nav)
+                    .child(div().relative().flex_1().min_w_0().h_full().flex().child(page).child(listing::bar_of_scroll(self.scroll.clone(), &t))),
+            )
+            // The window's edge, as the input window's; a maximised window has none.
+            .child(glass::rim(&t, glass::window_radius(self.rounded && !window.is_maximized())))
     }
 }
 
@@ -1106,12 +1410,12 @@ mod tests {
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
-    /// A host with four functions, the last with two pages. It shows what it is told to, as the program's host does.
+    /// A host with two groups of pages. It shows what it is told to, as the program's host does.
     #[derive(Default)]
     struct Pages {
-        rail: Cell<usize>,
-        tab: Cell<usize>,
+        shown: Cell<u32>,
         visit: Cell<u32>,
+        found: Cell<bool>,
         on: Cell<bool>,
         focus: Cell<Option<(Id, u32)>>,
         told: RefCell<Vec<Event>>,
@@ -1124,36 +1428,37 @@ mod tests {
 
     impl CentreHost for Pages {
         fn scene(&self) -> Rc<Scene> {
-            let rail = ["指令", "剪贴板历史", "插件", "设置"];
-            let rail = rail.iter().enumerate().map(|(i, l)| Rail { glyph: '\u{E713}', label: (*l).to_string(), selected: i == self.rail.get() }).collect();
-            let tabs = if self.rail.get() == 3 { ["常规", "关于"].iter().enumerate().map(|(i, l)| Tab { label: (*l).to_string(), selected: i == self.tab.get() }).collect() } else { Vec::new() };
+            let page = |key: u32, label: &str| NavPage { key, glyph: '\u{E713}', label: label.to_string(), note: String::new(), selected: key == self.shown.get() };
+            let mut nav = vec![
+                NavGroup { name: "设置".to_string(), pages: vec![page(0, "常规"), page(1, "外观")] },
+                NavGroup { name: "插件".to_string(), pages: vec![page(2, "商店")] },
+            ];
+            if self.found.get() {
+                nav.clear();
+            }
             let items = vec![
                 Item::Field { id: FIELD, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true, limit: Some(3) },
                 Item::Switch { id: SWITCH, label: "开关".to_string(), on: self.on.get() },
                 Item::Buttons(vec![Button::new(CANCEL, "取消"), Button::new(OK, "移除")]),
             ];
-            Rc::new(Scene { rail, tabs, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get() })
+            Rc::new(Scene { chip: "设置".to_string(), nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get() })
         }
 
         fn event(&self, event: Event) {
             match &event {
-                Event::Rail(i) => {
-                    self.rail.set(*i);
-                    self.tab.set(0);
+                Event::Page(key) => {
+                    self.shown.set(*key);
                     self.visit.set(self.visit.get() + 1);
                 }
-                Event::Tab(i) => {
-                    self.tab.set(*i);
-                    self.visit.set(self.visit.get() + 1);
-                }
+                Event::Search(text) => self.found.set(!text.is_empty()),
                 Event::Click(SWITCH) => self.on.set(!self.on.get()),
                 _ => {}
             }
             self.told.borrow_mut().push(event);
         }
 
-        fn avatar(&self, _: u32) -> Option<Picture> {
-            None
+        fn logo(&self, _: u32) -> Option<Picture> {
+            Picture::from_premultiplied_bgra(1, 1, &[0, 0, 0, 255])
         }
     }
 
@@ -1163,47 +1468,122 @@ mod tests {
         }
     }
 
-    /// A click on a function of the rail, on a page of the page column and on the avatar each reach the host as that
-    /// event, and the window then draws what the host shows: the page column comes with a function of several pages
-    /// and goes with one of a single page.
+    /// The middle of what is drawn under this selector.
+    fn middle(cx: &mut VisualTestContext, selector: &'static str) -> Point<Pixels> {
+        cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).center()
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let at = middle(cx, selector);
+        cx.simulate_click(at, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// A click on a page of the column, on the logo, on the chip's × and on the window's close each reach the host as
+    /// that event.
     #[gpui::test]
-    fn clicks_on_the_rail_the_pages_and_the_avatar_reach_the_host(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::theme::install(cx);
-            crate::text_field::bind_keys(cx);
-        });
-        let host = Rc::new(Pages::default());
-        let for_view = host.clone() as Rc<dyn CentreHost>;
-        let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
-        let view = window.root(cx).expect("the window's view");
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
-        cx.run_until_parked();
-        let height = cx.update(|window, _| window.viewport_size().height);
-        let rail_at = |i: usize| point(px(RAIL / 2.0), px(RAIL_ITEM * i as f32 + RAIL_ITEM / 2.0));
+    fn clicks_on_the_column_and_the_top_row_reach_the_host(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shown(cx);
+        click(&mut cx, "ft-nav-2");
+        assert_eq!(host.told(), [Event::Page(2)]);
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-nav-1");
+        assert_eq!(host.told(), [Event::Page(1)]);
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-logo");
+        assert_eq!(host.told(), [Event::Logo]);
+        click(&mut cx, "ft-chip-close");
+        assert_eq!(host.told(), [Event::Leave]);
+        click(&mut cx, "ft-close");
+        assert_eq!(host.told(), [Event::Close]);
+    }
 
-        // 设置, the fourth function: its two pages are listed.
-        cx.simulate_click(rail_at(3), Modifiers::default());
-        assert_eq!(host.told(), [Event::Rail(3)]);
-        view.update(&mut cx, |_, cx| cx.notify());
+    /// The box in the top row: what is typed is told as a search, the arrows and Enter walk what it found, Esc empties
+    /// it first and only then leaves the window.
+    #[gpui::test]
+    fn the_box_searches_and_escape_empties_it_before_it_leaves(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shown(cx);
+        view.update_in(&mut cx, |this, window, cx| window.focus(&this.search.focus_handle(cx), cx));
         cx.run_until_parked();
+        assert_eq!(host.told(), [Event::Focus(SEARCH)]);
+        cx.simulate_input("外");
+        assert_eq!(host.told(), [Event::Search("外".to_string())]);
+        redraw(&view, &mut cx);
+        assert!(cx.debug_bounds("ft-nav-0").is_none(), "the column shows what the host found: nothing");
+        cx.simulate_keystrokes("down up enter");
+        assert_eq!(host.told(), [Event::Step(1), Event::Step(-1), Event::Enter(SEARCH)]);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(host.told(), [Event::Search(String::new())]);
+        assert_eq!(view.read_with(&cx, |this, cx| this.search.read(cx).text().to_string()), "");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(host.told(), [Event::Leave]);
+    }
 
-        // The second page of its column: under the first, beside the rail.
-        cx.simulate_click(point(px(RAIL + 8.0 + 20.0), px(8.0 + TAB_ITEM + 2.0 + TAB_ITEM / 2.0)), Modifiers::default());
-        assert_eq!(host.told(), [Event::Tab(1)]);
-        view.update(&mut cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+    /// Esc in a text field of the page is the field's own: it does not leave the window.
+    #[gpui::test]
+    fn escape_in_a_field_stays_in_the_window(cx: &mut TestAppContext) {
+        let (host, _view, mut cx) = shown(cx);
+        click(&mut cx, "ft-item-8");
+        host.told();
+        cx.simulate_keystrokes("escape");
+        assert_eq!(host.told(), [Event::Escape(FIELD)]);
+    }
 
-        // 插件 has one page: the column is gone, and the same spot is now the page itself, where nothing is to click.
-        cx.simulate_click(rail_at(2), Modifiers::default());
-        assert_eq!(host.told(), [Event::Rail(2)]);
-        view.update(&mut cx, |_, cx| cx.notify());
-        cx.run_until_parked();
-        cx.simulate_click(point(px(RAIL + 8.0 + 20.0), px(8.0 + TAB_ITEM + 2.0 + TAB_ITEM / 2.0)), Modifiers::default());
-        assert_eq!(host.told(), [], "no page column with a single page");
+    fn note(text: &str) -> Item {
+        Item::Text { text: text.to_string(), tone: Tone::Secondary }
+    }
 
-        // The avatar, at the foot of the rail.
-        cx.simulate_click(point(px(RAIL / 2.0), height - px(RAIL_ITEM / 2.0)), Modifiers::default());
-        assert_eq!(host.told(), [Event::Avatar]);
+    fn switch(id: Id) -> Item {
+        Item::Switch { id, label: String::new(), on: false }
+    }
+
+    fn list(id: Id) -> Item {
+        Item::List { id, rows: Vec::new(), selected: None, visible: 1, two_lines: false, empty: String::new(), sortable: false }
+    }
+
+    /// How items come to lie on cards: a title and a gap begin a block, a setting takes the buttons right after it on
+    /// its line and the texts after those as its notes, a text before buttons is what they act on, a list is a card of
+    /// its own, and texts or buttons with no setting among them lie on the ground.
+    #[test]
+    fn items_lie_on_cards_by_what_they_belong_to() {
+        let buttons = || Item::Buttons(vec![Button::new(1, "做")]);
+        let line = |main: Option<usize>, buttons: Option<usize>, notes: &[usize]| Line { main, buttons, notes: notes.to_vec() };
+        let items = [note("说明"), switch(2), buttons(), note("提示"), note(""), switch(3), Item::Gap, note("目录"), buttons()];
+        assert_eq!(
+            parts(&items),
+            [
+                (false, Part::Loose(vec![0])),
+                (false, Part::Card(vec![line(Some(1), Some(2), &[3]), line(Some(5), None, &[])])),
+                (true, Part::Card(vec![line(Some(7), Some(8), &[])])),
+            ]
+        );
+        let items = [note("说明"), Item::Heading("名单".to_string()), note("说明"), list(4), buttons(), note("状态")];
+        assert_eq!(
+            parts(&items),
+            [(false, Part::Loose(vec![0])), (true, Part::Title(1)), (false, Part::Loose(vec![2])), (false, Part::Own(3)), (false, Part::Loose(vec![4, 5]))]
+        );
+        assert_eq!(parts(&[list(4), buttons(), switch(5)]), [(false, Part::Own(0)), (false, Part::Loose(vec![1])), (false, Part::Card(vec![line(Some(2), None, &[])]))]);
+        assert_eq!(parts(&[Item::Gap, note("")]), []);
+    }
+
+    /// Every item that says something is in exactly one part, in the page's order: a page loses nothing to its layout.
+    #[test]
+    fn no_item_is_left_out_of_the_parts() {
+        let kinds = [note("甲"), switch(1), Item::Buttons(vec![Button::new(2, "乙")]), list(3), Item::Heading("丙".to_string()), Item::Gap];
+        // Every page of five items of these six kinds.
+        for n in 0..6usize.pow(5) {
+            let items: Vec<Item> = (0..5).map(|i| kinds[n / 6usize.pow(i) % 6].clone()).collect();
+            let mut placed = Vec::new();
+            for (_, part) in parts(&items) {
+                match part {
+                    Part::Title(at) | Part::Own(at) => placed.push(at),
+                    Part::Loose(run) => placed.extend(run),
+                    Part::Card(lines) => lines.into_iter().for_each(|l| placed.extend(l.main.into_iter().chain(l.buttons).chain(l.notes))),
+                }
+            }
+            let wanted: Vec<usize> = (0..5).filter(|at| items[*at] != Item::Gap).collect();
+            assert_eq!(placed, wanted, "{items:?}");
+        }
     }
 
     /// The window of the tests, on the first function (no page column), drawn once.
@@ -1235,9 +1615,7 @@ mod tests {
     #[gpui::test]
     fn a_field_that_gets_the_keyboard_tells_the_host(cx: &mut TestAppContext) {
         let (host, _view, mut cx) = shown(cx);
-        // The field is the page's first item: under the title, inside the page's padding.
-        let at = point(px(RAIL + PAGE_PAD + 60.0), px(PAGE_PAD + 34.0 + 10.0 + CONTROL / 2.0));
-        cx.simulate_click(at, Modifiers::default());
+        click(&mut cx, "ft-item-8");
         assert!(host.told().contains(&Event::Focus(FIELD)), "the field said it has the keyboard");
         cx.simulate_input("ab");
         assert_eq!(host.told().last(), Some(&Event::Typed(FIELD, "ab".to_string())));
@@ -1262,7 +1640,7 @@ mod tests {
         fn scene(&self) -> Rc<Scene> {
             let rows = self.rows.borrow().iter().map(|r| Row::plain(r.clone())).collect();
             let items = vec![Item::List { id: LIST, rows, selected: None, visible: 5, two_lines: false, empty: String::new(), sortable: true }];
-            Rc::new(Scene { rail: vec![Rail { glyph: '\u{E713}', label: "指令".to_string(), selected: true }], tabs: Vec::new(), page: 0, title: "页".to_string(), items, focus: None })
+            Rc::new(Scene { chip: "设置".to_string(), nav: Vec::new(), page: 0, title: "页".to_string(), items, focus: None })
         }
 
         fn event(&self, event: Event) {
@@ -1274,8 +1652,8 @@ mod tests {
             self.told.borrow_mut().push(event);
         }
 
-        fn avatar(&self, _: u32) -> Option<Picture> {
-            None
+        fn logo(&self, _: u32) -> Option<Picture> {
+            Picture::from_premultiplied_bgra(1, 1, &[0, 0, 0, 255])
         }
     }
 
@@ -1317,9 +1695,10 @@ mod tests {
         sorted_with(cx, &FOUR)
     }
 
-    /// The top edge of row `r` of the sortable list, and a point `dy` below it.
+    /// The top edge of row `r` of the sortable list, and a point `dy` below it: the list is the page's first item, under
+    /// the title.
     fn row_point(r: usize, dy: f32) -> gpui::Point<gpui::Pixels> {
-        point(px(RAIL + PAGE_PAD + 100.0), px(PAGE_PAD + 34.0 + 10.0 + 1.0 + ROW * r as f32 + dy))
+        point(px(NAV + PAGE_PAD + 100.0), px(bar::HEIGHT + PAGE_PAD + 32.0 + 10.0 + 1.0 + ROW * r as f32 + dy))
     }
 
     /// The left button pressed at `from` and moved past the drag threshold, then to `to`, held.

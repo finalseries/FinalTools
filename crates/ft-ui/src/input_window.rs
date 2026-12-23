@@ -15,10 +15,11 @@ use ft_prefs_core::palette::Palette;
 use gpui::{
     canvas, div, img, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight,
     Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, ScrollEvent, SharedString, StyledText, Subscription, Window, WindowBounds, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
+    PlatformInput, ScrollEvent, SharedString, StyledText, Subscription, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
-use crate::glass::{self, Backdrop, Glassy};
+use crate::bar::{self, FIELD_FONT, GAP};
+use crate::glass::{self, Backdrop};
 use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
 use crate::plugin_panel::{Panel, PanelEvent, PanelScene, Stroke, Took};
@@ -26,31 +27,19 @@ use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, Theme, GLYPH_FONT, UI_FONT};
 
 /// The input row's height and a result line's, in logical units: 01's placement, which the host sizes the window by.
-pub const INPUT_HEIGHT: f32 = LAUNCHER_SURFACE.input_height_dip as f32;
+pub const INPUT_HEIGHT: f32 = bar::HEIGHT;
 pub const LINE_HEIGHT: f32 = LAUNCHER_SURFACE.line_height_dip as f32;
 /// The space left and right of the input row and of every line.
-pub const MARGIN: f32 = 16.0;
+pub use crate::bar::MARGIN;
+/// The brand logo's side.
+pub use crate::bar::LOGO;
 /// An entry's icon and an action's glyph box.
 pub const ICON: f32 = 32.0;
 /// Where a line's texts start.
 const TEXT_LEFT: f32 = 60.0;
-/// The brand logo's side, and the gap after it and after the chip.
-pub const LOGO: f32 = 28.0;
-const GAP: f32 = 8.0;
-/// The input box: its height and font.
-const FIELD_HEIGHT: f32 = 32.0;
-const FIELD_FONT: f32 = 20.0;
 /// The input box's narrowest width with the logo beside it: ten characters of its font. A narrower window (a work
 /// area narrower than the launcher, WIN-06) shows no logo.
 const LOGO_MIN_FIELD: f32 = 10.0 * FIELD_FONT;
-/// The chip: its widest box and the space inside it left and right of its label.
-const CHIP_MAX: f32 = 160.0;
-const CHIP_PAD: f32 = 8.0;
-/// The × of a plug-in's chip: the width of the box that takes the click, and its glyph in [`GLYPH_FONT`].
-const CHIP_CLOSE: f32 = 24.0;
-const CLOSE_GLYPH: &str = "\u{E711}";
-const CLOSE_SIZE: f32 = 10.0;
-const CLOSE_MARK: f32 = 18.0;
 const NAME_FONT: f32 = 15.0;
 const SMALL_FONT: f32 = 12.0;
 const GLYPH_SIZE: f32 = 20.0;
@@ -666,89 +655,12 @@ impl Render for InputWindow {
 
         let logo_host = self.host.clone();
         let chip_host = self.host.clone();
-        let close = scene.chip_close.then(|| {
-            div()
-                .id("ft-chip-close")
-                .group("ft-chip-close")
-                .debug_selector(|| "ft-chip-close".into())
-                .flex_none()
-                .w(px(CHIP_CLOSE))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_click(move |_, _, _| chip_host.event(InputEvent::ChipClosed))
-                // The whole end of the capsule takes the click; what shows it is a circle inside that end.
-                .child(
-                    div()
-                        .size(px(CLOSE_MARK))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .font_family(GLYPH_FONT)
-                        .text_size(px(CLOSE_SIZE))
-                        .group_hover("ft-chip-close", |s| s.bg(t.selected_background).text_color(t.selected_text))
-                        .child(CLOSE_GLYPH),
-                )
-        });
-        let input_row = div()
-            .relative()
-            .w_full()
-            .h(px(INPUT_HEIGHT))
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .pl(px(MARGIN))
-            .pr(px(MARGIN))
+        let input_row = bar::row()
             // Nothing under the row in a window that is the row alone.
             .when(!lines.is_empty() || panel.is_some(), |d| d.child(glass::hairline(&t, MARGIN).bottom_0()))
-            // The row outside the box, the chip and the logo moves the window (REQ-11).
-            .child(div().absolute().top_0().left_0().size_full().window_control_area(WindowControlArea::Drag))
-            .children(logo.map(|p| {
-                div()
-                    .id("ft-logo")
-                    .flex_none()
-                    .mr(px(GAP))
-                    .occlude()
-                    .cursor_pointer()
-                    .on_click(move |_, _, _| logo_host.event(InputEvent::LogoClicked))
-                    .child(img(ImageSource::Render(p.0.clone())).size(px(LOGO)))
-            }))
-            .children(scene.chip.as_ref().map(|label| {
-                div()
-                    .flex_none()
-                    .mr(px(GAP))
-                    .occlude()
-                    .h(px(FIELD_HEIGHT - 8.0))
-                    .max_w(px(CHIP_MAX))
-                    .pl(px(CHIP_PAD))
-                    .when(close.is_none(), |c| c.pr(px(CHIP_PAD)))
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .raised(&t)
-                    .text_size(px(SMALL_FONT))
-                    .text_color(t.text)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(div().min_w_0().overflow_hidden().child(SharedString::from(label.clone())))
-                    .children(close)
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(FIELD_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .occlude()
-                    .text_size(px(FIELD_FONT))
-                    .line_height(px(FIELD_HEIGHT - 4.0))
-                    .child(TextField::element(&self.field, t.field(), cx)),
-            );
+            .children(logo.map(|p| bar::logo(&p, move || logo_host.event(InputEvent::LogoClicked))))
+            .children(scene.chip.as_ref().map(|label| bar::chip(&t, label, scene.chip_close.then_some(move || chip_host.event(InputEvent::ChipClosed)))))
+            .child(bar::field(&t, &self.field, cx));
 
         div()
             .id("ft-input-window")

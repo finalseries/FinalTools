@@ -108,7 +108,11 @@ publishes. `specs/` is unchanged.
    installer is started once either message was seen: the file stays in `update.json` as `pending` and the next
    start installs it before anything else (step 1), then the new version starts. No Run or RunOnce value is written
    for that; `src/gate.rs`'s tripwire still allows startup writes in `autostart.rs` alone.
-9. Every change of the record is written to `update.json` whole (a temporary file renamed over it).
+9. The window after it. When the person started the install (重新启动以更新), `update-show.txt`
+   in the data folder names the version and the time before the installer starts. The new version removes the file at its
+   start, whatever it says, and shows the input window if it names this version and is at most 15 minutes old. An install
+   on its own (idle, at exit, at the next start) writes no file, and nothing comes up.
+10. Every change of the record is written to `update.json` whole (a temporary file renamed over it).
 
 ## The signature
 
