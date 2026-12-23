@@ -343,7 +343,7 @@ impl Node {
                 }
             }
             Kind::Slider { value, min, max, step, unit, .. } => {
-                if min >= max || !(min..=max).contains(&value) || *step < 1 || !text_ok(unit, MAX_UNIT) || unit.contains('\n') {
+                if min >= max || !(min..=max).contains(&value) || *step < 1 || !text_ok(unit, MAX_UNIT) || unit.contains(['\n', '\u{2028}', '\u{2029}']) {
                     return Err(Fault::Slider(self.id.clone()));
                 }
             }
@@ -445,7 +445,7 @@ mod tests {
         for (value, min, max, step, unit) in [(0, 0, 100, 1, "%"), (100, 0, 100, 1, ""), (-5, i32::MIN, i32::MAX, i32::MAX, "毫秒"), (3, 0, 7, 50, "12345678")] {
             assert_eq!(slider(value, min, max, step, unit), Ok(()));
         }
-        for (value, min, max, step, unit) in [(0, 0, 0, 1, ""), (1, 2, 1, 1, ""), (101, 0, 100, 1, ""), (-1, 0, 100, 1, ""), (0, 0, 100, 0, ""), (0, 0, 100, 1, "123456789"), (0, 0, 100, 1, "a\nb")] {
+        for (value, min, max, step, unit) in [(0, 0, 0, 1, ""), (1, 2, 1, 1, ""), (101, 0, 100, 1, ""), (-1, 0, 100, 1, ""), (0, 0, 100, 0, ""), (0, 0, 100, 1, "123456789"), (0, 0, 100, 1, "a\nb"), (0, 0, 100, 1, "a\u{2028}b"), (0, 0, 100, 1, "\u{2029}")] {
             assert_eq!(slider(value, min, max, step, unit), Err(Fault::Slider("n".into())), "{value} {min} {max} {step} {unit}");
         }
     }

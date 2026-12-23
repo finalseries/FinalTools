@@ -1197,6 +1197,9 @@ mod tests {
         cx.simulate_mouse_down(place(0.7), MouseButton::Left, none);
         assert_eq!(host.told(), [slid(70, false)]);
         assert_eq!(focused_control(cx, &view, window), Some("a".into()));
+        // The keys leave the one that is held alone, and move another that has the focus.
+        cx.simulate_keystrokes("right");
+        assert_eq!((host.told().len(), at("a", cx)), (0, 70));
         // Far outside the slider, and past its end.
         cx.simulate_mouse_move(point(place(0.55).x, a.bottom() + px(200.0)), left, none);
         cx.simulate_mouse_move(point(a.right() + px(500.0), a.top()), left, none);
@@ -1261,14 +1264,26 @@ mod tests {
         cx.simulate_mouse_up(middle, MouseButton::Left, none);
         assert_eq!(host.told(), [slid(50, false), slid(50, true)]);
 
-        // Taken and let go where it was, while the plug-in puts it elsewhere.
-        *host.tree.borrow_mut() = Some(Rc::new(tree(40, 30)));
+        // The keys move another slider while this one is held.
+        let two = Tree { root: node("root", Kind::Column { children: vec![slider("b", 10, true), slider("a", 40, true)] }) };
+        *host.tree.borrow_mut() = Some(Rc::new(two));
         redraw(cx, &view, window);
-        cx.simulate_mouse_down(place(0.4), MouseButton::Left, none);
+        let held = track("a", cx).center();
+        cx.simulate_mouse_down(held, MouseButton::Left, none);
+        host.told();
+        cx.simulate_keystrokes("shift-tab right");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Slid { id: "b".into(), value: 11, done: true })]);
+        cx.simulate_mouse_up(held, MouseButton::Left, none);
+        assert_eq!(host.told(), [slid(50, true)]);
+
+        // Taken and let go where it was, while the plug-in puts it elsewhere.
+        *host.tree.borrow_mut() = Some(Rc::new(tree(41, 30)));
+        redraw(cx, &view, window);
+        cx.simulate_mouse_down(place(0.41), MouseButton::Left, none);
         *host.tree.borrow_mut() = Some(Rc::new(tree(61, 30)));
         redraw(cx, &view, window);
-        assert_eq!(at("a", cx), 40);
-        cx.simulate_mouse_up(place(0.4), MouseButton::Left, none);
+        assert_eq!(at("a", cx), 41);
+        cx.simulate_mouse_up(place(0.41), MouseButton::Left, none);
         assert_eq!((host.told().len(), at("a", cx)), (0, 61));
 
         // One that is switched off, or gone, under the pointer is held no more.
@@ -1281,6 +1296,23 @@ mod tests {
         cx.simulate_mouse_down(place(0.9), MouseButton::Left, none);
         cx.simulate_mouse_up(place(0.9), MouseButton::Left, none);
         assert_eq!((host.told(), at("a", cx)), (vec![], 61));
+    }
+
+    /// The longest numbers and units beside sliders that share a row leave each a track to be dragged on.
+    #[gpui::test]
+    fn a_slider_with_little_room_still_has_its_track(cx: &mut TestAppContext) {
+        let long = |id: &str| node(id, Kind::Slider { value: i32::MIN, min: i32::MIN, max: i32::MAX, step: 1, shown: true, unit: "WWWWWWWW".into(), enabled: true });
+        let host = PanelHost::open(Tree { root: node("root", Kind::Row { children: ["a", "b", "c", "d", "e", "f", "g", "h"].map(long).to_vec() }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        host.told();
+        for id in ["a", "h"] {
+            let place = |of: &str| view.read_with(cx, |v, _| v.panel.drawn(of)).unwrap();
+            let (track, whole) = (place(&format!("{id}/track")), place(id));
+            assert!(whole.size.width < px(260.0) && track.size.width >= px(64.0) && track.right() <= whole.right(), "{track:?} in {whole:?}");
+            cx.simulate_click(track.center(), Modifiers::none());
+            assert_eq!(host.told().len(), 2);
+        }
     }
 
     /// The keys move the slider that has the focus, each telling its number once, and go past one that is switched off;

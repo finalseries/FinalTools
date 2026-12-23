@@ -3461,19 +3461,32 @@ mod panel_tests {
     fn a_dragged_sliders_numbers_do_not_pile_up() {
         let slider = |id: &str| node(id, Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
         let tree = move || node("root", Kind::Column { children: vec![slider("a"), slider("b")] });
-        let mut h = scripted(Box::new(move |m, _| if let Got::Open = m { Ok(vec![ui(tree())]) } else { Ok(Vec::new()) }));
+        let (begun, at_work) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let mut h = scripted(Box::new(move |m, _| {
+            if let Got::Open = m {
+                return Ok(vec![ui(tree())]);
+            }
+            if let Got::Event(pui::Event::Slid { value: 1, .. }) = m {
+                begun.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+            Ok(Vec::new())
+        }));
         assert!(h.p.open_row(0, "p").is_some());
         h.p.settle();
         let slid = |id: &str, value, done| pui::Event::Slid { id: id.into(), value, done };
-        for value in 1..40 {
+        h.p.panel_event(PanelEvent::Component(slid("a", 1, false)));
+        at_work.recv_timeout(Duration::from_secs(20)).unwrap();
+        for value in 2..40 {
             h.p.panel_event(PanelEvent::Component(slid("a", value, false)));
         }
         h.p.panel_event(PanelEvent::Component(slid("a", 40, true)));
         h.p.panel_event(PanelEvent::Component(slid("b", 3, true)));
+        go_on.send(()).unwrap();
         h.p.settle();
         let got: Vec<_> = h.seen.lock().unwrap().iter().filter_map(|m| if let Got::Event(e) = m { Some(e.clone()) } else { None }).collect();
-        assert!(got.len() < 41, "{}", got.len());
-        assert_eq!(got[got.len() - 2..], [slid("a", 40, true), slid("b", 3, true)]);
+        assert_eq!(got, [slid("a", 1, false), slid("a", 40, true), slid("b", 3, true)]);
         h.p.close();
     }
 

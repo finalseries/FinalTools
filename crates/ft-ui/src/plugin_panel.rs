@@ -61,6 +61,8 @@ pub const PROGRESS_HEIGHT: f32 = 6.0;
 pub const SLIDER_HEIGHT: f32 = 30.0;
 /// A slider's thumb, a circle.
 const THUMB: f32 = 16.0;
+/// The shortest a slider's track gets: where there is no room for both, the number beside it is cut off instead.
+const TRACK: f32 = 4.0 * THUMB;
 pub const PICTURE_HEIGHT: f32 = 160.0;
 pub const DIVIDER_HEIGHT: f32 = 1.0;
 /// The notice strip under the tree, when the plug-in sent one.
@@ -666,7 +668,7 @@ impl Panel {
                 if !self.in_sight(id) {
                     // As Enter: nothing the person cannot see.
                     self.reveal(id);
-                } else if self.drag.is_none() {
+                } else if self.drag.as_ref().is_none_or(|d| d.id != id) {
                     if let Some(slide) = self.slides.get_mut(id).filter(|s| s.value != to) {
                         slide.value = to;
                         host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Slid { id: id.to_string(), value: to, done: true })));
@@ -996,7 +998,7 @@ impl Panel {
                     .id(ElementId::Name(SharedString::from(format!("ft-plugin-slider-{}", node.id))))
                     .relative()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(TRACK))
                     .h(px(SLIDER_HEIGHT))
                     .flex()
                     .items_center()
@@ -1031,7 +1033,8 @@ impl Panel {
                 }
                 let number = shown.then(|| {
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .overflow_hidden()
                         .w(px(number_width(*min, *max, unit)))
                         .text_size(px(BODY_FONT))
                         .text_color(if *enabled { t.text } else { t.disabled })
