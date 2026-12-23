@@ -878,11 +878,15 @@ impl Panel {
                 if matches!(key, "up" | "down") {
                     return false;
                 }
-                if !self.in_sight(id) {
+                // The option the key goes from, not all of them: they may be more lines than the panel has.
+                let at = options.iter().position(|o| o.id == *chosen);
+                let from = options.get(at.unwrap_or(0)).map_or(id.into(), |o| tile_of(id, &o.id));
+                if !self.in_sight(&from) {
                     // As Enter on a button: nothing the person cannot see.
-                    self.reveal(id);
+                    self.reveal(&from);
                 } else if key != "enter" {
-                    if let Some(to) = beside(key, options.iter().position(|o| o.id == *chosen), options.len(), options.len()) {
+                    if let Some(to) = beside(key, at, options.len(), options.len()) {
+                        self.reveal(&tile_of(id, &options[to].id));
                         tell(ui::Event::Chosen { id: id.into(), option: options[to].id.clone() });
                     }
                 }
@@ -1147,7 +1151,14 @@ impl Panel {
                     .text_center()
                     .map(|d| if alone { d.group_drag_over::<ExternalPaths>(PANEL_GROUP, move |s| s.border_color(accent).bg(hover)) } else { d.drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(accent).bg(hover)) })
                     .on_drop(move |paths: &ExternalPaths, _, _| dropped(&id, paths, &host))
-                    .child(SharedString::from(label.clone()))
+                    .map(|d| {
+                        if *slim {
+                            let line = div().relative().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis();
+                            d.child(line.child(recorder(self.drawn.clone(), format!("{}/label", node.id))).child(one_line(label)))
+                        } else {
+                            d.child(SharedString::from(label.clone()))
+                        }
+                    })
                     .into_any_element()
             }
             Kind::Choice { label, options, chosen, enabled } => self.choice(&node.id, label, options, chosen, *enabled, host, look, window, cx),
@@ -1314,7 +1325,7 @@ impl Panel {
                             cx.notify();
                         }))
                     })
-                    .child(div().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(option.label.clone())))
+                    .child(div().min_w_0().overflow_hidden().text_ellipsis().child(one_line(&option.label)))
                     .into_any_element()
             })
             .collect();
@@ -1338,7 +1349,7 @@ impl Panel {
         }
         // A label longer than this is cut off: the options are what the person needs.
         let named = (!label.is_empty()).then(|| {
-            div().flex_none().max_w(relative(0.4)).overflow_hidden().text_ellipsis().text_size(px(SMALL_FONT)).text_color(t.secondary).whitespace_nowrap().child(SharedString::from(label.to_string()))
+            div().flex_none().max_w(relative(0.4)).overflow_hidden().text_ellipsis().text_size(px(SMALL_FONT)).text_color(t.secondary).whitespace_nowrap().child(one_line(label))
         });
         div().max_w_full().flex().flex_row().items_center().gap(px(GAP)).children(named).child(frame.children(parts)).into_any_element()
     }
@@ -1401,7 +1412,7 @@ impl Panel {
                             .overflow_hidden()
                             .text_ellipsis()
                             .text_color(if tile.state == TileState::Failed { warning } else { t.secondary.into() })
-                            .child(SharedString::from(tile.label.clone())),
+                            .child(one_line(&tile.label)),
                     )
                     .into_any_element()
             })
@@ -1410,7 +1421,12 @@ impl Panel {
         if let Some(h) = &handle {
             grid = grid.track_focus(h);
         }
-        grid.children(all).into_any_element()
+        // With no tile to show the focus on, all of them have a frame, in the room of the tiles' own.
+        let ring = (focused && chosen.is_empty()).then(|| {
+            let ring = div().absolute().top_0().left_0().size_full().rounded(px(glass::ROW_RADIUS)).border_2().border_color(look.accent);
+            ring.child(recorder(self.drawn.clone(), format!("{id}/ring")))
+        });
+        grid.relative().children(ring).children(all).into_any_element()
     }
 
     /// A list: up to [`LIST_ROWS`] rows tall, the rest by scrolling; the selected row marked while the list has the
@@ -1588,6 +1604,11 @@ fn recorder(drawn: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, key: String) ->
 /// What a slider's track is recorded under: no id has a `/`.
 fn track_of(id: &str) -> String {
     format!("{id}/track")
+}
+
+/// A label in a place of one line, whatever breaks it has.
+fn one_line(label: &str) -> SharedString {
+    label.replace('\n', " ").into()
 }
 
 /// What a gallery's tile, or a choice's option, is recorded under.
