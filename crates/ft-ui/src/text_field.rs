@@ -44,6 +44,10 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn has_breaks(&self) -> bool {
+        self.text.contains('\n')
+    }
+
     /// With a blank for each line break, so every place in it is where it was.
     pub(crate) fn in_one_line(mut self) -> Snapshot {
         self.text = self.text.replace('\n', " ");

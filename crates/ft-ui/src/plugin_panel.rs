@@ -53,7 +53,7 @@ use gpui::{
 use crate::input_window::{InputEvent, InputHost, InputWindow, MARGIN};
 use crate::listing;
 use crate::picture::Picture;
-use crate::text_field::{TextField, TextFieldEvent};
+use crate::text_field::{Snapshot, TextField, TextFieldEvent};
 use crate::glass::{self, Glassy};
 use crate::theme::Theme;
 
@@ -565,8 +565,8 @@ impl Panel {
         let mut turned = HashMap::new();
         for (id, f) in &self.fields {
             let field = f.entity.read(cx);
-            if let Some(spec) = fields.get(id).filter(|s| s.lines != field.has_lines() && s.value == f.value) {
-                turned.extend(field.typed().map(|t| (id.clone(), if spec.lines { t } else { t.in_one_line() })));
+            if fields.get(id).is_some_and(|s| s.lines != field.has_lines() && s.value == f.value) {
+                turned.extend(field.typed().map(|t| (id.clone(), t)));
             }
         }
         self.fields.retain(|id, f| fields.get(id).is_some_and(|spec| spec.lines == f.entity.read(cx).has_lines()));
@@ -583,6 +583,9 @@ impl Panel {
                     });
                 }
                 None => {
+                    let typed = turned.remove(&id);
+                    // The plug-in knows the text with its line breaks, if it does.
+                    let news = !lines && typed.as_ref().is_some_and(Snapshot::has_breaks);
                     let entity = cx.new(|cx| {
                         let mut f = TextField::new(SharedString::from(placeholder), px(BODY_FONT), cx).limit(ui::MAX_VALUE);
                         if lines {
@@ -590,8 +593,8 @@ impl Panel {
                         }
                         f.set_masked(masked, cx);
                         f.set_text(&value, cx);
-                        if let Some(typed) = turned.remove(&id) {
-                            f.go_on_with(typed, cx);
+                        if let Some(typed) = typed {
+                            f.go_on_with(if lines { typed } else { typed.in_one_line() }, cx);
                         }
                         f
                     });
@@ -602,6 +605,9 @@ impl Panel {
                             host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Changed { id: for_id.clone(), value })));
                         }
                     });
+                    if news {
+                        entity.update(cx, |_, cx| cx.emit(TextFieldEvent::Changed));
+                    }
                     self.fields.insert(id, Field { entity, value, _changes: changes });
                 }
             }

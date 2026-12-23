@@ -2377,13 +2377,17 @@ mod tests {
         assert_eq!(*shared.text.borrow(), "");
 
         // The same id as another kind of field is another field, with the text that was typed where it can have it.
-        for (kind, keys, text) in [
-            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "a b left", "ax ab b"),
-            (Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 2 }, "x enter", "ax ax\nb b"),
-            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "c", "ax ax cb b"),
+        // The plug-in is told of a text that had to change for it.
+        for (kind, keys, text, told) in [
+            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "a b left", "ax ab b", Some("ax  b")),
+            (Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 2 }, "x enter", "ax ax\nb b", None),
+            (Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }, "c", "ax ax cb b", Some("ax ax b b")),
         ] {
+            host.told();
             *host.tree.borrow_mut() = Some(Rc::new(column(vec![node("note", kind)])));
             redraw(cx, &view, window);
+            let told = told.map(|t| PanelEvent::Component(pui::Event::Changed { id: "note".into(), value: t.into() }));
+            assert_eq!(host.told(), Vec::from_iter(told));
             cx.simulate_keystrokes(window, "tab");
             if focused_control(cx, &view, window).is_none() {
                 cx.simulate_keystrokes(window, "tab");

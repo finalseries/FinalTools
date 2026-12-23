@@ -362,10 +362,7 @@ impl Session {
         let tree = self.tree.as_ref();
         self.queue.retain(|o| match o {
             Outgoing::Message(ToPlugin::Event { event: Event::Slid { id, value, .. } }, _) => tree.is_some_and(|t| t.slides_to(id, *value)),
-            // Of many lines, for what is a field of one now: it goes whatever was done with it.
-            Outgoing::Message(ToPlugin::Event { event: Event::Changed { id, value } | Event::Submitted { id, value } }, _) => {
-                !(value.contains('\n') && tree.is_some_and(|t| matches!(t.find(id).map(|n| &n.kind), Some(Kind::TextField { .. }))))
-            }
+            Outgoing::Message(ToPlugin::Event { event }, _) => !too_many_lines(tree, event),
             _ => true,
         });
         let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !matches!(typed, Typed::Slider(_)) && !self.shows(typed)).map(|(at, _)| at).collect();
@@ -380,7 +377,8 @@ impl Session {
     /// Files dropped go through [`Session::drop_files`], which numbers them. Passed over when [`MAX_EVENTS`] wait, but for
     /// a field's text and a slider's number.
     pub(crate) fn event(&mut self, event: Event) {
-        if !self.open || matches!(event, Event::Dropped { .. }) {
+        // Lines typed in the tree before come to nobody either, as in `forget_texts`.
+        if !self.open || matches!(event, Event::Dropped { .. }) || too_many_lines(self.tree.as_ref(), &event) {
             return;
         }
         if let Event::Changed { id, .. } = &event {
@@ -606,6 +604,12 @@ fn answers(message: &ToPlugin) -> Option<RequestId> {
         ToPlugin::File { request, .. } | ToPlugin::Written { request, .. } | ToPlugin::Http { request, .. } | ToPlugin::Saved { request, .. } => Some(*request),
         ToPlugin::Open { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::Close => None,
     }
+}
+
+/// Whether it is a text of many lines for what is a field of one now: it goes, whatever was done with it.
+fn too_many_lines(tree: Option<&Tree>, event: &Event) -> bool {
+    let (Event::Changed { id, value } | Event::Submitted { id, value }) = event else { return false };
+    value.contains('\n') && tree.is_some_and(|t| matches!(t.find(id).map(|n| &n.kind), Some(Kind::TextField { .. })))
 }
 
 #[cfg(test)]
@@ -1126,6 +1130,10 @@ mod tests {
         assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Submitted { id: "f".into(), value: "一".into() } });
         s.event(Event::Clicked { id: "x".into() });
         assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Clicked { id: "x".into() } });
+        // Also when they come after that tree.
+        s.event(Event::Changed { id: "f".into(), value: "一\n二".into() });
+        s.event(Event::Submitted { id: "f".into(), value: "一\n二".into() });
+        assert!(!s.has_work());
     }
 
     #[test]

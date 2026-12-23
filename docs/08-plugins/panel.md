@@ -126,7 +126,7 @@ keys are on in an open menu, and the panel's scroll offset. A menu whose select 
 other of the two now, closes; the item is brought into sight when it is elsewhere in the menu. A focused control that is not in the new tree hands the focus back to the box; one whose id
 is another kind now keeps it, so a button can turn into the text field it is for, and back. A text field and a text area
 that take each other's place go on with what was typed by the same rule, with a blank for each line break in a text
-field; a masked text does not go on. A panel that
+field, which the plug-in is told as a change; a masked text does not go on. A panel that
 closed leaves nothing behind.
 
 ## 4. Drops
