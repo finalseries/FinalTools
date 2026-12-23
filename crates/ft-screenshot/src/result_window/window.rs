@@ -6,11 +6,14 @@ use super::{
     copy::{Commit, Writing},
     focus,
     picture::{self, Picture},
+    theme::{Look, Theme},
+    tools::Tool,
     Class, Notice, Origin, Window,
 };
+use crate::ocr::recognizer::Read;
 use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
-    ocr::{Document, OutOfMemory},
+    ocr::{Document, Languages, Layout, OutOfMemory, Page, Recognition},
     region::{DesktopRect, Point},
     watch::Choice,
 };
@@ -29,6 +32,7 @@ use windows::{
             DataExchange::IsClipboardFormatAvailable,
             LibraryLoader::GetModuleHandleW,
             Memory::{LocalLock, LocalUnlock},
+            SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX},
         },
         UI::{
             Controls::*,
@@ -44,16 +48,20 @@ use windows::{
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.OcrResult");
 const TITLE: PCWSTR = w!("文字识别结果");
 const COPY: usize = 100;
+/// The first of the tools. The others follow in their order.
+const TOOLS: usize = 110;
 /// The gap between the sides, in logical pixels, and the least of the text's.
 const DIVIDER: i32 = 7;
 const LEAST: i32 = 180;
 // https://learn.microsoft.com/windows/win32/dataxchg/standard-clipboard-formats
 const CF_UNICODETEXT: u32 = 13;
 
-enum Event {
+pub(super) enum Event {
     Close,
     Copy(Writing),
     Notice(Notice),
+    /// Read the picture again in this language.
+    Language(Option<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +72,11 @@ enum Take {
 }
 
 pub(super) struct ResultWindow {
+    pub(super) id: u64,
+    /// The language to read the picture in again.
+    pub(super) asked: Option<Option<String>>,
+    /// The one that was asked for last, for when it has been read.
+    awaited: Option<String>,
     // Before the window it locks, and both before the state they point to.
     confirm: Option<Confirm>,
     window: Window,
@@ -72,31 +85,51 @@ pub(super) struct ResultWindow {
     back: HWND,
 }
 
-struct State {
-    frame: HWND,
+pub(super) struct State {
+    pub(super) frame: HWND,
     /// The windows go before this, and with them what they paint.
-    picture: Picture,
-    pane: Cell<HWND>,
+    pub(super) picture: Picture,
+    pub(super) pane: Cell<HWND>,
     /// The part of the width that the picture has.
     share: Cell<f32>,
+    /// Whether the picture is there at all.
+    pictured: Cell<bool>,
     /// While the divider is dragged: from its left edge to the pointer.
     dividing: Cell<Option<i32>>,
     label: HWND,
     edit: HWND,
     button: HWND,
+    tools: [HWND; 5],
+    status: HWND,
     edit_proc: Cell<WNDPROC>,
+    /// The same for every button.
     button_proc: Cell<WNDPROC>,
     font: RefCell<Owned<HFONT>>,
-    document: RefCell<Document>,
+    /// The one of the text, in the size that the user has chosen.
+    text_font: RefCell<Owned<HFONT>>,
+    theme: Cell<Theme>,
+    /// The button under the pointer.
+    hot: Cell<HWND>,
+    pub(super) prefs: Rc<RefCell<Recognition>>,
+    pub(super) page: RefCell<Page>,
+    pub(super) installed: RefCell<Languages>,
+    /// The language the picture was read in, and what was asked for: None is
+    /// the one of the system.
+    pub(super) used: RefCell<String>,
+    pub(super) wanted: RefCell<Option<String>>,
+    pub(super) layout_used: Cell<Layout>,
+    /// Being read again.
+    pub(super) reading: Cell<bool>,
+    pub(super) document: RefCell<Document>,
     dirty: Cell<bool>,
     /// The control has text that the document has not seen.
-    touched: Cell<bool>,
+    pub(super) touched: Cell<bool>,
     /// Inside the control's own procedure, or while several messages make up one edit.
     depth: Cell<u32>,
     composing: Cell<bool>,
     focus: Cell<HWND>,
     /// From the request until the clipboard has answered for good.
-    copying: Cell<bool>,
+    pub(super) copying: Cell<bool>,
     events: RefCell<VecDeque<Event>>,
 }
 
@@ -179,7 +212,7 @@ pub fn message_font(dpi: u32) -> Result<Owned<HFONT>, Notice> {
 }
 
 /// The text and a terminating zero.
-fn terminated(text: &[u16]) -> Result<Vec<u16>, OutOfMemory> {
+pub(super) fn terminated(text: &[u16]) -> Result<Vec<u16>, OutOfMemory> {
     let mut out = Vec::new();
     out.try_reserve_exact(text.len() + 1)?;
     out.extend_from_slice(text);
@@ -190,15 +223,25 @@ fn terminated(text: &[u16]) -> Result<Vec<u16>, OutOfMemory> {
 impl ResultWindow {
     /// Hidden until `show`.
     // https://learn.microsoft.com/en-us/windows/win32/controls/edit-control-styles
-    pub fn new(text: Vec<u16>, image: PinImage, origin: &Origin) -> Result<Self, Notice> {
+    pub fn new(
+        id: u64,
+        read: Read,
+        image: PinImage,
+        origin: &Origin,
+        prefs: Rc<RefCell<Recognition>>,
+    ) -> Result<Self, Notice> {
         static REGISTERED: Class = Class::new();
         REGISTERED.register(CLASS, Some(frame_proc))?;
         let oom = |_| Notice::OutOfMemory;
+        let stored = prefs.borrow().clone();
+        let text = (read.page.text(stored.layout)).map_err(|_| Notice::OutOfMemory)?;
         let shown = terminated(&text).map_err(|_| Notice::OutOfMemory)?;
         let document = Document::new(text).map_err(|_| Notice::OutOfMemory)?;
         let (work, dpi) = screen(origin.center)?;
         let at = place(work, dpi);
         let font = message_font(dpi)?;
+        let text_font = message_font(scaled(dpi, &stored))?;
+        let theme = Theme::now();
         unsafe {
             let instance = GetModuleHandleW(None).map_err(oom)?.into();
             let frame = CreateWindowExW(
@@ -218,6 +261,7 @@ impl ResultWindow {
             .map_err(oom)?;
             let window = Window(frame);
             Class::double_clicks(frame);
+            crate::platform::set_icon(frame);
             let child = |ex, class, label, style: WINDOW_STYLE, id: usize| {
                 CreateWindowExW(
                     ex,
@@ -248,21 +292,42 @@ impl ResultWindow {
             let style = WS_VSCROLL
                 | WS_TABSTOP
                 | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
-            let edit = child(WS_EX_CLIENTEDGE, w!("EDIT"), PCWSTR::null(), style, 0)?;
-            let style = WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32);
+            let edit = child(plain, w!("EDIT"), PCWSTR::null(), style, 0)?;
+            let style = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
             let button = child(plain, w!("BUTTON"), w!("复制"), style, COPY)?;
+            let mut tools = [HWND::default(); 5];
+            for (i, tool) in Tool::ALL.into_iter().enumerate() {
+                let label: Vec<u16> = tool.label().encode_utf16().chain([0]).collect();
+                let label = PCWSTR(label.as_ptr());
+                tools[i] = child(plain, w!("BUTTON"), label, style, TOOLS + i)?;
+            }
+            let style = WINDOW_STYLE(SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0 | SS_NOPREFIX.0);
+            let status = child(plain, w!("STATIC"), PCWSTR::null(), style, 0)?;
             let state = Rc::new(State {
                 frame,
-                picture: Picture::new(image),
+                picture: Picture::new(image, theme),
                 pane: Cell::default(),
                 share: Cell::new(0.5),
+                pictured: Cell::new(true),
                 dividing: Cell::new(None),
                 label,
                 edit,
                 button,
+                tools,
+                status,
                 edit_proc: Cell::new(None),
                 button_proc: Cell::new(None),
                 font: RefCell::new(font),
+                text_font: RefCell::new(text_font),
+                theme: Cell::new(theme),
+                hot: Cell::default(),
+                prefs,
+                page: RefCell::new(read.page),
+                installed: RefCell::new(read.installed),
+                used: RefCell::new(read.language),
+                wanted: RefCell::new(stored.language),
+                layout_used: Cell::new(stored.layout),
+                reading: Cell::new(false),
                 document: RefCell::new(document),
                 dirty: Cell::new(false),
                 touched: Cell::new(false),
@@ -273,6 +338,9 @@ impl ResultWindow {
                 events: RefCell::default(),
             });
             let result = Self {
+                id,
+                asked: None,
+                awaited: None,
                 confirm: None,
                 window,
                 state,
@@ -294,16 +362,16 @@ impl ResultWindow {
             // come back into these procedures.
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowlongptrw
             let data = Rc::as_ptr(s) as isize;
-            for h in [frame, edit, button] {
+            for h in [frame, edit, button].into_iter().chain(tools) {
                 SetWindowLongPtrW(h, GWLP_USERDATA, data);
                 if GetWindowLongPtrW(h, GWLP_USERDATA) != data {
                     return Err(Notice::OutOfMemory);
                 }
             }
-            for (h, proc, previous) in [
-                (edit, edit_proc as *const () as isize, &s.edit_proc),
-                (button, button_proc as *const () as isize, &s.button_proc),
-            ] {
+            let edits = (edit, edit_proc as *const () as isize, &s.edit_proc);
+            let buttons = [button].into_iter().chain(tools);
+            let buttons = buttons.map(|h| (h, button_proc as *const () as isize, &s.button_proc));
+            for (h, proc, previous) in [edits].into_iter().chain(buttons) {
                 let old = GetWindowLongPtrW(h, GWLP_WNDPROC);
                 previous.set(std::mem::transmute::<isize, WNDPROC>(old));
                 if old == 0 || SetWindowLongPtrW(h, GWLP_WNDPROC, proc) == 0 {
@@ -311,8 +379,13 @@ impl ResultWindow {
                 }
             }
             s.pane.set(s.picture.window(frame)?);
+            s.picture
+                .set_words(s.pane.get(), s.page.borrow().areas().collect());
+            s.picture.mark(s.pane.get(), stored.marks);
+            theme.dress(frame, edit);
             s.set_font();
-            s.layout();
+            s.show_picture(stored.picture);
+            s.tell();
             Ok(result)
         }
     }
@@ -328,6 +401,41 @@ impl ResultWindow {
     #[cfg(test)]
     pub fn prompt(&self) -> Option<HWND> {
         self.confirm.as_ref().map(Confirm::hwnd)
+    }
+
+    #[cfg(test)]
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn image(&self) -> &PinImage {
+        self.state.picture.image()
+    }
+
+    /// For what has just been recognised.
+    pub fn copy_if_wanted(&self) {
+        if self.state.prefs.borrow().copy {
+            self.state.copy(Take::All);
+        }
+    }
+
+    /// Whatever came of it. What was asked for counts only once it was read.
+    pub fn read_ended(&mut self) {
+        self.state.reading.set(false);
+        self.state.tell();
+    }
+
+    /// The same picture in another language.
+    pub fn read(&mut self, read: Read) {
+        let s = &self.state;
+        s.picture
+            .set_words(s.pane.get(), read.page.areas().collect());
+        s.page.replace(read.page);
+        s.installed.replace(read.installed);
+        s.used.replace(read.language);
+        s.wanted.replace(self.awaited.take());
+        s.lay_out(s.layout_used.get());
+        self.copy_if_wanted();
     }
 
     pub fn show(&self, from: HWND) {
@@ -363,6 +471,10 @@ impl ResultWindow {
                 },
                 Event::Copy(writing) => self.writing = Some(writing),
                 Event::Notice(notice) => notify(notice),
+                Event::Language(tag) => {
+                    self.awaited.clone_from(&tag);
+                    self.asked = Some(tag);
+                }
             }
         }
         if let Some(choice) = self.confirm.as_ref().and_then(Confirm::choice) {
@@ -434,7 +546,7 @@ fn repeated(l: LPARAM) -> bool {
 }
 
 impl State {
-    fn event(&self, event: Event) {
+    pub(super) fn event(&self, event: Event) {
         self.events.borrow_mut().push_back(event);
     }
 
@@ -465,12 +577,64 @@ impl State {
         }
     }
 
-    fn judge(&self) {
-        let dirty = self.touched.get() || self.document.borrow().dirty();
-        self.dirty.set(dirty);
+    pub(super) fn copy_selection(&self) {
+        self.copy(Take::Selection);
     }
 
-    fn send(&self, m: u32, w: usize, l: isize) -> isize {
+    pub(super) fn judge(&self) {
+        let dirty = self.touched.get() || self.document.borrow().dirty();
+        self.dirty.set(dirty);
+        self.tell();
+    }
+
+    pub(super) fn language_name(&self) -> String {
+        let used = self.used.borrow();
+        let installed = self.installed.borrow();
+        let known = installed.iter().find(|l| l.tag == *used);
+        known.map_or_else(|| used.clone(), |l| l.name.clone())
+    }
+
+    /// Says how much text there is, in which language, or what is going on.
+    pub(super) fn tell(&self) {
+        let line = if self.reading.get() {
+            "正在重新识别…".to_owned()
+        } else {
+            let document = self.document.borrow();
+            let text = document.text();
+            // The second half of a pair is no character of its own.
+            let seen = |u: &&u16| {
+                !(0xDC00..0xE000).contains(*u)
+                    && !char::from_u32(u32::from(**u)).is_some_and(char::is_whitespace)
+            };
+            let count = text.iter().filter(seen).count();
+            let lines = text.split(|u| *u == u16::from(b'\n')).count();
+            format!("{count} 字 · {lines} 行 · {}", self.language_name())
+        };
+        let line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+        unsafe {
+            let _ = SetWindowTextW(self.status, PCWSTR(line.as_ptr()));
+            let _ = EnableWindow(self.tools[0], !self.reading.get());
+        }
+    }
+
+    pub(super) fn show_picture(&self, on: bool) {
+        unsafe {
+            if !on && GetFocus() == self.pane.get() {
+                let _ = SetFocus(Some(self.edit));
+            }
+            let _ = ShowWindow(self.pane.get(), if on { SW_SHOWNA } else { SW_HIDE });
+        }
+        if !on && self.focus.get() == self.pane.get() {
+            self.focus.set(self.edit);
+        }
+        self.pictured.set(on);
+        self.layout();
+        unsafe {
+            let _ = InvalidateRect(Some(self.frame), None, true);
+        }
+    }
+
+    pub(super) fn send(&self, m: u32, w: usize, l: isize) -> isize {
         unsafe { SendMessageW(self.edit, m, Some(WPARAM(w)), Some(LPARAM(l))) }.0
     }
 
@@ -522,7 +686,7 @@ impl State {
 
     /// Finishes a pending composition, so that no visible text is left out.
     // https://learn.microsoft.com/en-us/windows/win32/api/imm/nf-imm-immnotifyime
-    fn settle(&self) {
+    pub(super) fn settle(&self) {
         if self.composing.get() {
             unsafe {
                 let imc = ImmGetContext(self.edit);
@@ -537,7 +701,7 @@ impl State {
     }
 
     // https://learn.microsoft.com/en-us/windows/win32/controls/em-getsel
-    fn selection(&self) -> Range<usize> {
+    pub(super) fn selection(&self) -> Range<usize> {
         let (mut start, mut end) = (0u32, 0u32);
         let w = std::ptr::from_mut(&mut start) as usize;
         self.send(EM_GETSEL, w, std::ptr::from_mut(&mut end) as isize);
@@ -546,7 +710,7 @@ impl State {
 
     /// `text` ends with a zero. The caret goes behind it.
     // https://learn.microsoft.com/en-us/windows/win32/controls/em-replacesel
-    fn replace(&self, range: Range<usize>, text: &[u16]) {
+    pub(super) fn replace(&self, range: Range<usize>, text: &[u16]) {
         self.edit(|| {
             self.send(EM_SETSEL, range.start, range.end as isize);
             self.send(EM_REPLACESEL, 0, text.as_ptr() as isize);
@@ -554,7 +718,7 @@ impl State {
         });
     }
 
-    fn step(&self, undo: bool) {
+    pub(super) fn step(&self, undo: bool) {
         self.sync();
         if self.touched.get() {
             return;
@@ -581,6 +745,19 @@ impl State {
         self.judge();
     }
 
+    /// A button was pressed, whichever way.
+    fn press(&self, button: HWND) {
+        let tool = self.tools.iter().position(|h| *h == button);
+        match tool {
+            Some(i) => {
+                if let Err(notice) = self.open_menu(Tool::ALL[i], button) {
+                    self.event(Event::Notice(notice));
+                }
+            }
+            None => self.copy(Take::All),
+        }
+    }
+
     fn select_all(&self) {
         self.send(EM_SETSEL, 0, -1);
     }
@@ -593,8 +770,7 @@ impl State {
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         match vk {
             VK_ESCAPE => self.event(Event::Close),
-            VK_TAB if !ctrl && shift => self.move_focus(self.pane.get()),
-            VK_TAB if !ctrl => self.move_focus(self.button),
+            VK_TAB if !ctrl => self.next(self.edit, shift),
             VK_A if ctrl => self.select_all(),
             VK_Z if ctrl => self.step(!shift),
             VK_Y if ctrl => self.step(false),
@@ -607,6 +783,18 @@ impl State {
             _ => return false,
         }
         true
+    }
+
+    /// From the text to what can be done with it, over the picture and the
+    /// tools and back.
+    fn next(&self, from: HWND, back: bool) {
+        let pane = self.pictured.get().then_some(self.pane.get());
+        let stops = [self.edit, self.button].into_iter().chain(pane);
+        let enabled = |h: &HWND| unsafe { IsWindowEnabled(*h) }.as_bool();
+        let stops: Vec<_> = stops.chain(self.tools).filter(enabled).collect();
+        let at = stops.iter().position(|h| *h == from).unwrap_or(0);
+        let by = if back { stops.len() - 1 } else { 1 };
+        self.move_focus(stops[(at + by) % stops.len()]);
     }
 
     fn move_focus(&self, to: HWND) {
@@ -678,20 +866,76 @@ impl State {
 
     fn set_font(&self) {
         let font = **self.font.borrow();
-        for h in [self.edit, self.button] {
+        let text = **self.text_font.borrow();
+        let others = [self.button, self.status].into_iter().chain(self.tools);
+        for (h, font) in [(self.edit, text)]
+            .into_iter()
+            .chain(others.map(|h| (h, font)))
+        {
             let (font, redraw) = (WPARAM(font.0 as usize), LPARAM(1));
             unsafe { SendMessageW(h, WM_SETFONT, Some(font), Some(redraw)) };
         }
+        // Away from the edges. A new font sets them back.
+        // https://learn.microsoft.com/en-us/windows/win32/controls/em-setmargins
+        let margin = self.area().px(10) as isize;
+        let both = (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize;
+        self.send(EM_SETMARGINS, both, margin << 16 | margin);
         self.picture.set_font(self.pane.get(), font);
     }
 
-    fn renew_font(&self) {
-        // Without memory the old one stays readable, only at the old size.
-        if let Ok(font) = message_font(unsafe { GetDpiForWindow(self.frame) }) {
-            let old = self.font.replace(font);
+    pub(super) fn renew_font(&self) {
+        let dpi = unsafe { GetDpiForWindow(self.frame) };
+        let large = scaled(dpi, &self.prefs.borrow());
+        // Without memory the old ones stay readable, only at the old size.
+        if let (Ok(font), Ok(text)) = (message_font(dpi), message_font(large)) {
+            let old = (self.font.replace(font), self.text_font.replace(text));
             self.set_font();
             drop(old);
         }
+    }
+
+    fn renew_theme(&self) {
+        let theme = Theme::now();
+        self.theme.set(theme);
+        theme.dress(self.frame, self.edit);
+        self.picture.set_theme(self.pane.get(), theme);
+        let flags = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
+        unsafe {
+            let _ = RedrawWindow(Some(self.frame), None, None, flags);
+        }
+    }
+
+    fn hover(&self, h: HWND) {
+        let old = self.hot.replace(h);
+        if old != h {
+            for h in [old, h] {
+                if !h.is_invalid() {
+                    unsafe {
+                        let _ = InvalidateRect(Some(h), None, false);
+                    }
+                }
+            }
+        }
+    }
+
+    // https://learn.microsoft.com/en-us/windows/win32/controls/wm-drawitem
+    fn draw_button(&self, item: &DRAWITEMSTRUCT) {
+        let mut text = [0; 32];
+        let is = |state: ODS_FLAGS| item.itemState.0 & state.0 != 0;
+        let look = Look {
+            main: item.hwndItem == self.button,
+            hot: item.hwndItem == self.hot.get(),
+            down: is(ODS_SELECTED),
+            dead: is(ODS_DISABLED),
+            focus: is(ODS_FOCUS) && !is(ODS_NOFOCUSRECT),
+        };
+        let font = **self.font.borrow();
+        let (n, dpi) = unsafe {
+            let n = GetWindowTextW(item.hwndItem, &mut text) as usize;
+            (n, GetDpiForWindow(self.frame) as i32)
+        };
+        let theme = self.theme.get();
+        theme.button(item.hDC, item.rcItem, &mut text[..n], font, look, dpi);
     }
 
     fn area(&self) -> Area {
@@ -709,6 +953,9 @@ impl State {
 
     /// The left edge of the divider. Neither side goes below its least width.
     fn divider(&self, area: &Area) -> i32 {
+        if !self.pictured.get() {
+            return -area.px(DIVIDER);
+        }
         let least = area.px(picture::LEAST);
         let most = (area.width - area.px(DIVIDER) - area.px(LEAST)).max(0);
         ((area.width as f32 * self.share.get()) as i32).clamp(least.min(most), most)
@@ -723,6 +970,9 @@ impl State {
 
     /// How far right of the divider's left edge the pointer is, when it is between the two sides.
     fn on_divider(&self, x: i32) -> Option<i32> {
+        if !self.pictured.get() {
+            return None;
+        }
         let area = self.area();
         let offset = x - self.divider(&area);
         (0..area.px(DIVIDER)).contains(&offset).then_some(offset)
@@ -740,15 +990,29 @@ impl State {
             let (gap, width, height) = (px(10), px(88), px(30));
             let top = (area.height - gap - height).max(0);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            // Without the picture the bar has the edge of the window beside it.
+            let edge = if self.pictured.get() { left } else { gap };
+            let (tools, below) = bar(area, edge);
+            for (h, r) in self.tools.into_iter().zip(tools) {
+                let (w, h_) = (r.right - r.left, r.bottom - r.top);
+                let _ = SetWindowPos(h, None, r.left, r.top, w, h_, flags);
+            }
             for (h, x, y, w, h_) in [
                 (self.label, 0, 0, 0, 0),
-                (self.pane.get(), 0, 0, divider, area.height),
+                (self.pane.get(), 0, 0, divider.max(0), area.height),
                 (
                     self.edit,
                     left,
-                    0,
+                    below,
                     (area.width - left).max(0),
-                    (top - gap).max(0),
+                    (top - gap - below).max(0),
+                ),
+                (
+                    self.status,
+                    edge + px(2),
+                    top,
+                    (area.width - 2 * gap - width - edge).max(0),
+                    height,
                 ),
                 (
                     self.button,
@@ -775,6 +1039,35 @@ impl Area {
     fn px(&self, n: i32) -> i32 {
         (n * self.dpi + 48) / 96
     }
+}
+
+/// The tools from this edge on, and where the text begins below them. Those
+/// that do not fit go on the next line.
+fn bar(area: &Area, edge: i32) -> ([RECT; 5], i32) {
+    let (gap, width, height) = (area.px(6), area.px(TOOL.0), area.px(TOOL.1));
+    let (mut left, mut top) = (edge, area.px(8));
+    let tools = Tool::ALL.map(|_| {
+        if left > edge && left + width > area.width - area.px(8) {
+            (left, top) = (edge, top + height + gap);
+        }
+        let r = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        left = r.right + gap;
+        r
+    });
+    (tools, top + height + area.px(8))
+}
+
+/// A tool, in logical pixels.
+const TOOL: (i32, i32) = (70, 30);
+
+/// The resolution that makes the message font as large as the user wants it.
+fn scaled(dpi: u32, prefs: &Recognition) -> u32 {
+    dpi * prefs.size.percent() as u32 / 100
 }
 
 struct Menu(HMENU);
@@ -830,18 +1123,30 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
 
 unsafe extern "system" fn button_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let s = &*(GetWindowLongPtrW(h, GWLP_USERDATA) as *const State);
-    if m == WM_KEYDOWN {
-        match VIRTUAL_KEY(w.0 as u16) {
-            VK_ESCAPE => s.event(Event::Close),
-            VK_TAB if !shortcut_ctrl() => {
-                let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                s.move_focus(if back { s.edit } else { s.pane.get() });
+    match m {
+        WM_KEYDOWN => {
+            match VIRTUAL_KEY(w.0 as u16) {
+                VK_ESCAPE => s.event(Event::Close),
+                VK_TAB if !shortcut_ctrl() => s.next(h, GetKeyState(VK_SHIFT.0 as i32) < 0),
+                VK_RETURN if !repeated(l) => s.press(h),
+                VK_DOWN if h != s.button && !repeated(l) => s.press(h),
+                VK_RETURN => {}
+                _ => return CallWindowProcW(s.button_proc.get(), h, m, w, l),
             }
-            VK_RETURN if !repeated(l) => s.copy(Take::All),
-            VK_RETURN => {}
-            _ => return CallWindowProcW(s.button_proc.get(), h, m, w, l),
+            return LRESULT(0);
         }
-        return LRESULT(0);
+        // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackmouseevent
+        WM_MOUSEMOVE if s.hot.get() != h => {
+            s.hover(h);
+            let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            });
+        }
+        WM_MOUSELEAVE if s.hot.get() == h => s.hover(HWND::default()),
+        _ => {}
     }
     CallWindowProcW(s.button_proc.get(), h, m, w, l)
 }
@@ -862,15 +1167,27 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             }
             _ => {}
         },
-        WM_COMMAND if l.0 == s.button.0 as isize && (w.0 >> 16) as u32 == BN_CLICKED => {
-            s.copy(Take::All);
+        WM_COMMAND if l.0 != 0 && (w.0 >> 16) as u32 == BN_CLICKED => {
+            s.press(HWND(l.0 as *mut _));
+        }
+        WM_DRAWITEM => {
+            s.draw_button(&*(l.0 as *const DRAWITEMSTRUCT));
+            return LRESULT(1);
+        }
+        // https://learn.microsoft.com/en-us/windows/win32/controls/wm-ctlcoloredit
+        WM_CTLCOLOREDIT => {
+            let theme = s.theme.get();
+            return LRESULT(theme.control(HDC(w.0 as *mut _), theme.text, theme.field));
+        }
+        WM_CTLCOLORSTATIC => {
+            let theme = s.theme.get();
+            return LRESULT(theme.control(HDC(w.0 as *mut _), theme.quiet, theme.ground));
         }
         // What the picture has no use for.
         picture::UNUSED_KEY => match VIRTUAL_KEY(w.0 as u16) {
             VK_ESCAPE => s.event(Event::Close),
             VK_TAB if !shortcut_ctrl() => {
-                let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                s.move_focus(if back { s.button } else { s.edit });
+                s.next(s.pane.get(), GetKeyState(VK_SHIFT.0 as i32) < 0);
             }
             _ => {}
         },
@@ -911,8 +1228,8 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
         // Activation gives the focus to the frame. Hand it on to where it was.
         WM_ACTIVATE => {
             let focus = GetFocus();
-            if w.0 as u16 as u32 == WA_INACTIVE && [s.edit, s.button, s.pane.get()].contains(&focus)
-            {
+            let mut stops = [s.edit, s.button, s.pane.get()].into_iter().chain(s.tools);
+            if w.0 as u16 as u32 == WA_INACTIVE && stops.any(|h| h == focus) {
                 s.focus.set(focus);
             }
             return crate::session_message(h, m, w, l);
@@ -926,7 +1243,7 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             let limits = &mut *(l.0 as *mut MINMAXINFO);
             limits.ptMinTrackSize = POINT {
                 x: px(480).min(work.map_or(i32::MAX, DesktopRect::width)),
-                y: px(240).min(work.map_or(i32::MAX, DesktopRect::height)),
+                y: px(300).min(work.map_or(i32::MAX, DesktopRect::height)),
             };
         }
         // https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged
@@ -939,16 +1256,14 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             s.layout();
         }
         WM_SETTINGCHANGE if w.0 as u32 == SPI_SETNONCLIENTMETRICS.0 => s.renew_font(),
-        // System colours everywhere, so a high contrast theme only needs a repaint.
+        WM_SETTINGCHANGE if w.0 as u32 == SPI_SETHIGHCONTRAST.0 => s.renew_theme(),
         // https://learn.microsoft.com/en-us/windows/win32/gdi/wm-syscolorchange
-        WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-            let flags = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
-            let _ = RedrawWindow(Some(h), None, None, flags);
-        }
+        WM_SYSCOLORCHANGE => s.renew_theme(),
         WM_ERASEBKGND => {
             let mut rect = RECT::default();
             let _ = GetClientRect(h, &mut rect);
-            FillRect(HDC(w.0 as *mut _), &rect, GetSysColorBrush(COLOR_BTNFACE));
+            let theme = s.theme.get();
+            theme.fill(HDC(w.0 as *mut _), &rect, theme.ground);
             return LRESULT(1);
         }
         _ => return crate::session_message(h, m, w, l),

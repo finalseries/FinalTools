@@ -1,6 +1,6 @@
 //! What a recognition needs from the system. The real one is `winrt`. Tests
 //! and acceptance runs use `fake`, so they depend on no installed language.
-use ft_shot_core::ocr::Languages;
+use ft_shot_core::ocr::{Languages, Page};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// Tightly packed, top-down BGRA8. Never scaled, cut or enhanced on the way.
@@ -61,7 +61,7 @@ pub trait Engine: Send + Sync + 'static {
         language: &str,
         picture: Picture,
         stop: &Arc<Stop>,
-    ) -> Result<Vec<u16>, Failure>;
+    ) -> Result<Page, Failure>;
 }
 
 #[derive(Default)]

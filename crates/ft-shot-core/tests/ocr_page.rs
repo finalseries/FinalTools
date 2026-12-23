@@ -1,0 +1,224 @@
+//! How the words of one picture become text, and what the menus of a result
+//! window do to it.
+use ft_shot_core::ocr::{Area, Document, Find, Layout, Page, Tidy};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// Each line: its top, then words with their left edge. Ten pixels for a
+/// Latin letter, twenty for a Chinese character, twenty high.
+fn page(lines: &[(f32, &[(f32, &str)])]) -> Page {
+    let mut page = Page::default();
+    for (top, words) in lines {
+        for (left, word) in *words {
+            let width: f32 = word.chars().map(|c| if c.is_ascii() { 10. } else { 20. }).sum();
+            page.word(
+                &wide(word),
+                Area {
+                    left: *left,
+                    top: *top,
+                    right: left + width,
+                    bottom: top + 20.,
+                },
+            )
+            .unwrap();
+        }
+        page.end_line();
+    }
+    page
+}
+
+fn text(page: &Page, layout: Layout) -> String {
+    String::from_utf16(&page.text(layout).unwrap()).unwrap()
+}
+
+#[test]
+fn lines_keep_the_breaks_of_the_picture() {
+    let page = page(&[
+        (0., &[(0., "Hello"), (60., "world")]),
+        (30., &[(0., "你"), (20., "好")]),
+    ]);
+    assert_eq!(text(&page, Layout::Lines), "Hello world\r\n你好");
+    assert_eq!(text(&page, Layout::OneLine), "Hello world 你好");
+    assert_eq!(page.areas().count(), 4);
+}
+
+#[test]
+fn a_page_without_a_visible_character_is_empty() {
+    let mut page = Page::default();
+    page.word(&wide(" \t"), Area::default()).unwrap();
+    page.end_line();
+    assert!(page.is_empty());
+    for layout in Layout::ALL {
+        assert_eq!(text(&page, layout), "");
+    }
+}
+
+#[test]
+fn paragraphs_join_full_lines_only() {
+    let page = page(&[
+        (0., &[(0., "这是第一段的第一行文字")]),
+        (30., &[(0., "接着是它的第二行。")]),
+        // Farther below than the lines of one paragraph.
+        (100., &[(0., "第二段从这里开始一直到")]),
+        (130., &[(0., "这里")]),
+        // The line above has room for more, so this is a new one.
+        (160., &[(0., "第三段")]),
+        (190., &[(0., "1."), (30., "第一项")]),
+        (220., &[(0., "2."), (30., "第二项")]),
+    ]);
+    assert_eq!(
+        text(&page, Layout::Paragraphs),
+        "这是第一段的第一行文字接着是它的第二行。\r\n第二段从这里开始一直到这里\r\n第三段\r\n1. 第一项\r\n2. 第二项"
+    );
+}
+
+#[test]
+fn an_indent_starts_a_paragraph() {
+    let page = page(&[
+        (0., &[(0., "one two three four")]),
+        (30., &[(40., "five six seven")]),
+        (60., &[(0., "eight")]),
+    ]);
+    assert_eq!(
+        text(&page, Layout::Paragraphs),
+        "one two three four\r\nfive six seven eight"
+    );
+}
+
+#[test]
+fn a_table_keeps_its_columns_even_with_an_empty_cell() {
+    // The second column was reported as lines of its own.
+    let page = page(&[
+        (0., &[(0., "Name"), (300., "Total"), (360., "sum")]),
+        (30., &[(0., "Apple"), (60., "pie")]),
+        (60., &[(0., "Pear"), (300., "7")]),
+        (1., &[(150., "Count")]),
+        (31., &[(150., "12")]),
+    ]);
+    assert_eq!(
+        text(&page, Layout::Table),
+        "Name\tCount\tTotal sum\r\nApple pie\t12\r\nPear\t\t7"
+    );
+}
+
+#[test]
+fn a_heading_over_the_table_makes_no_column() {
+    let page = page(&[
+        (0., &[(0., "A"), (20., "heading"), (100., "over"), (150., "everything")]),
+        (30., &[(0., "a"), (100., "b"), (200., "c")]),
+        (60., &[(0., "d"), (200., "f")]),
+    ]);
+    assert_eq!(
+        text(&page, Layout::Table),
+        "A heading over everything\r\na\tb\tc\r\nd\t\tf"
+    );
+}
+
+#[test]
+fn spaces_keep_the_indents_of_code() {
+    let page = page(&[
+        (0., &[(100., "if"), (130., "x")]),
+        (25., &[(140., "return"), (210., "1")]),
+        (90., &[(100., "end"), (200., "note")]),
+    ]);
+    assert_eq!(
+        text(&page, Layout::Spaces),
+        "if x\r\n    return 1\r\n\r\nend       note"
+    );
+}
+
+#[test]
+fn places_the_system_got_wrong_do_no_harm() {
+    let mut page = Page::default();
+    for at in [
+        Area {
+            left: f32::NAN,
+            top: 0.,
+            right: f32::INFINITY,
+            bottom: 0.,
+        },
+        Area {
+            left: 1e30,
+            top: -1e30,
+            right: -1e30,
+            bottom: 1e30,
+        },
+        Area::default(),
+    ] {
+        page.word(&wide("字"), at).unwrap();
+        page.end_line();
+    }
+    for layout in Layout::ALL {
+        let text = text(&page, layout);
+        assert_eq!(text.matches('字').count(), 3);
+        assert!(text.len() < 2000);
+    }
+}
+
+fn tidy(how: Tidy, text: &str) -> String {
+    how.apply(&wide(text)).map_or_else(|| "same".into(), |t| String::from_utf16(&t).unwrap())
+}
+
+#[test]
+fn tidying_changes_only_what_it_says() {
+    assert_eq!(tidy(Tidy::BlankLines, "a\r\n\r\n \r\nb\r\n"), "a\r\nb\r\n");
+    assert_eq!(tidy(Tidy::BlankLines, "a\r\nb"), "same");
+    assert_eq!(tidy(Tidy::Spaces, "  a   b \r\n你 好\tc  "), "a b\r\n你好\tc");
+    assert_eq!(tidy(Tidy::HalfWidth, "ＡＢｃ１２　３，"), "ABc12 3，");
+    assert_eq!(tidy(Tidy::Upper, "aß中"), "ASS中");
+    assert_eq!(tidy(Tidy::Lower, "ABC"), "abc");
+    assert_eq!(Tidy::Upper.apply(&[0xD800, b'a' as u16]), None);
+}
+
+#[test]
+fn chinese_marks_leave_numbers_and_addresses_alone() {
+    assert_eq!(
+        tidy(Tidy::ChineseMarks, "你好,世界(test)!版本 1.2.3, see https://a.cn/b,c 完.\r\n对吗?"),
+        "你好，世界（test)!版本 1.2.3, see https://a.cn/b,c 完。\r\n对吗？".replace("test)!", "test）!")
+    );
+    assert_eq!(tidy(Tidy::ChineseMarks, "f(x), y.z"), "same");
+}
+
+fn found(what: Find, text: &str) -> Vec<String> {
+    let text = wide(text);
+    let ranges = what.all(&text);
+    ranges.into_iter().map(|r| String::from_utf16(&text[r]).unwrap()).collect()
+}
+
+#[test]
+fn links_end_where_the_sentence_goes_on() {
+    assert_eq!(
+        found(Find::Link, "见https://a.cn/x?q=1&b=(2)。(http://b.com/) WWW.c.org, xhttp://no www."),
+        ["https://a.cn/x?q=1&b=(2)", "http://b.com/", "WWW.c.org"]
+    );
+}
+
+#[test]
+fn mails_need_a_domain() {
+    assert_eq!(
+        found(Find::Mail, "写给 a.b+c@mail.example.com. 或x@y @z.com q@w.c 😀me@d.io"),
+        ["a.b+c@mail.example.com", "me@d.io"]
+    );
+}
+
+#[test]
+fn a_date_or_an_amount_is_no_phone_number() {
+    assert_eq!(
+        found(
+            Find::Phone,
+            "13812345678 138-1234-5678 010-12345678 +1 415 555 0100, 2026-12-23 12345678901234 1,381.23 A13812345678 95588 5 0571-8765 4321 1"
+        ),
+        ["13812345678", "138-1234-5678", "010-12345678", "+1 415 555 0100", "0571-8765 4321"]
+    );
+}
+
+#[test]
+fn a_new_layout_is_no_edit_of_the_user() {
+    let mut doc = Document::new(wide("a\r\nb")).unwrap();
+    doc.edited(&wide("a b")).unwrap();
+    assert!(doc.dirty());
+    doc.keep().unwrap();
+    assert!(!doc.dirty() && doc.can_undo());
+}

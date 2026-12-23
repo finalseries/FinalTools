@@ -6,7 +6,7 @@ use super::{
 };
 use ft_shot_core::{
     notice::Notice,
-    ocr::{Source, TIMEOUT},
+    ocr::{Layout, Page, Source, TIMEOUT},
 };
 use std::{
     sync::{
@@ -61,6 +61,10 @@ impl Rig {
     fn calls(&self) -> usize {
         self.engine.calls.load(Ordering::Relaxed)
     }
+}
+
+fn lines(page: &Page) -> String {
+    String::from_utf16(&page.text(Layout::Lines).unwrap()).unwrap()
 }
 
 fn small() -> Picture {
@@ -145,7 +149,7 @@ fn the_time_of_finishing_counts_and_not_the_time_of_polling() {
         rig.wait();
         let (_, result) = rig.recognizer.poll(TIMEOUT * 3).unwrap();
         if in_time {
-            assert!(result.is_ok_and(|t| t == "字".encode_utf16().collect::<Vec<_>>()));
+            assert!(result.is_ok_and(|r| lines(&r.page) == "字"));
         } else {
             assert!(result.err() == Some(Notice::OcrTimeout));
         }
@@ -282,7 +286,7 @@ fn real_engine() {
         let start = Instant::now();
         let text = system
             .recognize(tag, picture, &Arc::default())
-            .map(|t| String::from_utf16(&t).unwrap());
+            .map(|t| lines(&t));
         println!(
             "{:?} after {:?}",
             text.as_ref().map(String::len),
@@ -312,7 +316,10 @@ fn real_engine() {
         stop.request();
     }
     for (_, thread) in threads {
-        println!("cancelled: {:?}", thread.join().unwrap().map(|t| t.len()));
+        println!(
+            "cancelled: {:?}",
+            thread.join().unwrap().map(|t| lines(&t).len())
+        );
     }
     println!("both threads left after {:?}", start.elapsed());
 }

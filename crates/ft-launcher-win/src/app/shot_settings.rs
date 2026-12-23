@@ -11,7 +11,10 @@ use ft_prefs_core::{
     keyname::{self, OemNames},
     table::{Edited, HotkeyTable, Registrar, SaveRefused, Slot, Status},
 };
-use ft_shot_core::settings::{Context, Document, Error, Settings};
+use ft_shot_core::{
+    ocr::Recognition,
+    settings::{Context, Document, Error, Settings},
+};
 use crate::{
     snip::{self, Standing},
     util::log,
@@ -248,14 +251,14 @@ pub(super) fn imported(next: Settings) {
         a.table.load_plugins([], &mut crate::hotkeys::System { hwnd: handles().hwnd });
         a.screenshot.values = next;
         super::shot::update_save_options(&a.screenshot.values);
-        super::shot::update_language(&a.screenshot.values);
+        super::shot::update_recognition(&a.screenshot.values);
     });
 }
 
 pub(super) fn install() {
     with(|a| {
         super::shot::update_save_options(&a.screenshot.values);
-        super::shot::update_language(&a.screenshot.values);
+        super::shot::update_recognition(&a.screenshot.values);
     });
     centre::screenshot::install(current, apply);
     centre::screenshot::install_default(follow_system, choose_default);
@@ -451,7 +454,7 @@ fn apply(edit: Edit) -> Result<(), String> {
         }
         file.values = after;
         super::shot::update_save_options(&file.values);
-        super::shot::update_language(&file.values);
+        super::shot::update_recognition(&file.values);
         again = was.suspended != keys.suspended;
         Ok(())
     })
@@ -464,6 +467,43 @@ fn apply(edit: Edit) -> Result<(), String> {
     }
     crate::guard::request();
     result
+}
+
+/// What a result window changed. The helper hears what is stored then, which is something else if it could not be.
+pub(super) fn from_result(prefs: Recognition) {
+    let stored = with(|a| {
+        let file = &mut a.screenshot;
+        let mut next = file.values.clone();
+        next.set_recognition(prefs);
+        let result = read(a.store.dir())
+            .map_err(|_| UNREADABLE)
+            .and_then(|source| with_recognition(source.as_deref(), &file.values, &next, &context(&file.pictures)).map_err(|_| UNREADABLE))
+            .and_then(|text| text.map_or(Ok(()), |text| a.store.save_shot(&text)).map_err(|_| centre::general::text::NOT_SAVED));
+        if result.is_ok() {
+            file.values = next;
+        }
+        super::shot::update_recognition(&file.values);
+        result
+    });
+    if let Some(Err(reason)) = stored {
+        place_notice(reason);
+    }
+    // Only the values: what is being recorded or typed on the page stays.
+    centre::screenshot::standing_changed();
+}
+
+/// The file with the settings for recognitions that differ, each on its own as an edit on the page would write it.
+fn with_recognition(source: Option<&str>, old: &Settings, next: &Settings, ctx: &Context<'_>) -> Result<Option<String>, Error> {
+    Document::read(source)?;
+    let mut text = source.map(str::to_owned);
+    for key in Settings::RECOGNITION {
+        let mut one = old.clone();
+        one.copy_from(key, next);
+        if one != *old {
+            text = Some(Document::read(text.as_deref())?.set(key, next, ctx)?);
+        }
+    }
+    Ok(text)
 }
 
 pub(super) fn press(key: u8) {
@@ -538,6 +578,20 @@ mod tests {
         assert_eq!(fixed, source.replace("gif", "png"));
         let fixed = Document::read(Some(&fixed)).unwrap().reset(Key::CaptureKey, &ctx).unwrap();
         assert!(FileSettings::from_file(Ok(Some(fixed)), file.pictures).notice.is_none());
+    }
+
+    #[test]
+    fn a_change_in_a_result_window_writes_only_what_it_changed() {
+        let source = r#"{"v":1,"data":{"quality":88, "ocr_copy":true, "extra":[  1 ]}}"#;
+        let ctx = context(r"C:\Pictures");
+        let old = Document::read(Some(source)).unwrap().effective(&ctx).0;
+        let mut next = old.clone();
+        assert_eq!(with_recognition(Some(source), &old, &next, &ctx).unwrap().as_deref(), Some(source));
+        next.set_recognition(Recognition { language: Some("ja".into()), ..Default::default() });
+        let text = with_recognition(Some(source), &old, &next, &ctx).unwrap().unwrap();
+        assert_eq!(text, r#"{"v":1,"data":{"quality":88, "ocr_copy":false, "extra":[  1 ],"language":"ja"}}"#);
+        assert_eq!(Document::read(Some(&text)).unwrap().effective(&ctx), (next.clone(), vec![]));
+        assert!(with_recognition(Some("{"), &old, &next, &ctx).is_err());
     }
 
     #[test]

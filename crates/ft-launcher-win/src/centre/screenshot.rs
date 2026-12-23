@@ -6,7 +6,7 @@ use super::{
 use ft_common::summon::Hotkey;
 use ft_prefs_core::table::{Row, Slot, Status};
 use ft_shot_core::{
-    ocr::Languages as Installed,
+    ocr::{Languages as Installed, Layout, TextSize},
     settings::{ColorFormat, Format, Key, SaveMode, Selection, Settings},
     wire::Action,
 };
@@ -322,6 +322,9 @@ pub fn event(event: &Event) {
                 Key::Topmost => &mut next.topmost,
                 Key::Loupe => &mut next.loupe,
                 Key::DetectWindows => &mut next.detect_windows,
+                Key::OcrCopy => &mut next.ocr_copy,
+                Key::OcrPicture => &mut next.ocr_picture,
+                Key::OcrMarks => &mut next.ocr_marks,
                 _ => return,
             };
             *b = !*b;
@@ -334,6 +337,8 @@ pub fn event(event: &Event) {
                 Key::SaveMode if n < 2 => next.save_mode = [SaveMode::Ask, SaveMode::Automatic][n],
                 Key::Format if n < 2 => next.format = [Format::Png, Format::Jpeg][n],
                 Key::ColorFormat if n < 3 => next.color_format = [ColorFormat::Hex, ColorFormat::Rgb, ColorFormat::Numbers][n],
+                Key::OcrLayout if n < Layout::ALL.len() => next.ocr_layout = Layout::ALL[n],
+                Key::OcrSize if n < TextSize::ALL.len() => next.ocr_size = TextSize::ALL[n],
                 Key::Language => match LANGUAGES.with(|l| chosen_language(n, &l.borrow())) {
                     Some(language) => next.language = language,
                     None => return,
@@ -425,6 +430,11 @@ pub fn items(out: &mut Vec<Item>) {
             Key::Loupe => switch(s.loupe),
             Key::ColorFormat => choice(&["十六进制", "RGB", "纯数字"], s.color_format as usize),
             Key::DetectWindows => switch(s.detect_windows),
+            Key::OcrLayout => choice(&Layout::ALL.map(Layout::label), s.ocr_layout as usize),
+            Key::OcrCopy => switch(s.ocr_copy),
+            Key::OcrPicture => switch(s.ocr_picture),
+            Key::OcrMarks => switch(s.ocr_marks),
+            Key::OcrSize => choice(&TextSize::ALL.map(TextSize::label), s.ocr_size as usize),
             Key::Language => {
                 let (options, selected, below) =
                     LANGUAGES.with(|l| language_row(s.language.as_deref(), &l.borrow()));
@@ -519,7 +529,7 @@ mod tests {
                         _ => assert!(enabled),
                     }
                 }
-                assert_eq!(reset, (RESET..RESET + 17).collect::<Vec<_>>());
+                assert_eq!(reset, (RESET..RESET + Key::ALL.len() as Id).collect::<Vec<_>>());
                 if enabled {
                     assert_eq!(out.iter().filter(|i| matches!(i, Item::Hotkey { .. })).count(), 6);
                     assert!(out

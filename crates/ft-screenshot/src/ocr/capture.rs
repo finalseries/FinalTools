@@ -11,13 +11,14 @@ use ft_shot_core::{notice::Notice, ocr::Source};
 impl Entries {
     /// Call before anything on the desktop changes. False after a notice that
     /// says why there is nothing to capture for.
-    pub fn begin_capture(
-        &mut self,
-        language: Option<&str>,
-        notify: &mut dyn FnMut(Notice),
-    ) -> bool {
-        self.ready = self.recognizer.prepare(language, notify);
+    pub fn begin_capture(&mut self, notify: &mut dyn FnMut(Notice)) -> bool {
+        self.prepare(notify);
         self.ready.is_some()
+    }
+
+    fn prepare(&mut self, notify: &mut dyn FnMut(Notice)) {
+        let language = self.prefs().language;
+        self.ready = self.recognizer.prepare(language.as_deref(), notify);
     }
 
     /// Call after `Overlay::finished` left the overlay open, unless it is
@@ -25,7 +26,6 @@ impl Entries {
     pub fn capture<F: Background>(
         &mut self,
         overlay: &Overlay<F>,
-        language: Option<&str>,
         now: u64,
         notify: &mut dyn FnMut(Notice),
     ) -> Result<bool, Notice> {
@@ -39,7 +39,7 @@ impl Entries {
         let selection = overlay.take_selection();
         if selection.is_some() && self.ready.is_none() {
             // An ordinary capture does not need a language before this.
-            self.ready = self.recognizer.prepare(language, notify);
+            self.prepare(notify);
             if self.ready.is_none() {
                 overlay.start_over();
                 return Ok(false);
@@ -55,9 +55,9 @@ impl Entries {
             }
             // The window is there before the overlay goes. If there is none,
             // the overlay stays for another try.
-            (Ok(()), Some(result)) => result.and_then(|text| {
+            (Ok(()), Some(result)) => result.and_then(|read| {
                 let image = self.reading.take().ok_or(Notice::OcrFailed)?;
-                self.results.open(text, image, &overlay.origin())
+                self.results.open(read, image, &overlay.origin())
             }),
         };
         if let Err(notice) = ended {

@@ -2,12 +2,17 @@ use super::{
     confirm::{beside, Confirm, DISCARD},
     copy::write,
     focus::takes,
+    theme::{Theme, DARK},
+    tools::{Act, Tool},
     window::{place, screen, work_area},
     *,
 };
-use crate::{overlay::pick::clipboard::Clipboard, pin_window::NATIVE_TEST};
+use crate::{ocr::fake::page, overlay::pick::clipboard::Clipboard, pin_window::NATIVE_TEST};
 use ft_screenshot::output::copy::Attempt;
-use ft_shot_core::region::DesktopRect;
+use ft_shot_core::{
+    ocr::{Find, Language, Layout, TextSize, Tidy},
+    region::DesktopRect,
+};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -29,6 +34,20 @@ fn image() -> PinImage {
 
 fn native() -> MutexGuard<'static, ()> {
     NATIVE_TEST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// As if this text had been read, one of its words after another.
+fn read(text: &str) -> Read {
+    let language = |tag: &str, name: &str| Language {
+        tag: tag.into(),
+        name: name.into(),
+    };
+    let installed = vec![language("en-US", "英语"), language("zh-Hans-CN", "中文")];
+    Read {
+        page: page(text),
+        language: "zh-Hans-CN".into(),
+        installed: installed.try_into().unwrap(),
+    }
 }
 
 /// What the stand-in clipboard answers next, and every text it accepted.
@@ -74,8 +93,7 @@ impl Desk {
             from: HWND::default(),
             back: HWND::default(),
         };
-        let window = ResultWindow::new(text.encode_utf16().collect(), image(), &origin).unwrap();
-        self.results.windows.push(window);
+        self.results.open(read(text), image(), &origin).unwrap();
     }
 
     fn poll(&mut self) -> bool {
@@ -193,7 +211,7 @@ fn a_result_opens_unselected_unlimited_and_in_nobodys_way() {
 #[test]
 fn long_texts_are_complete_and_stay_editable() {
     let _guard = native();
-    let long = "一二三四五六七八\r\n".repeat(10_000);
+    let long = ["一二三四五六七八"; 10_000].join("\r\n");
     let mut desk = Desk::new(&long);
     let edit = desk.edit();
     assert!(text(edit) == long);
@@ -558,9 +576,16 @@ fn tab_moves_between_text_and_button() {
     let pane = desk.child(0, windows::core::w!("FinalTools.Screenshot.OcrPicture"));
     key(button, VK_TAB, &[]);
     assert_eq!(focus(), pane);
+    // Then the tools, and the text again.
     key(pane, VK_TAB, &[]);
+    for id in 110..115 {
+        assert_eq!(unsafe { GetDlgCtrlID(focus()) }, id);
+        key(focus(), VK_TAB, &[]);
+    }
     assert_eq!(focus(), edit);
     key(edit, VK_TAB, &[VK_SHIFT]);
+    assert_eq!(unsafe { GetDlgCtrlID(focus()) }, 114);
+    key(button, VK_TAB, &[]);
     assert_eq!(focus(), pane);
     key(pane, VK_ESCAPE, &[]);
     desk.poll();
@@ -867,4 +892,191 @@ fn the_old_clipboard_goes_only_after_the_text_is_ready() {
     let all = ["open", "empty", "set", "close"];
     assert!(matches!(run("set", Some(())), (Attempt::Cleared, s) if s == all));
     assert!(matches!(run("", Some(())), (Attempt::Committed, s) if s == all));
+}
+
+fn act(desk: &Desk, act: Act) {
+    desk.results.windows[0].state().act(act);
+}
+
+fn status(desk: &Desk) -> String {
+    let label = desk.child(0, windows::core::w!("STATIC"));
+    let class = windows::core::w!("STATIC");
+    text(unsafe { FindWindowExW(Some(desk.frame(0)), Some(label), class, None) }.unwrap())
+}
+
+#[test]
+fn another_layout_is_no_edit_but_can_be_undone() {
+    let _guard = native();
+    let mut desk = Desk::new("AB CD\r\nEF");
+    let edit = desk.edit();
+    assert_eq!(status(&desk), "6 字 · 2 行 · 中文");
+    act(&desk, Act::Layout(Layout::OneLine));
+    assert!(text(edit) == "AB CD EF");
+    assert_eq!(status(&desk), "6 字 · 1 行 · 中文");
+    assert_eq!(desk.dirty(), (1, 0));
+    // An edit of the user is still one afterwards.
+    type_(edit, "x");
+    act(&desk, Act::Layout(Layout::Lines));
+    assert!(text(edit) == "AB CD\r\nEF");
+    assert_eq!(desk.dirty(), (1, 1));
+    key(edit, VK_Z, CTRL);
+    assert!(text(edit) == "xAB CD EF");
+    // The next result opens as the settings say, not as this one was used.
+    assert_eq!(desk.results.prefs().layout, Layout::Lines);
+    act(&desk, Act::Layout(Layout::OneLine));
+    act(&desk, Act::KeepLayout);
+    desk.add("GH\r\nIJ");
+    assert!(text(desk.child(1, windows::core::w!("EDIT"))) == "GH IJ");
+    desk.poll();
+    assert!(desk.notices().is_empty());
+}
+
+#[test]
+fn tidying_takes_the_selection_or_everything_in_one_step() {
+    let _guard = native();
+    let desk = Desk::new("ab cd\r\nef");
+    let edit = desk.edit();
+    select(edit, 3, 5);
+    act(&desk, Act::Tidy(Tidy::Upper));
+    assert!(text(edit) == "ab CD\r\nef");
+    assert_eq!(selection(edit), (3, 5));
+    select(edit, 0, 0);
+    act(&desk, Act::Tidy(Tidy::Upper));
+    assert!(text(edit) == "AB CD\r\nEF");
+    assert_eq!(desk.dirty(), (1, 1));
+    act(&desk, Act::Undo);
+    act(&desk, Act::Undo);
+    assert!(text(edit) == "ab cd\r\nef");
+    assert_eq!(desk.dirty(), (1, 0));
+    // Nothing to tidy is no step.
+    act(&desk, Act::Tidy(Tidy::BlankLines));
+    assert_eq!(desk.dirty(), (1, 0));
+}
+
+#[test]
+fn what_was_found_is_copied_without_counting_as_the_text() {
+    let _guard = native();
+    let mut desk = Desk::new("see https://a.cn or b@c.cn and d@e.cn or b@c.cn");
+    let edit = desk.edit();
+    let entries = desk.results.windows[0].state().entries(Tool::Find);
+    // Two kinds, each with a heading; three finds, a line, and all of one kind.
+    assert_eq!(entries.len(), 7);
+    type_(edit, "x");
+    act(&desk, Act::TakeAll(Find::Mail));
+    desk.poll();
+    act(&desk, Act::Take(5..17));
+    desk.poll();
+    assert_eq!(desk.taken(), ["b@c.cn\r\nd@e.cn", "https://a.cn"]);
+    assert_eq!(selection(edit), (5, 17));
+    assert_eq!(desk.dirty(), (1, 1));
+}
+
+#[test]
+fn the_picture_is_read_again_in_the_language_that_was_chosen() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    let edit = desk.edit();
+    let tool = unsafe { GetDlgItem(Some(desk.frame(0)), 110) }.unwrap();
+    let enabled = || unsafe { IsWindowEnabled(tool) }.as_bool();
+    let ask = |desk: &mut Desk, tag: &str| {
+        act(desk, Act::Language(Some(tag.into())));
+        // A second choice while the first one runs is dropped.
+        act(desk, Act::Language(None));
+        desk.poll();
+        let (id, language, image) = desk.results.asked().unwrap();
+        assert_eq!(
+            (language.as_deref(), image.as_output_image().width),
+            (Some(tag), 1200)
+        );
+        id
+    };
+    let id = ask(&mut desk, "en-US");
+    assert!(desk.results.asked().is_none());
+    assert!(!enabled() && status(&desk) == "正在重新识别…");
+    let mut notices = Vec::new();
+    let again = Read {
+        language: "en-US".into(),
+        ..read("CD")
+    };
+    desk.results.reread(id, Ok(again), &mut |n| notices.push(n));
+    assert!(enabled() && text(edit) == "CD");
+    assert_eq!(status(&desk), "2 字 · 1 行 · 英语");
+    assert_eq!(desk.dirty(), (1, 0));
+    act(&desk, Act::KeepLanguage);
+    assert_eq!(desk.results.prefs().language.as_deref(), Some("en-US"));
+
+    // Without a result the text stays, and so does what it was read in.
+    let id = ask(&mut desk, "zh-Hans-CN");
+    let failed = Err(Notice::OcrNoText);
+    desk.results.reread(id, failed, &mut |n| notices.push(n));
+    assert_eq!(notices, [Notice::OcrNoText]);
+    assert!(enabled() && text(edit) == "CD");
+    act(&desk, Act::KeepLanguage);
+    assert_eq!(desk.results.prefs().language.as_deref(), Some("en-US"));
+    assert!(desk.results.contains(id) && !desk.results.contains(id + 1));
+}
+
+#[test]
+fn a_result_is_copied_by_itself_only_if_that_is_wanted() {
+    let _guard = native();
+    let mut desk = Desk::new("AB");
+    desk.poll();
+    assert!(desk.taken().is_empty());
+    act(&desk, Act::AutoCopy);
+    desk.poll();
+    assert!(desk.taken().is_empty() && desk.results.prefs().copy);
+    desk.add("CD\r\nEF");
+    desk.poll();
+    assert_eq!(desk.taken(), ["CD\r\nEF"]);
+    assert_eq!(desk.dirty(), (2, 0));
+}
+
+#[test]
+fn the_text_can_have_the_whole_window_and_another_size() {
+    let _guard = native();
+    let desk = Desk::new("AB");
+    let (frame, edit) = (desk.frame(0), desk.edit());
+    let pane = desk.child(0, windows::core::w!("FinalTools.Screenshot.OcrPicture"));
+    let width = |h| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r) }.unwrap();
+        r.right - r.left
+    };
+    let mut area = RECT::default();
+    unsafe { GetClientRect(frame, &mut area) }.unwrap();
+    let half = width(edit);
+    unsafe { SetFocus(Some(pane)) }.unwrap();
+    act(&desk, Act::Picture);
+    assert_eq!(width(edit), area.right);
+    assert_eq!(unsafe { GetFocus() }, edit);
+    assert!(!desk.results.prefs().picture);
+    // The marks are of no use without the picture, so it comes back with them.
+    act(&desk, Act::Marks);
+    assert_eq!(width(edit), half);
+    assert!(desk.results.prefs().picture && desk.results.prefs().marks);
+
+    let before = send(edit, WM_GETFONT, 0, 0);
+    act(&desk, Act::Size(TextSize::Huge));
+    assert_ne!(send(edit, WM_GETFONT, 0, 0), before);
+    assert_eq!(desk.results.prefs().size, TextSize::Huge);
+}
+
+#[test]
+fn a_high_contrast_theme_has_only_the_colours_of_the_system() {
+    let system = Theme::system();
+    assert!(system.plain && !DARK.plain);
+    assert_eq!(system.quiet, system.text);
+    // Readable without one: white on the accent, and grey on the ground.
+    let light = |c: [u8; 3]| c.map(u32::from).iter().sum::<u32>();
+    assert!(light(DARK.quiet) > light(DARK.ground) + 300);
+}
+
+#[test]
+fn every_tool_has_a_menu() {
+    let _guard = native();
+    let desk = Desk::new("AB");
+    let state = desk.results.windows[0].state();
+    for tool in Tool::ALL {
+        assert!(!state.entries(tool).is_empty(), "{tool:?}");
+    }
 }

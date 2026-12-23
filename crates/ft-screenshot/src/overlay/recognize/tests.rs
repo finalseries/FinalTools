@@ -48,7 +48,12 @@ impl Engine for Keeper {
     fn installed(&self) -> Option<Installed> {
         self.0.installed()
     }
-    fn recognize(&self, tag: &str, p: Picture, stop: &Arc<Stop>) -> Result<Vec<u16>, Failure> {
+    fn recognize(
+        &self,
+        tag: &str,
+        p: Picture,
+        stop: &Arc<Stop>,
+    ) -> Result<ft_shot_core::ocr::Page, Failure> {
         let (width, height) = p.size();
         let seen = (width, height, p.bgra().to_vec());
         self.1.lock().unwrap().push(seen);
@@ -122,7 +127,7 @@ impl Desk {
         settings.selection = selection;
         let notices = &mut self.notices;
         let mut notify = |n| notices.push(n);
-        if !self.entries.begin_capture(None, &mut notify) {
+        if !self.entries.begin_capture(&mut notify) {
             return false;
         }
         self.overlay = Some(Overlay::new(
@@ -148,7 +153,7 @@ impl Desk {
             let mut output = Output::default();
             let mut result = overlay.finished(false, &mut output, &mut self.board, &mut [0; 16]);
             if result == Ok(false) && !overlay.paused() {
-                result = self.entries.capture(overlay, None, now, &mut notify);
+                result = self.entries.capture(overlay, now, &mut notify);
             }
             if result != Ok(false) {
                 self.overlay = None;
@@ -158,7 +163,7 @@ impl Desk {
                 }
             }
         }
-        self.entries.poll(&self.board, None, now, &mut notify);
+        self.entries.poll(&self.board, now, &mut notify);
     }
 
     fn until(&mut self, mut done: impl FnMut(&Self) -> bool) {

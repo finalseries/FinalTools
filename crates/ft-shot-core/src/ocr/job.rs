@@ -13,6 +13,8 @@ pub struct JobId(u64);
 pub enum Source {
     Capture,
     Pin(PinId),
+    /// An open result, in another language.
+    Result(u64),
 }
 
 struct Job {

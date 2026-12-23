@@ -5,8 +5,9 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle},
     sync::{Mutex, OnceLock},
 };
+use windows::core::PCWSTR;
 use windows::Win32::{
-    Foundation::HANDLE,
+    Foundation::{HANDLE, HWND, LPARAM, WPARAM},
     Graphics::Gdi::{SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC},
     Storage::FileSystem::{GetFileType, WriteFile, FILE_TYPE_PIPE},
     System::{
@@ -14,8 +15,13 @@ use windows::Win32::{
         Diagnostics::Debug::{
             SetErrorMode, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, SEM_NOGPFAULTERRORBOX,
         },
+        LibraryLoader::GetModuleHandleW,
         Threading::{ExitProcess, GetCurrentProcess, TerminateProcess},
         WindowsProgramming::QueryUnbiasedInterruptTime,
+    },
+    UI::{
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        WindowsAndMessaging::*,
     },
 };
 
@@ -50,6 +56,35 @@ pub fn now() -> u64 {
         crash();
     }
     ticks / 10_000
+}
+
+/// The icon of FinalTools in the title bar and the taskbar. The build puts it
+/// into the executable as number 1. A test program has none.
+// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-loadimagew
+pub fn set_icon(window: HWND) {
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else {
+            return;
+        };
+        let dpi = GetDpiForWindow(window);
+        for (kind, width, height) in [
+            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+            (ICON_BIG, SM_CXICON, SM_CYICON),
+        ] {
+            let icon = LoadImageW(
+                Some(module.into()),
+                PCWSTR(std::ptr::without_provenance(1)),
+                IMAGE_ICON,
+                GetSystemMetricsForDpi(width, dpi),
+                GetSystemMetricsForDpi(height, dpi),
+                LR_SHARED,
+            );
+            if let Ok(icon) = icon {
+                let (kind, icon) = (WPARAM(kind as usize), LPARAM(icon.0 as isize));
+                SendMessageW(window, WM_SETICON, Some(kind), Some(icon));
+            }
+        }
+    }
 }
 
 /// Copies top-down BGRA rows to the upper left corner of a window.

@@ -55,6 +55,27 @@ fn joined(left: Class, right: Class) -> bool {
     }
 }
 
+/// Whether these two words are written without a space between them.
+pub(super) fn joins(left: &[u16], right: &[u16]) -> bool {
+    let seen = |c: &char| !mark(*c) && !c.is_whitespace();
+    let last = chars(left).filter(seen).last();
+    let first = chars(right).find(seen);
+    last.zip(first).is_some_and(|(l, r)| joined(class(l), class(r)))
+}
+
+/// How wide a text is in a font where a Chinese character takes two places.
+/// White space and control characters count for nothing.
+pub(super) fn cells(text: &[u16]) -> usize {
+    let seen = |c: &char| !mark(*c) && !c.is_whitespace() && !c.is_control();
+    (chars(text).filter(seen))
+        .map(|c| if wide(c) || class(c) == Class::Hangul { 2 } else { 1 })
+        .sum()
+}
+
+pub(super) fn wide(c: char) -> bool {
+    class(c) == Class::Wide
+}
+
 /// Feed the words of each line in order, then end the line. A line without
 /// any character leaves no trace. The result does not depend on where the
 /// engine splits a run of wide characters and shared punctuation.

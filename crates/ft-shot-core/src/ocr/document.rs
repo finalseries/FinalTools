@@ -100,6 +100,17 @@ pub struct Copy {
 }
 
 impl Copy {
+    /// Not the document as it stands, only something taken from it. Closing
+    /// asks as before.
+    pub fn apart(text: Vec<u16>) -> Self {
+        Self {
+            text,
+            whole: false,
+            range: 0..0,
+            revision: u64::MAX,
+        }
+    }
+
     /// Line breaks are CR LF. There is no terminating zero.
     pub fn text(&self) -> &[u16] {
         &self.text
@@ -271,6 +282,15 @@ impl Document {
         if copy.whole {
             self.kept = copy.text;
         }
+    }
+
+    /// The text as it is now came from the program, not from the user, so
+    /// nothing is lost with it.
+    pub fn keep(&mut self) -> Result<(), OutOfMemory> {
+        if !self.behind {
+            self.kept = normalized(&self.text)?;
+        }
+        Ok(())
     }
 
     /// What to delete once a cut has reached the clipboard, or None if

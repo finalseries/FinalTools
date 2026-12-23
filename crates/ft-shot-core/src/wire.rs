@@ -9,12 +9,12 @@
 use crate::{
     annotate::AnnotatePrefs,
     notice::{FileName, Notice},
-    ocr::Languages,
+    ocr::{Languages, Recognition},
     settings::{valid_folder, Format, SaveMode, Settings},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -137,12 +137,10 @@ pub enum ToHelper {
         settings: Box<Settings>,
     },
     AnnotatePrefs(AnnotatePrefs),
-    /// The stored recognition language, None for the one of the system. Sent
-    /// after Ready and at every change: the menu of a pin starts recognitions
-    /// without a Run (SC-REQ-825).
-    Language {
-        tag: Option<String>,
-    },
+    /// The stored settings for recognitions. Sent after Ready and at every
+    /// change: the menu of a pin starts recognitions without a Run
+    /// (SC-REQ-825).
+    Recognition(Recognition),
     SaveContext {
         id: u64,
         previous: Option<SaveFolder>,
@@ -198,6 +196,8 @@ pub enum FromHelper {
     Pong {},
     State(State),
     AnnotatePrefs(AnnotatePrefs),
+    /// A result window changed them. The host stores what is new.
+    Recognition(Recognition),
     RequestSaveContext {
         id: u64,
     },

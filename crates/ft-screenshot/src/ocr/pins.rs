@@ -3,7 +3,7 @@
 use super::{
     engine::{Engine, Picture},
     hint::{Hint, Place},
-    recognizer::{Ready, Recognizer},
+    recognizer::{Read, Ready, Recognizer},
 };
 use crate::{
     pin_window::{MenuProvider, Original, PinBoard},
@@ -12,7 +12,7 @@ use crate::{
 use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
     notice::Notice,
-    ocr::Source,
+    ocr::{Recognition, Source},
     pin::{MenuExtension, PinId},
     region::Point,
     wire::State,
@@ -60,7 +60,7 @@ impl MenuProvider for Rc<Menu> {
     }
 }
 
-type Outcome = Result<Vec<u16>, Notice>;
+type Outcome = Result<Read, Notice>;
 
 /// Both ways to a recognition, from a pin and from a capture.
 pub struct Entries {
@@ -73,6 +73,9 @@ pub struct Entries {
     pub(super) captured: Option<Outcome>,
     /// The selection that is being read, for its result.
     pub(super) reading: Option<PinImage>,
+    /// Results whose picture is being read again, and what came of it.
+    again: Vec<u64>,
+    reread: Vec<(u64, Outcome)>,
 }
 
 impl Entries {
@@ -86,7 +89,18 @@ impl Entries {
             ready: None,
             captured: None,
             reading: None,
+            again: Vec::new(),
+            reread: Vec::new(),
         }
+    }
+
+    /// The settings as they are now. A result window may have changed them.
+    pub fn prefs(&self) -> Recognition {
+        self.results.prefs()
+    }
+
+    pub fn set_prefs(&mut self, prefs: Recognition) {
+        self.results.set_prefs(prefs);
     }
 
     /// For `PinBoard::set_menu_provider`.
@@ -116,18 +130,13 @@ impl Entries {
             match source {
                 Source::Capture => self.captured = Some(result),
                 Source::Pin(id) => self.ended.push((id, result)),
+                Source::Result(id) => self.reread.push((id, result)),
             }
         }
     }
 
     /// Call after every dispatch. True while a copy waits for the clipboard.
-    pub fn poll(
-        &mut self,
-        board: &PinBoard,
-        language: Option<&str>,
-        now: u64,
-        notify: &mut dyn FnMut(Notice),
-    ) -> bool {
+    pub fn poll(&mut self, board: &PinBoard, now: u64, notify: &mut dyn FnMut(Notice)) -> bool {
         // Before the results: neither a closed pin nor a cancelled hint may
         // still open one.
         let unwanted =
@@ -141,7 +150,7 @@ impl Entries {
             self.end(board, id);
         }
         for id in self.menu.asked.take() {
-            if let Err(notice) = self.start(board, id, language, notify) {
+            if let Err(notice) = self.start(board, id, notify) {
                 notify(notice);
             }
         }
@@ -151,19 +160,56 @@ impl Entries {
             let Some(pin) = board.place(id) else { continue };
             let image = |(bgra, w, h, _): Original| PinImage::from_arc(w, h, bgra);
             let image = board.pin_image(id).ok_or(Notice::OcrFailed).and_then(image);
-            if let Err(notice) = result.and_then(|text| self.open(text, image?, &pin)) {
+            if let Err(notice) = result.and_then(|read| self.open(read, image?, &pin)) {
                 notify(notice);
             }
         }
+        for (id, result) in std::mem::take(&mut self.reread) {
+            self.again.retain(|other| *other != id);
+            self.results.reread(id, result, notify);
+        }
         self.follow(board);
-        self.results.poll(now, notify)
+        let copying = self.results.poll(now, notify);
+        self.read_again(notify);
+        copying
+    }
+
+    /// The results that want another language, and those that are gone.
+    fn read_again(&mut self, notify: &mut dyn FnMut(Notice)) {
+        let (gone, kept): (Vec<_>, _) = std::mem::take(&mut self.again)
+            .into_iter()
+            .partition(|id| !self.results.contains(*id));
+        self.again = kept;
+        for id in gone {
+            self.recognizer.cancel(Source::Result(id));
+        }
+        while let Some((id, language, image)) = self.results.asked() {
+            let Some(ready) = self.recognizer.prepare(language.as_deref(), notify) else {
+                self.results.unread(id);
+                continue;
+            };
+            let size = image.as_output_image();
+            let picture = Picture::new(size.width, size.height, image.clone_bgra());
+            let source = Source::Result(id);
+            let started = picture
+                .ok_or(Notice::OcrFailed)
+                .and_then(|picture| (self.recognizer).start(source, ready, picture, crate::now()));
+            match started {
+                Ok(true) => self.again.push(id),
+                // The first request still runs and will answer.
+                Ok(false) => {}
+                Err(notice) => {
+                    self.results.unread(id);
+                    notify(notice);
+                }
+            }
+        }
     }
 
     fn start(
         &mut self,
         board: &PinBoard,
         id: PinId,
-        language: Option<&str>,
         notify: &mut dyn FnMut(Notice),
     ) -> Result<(), Notice> {
         // SC-EDGE-808
@@ -174,7 +220,8 @@ impl Entries {
         else {
             return Ok(());
         };
-        let Some(ready) = self.recognizer.prepare(language, notify) else {
+        let language = self.prefs().language;
+        let Some(ready) = self.recognizer.prepare(language.as_deref(), notify) else {
             return Ok(());
         };
         let picture = Picture::new(width, height, bgra).ok_or(Notice::OcrFailed)?;
@@ -209,7 +256,7 @@ impl Entries {
         board.refresh_menu(id);
     }
 
-    fn open(&mut self, text: Vec<u16>, image: PinImage, pin: &Place) -> Result<(), Notice> {
+    fn open(&mut self, read: Read, image: PinImage, pin: &Place) -> Result<(), Notice> {
         let r = pin.content;
         let origin = Origin {
             center: Point {
@@ -219,7 +266,7 @@ impl Entries {
             from: pin.window,
             back: unsafe { GetForegroundWindow() },
         };
-        self.results.open(text, image, &origin)
+        self.results.open(read, image, &origin)
     }
 
     pub fn merge_state(&self, mut state: State) -> State {

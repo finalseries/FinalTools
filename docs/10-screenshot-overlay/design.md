@@ -68,6 +68,29 @@ window with the picture on the left and its text on the right; the line between 
 fits its side. The capture closes. If nothing is found, or it fails or is cancelled, the bar comes back
 with every mark. If there are marks that were not exported, it asks before it starts.
 
+### The window of the result
+
+Above the text and the picture is a row of menus; below them are the number of characters and lines, the language that
+was read, and 复制全部.
+
+| Menu | What it does |
+| --- | --- |
+| 语言 | Reads the same picture again in another installed language. |
+| 版面 | Puts the words together again without reading: as the lines stand, as paragraphs, in one line, as a table with tabs between its columns, or with the spaces kept. |
+| 整理 | Blank lines, spaces, full-width letters, Chinese marks, upper and lower case, simplified and traditional characters. Of the selection if there is one, else of everything. |
+| 提取 | The links, mail addresses and phone numbers in the text; choosing one copies it. |
+| 设置 | Copy at once, show the picture, frame the words in it, the size of the text. |
+
+Each change of the text is one step for Ctrl+Z. A language and a layout count for the window alone until 以后都用 is
+chosen in their menu; the items of 设置 are kept at once. The same five preferences are on the settings page 截图与贴图,
+under the names `ocr_layout`, `ocr_copy`, `ocr_picture`, `ocr_marks` and `ocr_size`, beside the language that was there
+before. The helper sends a change to the host, which alone writes the file; a backup from before these keys is read
+with their defaults.
+
+The words, their places and the layouts are in `ft-shot-core`, `ocr/page.rs` and `ocr/tidy.rs`; the window in
+`ft-screenshot`, `result_window/`. Reading stays the system's own and on this computer: nothing is sent anywhere, so
+there is no translation and no search here.
+
 ### The pins' own window
 
 贴图管理 in the input window lists every pin with a small picture. Each can be shown or hidden, found (it comes to the
@@ -104,8 +127,8 @@ The questions before a loss and the system's colour dialog are still Win32 windo
 | Border, handles, the labels for size and hints | `ft-screenshot`, `overlay/frame.rs` |
 | Mouse, wheel and keys on the bar and the layers | `ft-screenshot`, `overlay/interaction.rs` |
 
-The preferences that go between the host and the helper gained a strength for redactions, and the host can ask for the
-pins' window, so the protocol's version is 12 (`ft-shot-core`, `wire.rs`). Host and helper of different versions do not work together. No dependency was added.
+The preferences that go between the host and the helper gained a strength for redactions, the host can ask for the
+pins' window, and the preferences of recognition go both ways, so the protocol's version is 13 (`ft-shot-core`, `wire.rs`). Host and helper of different versions do not work together. No dependency was added.
 
 ## 9. Looking at it
 
