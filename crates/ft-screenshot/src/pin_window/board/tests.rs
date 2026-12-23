@@ -717,6 +717,13 @@ fn the_manager_lists_every_pin_and_works_on_hidden_ones() {
     assert!(!b.view(second).topmost && b.view(second).user_hidden);
     key(&mut b, VK_RETURN);
     assert!(b.view(second).visible());
+    // The pin, which is not on top, can come over the list. The list is on top
+    // again when the person returns to it.
+    let on_top = || unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    assert!(!on_top());
+    let active = WPARAM(WA_ACTIVE as usize);
+    unsafe { SendMessageW(h, WM_ACTIVATE, Some(active), None) };
+    assert!(on_top());
     key(&mut b, VK_DOWN);
     key(&mut b, VK_SPACE);
     assert!(b.view(first).user_hidden);

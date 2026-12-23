@@ -103,7 +103,6 @@ pub fn active_again() {
     if let Some((follow, _)) = DEFAULT_HOOKS.with(Cell::get) {
         follow();
         pull();
-        super::dirty();
     }
 }
 

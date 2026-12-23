@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    div, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    canvas, div, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
     FontWeight, Focusable, Hsla, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
@@ -336,6 +336,10 @@ pub struct Centre {
     focus_given: Option<(Id, u32)>,
     scroll: ScrollHandle,
     nav_scroll: ScrollHandle,
+    /// The page the column last showed as selected.
+    nav_selected: Option<u32>,
+    /// The button to bring into sight in the frame being made.
+    reveal: Option<Id>,
     logo: Option<(u32, Picture)>,
     /// The box in the top row.
     search: Entity<TextField>,
@@ -517,6 +521,28 @@ struct Line {
     notes: Vec<usize>,
 }
 
+/// Laid over a child of what `scroll` scrolls: once it is placed, the least scrolling that brings it whole into sight.
+fn into_sight(scroll: &ScrollHandle) -> impl IntoElement {
+    const ROOM: Pixels = px(8.0);
+    let scroll = scroll.clone();
+    canvas(
+        move |at: Bounds<Pixels>, window, _| {
+            let seen = scroll.bounds();
+            let up = (seen.bottom() - ROOM - at.bottom()).min(px(0.0));
+            let down = (seen.top() + ROOM - at.top() - up).max(px(0.0));
+            let by = up + down;
+            if by != px(0.0) {
+                scroll.set_offset(scroll.offset() + point(px(0.0), by));
+                // This frame is placed already.
+                window.on_next_frame(|window, _| window.refresh());
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// How a page's items lie on it, top to bottom.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Part {
@@ -541,14 +567,13 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
         let mut run = std::mem::take(run);
         let is_text = |at: &usize| matches!(items[*at], Item::Text { .. });
         let setting = |at: &usize| matches!(items[*at], Item::Switch { .. } | Item::Choice { .. } | Item::Field { .. } | Item::Hotkey { .. });
-        let acted_on = run.windows(2).any(|w| is_text(&w[0]) && matches!(items[w[1]], Item::Buttons(_)));
-        if !run.iter().any(setting) && !acted_on {
+        let acted_on = |i: usize| is_text(&run[i]) && run.get(i + 1).is_some_and(|next| matches!(items[*next], Item::Buttons(_)));
+        let Some(first) = (0..run.len()).find(|&i| setting(&run[i]) || acted_on(i)) else {
             out.push((std::mem::take(apart), Part::Loose(run)));
             return;
-        }
+        };
         // What stands before the card's first setting belongs to none: buttons of the list above, a text about the block.
-        let first = (0..run.len()).find(|i| setting(&run[*i]) || (is_text(&run[*i]) && run.get(i + 1).is_some_and(|next| matches!(items[*next], Item::Buttons(_)))));
-        let rest = run.split_off(first.unwrap_or(0));
+        let rest = run.split_off(first);
         if !run.is_empty() {
             out.push((std::mem::take(apart), Part::Loose(run)));
         }
@@ -634,6 +659,8 @@ impl Centre {
             focus_given: None,
             scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
+            nav_selected: None,
+            reveal: None,
             logo: None,
             search,
             _search_heard: [typed, got, lost],
@@ -696,6 +723,12 @@ impl Centre {
         cx.stop_active_drag(window);
         cx.notify();
         true
+    }
+
+    /// The field that has the keyboard holds text its input method has not committed.
+    fn composing(&self, window: &Window, cx: &App) -> bool {
+        let fields = self.fields.values().map(|slot| &slot.field).chain([&self.search]);
+        fields.map(|f| f.read(cx)).any(|f| f.composing() && f.focus_handle(cx).is_focused(window))
     }
 
     /// Every field of the scene exists and holds what the host last put in it.
@@ -777,14 +810,19 @@ impl Centre {
     }
 
     /// The column of pages.
-    fn nav(&self, scene: &Scene, look: &Look) -> impl IntoElement {
+    fn nav(&mut self, scene: &Scene, look: &Look) -> impl IntoElement {
         let t = look.t;
+        // A page newly selected is brought into sight; the same one leaves the column where the person scrolled it.
+        let selected = scene.nav.iter().flat_map(|g| &g.pages).find(|p| p.selected).map(|p| p.key);
+        let reveal = std::mem::replace(&mut self.nav_selected, selected) != selected;
         let groups = scene.nav.iter().map(|g| {
             let rows = g.pages.iter().map(|p| {
                 let (host, key) = (self.host.clone(), p.key);
                 let (first, second): (Hsla, Hsla) = if p.selected { (look.on_accent, look.on_accent) } else { (t.text.into(), t.secondary.into()) };
                 option(("ft-nav", key as usize), look, p.selected, move |_| host.event(Event::Page(key)))
                     .debug_selector(move || format!("ft-nav-{key}"))
+                    .relative()
+                    .children((p.selected && reveal).then(|| into_sight(&self.nav_scroll)))
                     .h(px(if p.note.is_empty() { NAV_ROW } else { NAV_ROW_TWO }))
                     .flex_none()
                     .flex()
@@ -879,6 +917,8 @@ impl Centre {
                 let named = self.focus_given.is_some_and(|(given, _)| given == id) && focus.is_focused(window);
                 Self::shape(base(pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id)))), on_card, &t)
                     .track_focus(&focus)
+                    .relative()
+                    .children((self.reveal == Some(id)).then(|| into_sight(&self.scroll)))
                     .when(named, |d| d.border_color(look.accent))
                     .text_color(t.text)
                     .hover(|s| glass::lit(s, &t, if on_card { look.hover } else { look.raised_hover }))
@@ -1266,16 +1306,6 @@ impl Centre {
     }
 }
 
-/// Whether button `id` is in `part`.
-fn has_button(part: &Part, items: &[Item], id: Id) -> bool {
-    let has = |at: usize| matches!(&items[at], Item::Buttons(buttons) if buttons.iter().any(|b| b.id == id));
-    match part {
-        Part::Card(lines) => lines.iter().filter_map(|l| l.buttons).any(has),
-        Part::Loose(run) => run.iter().copied().any(has),
-        Part::Title(_) | Part::Own(_) => false,
-    }
-}
-
 impl Render for Centre {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::of(Theme::of(cx));
@@ -1313,22 +1343,15 @@ impl Render for Centre {
                 window.focus(&focus, cx);
             }
         }
-        // The page's children, top to bottom: the title, then each part that draws something. The scroll handle names
-        // them by their place.
+        self.reveal = scene.focus.filter(|_| asked).map(|(id, _)| id);
+        // The page's children, top to bottom: the title, then each part that draws something.
         let title = (!scene.title.is_empty()).then(|| div().px(px(2.0)).pb(px(4.0)).text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title)).into_any_element());
-        let mut wanted = None;
         let mut children: Vec<AnyElement> = title.into_iter().collect();
         for (apart, part) in parts(&scene.items) {
             let Some(made) = self.part(&part, &scene, &look, window, cx) else { continue };
-            if scene.focus.is_some_and(|(id, _)| has_button(&part, &scene.items, id)) {
-                wanted = Some(children.len());
-            }
             // More room above a block than between the parts of one.
             let apart = apart && !children.is_empty();
             children.push(div().when(apart, |d| d.pt(px(10.0))).child(made).into_any_element());
-        }
-        if let (true, Some(child)) = (asked, wanted) {
-            self.scroll.scroll_to_item(child);
         }
         let host = self.host.clone();
         let page = div()
@@ -1372,7 +1395,10 @@ impl Render for Centre {
                     return;
                 }
                 if event.keystroke.key == "escape" && !m.modified() {
-                    this.host.event(Event::Leave);
+                    // During a composition Esc is the input method's.
+                    if !this.composing(window, cx) {
+                        this.host.event(Event::Leave);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -1418,6 +1444,8 @@ mod tests {
         found: Cell<bool>,
         on: Cell<bool>,
         focus: Cell<Option<(Id, u32)>>,
+        /// More pages, and more settings on the card, than any window shows.
+        long: Cell<bool>,
         told: RefCell<Vec<Event>>,
     }
 
@@ -1436,11 +1464,16 @@ mod tests {
             if self.found.get() {
                 nav.clear();
             }
-            let items = vec![
+            if self.long.get() {
+                nav[1].pages.extend((3..90).map(|key| page(key, "更多")));
+            }
+            let more = (0..if self.long.get() { 90 } else { 0 }).map(|i| Item::Switch { id: 100 + i, label: "更多".to_string(), on: false });
+            let mut items = vec![
                 Item::Field { id: FIELD, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true, limit: Some(3) },
                 Item::Switch { id: SWITCH, label: "开关".to_string(), on: self.on.get() },
                 Item::Buttons(vec![Button::new(CANCEL, "取消"), Button::new(OK, "移除")]),
             ];
+            items.splice(1..1, more);
             Rc::new(Scene { chip: "设置".to_string(), nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get() })
         }
 
@@ -1527,6 +1560,57 @@ mod tests {
         host.told();
         cx.simulate_keystrokes("escape");
         assert_eq!(host.told(), [Event::Escape(FIELD)]);
+    }
+
+    /// Esc while an input method composes ends the composition: the window stays, whichever field has it.
+    #[gpui::test]
+    fn escape_during_a_composition_does_not_leave(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        let (host, view, mut cx) = shown(cx);
+        let page_field = view.read_with(&cx, |this, _| this.fields[&FIELD].field.clone());
+        let search = view.read_with(&cx, |this, _| this.search.clone());
+        for field in [search, page_field] {
+            field.update_in(&mut cx, |f, window, cx| {
+                window.focus(&f.focus_handle(cx), cx);
+                f.replace_and_mark_text_in_range(None, "wai", None, window, cx);
+            });
+            cx.run_until_parked();
+            host.told();
+            assert!(field.read_with(&cx, |f, _| f.composing()));
+            cx.simulate_keystrokes("escape");
+            assert_eq!(host.told(), []);
+            field.update_in(&mut cx, |f, window, cx| f.unmark_text(window, cx));
+        }
+    }
+
+    /// Whether what is drawn under `selector` is whole inside the window.
+    fn in_sight(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+        let height = cx.update(|window, _| window.viewport_size().height);
+        cx.debug_bounds(selector).is_some_and(|b| b.top() >= px(0.0) && b.bottom() <= height)
+    }
+
+    /// Longer than the window, the column follows the selected page, and the page the button the host names, wherever
+    /// on its card that is; a column the person scrolled stays while the same page is selected.
+    #[gpui::test]
+    fn the_selected_page_and_the_named_button_are_brought_into_sight(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shown(cx);
+        host.long.set(true);
+        redraw(&view, &mut cx);
+        assert!(!in_sight(&mut cx, "ft-nav-89") && !in_sight(&mut cx, "ft-item-10"));
+        host.shown.set(89);
+        host.focus.set(Some((OK, 1)));
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        assert!(in_sight(&mut cx, "ft-nav-89") && in_sight(&mut cx, "ft-item-10"));
+        view.update(&mut cx, |this, _| this.nav_scroll.set_offset(Point::default()));
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        assert!(in_sight(&mut cx, "ft-nav-0") && !in_sight(&mut cx, "ft-nav-89"));
+        host.shown.set(0);
+        host.shown.set(88);
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        assert!(in_sight(&mut cx, "ft-nav-88"));
     }
 
     fn note(text: &str) -> Item {

@@ -176,13 +176,28 @@ impl Layout {
         })
     }
 
-    /// Where the list is when the middle of the thumb is dragged here.
-    fn dragged(&self, y: i32) -> i32 {
+    fn on_thumb(&self, y: i32) -> bool {
+        (self.thumb()).is_some_and(|thumb| (thumb.top..thumb.bottom).contains(&y))
+    }
+
+    /// How far below its top the thumb is taken. Beside it, on the track, it is
+    /// taken by its middle.
+    fn grab(&self, y: i32) -> i32 {
         let Some(thumb) = self.thumb() else { return 0 };
-        let height = thumb.bottom - thumb.top;
-        let room = (self.page() - height).max(1);
-        let top = (y - self.list().top - height / 2).clamp(0, room);
-        top * self.longest() / room
+        if self.on_thumb(y) {
+            y - thumb.top
+        } else {
+            (thumb.bottom - thumb.top) / 2
+        }
+    }
+
+    /// Where the list is when the thumb, taken there, is dragged here.
+    fn dragged(&self, y: i32, grab: i32) -> i32 {
+        let Some(thumb) = self.thumb() else { return 0 };
+        let room = (self.page() - (thumb.bottom - thumb.top)).max(1);
+        let top = (y - self.list().top - grab).clamp(0, room);
+        // The same rounding as `thumb`, up: no movement leaves the list still.
+        (top * self.longest() + room - 1) / room
     }
 
     /// The least scrolling that brings a whole row into sight.
@@ -228,6 +243,7 @@ struct State {
     selected: Cell<usize>,
     hover: Cell<Option<Target>>,
     pressed: Cell<Option<Target>>,
+    grab: Cell<i32>,
     wheel: Cell<i32>,
     events: RefCell<VecDeque<Event>>,
 }
@@ -296,6 +312,7 @@ impl Manager {
                 selected: Cell::new(0),
                 hover: Cell::new(None),
                 pressed: Cell::new(None),
+                grab: Cell::new(0),
                 wheel: Cell::new(0),
                 events: RefCell::default(),
             });
@@ -327,6 +344,12 @@ impl Manager {
             let _ = ShowWindow(self.hwnd(), show);
             let _ = SetForegroundWindow(self.hwnd());
         }
+    }
+
+    /// Lets a pin that is not kept on top come over this window. It is on top
+    /// again once it is active.
+    pub fn yield_top(&self) {
+        self.state.keep_on_top(false);
     }
 
     pub fn event(&self) -> Option<Event> {
@@ -407,6 +430,14 @@ impl State {
             dpi: dpi as i32,
             rows: self.rows.borrow().len(),
             scroll: self.scroll.get(),
+        }
+    }
+
+    fn keep_on_top(&self, on: bool) {
+        let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            let _ = SetWindowPos(self.frame, Some(after), 0, 0, 0, 0, flags);
         }
     }
 
@@ -750,6 +781,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => s.scroll_to(s.scroll.get()),
         WM_CLOSE => s.send(Event::Close),
+        // https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-activate
+        WM_ACTIVATE => {
+            if w.0 as u32 & 0xFFFF != WA_INACTIVE {
+                s.keep_on_top(true);
+            }
+            return crate::session_message(h, m, w, l);
+        }
         WM_KEYDOWN if s.key(VIRTUAL_KEY(w.0 as u16)) => (),
         WM_LBUTTONDOWN => {
             let at = point(l);
@@ -757,8 +795,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let target = layout.at(at);
             s.pressed.set(target);
             match target {
-                Some(Target::Scroll) => s.scroll_to(layout.dragged(at.y)),
-                Some(Target::Row(i) | Target::Act(i, _)) => s.select(i),
+                Some(Target::Scroll) => {
+                    s.grab.set(layout.grab(at.y));
+                    // On the thumb itself nothing moves yet.
+                    if !layout.on_thumb(at.y) {
+                        s.scroll_to(layout.dragged(at.y, s.grab.get()));
+                    }
+                }
+                // Without scrolling: the button is let go where it was pressed.
+                Some(Target::Row(i) | Target::Act(i, _)) => s.selected.set(i),
                 _ => (),
             }
             if target.is_some() {
@@ -780,7 +825,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let at = point(l);
             let layout = s.layout();
             if s.pressed.get() == Some(Target::Scroll) {
-                s.scroll_to(layout.dragged(at.y));
+                s.scroll_to(layout.dragged(at.y, s.grab.get()));
             } else {
                 s.hover(layout.at(at));
             }
@@ -886,7 +931,18 @@ mod tests {
         assert_eq!(layout(3, 0).longest(), 0);
         assert!(layout(3, 0).thumb().is_none());
         assert_eq!(l.longest(), 20 * ROW - l.page());
-        assert_eq!((l.dragged(-99), l.dragged(9999)), (0, l.longest()));
+        assert_eq!((l.dragged(-99, 0), l.dragged(9999, 0)), (0, l.longest()));
+        // Wherever the thumb is taken, it stays under the pointer.
+        for scroll in [0, 137, 700, l.longest()] {
+            let l = layout(20, scroll);
+            let thumb = l.thumb().unwrap();
+            for y in [thumb.top, thumb.top + 5, thumb.bottom - 1] {
+                let still = layout(20, l.dragged(y, l.grab(y)));
+                assert_eq!(still.thumb().unwrap().top, thumb.top);
+            }
+            let middle = (thumb.bottom - thumb.top) / 2;
+            assert_eq!(l.grab(thumb.top - 1), middle);
+        }
         // Only as far as is needed for the row to be whole.
         assert_eq!(l.reach(2), 0);
         assert_eq!(l.reach(19), l.longest());

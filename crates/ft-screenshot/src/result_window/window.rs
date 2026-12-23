@@ -44,7 +44,7 @@ use windows::{
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.OcrResult");
 const TITLE: PCWSTR = w!("文字识别结果");
 const COPY: usize = 100;
-/// The gap between the sides, in logical pixels, and the least of each side.
+/// The gap between the sides, in logical pixels, and the least of the text's.
 const DIVIDER: i32 = 7;
 const LEAST: i32 = 180;
 // https://learn.microsoft.com/windows/win32/dataxchg/standard-clipboard-formats
@@ -708,8 +708,8 @@ impl State {
 
     /// The left edge of the divider. Neither side goes below its least width.
     fn divider(&self) -> i32 {
-        let (width, least) = (self.width(), self.px(LEAST));
-        let most = (width - self.px(DIVIDER) - least).max(0);
+        let (width, least) = (self.width(), self.px(picture::LEAST));
+        let most = (width - self.px(DIVIDER) - self.px(LEAST)).max(0);
         ((width as f32 * self.share.get()) as i32).clamp(least.min(most), most)
     }
 

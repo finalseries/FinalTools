@@ -10,12 +10,23 @@
 //! - The registration (https://learn.microsoft.com/en-us/windows/win32/shell/default-programs).
 //! - `ms-screenclip:` (https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-snipping-tool). Its options
 //!   are not read: every such address starts one capture, whatever a page or a program put in it.
+//! - A change of the associations is told by `SHCNE_ASSOCCHANGED`, "also be sent for registered protocols"
+//!   (https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotify), which
+//!   `SHChangeNotifyRegister` brings to a window
+//!   (https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotifyregister). No page
+//!   says that Settings sends it for every choice, so the standing is read at the page and at a capture as well.
 
 /// The address the system starts the program with.
 pub const SCHEME: &str = "ms-screenclip";
 /// The name under `RegisteredApplications` and the class the scheme is registered to, as the installer writes them.
 pub const NAME: &str = "FinalTools";
 pub const CLASS: &str = "FinalTools.ScreenClip";
+
+/// Sent to the launcher's window as an association changed; [`heard`] frees what came with it and posts
+/// [`WM_ASSOCIATIONS_READ`].
+pub const WM_ASSOCIATIONS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 35;
+/// The standing is to be read again.
+pub const WM_ASSOCIATIONS_READ: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 36;
 
 /// Whether an argument of the command line asks for a capture.
 pub fn asks(arg: &str) -> bool {
@@ -37,9 +48,13 @@ mod real {
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
     use windows::Win32::UI::Shell::{
-        ApplicationAssociationRegistration, IApplicationAssociationRegistration, ShellExecuteW, AL_EFFECTIVE, AT_URLPROTOCOL,
+        ApplicationAssociationRegistration, IApplicationAssociationRegistration, SHChangeNotification_Lock, SHChangeNotification_Unlock,
+        SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, ShellExecuteW, AL_EFFECTIVE, AT_URLPROTOCOL, SHCNE_ASSOCCHANGED,
+        SHCNRF_NewDelivery, SHCNRF_ShellLevel,
     };
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 
     pub fn standing(_: &std::path::Path) -> Standing {
         let name = HSTRING::from(NAME);
@@ -64,6 +79,45 @@ mod real {
         }
     }
 
+    /// The window hears of changed associations until this is dropped.
+    pub struct Watch(u32);
+
+    impl Watch {
+        pub fn start(hwnd: HWND) -> Option<Watch> {
+            // An empty list is the desktop, the root of the shell's names.
+            let mut root = ITEMIDLIST::default();
+            let entry = SHChangeNotifyEntry { pidl: &mut root, fRecursive: true.into() };
+            // SAFETY: one entry of this frame, which the call reads; the window is this thread's own.
+            let id = unsafe {
+                SHChangeNotifyRegister(hwnd, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_ASSOCCHANGED.0 as i32, super::WM_ASSOCIATIONS, 1, &entry)
+            };
+            if id == 0 {
+                crate::util::log("screenshot: changes of the default programs are not told; they are read at the page and at a capture");
+            }
+            (id != 0).then_some(Watch(id))
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            // SAFETY: the registration made above, once.
+            let _ = unsafe { SHChangeNotifyDeregister(self.0) };
+        }
+    }
+
+    /// The message's shared memory is taken and given back unread: which association changed is asked of the system.
+    pub fn heard(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+        // SAFETY: the two numbers of a WM_ASSOCIATIONS as they came; a lock that was refused is not unlocked. Then a
+        // message without data to the program's own window.
+        unsafe {
+            let lock = SHChangeNotification_Lock(HANDLE(wp.0 as *mut _), lp.0 as u32, None, None);
+            if !lock.is_invalid() {
+                let _ = SHChangeNotification_Unlock(lock);
+            }
+            let _ = PostMessageW(Some(hwnd), super::WM_ASSOCIATIONS_READ, WPARAM(0), LPARAM(0));
+        }
+    }
+
     pub fn open_settings(registered: bool) -> bool {
         let page = HSTRING::from(super::settings_page(registered));
         // SAFETY: constant strings that outlive the call. Values above 32 are successes (ShellExecuteW's page).
@@ -71,10 +125,21 @@ mod real {
     }
 }
 
-/// Test builds: the standing is a file of the test's data folder, and no Settings page opens.
+/// Test builds: the standing is a file of the test's data folder, no Settings page opens, and nothing is watched.
 #[cfg(feature = "desktop-tests")]
 mod real {
     use super::Standing;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+
+    pub struct Watch;
+
+    impl Watch {
+        pub fn start(_: HWND) -> Option<Watch> {
+            None
+        }
+    }
+
+    pub fn heard(_: HWND, _: WPARAM, _: LPARAM) {}
 
     pub fn standing(data_dir: &std::path::Path) -> Standing {
         let text = std::fs::read_to_string(data_dir.join(super::TEST_FILE)).unwrap_or_default();
@@ -91,7 +156,7 @@ mod real {
 #[cfg(feature = "desktop-tests")]
 pub const TEST_FILE: &str = "default-screenshot.txt";
 
-pub use real::{open_settings, standing};
+pub use real::{heard, open_settings, standing, Watch};
 
 /// FinalTools' own page when Windows knows it, else the list of every program.
 fn settings_page(registered: bool) -> String {

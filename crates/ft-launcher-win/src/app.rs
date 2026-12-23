@@ -368,6 +368,8 @@ thread_local! {
     static HOTKEY_EDITS: Cell<u64> = const { Cell::new(0) };
     /// The rows as last read, for the hub's answer while the app state is in use.
     static LAST_HOTKEYS: Cell<Option<settings::HotkeysNow>> = const { Cell::new(None) };
+    /// The take-back hook was wanted and could not be put in.
+    static TAKE_BACK_FAILED: Cell<bool> = const { Cell::new(false) };
     /// Approval bytes off the observed rule that were logged already, so one value is logged once, not at every read.
     static UNKNOWN_APPROVAL_LOGGED: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     /// Test builds only: the tray menu's labels after a context-menu seam call.
@@ -763,7 +765,6 @@ pub fn run(opts: Options) -> i32 {
     // SAFETY: plain query on our window.
     set_edit_font(unsafe { GetDpiForWindow(h.hwnd) });
     let user_items = user_item_paths();
-    take_back_follow();
     announce_hotkeys();
     with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
     links.settings.attach(h.hwnd, WM_SETTINGS);
@@ -1048,7 +1049,6 @@ fn apply_prefs(p: Prefs) {
     if let Some(now) = quiet_current() {
         settings::quiet_changed(&now);
     }
-    take_back_follow();
     guard_evaluate("preferences changed");
     if let Some(now) = hotkeys_current() {
         settings::hotkeys_changed(&now);
@@ -2212,7 +2212,7 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
         .and_then(|f| f.take(backup::SIZE_CAP + 1).read_to_end(&mut bytes))
         .map_err(|e| refused(ImportError::Unread(e.to_string())))?;
     let (b, section) = backup::decode_with_screenshot(&bytes).map_err(refused)?;
-    let screenshot = section.as_deref().map(|s| shot_settings::validate_import(&b, s)).transpose().map_err(refused)?;
+    let screenshot = section.as_deref().map(|s| shot_settings::validate_import(&b, s, shot_settings::chosen())).transpose().map_err(refused)?;
     let Some(limits) = LimitsStep::of(&b.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let base = if limits.removes() { backup::text::IMPORT_ASK_REMOVING } else { backup::text::IMPORT_ASK };
     if !confirm(&format!("{base}{}", limits.ask_line())) {
@@ -3512,6 +3512,7 @@ fn announce(slot: HotkeySlot, row: table::Row) {
             // The summon always wins an equal pair, so its row is held or taken.
             let ok = matches!(status, RowStatus::Registered(_));
             log(&format!("hotkey {name} registered: {ok}"));
+            take_back_follow();
             // Taken back from the program that holds it: it works, so nothing is said.
             dispatch(Event::HotkeyRegistered { ok: ok || with(|a| a.take_back.is_some()).unwrap_or(false) });
         }
@@ -4051,6 +4052,8 @@ fn guard_run(why: &str) {
     #[cfg(feature = "desktop-tests")]
     GUARD_RUNS.with(|c| c.set(c.get() + 1));
     if let ft_prefs_core::dnd::Evaluated::Done { block, reconciled } = &done {
+        // Every change of the summon's row is followed by an evaluation.
+        take_back_follow();
         take_back_aim(*block);
         for (slot, e) in &reconciled.lost {
             log(&format!("hotkeys: {} lost on return ({why}): error {}", slot_name(*slot), e.code));
@@ -4089,10 +4092,20 @@ fn take_back_aim(block: ft_prefs_core::dnd::Block) {
     });
 }
 
-/// The hook in or out, as the preferences say. Which combination it takes is the next evaluation's to say.
+/// The hook in or out: in while the switch is on and another program holds the summon's combination. Which combination
+/// it takes is the next evaluation's to say.
 fn take_back_follow() {
-    let Some((on, has)) = with(|a| (a.prefs.take_back_summon, a.take_back.is_some())) else { return };
-    if on == has {
+    let Some((on, has)) = with(|a| {
+        let taken = matches!(a.table.row(HotkeySlot::Summon).status, RowStatus::Unavailable(Why::Taken | Why::Lost));
+        (a.prefs.take_back_summon && taken, a.take_back.is_some())
+    }) else {
+        return;
+    };
+    if !on {
+        TAKE_BACK_FAILED.set(false);
+    }
+    // One that could not be put in is not tried at every evaluation.
+    if on == has || TAKE_BACK_FAILED.get() {
         return;
     }
     let hook = if on {
@@ -4100,6 +4113,7 @@ fn take_back_follow() {
             Ok(t) => Some(t),
             Err(e) => {
                 log(&format!("hotkeys: the take-back hook could not be put in ({e})"));
+                TAKE_BACK_FAILED.set(true);
                 return;
             }
         }
@@ -4140,7 +4154,6 @@ fn take_back_apply(on: bool) -> Result<settings::HotkeysNow, String> {
             }
         }
     }
-    take_back_follow();
     guard_evaluate("take back changed");
     write_test_state();
     hotkeys_current().ok_or_else(not_saved)
@@ -5943,6 +5956,15 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             on_taken();
             Some(LRESULT(0))
         }
+        crate::snip::WM_ASSOCIATIONS => {
+            // It may come inside any call that lets sent messages in: only noted here.
+            crate::snip::heard(handles().hwnd, wp, lp);
+            Some(LRESULT(0))
+        }
+        crate::snip::WM_ASSOCIATIONS_READ => {
+            shot_settings::follow_system();
+            Some(LRESULT(0))
+        }
         crate::guard::WM_GUARD => {
             guard_run("event");
             Some(LRESULT(0))
@@ -6194,6 +6216,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_DESTROY => {
             shot::stop();
+            shot_settings::stop();
             crate::guard::close();
             drop(with(|a| a.take_back.take()));
             update::stop();

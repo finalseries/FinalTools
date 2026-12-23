@@ -11,7 +11,7 @@ use ft_prefs_core::{
     keyname::{self, OemNames},
     table::{Edited, SaveRefused, Slot, Status},
 };
-use ft_shot_core::settings::{Context, Document, Error, Key, Settings};
+use ft_shot_core::settings::{Context, Document, Error, Settings};
 use crate::{
     snip::{self, Standing},
     util::log,
@@ -177,7 +177,14 @@ impl FileSettings {
     }
 }
 
-pub(super) fn validate_import(b: &Backup, text: &str) -> Result<Settings, ImportError> {
+/// Whether FinalTools is the system's screenshot program now.
+pub(super) fn chosen() -> bool {
+    follow_system();
+    with(|a| a.screenshot.standing.chosen).unwrap_or(false)
+}
+
+/// `chosen` decides the capture's combination when the file names none: that one must be free as well.
+pub(super) fn validate_import(b: &Backup, text: &str, chosen: bool) -> Result<Settings, ImportError> {
     let invalid = |name: &str, why| ImportError::Invalid {
         item: Item::Member(name.into()),
         why,
@@ -188,9 +195,11 @@ pub(super) fn validate_import(b: &Backup, text: &str) -> Result<Settings, Import
     })?;
     let mut taken = vec![b.launcher.hotkey, b.clipboard.hotkey];
     taken.extend(b.prefs.command_hotkeys.iter().map(|c| c.hotkey));
-    for ((key, _), value) in ACTIONS.iter().zip(keys(&next)) {
-        if let Some(name) = value.filter(|name| *key != Key::CaptureKey || *name != CLEARED) {
-            let hk = parse(name).ok_or_else(|| invalid(key.label(), Why::Malformed))?;
+    for (i, ((key, _), hk)) in ACTIONS.iter().zip(hotkeys(&next, chosen)).enumerate() {
+        if unusable(i, keys(&next)[i]) {
+            return Err(invalid(key.label(), Why::Malformed));
+        }
+        if let Some(hk) = hk {
             if taken.contains(&hk) {
                 return Err(invalid(key.label(), Why::Duplicate));
             }
@@ -219,9 +228,19 @@ pub(super) fn install() {
     centre::screenshot::install_default(follow_system, choose_default);
     centre::screenshot::install_languages(ask_languages);
     register();
+    ASSOCIATIONS.with(|w| w.replace(snip::Watch::start(handles().hwnd)));
     if let Some(text) = with(|a| a.screenshot.notice.take()).flatten() {
         place_notice(&text);
     }
+}
+
+/// Before the window goes.
+pub(super) fn stop() {
+    ASSOCIATIONS.with(|w| w.take());
+}
+
+thread_local! {
+    static ASSOCIATIONS: std::cell::RefCell<Option<snip::Watch>> = const { std::cell::RefCell::new(None) };
 }
 
 fn ask_languages() -> Languages {
@@ -250,9 +269,9 @@ fn first_time(told: &mut std::collections::HashSet<String>, language: Option<&st
     language.is_some_and(|tag| told.insert(tag.to_ascii_lowercase()))
 }
 
-/// Whether FinalTools is the system's screenshot program, read again: as the page is entered or active again and as the
-/// system starts a capture. A capture key the person has not set follows it.
-fn follow_system() {
+/// Whether FinalTools is the system's screenshot program, read again: as an association changes, as the page is entered
+/// or active again and as the system starts a capture. A capture key the person has not set follows it.
+pub(super) fn follow_system() {
     let changed = with(|a| {
         let now = snip::standing(a.store.dir());
         let before = std::mem::replace(&mut a.screenshot.standing, now);
@@ -448,6 +467,7 @@ pub(super) fn test_command(id: usize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_shot_core::settings::Key;
     use ft_shot_core::settings::Format;
 
     #[test]
@@ -483,19 +503,31 @@ mod tests {
         let text = values.backup().unwrap();
         let exported = ft_prefs_core::backup::export_with_screenshot(&b, &text).unwrap();
         let (host, section) = ft_prefs_core::backup::decode_with_screenshot(exported.as_bytes()).unwrap();
-        assert_eq!(validate_import(&host, &section.unwrap()).unwrap(), values);
+        assert_eq!(validate_import(&host, &section.unwrap(), false).unwrap(), values);
         assert_eq!(
             ft_prefs_core::backup::decode_with_screenshot(ft_prefs_core::backup::encode(&b).as_bytes())
                 .unwrap()
                 .1,
             None
         );
-        assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", "")).is_err());
-        assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0")).is_err());
+        assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", ""), false).is_err());
+        assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0"), false).is_err());
+        // The capture's own combination when the file names none, which another action has here.
+        #[cfg(not(feature = "desktop-tests"))]
+        {
+            values.capture_key = None;
+            values.ocr_key = Some("Ctrl+1".into());
+            assert!(validate_import(&b, &values.backup().unwrap(), false).is_err());
+            assert_eq!(validate_import(&b, &values.backup().unwrap(), true).unwrap(), values);
+            values.ocr_key = Some("Alt+Shift+S".into());
+            assert!(validate_import(&b, &values.backup().unwrap(), true).is_err());
+            assert_eq!(validate_import(&b, &values.backup().unwrap(), false).unwrap(), values);
+            values.capture_key = Some("Ctrl+Alt+Shift+F9".into());
+        }
         values.ocr_key.clone_from(&values.capture_key);
-        assert!(validate_import(&b, &values.backup().unwrap()).is_err());
+        assert!(validate_import(&b, &values.backup().unwrap(), false).is_err());
         values.ocr_key = Some(keyname::text(b.launcher.hotkey, &OemNames::NONE));
-        assert!(validate_import(&b, &values.backup().unwrap()).is_err());
+        assert!(validate_import(&b, &values.backup().unwrap(), false).is_err());
     }
 
     #[test]

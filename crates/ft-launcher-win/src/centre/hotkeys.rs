@@ -106,7 +106,7 @@ pub mod text {
     pub const HISTORY: &str = "剪贴板历史快捷键";
     pub const DEFAULT: &str = "恢复默认";
     pub const TAKE_BACK: &str = "被其他程序占用时抢回呼出快捷键";
-    pub const TAKE_BACK_NOTE: &str = "开启后，FinalTools 会先于其他程序收到呼出快捷键，即使它已被占用。为此会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。";
+    pub const TAKE_BACK_NOTE: &str = "开启后，呼出快捷键被其他程序占用时，FinalTools 会先收到它。只在被占用期间使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。";
     pub const TAKE_BACK_FAILED: &str = "无法启用抢回功能，呼出快捷键仍按原来的方式工作。";
     /// The summon's line while another program holds it and the hook takes it back.
     pub fn taken_back(hotkey: &str) -> String {
@@ -273,12 +273,13 @@ pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str
         let records = recording == Some(slot);
         out.push(Item::Hotkey { id: field, label: text::label(slot), text: field_part(row, records, &name), recording: records });
         out.push(kit::buttons([kit::button(default, text::DEFAULT)]));
-        let taken_back = slot == Slot::Summon && now.taking && said.is_none() && matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost));
+        let taken = matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost));
+        let taken_back = slot == Slot::Summon && now.taking && said.is_none() && taken;
         out.push(if taken_back { kit::note(&text::taken_back(&name)) } else { kit::warn(&line_for(row, said, &name)) });
         if slot == Slot::Summon {
             out.push(kit::switch(ID_TAKE_BACK, text::TAKE_BACK, now.take_back));
             out.push(kit::note(text::TAKE_BACK_NOTE));
-            if now.take_back && !now.taking {
+            if now.take_back && !now.taking && taken {
                 out.push(kit::warn(text::TAKE_BACK_FAILED));
             }
         }

@@ -159,6 +159,15 @@ const CONTROLS: [(Control, i32); 5] = [
     (Control::Fit, 72),
     (Control::Real, 72),
 ];
+/// What the controls need, in logical pixels.
+pub(super) const LEAST: i32 = {
+    let (mut sum, mut i) = (0, 0);
+    while i < CONTROLS.len() {
+        sum += CONTROLS[i].1;
+        i += 1;
+    }
+    sum
+};
 /// The strip with the controls below the picture.
 const STRIP: i32 = 34;
 

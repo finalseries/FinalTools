@@ -1,6 +1,6 @@
 //! 抢回呼出快捷键 (off by default): when another program holds the summon hotkey, a low-level keyboard hook sees the
 //! combination first, keeps it from that program and tells the launcher's window. The hook exists only while the person
-//! has the switch on; it compares each key-down with one combination and stores, logs and passes on nothing else.
+//! has the switch on and the combination could not be registered; it compares each key-down with one combination and stores, logs and passes on nothing else.
 //!
 //! How the window is told: the taken key is replaced by one nobody uses, F24 or another of F13 to F23, pressed with the
 //! modifiers that are down, and that combination is a hotkey of ours ([`RELAY_ID`]). A message posted from the hook
@@ -21,7 +21,8 @@
 //!   the modifiers went down in earlier events, so theirs is read with `GetAsyncKeyState`.
 //!
 //! Named limits: a window of an elevated program gives this program's hook no keys, and another program's hook may still
-//! come first. The combination as `RegisterHotKey` holds it, when it does, works on beside this.
+//! come first. A program that takes the combination by a hook of its own, without registering it, is not seen: the
+//! registration here succeeds then, and this hook stays out.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -59,8 +60,8 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static RELAY: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
-    /// The hook's thread: the main key whose press was taken and has not been released.
-    static HELD: Cell<Option<u16>> = const { Cell::new(None) };
+    /// The hook's thread: the main key while it is down.
+    static HELD: Cell<Option<Held>> = const { Cell::new(None) };
 }
 
 /// Never 0 for a combination with a main key.
@@ -71,6 +72,13 @@ pub fn pack(hk: Hotkey) -> u32 {
 pub fn unpack(v: u32) -> Hotkey {
     let has = |bit: u32| v & (1 << bit) != 0;
     Hotkey { ctrl: has(16), alt: has(17), shift: has(18), win: has(19), virtual_key: v as u16 }
+}
+
+/// The main key from its first key-down to its release: all of it goes the way its first key-down went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    vk: u16,
+    kept: bool,
 }
 
 /// What the procedure does with one key event.
@@ -84,18 +92,19 @@ enum Key {
 }
 
 /// One key event against the wanted combination. `pressed` is asked only for the wanted main key's first key-down.
-fn judge(wanted: u32, held: &mut Option<u16>, vk: u16, down: bool, pressed: impl FnOnce() -> Hotkey) -> Key {
-    if *held == Some(vk) {
+fn judge(wanted: u32, held: &mut Option<Held>, vk: u16, down: bool, pressed: impl FnOnce() -> Hotkey) -> Key {
+    if let Some(h) = held.filter(|h| h.vk == vk) {
         if !down {
             *held = None;
         }
-        return Key::Keep;
+        return if h.kept { Key::Keep } else { Key::Pass };
     }
-    if !down || wanted == 0 || unpack(wanted).virtual_key != vk || pack(pressed()) != wanted {
+    if !down || wanted == 0 || unpack(wanted).virtual_key != vk {
         return Key::Pass;
     }
-    *held = Some(vk);
-    Key::Take
+    let kept = pack(pressed()) == wanted;
+    *held = Some(Held { vk, kept });
+    if kept { Key::Take } else { Key::Pass }
 }
 
 fn is_down(vk: VIRTUAL_KEY) -> bool {
@@ -204,8 +213,9 @@ impl TakeBack {
     /// The combination taken from here on; `None`: every key passes. On the window's thread, whose hotkey the relay is.
     pub fn want(&mut self, hk: Option<Hotkey>) {
         let hk = hk.filter(|hk| may_take(*hk));
-        if let Some(hk) = hk {
-            self.relay_for(hk);
+        match hk {
+            Some(hk) => self.relay_for(hk),
+            None => self.drop_relay(),
         }
         WANTED.store(hk.map_or(0, pack), Ordering::Relaxed);
     }
@@ -237,7 +247,6 @@ impl TakeBack {
 impl Drop for TakeBack {
     fn drop(&mut self) {
         self.want(None);
-        self.drop_relay();
         // SAFETY: a message with no pointers to a thread this value started and has not joined.
         let told = unsafe { PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok();
         if let Some(t) = self.thread.take().filter(|_| told) {
@@ -306,9 +315,15 @@ mod tests {
         let wanted = pack(ALT_SPACE);
         let mut held = None;
         let bare = Hotkey { alt: false, ..ALT_SPACE };
+        assert_eq!(judge(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Pass);
         for pressed in [bare, Hotkey { ctrl: true, ..ALT_SPACE }, Hotkey { shift: true, ..ALT_SPACE }, Hotkey { win: true, ..ALT_SPACE }] {
             assert_eq!(judge(wanted, &mut held, 0x20, true, || pressed), Key::Pass, "{pressed:?}");
+            // Alt goes down while the key repeats: the program in front has the press, so it gets the rest of it.
+            assert_eq!(judge(wanted, &mut held, 0x20, true, || panic!("a repeat asks nothing")), Key::Pass);
+            assert_eq!(judge(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Pass);
         }
+        assert_eq!(judge(wanted, &mut held, 0x20, true, || ALT_SPACE), Key::Take, "the next press is a new one");
+        assert_eq!(judge(wanted, &mut held, 0x20, false, || panic!("a release")), Key::Keep);
         assert_eq!(judge(0, &mut held, 0x20, true, || panic!("nothing is wanted")), Key::Pass);
         assert_eq!(judge(wanted, &mut held, 0x41, true, || panic!("not the main key")), Key::Pass);
         assert_eq!(held, None);

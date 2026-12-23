@@ -388,6 +388,9 @@ impl PinBoard {
                 if let PinEffect::Show(ids) = shown {
                     self.show(ids, PinWindow::show);
                 }
+                if let Some(manager) = &self.manager {
+                    manager.yield_top();
+                }
                 return self.entries[&id].window.activate();
             }
             Event::Command(id, command) => {

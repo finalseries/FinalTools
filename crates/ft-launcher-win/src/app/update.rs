@@ -103,12 +103,14 @@ fn asked_to_show(text: &str, version: &str, now: u64) -> bool {
         .is_some_and(|(v, at)| v == version && at.parse::<u64>().is_ok_and(|at| at <= now && now - at <= SHOW_WITHIN_SECS))
 }
 
-/// This start follows an update the person asked for: its input window comes up. The note is removed whatever it says.
+/// This start follows an update the person asked for: its input window comes up. The note is removed whatever it says,
+/// and one that cannot be removed counts for nothing: it would bring the window up at every start.
 pub(super) fn show_after_update(version: &str, data_dir: &Path) -> bool {
     let file = data_dir.join(SHOW_FILE);
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
     if let Err(e) = std::fs::remove_file(&file) {
-        log(&format!("update: {SHOW_FILE} not removed ({e})"));
+        log(&format!("update: {SHOW_FILE} not removed ({e}); the window stays away"));
+        return false;
     }
     asked_to_show(&text, version, now_secs())
 }

@@ -472,8 +472,8 @@ The owner's request: another program that registered Alt+Space first should not 
 combination another program registered, so the switch 被其他程序占用时抢回呼出快捷键 on 快捷键 (`take_back_summon`, off by
 default) uses a low-level keyboard hook (`takeback.rs`).
 
-- **What it sees and keeps.** The hook exists only while the switch is on and the stored summon hotkey is of a usable
-  form. It compares each key with that one combination, swallows the main key's press and its release when they match,
+- **What it sees and keeps.** The hook exists only while the switch is on and the summon's row is refused as taken (at
+  start or on its return); it goes as soon as the row is held again. It compares each key with that one combination, swallows the main key's press and its release when they match,
   and passes everything else on at once. Nothing is stored, counted or logged about any other key.
 - **Its own thread.** The system calls the hook on the thread that set it and drops a hook that answers late
   (LowLevelKeyboardProc's page), so the hook has a thread with nothing else to do, and is set again every minute.
@@ -483,7 +483,8 @@ default) uses a low-level keyboard hook (`takeback.rs`).
   can be registered the launcher is told by a message and summons all the same, perhaps behind the window in front.
 - **The gates stay.** 免打扰 and the no-summon list are asked before anything is swallowed: where they say no, the key
   goes to the program in front, as REQ-420 and REQ-421 ask.
-- **What it cannot do.** The keys typed into a window of a program run as administrator do not reach the hook of one that
+- **What it cannot do.** A program that takes the combination by a hook of its own, without registering it, leaves the
+  registration here in place, so nothing says it is taken and the hook stays out. The keys typed into a window of a program run as administrator do not reach the hook of one that
   is not; the page says so.
 - Test builds take back only their own test hotkey, never Alt+Space.
 

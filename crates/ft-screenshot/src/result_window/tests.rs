@@ -589,7 +589,7 @@ fn the_picture_is_beside_the_text_and_both_sides_can_be_changed() {
     send(frame, WM_MOUSEMOVE, 1, at(was + 62));
     assert_eq!(width(pane), was + 60);
     send(frame, WM_MOUSEMOVE, 1, at(0));
-    assert!(width(pane) >= 180);
+    assert!(width(pane) >= 264);
     send(frame, WM_LBUTTONUP, 0, at(0));
     send(frame, WM_MOUSEMOVE, 0, at(was));
     assert!(width(pane) < was);
