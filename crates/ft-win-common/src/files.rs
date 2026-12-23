@@ -13,7 +13,9 @@ pub fn write_replace(path: &Path, text: &str) -> io::Result<()> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let make = |temp: PathBuf| match File::create_new(&temp) {
-        // Whatever has the name: for a folder Windows says that access is denied.
+        // Though it may be gone again by now.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+        // For a folder that has the name Windows says that access is denied.
         Err(_) if temp.symlink_metadata().is_ok() => None,
         made => Some(made.map(|file| (temp, file))),
     };

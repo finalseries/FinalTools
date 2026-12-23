@@ -86,6 +86,8 @@ pub(crate) struct Session {
     /// The last [`MAX_WRITTEN`] files this process wrote, the only ones a `Reveal` opens. Numbered in the same series as
     /// `files`.
     written: BTreeMap<FileId, PathBuf>,
+    /// The last one written that is not among them any more.
+    forgotten: Option<FileId>,
     next_file: u32,
     /// The requests the program is at work on, by a number of the host's own: an answer that comes after the panel closed
     /// cannot be taken for one to a newer request that the plug-in gave the same number.
@@ -118,6 +120,7 @@ impl Session {
             tree: None,
             files: BTreeMap::new(),
             written: BTreeMap::new(),
+            forgotten: None,
             next_file: 1,
             requests: HashMap::new(),
             next_request: 1,
@@ -434,7 +437,7 @@ impl Session {
                 self.next_file += 1;
                 self.written.insert(file, path);
                 if self.written.len() > MAX_WRITTEN {
-                    self.written.pop_first();
+                    self.forgotten = self.written.pop_first().map(|(oldest, _)| oldest);
                 }
                 WriteOutcome::Written { file, name }
             }
@@ -552,7 +555,7 @@ impl Session {
                 match self.written.get(&file) {
                     Some(path) => Action::Reveal { path: path.clone() },
                     // From before the ones that are kept, as far as can be told.
-                    None if self.written.len() == MAX_WRITTEN && self.written.first_key_value().is_some_and(|(oldest, _)| file < *oldest) => return Ok(None),
+                    None if self.forgotten.is_some_and(|last| file <= last) => return Ok(None),
                     None => return Err(Fault::Reveal(file)),
                 }
             }
@@ -1060,8 +1063,18 @@ mod tests {
     #[test]
     fn the_newest_files_written_are_kept_and_an_older_one_is_passed_over() {
         let mut s = opened();
+        // Never written, and numbered before all that are.
+        let given = drop_one(&mut s);
+        s.done();
         let mut first = None;
         for n in 0..MAX_WRITTEN + 10 {
+            if n == MAX_WRITTEN {
+                assert_eq!((s.written.len(), s.forgotten), (MAX_WRITTEN, None));
+                s.event(Event::Clicked { id: "x".into() });
+                handed(&mut s);
+                assert_eq!(s.receive(FromPlugin::Reveal { file: given }, &[]), Err(Fault::Reveal(given)), "all there may be, and none forgotten");
+                s.done();
+            }
             let write = FromPlugin::Write { request: RequestId(1), name: "a.png".into(), beside: None };
             let Ok(Some(Action::Write { request, .. })) = s.receive(write, b"x") else { panic!() };
             s.written(request, Ok(format!(r"C:\out\{n}.png").into()));
