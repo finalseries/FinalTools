@@ -49,8 +49,8 @@ impl Drop for Folder {
     }
 }
 
-/// What the end may take past the grace: the last read, and a machine busy with the other tests.
-const ENDING: Duration = Duration::from_secs(5);
+/// What the end may take past the grace.
+const ENDING: Duration = Duration::from_secs(2);
 
 struct Run {
     host: Host,
