@@ -45,6 +45,7 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ft_plugin_core::manifest::{self, is_device_name, is_id, Plugin};
 
@@ -127,6 +128,15 @@ pub trait Fs {
 /// The real disk.
 pub struct StdFs;
 
+/// How long a folder's rename waits for a file in it that somebody has open. A program just written is read by the virus
+/// scanner, and Windows refuses to rename the folder until it is done.
+const HELD: Duration = Duration::from_secs(2);
+
+/// Whether this is what Windows says of a folder with an open file in it: `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`.
+fn is_held(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32))
+}
+
 impl Fs for StdFs {
     fn exists(&self, p: &Path) -> io::Result<bool> {
         // `Ok(false)` only when the system says the path is not there; a refusal or any other failure is an error.
@@ -139,7 +149,13 @@ impl Fs for StdFs {
         std::fs::write(p, data)
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::rename(from, to)
+        let until = Instant::now() + HELD;
+        loop {
+            match std::fs::rename(from, to) {
+                Err(e) if is_held(&e) && Instant::now() < until && matches!(to.try_exists(), Ok(false)) => std::thread::sleep(Duration::from_millis(20)),
+                done => return done,
+            }
+        }
     }
     fn replace(&self, from: &Path, to: &Path) -> io::Result<()> {
         // `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` on Windows: the file under `to` is replaced in one step.
@@ -754,12 +770,28 @@ pub struct Found {
     pub id: String,
     /// The checked manifest, or why the folder is not a plug-in that can be loaded.
     pub plugin: Result<Plugin, String>,
+    /// It does not load because it was built for an earlier host API: it wants an update, and is not damaged.
+    pub outdated: bool,
     /// The folder's [`MARK`], if it holds a readable one.
     pub mark: Option<String>,
+    /// The folder's [`KEPT`], if it holds a readable one.
+    pub kept: Option<String>,
+}
+
+impl Found {
+    /// Whether the store did not put it there.
+    pub fn hand_made(&self) -> bool {
+        self.mark.is_none()
+    }
+
+    /// Whether it may be started: one put there by hand only once the person allowed it, this folder and no other.
+    pub fn may_run(&self, record: &Record) -> bool {
+        !self.hand_made() || self.kept.as_ref().is_some_and(|k| record.plugins.get(&self.id).is_some_and(|s| s.allowed.as_ref() == Some(k)))
+    }
 }
 
 /// Every folder under `plugins/` whose name is an id, with its manifest checked: the file read, the manifest
-/// decoded, its id the folder's, its module there. Folders with other names (staging among them) are not listed. A
+/// decoded, its id the folder's, its program there. Folders with other names (staging among them) are not listed. A
 /// plug-ins folder that cannot be listed is the error (the app keeps what it showed).
 pub fn scan(fs: &dyn Fs, plugins: &Path) -> io::Result<Vec<Found>> {
     Ok(found_in(fs, plugins, fs.dir_names(plugins)?).0)
@@ -772,27 +804,32 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
         .filter(|n| is_id(n))
         .map(|id| {
             let dir = plugin_dir(plugins, &id);
+            let mut outdated = false;
             let plugin = (|| {
                 let bytes = fs.read(&dir.join(manifest::FILE), manifest::MAX_MANIFEST).map_err(|e| format!("{} not read ({e})", manifest::FILE))?;
                 if bytes.len() > manifest::MAX_MANIFEST {
                     return Err(manifest::Refusal::TooLong.to_string());
                 }
                 let text = std::str::from_utf8(&bytes).map_err(|_| format!("{} is not UTF-8", manifest::FILE))?;
-                let p = manifest::decode(text).map_err(|r| r.to_string())?;
+                let p = manifest::decode(text).map_err(|r| {
+                    outdated = matches!(r, manifest::Refusal::Api(api) if api < ft_plugin_core::API);
+                    r.to_string()
+                })?;
                 if p.id != id {
                     return Err(format!("the manifest's id {:?} is not the folder's", p.id));
                 }
                 match fs.exists(&dir.join(&p.entry)) {
                     Ok(true) => Ok(p),
-                    Ok(false) => Err(format!("the module {:?} is missing", p.entry)),
-                    Err(e) => Err(format!("the module {:?} could not be checked ({e})", p.entry)),
+                    Ok(false) => Err(format!("the program {:?} is missing", p.entry)),
+                    Err(e) => Err(format!("the program {:?} could not be checked ({e})", p.entry)),
                 }
             })();
             let (mark, known) = match read_mark(fs, &dir) {
                 Ok(m) => (m, Ok(())),
                 Err(e) => (None, Err(format!("{}: {e}", dir.join(MARK).display()))),
             };
-            (Found { id, plugin, mark }, known)
+            let kept = read_if_there(fs, &dir.join(KEPT), MAX_MARK).ok().flatten().filter(|k| k.len() <= MAX_MARK).and_then(|k| String::from_utf8(k).ok());
+            (Found { id, plugin, outdated, mark, kept }, known)
         })
         .unzip()
 }

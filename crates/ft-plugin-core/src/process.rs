@@ -13,9 +13,8 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
-
-/// The host API of plug-ins that are processes. [`crate::API`] is the one of WebAssembly modules until they go.
-pub const API: u32 = 2;
+#[cfg(test)]
+use crate::API;
 
 /// The longest frame either side takes.
 pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
@@ -36,7 +35,7 @@ pub enum ToProcess {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromProcess {
-    /// The answer to `Hello`, with the [`API`] the plug-in was built against.
+    /// The answer to `Hello`, with the [`crate::API`] the plug-in was built against.
     Ready { api: u32 },
     /// The last message of the host's is handled; it may send the next.
     Done,

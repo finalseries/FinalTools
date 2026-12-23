@@ -26,6 +26,10 @@ pub struct Settings {
     /// before the mark existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<String>,
+    /// The folder put there by hand that the person allowed to run, by the program's own mark in it
+    /// ([`crate::install::KEPT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<String>,
 }
 
 fn yes() -> bool {
@@ -65,6 +69,11 @@ impl Record {
         s.install = install.map(str::to_string);
         s.keywords = keywords;
         Ok(())
+    }
+
+    /// The person allowed the folder of `id` that has the mark `kept` to run.
+    pub fn allow(&mut self, id: &str, kept: String) {
+        self.plugins.entry(id.to_string()).or_default().allowed = Some(kept);
     }
 
     /// The plug-in's settings go with it.

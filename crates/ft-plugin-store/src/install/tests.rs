@@ -164,9 +164,9 @@ fn a_first_install_writes_the_files_under_the_id_and_leaves_no_staging() {
     let placed = install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
     let target = placed.target;
     assert_eq!((target.clone(), placed.mark.as_str()), (plugins().join("echo"), "1"), "a first install's mark is its own number");
-    assert_eq!(installed_files(&fs), ["D:/data/plugins/echo/.install", "D:/data/plugins/echo/LICENSE", "D:/data/plugins/echo/echo.wasm", "D:/data/plugins/echo/plugin.json"]);
+    assert_eq!(installed_files(&fs), ["D:/data/plugins/echo/.install", "D:/data/plugins/echo/LICENSE", "D:/data/plugins/echo/echo.exe", "D:/data/plugins/echo/plugin.json"]);
     assert_eq!(fs.dir_names(&staging()).unwrap(), Vec::<String>::new());
-    assert_eq!(fs.read(&target.join("echo.wasm"), usize::MAX).unwrap(), package::tests::WASM);
+    assert_eq!(fs.read(&target.join("echo.exe"), usize::MAX).unwrap(), package::tests::PROGRAM);
     let found = scan(&fs, &plugins()).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "echo");
@@ -179,14 +179,14 @@ fn an_update_replaces_the_folder_whole_and_removes_the_old_one() {
     install(&fs, &plugins(), &pkg("0.1.0"), "1").unwrap();
     fs.write(&plugins().join("echo").join("stale.txt"), b"old").unwrap();
     assert_eq!(install(&fs, &plugins(), &pkg("0.2.0"), "2").unwrap().mark, "1", "an update carries the mark over");
-    assert_eq!(installed_files(&fs), ["D:/data/plugins/echo/.install", "D:/data/plugins/echo/LICENSE", "D:/data/plugins/echo/echo.wasm", "D:/data/plugins/echo/plugin.json"], "the stale file went with the old folder");
+    assert_eq!(installed_files(&fs), ["D:/data/plugins/echo/.install", "D:/data/plugins/echo/LICENSE", "D:/data/plugins/echo/echo.exe", "D:/data/plugins/echo/plugin.json"], "the stale file went with the old folder");
     assert_eq!(version_of(&fs), Some("0.2.0".into()));
     assert_eq!(fs.dir_names(&staging()).unwrap(), Vec::<String>::new(), "the backup retired and removed");
 }
 
 #[test]
 fn a_name_windows_keeps_for_a_device_is_refused_before_anything_is_written() {
-    for bad in ["CON", "nul.txt", "Com1.wasm", "lpt9", "AUX.json", "conin$", "a/b", "..", ""] {
+    for bad in ["CON", "nul.txt", "Com1.exe", "lpt9", "AUX.json", "conin$", "a/b", "..", ""] {
         let mut p = pkg("0.1.0");
         p.files.push(zip::Entry { name: bad.to_string(), data: b"x".to_vec() });
         let fs = Fake::default();
@@ -207,7 +207,7 @@ fn a_name_windows_keeps_for_a_device_is_refused_before_anything_is_written() {
 
 #[test]
 fn a_failed_write_leaves_nothing_of_the_attempt() {
-    let fs = Fake::failing("write", "echo.wasm");
+    let fs = Fake::failing("write", "echo.exe");
     assert!(matches!(install(&fs, &plugins(), &pkg("0.1.0"), "1"), Err(Failure::Write(_))));
     assert!(!fs.under(&plugins().join("echo")));
     assert!(!fs.under(&staging().join("echo-1.new")));
@@ -285,7 +285,7 @@ fn a_removal_whose_rename_fails_touches_nothing_and_says_so() {
     fs.remove_dir_all(&staging()).unwrap();
     *fs.fail.borrow_mut() = Some(("mkdir", ".staging"));
     assert!(matches!(remove(&fs, &plugins(), "echo", "6"), Err(Failure::Remove(_))));
-    assert!(fs.has(&plugins().join("echo").join("echo.wasm")));
+    assert!(fs.has(&plugins().join("echo").join("echo.exe")));
 }
 
 #[test]
@@ -368,11 +368,11 @@ fn a_start_whose_put_back_fails_keeps_the_only_copy_for_the_next_start() {
     fs.create_dir_all(&staging().join("echo-2.new")).unwrap();
     *fs.fail.borrow_mut() = Some(("rename", "echo-2.old"));
     let mut record = Record::default();
-    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["mine".into()]), install: Some("1".into()) });
+    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["mine".into()]), install: Some("1".into()), ..Settings::default() });
     set_disabled(&fs, &plugins(), "echo", true).unwrap();
     let started = start(&fs, &plugins(), Some(&mut record));
     assert_eq!(started.cleaned, Cleaned { pending: vec!["echo".into()], removed: 1, left: 1, ..Cleaned::default() });
-    assert!(fs.has(&staging().join("echo-2.old").join("echo.wasm")), "the only copy is kept");
+    assert!(fs.has(&staging().join("echo-2.old").join("echo.exe")), "the only copy is kept");
     assert!(started.forgotten.is_empty() && record.plugins.contains_key("echo"), "its settings wait with it");
     assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["echo"], "and it stays turned off");
     *fs.fail.borrow_mut() = None;
@@ -441,28 +441,28 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     // Settings that name another installation are not the new one's: a removal whose write never happened, then the
     // plug-in installed again.
     let mut record = Record::default();
-    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("1".into()) });
+    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("1".into()), ..Settings::default() });
     let fs = Fake::default();
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "4").unwrap();
     assert_eq!(record.settings("echo"), Settings { install: Some("4".into()), ..Settings::default() });
     // A start sees it too, before any install: the folder's mark is not the settings' own, so the folder's
     // installation gets settings of its own.
-    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("1".into()) });
+    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("1".into()), ..Settings::default() });
     let started = start(&fs, &plugins(), Some(&mut record));
     assert_eq!((started.forgotten.len(), started.recorded.as_slice()), (0, &["echo".to_string()][..]));
-    assert_eq!(record.plugins.get("echo"), Some(&Settings { keywords: None, install: Some("4".into()) }));
+    assert_eq!(record.plugins.get("echo"), Some(&Settings { keywords: None, install: Some("4".into()), ..Settings::default() }));
     // Settings written before the mark existed are taken over by the next start, their keywords kept.
-    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["kept".into()]), install: None });
+    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["kept".into()]), install: None, ..Settings::default() });
     let started = start(&fs, &plugins(), Some(&mut record));
     assert!(started.forgotten.is_empty() && started.recorded == ["echo"]);
-    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()) });
+    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()), ..Settings::default() });
     install_recorded(&fs, &plugins(), &mut record, &pkg("0.2.0"), "5").unwrap();
-    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()) });
+    assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()), ..Settings::default() });
 }
 
 /// Settings of the person's own: keywords chosen.
 fn mine() -> Settings {
-    Settings { keywords: Some(vec!["mine".into()]), install: None }
+    Settings { keywords: Some(vec!["mine".into()]), install: None, ..Settings::default() }
 }
 
 /// The list the plug-in panel reads: one id a line, read as a hand would write it, written whole.
@@ -554,6 +554,43 @@ fn the_scan_lists_id_folders_only_and_says_what_is_wrong_with_each() {
     assert_eq!(scan(&Fake::default(), &plugins()).unwrap(), []);
 }
 
+/// A plug-in made for an earlier host API is told from one that is broken: an update puts it right.
+#[test]
+fn the_scan_tells_an_outdated_plug_in_from_a_broken_one() {
+    let fs = Fake::default();
+    let of = |id: &str, api: u32| ft_plugin_core::manifest::Manifest { id: id.into(), api, ..package::tests::manifest() };
+    let api = ft_plugin_core::API;
+    for (id, text) in [("newer", manifest::encode(&of("newer", api + 1))), ("older", manifest::encode(&of("older", api - 1))), ("torn", "{".into())] {
+        fs.create_dir_all(&plugins().join(id)).unwrap();
+        fs.write(&plugins().join(id).join(manifest::FILE), text.as_bytes()).unwrap();
+    }
+    let found = scan(&fs, &plugins()).unwrap();
+    assert!(found.iter().all(|f| f.plugin.is_err()));
+    assert_eq!(found.iter().map(|f| (f.id.as_str(), f.outdated)).collect::<Vec<_>>(), [("newer", false), ("older", true), ("torn", false)]);
+}
+
+/// A folder the store did not make runs once the person allowed that folder: not one put in its place later.
+#[test]
+fn a_folder_put_there_by_hand_runs_once_allowed_and_only_that_one() {
+    let fs = Fake::default();
+    let dir = plugins().join("echo");
+    put(&fs, &dir, "0.1.0");
+    let mut record = Record::default();
+    let may = |record: &Record| scan(&fs, &plugins()).unwrap()[0].may_run(record);
+    assert!(scan(&fs, &plugins()).unwrap()[0].hand_made() && !may(&record));
+    fs.write(&dir.join(KEPT), b"kept-1").unwrap();
+    assert!(!may(&record));
+    record.allow("echo", "kept-1".into());
+    assert!(may(&record));
+    let again = record::decode(&record::encode(&record)).unwrap();
+    assert!(may(&again), "the answer is kept");
+    fs.write(&dir.join(KEPT), b"kept-2").unwrap();
+    assert!(!may(&record), "another folder");
+    // The store's own needs no answer, whatever was there before.
+    install(&fs, &plugins(), &pkg("0.2.0"), "1").unwrap();
+    assert!(may(&Record::default()) && !scan(&fs, &plugins()).unwrap()[0].hand_made());
+}
+
 /// The real disk once, in a temporary folder of the test's own: the trait's `StdFs` does what the fake does.
 #[test]
 fn the_std_fs_installs_updates_and_removes_in_a_temporary_folder() {
@@ -561,7 +598,7 @@ fn the_std_fs_installs_updates_and_removes_in_a_temporary_folder() {
     let plugins = root.join("plugins");
     let fs = StdFs;
     let target = install(&fs, &plugins, &pkg("0.1.0"), "1").unwrap().target;
-    assert!(target.join("echo.wasm").is_file() && target.join("plugin.json").is_file());
+    assert!(target.join("echo.exe").is_file() && target.join("plugin.json").is_file());
     assert!(!plugins.join(STAGING).join("echo-1.new").exists());
     std::fs::write(target.join("stale.txt"), b"x").unwrap();
     install(&fs, &plugins, &pkg("0.2.0"), "2").unwrap();
@@ -595,7 +632,7 @@ fn a_query_the_disk_cannot_answer_changes_nothing() {
         fs
     };
     let mut record = Record::default();
-    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["mine".into()]), install: Some("1".into()) });
+    record.plugins.insert("echo".into(), Settings { keywords: Some(vec!["mine".into()]), install: Some("1".into()), ..Settings::default() });
     for (op, at) in [("list", "plugins/.staging"), ("exists", "plugins/echo")] {
         let fs = setup(op, at);
         let before = fs.paths();
@@ -676,7 +713,7 @@ fn a_start_records_a_plug_in_whose_install_was_never_written() {
     let mut stored = Record::default();
     let started = start(&fs, &plugins(), Some(&mut stored));
     assert_eq!(started.recorded, ["echo"]);
-    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: None, install: Some(placed.mark.clone()) }));
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: None, install: Some(placed.mark.clone()), ..Settings::default() }));
     assert_eq!(fs.read(&placed.target.join(MARK), usize::MAX).unwrap(), placed.mark.as_bytes());
     // The next start has nothing to add.
     assert!(start(&fs, &plugins(), Some(&mut stored)).recorded.is_empty());
@@ -715,22 +752,22 @@ fn keywords_edited_between_two_starts_are_bound_to_the_installation_on_disk() {
     // The disk answers: bound to the folder's mark.
     *fs.fail.borrow_mut() = None;
     set_keywords(&fs, &plugins(), &mut stored, "echo", Some(vec!["mine".into()])).unwrap();
-    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: Some(vec!["mine".into()]), install: Some(placed.mark.clone()) }));
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: Some(vec!["mine".into()]), install: Some(placed.mark.clone()), ..Settings::default() }));
     let started = start(&fs, &plugins(), Some(&mut stored));
     assert!(started.recorded.is_empty() && started.forgotten.is_empty(), "{started:?}");
-    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: Some(vec!["mine".into()]), install: Some(placed.mark.clone()) }));
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: Some(vec!["mine".into()]), install: Some(placed.mark.clone()), ..Settings::default() }));
     // Keywords that are not allowed, or for a plug-in that is not there: refused, nothing set.
     assert_eq!(set_keywords(&fs, &plugins(), &mut stored, "echo", Some(vec![])), Err(KeywordsFailure::Refused(record::KeywordsRefusal::Count)));
     assert_eq!(set_keywords(&fs, &plugins(), &mut stored, "unit", Some(vec!["u".into()])), Err(KeywordsFailure::Absent));
     // Settings that name no installation (left by the step before this fix): the healthy start gives them the mark.
-    stored.plugins.insert("echo".into(), Settings { keywords: Some(vec!["mine".into()]), install: None });
+    stored.plugins.insert("echo".into(), Settings { keywords: Some(vec!["mine".into()]), install: None, ..Settings::default() });
     let started = start(&fs, &plugins(), Some(&mut stored));
     assert_eq!(started.recorded, ["echo"]);
-    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: Some(vec!["mine".into()]), install: Some(placed.mark) }));
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: Some(vec!["mine".into()]), install: Some(placed.mark), ..Settings::default() }));
     // Settings of another installation are not carried over by an edit.
-    stored.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("99".into()) });
+    stored.plugins.insert("echo".into(), Settings { keywords: Some(vec!["old".into()]), install: Some("99".into()), ..Settings::default() });
     set_keywords(&fs, &plugins(), &mut stored, "echo", None).unwrap();
-    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: None, install: Some("1".into()) }));
+    assert_eq!(stored.plugins.get("echo"), Some(&Settings { keywords: None, install: Some("1".into()), ..Settings::default() }));
 }
 
 /// Review round 5: `plugins.json` with a byte that is not UTF-8 inside a keyword is not a record: decoded with the
@@ -851,7 +888,7 @@ fn a_record_that_would_pass_its_limit_is_not_written() {
     write_record(&fs, &record_file(), &small).unwrap();
     let kept = fs.files.borrow()[&record_file()].clone();
     let words: Vec<String> = (0..8).map(|k| format!("{k}{}", "w".repeat(30))).collect();
-    let entry = |i: usize| (format!("p{i:060}"), Settings { keywords: Some(words.clone()), install: Some(i.to_string()) });
+    let entry = |i: usize| (format!("p{i:060}"), Settings { keywords: Some(words.clone()), install: Some(i.to_string()), ..Settings::default() });
     // The most entries within the limit, then one more.
     let (mut within, mut n) = (Record::default(), 0);
     while record::encode(&within).len() <= record::MAX_FILE {
@@ -1256,7 +1293,7 @@ fn plans(steps: impl Fn(&[(usize, Fault)]) -> usize, pairs: bool) -> Vec<Vec<(us
 fn every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invariants() {
     let clock = std::time::Instant::now();
     let packages = Rc::new(vec![pkg("0.1.0"), pkg("0.2.0"), pkg("0.3.0")]);
-    let changed = Settings { keywords: Some(vec!["e1".into()]), install: Some("1".into()) };
+    let changed = Settings { keywords: Some(vec!["e1".into()]), install: Some("1".into()), ..Settings::default() };
     let (mut sequences, mut step_plans, mut states, mut start_plans, mut cases) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for installed in [false, true] {
         let mut base = Faulty::new(packages.clone());
@@ -1329,4 +1366,27 @@ fn every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invari
     );
     assert_eq!(sequences, 16);
     assert!(cases > 100_000, "{cases}");
+}
+
+/// The virus scanner reads a program just written, and Windows renames no folder with an open file in it.
+#[test]
+fn a_folder_is_renamed_once_nobody_reads_a_file_in_it() {
+    let dir = std::env::temp_dir().join(format!("ft-store-held-{}", std::process::id()));
+    let (from, to) = (dir.join("a.new"), dir.join("a"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::write(from.join("a.exe"), b"MZ").unwrap();
+    let read = std::fs::File::open(from.join("a.exe")).unwrap();
+    assert!(is_held(&std::fs::rename(&from, &to).unwrap_err()));
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(read);
+    });
+    StdFs.rename(&from, &to).unwrap();
+    reader.join().unwrap();
+    // A name that is taken is not waited for.
+    std::fs::create_dir_all(&from).unwrap();
+    let t = Instant::now();
+    assert!(StdFs.rename(&from, &to).is_err());
+    assert!(t.elapsed() < HELD / 2);
+    let _ = std::fs::remove_dir_all(&dir);
 }

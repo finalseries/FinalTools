@@ -1,6 +1,6 @@
 //! What the host keeps for a plug-in that is a process, and what it does with each message of it: no process and no time
-//! here, so all of it is tested in memory. Unlike the sandbox's [`crate::Session`] there is no permission to refuse. What
-//! stays bounded is what a plug-in can make the *host* hold, and what it can throw at the person.
+//! here, so all of it is tested in memory. Nothing is refused for want of a permission: there are none. What is bounded is
+//! what a plug-in can make the *host* hold, and what it can throw at the person.
 //!
 //! **The panel.** It is open to the plug-in from the moment `Open` is handed to it until the panel closes, whichever side
 //! closes it. Outside of that a tree or a picture is dropped and a request is answered at once with the outcome that says
@@ -11,14 +11,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ft_plugin_core::manifest;
-use ft_plugin_core::process::API;
 use ft_plugin_core::protocol::{self, FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, WriteOutcome};
 use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
-use ft_plugin_core::wire;
+use ft_plugin_core::{wire, API};
 
 use super::{Fault, MAX_REQUESTS};
-use crate::session::{has_extension, Action, Dropped, Record, MAX_PICTURES};
-use crate::Limits;
+use crate::{Action, Dropped, Limits, Record};
+
+/// Pictures a panel may have at once (their bytes together are bounded by [`Limits::picture_bytes`]).
+pub const MAX_PICTURES: usize = 64;
 
 /// Something to hand the plug-in once it is done with what it has.
 #[derive(Clone, Debug, PartialEq)]
@@ -403,6 +404,11 @@ impl Session {
         };
         Ok(Some(action))
     }
+}
+
+/// Whether `name` ends in `.` and `extension`, letter case aside, with something before it.
+fn has_extension(name: &str, extension: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, e)| !stem.is_empty() && e.eq_ignore_ascii_case(extension))
 }
 
 /// The number of the request this is.

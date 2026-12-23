@@ -1,4 +1,4 @@
-//! A plug-in as a process of its own ([`run`]): the thread that reads what the host says, the loop that hands it to the
+//! The process ([`run`]): the thread that reads what the host says, the loop that hands it to the
 //! [`Plugin`], and the way back that any thread may use.
 
 use std::fs::File;
@@ -9,9 +9,9 @@ use std::process::{exit, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 
-use ft_plugin_core::process::{read_frame, write_frame, FromProcess, ToProcess, API};
+use ft_plugin_core::process::{read_frame, write_frame, FromProcess, ToProcess};
 use ft_plugin_core::protocol::ToPlugin;
-use ft_plugin_core::wire;
+use ft_plugin_core::{wire, API};
 
 use crate::{Host, Plugin, Remote};
 

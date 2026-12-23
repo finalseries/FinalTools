@@ -1,10 +1,9 @@
 //! The example plug-in. It shows a title, what was typed after the keyword, a drop zone that takes any file and a
 //! list with one row per dropped file: the name, the size the host reported, and once the file is read, how many
-//! bytes arrived and their FNV-1a hash (a few instructions per byte, so the host crate's measurement has a number
-//! for the engines' speed). 清空 empties the list. It is what the host crate's tests load, and the model of a plug-in
-//! for the document.
+//! bytes arrived and their FNV-1a hash. 清空 empties the list. It is what the host crate's tests start, and the model of
+//! a plug-in for the document.
 //!
-//! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests of the sandbox:
+//! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests:
 //! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!busy <n>` works through `n` million rounds of
 //! a hash and says so (long, but it ends), `!trap` panics, `!flood` sends a hundred trees, `!bad` sends a tree the
 //! host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`, `!http <url>`, `!write <name>`
@@ -18,7 +17,7 @@
 //! `!save <text> ;` keeps the text as the record (the next `Open` shows it), `!save-large ;` one byte too many, and
 //! `!forget ;` forgets it.
 //!
-//! As a process (`main.rs`) it has more of them: `!where` shows the file dropped last, the working folder, the plug-in's
+//! These are about its process: `!where` shows the file dropped last, the working folder, the plug-in's
 //! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
 //! trees from a thread without end; `!print` prints; `!exit` ends the process; `!child` starts a program that waits and
 //! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
@@ -265,16 +264,16 @@ impl Echo {
             }
             "arm" => self.armed = Some(file_and_count(arg)),
             "greedy" => self.greedy = Some(arg.to_string()),
-            #[cfg(all(windows, not(target_arch = "wasm32")))]
+            #[cfg(windows)]
             _ => return self.process_command(verb, arg, host),
-            #[cfg(not(all(windows, not(target_arch = "wasm32"))))]
+            #[cfg(not(windows))]
             _ => self.typed = format!("unknown command {verb:?}"),
         }
         true
     }
 
     /// The commands only a process can carry out.
-    #[cfg(all(windows, not(target_arch = "wasm32")))]
+    #[cfg(windows)]
     fn process_command(&mut self, verb: &str, arg: &str, host: &mut Host) -> bool {
         use std::time::Duration;
         let pause = || std::thread::sleep(Duration::from_millis(5));
@@ -391,9 +390,8 @@ fn size_text(size: u64) -> String {
     }
 }
 
-ft_plugin_guest::plugin!(Echo);
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ft_plugin_guest::core::ui::DroppedFile;
@@ -410,7 +408,7 @@ mod tests {
     fn nothing_is_saved_with_a_host_that_keeps_no_records() {
         for (record, sends) in [(None, false), (Some(RecordOutcome::Empty), true)] {
             let mut echo = Echo::default();
-            deliver(&mut echo, ToPlugin::Open { api: 1, record }, &[]);
+            deliver(&mut echo, ToPlugin::Open { api: 2, record }, &[]);
             sent();
             for line in ["!save x ;", "!forget ;", "!save-large ;"] {
                 deliver(&mut echo, ToPlugin::Input { text: line.into() }, &[]);
@@ -422,7 +420,7 @@ mod tests {
     #[test]
     fn open_shows_the_panel_and_a_drop_asks_to_read_each_file() {
         let mut echo = Echo::default();
-        deliver(&mut echo, ToPlugin::Open { api: 1, record: None }, &[]);
+        deliver(&mut echo, ToPlugin::Open { api: 2, record: None }, &[]);
         let out = sent();
         assert_eq!(out.len(), 1);
         assert!(ui(&out).find("drop").is_some());

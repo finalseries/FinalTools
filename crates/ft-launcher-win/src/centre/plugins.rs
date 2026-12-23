@@ -6,20 +6,21 @@
 //!
 //! The page's own state is what the person has in hand here: the search text, the selected row of each list, the
 //! keywords typed and not saved, a removal waiting for its confirm (an inline row whose 取消 gets the keyboard,
-//! SAFE-404), and an update waiting for its confirm. An update shows the new version's permissions (the index's)
-//! with the source and the sandbox note, as a first install does; when the new version asks for more than the
-//! installed one has, the added permissions are listed and 更新 asks again before anything is fetched.
+//! SAFE-404), and an update waiting for its confirm. Before every install and update stand the source and what a
+//! plug-in can do ([`text::TRUST`]), and whether it runs all the time; an update that starts to asks again before
+//! anything is fetched.
 //!
 //! A plug-in whose folder is there and does not load stands apart ([`BrokenNow`]): it has no version (so the store
 //! never offers it an update), nothing to enable and no keywords; its row says why it does not load, and it offers
-//! 重新安装 (the index's version, its permissions shown as for a first install) when the index lists one this build
-//! runs, and 移除 always. Every button that is enabled acts: one that cannot act is not enabled.
+//! 重新安装 (the index's version, shown as for a first install) when the index lists one this build
+//! runs, and 移除 always. One made for an earlier FinalTools is not broken: it says 需要更新插件 and offers 更新. One
+//! whose folder was put there by hand is not started until 允许运行 was pressed. Every button that is enabled acts: one
+//! that cannot act is not enabled.
 
 use std::cell::RefCell;
 
-use ft_plugin_core::manifest::Files;
 use ft_plugin_core::version::Version;
-use ft_plugin_store::catalog::{self, Added, Standing};
+use ft_plugin_store::catalog::{self, Standing};
 use ft_plugin_store::index::Entry;
 use ft_plugin_store::record::{check_keywords, join_keywords, parse_keywords};
 use ft_plugin_store::text;
@@ -52,6 +53,7 @@ pub mod ids {
     pub const REINSTALL: Id = 1623;
     pub const SHOT: Id = 1624;
     pub const RESUME_SHOT: Id = 1625;
+    pub const ALLOW: Id = 1626;
 }
 
 /// The index as the app holds it.
@@ -81,9 +83,13 @@ pub struct InstalledNow {
     /// Whether it is on; `None` when the list of plug-ins turned off could not be read (状态未知: shown neither on nor
     /// off, and 启用/停用 not offered).
     pub enabled: Option<bool>,
-    pub files: Files,
-    pub net: Vec<String>,
-    /// The index's entry for a newer version: what an update would install, with its permissions.
+    /// It runs all the time.
+    pub background: bool,
+    /// Its folder was not made by the store.
+    pub hand_made: bool,
+    /// False for one made by hand that the person has not allowed yet: it is not started.
+    pub may_run: bool,
+    /// The index's entry for a newer version: what an update would install.
     pub update: Option<Entry>,
 }
 
@@ -94,6 +100,8 @@ pub struct BrokenNow {
     pub id: String,
     /// Why it does not load.
     pub why: String,
+    /// It was made for an earlier host API: an update puts it right, and nothing else is wrong.
+    pub outdated: bool,
     /// The index's entry under its id, when the index in hand lists one: what 重新安装 would install.
     pub entry: Option<Entry>,
 }
@@ -129,6 +137,8 @@ pub enum PluginsAct {
     Want(String),
     Remove(String),
     Enable(String, bool),
+    /// Start the plug-in from now on, though the store did not install it.
+    Allow(String),
     /// The person's keywords, or `None` for the manifest's.
     Keywords(String, Option<Vec<String>>),
 }
@@ -151,7 +161,7 @@ struct Live {
     keywords: FieldText,
     /// The id whose removal waits for its confirm.
     confirm_remove: Option<String>,
-    /// The id and version whose update adds permissions and waits for its confirm.
+    /// The id and version whose update starts to run all the time and waits for its confirm.
     confirm_update: Option<(String, Version)>,
     /// Why the keywords were not saved.
     keywords_line: String,
@@ -283,23 +293,19 @@ fn update_entry<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a Entry> {
     now.installed.iter().find(|p| p.id == id).and_then(|p| p.update.as_ref())
 }
 
-/// What `entry` asks for beyond the installed plug-in it updates; nothing for a first install.
-fn added_by(now: &PluginsNow, entry: &Entry) -> Added {
-    match now.installed.iter().find(|p| p.id == entry.id) {
-        Some(p) => catalog::added_permissions(p.files, &p.net, entry),
-        None => Added::default(),
-    }
+/// Whether the plug-in would run all the time after an update to `entry`, and does not now.
+fn starts_to_stay(now: &PluginsNow, entry: &Entry) -> bool {
+    now.installed.iter().any(|p| p.id == entry.id && catalog::moves_to_background(p.background, entry))
 }
 
-/// 更新 (or 安装 on an updatable row) pressed for `entry`: installed at once when it asks for nothing new, otherwise
-/// the confirm opens with 取消 under the keyboard.
+/// 更新 (or 安装 on an updatable row) pressed for `entry`: installed at once, unless it starts to run all the time: the
+/// confirm opens with 取消 under the keyboard.
 fn ask_update(entry: &Entry) {
-    let added = with_live(|l| added_by(&l.now, entry)).unwrap_or_default();
-    if added.is_empty() {
-        act(PluginsAct::Install { id: entry.id.clone(), version: entry.version });
-    } else {
+    if with_live(|l| starts_to_stay(&l.now, entry)).unwrap_or(false) {
         with_live(|l| l.confirm_update = Some((entry.id.clone(), entry.version)));
         super::focus_on(ids::CANCEL_UPDATE);
+    } else {
+        act(PluginsAct::Install { id: entry.id.clone(), version: entry.version });
     }
 }
 
@@ -313,15 +319,19 @@ fn confirm_update() {
     }
 }
 
-/// The confirm block of an update that adds permissions: what it adds, the source and the sandbox note, 确认更新 and
-/// 取消.
+/// The confirm block of an update that starts to run all the time: 确认更新 and 取消.
 fn update_confirm_items(now: &PluginsNow, name: &str, entry: &Entry, out: &mut Vec<Item>) {
-    let added = added_by(now, entry);
     out.push(kit::warn(&text::confirm_update(name, &entry.version)));
-    out.push(kit::warn(&text::added_permissions_line(added.files, &added.net)));
-    out.push(kit::note(text::SOURCE));
-    out.push(kit::note(text::SANDBOX));
     out.push(kit::buttons([kit::button_if(ids::CONFIRM_UPDATE, text::CONFIRM_UPDATE, can_connect(now)), kit::button(ids::CANCEL_UPDATE, text::CANCEL)]));
+}
+
+/// What stands before 安装, 更新 and 重新安装: whether it runs all the time, where it comes from, what it can do.
+fn before_install(entry: &Entry, out: &mut Vec<Item>) {
+    if entry.background {
+        out.push(kit::text(text::BACKGROUND));
+    }
+    out.push(kit::note(text::SOURCE));
+    out.push(kit::note(text::TRUST));
 }
 
 /// The keywords of the selected installed plug-in as the field shows them.
@@ -337,28 +347,34 @@ fn store_rows(now: &PluginsNow, query: &str) -> Vec<(Entry, Standing)> {
         .iter()
         .filter(|e| catalog::found(e, query))
         .map(|e| {
-            let broken = now.broken.iter().any(|b| b.id == e.id);
-            let standing = match now.installed.iter().find(|p| p.id == e.id) {
-                _ if broken && e.runnable() => Standing::Broken,
-                _ if broken => Standing::NeedsNewerHost,
-                Some(p) if p.version < e.version && e.runnable() => Standing::Updatable { installed: p.version },
-                Some(p) => Standing::Installed(p.version),
-                None if e.runnable() => Standing::Available,
-                None => Standing::NeedsNewerHost,
-            };
-            (e.clone(), standing)
+            let version = now.installed.iter().find(|p| p.id == e.id).map(|p| p.version);
+            (e.clone(), catalog::standing(e, version, broken_of(now, &e.id).is_some()))
         })
         .collect()
 }
 
-fn mark(standing: &Standing) -> &'static str {
+fn broken_of<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a BrokenNow> {
+    now.broken.iter().find(|b| b.id == id)
+}
+
+fn mark(standing: &Standing, broken: Option<&BrokenNow>) -> &'static str {
     match standing {
         Standing::Available => "",
         Standing::NeedsNewerHost => text::NEEDS_NEWER,
+        Standing::NotUpdated => text::NOT_UPDATED,
         Standing::Installed(_) => text::INSTALLED_MARK,
         Standing::Updatable { .. } => text::UPDATE_MARK,
-        Standing::Broken => text::BROKEN_MARK,
+        Standing::Broken => broken_mark(broken),
     }
+}
+
+fn broken_mark(b: Option<&BrokenNow>) -> &'static str {
+    if b.is_some_and(|b| b.outdated) { text::OUTDATED_MARK } else { text::BROKEN_MARK }
+}
+
+/// Why a folder does not load.
+fn why(b: &BrokenNow) -> String {
+    if b.outdated { text::OUTDATED.to_string() } else { text::broken_line(&b.why) }
 }
 
 /// The selected store entry's row: the row chosen, if it is still among the rows shown.
@@ -501,6 +517,13 @@ fn installed_event(event: &Event) -> bool {
             }
             true
         }
+        Event::Click(ids::ALLOW) => {
+            let waits = |id: &String| with_live(|l| l.now.installed.iter().any(|p| &p.id == id && !p.may_run)).unwrap_or(false);
+            if let Some(id) = loaded().filter(|id| free() && waits(id)) {
+                act(PluginsAct::Allow(id));
+            }
+            true
+        }
         Event::Click(ids::UPDATE) => {
             let entry = with_live(|l| l.installed_selected.as_deref().filter(|_| can_connect(&l.now) && l.confirm_update.is_none()).and_then(|id| update_entry(&l.now, id)).cloned()).flatten();
             if let Some(e) = entry {
@@ -639,7 +662,7 @@ fn store_items(l: &Live, out: &mut Vec<Item>) {
     let selected = store_selection(&rows, &l.store_selected);
     out.push(Item::List {
         id: ids::STORE_LIST,
-        rows: rows.iter().map(|(e, s)| Row { first: e.name.clone(), second: format!("{} · {} · {}", e.version, e.author, e.description), mark: mark(s).to_string() }).collect(),
+        rows: rows.iter().map(|(e, s)| Row { first: e.name.clone(), second: format!("{} · {} · {}", e.version, e.author, e.description), mark: mark(s, broken_of(now, &e.id)).to_string() }).collect(),
         selected,
         visible: 6,
         two_lines: true,
@@ -649,8 +672,9 @@ fn store_items(l: &Live, out: &mut Vec<Item>) {
     if let Some((e, standing)) = selected.and_then(|i| rows.get(i)) {
         out.push(Item::Gap);
         out.push(kit::heading(&e.name));
-        if let Some(b) = now.broken.iter().find(|b| b.id == e.id) {
-            out.push(kit::warn(&text::broken_line(&b.why)));
+        let broken = broken_of(now, &e.id);
+        if let Some(b) = broken {
+            out.push(kit::warn(&why(b)));
         }
         out.push(kit::text(&match standing {
             Standing::Updatable { installed } => text::version_update_line(installed, &e.version),
@@ -662,21 +686,21 @@ fn store_items(l: &Live, out: &mut Vec<Item>) {
             out.push(kit::text(&e.description));
         }
         out.push(kit::note(&text::keywords_line(&e.keywords)));
-        out.push(kit::text(&text::permissions_line(e.files, &e.net)));
-        out.push(kit::note(text::SANDBOX));
+        before_install(e, out);
         let (label, can) = match standing {
             Standing::Available => (text::INSTALL, true),
             Standing::Updatable { .. } => (text::UPDATE, true),
+            Standing::Broken if broken.is_some_and(|b| b.outdated) => (text::UPDATE, true),
             Standing::Broken => (text::REINSTALL, true),
-            Standing::Installed(_) | Standing::NeedsNewerHost => (text::INSTALL, false),
+            Standing::Installed(_) | Standing::NeedsNewerHost | Standing::NotUpdated => (text::INSTALL, false),
         };
         let confirming = l.confirm_update.as_ref().is_some_and(|(id, v)| id == &e.id && v == &e.version);
         out.push(kit::buttons([kit::button_if(ids::INSTALL, label, can && can_connect(now) && !confirming)]));
         if confirming {
             update_confirm_items(now, &e.name, e, out);
         }
-        if *standing == Standing::NeedsNewerHost {
-            out.push(kit::warn(text::NEEDS_NEWER));
+        if matches!(standing, Standing::NeedsNewerHost | Standing::NotUpdated) {
+            out.push(kit::warn(mark(standing, None)));
         }
     } else if !rows.is_empty() {
         out.push(kit::note(text::PICK_ONE));
@@ -702,7 +726,9 @@ fn installed_items(l: &Live, out: &mut Vec<Item>) {
             .installed
             .iter()
             .map(|p| {
-                let mark = if p.enabled.is_none() {
+                let mark = if !p.may_run {
+                    text::HAND_MADE_MARK
+                } else if p.enabled.is_none() {
                     text::STATE_UNKNOWN_MARK
                 } else if p.enabled == Some(false) {
                     text::DISABLED_MARK
@@ -713,7 +739,7 @@ fn installed_items(l: &Live, out: &mut Vec<Item>) {
                 };
                 Row { first: p.name.clone(), second: format!("{} · {}", p.version, p.author), mark: mark.to_string() }
             })
-            .chain(now.broken.iter().map(|b| Row { first: b.id.clone(), second: text::broken_line(&b.why), mark: text::BROKEN_MARK.to_string() }))
+            .chain(now.broken.iter().map(|b| Row { first: b.id.clone(), second: why(b), mark: broken_mark(Some(b)).to_string() }))
             .collect(),
         selected,
         visible: 6,
@@ -732,16 +758,18 @@ fn installed_items(l: &Live, out: &mut Vec<Item>) {
         if !p.description.is_empty() {
             out.push(kit::text(&p.description));
         }
-        out.push(kit::text(&text::permissions_line(p.files, &p.net)));
-        // What 更新 would install: the new version's permissions, where it comes from, and the sandbox.
+        if p.background {
+            out.push(kit::text(text::BACKGROUND));
+        }
+        if p.hand_made {
+            out.push(kit::note(text::HAND_MADE));
+        }
+        if !p.may_run {
+            out.push(kit::warn(text::TRUST));
+            out.push(kit::buttons([kit::button_if(ids::ALLOW, text::ALLOW, now.busy.is_none())]));
+        }
         if let Some(e) = &p.update {
-            out.push(kit::text(&text::new_version_permissions(&e.version, e.files, &e.net)));
-            let added = catalog::added_permissions(p.files, &p.net, e);
-            if !added.is_empty() {
-                out.push(kit::warn(&text::added_permissions_line(added.files, &added.net)));
-            }
-            out.push(kit::note(text::SOURCE));
-            out.push(kit::note(text::SANDBOX));
+            before_install(e, out);
         }
         let free = now.busy.is_none();
         out.push(l.keywords.wide(ids::KEYWORDS, text::KEYWORDS, ""));
@@ -767,31 +795,28 @@ fn installed_items(l: &Live, out: &mut Vec<Item>) {
     out.push(kit::text(now.busy.as_deref().unwrap_or(&now.line)));
 }
 
-/// The details of a folder that does not load: why, then what can be done: 重新安装 the index's version (its
-/// permissions, the source and the sandbox shown first, as for a first install) when the index lists one this build
-/// runs, and 移除 always. No version, no 启用, no keywords.
+/// The details of a folder that does not load: why, then what can be done: 重新安装 (更新 when it is only outdated) the
+/// index's version when the index lists one this build runs, and 移除 always. No version, no 启用, no keywords.
 fn broken_items(l: &Live, b: &BrokenNow, out: &mut Vec<Item>) {
     let now = &l.now;
     let free = now.busy.is_none();
     out.push(Item::Gap);
     out.push(kit::heading(&b.id));
-    out.push(kit::warn(&text::broken_line(&b.why)));
+    out.push(kit::warn(&why(b)));
     let reinstall = reinstall_entry(now, &b.id);
     match (&b.entry, reinstall) {
         (_, Some(e)) => {
-            out.push(kit::text(&text::reinstall_line(&e.version)));
-            out.push(kit::text(&text::permissions_line(e.files, &e.net)));
-            out.push(kit::note(text::SOURCE));
-            out.push(kit::note(text::SANDBOX));
+            out.push(kit::text(&if b.outdated { text::update_line(&e.version) } else { text::reinstall_line(&e.version) }));
+            before_install(e, out);
         }
-        (Some(_), None) => out.push(kit::warn(text::NEEDS_NEWER)),
+        (Some(e), None) => out.push(kit::warn(mark(&catalog::standing(e, None, true), None))),
         (None, None) if matches!(now.index, IndexNow::Ready { .. }) => out.push(kit::note(text::NOT_IN_STORE)),
         (None, None) => out.push(kit::note(text::REINSTALL_NEEDS_LIST)),
     }
     let confirming = l.confirm_remove.as_deref() == Some(b.id.as_str());
     let remove = kit::button_if(ids::REMOVE, text::REMOVE, free && !confirming);
     out.push(match reinstall {
-        Some(_) => kit::buttons([kit::button_if(ids::REINSTALL, text::REINSTALL, can_connect(now) && !confirming), remove]),
+        Some(_) => kit::buttons([kit::button_if(ids::REINSTALL, if b.outdated { text::UPDATE } else { text::REINSTALL }, can_connect(now) && !confirming), remove]),
         None => kit::buttons([remove]),
     });
     if confirming {
@@ -820,10 +845,10 @@ pub(crate) mod tests {
     static ONE: Mutex<()> = Mutex::new(());
 
     pub(crate) fn entry(id: &str, version: &str) -> Entry {
-        entry_with(id, version, vec![ft_plugin_core::manifest::FileAccess::Read], &[])
+        entry_with(id, version, false)
     }
 
-    fn entry_with(id: &str, version: &str, files: Vec<ft_plugin_core::manifest::FileAccess>, net: &[&str]) -> Entry {
+    fn entry_with(id: &str, version: &str, background: bool) -> Entry {
         let f = ft_plugin_store::index::EntryFile {
             id: id.into(),
             name: format!("{id} tool"),
@@ -832,7 +857,9 @@ pub(crate) mod tests {
             description: "A test plug-in.".into(),
             api: ft_plugin_core::API,
             keywords: vec![id.into()],
-            permissions: ft_plugin_core::manifest::Permissions { files, net: net.iter().map(|h| h.to_string()).collect() },
+            permissions: Default::default(),
+            panel: true,
+            background,
             icon: None,
             package: ft_plugin_store::index::PackageFile { url: format!("{}/download/t/{id}.zip", ft_plugin_store::RELEASES), size: 10, sha256: "ab".repeat(32) },
         };
@@ -850,14 +877,15 @@ pub(crate) mod tests {
             keywords: vec![id.into()],
             custom_keywords: false,
             enabled: Some(true),
-            files: Files { read: true, write: false },
-            net: vec![],
+            background: false,
+            hand_made: false,
+            may_run: true,
             update: None,
         }
     }
 
     fn broken_now(id: &str, entry: Option<Entry>) -> BrokenNow {
-        BrokenNow { id: id.into(), why: "plugin.json: no".into(), entry }
+        BrokenNow { id: id.into(), why: "plugin.json: no".into(), outdated: false, entry }
     }
 
     pub(crate) fn now() -> PluginsNow {
@@ -898,6 +926,11 @@ pub(crate) mod tests {
             PluginsAct::Enable(id, on) => {
                 if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
                     p.enabled = Some(on);
+                }
+            }
+            PluginsAct::Allow(id) => {
+                if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
+                    p.may_run = true;
                 }
             }
             PluginsAct::Keywords(id, k) => {
@@ -1003,12 +1036,12 @@ pub(crate) mod tests {
             assert_eq!(list_empty(&items, ids::STORE_LIST), text::NO_MATCH);
             assert!(event(&Event::Escape(ids::SEARCH)));
             assert_eq!(list_rows(&items_now(), ids::STORE_LIST).0.len(), 2);
-            // A row chosen: its details, the permissions, the sandbox note and 安装.
+            // A row chosen: its details, what a plug-in can do and 安装.
             assert!(event(&Event::Select(ids::STORE_LIST, 0)));
             let items = items_now();
             let t = texts(&items);
             assert!(t.contains(&"echo tool".to_string()) && t.contains(&"版本 0.2.0".to_string()) && t.contains(&"作者：FinalTools".to_string()), "{t:?}");
-            assert!(t.contains(&"权限：读取你交给它的文件".to_string()) && t.contains(&text::SANDBOX.to_string()), "{t:?}");
+            assert!(t.contains(&text::SOURCE.to_string()) && t.contains(&text::TRUST.to_string()) && !t.contains(&text::BACKGROUND.to_string()), "{t:?}");
             let b = button(&items, ids::INSTALL).unwrap();
             assert_eq!((b.label.as_str(), b.enabled), (text::INSTALL, true));
             assert!(event(&Event::Click(ids::INSTALL)));
@@ -1142,9 +1175,9 @@ pub(crate) mod tests {
             assert!(event(&Event::Select(ids::INSTALLED_LIST, 1)));
             assert!(button(&items_now(), ids::UPDATE).unwrap().enabled);
             let t = texts(&items_now());
-            assert!(t.contains(&"新版本 1.1.0 的权限：读取你交给它的文件".to_string()) && t.contains(&text::SOURCE.to_string()) && t.contains(&text::SANDBOX.to_string()), "{t:?}");
+            assert!(t.contains(&text::SOURCE.to_string()) && t.contains(&text::TRUST.to_string()), "{t:?}");
             assert!(event(&Event::Click(ids::UPDATE)));
-            assert_eq!(asked(), [PluginsAct::Install { id: "unit".into(), version: Version::parse("1.1.0").unwrap() }], "nothing added: no second question");
+            assert_eq!(asked(), [PluginsAct::Install { id: "unit".into(), version: Version::parse("1.1.0").unwrap() }], "it goes on as it did: no second question");
             // 移除… asks first; 取消 takes it back; 移除 does it, and the row is gone with its selection.
             assert!(event(&Event::Click(ids::REMOVE)));
             assert_eq!(asked(), []);
@@ -1224,23 +1257,19 @@ pub(crate) mod tests {
         });
     }
     #[test]
-    fn an_update_that_adds_permissions_lists_them_and_asks_first_on_either_page() {
-        use ft_plugin_core::manifest::FileAccess;
-        let newer = entry_with("echo", "0.2.0", vec![FileAccess::Read, FileAccess::Write], &["api.example.com"]);
+    fn an_update_that_starts_to_run_all_the_time_says_so_and_asks_first_on_either_page() {
+        let newer = entry_with("echo", "0.2.0", true);
         let mut n = now();
         n.installed = vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }];
         n.index = IndexNow::Ready { entries: vec![newer.clone()], age_secs: 1, refresh_failed: None };
         let newer = newer.clone();
         with_fake(n, move || {
-            // 已安装: the new version's permissions, what it adds, the source and the sandbox, before anything.
+            // 已安装: that the new version runs all the time, the source and what a plug-in can do, before anything.
             assert!(create(PageId::PluginsInstalled));
             assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
             let items = items_now();
             let t = texts(&items);
-            assert!(t.contains(&"权限：读取你交给它的文件".to_string()), "the installed version's: {t:?}");
-            assert!(t.contains(&"新版本 0.2.0 的权限：读取你交给它的文件；在你同意的位置写出文件；连接 api.example.com".to_string()), "{t:?}");
-            assert!(items.contains(&kit::warn("新版本新增的权限：在你同意的位置写出文件；连接 api.example.com")));
-            assert!(t.contains(&text::SOURCE.to_string()) && t.contains(&text::SANDBOX.to_string()));
+            assert!(t.contains(&text::BACKGROUND.to_string()) && t.contains(&text::SOURCE.to_string()) && t.contains(&text::TRUST.to_string()), "{t:?}");
             // 更新 asks; nothing is fetched yet.
             assert!(event(&Event::Click(ids::UPDATE)));
             assert_eq!(asked(), []);
@@ -1269,10 +1298,10 @@ pub(crate) mod tests {
             assert_eq!(asked(), []);
             let items = items_now();
             assert!(items.contains(&kit::warn(&text::confirm_update("echo tool", &newer.version))));
-            assert!(items.contains(&kit::warn("新版本新增的权限：在你同意的位置写出文件；连接 api.example.com")));
+            assert!(texts(&items).contains(&text::BACKGROUND.to_string()));
             assert!(!button(&items, ids::INSTALL).unwrap().enabled);
             // The index changed under the confirm (a newer version listed): the confirm goes and installs nothing.
-            let newest = entry_with("echo", "0.3.0", vec![FileAccess::Read, FileAccess::Write], &["api.example.com", "more.example.com"]);
+            let newest = entry_with("echo", "0.3.0", true);
             set(PluginsNow { installed: vec![InstalledNow { update: Some(newest.clone()), ..installed_now("echo", "0.1.0") }], index: IndexNow::Ready { entries: vec![newest], age_secs: 0, refresh_failed: None }, ..current().unwrap() });
             refresh();
             assert_eq!(button(&items_now(), ids::CONFIRM_UPDATE), None);
@@ -1315,10 +1344,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_plug_in_that_does_not_load_stands_apart_and_offers_reinstall_or_remove() {
-        use ft_plugin_core::manifest::FileAccess;
-        // The index lists it at a version that asks for more than nothing: no update from 0.0.0, no confirm that
-        // could come to nothing.
-        let listed = entry_with("echo", "0.2.0", vec![FileAccess::Read, FileAccess::Write], &["api.example.com"]);
+        // The index lists it at a version that runs all the time: no update from 0.0.0, no confirm that could come to
+        // nothing.
+        let listed = entry_with("echo", "0.2.0", true);
         let mut n = now();
         n.installed = vec![installed_now("unit", "1.0.0")];
         n.broken = vec![broken_now("echo", Some(listed.clone()))];
@@ -1332,8 +1360,8 @@ pub(crate) mod tests {
             let items = items_now();
             let t = texts(&items);
             assert!(items.contains(&kit::warn(&text::broken_line("plugin.json: no"))), "{t:?}");
-            assert!(t.contains(&text::reinstall_line(&listed.version)) && t.contains(&"权限：读取你交给它的文件；在你同意的位置写出文件；连接 api.example.com".to_string()), "{t:?}");
-            assert!(t.contains(&text::SOURCE.to_string()) && t.contains(&text::SANDBOX.to_string()));
+            assert!(t.contains(&text::reinstall_line(&listed.version)) && t.contains(&text::BACKGROUND.to_string()), "{t:?}");
+            assert!(t.contains(&text::SOURCE.to_string()) && t.contains(&text::TRUST.to_string()));
             assert!(!t.iter().any(|t| t.starts_with("版本")), "no version: {t:?}");
             assert_eq!((button(&items, ids::ENABLE), button(&items, ids::UPDATE), field_value(&items, ids::KEYWORDS)), (None, None, None), "nothing to enable, update or name");
             let b = button(&items, ids::REINSTALL).unwrap();
@@ -1344,7 +1372,7 @@ pub(crate) mod tests {
                 assert!(event(&Event::Click(id)));
             }
             assert_eq!(asked(), []);
-            // 重新安装 asks the app for the index's version, at once: the page showed its permissions.
+            // 重新安装 asks the app for the index's version, at once: the page showed what it does.
             assert!(event(&Event::Click(ids::REINSTALL)));
             assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version: listed.version }]);
             assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST).0[1], ("echo tool".to_string(), String::new()), "it loads now, and stays selected");
@@ -1400,15 +1428,64 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_plug_in_for_an_earlier_finaltools_offers_an_update_and_one_nobody_updated_is_not_installed() {
+        let mut n = now();
+        n.broken = vec![BrokenNow { outdated: true, ..broken_now("echo", Some(entry("echo", "0.2.0"))) }];
+        let mut old = entry("unit", "1.0.0");
+        old.api = ft_plugin_core::API - 1;
+        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), old], age_secs: 1, refresh_failed: None };
+        with_fake(n.clone(), || {
+            assert!(create(PageId::PluginsInstalled));
+            assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST).0, [("echo".to_string(), text::OUTDATED_MARK.to_string())]);
+            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
+            let items = items_now();
+            assert!(items.contains(&kit::warn(text::OUTDATED)) && texts(&items).contains(&text::update_line(&Version::parse("0.2.0").unwrap())));
+            assert_eq!(button(&items, ids::REINSTALL).unwrap().label, text::UPDATE);
+            assert!(event(&Event::Click(ids::REINSTALL)));
+            assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version: Version::parse("0.2.0").unwrap() }]);
+        });
+        with_fake(n, || {
+            assert!(create(PageId::PluginStore));
+            assert_eq!(list_rows(&items_now(), ids::STORE_LIST).0[0].1, text::OUTDATED_MARK);
+            assert!(event(&Event::Select(ids::STORE_LIST, 0)));
+            assert_eq!(button(&items_now(), ids::INSTALL).unwrap().label, text::UPDATE);
+            assert!(event(&Event::Select(ids::STORE_LIST, 1)));
+            let items = items_now();
+            assert!(items.contains(&kit::warn(text::NOT_UPDATED)) && !button(&items, ids::INSTALL).unwrap().enabled);
+            assert!(event(&Event::Click(ids::INSTALL)));
+            assert_eq!(asked(), []);
+        });
+    }
+
+    #[test]
+    fn a_folder_made_by_hand_says_what_a_plug_in_can_do_until_it_is_allowed() {
+        let mut n = now();
+        n.installed = vec![InstalledNow { hand_made: true, may_run: false, ..installed_now("echo", "0.1.0") }];
+        with_fake(n, || {
+            assert!(create(PageId::PluginsInstalled));
+            assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST).0[0].1, text::HAND_MADE_MARK);
+            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
+            let items = items_now();
+            assert!(texts(&items).contains(&text::HAND_MADE.to_string()) && items.contains(&kit::warn(text::TRUST)));
+            assert!(event(&Event::Click(ids::ALLOW)));
+            assert_eq!(asked(), [PluginsAct::Allow("echo".into())]);
+            let items = items_now();
+            assert_eq!((button(&items, ids::ALLOW), list_rows(&items, ids::INSTALLED_LIST).0[0].1.as_str()), (None, ""));
+            assert!(texts(&items).contains(&text::HAND_MADE.to_string()), "it still says where it came from");
+            assert!(event(&Event::Click(ids::ALLOW)));
+            assert_eq!(asked(), []);
+        });
+    }
+
     /// Every enabled button of the two pages comes to something: an act asked of the app, or a confirm opened (whose
     /// own buttons act). Every page state the tests above set up, every row selected, every button pressed.
     #[test]
     fn every_enabled_button_comes_to_something() {
-        use ft_plugin_core::manifest::FileAccess;
-        let newer = entry_with("echo", "0.2.0", vec![FileAccess::Read, FileAccess::Write], &["api.example.com"]);
+        let newer = entry_with("echo", "0.2.0", true);
         let mut n = now();
-        n.installed = vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }, InstalledNow { custom_keywords: true, enabled: None, ..installed_now("unit", "1.0.0") }];
-        n.broken = vec![broken_now("gone", Some(entry("gone", "1.0.0"))), broken_now("lost", None)];
+        n.installed = vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }, InstalledNow { custom_keywords: true, enabled: None, hand_made: true, may_run: false, ..installed_now("unit", "1.0.0") }];
+        n.broken = vec![BrokenNow { outdated: true, ..broken_now("gone", Some(entry("gone", "1.0.0"))) }, broken_now("lost", None)];
         n.index = IndexNow::Ready { entries: vec![newer, entry("unit", "1.0.0"), entry("gone", "1.0.0"), entry("new", "1.0.0")], age_secs: 1, refresh_failed: None };
         fn list_of(page: PageId) -> Id {
             if page == PageId::PluginStore { ids::STORE_LIST } else { ids::INSTALLED_LIST }

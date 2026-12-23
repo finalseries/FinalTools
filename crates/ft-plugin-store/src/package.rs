@@ -1,29 +1,22 @@
-//! A package: a zip ([`crate::zip`]) with `plugin.json`, the module it names and the icon it names at the root, and
+//! A package: a zip ([`crate::zip`]) with `plugin.json`, the program it names and the icon it names at the root, and
 //! any other plain files (a licence, a readme). It is read whole from memory after its SHA-256 matched the index,
-//! then the manifest is checked as the host checks it, the module's first bytes must be WebAssembly's, and the
-//! manifest must say what the index entry said word for word: the store page showed the entry, so the entry is
-//! what the person agreed to.
+//! then the manifest is checked as the host checks it, the program must be one Windows can start here
+//! ([`is_program`]), and the manifest must say what the index entry said word for word: the store page showed the
+//! entry, so the entry is what the person agreed to.
 
 use std::fmt;
 
-use ft_plugin_core::manifest::{self, Manifest, Permissions, Plugin};
+use ft_plugin_core::manifest::{self, Plugin};
 
 use crate::index::Entry;
 use crate::zip;
 
 /// The limits a package is read with (the store format's).
 pub const LIMITS: zip::Limits = zip::Limits { entries: 32, entry: 64 << 20, total: 96 << 20, ratio: 100 };
-/// The largest module a package may carry: the host's default `Limits::wasm_bytes` (`ft-plugin-host`), so a plug-in
-/// that installs also loads.
-pub const MAX_WASM: usize = 32 << 20;
-/// The first bytes of every WebAssembly module: `\0asm`.
-pub const WASM_MAGIC: &[u8; 4] = b"\0asm";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
     pub plugin: Plugin,
-    /// The permissions as `plugin.json` wrote them, in its order.
-    pub permissions: Permissions,
     /// Every file of the archive, `plugin.json` included, in archive order.
     pub files: Vec<zip::Entry>,
 }
@@ -41,12 +34,10 @@ pub enum Refusal {
     NoManifest,
     /// `plugin.json` is not UTF-8 or fails the manifest check.
     Manifest(String),
-    /// The module the manifest names is not in the archive.
+    /// The program the manifest names is not in the archive.
     NoEntry(String),
-    /// The module does not begin as WebAssembly does.
-    NotWasm(String),
-    /// The module is larger than [`MAX_WASM`]; the host would not load it.
-    WasmTooLarge(String),
+    /// It is not a program for 64-bit Windows ([`is_program`]).
+    NotProgram(String),
     /// The icon the manifest names is not in the archive.
     NoIcon(String),
     /// The manifest and the index entry disagree on a field.
@@ -59,9 +50,8 @@ impl fmt::Display for Refusal {
             Refusal::Archive(r) => write!(f, "{r}"),
             Refusal::NoManifest => write!(f, "no {} in the package", manifest::FILE),
             Refusal::Manifest(why) => write!(f, "{}: {why}", manifest::FILE),
-            Refusal::NoEntry(n) => write!(f, "the module {n:?} is not in the package"),
-            Refusal::NotWasm(n) => write!(f, "{n:?} is not a WebAssembly module"),
-            Refusal::WasmTooLarge(n) => write!(f, "the module {n:?} is larger than {} MiB, more than the host loads", MAX_WASM >> 20),
+            Refusal::NoEntry(n) => write!(f, "the program {n:?} is not in the package"),
+            Refusal::NotProgram(n) => write!(f, "{n:?} is not a program for 64-bit Windows"),
             Refusal::NoIcon(n) => write!(f, "the icon {n:?} is not in the package"),
             Refusal::Mismatch(field) => write!(f, "the package's {field} is not what the store listed"),
         }
@@ -76,26 +66,40 @@ pub fn read(bytes: &[u8]) -> Result<Package, Refusal> {
     let text = files.iter().find(|f| f.name == manifest::FILE).ok_or(Refusal::NoManifest)?;
     let text = std::str::from_utf8(&text.data).map_err(|_| Refusal::Manifest("not UTF-8".into()))?;
     let plugin = manifest::decode(text).map_err(|r| Refusal::Manifest(r.to_string()))?;
-    // The text decoded once more as written: the permissions' order is the file's, which the check does not keep.
-    let permissions = serde_json::from_str::<Manifest>(text).map_err(|_| Refusal::Manifest(manifest::Refusal::Json.to_string()))?.permissions;
-    let module = files.iter().find(|f| f.name == plugin.entry).ok_or_else(|| Refusal::NoEntry(plugin.entry.clone()))?;
-    if !module.data.starts_with(WASM_MAGIC) {
-        return Err(Refusal::NotWasm(plugin.entry.clone()));
-    }
-    if module.data.len() > MAX_WASM {
-        return Err(Refusal::WasmTooLarge(plugin.entry.clone()));
+    let program = files.iter().find(|f| f.name == plugin.entry).ok_or_else(|| Refusal::NoEntry(plugin.entry.clone()))?;
+    if !is_program(&program.data) {
+        return Err(Refusal::NotProgram(plugin.entry.clone()));
     }
     if let Some(icon) = &plugin.icon {
         if !files.iter().any(|f| &f.name == icon) {
             return Err(Refusal::NoIcon(icon.clone()));
         }
     }
-    Ok(Package { plugin, permissions, files })
+    Ok(Package { plugin, files })
+}
+
+/// Whether these are the bytes of a program Windows starts on x64: `MZ`, then at the place offset 0x3C names `PE\0\0`, a
+/// COFF header for x64 of an executable image that is not a DLL, and a PE32+ optional header. A mistake in packing is told
+/// at install, not at the first use; it says nothing of what the program does.
+/// <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format>
+pub fn is_program(bytes: &[u8]) -> bool {
+    const X64: u16 = 0x8664;
+    const EXECUTABLE: u16 = 0x0002;
+    const DLL: u16 = 0x2000;
+    const PE32_PLUS: u16 = 0x20b;
+    let at = |offset: usize| -> Option<[u8; 2]> { bytes.get(offset..offset.checked_add(2)?)?.try_into().ok() };
+    let word = |offset: usize| at(offset).map(u16::from_le_bytes);
+    let pe = || {
+        let head: [u8; 4] = bytes.get(0x3c..0x40)?.try_into().ok()?;
+        let pe = usize::try_from(u32::from_le_bytes(head)).ok()?;
+        (bytes.get(pe..pe.checked_add(4)?)? == b"PE\0\0").then_some(pe)
+    };
+    bytes.starts_with(b"MZ") && pe().is_some_and(|pe| word(pe + 4) == Some(X64) && word(pe + 22).is_some_and(|c| c & (EXECUTABLE | DLL) == EXECUTABLE) && word(pe + 24) == Some(PE32_PLUS))
 }
 
 /// Whether the package says what the index entry said: the id, the version, the API, the name, the author, the
-/// description, the keywords and the permissions as written (both lists, in their order), each word for word.
-pub fn matches(p: &Plugin, permissions: &Permissions, e: &Entry) -> Result<(), Refusal> {
+/// description and the keywords, each word for word, and how the plug-in lives.
+pub fn matches(p: &Plugin, e: &Entry) -> Result<(), Refusal> {
     if p.id != e.id {
         return Err(Refusal::Mismatch("id"));
     }
@@ -117,11 +121,11 @@ pub fn matches(p: &Plugin, permissions: &Permissions, e: &Entry) -> Result<(), R
     if p.keywords != e.keywords {
         return Err(Refusal::Mismatch("keywords"));
     }
-    if permissions.files != e.permissions.files {
-        return Err(Refusal::Mismatch("permissions.files"));
+    if p.panel != e.panel {
+        return Err(Refusal::Mismatch("panel"));
     }
-    if permissions.net != e.permissions.net {
-        return Err(Refusal::Mismatch("permissions.net"));
+    if p.background != e.background {
+        return Err(Refusal::Mismatch("background"));
     }
     Ok(())
 }
@@ -129,17 +133,26 @@ pub fn matches(p: &Plugin, permissions: &Permissions, e: &Entry) -> Result<(), R
 /// A package whose archive, manifest and index entry all agree.
 pub fn read_for(bytes: &[u8], entry: &Entry) -> Result<Package, Refusal> {
     let p = read(bytes)?;
-    matches(&p.plugin, &p.permissions, entry)?;
+    matches(&p.plugin, entry)?;
     Ok(p)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use ft_plugin_core::manifest::{FileAccess, Manifest, Permissions};
+    use ft_plugin_core::manifest::Manifest;
     use ft_plugin_core::API;
 
-    pub(crate) const WASM: &[u8] = b"\0asm\x01\0\0\0";
+    /// As much of a program as is looked at.
+    pub(crate) const PROGRAM: &[u8] = &{
+        let mut b = [0u8; 0x40 + 26];
+        (b[0], b[1], b[0x3c]) = (b'M', b'Z', 0x40);
+        (b[0x40], b[0x41]) = (b'P', b'E');
+        (b[0x44], b[0x45]) = (0x64, 0x86);
+        b[0x56] = 0x22;
+        (b[0x58], b[0x59]) = (0x0b, 0x02);
+        b
+    };
 
     pub(crate) fn manifest() -> Manifest {
         Manifest {
@@ -150,16 +163,18 @@ pub(crate) mod tests {
             author: "FinalTools".into(),
             description: "A test plug-in.".into(),
             keywords: vec!["echo".into()],
-            entry: "echo.wasm".into(),
-            permissions: Permissions { files: vec![FileAccess::Read], net: vec![] },
+            entry: "echo.exe".into(),
+            permissions: Default::default(),
+            panel: true,
+            background: false,
             icon: None,
         }
     }
 
-    /// A good package of `m`, with the module and the icon it names.
+    /// A good package of `m`, with the program and the icon it names.
     pub(crate) fn package_of(m: &Manifest) -> Vec<u8> {
         let text = manifest::encode(m);
-        let mut entries: Vec<(&str, &[u8])> = vec![(manifest::FILE, text.as_bytes()), (&m.entry, WASM)];
+        let mut entries: Vec<(&str, &[u8])> = vec![(manifest::FILE, text.as_bytes()), (&m.entry, PROGRAM)];
         if let Some(icon) = &m.icon {
             entries.push((icon, b"\x89PNG"));
         }
@@ -177,6 +192,8 @@ pub(crate) mod tests {
             api: m.api,
             keywords: m.keywords.clone(),
             permissions: m.permissions.clone(),
+            panel: m.panel,
+            background: m.background,
             icon: None,
             package: crate::index::PackageFile { url: format!("{}/download/t/f.zip", crate::RELEASES), size: 1, sha256: "ab".repeat(32) },
         };
@@ -189,7 +206,7 @@ pub(crate) mod tests {
         let m = manifest();
         let p = read_for(&package_of(&m), &entry_of(&m)).unwrap();
         assert_eq!(p.plugin.id, "echo");
-        assert_eq!(p.file("echo.wasm"), Some(WASM));
+        assert_eq!(p.file("echo.exe"), Some(PROGRAM));
         assert_eq!(p.file("LICENSE"), Some(&b"MIT OR Apache-2.0"[..]));
         assert_eq!(p.files.len(), 3);
         let with_icon = Manifest { icon: Some("icon.png".into()), ..manifest() };
@@ -200,19 +217,13 @@ pub(crate) mod tests {
     fn a_package_without_its_parts_is_refused() {
         let m = manifest();
         let text = manifest::encode(&m);
-        assert_eq!(read(&zip::write(&[("echo.wasm", WASM)], false)), Err(Refusal::NoManifest));
-        assert_eq!(read(&zip::write(&[(manifest::FILE, text.as_bytes())], false)), Err(Refusal::NoEntry("echo.wasm".into())));
-        assert_eq!(read(&zip::write(&[(manifest::FILE, text.as_bytes()), ("echo.wasm", b"MZ\0\0")], false)), Err(Refusal::NotWasm("echo.wasm".into())));
-        // A module the host would not load: refused at install, not found out at the first use.
-        let mut big = WASM.to_vec();
-        big.resize(MAX_WASM + 1, 0);
-        assert_eq!(read(&zip::write(&[(manifest::FILE, text.as_bytes()), ("echo.wasm", &big)], false)), Err(Refusal::WasmTooLarge("echo.wasm".into())));
-        big.truncate(MAX_WASM);
-        assert!(read(&zip::write(&[(manifest::FILE, text.as_bytes()), ("echo.wasm", &big)], false)).is_ok(), "exactly the limit");
+        assert_eq!(read(&zip::write(&[("echo.exe", PROGRAM)], false)), Err(Refusal::NoManifest));
+        assert_eq!(read(&zip::write(&[(manifest::FILE, text.as_bytes())], false)), Err(Refusal::NoEntry("echo.exe".into())));
+        assert_eq!(read(&zip::write(&[(manifest::FILE, text.as_bytes()), ("echo.exe", b"\0asm\x01\0\0\0")], false)), Err(Refusal::NotProgram("echo.exe".into())));
         let with_icon = manifest::encode(&Manifest { icon: Some("icon.png".into()), ..manifest() });
-        assert_eq!(read(&zip::write(&[(manifest::FILE, with_icon.as_bytes()), ("echo.wasm", WASM)], false)), Err(Refusal::NoIcon("icon.png".into())));
-        assert!(matches!(read(&zip::write(&[(manifest::FILE, b"{}"), ("echo.wasm", WASM)], false)), Err(Refusal::Manifest(_))));
-        assert!(matches!(read(&zip::write(&[(manifest::FILE, &[0xFF, 0xFE]), ("echo.wasm", WASM)], false)), Err(Refusal::Manifest(_))));
+        assert_eq!(read(&zip::write(&[(manifest::FILE, with_icon.as_bytes()), ("echo.exe", PROGRAM)], false)), Err(Refusal::NoIcon("icon.png".into())));
+        assert!(matches!(read(&zip::write(&[(manifest::FILE, b"{}"), ("echo.exe", PROGRAM)], false)), Err(Refusal::Manifest(_))));
+        assert!(matches!(read(&zip::write(&[(manifest::FILE, &[0xFF, 0xFE]), ("echo.exe", PROGRAM)], false)), Err(Refusal::Manifest(_))));
         assert_eq!(read(b"not a zip"), Err(Refusal::Archive(zip::Refusal::NotZip)));
         assert_eq!(read(&zip::write(&[("../plugin.json", text.as_bytes())], false)), Err(Refusal::Archive(zip::Refusal::Name("../plugin.json".into()))));
     }
@@ -231,17 +242,35 @@ pub(crate) mod tests {
         differing(&|m| m.author = "Someone".into(), "author");
         differing(&|m| m.description = String::new(), "description");
         differing(&|m| m.keywords = vec!["echo".into(), "e".into()], "keywords");
-        differing(&|m| m.permissions.files = vec![FileAccess::Read, FileAccess::Write], "permissions.files");
-        differing(&|m| m.permissions.net = vec!["api.example.com".into()], "permissions.net");
-        // The same permissions in another order are not word for word.
-        let both = |files: Vec<FileAccess>, net: &[&str]| Manifest { permissions: Permissions { files, net: net.iter().map(|s| s.to_string()).collect() }, ..manifest() };
-        let listed = both(vec![FileAccess::Read, FileAccess::Write], &["a.example.com", "b.example.com"]);
-        let e = entry_of(&listed);
-        assert!(read_for(&package_of(&listed), &e).is_ok());
-        let reordered = both(vec![FileAccess::Write, FileAccess::Read], &["a.example.com", "b.example.com"]);
-        assert_eq!(read_for(&package_of(&reordered), &e), Err(Refusal::Mismatch("permissions.files")));
-        let reordered = both(vec![FileAccess::Read, FileAccess::Write], &["b.example.com", "a.example.com"]);
-        assert_eq!(read_for(&package_of(&reordered), &e), Err(Refusal::Mismatch("permissions.net")));
-        assert_eq!(read(&package_of(&reordered)).unwrap().permissions.net, ["b.example.com", "a.example.com"], "the file's order is kept");
+        differing(&|m| m.panel = false, "panel");
+        differing(&|m| m.background = true, "background");
+    }
+
+    #[test]
+    fn a_program_is_one_for_64_bit_windows() {
+        assert!(is_program(PROGRAM));
+        for cut in 0..PROGRAM.len() {
+            assert!(!is_program(&PROGRAM[..cut]), "{cut}");
+        }
+        let with = |at: usize, value: u8| {
+            let mut b = PROGRAM.to_vec();
+            b[at] = value;
+            is_program(&b)
+        };
+        assert!(!with(0, b'Z'), "not MZ");
+        assert!(!with(0x3c, 0x41) && !with(0x3f, 0xff), "PE\\0\\0 is somewhere else");
+        assert!(!with(0x44, 0x4c), "another machine");
+        assert!(!with(0x56, 0x20) && !with(0x57, 0x20), "not executable, a DLL");
+        assert!(!with(0x59, 0x01), "PE32");
+        // This test is one.
+        let me = std::env::current_exe().and_then(std::fs::read).unwrap();
+        assert_eq!(is_program(&me), cfg!(all(windows, target_arch = "x86_64")));
+    }
+
+    #[test]
+    fn a_package_of_the_sandboxs_is_refused_by_its_api() {
+        let old = r#"{"api":1,"id":"echo","name":"E","version":"1.0.0","author":"F","keywords":["e"],"entry":"echo.wasm","permissions":{"files":["read"]}}"#;
+        let refused = read(&zip::write(&[(manifest::FILE, old.as_bytes()), ("echo.wasm", b"\0asm")], false));
+        assert_eq!(refused, Err(Refusal::Manifest(manifest::Refusal::Api(1).to_string())));
     }
 }

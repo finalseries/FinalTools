@@ -9,8 +9,7 @@ fn main() {
     use std::sync::mpsc::{channel, Receiver};
     use std::time::{Duration, Instant};
 
-    use ft_plugin_host::native::{Host, Launch, Step};
-    use ft_plugin_host::Limits;
+    use ft_plugin_host::{Host, Launch, Limits, Step};
 
     let exe = std::env::args_os().nth(1).expect("the program of a plug-in");
     let exe = std::path::absolute(exe).unwrap();

@@ -147,7 +147,7 @@ pub struct RowButton {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum Picture {
-    /// A file the person handed the plug-in (the host has its path and reads it itself; nothing crosses the sandbox).
+    /// A file the person handed the plug-in (the host has its path and reads it itself).
     File { file: FileId },
     /// Encoded image bytes the plug-in sent with a `Picture` message.
     Sent { picture: PictureId },
@@ -175,8 +175,8 @@ pub struct DroppedFile {
     pub name: String,
     /// In bytes.
     pub size: u64,
-    /// Where it is, for a plug-in that is a process and may open it itself. Absent for a WebAssembly module, and for
-    /// the rare path that is not Unicode, whose file is read through the host as every other can be.
+    /// Where it is, for a plug-in that opens it itself. Absent for the rare path that is not Unicode, whose file is
+    /// read through the host as every other can be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }

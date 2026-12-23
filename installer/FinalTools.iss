@@ -431,14 +431,14 @@ begin
   Result := AddBackslash(DataRoot) + 'launcher';
 end;
 
-{ With its module: one without it is broken, and can be installed anew. }
+{ With its program: one without it is broken, or was made for an earlier version, and can be installed anew. }
 function PluginHere(I: Integer): Boolean;
 var
   Folder: String;
   Found: TFindRec;
 begin
   Folder := DataFolder + '\plugins\' + PluginId(I) + '\';
-  Result := FileExists(Folder + 'plugin.json') and FindFirst(Folder + '*.wasm', Found);
+  Result := FileExists(Folder + 'plugin.json') and FindFirst(Folder + '*.exe', Found);
   if Result then
     FindClose(Found);
 end;

@@ -1,6 +1,7 @@
 //! What a plug-in asked the program to keep for it (`Save`, handed back with the next `Open`): one file a plug-in,
 //! `plugin-data/<id>.bin` in the data folder, beside `plugins/` and not in it, since an update replaces the plug-in's
-//! own folder whole.
+//! own folder whole. Beside it `plugin-data/<id>/`, which the plug-in's program works in and fills as it likes; it goes
+//! with the plug-in, as the file does.
 //!
 //! The file is encrypted for the person's Windows account (DPAPI, with the plug-in's id mixed in): it may hold a key
 //! the person typed. Inside, the bytes follow the mark of the installation that saved them
@@ -59,6 +60,11 @@ pub struct Keeper {
 
 fn file_of(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join(FOLDER).join(format!("{id}.bin"))
+}
+
+/// The folder plug-in `id`'s program works in.
+pub fn folder_of(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join(FOLDER).join(id)
 }
 
 impl Keeper {
@@ -251,6 +257,45 @@ pub fn mark_of(data_dir: &Path, id: &str) -> Option<String> {
     Keeper::new(data_dir, id).installation().ok().flatten()
 }
 
+/// The mark of this module's in the folder of plug-in `id`, which was put there by hand; one is made if there is none.
+pub fn own_mark(data_dir: &Path, id: &str) -> io::Result<String> {
+    let _disk = disk();
+    let keeper = Keeper::new(data_dir, id);
+    match keeper.installation()? {
+        Some(mark) if mark.starts_with(OWN) => Ok(mark),
+        Some(_) => Err(io::Error::other("the store installed it")),
+        None => keeper.mark_folder(),
+    }
+}
+
+/// What a folder set aside ends with, after the plug-in's id and a number.
+const GONE: &str = "gone";
+
+/// Plug-in `id` was removed: the folder its program worked in is set aside at once, so that one installed again a
+/// moment later starts with nothing. What there is to delete; none when there was no folder. One that will not move is
+/// left to the next start.
+pub fn set_aside(data_dir: &Path, id: &str) -> Option<PathBuf> {
+    let folder = folder_of(data_dir, id);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let gone = data_dir.join(FOLDER).join(format!("{id}.{now}.{GONE}"));
+    match std::fs::rename(&folder, &gone) {
+        Ok(()) => Some(gone),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                log(&format!("plugins: the folder of {id} could not be set aside ({e}); tried again at the next start"));
+            }
+            None
+        }
+    }
+}
+
+/// A folder set aside goes, on the thread that calls. What stays is left to the next start.
+pub fn discard(folder: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(folder) {
+        log(&format!("plugins: {} could not be deleted ({e}); tried again at the next start", folder.display()));
+    }
+}
+
 /// The installation `mark` of the plug-in was removed: the record it saved goes, and no other, since the plug-in may be
 /// installed again by now. One that will not go now, or of which it cannot be told whose it is, is left to the next
 /// start ([`sweep`]). It waits for another plug-in's read or write to end, so not on the window's thread.
@@ -267,12 +312,22 @@ pub fn remove(data_dir: &Path, id: &str, mark: &str) {
     }
 }
 
-/// At a start that knows every plug-in there is: the records of the others go, and what a cut write left.
-pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) {
+/// At a start that knows every plug-in there is: the records of the others go, and what a cut write left. The folders to
+/// [`discard`], theirs and those set aside before, are given back: that may take a while.
+pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     let _disk = disk();
-    let Ok(entries) = std::fs::read_dir(data_dir.join(FOLDER)) else { return };
+    let mut folders = Vec::new();
+    let Ok(entries) = std::fs::read_dir(data_dir.join(FOLDER)) else { return folders };
     for path in entries.flatten().map(|e| e.path()) {
         let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        if path.is_dir() {
+            match path.extension().and_then(|e| e.to_str()) {
+                Some(GONE) => folders.push(path),
+                None if !installed(id) => folders.extend(set_aside(data_dir, id)),
+                _ => {}
+            }
+            continue;
+        }
         let gone = match path.extension().and_then(|e| e.to_str()) {
             Some("bin") => !installed(id),
             Some("tmp") => true,
@@ -285,6 +340,7 @@ pub fn sweep(data_dir: &Path, installed: &dyn Fn(&str) -> bool) {
             }
         }
     }
+    folders
 }
 
 /// Whether a record that failed to decrypt with `e` is lost for good: damaged (cut to a few bytes, it is no valid

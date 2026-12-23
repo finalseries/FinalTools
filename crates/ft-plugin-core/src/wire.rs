@@ -1,8 +1,7 @@
-//! The frame a message crosses the sandbox boundary in, both ways: a 4-byte little-endian length, the message as
+//! The frame a message crosses between the host and a plug-in in, both ways: a 4-byte little-endian length, the message as
 //! UTF-8 JSON of that length, then the payload (the rest of the frame), which is empty for most messages and holds
 //! the bytes of a file, an HTTP body or a picture for the few that carry one ([`crate::protocol`]). One frame, one
-//! message. The engine crate hands a frame to the plug-in as a region of its linear memory and receives one the same
-//! way; nothing else is said about the ABI here.
+//! message. How frames follow each other on a pipe is [`crate::process`]'s.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -13,8 +12,7 @@ use crate::protocol::{FromPlugin, ToPlugin};
 pub const HEADER: usize = 4;
 /// Longest JSON part of a frame. A panel's tree with a thousand rows fits several times over.
 pub const MAX_JSON: usize = 1 << 20;
-/// Longest payload the host accepts from a plug-in or hands to one by default. The engine crate may tighten it
-/// (its memory limit bounds it anyway); it does not loosen it.
+/// Longest payload either side takes. The host may tighten it; it does not loosen it.
 pub const MAX_PAYLOAD: usize = 256 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

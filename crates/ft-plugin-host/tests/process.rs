@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 use ft_plugin_core::protocol::{self, FileOutcome, WriteOutcome};
 use ft_plugin_core::ui::{self, Event, Kind};
 use ft_plugin_core::wire;
-use ft_plugin_host::native::{End, Fault, Host, Launch, Step, QUIT_GRACE};
-use ft_plugin_host::{Action, Dropped, Limits, Record};
+use ft_plugin_host::{Action, Dropped, End, Fault, Host, Launch, Limits, Record, Step, QUIT_GRACE};
 
 /// The echo program, built once per test run.
 fn echo() -> &'static Path {

@@ -23,14 +23,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::process::{self, FromProcess, ToProcess, API, MAX_FRAME};
+use ft_plugin_core::process::{self, FromProcess, ToProcess, MAX_FRAME};
 use ft_plugin_core::protocol::{self, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToPlugin, WriteOutcome};
 use ft_plugin_core::ui::{Event, Tree};
-use ft_plugin_core::wire;
+use ft_plugin_core::{wire, API};
 use ft_win_common::child::{self, Job, Process, Writer};
 
-use crate::session::{Action, Dropped, Record};
-use crate::Limits;
+use crate::{Action, Dropped, Limits, Record};
+pub use session::MAX_PICTURES;
 use session::{Outgoing, Sent, Session};
 
 /// How long a plug-in has to end after it was told to.
@@ -115,6 +115,25 @@ enum State {
     Over,
 }
 
+/// Ends a plug-in's process from any thread, also while another has its [`Host`].
+#[derive(Clone)]
+pub struct Ender {
+    process: Arc<Process>,
+    job: Arc<Job>,
+}
+
+impl Ender {
+    /// Ends the process now, with everything it started. The host hears of it as of a plug-in that ended on its own.
+    pub fn end(&self) {
+        let _ = self.job.end();
+    }
+
+    /// Whether the process is gone, waiting for that up to `limit`.
+    pub fn gone(&self, limit: Duration) -> bool {
+        self.process.wait(Some(limit))
+    }
+}
+
 /// One running plug-in. Dropping it ends the process at once, with everything it started.
 pub struct Host {
     process: Arc<Process>,
@@ -162,9 +181,19 @@ impl Host {
         self.process.id()
     }
 
-    /// Whether the plug-in has something to do or waits for an answer: starting, handling, or with a request open.
+    pub fn ender(&self) -> Ender {
+        Ender { process: self.process.clone(), job: self.job.clone() }
+    }
+
+    /// Whether the plug-in has yet to get done with something it was told: starting, or handling, as it is while more
+    /// waits for it. One that was ended is at it until [`Step::Ended`] says so: what it was told never got done.
+    pub fn at_work(&self) -> bool {
+        matches!(self.state, State::Starting(_) | State::Ending(..)) || self.handling.is_some()
+    }
+
+    /// Whether the plug-in is at work or waits for an answer.
     pub fn busy(&self) -> bool {
-        matches!(self.state, State::Starting(_)) || self.handling.is_some() || self.session.has_work()
+        self.at_work() || self.session.has_work()
     }
 
     /// Whether the panel is open, to the program.
