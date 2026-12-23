@@ -1284,6 +1284,16 @@ mod tests {
         let of_b = |done| PanelEvent::Component(pui::Event::Slid { id: "b".into(), value: 50, done });
         assert_eq!(host.told(), [slid(30, false), slid(30, true), of_b(false), of_b(true)]);
 
+        // Beside the round thumb, a little lower than its middle, is the track.
+        let fine = node("a", Kind::Slider { value: 500, min: 0, max: 1000, step: 1, shown: false, unit: String::new(), enabled: true });
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![fine] }) }));
+        redraw(cx, &view, window);
+        let middle = track("a", cx).center();
+        cx.simulate_click(point(middle.x + px(7.0), middle.y + px(2.0)), none);
+        assert_eq!(host.told(), [], "on the thumb");
+        cx.simulate_click(point(middle.x + px(8.0), middle.y + px(2.0)), none);
+        assert_eq!(host.told(), [slid(504, false), slid(504, true)]);
+
         // The slider goes no further than here any more: it is where the plug-in has it, which hears of no number the
         // person did not choose.
         let to = |max| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 0, min: 0, max, step: 1, shown: true, unit: "%".into(), enabled: true })] }) };

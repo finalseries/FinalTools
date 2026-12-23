@@ -34,7 +34,7 @@ use ft_plugin_core::protocol::Level;
 use ft_plugin_core::ui::{self, Kind, ListRow, Node, TextStyle, Tree};
 use gpui::{
     canvas, div, img, prelude::*, px, relative, uniform_list, AnyElement, App, Bounds, Context, DispatchPhase, ElementId, Entity, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, RenderImage, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    FocusHandle, Focusable, FontWeight, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollHandle, ScrollStrategy, SharedString, Subscription,
     UniformListScrollHandle, Window,
 };
 
@@ -495,15 +495,15 @@ impl Panel {
         focused.is_some_and(|id| !self.handles.contains_key(&id) && !self.fields.contains_key(&id))
     }
 
-    /// The left button went down on slider `id`'s track, at `x` in the window.
-    fn press(&mut self, id: &str, x: Pixels, host: &Rc<dyn InputHost>) {
+    /// The left button went down on slider `id`'s track, `at` this place in the window.
+    fn press(&mut self, id: &str, at: Point<Pixels>, host: &Rc<dyn InputHost>) {
         let (Some(slide), Some(track)) = (self.slides.get(id), self.drawn.borrow().get(&track_of(id)).copied()) else { return };
         let (first, room) = run_of(track);
-        let off = f64::from(f32::from(x)) - (first + room * slide.scale.part(slide.value));
-        let on_thumb = off.abs() <= f64::from(THUMB / 2.0);
-        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { off } else { 0.0 }, at: on_thumb.then_some(x), said: slide.scale.value, told: false });
+        let off = f64::from(f32::from(at.x)) - (first + room * slide.scale.part(slide.value));
+        let on_thumb = off.hypot(f64::from(f32::from(at.y - track.center().y))) <= f64::from(THUMB / 2.0);
+        self.drag = Some(Drag { id: id.to_string(), grab: if on_thumb { off } else { 0.0 }, at: on_thumb.then_some(at.x), said: slide.scale.value, told: false });
         if !on_thumb {
-            self.dragged(x, host);
+            self.dragged(at.x, host);
         }
     }
 
@@ -1050,7 +1050,7 @@ impl Panel {
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                             this.panel.focus(&id, window, cx);
-                            this.panel.press(&id, e.position.x, &host);
+                            this.panel.press(&id, e.position, &host);
                             cx.notify();
                         }),
                     );

@@ -364,7 +364,7 @@ impl Session {
             Outgoing::Message(ToPlugin::Event { event: Event::Slid { id, value, .. } }, _) => tree.is_some_and(|t| t.slides_to(id, *value)),
             _ => true,
         });
-        let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !self.shows(typed)).map(|(at, _)| at).collect();
+        let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !matches!(typed, Typed::Slider(_)) && !self.shows(typed)).map(|(at, _)| at).collect();
         // From the back, so that the places before stay.
         for at in gone {
             self.queue.remove(at);
