@@ -211,6 +211,9 @@ mod tests {
                         let c = contrast(t.selected_text, lit);
                         assert!(c >= 4.5, "{mode:?} {accent:?}: on the accent {c}");
                     }
+                    // A menu's item that warns, with the keys on it.
+                    let c = contrast(t.warning, Hsla::from(t.background).blend(t.hover));
+                    assert!(c >= 4.5, "{mode:?} {accent:?}: a warning in a menu {c}");
                     for behind in [black(), white(), gpui::red(), gpui::blue()] {
                         for lit in [t.light.0, t.light.1] {
                             let ground = behind.blend(t.ground).blend(lit);

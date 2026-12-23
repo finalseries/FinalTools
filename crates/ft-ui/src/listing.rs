@@ -80,7 +80,7 @@ pub(crate) fn bar(extent: Extent, from: f32, track: f32, t: &Theme) -> Option<Di
 }
 
 /// A part of a window that GPUI scrolls: where it is drawn, how far it is scrolled down, and how far it can be.
-type Place = (Bounds<Pixels>, Pixels, Pixels);
+pub(crate) type Place = (Bounds<Pixels>, Pixels, Pixels);
 
 /// The box of the bar of such a part; `None` when all of it shows.
 fn bar_in((view, down, most): Place) -> Option<Bounds<Pixels>> {
@@ -106,7 +106,7 @@ fn bar_in((view, down, most): Place) -> Option<Bounds<Pixels>> {
 
 /// Draws the bar of what `place` reads when the frame is painted, when the part was laid out and is where it is drawn.
 /// To be added after the part, beside it or around it: it takes no room and no press.
-fn bar_of(place: impl Fn() -> Place + 'static, t: &Theme) -> impl IntoElement {
+pub(crate) fn bar_of(place: impl Fn() -> Place + 'static, t: &Theme) -> impl IntoElement {
     let colour = bar_colour(t);
     canvas(
         |_, _, _| (),

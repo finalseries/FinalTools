@@ -140,7 +140,7 @@ impl Running for Mock {
                 _ => {}
             },
             Event::Changed { id, value } if id == "key" => self.key_chars = value.chars().count(),
-            Event::Changed { .. } | Event::Slid { .. } | Event::Chosen { .. } | Event::TileClicked { .. } => {}
+            Event::Changed { .. } | Event::Slid { .. } | Event::Chosen { .. } | Event::TileClicked { .. } | Event::Switched { .. } | Event::Acted { .. } | Event::LinkClicked { .. } => {}
             Event::Submitted { id, value } if id == "name" => self.submitted.push(value),
             Event::Submitted { .. } | Event::Entered { .. } => {}
             Event::Dropped { .. } => {}

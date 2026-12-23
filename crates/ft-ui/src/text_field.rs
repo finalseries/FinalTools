@@ -1,4 +1,4 @@
-//! A one-line text field: typing, the caret, a selection, the clipboard, undo and redo, and an input method's
+//! A text field, of one line or of many ([`area`]): typing, the caret, a selection, the clipboard, undo and redo, and an input method's
 //! composition. The text an input method has not committed yet is part of the field's text, underlined, and
 //! [`TextField::composing`] says so: Enter and the arrow keys are the input method's then, not the window's.
 //!
@@ -15,6 +15,8 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window,
 };
+
+mod area;
 
 /// Nothing to bind: the field reads its keys itself, so the window around it can take a key first.
 pub(crate) fn bind_keys(_cx: &mut App) {}
@@ -35,10 +37,22 @@ const UNDO_STEPS: usize = 200;
 
 /// What the field held at some moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     text: String,
     selection: Range<usize>,
     reversed: bool,
+}
+
+impl Snapshot {
+    pub(crate) fn has_breaks(&self) -> bool {
+        self.text.contains('\n')
+    }
+
+    /// With a blank for each line break, so every place in it is where it was.
+    pub(crate) fn in_one_line(mut self) -> Snapshot {
+        self.text = self.text.replace('\n', " ");
+        self
+    }
 }
 
 /// One step of the history: the field before it (undo puts it back) and after it (redo puts that back).
@@ -87,6 +101,8 @@ pub struct TextField {
     /// How far the text is moved left so the caret stays in view.
     scroll: Pixels,
     selecting: bool,
+    /// The rows of a field of many lines; none in one of one line.
+    area: Option<area::Area>,
     /// The holder selected the whole text ([`TextField::offer`]), and the person has selected nothing else since.
     offered: bool,
 }
@@ -119,6 +135,7 @@ impl TextField {
             bounds: None,
             scroll: px(0.0),
             selecting: false,
+            area: None,
             offered: false,
         }
     }
@@ -140,8 +157,9 @@ impl TextField {
     /// A secret such as a service key: each character is drawn as a dot, the text cannot be copied or cut out of
     /// the field (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), and the word keys and a double click go to
     /// the ends instead of stopping at the blanks, which would tell where they are. Typing, pasting in and the
-    /// holder's own reading of the text are as before.
+    /// holder's own reading of the text are as before. A field of many lines draws no dots, so it takes no secret.
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        assert!(!(masked && self.has_lines()), "a field of many lines shows its text");
         if self.masked != masked {
             self.masked = masked;
             cx.notify();
@@ -233,6 +251,25 @@ impl TextField {
         self.undo.clear();
         self.redo.clear();
         self.last_step = None;
+        self.show_the_start();
+        cx.notify();
+    }
+
+    /// What the person typed and where the caret is, for the field that comes in place of this one: none for a secret.
+    /// Without what an input method still holds, the caret where that began.
+    pub(crate) fn typed(&self) -> Option<Snapshot> {
+        if self.masked {
+            return None;
+        }
+        Some(match &self.marked {
+            Some(m) => Snapshot { text: self.committed(), selection: m.start..m.start, reversed: false },
+            None => self.snapshot(),
+        })
+    }
+
+    /// Goes on with what [`TextField::typed`] said of another field.
+    pub(crate) fn go_on_with(&mut self, typed: Snapshot, cx: &mut Context<Self>) {
+        self.restore(typed);
         cx.notify();
     }
 
@@ -263,6 +300,7 @@ impl TextField {
         self.selection = s.selection;
         self.reversed = s.reversed;
         self.marked = None;
+        self.follow();
     }
 
     /// Puts the field back to before the last step; that step can be redone.
@@ -371,6 +409,7 @@ impl TextField {
         self.offered = false;
         self.selection = at..at;
         self.reversed = false;
+        self.follow();
         cx.notify();
     }
 
@@ -385,6 +424,7 @@ impl TextField {
             self.reversed = !self.reversed;
             self.selection = self.selection.end..self.selection.start;
         }
+        self.follow();
         cx.notify();
     }
 
@@ -428,6 +468,7 @@ impl TextField {
         self.selection = at..at;
         self.reversed = false;
         self.marked = None;
+        self.follow();
         self.record_step(before, step, joins);
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
@@ -441,13 +482,13 @@ impl TextField {
         }
     }
 
-    /// Puts clipboard text in at the caret, as one line.
+    /// Puts clipboard text in at the caret, as one line in a field of one.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let one_line: String = text.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect();
-        self.replace(self.selection.clone(), &one_line, Step::Other, cx);
+        let text = self.pasted(text);
+        self.replace(self.selection.clone(), &text, Step::Other, cx);
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked.is_some() {
             // The input method has the keys.
             return;
@@ -457,6 +498,10 @@ impl TextField {
             return;
         }
         let (ctrl, shift) = (m.control, m.shift);
+        if self.area_key(&event.keystroke.key, ctrl, shift, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let caret = self.caret();
         let go = |this: &mut Self, at: usize, cx: &mut Context<Self>| {
             if shift {
@@ -525,6 +570,11 @@ impl TextField {
         }
     }
 
+    /// The place in the text under `position`, and whether it is the end of a wrapped row.
+    fn place_at(&mut self, position: Point<Pixels>, window: &Window) -> (usize, bool) {
+        self.area_place(position, window).unwrap_or_else(|| (self.index_at(position), false))
+    }
+
     fn index_at(&self, position: Point<Pixels>) -> usize {
         let (Some(bounds), Some(line)) = (self.bounds.as_ref(), self.line.as_ref()) else { return 0 };
         if self.text.is_empty() {
@@ -539,7 +589,7 @@ impl TextField {
             return;
         }
         self.selecting = true;
-        let at = self.index_at(event.position);
+        let (at, row_end) = self.place_at(event.position, window);
         if event.click_count >= 2 {
             self.offered = false;
             self.selection = self.previous_word(self.next(at).min(self.text.len()))..self.next_word(at);
@@ -550,16 +600,22 @@ impl TextField {
         } else {
             self.move_to(at, cx);
         }
+        if row_end && event.click_count < 2 {
+            self.stay_at_row_end(at);
+        }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.selecting && event.pressed_button == Some(MouseButton::Left) {
-            let at = self.index_at(event.position);
+            let (at, row_end) = self.place_at(event.position, window);
             self.select_to(at, cx);
+            if row_end {
+                self.stay_at_row_end(at);
+            }
         }
     }
 
@@ -661,6 +717,7 @@ impl EntityInputHandler for TextField {
             None => range.start + new_text.len()..range.start + new_text.len(),
         };
         self.reversed = false;
+        self.follow();
         if let Some(before) = cancelled {
             self.record_step(before, Step::Other, false);
         }
@@ -668,17 +725,20 @@ impl EntityInputHandler for TextField {
         cx.notify();
     }
 
-    fn bounds_for_range(&mut self, range16: Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        let line = self.line.as_ref()?;
+    fn bounds_for_range(&mut self, range16: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let range = self.range8(&range16);
+        if self.has_lines() {
+            return self.area_bounds(&range, bounds, window);
+        }
+        let line = self.line.as_ref()?;
         Some(Bounds::from_corners(
             point(bounds.left() + line.x_for_index(self.shown_at(range.start)) - self.scroll, bounds.top()),
             point(bounds.left() + line.x_for_index(self.shown_at(range.end)) - self.scroll, bounds.bottom()),
         ))
     }
 
-    fn character_index_for_point(&mut self, at: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        let index = self.index_at(at);
+    fn character_index_for_point(&mut self, at: Point<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        let (index, _) = self.place_at(at, window);
         Some(self.utf16_of(index))
     }
 }
@@ -852,7 +912,8 @@ impl Element for Line {
 impl TextField {
     /// The field as an element, in these colours. The font and line height come from the element around it.
     pub fn element(field: &Entity<TextField>, colours: FieldColours, cx: &mut App) -> impl IntoElement {
-        let focus = field.read(cx).focus.clone();
+        let (focus, lines) = (field.read(cx).focus.clone(), field.read(cx).has_lines());
+        let wheel = field.clone();
         let (down, up, moved, key) = (field.clone(), field.clone(), field.clone(), field.clone());
         div()
             .id("ft-text-field")
@@ -868,7 +929,13 @@ impl TextField {
             })
             .on_mouse_up_out(MouseButton::Left, move |event, window, cx| up.update(cx, |f, cx| f.on_mouse_up(event, window, cx)))
             .on_mouse_move(move |event, window, cx| moved.update(cx, |f, cx| f.on_mouse_move(event, window, cx)))
-            .child(Line { field: field.clone(), colours })
+            .map(|d| {
+                if lines {
+                    d.h_full().on_scroll(move |event, _, cx| wheel.update(cx, |f, cx| f.on_wheel(event, cx))).child(area::Rows { field: field.clone(), colours })
+                } else {
+                    d.child(Line { field: field.clone(), colours })
+                }
+            })
     }
 }
 
@@ -1249,5 +1316,247 @@ mod tests {
         assert_eq!(field.read_with(cx, |f, _| f.shown()), "ab 密钥before");
         cx.simulate_keystrokes(window, "ctrl-a ctrl-c");
         assert_eq!(cx.update(|cx| cx.read_from_clipboard().and_then(|i| i.text())).as_deref(), Some("ab 密钥before"));
+    }
+
+    /// A field of many lines, 200 wide and three rows high, with the keyboard in it when `focused`.
+    struct Page {
+        field: Entity<TextField>,
+        size: (f32, f32),
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let colours = FieldColours { text: gpui::black(), placeholder: gpui::black(), selection: gpui::black(), selected_text: gpui::white(), caret: gpui::black() };
+            div().size_full().child(div().w(px(self.size.0)).h(px(self.size.1)).text_size(px(16.0)).line_height(px(24.0)).child(TextField::element(&self.field, colours, cx)))
+        }
+    }
+
+    fn page(cx: &mut TestAppContext, text: &str, focused: bool) -> (Entity<TextField>, AnyWindowHandle) {
+        let window = cx.add_window(|window, cx| {
+            let field = cx.new(|cx| {
+                let mut f = TextField::new("写点什么\n再写点", px(16.0), cx).lines();
+                f.set_text(text, cx);
+                f
+            });
+            if focused {
+                window.focus(&field.focus_handle(cx), cx);
+            }
+            Page { field, size: (200.0, 72.0) }
+        });
+        cx.run_until_parked();
+        let field = window.root(cx).expect("the window's view").read_with(cx, |p, _| p.field.clone());
+        (field, window.into())
+    }
+
+    fn scrolled(cx: &TestAppContext, field: &Entity<TextField>) -> (f32, usize) {
+        field.read_with(cx, |f, _| (f32::from(f.scrolled().0), f.scrolled().1))
+    }
+
+    /// Enter is a break in the text, as `\n` alone, and so are the breaks of what is pasted; each is undone as a step.
+    #[gpui::test]
+    fn a_field_of_many_lines_keeps_its_breaks(cx: &mut TestAppContext) {
+        let (field, window) = page(cx, "", true);
+        cx.simulate_input(window, "ab");
+        cx.simulate_keystrokes(window, "enter shift-enter");
+        cx.simulate_input(window, "c");
+        assert_eq!((text(cx, &field), scrolled(cx, &field).1), ("ab\n\nc".into(), 3));
+        cx.update_window(window, |_, _, cx| field.update(cx, |f, cx| f.paste_text("1\r\n2\r3\t4\u{1b}\u{0}", cx))).unwrap();
+        assert_eq!(text(cx, &field), "ab\n\nc1\n2\n3    4", "nothing in it that a tree may not have");
+        for before in ["ab\n\nc", "ab\n\n", "ab\n", "ab", ""] {
+            cx.simulate_keystrokes(window, "ctrl-z");
+            assert_eq!(text(cx, &field), before);
+        }
+    }
+
+    /// An input method asks where its text is as soon as it has changed it, before a frame has scrolled to it.
+    #[gpui::test]
+    fn an_input_method_hears_where_the_text_will_be(cx: &mut TestAppContext) {
+        let (field, window) = page(cx, "1\n2\n3", true);
+        let long = "word ".repeat(12);
+        let told = cx
+            .update_window(window, |_, window, cx| {
+                field.update(cx, |f, cx| {
+                    f.replace_and_mark_text_in_range(None, &long, None, window, cx);
+                    let bounds = f.bounds.unwrap();
+                    let at = 5 + long.len();
+                    f.bounds_for_range(at..at, bounds, window, cx).unwrap()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (now, bounds) = cx
+            .update_window(window, |_, window, cx| {
+                field.update(cx, |f, cx| {
+                    let (bounds, at) = (f.bounds.unwrap(), 5 + long.len());
+                    (f.bounds_for_range(at..at, bounds, window, cx).unwrap(), bounds)
+                })
+            })
+            .unwrap();
+        assert!(scrolled(cx, &field).0 > 0.0, "it went on below");
+        assert_eq!(told, now);
+        assert!(told.top() >= bounds.top() && told.bottom() <= bounds.bottom(), "{told:?} in {bounds:?}");
+    }
+
+    /// Up and Down keep the place across the rows, also past a short one; past the first and the last row they go to the ends
+    /// of the text. Home and End are the row's, with Ctrl the text's.
+    #[gpui::test]
+    fn the_keys_move_by_rows(cx: &mut TestAppContext) {
+        let (field, window) = page(cx, "abcdef\nx\nabcdefgh", true);
+        let mut goes = |keys: &str| {
+            cx.simulate_keystrokes(window, keys);
+            caret(cx, &field)
+        };
+        assert_eq!([goes("ctrl-home"), goes("right right right right"), goes("down"), goes("down"), goes("down")], [0, 4, 8, 13, 17]);
+        assert_eq!([goes("home"), goes("end"), goes("up"), goes("up"), goes("up")], [9, 17, 8, 6, 0]);
+        assert_eq!([goes("end"), goes("ctrl-end"), goes("pageup"), goes("pagedown")], [6, 17, 6, 17]);
+        cx.simulate_keystrokes(window, "ctrl-home right right right right down left right down");
+        assert_eq!(caret(cx, &field), 10, "Left and Right begin a new way down");
+        cx.simulate_keystrokes(window, "home shift-up");
+        assert_eq!(field.read_with(cx, |f, _| f.selection.clone()), 7..9);
+    }
+
+    /// A long line goes on in rows that hold all of it, each caret place on one of them; End stays on the row it was pressed
+    /// on, though the same place starts the next.
+    #[gpui::test]
+    fn a_long_line_wraps_and_end_stays_on_its_row(cx: &mut TestAppContext) {
+        let words = "word ".repeat(40);
+        let (field, window) = page(cx, &words, true);
+        let rows = scrolled(cx, &field).1;
+        assert!(rows > 3, "{rows}");
+        cx.simulate_keystrokes(window, "ctrl-home end");
+        let end = caret(cx, &field);
+        assert!(end > 0 && end < words.len());
+        cx.simulate_keystrokes(window, "end");
+        assert_eq!(caret(cx, &field), end, "still the same row");
+        cx.simulate_keystrokes(window, "home");
+        assert_eq!(caret(cx, &field), 0);
+        cx.simulate_keystrokes(window, "end right left home");
+        assert_eq!(caret(cx, &field), end, "come to with Left it is the start of the next");
+        for _ in 0..rows {
+            cx.simulate_keystrokes(window, "down");
+        }
+        assert_eq!(caret(cx, &field), words.len());
+    }
+
+    /// The caret is brought into sight by what the person does; the wheel moves the text and not the caret; a text put in from
+    /// outside is seen from its start.
+    #[gpui::test]
+    fn a_field_of_many_lines_scrolls(cx: &mut TestAppContext) {
+        let lines = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
+        let (field, window) = page(cx, &lines(10), false);
+        assert_eq!(scrolled(cx, &field), (0.0, 10), "seen from its start");
+        cx.update_window(window, |_, window, cx| window.focus(&field.focus_handle(cx), cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(scrolled(cx, &field).0, 7.0 * 24.0, "with the caret, at its end");
+        let wheel = |lines: f32| {
+            let event = gpui::ScrollEvent { position: point(px(20.0), px(20.0)), delta: gpui::ScrollDelta::Lines(point(0.0, lines)), ..Default::default() };
+            gpui::VisualTestContext::from_window(window, cx).simulate_event(event);
+            (scrolled(cx, &field).0, caret(cx, &field))
+        };
+        let end = lines(10).len();
+        assert_eq!([wheel(2.0), wheel(100.0), wheel(-1.0)], [(5.0 * 24.0, end), (0.0, end), (24.0, end)]);
+        cx.simulate_input(window, "x");
+        assert_eq!(scrolled(cx, &field).0, 7.0 * 24.0);
+        cx.simulate_keystrokes(window, "ctrl-home");
+        assert_eq!(scrolled(cx, &field).0, 0.0);
+    }
+
+    /// Another field goes on with the text, the selection and the way it was made; of a composition it has nothing, and the
+    /// caret is where that began. A secret goes nowhere.
+    #[gpui::test]
+    fn what_was_typed_goes_on_in_another_field(cx: &mut TestAppContext) {
+        let (field, window) = page(cx, "abcd", true);
+        let goes_on = |cx: &mut TestAppContext| {
+            let typed = field.read_with(cx, |f, _| f.typed()).unwrap();
+            let other = cx.new(|cx| TextField::new("", px(16.0), cx));
+            other.update(cx, |f, cx| {
+                f.go_on_with(typed, cx);
+                (f.text().to_string(), f.selection.clone(), f.caret(), f.composing())
+            })
+        };
+        cx.simulate_keystrokes(window, "left shift-left shift-left");
+        assert_eq!(goes_on(cx), ("abcd".into(), 1..3, 1, false));
+        cx.simulate_keystrokes(window, "right left left");
+        cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, "wei", None, window, cx))).unwrap();
+        assert_eq!(goes_on(cx), ("abcd".into(), 1..1, 1, false));
+        let secret = cx.new(|cx| TextField::new("", px(16.0), cx));
+        secret.update(cx, |f, cx| {
+            f.set_text("abcd", cx);
+            f.set_masked(true, cx);
+        });
+        assert_eq!(secret.read_with(cx, |f, _| f.typed()), None);
+    }
+
+    /// A field of many lines draws its text as it is, so it is never a masked one, whichever comes first.
+    #[gpui::test]
+    #[should_panic(expected = "a field of many lines shows its text")]
+    fn a_field_of_many_lines_is_not_masked(cx: &mut TestAppContext) {
+        cx.new(|cx| {
+            let mut f = TextField::new("", px(16.0), cx).lines();
+            f.set_masked(true, cx);
+            f
+        });
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "a field of many lines shows its text")]
+    fn a_masked_field_does_not_get_many_lines(cx: &mut TestAppContext) {
+        cx.new(|cx| {
+            let mut f = TextField::new("", px(16.0), cx);
+            f.set_masked(true, cx);
+            f.lines()
+        });
+    }
+
+    /// A field that is made lower or narrower shows the caret still, if it did.
+    #[gpui::test]
+    fn the_caret_stays_in_sight_in_a_field_of_another_size(cx: &mut TestAppContext) {
+        let words = "word ".repeat(12);
+        let (field, window) = page(cx, &format!("{words}\nend"), true);
+        let sized = |cx: &mut TestAppContext, wide: f32, high: f32| {
+            window.downcast::<Page>().unwrap().update(cx, |p, _, cx| {
+                p.size = (wide, high);
+                cx.notify();
+            }).unwrap();
+            cx.run_until_parked();
+        };
+        // The caret is on the last row, so the field is seen to its end, whatever its size.
+        for (wide, high) in [(200.0, 24.0), (200.0, 120.0), (100.0, 120.0), (100.0, 48.0)] {
+            sized(cx, wide, high);
+            let (down, rows) = scrolled(cx, &field);
+            assert_eq!(down, (rows as f32 * 24.0 - high).max(0.0), "{wide} {high}");
+        }
+        // One the wheel left behind is not brought back by that.
+        let event = gpui::ScrollEvent { position: point(px(20.0), px(20.0)), delta: gpui::ScrollDelta::Lines(point(0.0, 100.0)), ..Default::default() };
+        gpui::VisualTestContext::from_window(window, cx).simulate_event(event);
+        sized(cx, 100.0, 24.0);
+        assert_eq!(scrolled(cx, &field).0, 0.0);
+    }
+
+    /// A press is on the row and the character under it, and below the last row on that one.
+    #[gpui::test]
+    fn a_press_puts_the_caret_on_its_row(cx: &mut TestAppContext) {
+        let (field, window) = page(cx, "abc\ndef", true);
+        let press = |x: f32, y: f32| {
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(point(px(x), px(y)), gpui::Modifiers::none());
+            caret(cx, &field)
+        };
+        assert_eq!([press(0.0, 5.0), press(190.0, 5.0), press(0.0, 30.0), press(190.0, 70.0)], [0, 3, 4, 7]);
+    }
+
+    /// Keys that come before the frame that draws what the last one did find the rows of the text as it is.
+    #[gpui::test]
+    fn a_key_before_the_next_frame_finds_the_rows(cx: &mut TestAppContext) {
+        let (field, window) = page(cx, "微信微信\n微信", true);
+        cx.update_window(window, |_, window, cx| {
+            field.update(cx, |f, cx| {
+                f.set_text("a", cx);
+                assert!(f.area_key("up", false, false, window, cx) && f.caret() == 0);
+                f.set_text("微\n信\n微", cx);
+                assert!(f.area_key("up", false, false, window, cx));
+                assert_eq!(f.caret(), "微\n信".len());
+            })
+        })
+        .unwrap();
     }
 }

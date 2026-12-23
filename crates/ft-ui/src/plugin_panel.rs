@@ -20,6 +20,14 @@
 //! pointer, outside the slider too, until the button is let go. A tree that comes meanwhile does not move it. The wheel
 //! scrolls the panel and moves no slider.
 //!
+//! **Forms.** Space or Enter turns a focused toggle and opens a focused select, whose options are a menu ([`menu`]). A text
+//! area has every key but Tab for itself: Enter is a new line there. Ctrl+Enter submits it on a panel without actions.
+//!
+//! **Actions.** A panel's actions are a bar under it. The first is taken by Ctrl+Enter wherever the focus is, and by Enter in
+//! the input box; Ctrl+K opens the menu of all; each may have keys of its own.
+//!
+//! **Pages.** With the focus in the box Page Up and Page Down scroll the panel, and Up and Down too when it has no control.
+//!
 //! **Drops.** A drop zone takes files dragged in from outside (File Explorer): the paths whose extension the zone
 //! accepts are told as [`PanelEvent::Dropped`], the first one alone when the zone takes one file. The host gives them
 //! their ids and sizes; nothing about a file is read here. With one drop zone in the tree the whole panel takes the drop
@@ -33,6 +41,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ft_plugin_core::document::{self, Block};
 use ft_plugin_core::protocol::Level;
 use ft_plugin_core::ui::{self, Kind, ListRow, Node, RowButton, TextStyle, Tile, TileState, Tree};
 use gpui::{
@@ -44,9 +53,12 @@ use gpui::{
 use crate::input_window::{InputEvent, InputHost, InputWindow, MARGIN};
 use crate::listing;
 use crate::picture::Picture;
-use crate::text_field::{TextField, TextFieldEvent};
+use crate::text_field::{Snapshot, TextField, TextFieldEvent};
 use crate::glass::{self, Glassy};
 use crate::theme::Theme;
+
+mod menu;
+mod parts;
 
 /// The panel's inner margin and the gap between a column's children.
 pub const PAD: f32 = 12.0;
@@ -78,6 +90,10 @@ pub const ICON_BOX: (f32, f32) = (40.0, 24.0);
 pub const DIVIDER_HEIGHT: f32 = 1.0;
 /// The notice strip under the tree, when the plug-in sent one.
 pub const NOTICE_HEIGHT: f32 = 24.0;
+/// The bar with the panel's actions, under everything else.
+pub const ACTIONS_HEIGHT: f32 = 44.0;
+/// A panel that can open a menu is at least this high, so that the menu shows a few of its items at once.
+pub const MENU_ROOM: f32 = 220.0;
 const BODY_FONT: f32 = 15.0;
 const BODY_LINE: f32 = 21.0;
 const TITLE_FONT: f32 = 17.0;
@@ -124,14 +140,29 @@ pub enum PanelEvent {
 /// host sizes the window by it (up to the placement's limit) and the panel scrolls for the rest.
 pub fn wanted_height(scene: &PanelScene) -> f32 {
     let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
-    2.0 * PAD + node_height(&scene.tree.root) + notice
+    let actions = scene.tree.actions().map_or(0, |(_, all)| all.len());
+    let bar = if actions > 0 { ACTIONS_HEIGHT } else { 0.0 };
+    let least = if actions > 1 || has_select(&scene.tree.root) { MENU_ROOM } else { 0.0 };
+    (2.0 * PAD + node_height(&scene.tree.root) + notice + bar).max(least)
+}
+
+fn has_select(node: &Node) -> bool {
+    match &node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter().any(has_select),
+        kind => matches!(kind, Kind::Select { .. }),
+    }
+}
+
+/// The children that are drawn where they are: the actions are not, and leave no gap.
+fn in_place(children: &[Node]) -> impl Iterator<Item = &Node> {
+    children.iter().filter(|c| !matches!(c.kind, Kind::Actions { .. }))
 }
 
 fn node_height(node: &Node) -> f32 {
     match &node.kind {
         Kind::Column { children } => {
-            let gaps = children.len().saturating_sub(1) as f32 * GAP;
-            children.iter().map(node_height).sum::<f32>() + gaps
+            let gaps = in_place(children).count().saturating_sub(1) as f32 * GAP;
+            in_place(children).map(node_height).sum::<f32>() + gaps
         }
         Kind::Row { children } => children.iter().map(node_height).fold(0.0, f32::max),
         Kind::Text { text, style } => {
@@ -152,7 +183,12 @@ fn node_height(node: &Node) -> f32 {
                 ZONE_HEIGHT
             }
         }
-        Kind::Choice { .. } => BUTTON_HEIGHT,
+        Kind::Choice { .. } | Kind::Select { .. } => BUTTON_HEIGHT,
+        Kind::Toggle { label, check, .. } => parts::toggle_height(label, *check),
+        Kind::TextArea { lines, .. } => parts::area_height(*lines),
+        Kind::Document { text } => parts::document_height(&document::parse(text)),
+        Kind::Actions { .. } => 0.0,
+        Kind::Unknown => SMALL_LINE,
         Kind::Gallery { tiles, columns, .. } => {
             let rows = tiles.len().div_ceil(usize::from(*columns).max(1)) as f32;
             (rows * (TILE_HEIGHT + GAP) - GAP).max(0.0)
@@ -216,8 +252,8 @@ pub fn takes(accept: &[String], path: &Path) -> bool {
     }
 }
 
-/// The ids the Tab key stops at, in the tree's order: enabled buttons, sliders and choices, text fields, lists with rows and
-/// galleries with tiles.
+/// The ids the Tab key stops at, in the tree's order: enabled buttons, sliders, choices, toggles and selects, text fields and
+/// areas, lists with rows and galleries with tiles.
 pub fn focusable(tree: &Tree) -> Vec<String> {
     let mut out = Vec::new();
     collect_focusable(&tree.root, &mut out);
@@ -227,8 +263,8 @@ pub fn focusable(tree: &Tree) -> Vec<String> {
 fn collect_focusable(node: &Node, out: &mut Vec<String>) {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect_focusable(c, out)),
-        Kind::Button { enabled: true, .. } | Kind::Slider { enabled: true, .. } | Kind::TextField { .. } => out.push(node.id.clone()),
-        Kind::Choice { enabled: true, .. } => out.push(node.id.clone()),
+        Kind::Button { enabled: true, .. } | Kind::Slider { enabled: true, .. } | Kind::TextField { .. } | Kind::TextArea { .. } => out.push(node.id.clone()),
+        Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => out.push(node.id.clone()),
         Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => out.push(node.id.clone()),
         _ => {}
@@ -370,8 +406,15 @@ pub(crate) struct Panel {
     fields: HashMap<String, Field>,
     slides: HashMap<String, Slide>,
     drag: Option<Drag>,
-    /// Focus handles of the buttons, the sliders, the choices, the lists and the galleries.
+    /// Focus handles of the buttons, the sliders, the choices, the toggles, the selects, the lists and the galleries.
     handles: HashMap<String, FocusHandle>,
+    /// The input box's, which the menu gives the focus back to.
+    box_focus: FocusHandle,
+    menu: Option<menu::Menu>,
+    /// The open menu's.
+    menu_focus: FocusHandle,
+    /// What the documents say, read once for each tree.
+    documents: HashMap<String, Rc<Vec<Block>>>,
     lists: HashMap<String, ListState>,
     scroll: ScrollHandle,
     /// Where each component was drawn in the last frame, by id.
@@ -384,8 +427,12 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
-    pub(crate) fn new() -> Panel {
+    pub(crate) fn new(box_focus: FocusHandle, cx: &mut App) -> Panel {
         Panel {
+            box_focus,
+            menu: None,
+            menu_focus: cx.focus_handle(),
+            documents: HashMap::new(),
             fields: HashMap::new(),
             slides: HashMap::new(),
             drag: None,
@@ -472,6 +519,8 @@ impl Panel {
         self.drag = None;
         self.handles.clear();
         self.lists.clear();
+        self.menu = None;
+        self.documents.clear();
         self.scroll = ScrollHandle::new();
         self.drawn.borrow_mut().clear();
         self.tree = None;
@@ -511,9 +560,17 @@ impl Panel {
         let mut scales = HashMap::new();
         let mut buttons = Vec::new();
         collect(&scene.tree.root, &mut fields, &mut lists, &mut scales, &mut buttons);
-        // Fields: kept by id with what the person typed, unless the tree's value moved.
-        self.fields.retain(|id, _| fields.contains_key(id));
-        for (id, (value, placeholder, masked)) in fields {
+        // Fields: kept by id with what the person typed, unless the tree's value moved. One of a line that has many now, or the
+        // other way round, is another field that goes on with the same text, as far as it can have it.
+        let mut turned = HashMap::new();
+        for (id, f) in &self.fields {
+            let field = f.entity.read(cx);
+            if fields.get(id).is_some_and(|s| s.lines != field.has_lines() && s.value == f.value) {
+                turned.extend(field.typed().map(|t| (id.clone(), t)));
+            }
+        }
+        self.fields.retain(|id, f| fields.get(id).is_some_and(|spec| spec.lines == f.entity.read(cx).has_lines()));
+        for (id, FieldSpec { value, placeholder, masked, lines }) in fields {
             match self.fields.get_mut(&id) {
                 Some(f) => {
                     if f.value != value {
@@ -526,10 +583,19 @@ impl Panel {
                     });
                 }
                 None => {
+                    let typed = turned.remove(&id);
+                    // The plug-in knows the text with its line breaks, if it does.
+                    let news = !lines && typed.as_ref().is_some_and(Snapshot::has_breaks);
                     let entity = cx.new(|cx| {
                         let mut f = TextField::new(SharedString::from(placeholder), px(BODY_FONT), cx).limit(ui::MAX_VALUE);
+                        if lines {
+                            f = f.lines();
+                        }
                         f.set_masked(masked, cx);
                         f.set_text(&value, cx);
+                        if let Some(typed) = typed {
+                            f.go_on_with(if lines { typed } else { typed.in_one_line() }, cx);
+                        }
                         f
                     });
                     let (host, for_id) = (host.clone(), id.clone());
@@ -539,6 +605,9 @@ impl Panel {
                             host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Changed { id: for_id.clone(), value })));
                         }
                     });
+                    if news {
+                        entity.update(cx, |_, cx| cx.emit(TextFieldEvent::Changed));
+                    }
                     self.fields.insert(id, Field { entity, value, _changes: changes });
                 }
             }
@@ -576,7 +645,10 @@ impl Panel {
         for id in handled {
             self.handles.entry(id).or_insert_with(|| cx.focus_handle());
         }
+        self.documents.clear();
+        read_documents(&scene.tree.root, &mut self.documents);
         self.tree = Some(scene.tree.clone());
+        self.follow_menu(&scene.tree, window, cx);
         focused.is_some_and(|id| self.focused(window, cx).is_none() && !self.focus(&id, window, cx))
     }
 
@@ -685,6 +757,13 @@ impl Panel {
         self.reveal_bounds(b);
     }
 
+    /// Scrolls the panel down by `by`, or up, as far as it goes.
+    fn scroll_by(&self, by: Pixels) {
+        let mut offset = self.scroll.offset();
+        offset.y = (offset.y - by).min(px(0.0)).max(-self.scroll.max_offset().y);
+        self.scroll.set_offset(offset);
+    }
+
     /// Scrolls the panel the least that brings `b` (in the window, as drawn) wholly into sight, or its top when it is
     /// taller than the panel.
     fn reveal_bounds(&self, b: Bounds<Pixels>) {
@@ -768,6 +847,22 @@ impl Panel {
         if !in_box && focused.is_none() {
             // The focus is somewhere that is neither the box nor a control of ours: not this panel's key.
             return (Took::No, false);
+        }
+        if key != "tab" && self.in_lines(window, cx) {
+            return (Took::No, false);
+        }
+        if in_box {
+            let page = self.scroll.bounds().size.height * 0.9;
+            let by = match key {
+                "pageup" => Some(-page),
+                "pagedown" => Some(page),
+                "up" | "down" if focusable(tree).is_empty() => Some(px(if key == "up" { -3.0 } else { 3.0 } * BODY_LINE)),
+                _ => None,
+            };
+            if let Some(by) = by {
+                self.scroll_by(by);
+                return (Took::Handled, false);
+            }
         }
         // With nothing in the box for the caret to go through, Left and Right are the first slider's.
         let lent = if box_idle && !shift && matches!(key, "left" | "right") { first_slider(&tree.root) } else { None };
@@ -929,6 +1024,7 @@ impl Panel {
             }
         }
         self.images = now;
+        self.drop_menu(window);
         let zone = only_zone(&scene.tree.root).map(str::to_string);
         let look = Look { one_zone: zone.is_some(), ..Look::of(t) };
         let mut animate = false;
@@ -957,8 +1053,10 @@ impl Panel {
                 .overflow_hidden()
                 .child(SharedString::from(n.text.clone()))
         });
+        let bar = scene.tree.actions().map(|(id, all)| self.actions(id, all, &scene.tree, host, &look, window, cx));
         div()
             .id("ft-plugin-panel")
+            .relative()
             .group(PANEL_GROUP)
             // A zone of its own takes what is dropped on it before this does. The zone may be scrolled out of sight, so the
             // whole panel shows that it takes the files.
@@ -988,6 +1086,8 @@ impl Panel {
             .child(listing::bar_of_scroll(self.scroll.clone(), t))
             .children(holds)
             .children(notice)
+            .children(bar)
+            .children(self.beside_menu(cx))
             .into_any_element()
     }
 
@@ -1045,14 +1145,13 @@ impl Panel {
         let frame = recorder(self.drawn.clone(), node.id.clone());
         let inner: AnyElement = match &node.kind {
             Kind::Column { children } => {
-                let kids: Vec<AnyElement> = children.iter().map(|c| self.node(c, scene, host, look, window, cx, animate)).collect();
+                let kids: Vec<AnyElement> = in_place(children).map(|c| self.node(c, scene, host, look, window, cx, animate)).collect();
                 div().w_full().flex().flex_col().gap(px(GAP)).children(kids).into_any_element()
             }
             Kind::Row { children } => {
-                let kids: Vec<AnyElement> = children
-                    .iter()
+                let kids: Vec<AnyElement> = in_place(children)
                     .map(|c| {
-                        let stretches = matches!(c.kind, Kind::TextField { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Slider { .. } | Kind::Text { .. });
+                        let stretches = matches!(c.kind, Kind::TextField { .. } | Kind::TextArea { .. } | Kind::Select { .. } | Kind::Document { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Slider { .. } | Kind::Text { .. });
                         let el = self.node(c, scene, host, look, window, cx, animate);
                         if stretches {
                             div().flex_1().min_w(px(LEAST)).child(el).into_any_element()
@@ -1271,6 +1370,13 @@ impl Panel {
                 div().w(width).h(height).children(found.map(|p| img(ImageSource::Render(p.0.clone())).w(width).h(height).aspect_ratio(shape).object_fit(ObjectFit::ScaleDown))).into_any_element()
             }
             Kind::Divider => div().w_full().h(px(DIVIDER_HEIGHT)).bg(t.line).into_any_element(),
+            Kind::Toggle { label, on, check, enabled } => self.toggle(&node.id, label, *on, *check, *enabled, host, look, window, cx),
+            Kind::Select { label, options, chosen, placeholder, enabled } => self.select(&node.id, label, options, chosen, placeholder, *enabled, &scene.tree, host, look, window, cx),
+            Kind::TextArea { lines, .. } => self.text_area(&node.id, *lines, look, window, cx),
+            Kind::Document { .. } => self.document(&node.id, host, look),
+            // The bar under the panel.
+            Kind::Actions { .. } => return div().into_any_element(),
+            Kind::Unknown => parts::unknown(look),
         };
         div().relative().w_full().flex_none().child(inner).child(frame).into_any_element()
     }
@@ -1630,9 +1736,27 @@ fn rows_of(tree: &Tree, id: &str) -> Vec<ListRow> {
     }
 }
 
-type FieldSpecs = HashMap<String, (String, String, bool)>;
+/// What a tree says of a text field or, with `lines`, of a text area.
+struct FieldSpec {
+    value: String,
+    placeholder: String,
+    masked: bool,
+    lines: bool,
+}
 
-/// The text fields (value, placeholder, masked), the lists (their rows), the sliders, and the other controls that take the
+type FieldSpecs = HashMap<String, FieldSpec>;
+
+fn read_documents(node: &Node, out: &mut HashMap<String, Rc<Vec<Block>>>) {
+    match &node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| read_documents(c, out)),
+        Kind::Document { text } => {
+            out.insert(node.id.clone(), Rc::new(document::parse(text)));
+        }
+        _ => {}
+    }
+}
+
+/// The text fields, the lists (their rows), the sliders, and the other controls that take the
 /// focus with the enabled sliders, of a tree, by id.
 fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec<ListRow>>, scales: &mut HashMap<String, Scale>, buttons: &mut Vec<String>) {
     match &node.kind {
@@ -1644,12 +1768,15 @@ fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec
             }
         }
         Kind::TextField { value, placeholder, masked } => {
-            fields.insert(node.id.clone(), (value.clone(), placeholder.clone(), *masked));
+            fields.insert(node.id.clone(), FieldSpec { value: value.clone(), placeholder: placeholder.clone(), masked: *masked, lines: false });
+        }
+        Kind::TextArea { value, placeholder, .. } => {
+            fields.insert(node.id.clone(), FieldSpec { value: value.clone(), placeholder: placeholder.clone(), masked: false, lines: true });
         }
         Kind::List { rows } => {
             lists.insert(node.id.clone(), rows.clone());
         }
-        Kind::Button { enabled: true, .. } | Kind::Choice { enabled: true, .. } => buttons.push(node.id.clone()),
+        Kind::Button { enabled: true, .. } | Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => buttons.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => buttons.push(node.id.clone()),
         _ => {}
     }
@@ -1768,5 +1895,26 @@ mod tests {
         let mut with_notice = scene(node("t", Kind::Text { text: "a\nb".into(), style: TextStyle::Hint }));
         with_notice.notice = Some(Notice { text: "x".into(), level: Level::Info });
         assert_eq!(wanted_height(&with_notice), 2.0 * PAD + 2.0 * SMALL_LINE + NOTICE_HEIGHT);
+    }
+
+    #[test]
+    fn a_panel_with_a_menu_has_room_for_it() {
+        let scene = |children| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None };
+        let action = |id: &str| ui::Action { id: id.into(), label: String::new(), shortcut: String::new(), enabled: true, danger: false };
+        let bar = |n: usize| node("do", Kind::Actions { actions: (0..n).map(|i| action(&i.to_string())).collect() });
+        let button = || node("b", Kind::Button { label: "x".into(), enabled: true, strong: false });
+        assert_eq!(wanted_height(&scene(vec![button(), bar(1)])), 2.0 * PAD + BUTTON_HEIGHT + ACTIONS_HEIGHT, "the bar leaves no gap");
+        assert_eq!(wanted_height(&scene(vec![button(), bar(2)])), MENU_ROOM);
+        let select = node("s", Kind::Select { label: String::new(), options: vec![], chosen: String::new(), placeholder: String::new(), enabled: true });
+        assert_eq!(wanted_height(&scene(vec![node("r", Kind::Row { children: vec![select] })])), MENU_ROOM);
+        let area = node("a", Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 10 });
+        assert_eq!(node_height(&area), 10.0 * BODY_LINE + 12.0);
+    }
+
+    #[test]
+    fn a_document_s_height_grows_with_its_text() {
+        let high = |text: &str| node_height(&node("d", Kind::Document { text: text.into() }));
+        assert_eq!([high(""), high("一行"), high("一\n二")], [0.0, BODY_LINE, 2.0 * BODY_LINE]);
+        assert!(high(&"字".repeat(100)) >= 2.0 * BODY_LINE && high("# 一") > BODY_LINE);
     }
 }
