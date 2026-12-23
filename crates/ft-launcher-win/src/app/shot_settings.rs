@@ -11,9 +11,14 @@ use ft_prefs_core::{
     keyname::{self, OemNames},
     table::{Edited, SaveRefused, Slot, Status},
 };
-use ft_shot_core::settings::{Context, Document, Error, Settings};
+use ft_shot_core::settings::{Context, Document, Error, Key, Settings};
+use crate::{
+    snip::{self, Standing},
+    util::log,
+};
 use std::{io, path::Path};
 
+const OFF: &str = "FinalTools 的截图插件已停用。在设置的插件页启用后即可截图。";
 const UNREADABLE: &str = "无法读取 screenshot.json，已使用默认值。请修复文件后再修改设置。";
 
 fn pictures() -> Option<String> {
@@ -67,6 +72,33 @@ fn parse(text: &str) -> Option<Hotkey> {
     ft_prefs_core::hotkey::form(hk).ok().map(|_| hk)
 }
 
+/// The capture's combination while the person has set none, by whether FinalTools is the system's screenshot program
+/// (the owner's rule). A test build takes no real combination of the person's.
+fn default_capture(chosen: bool) -> Option<Hotkey> {
+    if cfg!(feature = "desktop-tests") {
+        return None;
+    }
+    let hk = |ctrl, alt, shift, key: u8| Hotkey { ctrl, alt, shift, win: false, virtual_key: u16::from(key) };
+    Some(if chosen { hk(false, true, true, b'S') } else { hk(true, false, false, b'1') })
+}
+
+/// What the file holds for a capture key the person cleared: null and no field both stand for the default.
+const CLEARED: &str = "";
+
+/// The combination of each action as it is to be registered.
+fn hotkeys(s: &Settings, chosen: bool) -> [Option<Hotkey>; 6] {
+    let mut all = keys(s).map(|k| k.and_then(parse));
+    if s.capture_key.is_none() {
+        all[0] = default_capture(chosen);
+    }
+    all
+}
+
+/// A stored key that is neither a combination nor the capture's own way to say none.
+fn unusable(i: usize, key: Option<&str>) -> bool {
+    key.is_some_and(|s| parse(s).is_none() && !(i == 0 && s == CLEARED))
+}
+
 fn keys(s: &Settings) -> [Option<&str>; 6] {
     [
         s.capture_key.as_deref(),
@@ -94,6 +126,8 @@ pub(super) struct FileSettings {
     pictures: String,
     pub(super) values: Settings,
     enabled: bool,
+    /// FinalTools as the system's screenshot program, as last read.
+    standing: Standing,
     notice: Option<String>,
     /// Removed languages the user already heard about in this session.
     told: std::collections::HashSet<String>,
@@ -101,7 +135,8 @@ pub(super) struct FileSettings {
 
 impl FileSettings {
     pub(super) fn load(dir: &Path) -> Self {
-        Self::from_file(read(dir), pictures().unwrap_or_default())
+        let standing = snip::standing(dir);
+        Self { standing, ..Self::from_file(read(dir), pictures().unwrap_or_default()) }
     }
 
     fn from_file(source: io::Result<Option<String>>, pictures: String) -> Self {
@@ -111,7 +146,7 @@ impl FileSettings {
             Some(doc) => {
                 let (mut values, mut invalid) = doc.effective(&ctx);
                 for (i, (key, _)) in ACTIONS.iter().enumerate() {
-                    if keys(&values)[i].is_some_and(|s| parse(s).is_none()) {
+                    if unusable(i, keys(&values)[i]) {
                         invalid.push(*key);
                         set_key(&mut values, i as u8, None);
                     }
@@ -129,6 +164,7 @@ impl FileSettings {
             pictures,
             values,
             enabled: super::shot::launcher::status().actions_and_hotkeys(),
+            standing: Standing::default(),
             notice,
             told: Default::default(),
         }
@@ -153,7 +189,7 @@ pub(super) fn validate_import(b: &Backup, text: &str) -> Result<Settings, Import
     let mut taken = vec![b.launcher.hotkey, b.clipboard.hotkey];
     taken.extend(b.prefs.command_hotkeys.iter().map(|c| c.hotkey));
     for ((key, _), value) in ACTIONS.iter().zip(keys(&next)) {
-        if let Some(name) = value {
+        if let Some(name) = value.filter(|name| *key != Key::CaptureKey || *name != CLEARED) {
             let hk = parse(name).ok_or_else(|| invalid(key.label(), Why::Malformed))?;
             if taken.contains(&hk) {
                 return Err(invalid(key.label(), Why::Duplicate));
@@ -180,6 +216,7 @@ pub(super) fn install() {
         super::shot::update_language(&a.screenshot.values);
     });
     centre::screenshot::install(current, apply);
+    centre::screenshot::install_default(follow_system, choose_default);
     centre::screenshot::install_languages(ask_languages);
     register();
     if let Some(text) = with(|a| a.screenshot.notice.take()).flatten() {
@@ -213,6 +250,38 @@ fn first_time(told: &mut std::collections::HashSet<String>, language: Option<&st
     language.is_some_and(|tag| told.insert(tag.to_ascii_lowercase()))
 }
 
+/// Whether FinalTools is the system's screenshot program, read again: as the page is entered or active again and as the
+/// system starts a capture. A capture key the person has not set follows it.
+fn follow_system() {
+    let changed = with(|a| {
+        let now = snip::standing(a.store.dir());
+        let before = std::mem::replace(&mut a.screenshot.standing, now);
+        (before != now).then_some(before.chosen != now.chosen && a.screenshot.values.capture_key.is_none())
+    })
+    .flatten();
+    if let Some(key_moves) = changed {
+        log(&format!("screenshot: the system's screenshot program: {:?}", with(|a| a.screenshot.standing)));
+        if key_moves {
+            register();
+        }
+    }
+}
+
+/// The Settings page where the person chooses.
+fn choose_default() -> bool {
+    snip::open_settings(with(|a| a.screenshot.standing.registered).unwrap_or(false))
+}
+
+/// The system started a capture through FinalTools.
+pub(super) fn asked_by_system() {
+    follow_system();
+    if with(|a| a.screenshot.enabled) == Some(true) {
+        press(0);
+    } else {
+        place_notice(OFF);
+    }
+}
+
 pub(super) fn enabled(on: bool) {
     if with(|a| std::mem::replace(&mut a.screenshot.enabled, on)) != Some(on) {
         register();
@@ -222,11 +291,11 @@ pub(super) fn enabled(on: bool) {
 pub(super) fn register() {
     super::cmd_hotkeys_publish();
     let Some((errors, failed)) = with(|a| {
-        let saved = keys(&a.screenshot.values)
+        let saved = hotkeys(&a.screenshot.values, a.screenshot.standing.chosen)
             .into_iter()
             .enumerate()
             .filter(|_| a.screenshot.enabled)
-            .filter_map(|(i, name)| Some((i as u8, parse(name?)?)));
+            .filter_map(|(i, hk)| Some((i as u8, hk?)));
         a.table.load_plugins(saved, &mut crate::hotkeys::System { hwnd: handles().hwnd });
         let mut errors = Vec::new();
         for (i, (key, _)) in ACTIONS.iter().enumerate() {
@@ -258,7 +327,8 @@ fn current() -> Option<View> {
     with(|a| View {
         enabled: a.screenshot.enabled,
         values: a.screenshot.values.clone(),
-        names: keys(&a.screenshot.values).map(|s| s.and_then(parse).map(crate::hotkeys::text).unwrap_or_default()),
+        names: hotkeys(&a.screenshot.values, a.screenshot.standing.chosen).map(|hk| hk.map(crate::hotkeys::text).unwrap_or_default()),
+        standing: a.screenshot.standing,
         rows: std::array::from_fn(|i| {
             let slot = Slot::Plugin(i as u8);
             a.table.has(slot).then(|| a.table.row(slot))
@@ -280,6 +350,14 @@ fn apply(edit: Edit) -> Result<(), String> {
         let (key, next) = match edit {
             Edit::Reset(key) => (key, Settings::defaults(&ctx)),
             Edit::Value(key, value) => (key, *value),
+            Edit::Clear(i) => {
+                let mut next = file.values.clone();
+                set_key(&mut next, i, None);
+                if i == 0 {
+                    next.capture_key = Some(CLEARED.into());
+                }
+                (ACTIONS[i as usize].0, next)
+            }
             Edit::Record(i, hk) => {
                 let mut next = file.values.clone();
                 set_key(&mut next, i, Some(hk));
@@ -289,7 +367,7 @@ fn apply(edit: Edit) -> Result<(), String> {
         let text = doc.set(key, &next, &ctx).map_err(|_| not_saved)?;
         let save = || a.store.save_shot(&text).map_err(|_| SaveRefused::Refused);
         if let Some(i) = ACTIONS.iter().position(|(k, _)| *k == key) {
-            let hk = keys(&next)[i].and_then(parse);
+            let hk = hotkeys(&next, file.standing.chosen)[i];
             let result = a
                 .table
                 .edit_plugin(i as u8, hk, &mut crate::hotkeys::System { hwnd: handles().hwnd }, save);
@@ -370,7 +448,7 @@ pub(super) fn test_command(id: usize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_shot_core::settings::{Format, Key};
+    use ft_shot_core::settings::Format;
 
     #[test]
     fn one_invalid_value_does_not_rewrite_or_hide_the_other_settings() {
@@ -435,6 +513,27 @@ mod tests {
             }
         }
     }
+
+    /// Not set, cleared and set are three things: only the first follows the system's choice, and clearing lasts.
+    #[test]
+    fn a_capture_key_not_set_follows_the_system_and_a_cleared_one_does_not() {
+        let file = |data: &str| FileSettings::from_file(Ok(Some(format!(r#"{{"v":1,"data":{data}}}"#))), r"C:\Pictures".into());
+        let name = |f: &FileSettings, chosen| hotkeys(&f.values, chosen)[0].map(|hk| keyname::text(hk, &OemNames::NONE));
+        let unset = if cfg!(feature = "desktop-tests") { [None, None] } else { [Some("Ctrl+1".to_string()), Some("Alt+Shift+S".to_string())] };
+        for data in ["{}", r#"{"capture_key":null}"#] {
+            let f = file(data);
+            assert_eq!([name(&f, false), name(&f, true)], unset, "{data}");
+        }
+        let cleared = file(r#"{"capture_key":""}"#);
+        assert!(cleared.notice.is_none() && cleared.values.capture_key.as_deref() == Some(CLEARED));
+        assert_eq!([name(&cleared, false), name(&cleared, true)], [None, None]);
+        let set = file(r#"{"capture_key":"Ctrl+Alt+F9"}"#);
+        assert_eq!([name(&set, false), name(&set, true)], [Some("Ctrl+Alt+F9".to_string()), Some("Ctrl+Alt+F9".to_string())]);
+        // No other key has a default or that way to say none.
+        assert!(file(r#"{"ocr_key":""}"#).notice.is_some());
+        assert!(hotkeys(&file("{}").values, true)[1..].iter().all(Option::is_none));
+    }
+
     #[test]
     fn a_removed_language_is_reported_once_per_session() {
         let mut told = Default::default();

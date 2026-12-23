@@ -10,6 +10,7 @@ use ft_shot_core::{
     settings::{ColorFormat, Format, Key, SaveMode, Selection, Settings},
     wire::Action,
 };
+use crate::snip::Standing;
 use std::cell::{Cell, RefCell};
 
 pub const ACTIONS: [(Key, Action); 6] = [
@@ -27,12 +28,16 @@ pub struct View {
     pub names: [String; 6],
     pub enabled: bool,
     pub rows: [Option<Row>; 6],
+    /// FinalTools as the system's screenshot program.
+    pub standing: Standing,
 }
 
 pub enum Edit {
     Record(u8, Hotkey),
     Value(Key, Box<Settings>),
     Reset(Key),
+    /// 清除 on one of the six keys.
+    Clear(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +62,9 @@ thread_local! {
     static ASK: Cell<Option<fn() -> Languages>> = const { Cell::new(None) };
     static SHOWN: RefCell<Option<View>> = const { RefCell::new(None) };
     static HOOKS: Cell<Option<Hooks>> = const { Cell::new(None) };
+    static DEFAULT_HOOKS: Cell<Option<(fn(), fn() -> bool)>> = const { Cell::new(None) };
+    /// The Settings page could not be opened.
+    static DEFAULT_FAILED: Cell<bool> = const { Cell::new(false) };
     static QUALITY: RefCell<FieldText> = const { RefCell::new(FieldText::new()) };
     static WARNING: RefCell<Option<(Key, String)>> = const { RefCell::new(None) };
 }
@@ -65,9 +73,35 @@ const CONTROL: Id = 8000;
 const RESET: Id = 8100;
 const CLEAR: Id = 8200;
 const PICK: Id = 8300;
+const DEFAULT: Id = 8400;
+
+/// The block at the top of the page: which program Windows takes screenshots with.
+mod default_text {
+    pub const YES: &str = "Windows 的默认截图程序：FinalTools";
+    pub const NO: &str = "Windows 的默认截图程序：不是 FinalTools";
+    pub const CHOOSE: &str = "在 Windows 设置中选择…";
+    pub const HOW: &str = "Windows 只允许由你本人更改默认程序：在打开的页面里找到 MS-SCREENCLIP，把它改为 FinalTools，再回到这里。";
+    pub const NOT_LISTED: &str = "这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。请先用安装程序安装。";
+    pub const FAILED: &str = "无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。";
+    pub const KEY: &str = "未自行设置截图快捷键时：FinalTools 是默认截图程序则用 Alt+Shift+S，否则用 Ctrl+1。";
+}
 
 pub fn install(current: fn() -> Option<View>, apply: fn(Edit) -> Result<(), String>) {
     HOOKS.with(|h| h.set(Some(Hooks { current, apply })));
+}
+
+/// `follow` reads again which program the system uses; `choose` opens the Settings page.
+pub fn install_default(follow: fn(), choose: fn() -> bool) {
+    DEFAULT_HOOKS.with(|h| h.set(Some((follow, choose))));
+}
+
+/// The window is active again on the page: the person may come back from Settings.
+pub fn active_again() {
+    if let Some((follow, _)) = DEFAULT_HOOKS.with(Cell::get) {
+        follow();
+        pull();
+        super::dirty();
+    }
 }
 
 pub fn install_languages(ask: fn() -> Languages) {
@@ -164,6 +198,10 @@ pub fn holds(hk: Hotkey) -> bool {
 }
 
 pub fn enter() {
+    DEFAULT_FAILED.with(|f| f.set(false));
+    if let Some((follow, _)) = DEFAULT_HOOKS.with(Cell::get) {
+        follow();
+    }
     pull();
     read_languages();
     WARNING.with(|w| w.take());
@@ -222,6 +260,13 @@ fn key(id: Id, base: Id) -> Option<Key> {
 }
 
 pub fn event(event: &Event) {
+    if *event == Event::Click(DEFAULT) {
+        if let Some((_, choose)) = DEFAULT_HOOKS.with(Cell::get) {
+            DEFAULT_FAILED.with(|f| f.set(!choose()));
+            super::dirty();
+        }
+        return;
+    }
     let Some(view) = current().filter(|v| v.enabled) else { return };
     let mut next = view.values;
     if matches!(event, Event::Click(_) | Event::Choose(..) | Event::Focus(_)) {
@@ -238,8 +283,7 @@ pub fn event(event: &Event) {
         Event::Click(id) if (CLEAR..CLEAR + 6).contains(&id) => {
             let i = (id - CLEAR) as u8;
             super::hotkeys_say(Slot::Plugin(i), None);
-            let k = ACTIONS[i as usize].0;
-            apply(k, Edit::Reset(k));
+            apply(ACTIONS[i as usize].0, Edit::Clear(i));
             return;
         }
         Event::Click(PICK) => {
@@ -307,6 +351,18 @@ pub fn items(out: &mut Vec<Item>) {
     if !enabled {
         out.push(kit::note("插件已停用"));
     }
+    let Standing { registered, chosen } = view.standing;
+    out.push(kit::note(if chosen { default_text::YES } else { default_text::NO }));
+    out.push(kit::buttons([kit::button(DEFAULT, default_text::CHOOSE)]));
+    if DEFAULT_FAILED.with(Cell::get) {
+        out.push(kit::warn(default_text::FAILED));
+    } else if !registered {
+        out.push(kit::note(default_text::NOT_LISTED));
+    } else if !chosen {
+        out.push(kit::note(default_text::HOW));
+    }
+    out.push(kit::note(default_text::KEY));
+    out.push(Item::Gap);
     let rec = super::RECORDING.with(Cell::get);
     let said = super::HOTKEY_SAID.with(|s| s.borrow().clone());
     for (i, &k) in Key::ALL.iter().enumerate() {
@@ -414,6 +470,7 @@ mod tests {
             values,
             names: Default::default(),
             rows: [None; 6],
+            standing: Standing::default(),
         }
     }
 
@@ -430,6 +487,8 @@ mod tests {
                 let mut reset = Vec::new();
                 for item in &out {
                     match item {
+                        Item::Buttons(buttons) if buttons[0].id == DEFAULT => assert!(buttons[0].enabled),
+                        Item::Gap => {}
                         Item::Buttons(buttons) => {
                             let last = buttons.last().unwrap();
                             assert_eq!(last.label, "恢复默认");
@@ -458,6 +517,33 @@ mod tests {
                     event(&Event::Choose(CONTROL + 10, 1));
                 }
             }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Each standing has its own words, and only a program Windows lists is explained how to choose.
+    #[test]
+    fn the_default_program_block_says_what_the_person_can_do() {
+        std::thread::spawn(|| {
+            let shown = |standing: Standing| {
+                SHOWN.with(|s| s.replace(Some(View { standing, ..view(true) })));
+                let mut out = Vec::new();
+                items(&mut out);
+                out
+            };
+            for (standing, has, hasnt) in [
+                (Standing { registered: false, chosen: false }, [default_text::NO, default_text::NOT_LISTED], default_text::HOW),
+                (Standing { registered: true, chosen: false }, [default_text::NO, default_text::HOW], default_text::NOT_LISTED),
+                (Standing { registered: true, chosen: true }, [default_text::YES, default_text::KEY], default_text::HOW),
+            ] {
+                let out = shown(standing);
+                assert!(has.iter().all(|t| out.contains(&kit::note(t))), "{standing:?}");
+                assert!(!out.contains(&kit::note(hasnt)), "{standing:?}");
+            }
+            install_default(|| {}, || false);
+            event(&Event::Click(DEFAULT));
+            assert!(shown(Standing { registered: true, chosen: false }).contains(&kit::warn(default_text::FAILED)));
         })
         .join()
         .unwrap();

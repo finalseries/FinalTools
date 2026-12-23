@@ -387,6 +387,9 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 if shows(PageId::Hotkeys) {
                     hotkeys_retry();
                 }
+                if shows(PageId::Screenshot) {
+                    screenshot::active_again();
+                }
                 dirty();
             }
             None
@@ -515,6 +518,7 @@ fn page_event(page: PageId, event: &Event) {
                 hotkeys::HotkeysSaid::Nothing => {}
                 hotkeys::HotkeysSaid::Arm(slot) => hotkeys_arm(slot),
                 hotkeys::HotkeysSaid::Default(slot) => hotkeys_apply(HotkeysEdit::Default(slot)),
+                hotkeys::HotkeysSaid::TakeBack => hotkeys_take_back(),
                 hotkeys::HotkeysSaid::Command(said) => command_said(said),
             }
         }
@@ -1448,6 +1452,21 @@ fn hotkeys_apply(edit: HotkeysEdit) {
     hotkeys_changed(now);
 }
 
+/// 抢回呼出快捷键 clicked: a refusal goes on the summon's line.
+fn hotkeys_take_back() {
+    let (Some(hooks), Some(shown)) = (HOTKEYS.with(|h| h.get()), SHOWN_HOTKEYS.with(|s| s.get())) else { return };
+    match (hooks.take_back)(!shown.take_back) {
+        Ok(now) => {
+            hotkeys_say(Slot::Summon, None);
+            hotkeys_changed(&now);
+        }
+        Err(reason) => {
+            hotkeys_say(Slot::Summon, Some(reason));
+            dirty();
+        }
+    }
+}
+
 /// Page entry, or the window active again on the page: rows the system refused are tried again.
 fn hotkeys_retry() {
     let Some(hooks) = HOTKEYS.with(|h| h.get()) else { return };
@@ -2166,7 +2185,7 @@ mod tests {
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "x".to_string())));
         // Fix 2, S6: the rows shown are set too, so the test fails when their reset is removed.
         let row = ft_prefs_core::table::Row { stored: ft_common::summon::Hotkey::DEFAULT, status: ft_prefs_core::table::Status::Unavailable(ft_prefs_core::table::Why::Taken) };
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: row, history: row })));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: row, history: row, take_back: false, taking: false })));
         assert!(recording() && swallowing());
         assert!(end_hotkeys_page(), "the recording ended");
         assert!(!recording() && !swallowing(), "nothing records or swallows after the window is gone");
@@ -2185,18 +2204,18 @@ mod tests {
         let k = ft_common::summon::Hotkey::DEFAULT;
         let held = Row { stored: k, status: Status::Registered(HotkeyId::from_message(1).expect("an id")) };
         let lost = Row { stored: k, status: Status::Unavailable(Why::Lost) };
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held })));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false })));
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "older refusal".to_string())));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false });
         assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()), "the summon's older refusal is dropped");
         // A row that was already Lost keeps a line said since.
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "said since".to_string())));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false });
         assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(_, t)| t == "said since")));
         // The history's refusal is not the summon's.
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::History, "history's".to_string())));
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held })));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held });
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false })));
+        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false });
         assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(slot, _)| *slot == Slot::History)));
         SHOWN_HOTKEYS.with(|s| s.set(None));
         HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
@@ -2290,7 +2309,7 @@ mod tests {
     fn an_entry_lands_on_its_page() {
         std::thread::spawn(|| {
             plugins_hooks_for_tests();
-            install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None });
+            install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None, take_back: |_| unreachable!() });
             assert_eq!(landing(None, None), Some(PageId::Launcher), "closed: the first page of 设置 listed");
             assert_eq!(landing(None, Some(PageId::Hotkeys)), Some(PageId::Hotkeys));
             assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Launcher), "指令 is not listed without its hooks");

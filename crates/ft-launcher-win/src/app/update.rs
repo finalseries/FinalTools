@@ -90,6 +90,29 @@ enum Arrived {
     Downloaded(Result<PathBuf, DownloadFailure>, String),
 }
 
+/// Written as an installer the person asked for starts, read once by the next start: that start brings the input window
+/// up. An installer started on its own (idle, exit, a waiting one) leaves none, and the new version starts unseen.
+const SHOW_FILE: &str = "update-show.txt";
+/// How long after the click such a start still counts.
+const SHOW_WITHIN_SECS: u64 = 15 * 60;
+
+/// Whether `text` was left by a click for `version`, not long before `now`.
+fn asked_to_show(text: &str, version: &str, now: u64) -> bool {
+    text.trim_end()
+        .split_once('\t')
+        .is_some_and(|(v, at)| v == version && at.parse::<u64>().is_ok_and(|at| at <= now && now - at <= SHOW_WITHIN_SECS))
+}
+
+/// This start follows an update the person asked for: its input window comes up. The note is removed whatever it says.
+pub(super) fn show_after_update(version: &str, data_dir: &Path) -> bool {
+    let file = data_dir.join(SHOW_FILE);
+    let Ok(text) = std::fs::read_to_string(&file) else { return false };
+    if let Err(e) = std::fs::remove_file(&file) {
+        log(&format!("update: {SHOW_FILE} not removed ({e})"));
+    }
+    asked_to_show(&text, version, now_secs())
+}
+
 struct Live {
     updater: Updater,
     clock: Instant,
@@ -369,11 +392,16 @@ pub(super) fn drain() {
 }
 
 fn run(steps: Vec<Step>) {
+    run_for(steps, true);
+}
+
+/// `asked`: an installer among the steps is one the person asked for with 重新启动以更新.
+fn run_for(steps: Vec<Step>, asked: bool) {
     for step in steps {
         match step {
             Step::Check => start_check(),
             Step::Download(release) => start_download(release),
-            Step::Install(release, file) => install(&release.version, &file),
+            Step::Install(release, file) => install(&release.version, &file, asked),
             Step::InstallAtExit(release, file) => install_at_exit(&release.version, &file),
             Step::Save => {
                 let _ = save();
@@ -416,7 +444,7 @@ pub(super) fn idle_tick() {
         let Some(live) = state.as_mut() else { return Vec::new() };
         live.updater.idle_tick(now_secs(), live.clock.elapsed(), activity)
     });
-    run(steps);
+    run_for(steps, false);
 }
 
 fn activity() -> Activity {
@@ -597,12 +625,18 @@ fn deliver(mailbox: &Mutex<Vec<Arrived>>, hwnd: isize, arrived: Arrived) {
 
 /// 重新启动以更新: starts the verified installer silently; it closes FinalTools itself and starts the new version at
 /// its end (decision 15). A test build records what it would have started and starts nothing.
-fn install(version: &Version, file: &Path) {
-    let Some(log_file) = LIVE.with(|l| l.borrow().as_ref().map(|live| installer::log_file(&live.data_dir))) else { return };
+fn install(version: &Version, file: &Path, asked: bool) {
+    let Some((log_file, show)) = LIVE.with(|l| l.borrow().as_ref().map(|live| (installer::log_file(&live.data_dir), live.data_dir.join(SHOW_FILE)))) else { return };
     if SESSION_ENDING.load(Ordering::SeqCst) {
         log(&format!("update: installer {version} not started: the Windows session ends"));
         run(drive(|u, now| u.install_started(now, false)));
         return;
+    }
+    // Before the installer starts: it may close this program at once.
+    if asked {
+        if let Err(e) = std::fs::write(&show, format!("{version}\t{}\n", now_secs())) {
+            log(&format!("update: {SHOW_FILE} not written ({e}); the new version starts without its window"));
+        }
     }
     #[cfg(not(feature = "desktop-tests"))]
     let ok = match ft_update_win::installer::start(file, &log_file) {
@@ -620,6 +654,9 @@ fn install(version: &Version, file: &Path) {
         log(&format!("update: installer {version} would start (test build)"));
         super::pr9::hand("install", &format!("{}\t{}", file.display(), installer::args(&log_file).join("\t")))
     };
+    if !ok {
+        let _ = std::fs::remove_file(&show);
+    }
     run(drive(|u, now| u.install_started(now, ok)));
 }
 
@@ -661,6 +698,37 @@ fn write_record(file: &Path, text: &str) -> std::io::Result<()> {
         log(&format!("update: {} not written ({e})", record::FILE));
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_recent_click_for_this_version_shows_the_window() {
+        for (text, shows) in [
+            ("0.7.0\t1000\n", true),
+            ("0.7.0\t100\n", true),
+            ("0.7.0\t99\n", false),
+            ("0.7.0\t1001\n", false),
+            ("0.6.0\t1000\n", false),
+            ("0.7.0", false),
+            ("", false),
+        ] {
+            assert_eq!(asked_to_show(text, "0.7.0", 1000), shows, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_note_is_read_once() {
+        let dir = std::env::temp_dir().join(format!("ft-update-show-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!show_after_update("0.7.0", &dir));
+        std::fs::write(dir.join(SHOW_FILE), format!("0.7.0\t{}\n", now_secs())).unwrap();
+        assert!(show_after_update("0.7.0", &dir));
+        assert!(!show_after_update("0.7.0", &dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ the pages' hooks

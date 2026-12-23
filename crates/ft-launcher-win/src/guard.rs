@@ -441,12 +441,21 @@ pub fn press(
     wparam: i32,
     hk: ft_common::summon::Hotkey,
 ) -> ft_prefs_core::dnd::Press {
+    checked(|g| g.press(&quiet(prefs), RULE, table, &mut Desk, wparam, hk))
+}
+
+/// The same check for a press the take-back hook kept: no id of the table names it.
+pub fn taken(prefs: &ft_prefs_core::prefs::Prefs, slot: ft_prefs_core::table::Slot) -> ft_prefs_core::dnd::Press {
+    checked(|g| g.check(&quiet(prefs), RULE, slot, &mut Desk))
+}
+
+fn checked(read: impl FnOnce(&mut Guard) -> (ft_prefs_core::dnd::Press, bool)) -> ft_prefs_core::dnd::Press {
     // The guard in use (it never is here: its borrows never span a call into the app) drops the press as unsettled
     // and posts without asking it, rather than panicking. Inside the borrow, after the reads: a WM_GUARD dropped while
     // the press read (a nested loop) is taken before the press's own request, in one `finish` (finding 1).
     let (press, ask) = GUARD.with(|g| match g.try_borrow_mut() {
         Ok(mut g) => {
-            let (press, wants) = g.press(&quiet(prefs), RULE, table, &mut Desk, wparam, hk);
+            let (press, wants) = read(&mut g);
             (press, finish(&mut g, wants))
         }
         Err(_) => (ft_prefs_core::dnd::Press::Unsettled, Ask::Busy),

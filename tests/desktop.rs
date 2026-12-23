@@ -115,6 +115,55 @@ fn s09_a_taken_hotkey_is_reported() {
     }
 }
 
+/// 抢回呼出快捷键: another program (this test) holds the summon hotkey and the switch is on. The start says nothing, the
+/// press brings the input window up with the keyboard, and the holder never hears of it.
+#[test]
+fn a_taken_hotkey_is_taken_back_when_the_switch_is_on() {
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
+    let _one = serial();
+    let _desk = Desk::new();
+    // SAFETY: a thread hotkey of this test process, released below.
+    let taken = unsafe { RegisterHotKey(None, 0x3F02, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 0x78) }.is_ok();
+    assert!(taken, "the test could take the hotkey first");
+    let setup = Setup::new("take-back");
+    setup.write_settings();
+    std::fs::write(setup.data.join("preferences.json"), r#"{"v":1,"data":{"take_back_summon":true}}"#).unwrap();
+    let l = setup.start_as_written();
+    front_editor_if_needed();
+    hotkey();
+    l.wait_shown("the press shows the input window", |s| s.notice.is_none());
+    assert!(wait_until(WAIT, || Some(foreground()) == l.input_window()), "the input window has the foreground: {}", desk_report());
+    let mut msg = MSG::default();
+    // SAFETY: this thread's own queue, and the hotkey taken above.
+    let heard = unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool();
+    unsafe {
+        let _ = UnregisterHotKey(None, 0x3F02);
+    }
+    assert!(!heard, "the program that holds the hotkey did not get the press");
+    l.quit();
+}
+
+/// A start after an update the person asked for brings the input window up; the note is used once. A start for an
+/// `ms-screenclip:` address reaches the running copy.
+#[test]
+fn a_start_shows_the_window_only_after_an_update_that_was_asked_for() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("update-show");
+    setup.write_settings();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let note = setup.data.join("update-show.txt");
+    std::fs::write(&note, format!("{}\t{now}\n", env!("CARGO_PKG_VERSION"))).unwrap();
+    let l = setup.start_as_written();
+    l.wait_shown("the window after the update", |_| true);
+    assert!(!note.exists());
+    let mut second = setup.command();
+    let mut second = ChildGuard::spawn(second.arg("ms-screenclip://capture/image?rectangle"));
+    assert_eq!(second.wait_for(WAIT), Some(0));
+    assert!(wait_until(WAIT, || l.log_text().contains("a start for a screenshot")), "{}", l.log_text());
+    l.quit();
+}
+
 /// PERF-07: the launcher executable carries a manifest asking for the segment heap, which gives freed memory
 /// back to the system (without it the default heap kept up to 15 MB of freed memory committed after use).
 #[test]

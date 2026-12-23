@@ -66,6 +66,8 @@ UninstallDisplayIcon={app}\finaltools.exe
 ; applications"). The restart is ours ([Run]), not Restart Manager's.
 CloseApplications=yes
 RestartApplications=no
+; The scheme below is registered: the shell is told at the end.
+ChangesAssociations=yes
 #ifdef SetupIcon
 SetupIconFile={#SetupIcon}
 #endif
@@ -87,6 +89,21 @@ Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversio
 #ifndef TEST
 [Icons]
 Name: "{userprograms}\FinalTools"; Filename: "{app}\finaltools.exe"
+
+[Registry]
+; FinalTools as a program Windows can use for screenshots, for this user: a class for ms-screenclip: addresses and the
+; capabilities the Settings page lists (https://learn.microsoft.com/en-us/windows/win32/shell/default-programs). Being
+; listed changes no default; the person chooses in Settings (crates\ft-launcher-win\src\snip.rs reads these names). All
+; of it goes on uninstall.
+Root: HKCU; Subkey: "Software\Classes\FinalTools.ScreenClip"; ValueType: string; ValueName: ""; ValueData: "URL:FinalTools 截图"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\FinalTools.ScreenClip"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\FinalTools.ScreenClip\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\finaltools.exe,0"
+Root: HKCU; Subkey: "Software\Classes\FinalTools.ScreenClip\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\finaltools.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\FinalTools"; Flags: uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\FinalTools\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "FinalTools"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\FinalTools\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "FinalTools 截图与贴图"
+Root: HKCU; Subkey: "Software\FinalTools\Capabilities\UrlAssociations"; ValueType: string; ValueName: "ms-screenclip"; ValueData: "FinalTools.ScreenClip"
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "FinalTools"; ValueData: "Software\FinalTools\Capabilities"; Flags: uninsdeletevalue
 
 [Run]
 ; Started in every mode, a silent update included (no skipifsilent); the wizard shows it as a checked box. Not when

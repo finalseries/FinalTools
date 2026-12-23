@@ -1,6 +1,7 @@
 //! FinalTools launcher. `--data-dir <folder>` chooses where settings, user data and the log live; the default
 //! is `%LOCALAPPDATA%\FinalTools\launcher`. `--autostart` marks a start from the system's startup entry
-//! (04-preferences' REQ-410): a second start then hands over silently.
+//! (04-preferences' REQ-410): a second start then hands over silently. An `ms-screenclip:` address, which the system
+//! passes when FinalTools is its screenshot program, takes a capture.
 #![windows_subsystem = "windows"]
 
 use std::path::PathBuf;
@@ -83,6 +84,7 @@ fn main() {
         DataDirArg::MissingValue => std::process::exit(5),
     };
     let autostart = args.iter().any(|a| a == ft_launcher_win::startup::ARG);
+    let capture = args.iter().any(|a| ft_launcher_win::snip::asks(a));
     #[cfg_attr(not(feature = "desktop-tests"), allow(unused_mut))]
     let mut sources = SourceDirs::system();
     #[cfg(feature = "desktop-tests")]
@@ -108,6 +110,7 @@ fn main() {
         }
         let mut opts = Options::new(data_dir, sources);
         opts.autostart = autostart;
+        opts.capture = capture;
         opts.data_dir_given = data_dir_given;
         opts.detach_input_method = args.iter().any(|a| a == "--no-ime");
         opts.state_file = value("--state-file").map(PathBuf::from);
@@ -131,6 +134,7 @@ fn main() {
         power: POWER,
         startup: STARTUP,
         autostart,
+        capture,
         data_dir_given,
         // PR B: the program's version for 关于 and the manifest; a development build (03's gate) never installs an
         // update on its own.

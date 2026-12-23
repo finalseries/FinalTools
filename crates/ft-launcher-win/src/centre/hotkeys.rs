@@ -6,7 +6,7 @@
 use ft_common::summon::Hotkey;
 use ft_prefs_core::hotkey::FormError;
 use ft_prefs_core::recorder::{Recorder, Refused};
-use ft_prefs_core::table::{Refusal, Row, SaveRefused, Slot, Status};
+use ft_prefs_core::table::{Refusal, Row, SaveRefused, Slot, Status, Why};
 
 use super::command_hotkeys;
 use super::general::text::{FILE_CHANGED, NOT_SAVED};
@@ -14,6 +14,7 @@ use super::kit::{self, Event, Id, Item};
 
 pub const ID_SUMMON: Id = 162;
 pub const ID_SUMMON_DEFAULT: Id = 163;
+pub const ID_TAKE_BACK: Id = 164;
 pub const ID_HISTORY: Id = 166;
 pub const ID_HISTORY_DEFAULT: Id = 167;
 
@@ -23,6 +24,10 @@ pub const ID_HISTORY_DEFAULT: Id = 167;
 pub struct HotkeysNow {
     pub summon: Row,
     pub history: Row,
+    /// 抢回呼出快捷键, as the preferences have it.
+    pub take_back: bool,
+    /// The hook behind it is in: the summon works although its row says another program holds it.
+    pub taking: bool,
 }
 
 impl HotkeysNow {
@@ -78,6 +83,8 @@ pub struct HotkeysHooks {
     pub apply: fn(HotkeysEdit, Hotkey) -> HotkeysDone,
     /// Page entry, or the window active again on the page: rows the system refused are tried again.
     pub retry: fn() -> Option<HotkeysNow>,
+    /// The 抢回呼出快捷键 switch: saved and in force, or why it is not.
+    pub take_back: fn(bool) -> Result<HotkeysNow, String>,
 }
 
 /// What a notification on the page means.
@@ -87,6 +94,7 @@ pub enum HotkeysSaid {
     /// A click on a field (or Enter or Space on it): record, or start the attempt over if it records.
     Arm(Slot),
     Default(Slot),
+    TakeBack,
     /// PR 8: the command block's list, buttons or 查找指令.
     Command(command_hotkeys::CommandSaid),
 }
@@ -97,6 +105,13 @@ pub mod text {
     pub const SUMMON: &str = "呼出快捷键";
     pub const HISTORY: &str = "剪贴板历史快捷键";
     pub const DEFAULT: &str = "恢复默认";
+    pub const TAKE_BACK: &str = "被其他程序占用时抢回呼出快捷键";
+    pub const TAKE_BACK_NOTE: &str = "开启后，FinalTools 会先于其他程序收到呼出快捷键，即使它已被占用。为此会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。";
+    pub const TAKE_BACK_FAILED: &str = "无法启用抢回功能，呼出快捷键仍按原来的方式工作。";
+    /// The summon's line while another program holds it and the hook takes it back.
+    pub fn taken_back(hotkey: &str) -> String {
+        format!("{hotkey} 已被其他程序占用，现由 FinalTools 抢回使用。")
+    }
     pub const RECORDING: &str = "请按下新的快捷键…";
     pub const MODIFIERS_ONLY: &str = "只按了修饰键。请再按一个主键，例如 Ctrl+Alt+K。若已按了主键仍看到这句，该组合可能已被系统或其他程序占用。";
     pub const F12_ALONE: &str = "F12 保留给调试器，不能单独使用。";
@@ -242,6 +257,7 @@ pub fn said(event: &Event) -> HotkeysSaid {
         Event::Click(ID_HISTORY) => HotkeysSaid::Arm(Slot::History),
         Event::Click(command_hotkeys::ID_FIELD) => HotkeysSaid::Arm(command_hotkeys::field_slot()),
         Event::Click(ID_SUMMON_DEFAULT) => HotkeysSaid::Default(Slot::Summon),
+        Event::Click(ID_TAKE_BACK) => HotkeysSaid::TakeBack,
         Event::Click(ID_HISTORY_DEFAULT) => HotkeysSaid::Default(Slot::History),
         _ => HotkeysSaid::Nothing,
     }
@@ -257,7 +273,15 @@ pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str
         let records = recording == Some(slot);
         out.push(Item::Hotkey { id: field, label: text::label(slot), text: field_part(row, records, &name), recording: records });
         out.push(kit::buttons([kit::button(default, text::DEFAULT)]));
-        out.push(kit::warn(&line_for(row, said, &name)));
+        let taken_back = slot == Slot::Summon && now.taking && said.is_none() && matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost));
+        out.push(if taken_back { kit::note(&text::taken_back(&name)) } else { kit::warn(&line_for(row, said, &name)) });
+        if slot == Slot::Summon {
+            out.push(kit::switch(ID_TAKE_BACK, text::TAKE_BACK, now.take_back));
+            out.push(kit::note(text::TAKE_BACK_NOTE));
+            if now.take_back && !now.taking {
+                out.push(kit::warn(text::TAKE_BACK_FAILED));
+            }
+        }
     }
     out.push(Item::Gap);
     let slot = command_hotkeys::field_slot();
@@ -267,7 +291,7 @@ pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_prefs_core::table::{HotkeyId, RegisterError, Why};
+    use ft_prefs_core::table::{HotkeyId, RegisterError};
 
     const K: Hotkey = Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x4B };
 
@@ -367,6 +391,28 @@ mod tests {
         assert_eq!(line_for(held(), None, "Ctrl+Alt+K"), "");
         assert_eq!(line_for(unavailable(Why::SameAs(Slot::Summon)), None, "Ctrl+Alt+K"), "与呼出快捷键相同，现在不可用。请录制另一个快捷键。");
         assert_eq!(line_for(unavailable(Why::Taken), Some("x"), "Ctrl+Alt+K"), "x");
+    }
+
+    /// 抢回呼出快捷键: the summon's row says it is taken back instead of asking for another combination, only while the
+    /// hook is in; a hook that did not go in is said.
+    #[test]
+    fn a_summon_taken_back_is_said_on_its_line() {
+        let page = |take_back, taking, said: Option<(Slot, &str)>| {
+            let mut out = Vec::new();
+            items(&HotkeysNow { summon: unavailable(Why::Taken), history: held(), take_back, taking }, None, said, &mut out);
+            out
+        };
+        let name = crate::hotkeys::text(K);
+        let taken = kit::warn(&text::unavailable(&name, Why::Taken));
+        let back = kit::note(&text::taken_back(&name));
+        let failed = kit::warn(text::TAKE_BACK_FAILED);
+        for (take_back, taking, line, has_failed) in [(false, false, &taken, false), (true, true, &back, false), (true, false, &taken, true)] {
+            let out = page(take_back, taking, None);
+            assert!(out.contains(line) && out.contains(&kit::switch(ID_TAKE_BACK, text::TAKE_BACK, take_back)));
+            assert_eq!(out.contains(&failed), has_failed);
+        }
+        assert!(page(true, true, Some((Slot::Summon, "x"))).contains(&kit::warn("x")), "a refusal said now comes first");
+        assert_eq!(said(&Event::Click(ID_TAKE_BACK)), HotkeysSaid::TakeBack);
     }
 
     /// The release build's 恢复默认 targets are Alt+Space and Alt+Shift+V (R13). Listed (`--list`), not run, by `release-proof-pr5.ps1`.

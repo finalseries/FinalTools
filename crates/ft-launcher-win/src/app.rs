@@ -188,6 +188,8 @@ pub struct Options {
     pub startup: Option<&'static dyn StartupEntry>,
     /// Started from the system's startup entry (`--autostart`): a second start then hands over silently.
     pub autostart: bool,
+    /// Started for an `ms-screenclip:` address (`snip`): this copy, or the one already running, takes a capture.
+    pub capture: bool,
     /// `--data-dir` was given on the command line. A test build refuses to run without it, so no test build ever
     /// touches the real data folder.
     pub data_dir_given: bool,
@@ -215,6 +217,7 @@ impl Options {
             power: None,
             startup: None,
             autostart: false,
+            capture: false,
             data_dir_given: false,
             update: UpdateOptions::default(),
             #[cfg(feature = "desktop-tests")]
@@ -256,6 +259,8 @@ struct App {
     engine_start: Option<EngineStart>,
     store: Store,
     screenshot: shot_settings::FileSettings,
+    /// 抢回呼出快捷键: the keyboard hook, while the switch is on.
+    take_back: Option<crate::takeback::TakeBack>,
     monitors: Monitors,
     gate: Box<dyn SummonGate>,
     settings_link: SettingsLink,
@@ -569,7 +574,11 @@ pub fn run(opts: Options) -> i32 {
     if std::env::var_os("FT_TRACE_CLIPBOARD").is_some() {
         ft_clip_win::diag::switch_on();
     }
-    let handover = if opts.autostart { Handover::Silent } else { Handover::Summon };
+    let handover = match (opts.capture, opts.autostart) {
+        (true, _) => Handover::Capture,
+        (false, true) => Handover::Silent,
+        (false, false) => Handover::Summon,
+    };
     let _instance = match instance::acquire(&opts.data_dir, handover) {
         Acquired::First(i) => i,
         Acquired::HandedOver => {
@@ -687,6 +696,7 @@ pub fn run(opts: Options) -> i32 {
         clip: clip_settings,
         engine_start: None,
         screenshot: shot_settings::FileSettings::load(store.dir()),
+        take_back: None,
         store,
         monitors,
         gate: opts.gate,
@@ -753,6 +763,7 @@ pub fn run(opts: Options) -> i32 {
     // SAFETY: plain query on our window.
     set_edit_font(unsafe { GetDpiForWindow(h.hwnd) });
     let user_items = user_item_paths();
+    take_back_follow();
     announce_hotkeys();
     with(|a| a.indexer.send(ToIndexer::Summoned { user_items }));
     links.settings.attach(h.hwnd, WM_SETTINGS);
@@ -765,7 +776,7 @@ pub fn run(opts: Options) -> i32 {
     crate::tray_icon::make_now();
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
     settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
-    settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry });
+    settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry, take_back: take_back_apply });
     settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply, live: commands_live });
     // PR 6: the 免打扰 page (REQ-420 to REQ-422); its menu's candidates come from the windows open now.
     settings::install_quiet(settings::QuietHooks { current: quiet_current, apply: quiet_apply, candidates: crate::guard::candidates });
@@ -800,6 +811,14 @@ pub fn run(opts: Options) -> i32 {
     links.actions.attach(h.hwnd, WM_ACTION_SETTINGS);
     links.prefs.attach(h.hwnd, WM_PREFS);
     with(|a| a.store.announce_to(h.hwnd, WM_STORE));
+    // What this start was made for goes the way a second start's request does: it waits for the windows.
+    let shows = update::show_after_update(opts.update.version, &opts.data_dir);
+    for (what, wanted) in [(instance::FOR_CAPTURE, opts.capture), (instance::FOR_SUMMON, shows && !opts.capture)] {
+        // SAFETY: posting a number to our own window.
+        if wanted && unsafe { PostMessageW(Some(h.hwnd), WM_SECOND_INSTANCE, WPARAM(what), LPARAM(0)) }.is_err() {
+            log("start: the request could not be posted");
+        }
+    }
     // The startup notice (REQ-408), after the notices start placed and held.
     let report = report_notice(&report);
     if let Some(r) = &report {
@@ -1029,7 +1048,11 @@ fn apply_prefs(p: Prefs) {
     if let Some(now) = quiet_current() {
         settings::quiet_changed(&now);
     }
+    take_back_follow();
     guard_evaluate("preferences changed");
+    if let Some(now) = hotkeys_current() {
+        settings::hotkeys_changed(&now);
+    }
     refresh_palette();
     write_test_state();
 }
@@ -1550,6 +1573,8 @@ fn finish_close() {
     // PR 6: the guard first, so no event or posted evaluation changes a row after the release (N8); its hooks go
     // before the windows. WM_DESTROY closes it again, which does nothing more.
     crate::guard::close();
+    // The keyboard hook goes with it.
+    drop(with(|a| a.take_back.take()));
     // PR B: the person's 退出 installs a downloaded update as FinalTools exits (decision 20); then a download under
     // way is stopped and its partial file removed before the windows go.
     update::at_exit();
@@ -3476,7 +3501,8 @@ fn announce(slot: HotkeySlot, row: table::Row) {
             // The summon always wins an equal pair, so its row is held or taken.
             let ok = matches!(status, RowStatus::Registered(_));
             log(&format!("hotkey {name} registered: {ok}"));
-            dispatch(Event::HotkeyRegistered { ok });
+            // Taken back from the program that holds it: it works, so nothing is said.
+            dispatch(Event::HotkeyRegistered { ok: ok || with(|a| a.take_back.is_some()).unwrap_or(false) });
         }
         (HotkeySlot::History, RowStatus::Unavailable(Why::Form(e))) => {
             log(&format!("history hotkey {name} cannot be registered ({e:?}); not registered"));
@@ -3570,7 +3596,12 @@ fn cmd_hotkeys_publish() {
 
 /// The rows the 快捷键 page shows.
 fn hotkeys_current() -> Option<settings::HotkeysNow> {
-    let now = with(|a| settings::HotkeysNow { summon: a.table.row(HotkeySlot::Summon), history: a.table.row(HotkeySlot::History) })?;
+    let now = with(|a| settings::HotkeysNow {
+        summon: a.table.row(HotkeySlot::Summon),
+        history: a.table.row(HotkeySlot::History),
+        take_back: a.prefs.take_back_summon,
+        taking: a.take_back.is_some(),
+    })?;
     LAST_HOTKEYS.with(|l| l.set(Some(now)));
     Some(now)
 }
@@ -3580,7 +3611,7 @@ fn hotkeys_current() -> Option<settings::HotkeysNow> {
 fn hotkeys_or_last(base: Hotkey) -> settings::HotkeysNow {
     hotkeys_current().or_else(|| LAST_HOTKEYS.with(|l| l.get())).unwrap_or_else(|| {
         let row = table::Row { stored: base, status: RowStatus::Unavailable(Why::Taken) };
-        settings::HotkeysNow { summon: row, history: row }
+        settings::HotkeysNow { summon: row, history: row, take_back: false, taking: false }
     })
 }
 
@@ -4008,12 +4039,14 @@ fn guard_run(why: &str) {
     // trigger even when no row changed (no log line is written then).
     #[cfg(feature = "desktop-tests")]
     GUARD_RUNS.with(|c| c.set(c.get() + 1));
-    if let ft_prefs_core::dnd::Evaluated::Done { reconciled, .. } = &done {
+    if let ft_prefs_core::dnd::Evaluated::Done { block, reconciled } = &done {
+        take_back_aim(*block);
         for (slot, e) in &reconciled.lost {
             log(&format!("hotkeys: {} lost on return ({why}): error {}", slot_name(*slot), e.code));
             // Cause-neutral (B12): the refusal says nothing about who holds the combination. Not through
             // `announce`, whose HotkeyRegistered notices say another program took it.
-            if let Some(row) = with(|a| a.table.row(*slot)) {
+            let back = *slot == HotkeySlot::Summon && with(|a| a.take_back.is_some()).unwrap_or(false);
+            if let Some(row) = with(|a| a.table.row(*slot)).filter(|_| !back) {
                 hold_or_show_linked(&lost_text(row.stored));
             }
         }
@@ -4032,6 +4065,98 @@ fn guard_run(why: &str) {
     }
     log(&format!("guard: {why}: {done:?}"));
     write_test_state();
+}
+
+/// 抢回呼出快捷键: the hook takes the summon's combination while the program in front leaves it to us (REQ-420, REQ-422);
+/// while it does not, the key is that program's, as for a yielded row.
+fn take_back_aim(block: ft_prefs_core::dnd::Block) {
+    with(|a| {
+        let hk = a.table.row(HotkeySlot::Summon).stored;
+        if let Some(t) = &mut a.take_back {
+            t.want(Some(hk).filter(|hk| !block.blocks(HotkeySlot::Summon.class()) && ft_prefs_core::hotkey::form(*hk).is_ok()));
+        }
+    });
+}
+
+/// The hook in or out, as the preferences say. Which combination it takes is the next evaluation's to say.
+fn take_back_follow() {
+    let Some((on, has)) = with(|a| (a.prefs.take_back_summon, a.take_back.is_some())) else { return };
+    if on == has {
+        return;
+    }
+    let hook = if on {
+        match crate::takeback::TakeBack::start(handles().hwnd) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log(&format!("hotkeys: the take-back hook could not be put in ({e})"));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    log(&format!("hotkeys: take back the summon hotkey {}", if on { "on" } else { "off" }));
+    // The old hook's thread ends outside the borrow.
+    let old = with(|a| std::mem::replace(&mut a.take_back, hook));
+    drop(old);
+}
+
+/// The switch on the 快捷键 page: saved on the preferences as accepted, once more on newer ones after a stale save, as
+/// 详细日志 is; then the hook follows.
+fn take_back_apply(on: bool) -> Result<settings::HotkeysNow, String> {
+    let not_saved = || settings::general::text::NOT_SAVED.to_string();
+    let mut seen = with(|a| a.store.accepted(Group::Preferences)).ok_or_else(not_saved)?;
+    drain_mailboxes();
+    for attempt in 0..2 {
+        let saved = with(|a| {
+            let p = Prefs { take_back_summon: on, ..a.prefs.clone() };
+            a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| a.prefs = p)
+        })
+        .ok_or_else(not_saved)?;
+        match saved {
+            Ok(()) => break,
+            Err(crate::storage::SaveRefusal::Stale { now }) if attempt == 0 => {
+                seen = now;
+                drain_mailboxes();
+            }
+            Err(crate::storage::SaveRefusal::Stale { .. }) => {
+                drain_mailboxes();
+                return Err(settings::general::text::FILE_CHANGED.to_string());
+            }
+            Err(crate::storage::SaveRefusal::Refused(e)) => {
+                log(&format!("settings: preferences not saved ({e:?})"));
+                return Err(not_saved());
+            }
+        }
+    }
+    take_back_follow();
+    guard_evaluate("take back changed");
+    write_test_state();
+    hotkeys_current().ok_or_else(not_saved)
+}
+
+/// The take-back hook kept a press of the summon's combination from the program in front, and its relay (or
+/// [`crate::takeback::WM_TAKEN`]) says so. From here it is what the summon's WM_HOTKEY is: the same refusals, the
+/// recorder first, then the summon.
+fn on_taken() {
+    if summon_refused_by_dialog("the summon hotkey") {
+        return;
+    }
+    let Some((pressed, checked)) = with(|a| {
+        let checked = a.take_back.is_some().then(|| crate::guard::taken(&a.prefs, HotkeySlot::Summon));
+        (a.table.row(HotkeySlot::Summon).stored, checked)
+    }) else {
+        return;
+    };
+    if !matches!(checked, Some(ft_prefs_core::dnd::Press::Deliver(_))) {
+        log(&format!("hotkeys: taken back {} dropped ({checked:?})", hotkey_text(pressed)));
+        return;
+    }
+    let to = press_goes_to(settings::recording(), nested_loop_running(handles().hwnd));
+    if to == PressTo::Recorder && settings::hotkey_pressed(pressed) {
+        return;
+    }
+    summon_by(HotkeySlot::Summon);
 }
 
 /// PR 6: a row that could not be registered again when the foreground let it go (`Why::Lost`).
@@ -5790,13 +5915,22 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         // A summon before GPUI has made the input window and the history window waits for them, with its own time and
         // pointer, and is handled once, when both windows are there.
-        WM_HOTKEY | WM_SECOND_INSTANCE if !(gui::is_ready() && hgui::is_ready()) => {
+        WM_HOTKEY | WM_SECOND_INSTANCE | crate::takeback::WM_TAKEN if !(gui::is_ready() && hgui::is_ready()) => {
             gui::hold_summon(msg, wp, lp);
             Some(LRESULT(0))
         }
         WM_HOTKEY => {
             gui::message_taken();
-            on_hotkey(wp, lp);
+            if wp.0 == usize::from(crate::takeback::RELAY_ID) {
+                on_taken();
+            } else {
+                on_hotkey(wp, lp);
+            }
+            Some(LRESULT(0))
+        }
+        crate::takeback::WM_TAKEN => {
+            gui::message_taken();
+            on_taken();
             Some(LRESULT(0))
         }
         crate::guard::WM_GUARD => {
@@ -5843,6 +5977,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         // alone. The input window's own is in `gui`, the history window's in `hgui`.
         WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
             log("the message window: SC_CLOSE, not taken");
+            Some(LRESULT(0))
+        }
+        WM_SECOND_INSTANCE if wp.0 == instance::FOR_CAPTURE => {
+            log("a start for a screenshot");
+            gui::message_taken();
+            shot_settings::asked_by_system();
             Some(LRESULT(0))
         }
         WM_SECOND_INSTANCE => {
@@ -6045,6 +6185,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_DESTROY => {
             shot::stop();
             crate::guard::close();
+            drop(with(|a| a.take_back.take()));
             update::stop();
             plugins::stop();
             // SAFETY: ends this thread's message loop.

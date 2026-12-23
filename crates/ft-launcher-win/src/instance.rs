@@ -78,7 +78,14 @@ pub enum Handover {
     /// A start from the system's startup entry (`--autostart`): the first keeps running, nothing is posted, its window
     /// is not waited for and no dialog can show.
     Silent,
+    /// A start for an `ms-screenclip:` address: the first takes a capture (`snip`).
+    Capture,
 }
+
+/// wParam of [`WM_SECOND_INSTANCE`]: bring the input window up.
+pub const FOR_SUMMON: usize = 0;
+/// Take a capture.
+pub const FOR_CAPTURE: usize = 1;
 
 pub fn acquire(data_dir: &Path, handover: Handover) -> Acquired {
     let name = HSTRING::from(mutex_name(data_dir));
@@ -95,6 +102,7 @@ pub fn acquire(data_dir: &Path, handover: Handover) -> Acquired {
         if handover == Handover::Silent {
             return Acquired::HandedOver;
         }
+        let what = if handover == Handover::Capture { FOR_CAPTURE } else { FOR_SUMMON };
         let title = HSTRING::from(window_title(data_dir));
         let class = HSTRING::from(CLASS);
         // The first instance may still be creating its window.
@@ -104,7 +112,7 @@ pub fn acquire(data_dir: &Path, handover: Handover) -> Acquired {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 let _ = AllowSetForegroundWindow(pid);
-                return match PostMessageW(Some(hwnd), WM_SECOND_INSTANCE, WPARAM(0), LPARAM(0)) {
+                return match PostMessageW(Some(hwnd), WM_SECOND_INSTANCE, WPARAM(what), LPARAM(0)) {
                     Ok(()) => Acquired::HandedOver,
                     Err(e) => Acquired::Failed(format!("FinalTools 已在运行，但无法把输入窗叫到前台（{e}）。")),
                 };
