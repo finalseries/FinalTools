@@ -611,7 +611,7 @@ mod tests {
     use ft_plugin_core::ui::Node;
 
     fn tree() -> Tree {
-        Tree { root: Node { id: "drop".into(), kind: Kind::DropZone { label: "drop".into(), accept: vec!["png".into()], multiple: true } } }
+        Tree { root: Node { id: "drop".into(), kind: Kind::DropZone { label: "drop".into(), accept: vec!["png".into()], multiple: true, slim: false } } }
     }
 
     /// Handed over, and not taken up.

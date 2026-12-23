@@ -361,6 +361,11 @@ impl InputWindow {
                 return;
             }
             let key = event.keystroke.key.as_str();
+            if key == "enter" && held && !in_box {
+                // Held down it is one press: what a button or a field does each time may cost the person something.
+                cx.stop_propagation();
+                return;
+            }
             match key {
                 "escape" => {
                     self.host.event(InputEvent::Key { key: Key::Escape, composing: false, held });
@@ -1039,6 +1044,7 @@ mod tests {
     /// window told it.
     struct PanelHost {
         tree: RefCell<Option<Rc<Tree>>>,
+        pictures: RefCell<Vec<(pui::Picture, Picture)>>,
         /// A confirm step shows over the panel.
         covered: Cell<bool>,
         events: RefCell<Vec<InputEvent>>,
@@ -1046,7 +1052,7 @@ mod tests {
 
     impl PanelHost {
         fn open(tree: Tree) -> Rc<PanelHost> {
-            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), covered: Cell::new(false), events: RefCell::new(Vec::new()) })
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), covered: Cell::new(false), events: RefCell::new(Vec::new()) })
         }
 
         /// The panel's events told since the last call.
@@ -1070,7 +1076,7 @@ mod tests {
                 chip_close: tree.is_some(),
                 shown: Shown::default(),
                 covered,
-                panel: tree.map(|tree| PanelScene { tree, pictures: Vec::new(), notice: None }),
+                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None }),
             }
         }
 
@@ -1124,13 +1130,13 @@ mod tests {
                                 ],
                             },
                         ),
-                        node("drop", Kind::DropZone { label: "拖图片到这里".into(), accept: vec!["png".into(), "jpg".into()], multiple }),
+                        node("drop", Kind::DropZone { label: "拖图片到这里".into(), accept: vec!["png".into(), "jpg".into()], multiple, slim: false }),
                         node("files", Kind::List { rows: vec![row("f1", "a.png", &["remove", "open"]), row("f2", "b.png", &["remove"]), row("f3", "c.png", &[])] }),
                         node("p", Kind::Progress { value: Some(0.5) }),
                         node("busy", Kind::Progress { value: None }),
                         // Off, so that the list stays the last control.
                         slider("slide", 40, false),
-                        node("pic", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(7) }, caption: "预览".into() }),
+                        node("pic", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(7) }, caption: "预览".into(), large: false }),
                         node("sep", Kind::Divider),
                         node("hint", Kind::Text { text: "一行\n两行".into(), style: TextStyle::Hint }),
                     ],
@@ -1169,6 +1175,63 @@ mod tests {
         cx.update_window(window, |_, window, cx| view.read(cx).field.read(cx).focus_handle(cx).is_focused(window)).expect("the window")
     }
 
+    /// The options may be more lines than the panel has: the one an arrow goes to is brought into sight, and from one that was
+    /// scrolled away the first key only brings it back.
+    #[gpui::test]
+    fn an_option_far_down_a_choice_comes_into_sight(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..16).map(|i| i.to_string()).collect();
+        let tree = |chosen: &str| {
+            let options = names.iter().map(|id| RowButton { id: id.clone(), label: "很长的名字".repeat(12) }).collect();
+            Rc::new(Tree { root: node("shape", Kind::Choice { label: "形状".into(), options, chosen: chosen.into(), enabled: true }) })
+        };
+        let host = PanelHost::open(Tree { root: tree("").root.clone() });
+        let (_, view, window) = panel_window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(gpui::size(px(500.0), px(260.0)));
+        redraw(cx, &view, window);
+        let place = |cx: &mut TestAppContext, id: &str| view.read_with(cx, |v, _| (v.panel.drawn(id).unwrap(), v.panel.view_bounds()));
+        let (all, panel) = place(cx, "shape");
+        assert!(all.size.height > panel.size.height, "{all:?} {panel:?}");
+        host.told();
+        cx.simulate_keystrokes(window, "tab");
+        for name in &names {
+            cx.simulate_keystrokes(window, "right");
+            assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: "shape".into(), option: name.clone() })]);
+            *host.tree.borrow_mut() = Some(tree(name));
+            redraw(cx, &view, window);
+            let (option, panel) = place(cx, &format!("shape/{name}"));
+            assert!(option.top() >= panel.top() - px(0.5) && option.bottom() <= panel.bottom() + px(0.5), "{name}: {option:?} {panel:?}");
+        }
+        view.read_with(cx, |v, _| v.panel.set_scroll_offset(point(px(0.0), px(0.0))));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "left");
+        assert_eq!(host.told(), []);
+        cx.simulate_keystrokes(window, "left");
+        assert_eq!(host.told().len(), 1);
+    }
+
+    /// A gallery with none chosen shows the focus on all of it, and a slim zone keeps its label in its one line.
+    #[gpui::test]
+    fn a_gallery_with_none_chosen_shows_the_focus_and_a_slim_zone_is_one_line(cx: &mut TestAppContext) {
+        let tree = |chosen: &str| {
+            let zone = node("zone", Kind::DropZone { label: format!("一\n二\n{}", "很长".repeat(80)), accept: vec![], multiple: true, slim: true });
+            Tree { root: node("root", Kind::Column { children: vec![gallery("g", &["1", "2"], 2, chosen), zone] }) }
+        };
+        let host = PanelHost::open(tree(""));
+        let (_, view, window) = panel_window(cx, host.clone());
+        let drawn = |cx: &mut TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id));
+        let (zone, label) = (drawn(cx, "zone").unwrap(), drawn(cx, "zone/label").unwrap());
+        assert!(label.top() >= zone.top() && label.bottom() <= zone.bottom() && label.left() >= zone.left() && label.right() <= zone.right(), "{label:?} {zone:?}");
+        // A place stays recorded once drawn, so the one with a tile chosen comes first.
+        *host.tree.borrow_mut() = Some(Rc::new(tree("1")));
+        cx.simulate_keystrokes(window, "tab");
+        redraw(cx, &view, window);
+        assert_eq!((focused_control(cx, &view, window).as_deref(), drawn(cx, "g/ring")), (Some("g"), None), "the chosen tile shows it");
+        *host.tree.borrow_mut() = Some(Rc::new(tree("")));
+        redraw(cx, &view, window);
+        assert_eq!(drawn(cx, "g/1/picture").map(|p| p.size.height), Some(px(crate::plugin_panel::TILE_PICTURE)), "with a line under it");
+        assert_eq!(drawn(cx, "g/ring").map(|r| r.size.width), drawn(cx, "g").map(|g| g.size.width - px(4.0)));
+    }
+
     /// Every kind of component is drawn with a size, and a click on a button, a row or a row button is told with
     /// the ids the plug-in gave; a disabled button tells nothing.
     #[gpui::test]
@@ -1195,6 +1258,126 @@ mod tests {
         cx.simulate_click(remove, Modifiers::none());
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowButton { list: "files".into(), row: "f1".into(), button: "remove".into() })], "the button, not the row too");
         assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("files")), Some("f1".into()), "the click selected its row");
+    }
+
+    fn choice(id: &str, options: &[&str], chosen: &str, enabled: bool) -> Node {
+        node(id, Kind::Choice { label: "形状".into(), options: options.iter().map(|o| RowButton { id: (*o).into(), label: (*o).into() }).collect(), chosen: chosen.into(), enabled })
+    }
+
+    fn gallery(id: &str, tiles: &[&str], columns: u8, chosen: &str) -> Node {
+        let tile = |t: &&str| pui::Tile { id: (*t).into(), picture: None, label: (*t).into(), state: pui::TileState::Ready };
+        node(id, Kind::Gallery { tiles: tiles.iter().map(tile).collect(), columns, chosen: chosen.into() })
+    }
+
+    /// A press on an option or a tile tells it; the arrows tell the one beside what the tree has as chosen, Up and Down leave
+    /// a choice at once and a gallery at its edge; the option chosen already and a choice that is off tell nothing.
+    #[gpui::test]
+    fn options_and_tiles_are_chosen_by_a_press_and_by_the_arrows(cx: &mut TestAppContext) {
+        let tree = |option: &str, tile: &str| Tree {
+            root: node("root", Kind::Column { children: vec![choice("shape", &["a", "b", "c"], option, true), choice("off", &["x", "y"], "x", false), gallery("pictures", &["1", "2", "3", "4", "5"], 3, tile)] }),
+        };
+        let host = PanelHost::open(tree("a", "2"));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let place = |id: &str, cx: &mut TestAppContext| centre_of(cx, &view, id);
+        let (a, b, off, five) = (place("shape/a", cx), place("shape/b", cx), place("off/y", cx), place("pictures/5", cx));
+        assert!(place("pictures/4", cx).y > place("pictures/3", cx).y, "three side by side");
+        let chosen = |option: &str| PanelEvent::Component(pui::Event::Chosen { id: "shape".into(), option: option.into() });
+        let tile = |tile: &str| PanelEvent::Component(pui::Event::TileClicked { id: "pictures".into(), tile: tile.into() });
+        host.told();
+        {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            for at in [b, a, off, five] {
+                cx.simulate_click(at, Modifiers::none());
+            }
+        }
+        assert_eq!(host.told(), [chosen("b"), tile("5")]);
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("pictures"));
+
+        cx.simulate_keystrokes(window, "right down left enter");
+        assert_eq!(host.told(), [tile("3"), tile("5"), tile("1"), tile("2")], "from the tile the tree says, each time");
+        cx.simulate_keystrokes(window, "up");
+        assert_eq!((host.told(), focused_control(cx, &view, window).as_deref()), (vec![], Some("shape")), "past the first row, and past the choice that is off");
+        cx.simulate_keystrokes(window, "right left");
+        assert_eq!(host.told(), [chosen("b")], "none before the first");
+
+        *host.tree.borrow_mut() = Some(Rc::new(tree("c", "5")));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "right left down");
+        assert_eq!((host.told(), focused_control(cx, &view, window).as_deref()), (vec![chosen("b")], Some("pictures")));
+        cx.simulate_keystrokes(window, "right down");
+        assert_eq!(host.told(), []);
+        assert!(box_focused(cx, &view, window), "past the last row is the box again");
+    }
+
+    /// Enter takes only what is chosen and seen: with none chosen it tells nothing, and a chosen tile the wheel scrolled
+    /// away is brought back first.
+    #[gpui::test]
+    fn enter_takes_no_tile_or_option_that_is_not_chosen_and_seen(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..30).map(|i| i.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let tree = |tile: &str| Tree { root: node("root", Kind::Column { children: vec![choice("shape", &["a", "b"], "", true), gallery("pictures", &names, 3, tile)] }) };
+        let host = PanelHost::open(tree(""));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        cx.simulate_keystrokes(window, "tab enter");
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("shape"));
+        cx.simulate_keystrokes(window, "tab enter");
+        assert_eq!((host.told(), focused_control(cx, &view, window).as_deref()), (vec![], Some("pictures")));
+
+        *host.tree.borrow_mut() = Some(Rc::new(tree("0")));
+        view.read_with(cx, |v, _| v.panel.set_scroll_offset(point(px(0.0), px(-10_000.0))));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [], "only brought back");
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::TileClicked { id: "pictures".into(), tile: "0".into() })]);
+    }
+
+    /// A label and an option longer than the panel is wide are cut off, and the options stay where they can be pressed.
+    #[gpui::test]
+    fn a_choice_with_long_names_stays_in_the_panel(cx: &mut TestAppContext) {
+        let long = "很长的名字".repeat(200);
+        let option = |id: &str, label: &str| RowButton { id: id.into(), label: label.into() };
+        let shape = |label: &str| Kind::Choice { label: label.into(), options: vec![option("a", "短"), option("b", &long)], chosen: "a".into(), enabled: true };
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children: vec![node("one", shape(&long)), node("row", Kind::Row { children: vec![node("two", shape(&long))] })] }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let whole = view.read_with(cx, |v, _| v.panel.drawn("root")).unwrap();
+        host.told();
+        for id in ["one", "two"] {
+            for part in ["a", "b"] {
+                let b = view.read_with(cx, |v, _| v.panel.drawn(&format!("{id}/{part}"))).unwrap();
+                assert!(b.left() >= whole.left() && b.right() <= whole.right() && b.size.width > px(16.0), "{id}/{part}: {b:?} in {whole:?}");
+            }
+            let at = centre_of(cx, &view, &format!("{id}/b"));
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
+            assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: id.into(), option: "b".into() })]);
+        }
+    }
+
+    /// A tile that failed is marked whether it has a picture or not.
+    #[gpui::test]
+    fn a_failed_tile_with_a_picture_says_that_it_failed(cx: &mut TestAppContext) {
+        let picture = pui::Picture::Sent { picture: PictureId(7) };
+        let tile = |id: &str, picture, state| pui::Tile { id: id.into(), picture, label: String::new(), state };
+        let tiles = vec![tile("with", Some(picture), pui::TileState::Failed), tile("without", None, pui::TileState::Failed), tile("well", Some(picture), pui::TileState::Ready)];
+        let host = PanelHost::open(Tree { root: node("g", Kind::Gallery { tiles, columns: 3, chosen: String::new() }) });
+        host.pictures.borrow_mut().push((picture, Picture::from_premultiplied_bgra(1, 1, &[0; 4]).expect("a picture")));
+        let (_shared, view, _window) = panel_window(cx, host);
+        let marked = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(&format!("g/{id}/failed"))).is_some();
+        assert_eq!([marked("with"), marked("without"), marked("well")], [true, true, false]);
+    }
+
+    /// Many options with little room go on under each other and stay in the panel.
+    #[gpui::test]
+    fn a_long_choice_goes_on_in_the_next_line(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..14).map(|i| format!("option-number-{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children: vec![choice("shape", &names, "", true)] }) });
+        let (_shared, view, _window) = panel_window(cx, host);
+        let whole = view.read_with(cx, |v, _| v.panel.drawn("root")).unwrap();
+        let all: Vec<_> = names.iter().map(|n| view.read_with(cx, |v, _| v.panel.drawn(&format!("shape/{n}"))).unwrap()).collect();
+        assert!(all.iter().all(|b| b.right() <= whole.right()), "{whole:?} {all:?}");
+        assert!(all.last().unwrap().top() > all[0].top());
     }
 
     /// A slider goes where the pointer presses its track and follows it outside, stays where it was left while trees come,
@@ -1712,9 +1895,28 @@ mod tests {
         assert_eq!(view.read_with(vcx, |v, cx| v.panel.field_shown("name", cx)), Some("k1".into()));
     }
 
+    /// A plug-in may do something that costs at each press, so an Enter held down is one.
+    #[gpui::test]
+    fn an_enter_held_down_presses_once(cx: &mut TestAppContext) {
+        let host = PanelHost::open(every_kind("开始", "", true));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        cx.simulate_keystrokes(window, "tab tab");
+        assert_eq!(focused_control(cx, &view, window), Some("go".into()));
+        host.told();
+        let vcx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let enter = |is_held| gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("enter").unwrap(), is_held, prefer_character_input: false };
+        vcx.simulate_event(enter(false));
+        vcx.simulate_event(enter(true));
+        vcx.simulate_event(enter(true));
+        let pressed = || PanelEvent::Component(pui::Event::Clicked { id: "go".into() });
+        assert_eq!(host.told(), [pressed()]);
+        vcx.simulate_event(enter(false));
+        assert_eq!(host.told(), [pressed()], "let go and pressed again");
+    }
+
     /// Files dropped on a zone are told as the drop gave them, every path, whatever the zone accepts or how many it
-    /// takes: the window's thread looks at none of them (the host filters them off it). A drop anywhere else tells
-    /// nothing.
+    /// takes: the window's thread looks at none of them (the host filters them off it). A drop anywhere else on the panel
+    /// is the only zone's; with two zones it is nobody's.
     #[gpui::test]
     fn dropped_files_are_told_as_dropped_on_a_zone(cx: &mut TestAppContext) {
         let host = PanelHost::open(every_kind("开始", "", true));
@@ -1735,7 +1937,15 @@ mod tests {
         drop(vcx, zone);
         assert_eq!(host.told(), [PanelEvent::Dropped { id: "drop".into(), paths: all() }]);
         drop(vcx, title);
-        assert_eq!(host.told(), [], "no zone there");
+        assert_eq!(host.told(), [PanelEvent::Dropped { id: "drop".into(), paths: all() }], "the panel's one zone takes it, once");
+        let mut two = every_kind("开始", "", true);
+        if let Kind::Column { children } = &mut two.root.kind {
+            children.push(node("other", Kind::DropZone { label: "x".into(), accept: vec![], multiple: true, slim: false }));
+        }
+        *host.tree.borrow_mut() = Some(Rc::new(two));
+        redraw(vcx, &view, window);
+        drop(vcx, title);
+        assert_eq!(host.told(), [], "either zone could be meant");
         *host.tree.borrow_mut() = Some(Rc::new(every_kind("开始", "", false)));
         redraw(vcx, &view, window);
         drop(vcx, zone);

@@ -367,7 +367,7 @@ impl Echo {
         let mut children = vec![
             Node { id: "title".into(), kind: Kind::Text { text: "Echo".into(), style: TextStyle::Title } },
             Node { id: "typed".into(), kind: Kind::Text { text: if self.typed.is_empty() { "在关键字后面输入文字，这里会原样显示。".into() } else { self.typed.clone() }, style: TextStyle::Hint } },
-            Node { id: "drop".into(), kind: Kind::DropZone { label: "把文件拖到这里".into(), accept: vec![], multiple: true } },
+            Node { id: "drop".into(), kind: Kind::DropZone { label: "把文件拖到这里".into(), accept: vec![], multiple: true, slim: false } },
         ];
         if !self.files.is_empty() {
             let rows = self
@@ -390,7 +390,7 @@ impl Echo {
             children.push(Node { id: "clear".into(), kind: Kind::Button { label: "清空".into(), enabled: true, strong: false } });
         }
         if self.picture {
-            children.push(Node { id: "picture".into(), kind: Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "sent".into() } });
+            children.push(Node { id: "picture".into(), kind: Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "sent".into(), large: false } });
         }
         Tree { root: Node { id: "root".into(), kind: Kind::Column { children } } }
     }
