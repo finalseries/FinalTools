@@ -208,6 +208,7 @@ fn chinese_marks_leave_numbers_and_addresses_alone() {
         "https://shop.my例子.中国#甲!乙",
         &format!("https://例.{0}.{0}.com/甲?乙=1", "a".repeat(50)),
         "https://a.cn/阿尔伯特·爱因斯坦?乙=1",
+        "https://a.cn/ｱ･ｲ?甲=乙!丙",
         "https://user:p$w@例子.中国?问=甲!乙",
         "https://例子.中国?问=甲!乙",
         "https://例子.中国#甲!乙",
@@ -310,7 +311,7 @@ fn a_part_of_a_mail_address_is_none() {
     );
     assert_eq!(found(Find::Mail, "me@d.org×2 2×me@d.org"), ["me@d.org", "me@d.org"]);
     assert_eq!(found(Find::Mail, "a@d.org&b@d.org a&b@d.org"), ["a@d.org", "b@d.org", "a&b@d.org"]);
-    assert!(found(Find::Mail, "joséa@example.org me@a.exämple.org me@a.examplé").is_empty());
+    assert!(found(Find::Mail, "joséa@example.org me@a.exämple.org me@a.examplé me@a.example\u{301} jose\u{301}a@example.org").is_empty());
 }
 
 #[test]

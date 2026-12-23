@@ -208,7 +208,7 @@ fn path_len(text: &[char]) -> usize {
     let mark = |c: char| {
         matches!(c, '«' | '»' | '‹' | '›' | '\u{2018}'..='\u{201F}' | '—' | '…' | '\u{200B}' | '\u{FEFF}')
             || matches!(c, '、'..='〃' | '〈'..='】' | '〔'..='〟')
-            || matches!(c, '！'..='／' | '：'..='＠' | '［'..='｀' | '｛'..='･')
+            || matches!(c, '！'..='／' | '：'..='＠' | '［'..='｀' | '｛'..='､')
     };
     let mut open = [0usize; 2];
     let ends = |c: char| {
@@ -280,8 +280,10 @@ const LETTER: u8 = 0xFF;
 fn units(text: &[u16]) -> Vec<u8> {
     let unit = |&u: &u16| match u {
         0..=0x7F => u as u8,
-        // Latin, Greek and Cyrillic, but not the × and ÷ among them.
+        // Latin, Greek and Cyrillic, but not the × and ÷ among them, and the
+        // accents that follow a letter as characters of their own.
         // https://www.unicode.org/charts/PDF/U0080.pdf and those up to U0500
+        0x300..=0x36F => LETTER,
         0xC0..=0x52F if char::from_u32(u.into()).is_some_and(char::is_alphabetic) => LETTER,
         _ => 0,
     };
