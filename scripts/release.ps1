@@ -9,9 +9,11 @@
 #   1. the working tree is clean; the version is read from Cargo.toml ([package] version);
 #   2. the tag v<version> points at HEAD, exists on finalseries/FinalTools, and the commit it names there (the peeled
 #      tag) is HEAD. -SkipTagCheck skips this for a local dry run; it is refused together with -Publish;
-#   3. build both binaries in release mode offline with the committed lockfile, using Cargo's reported artifacts;
+#   3. build both binaries in release mode offline with the committed lockfile, the C runtime linked in, using Cargo's
+#      reported artifacts;
 #   4. unless -SkipTests: the launcher binary's own tests (src\gate.rs tripwires) and the pure crates' tests, offline;
-#   5. both version resources, acceptance markers and the helper import table (also available via -CheckBinaries);
+#   5. both version resources, acceptance markers, no C runtime DLL needed, and the helper import table (also available
+#      via -CheckBinaries);
 #   6. Inno Setup (ISCC.exe: $env:FINALTOOLS_ISCC, then its uninstall entry's InstallLocation under HKCU and HKLM,
 #      then the default user and machine folders) compiles installer\FinalTools.iss into
 #      <OutDir>\FinalTools-<version>-Setup.exe, with the brand icon decoded from assets\brand\app-icon.ico.b64;
@@ -206,6 +208,14 @@ function Assert-ReleaseBinaries([string]$launcher, [string]$helper, [string]$ver
     Write-Host "$name acceptance marker absent"
   }
   $dumpbin = Find-Dumpbin
+  foreach ($file in $launcher, $helper) {
+    $name = Split-Path -Leaf $file
+    $needs = @(& $dumpbin /nologo /dependents $file)
+    if ($LASTEXITCODE -ne 0 -or -not ($needs -match '^\s*kernel32\.dll\s*$')) { throw "Cannot tell which DLLs $name needs" }
+    $runtime = $needs -match '^\s*(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)\S*\.dll\s*$'
+    if ($runtime) { throw "$name needs the C runtime's DLLs: $(($runtime | ForEach-Object { $_.Trim() }) -join ', ')" }
+    Write-Host "$name brings its own C runtime"
+  }
   $imports = @(& $dumpbin /nologo /imports $helper)
   if ($LASTEXITCODE -ne 0 -or -not ($imports -match '^\s*kernel32\.dll\s*$')) {
     throw "Cannot verify ft-screenshot.exe imports"
@@ -258,8 +268,15 @@ if ($SkipTagCheck) {
 # executable reported by Cargo for each invocation, even with a custom target directory.
 function Build-ReleaseBinary([string]$name) {
   Write-Host "== cargo build --release --offline --locked -p $name --bin $name"
-  $messages = @(& cargo build --release --offline --locked -p $name --bin $name --message-format=json-render-diagnostics)
-  if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)" }
+  # The C runtime goes into the program: a new Windows has no VCRUNTIME140.dll, and the installer brings none.
+  $flags = $env:RUSTFLAGS
+  $env:RUSTFLAGS = "$flags -C target-feature=+crt-static".Trim()
+  try {
+    $messages = @(& cargo build --release --offline --locked -p $name --bin $name --message-format=json-render-diagnostics)
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)" }
+  } finally {
+    $env:RUSTFLAGS = $flags
+  }
   foreach ($m in $messages) {
     if (-not ("$m".StartsWith('{'))) { continue }
     $j = "$m" | ConvertFrom-Json
