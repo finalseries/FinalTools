@@ -1,0 +1,244 @@
+# 08-plugins: every plug-in is a native process (design, 2026-12-23)
+
+State: design. Built so far: the process code of section 4 in `ft-win-common::child`, which the screenshot helper uses.
+
+The owner's ruling of 2026-12-23: plug-ins stop being WebAssembly modules in a sandbox and become native programs, each in
+a process of its own. There is **one kind** of plug-in: no isolated level beside a trusted one, and no second runtime.
+Safety rests on the store (open source, review, the owner's signature), not on a technical fence.
+
+This replaces `design.md`'s sections 5 to 7 (the module ABI, the engine, the sandbox) and the `permissions` of its sections
+2 and 3. The interface tree (section 4), the panel (`panel.md`) and the store's index, package and install steps
+(`store.md`) stay, with the changes listed here.
+
+Sources: this repository, measurements of its own plug-ins (section 9), and Microsoft's documentation where named.
+
+## 1. What a plug-in can be
+
+| | Process lives | Who draws | Example |
+| --- | --- | --- | --- |
+| Panel | From the summon to the panel's close | FinalTools, from the plug-in's tree | TinyImg, AI 生图, volume |
+| Own window | Until the plug-in ends itself | The plug-in | A viewer, an editor |
+| Background | While FinalTools runs | A panel, its own window, or nothing | Key and mouse counts |
+
+These are not levels of trust: each runs as the person, with everything the person can do. Two manifest fields say which it
+is (section 2), and one plug-in may be several, such as a background counter with a panel.
+
+What follows the pointer at the screen's rate (a selection, a brush, a dragged picture) belongs in the plug-in's own window.
+A panel is for what changes when the person clicks, types or drops something.
+
+**A panel plug-in still has only the components `ft-ui` draws.** Going native removes the wait for host permissions and
+system calls. It does not remove the wait for a new component, such as a slider.
+
+`ft-screenshot.exe` already works this way and stays part of the program, outside the store. Its process handling is what
+section 4 reuses.
+
+## 2. `plugin.json`, API 2
+
+| Field | API 1 | API 2 |
+| --- | --- | --- |
+| `api` | 1 | 2. Nothing else loads |
+| `entry` | A `.wasm` file | A `.exe` file, same name rules |
+| `permissions` | `files`, `net` | Gone. A manifest or index entry with a non-empty one is refused, so nobody takes it for a limit |
+| `panel` | | `true` by default. `false`: choosing the row starts the plug-in and hides the input window |
+| `background` | | `false` by default. `true`: kept running with FinalTools, unless the person turns that off |
+
+The other fields and their rules are unchanged.
+
+**The index keeps format 1.** Old hosts ignore the two new fields, and `check_entry` already lists an entry of another API
+without refusing the index. An old FinalTools therefore shows such a plug-in with 需要更新 FinalTools and installs nothing.
+
+`Entry::runnable` must tell the two directions apart. Today every other API reads 需要更新 FinalTools, which would be wrong
+for an API 1 entry on a new host. That case becomes 插件尚未更新，暂时无法安装.
+
+## 3. The protocol
+
+**Frames.** Standard input and output, each frame a 4-byte little-endian length and then today's `wire` frame unchanged (JSON
+length, JSON, payload). The limits stay: 1 MiB of JSON, 256 MiB of payload. A length over them ends the plug-in before
+anything is allocated.
+
+**The plug-in may speak at any time.** Today it can only answer. New trees, notices and requests may now come unasked, which
+is what a background plug-in, a timer or a long piece of work on a thread needs.
+
+**`done` keeps the host's order.** After handling a host message the plug-in's SDK sends `done`, and the host sends the next
+message only then. So what `PluginLoop` does now stays true: typed text waiting for a busy plug-in is merged, an event made
+on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Frames sent unasked may come between.
+
+| Host to plug-in, new | |
+| --- | --- |
+| `hello { api, data_dir, dark }` | First message. `data_dir` is a folder of the plug-in's own (section 6) |
+| `theme { dark }` | The person changed the theme |
+| `quit` | End now. Follows `close` for a panel plug-in; comes alone when FinalTools ends or the store changes the plug-in |
+
+| Plug-in to host, new | |
+| --- | --- |
+| `ready { api }` | Answer to `hello`. Another number ends it |
+| `done` | The last host message is handled. Sent by the SDK |
+
+| Changed | |
+| --- | --- |
+| `open`, `close` | The panel's opening and closing, no longer the process's. A background plug-in gets many of each |
+| `dropped` | Each file also has its `path` |
+| `read`, `write`, `http` | Kept as services. No permission is asked, so `refused` is no longer sent. A write still never replaces a file and still carries the mark of the web |
+| `save`, `picture`, `notify` | Unchanged. The record stays encrypted for the Windows account |
+| `reveal` | Unchanged: once per event, so no plug-in throws windows at the person |
+
+A plug-in may do its own file and network work instead of using the services. They remain because they are shorter to use and
+because both published plug-ins then need no change to their logic (section 9).
+
+**The SDK, `ft-plugin-guest`.** `Plugin` and `Host` keep their shape. `plugin!(Type)` writes `main` in place of the WebAssembly
+exports. A thread reads the input, so a busy plug-in still sees `quit`. `Host::remote()` gives a handle other threads may
+send through. A panic is written to `data_dir/crash.txt`, since standard error goes nowhere.
+
+## 4. The process
+
+`shot.rs` already starts a process with two anonymous pipes, only those two handles inherited, a job that ends it with
+FinalTools, and a writer thread with a bounded queue. That code moves to `ft-win-common` and both use it.
+
+| | Rule |
+| --- | --- |
+| Start | The full path of `entry` in the plug-in's folder, no shell, no search, no console window |
+| Working folder | The data folder. Never the plug-in's own: a working folder is held open, and the installer could not rename it |
+| Job | One per plug-in, `KILL_ON_JOB_CLOSE`, so its own helpers (an `ffmpeg`) end with it and nothing outlives FinalTools |
+| Leaving the job | `BREAKAWAY_OK`, so a program the person meant to keep open can be started outside it. The SDK has a call for it; without one, closing a panel would close that program |
+| Foreground | `AllowSetForegroundWindow` for the plug-in's process before `open` and before an event, as for the screenshot process |
+| Close | `close`, then `quit`, then two seconds (today's `CLOSE_GRACE`), then the job is ended |
+| Hang | No `done` for 120 seconds (today's limit): 插件没有响应, and it is ended. Closing its panel ends a busy panel plug-in at once, as now |
+| Crash | The pipe closes without `quit`: the panel closes with 插件意外退出. FinalTools goes on |
+
+Fuel slices, memory and table limits go with the engine. The bounds on what a plug-in can make **the host** hold stay: frame
+sizes, pictures, requests on their way, `Books`.
+
+**Background plug-ins** start after FinalTools has started and its hotkey works, never before. After a crash one is started again
+after 1, 10 and 60 seconds, then left stopped with a notice until the person starts it. Ten minutes of running clears the
+count. A summon while it runs starts nothing: the panel opens in the running process.
+
+**Updating FinalTools.** `Plugins::busy` counts every living plug-in, and the automatic update waits until nothing is busy. A
+background plug-in would hold it off for ever. Only an open panel, a plug-in with a request on its way, and a store step
+count from now on; background plug-ins get `quit` before the installer starts.
+
+## 5. Installing, and what the person is told
+
+- **Package.** `entry` must begin with `MZ` and be a 64-bit Windows program, in place of the `\0asm` check. The limits stay
+  (64 MiB a file, 96 MiB in all). Other files may lie beside it, DLLs among them.
+- **Before any change on disk** the process is ended and its exit waited for. `withdraw` stops it today without waiting, which
+  was enough while the module was only read into memory. A running program does not stop the folder's rename (tried,
+  section 9), so without the wait the old version would run on, unseen, beside the new one.
+- **What the store says.** 插件在沙盒中运行，只能读取你交给它的文件 is no longer true and goes, here and in both READMEs. In its place,
+  before 安装: **插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。** A background plug-in adds: 会在后台持续运行.
+- **An update that becomes a background plug-in** asks first, as an update that added permissions did.
+- **A folder put there by hand** (no `.install` mark from the store) is listed with 不是从商店安装 and is not started until the
+  person allows it once. The answer is kept in `plugins.json` with that folder's mark.
+- **已安装** shows for each running plug-in its memory and 结束, and for a background one the switch 在后台运行. The memory is
+  read only while the page is open.
+
+**What this gives up, plainly.** Any installed plug-in can read what the person can: documents, the clipboard history, and
+the records of other plug-ins. AI 生图's record holds an OpenAI key or a ChatGPT sign-in. Its encryption is for the Windows
+account, so it does not keep out a program that runs as that account (`panel.md` section 6 says so already).
+
+## 6. A folder for each plug-in
+
+`plugin-data/<id>/` in the data folder, made at the first `hello`: for a database or a cache, which the 8 MiB record is not
+for. It is the plug-in's to fill. It is removed with the plug-in, by the rules that remove `plugin-data/<id>.bin`, and only
+after the process has ended. It is not part of a settings backup.
+
+## 7. Publishing: the program people run is the source that was reviewed
+
+With a sandbox, a package that differed from its reviewed source could do little. Now it could do anything, so the way from
+source to package becomes the part that matters.
+
+1. The plug-in repository's CI builds each `.exe` on a GitHub-hosted `windows-latest` machine, from the merged commit, with
+   `--locked`. Its rule today allows `ubuntu-latest` only and has to change. Still no machine of our own.
+2. CI packs it and writes down the package's SHA-256 and the commit.
+3. The owner's script signs an index only when each package's hash is the one CI wrote down.
+4. No package built on a developer's machine is released.
+
+Review also covers dependencies: a crate runs with the same rights as the plug-in. New ones are named in the pull request, and
+`cargo deny` stays.
+
+**The store's bar**, for the repository's contributing guide:
+
+| | |
+| --- | --- |
+| Interface | What a panel can show is shown in a panel, not in a window with a framework of its own |
+| Background | Only when the function needs it, and at most 10 MB of private memory at rest |
+| Behaviour | Ends when told, leaves no process behind, right at every display scale |
+| Our own version | FinalTools may decline a plug-in and offer its own, written independently and never from the submitted code |
+
+## 8. Moving over
+
+**No release holds both runtimes.** Two plug-ins are published, both ours.
+
+| Pull request | |
+| --- | --- |
+| 1. Process code | Out of `shot.rs` into `ft-win-common`. The screenshot process behaves as before |
+| 2. The host and the SDK | Frames over pipes, `hello`, `done`, unasked frames, the job, the close; the echo plug-in as a program. Not yet used by the app |
+| 3. The switch | API 2, the manifest, the package check, the store's words, folders put there by hand. `wasmi` and the WebAssembly ABI go |
+| 4. Background and own windows | `panel`, `background`, restarts, the plug-in's folder, 已安装's memory and switches, `busy` |
+| Plug-in repository | CI on Windows, TinyImg and AI 生图 at API 2, READMEs |
+
+The release comes after all of them, since API 2 promises all of it. PR 3 takes `wasmi` and the crates only it uses out of
+`Cargo.lock`. Nothing is expected to be added.
+
+**On release day**, in this order: the two plug-ins' packages, FinalTools, then at once the new index.
+
+| Person has | Sees |
+| --- | --- |
+| Old FinalTools, plug-ins installed | They go on working. The store says 需要更新 FinalTools for their new versions |
+| New FinalTools, old plug-ins | They do not load. 已安装 marks them 需要更新插件 with 更新, not 无法加载. Nothing is fetched until it is pressed |
+
+**Nothing saved is lost on the way.** The start deletes records only of plug-ins whose folder is gone. A folder whose manifest no
+longer loads is still listed by `scan`, so its record stays. The update keeps the folder's mark, and with it the record and
+the person's keywords. This gets a test of its own: an API 1 folder with a record, a start of the new host, the update, and
+the record handed over at `open`.
+
+## 9. Measured
+
+TinyImg and AI 生图 as they are on the plug-in repository's `main`, built as native programs with one line of `main` each and no
+change to their code, against the same code under `wasmi`. i7-12700K, Windows 11, Defender on, release builds, 2026-12-23. A
+scratch program did it, not kept in the repository; PR 2 brings one that is.
+
+| TinyImg | `wasmi` | Native |
+| --- | --- | --- |
+| `photo.jpg` | 576 ms | 50 ms |
+| `screenshot.png` | 3,264 ms | 228 ms |
+| `icon.png` | 2,134 ms | 158 ms |
+| `gradient.png` | 3,046 ms | 342 ms |
+| `photo.webp` | 278 ms | 26 ms |
+| Private memory a panel adds | 7.0 MB | 0.7 MB (working set 4.8 MB) |
+| One typed character, there and back, median | 0.05 ms | 0.13 ms at 20 ms apart |
+| Start to first tree, median / p95 / worst of 50 | 21 / 25 / 27 ms | **44 / 91 / 123 ms** |
+| File size | 1.2 MB | 1.9 MB |
+
+**Starting is what gets slower.** The worst was the first start of a new file. The panel shows 正在打开插件… meanwhile, and what is
+typed is kept, both as today. If it is felt in use, the process can be started when its row is selected.
+
+Also tried: a plug-in's folder can be renamed while its program runs.
+
+## 10. Tests
+
+- **Model.** API 2 manifests off each rule; a non-empty `permissions` refused; an index with both APIs read by the old rules and
+  the new.
+- **Host**, with the echo program: messages split across reads, a length over the limit, a frame unasked in the middle of an
+  answer, `done` missing, a crash before `ready`, a crash while a panel is open, a helper process gone with the job, a
+  program started outside the job left alone.
+- **Store.** Each package refusal; the process gone before the first rename; a hand-made folder not started; the move of section 8.
+- **App.** `busy` with a background plug-in idle and at work; restarts and their end; a summon while it runs.
+- **By hand**, before release: both plug-ins through their whole use, then an upgrade from 0.6.0 with an OpenAI key saved.
+
+Goals on the machine above: first tree in 100 ms at p95, an idle panel plug-in under 2 MB of private memory, and no plug-in process
+left two seconds after its panel closed.
+
+## 11. Settled by the owner, 2026-12-23
+
+- **The first new plug-in is volume.** It needs no background, and from the host only the slider. The rest of the volume
+  design (its permission, `watch`, the host's audio thread) belongs in the plug-in. The counter of keys and mouse comes
+  second and proves the background.
+- **Background plug-ins do not count toward PERF-07's 30 MB.** They are counted apart, each shown in 已安装.
+- **在后台运行 is on after installing**, since 安装 has just said that it runs in the background.
+
+## 12. Set aside
+
+- Hotkeys of a plug-in's own through FinalTools. It can register one itself; clashes are Windows' to refuse.
+- Results of a plug-in in the main list while typing.
+- A signature by a certificate authority on the `.exe` files. FinalTools itself has none today.
+- Other systems than 64-bit Windows.
