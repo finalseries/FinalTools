@@ -3,7 +3,7 @@
 use super::engine::{Engine, Failure, Picture, Stop};
 use ft_shot_core::{
     notice::Notice,
-    ocr::{choose, JobId, Jobs, Source, TIMEOUT},
+    ocr::{choose, JobId, Jobs, Languages, Page, Source, TIMEOUT},
 };
 use std::{
     collections::VecDeque,
@@ -24,8 +24,21 @@ const STUCK: usize = 4;
 /// What one recognition uses. A later change of the settings has no effect on it.
 #[derive(Clone)]
 pub struct Ready {
+    /// What was asked for: None is the language of the system.
+    wanted: Option<String>,
     language: String,
+    installed: Languages,
     max: u32,
+}
+
+/// What came of one recognition, and what else could have read the picture.
+pub struct Read {
+    /// Never empty.
+    pub page: Page,
+    /// What was asked for when it started, and what it was read in.
+    pub wanted: Option<String>,
+    pub language: String,
+    pub installed: Languages,
 }
 
 impl Ready {
@@ -39,7 +52,7 @@ struct Finished {
     id: JobId,
     /// After the time limit, although `poll` had not noticed yet.
     late: bool,
-    result: Result<Vec<u16>, Failure>,
+    result: Result<Read, Failure>,
 }
 
 /// The time of finishing is taken and the result stored under one lock.
@@ -103,8 +116,10 @@ impl Recognizer {
             return None;
         };
         Some(Ready {
+            wanted: stored.map(str::to_owned),
             language: (*tag).to_owned(),
             max: installed.max,
+            installed: installed.languages,
         })
     }
 
@@ -158,6 +173,12 @@ impl Recognizer {
             .name("shot-recognition".into())
             .spawn(move || {
                 let result = engine.recognize(&ready.language, picture, &asked);
+                let result = result.map(|page| Read {
+                    page,
+                    wanted: ready.wanted,
+                    language: ready.language,
+                    installed: ready.installed,
+                });
                 let Some(outbox) = outbox.upgrade() else {
                     return;
                 };
@@ -190,9 +211,8 @@ impl Recognizer {
         }
     }
 
-    /// Call until None, after each wakeup and on every tick. The text is
-    /// never empty.
-    pub fn poll(&mut self, now: u64) -> Option<(Source, Result<Vec<u16>, Notice>)> {
+    /// Call until None, after each wakeup and on every tick.
+    pub fn poll(&mut self, now: u64) -> Option<(Source, Result<Read, Notice>)> {
         // A result that came in time wins, even if this call comes late.
         let outbox = self.outbox.clone();
         let mut finished = outbox.lock();
@@ -203,8 +223,8 @@ impl Recognizer {
             };
             let result = match result {
                 _ if late => Err(Notice::OcrTimeout),
-                Ok(text) if text.is_empty() => Err(Notice::OcrNoText),
-                Ok(text) => Ok(text),
+                Ok(read) if read.page.is_empty() => Err(Notice::OcrNoText),
+                Ok(read) => Ok(read),
                 Err(Failure::Memory) => Err(Notice::OutOfMemory),
                 Err(Failure::Failed) => Err(Notice::OcrFailed),
             };

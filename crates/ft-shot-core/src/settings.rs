@@ -1,4 +1,5 @@
 //! SC-REQ-123/124. A snapshot never doubles as the file to write back.
+use crate::ocr::{Layout, Recognition, TextSize};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
@@ -99,15 +100,25 @@ settings! {
     ColorFormat color_format: ColorFormat = ColorFormat::Hex, "色码格式";
     DetectWindows detect_windows: bool = true, "窗口自动检测";
     Language language: Option<String> = None, "文字识别语言";
+    OcrLayout ocr_layout: Layout = Layout::Lines, "识别结果的版面";
+    OcrCopy ocr_copy: bool = false, "识别后自动复制文字";
+    OcrPicture ocr_picture: bool = true, "识别结果旁显示原图";
+    OcrMarks ocr_marks: bool = false, "在原图上标出识别到的文字";
+    OcrSize ocr_size: TextSize = TextSize::Normal, "识别结果的文字大小";
 }
 
 impl Key {
+    /// Newer than the first backups, which cannot name it.
+    fn newer(self) -> bool {
+        matches!(self, Self::OcrLayout | Self::OcrCopy | Self::OcrPicture | Self::OcrMarks | Self::OcrSize)
+    }
+
     fn in_range(self, value: &Value, ctx: &Context<'_>) -> bool {
         match self {
             Self::Folder => value.as_str().is_some_and(valid_folder),
             Self::Quality => value.as_u64().is_some_and(|n| (1..=100).contains(&n)),
             Self::Language => value.is_null() || value.as_str().is_some_and(ctx.installed),
-            Self::Selection | Self::SaveMode | Self::Format | Self::ColorFormat => value.is_string(),
+            Self::Selection | Self::SaveMode | Self::Format | Self::ColorFormat | Self::OcrLayout | Self::OcrSize => value.is_string(),
             _ => true, // Checked by the field type. Hotkey registration belongs to the host.
         }
     }
@@ -247,6 +258,36 @@ impl<'a> Document<'a> {
 }
 
 impl Settings {
+    /// The keys a [`Recognition`] holds.
+    pub const RECOGNITION: [Key; 6] = [
+        Key::Language,
+        Key::OcrLayout,
+        Key::OcrCopy,
+        Key::OcrPicture,
+        Key::OcrMarks,
+        Key::OcrSize,
+    ];
+
+    pub fn set_recognition(&mut self, r: Recognition) {
+        self.language = r.language;
+        self.ocr_layout = r.layout;
+        self.ocr_copy = r.copy;
+        self.ocr_picture = r.picture;
+        self.ocr_marks = r.marks;
+        self.ocr_size = r.size;
+    }
+
+    pub fn recognition(&self) -> Recognition {
+        Recognition {
+            language: self.language.clone(),
+            layout: self.ocr_layout,
+            copy: self.ocr_copy,
+            picture: self.ocr_picture,
+            marks: self.ocr_marks,
+            size: self.ocr_size,
+        }
+    }
+
     pub fn backup(&self) -> Result<String, Error> {
         serde_json::to_string(self).map_err(|_| Error::Document)
     }
@@ -257,7 +298,11 @@ impl Settings {
         let data: Value = serde_json::from_str(text).map_err(|_| Error::Document)?;
         let mut snapshot = Self::defaults(ctx);
         for &key in Key::ALL {
-            let value = data.get(key.name()).ok_or(Error::Invalid(key))?;
+            let value = match data.get(key.name()) {
+                Some(value) => value,
+                None if key.newer() => continue,
+                None => return Err(Error::Invalid(key)),
+            };
             key.apply(&mut snapshot, value.clone(), ctx)?;
         }
         Ok(snapshot)

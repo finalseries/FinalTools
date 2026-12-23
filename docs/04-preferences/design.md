@@ -1231,7 +1231,7 @@ The owner's final order (2026-12-17), in `PageId::ALL`: 常规, 输入窗, 外�
 关于. The window opens on the first page it lists and lists a page only when the app installed its hooks
 (`pages_shown`), keeping this order; the test command for a page (`WM_TEST_SETTINGS` 6) takes its row in that list. In the management
 centre the same ten pages are in one column (`centre/page.rs`): the group 设置 holds seven in this order (数据 second to
-last, 关于 last), 功能 holds 指令, 动作, 剪贴板历史 and the screenshots' page, 插件 the store's two. The logo opens 关于.
+last, 关于 last) and 快速设置 as its second (section 15), 功能 holds 指令, 动作, 剪贴板历史 and the screenshots' page, 插件 the store's two. The logo opens 关于.
 
 ## 14. The input window grown larger (2026-12-23)
 
@@ -1255,3 +1255,12 @@ it looks like and where it comes from:
 - **Cards.** A page is still a plain list of items. `ft_ui::centre::parts` lays them out: a heading or a gap begins a
   block, a setting and the buttons right after it share a line, the texts after those are its notes, a list is a card of
   its own. No page had to be rewritten for it, and a test checks that no item gets lost.
+
+## 15. 快速设置 (2026-12-23)
+
+The owner's request: what the installer's hotkey step has, for someone who installed long ago. The page is the second under
+设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐插件, each with how it stands and the button
+that leads to where it is set; its first line says how many are open. Nothing on it has to be set. While it shows, the
+registrations that failed are tried again and Windows' choice is read every two seconds, so a combination another program
+let go of appears without a click. The plug-ins and their words are the installer's (`guide::PLUGINS`; a test compares
+them with the script).

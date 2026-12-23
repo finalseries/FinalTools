@@ -4,9 +4,9 @@ use super::{
     kit::{self, Event, FieldText, Id, Item},
 };
 use ft_common::summon::Hotkey;
-use ft_prefs_core::table::{Row, Slot, Status};
+use ft_prefs_core::table::{Row, Slot, Status, Why};
 use ft_shot_core::{
-    ocr::Languages as Installed,
+    ocr::{Languages as Installed, Layout, TextSize},
     settings::{ColorFormat, Format, Key, SaveMode, Selection, Settings},
     wire::Action,
 };
@@ -81,7 +81,7 @@ const PICK: Id = 8300;
 const DEFAULT: Id = 8400;
 
 /// The block at the top of the page: which program Windows takes screenshots with.
-mod default_text {
+pub(super) mod default_text {
     pub const YES: &str = "Windows 的默认截图程序：FinalTools";
     pub const NO: &str = "Windows 的默认截图程序：不是 FinalTools";
     pub const CHOOSE: &str = "在 Windows 设置中选择…";
@@ -89,6 +89,11 @@ mod default_text {
     pub const NOT_LISTED: &str = "这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。请先用安装程序安装。";
     pub const FAILED: &str = "无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。";
     pub const KEY: &str = "未自行设置截图快捷键时：FinalTools 是默认截图程序则用 Alt+Shift+S，否则用 Ctrl+1。";
+}
+
+/// The capture's combination is the system's own, and another program takes Windows' screenshots.
+pub(super) fn held_by_system(hotkey: &str) -> String {
+    format!("{hotkey} {}。", crate::snip::KEY_HELD)
 }
 
 /// The capture's own combination is one the person gave to action `i`.
@@ -184,7 +189,7 @@ pub fn installed() -> bool {
     HOOKS.with(Cell::get).is_some()
 }
 
-fn current() -> Option<View> {
+pub(super) fn current() -> Option<View> {
     SHOWN.with(|v| v.borrow().clone())
 }
 
@@ -220,7 +225,7 @@ pub fn enter() {
 /// Which program the system uses is another: what is being recorded or typed stays.
 pub fn standing_changed() {
     pull();
-    if super::shows(super::PageId::Screenshot) {
+    if super::shows(super::PageId::Screenshot) || super::shows(super::PageId::Guide) {
         super::dirty();
     }
 }
@@ -231,6 +236,8 @@ pub fn refresh() {
         super::cancel_recording("screenshot settings changed");
         WARNING.with(|w| w.take());
         QUALITY.with(|q| q.replace(FieldText::new()));
+        super::dirty();
+    } else if super::shows(super::PageId::Guide) {
         super::dirty();
     }
 }
@@ -276,12 +283,21 @@ fn key(id: Id, base: Id) -> Option<Key> {
     Key::ALL.get(id.checked_sub(base)? as usize).copied()
 }
 
+/// Opens the page of Windows' settings where the default is chosen.
+pub(super) fn choose_default() {
+    if let Some((_, choose)) = DEFAULT_HOOKS.with(Cell::get) {
+        DEFAULT_FAILED.with(|f| f.set(!choose()));
+        super::dirty();
+    }
+}
+
+pub(super) fn default_failed() -> bool {
+    DEFAULT_FAILED.with(Cell::get)
+}
+
 pub fn event(event: &Event) {
     if *event == Event::Click(DEFAULT) {
-        if let Some((_, choose)) = DEFAULT_HOOKS.with(Cell::get) {
-            DEFAULT_FAILED.with(|f| f.set(!choose()));
-            super::dirty();
-        }
+        choose_default();
         return;
     }
     let Some(view) = current().filter(|v| v.enabled) else { return };
@@ -322,6 +338,9 @@ pub fn event(event: &Event) {
                 Key::Topmost => &mut next.topmost,
                 Key::Loupe => &mut next.loupe,
                 Key::DetectWindows => &mut next.detect_windows,
+                Key::OcrCopy => &mut next.ocr_copy,
+                Key::OcrPicture => &mut next.ocr_picture,
+                Key::OcrMarks => &mut next.ocr_marks,
                 _ => return,
             };
             *b = !*b;
@@ -334,6 +353,8 @@ pub fn event(event: &Event) {
                 Key::SaveMode if n < 2 => next.save_mode = [SaveMode::Ask, SaveMode::Automatic][n],
                 Key::Format if n < 2 => next.format = [Format::Png, Format::Jpeg][n],
                 Key::ColorFormat if n < 3 => next.color_format = [ColorFormat::Hex, ColorFormat::Rgb, ColorFormat::Numbers][n],
+                Key::OcrLayout if n < Layout::ALL.len() => next.ocr_layout = Layout::ALL[n],
+                Key::OcrSize if n < TextSize::ALL.len() => next.ocr_size = TextSize::ALL[n],
                 Key::Language => match LANGUAGES.with(|l| chosen_language(n, &l.borrow())) {
                     Some(language) => next.language = language,
                     None => return,
@@ -425,6 +446,11 @@ pub fn items(out: &mut Vec<Item>) {
             Key::Loupe => switch(s.loupe),
             Key::ColorFormat => choice(&["十六进制", "RGB", "纯数字"], s.color_format as usize),
             Key::DetectWindows => switch(s.detect_windows),
+            Key::OcrLayout => choice(&Layout::ALL.map(Layout::label), s.ocr_layout as usize),
+            Key::OcrCopy => switch(s.ocr_copy),
+            Key::OcrPicture => switch(s.ocr_picture),
+            Key::OcrMarks => switch(s.ocr_marks),
+            Key::OcrSize => choice(&TextSize::ALL.map(TextSize::label), s.ocr_size as usize),
             Key::Language => {
                 let (options, selected, below) =
                     LANGUAGES.with(|l| language_row(s.language.as_deref(), &l.borrow()));
@@ -444,6 +470,7 @@ pub fn items(out: &mut Vec<Item>) {
                 } else if let Some(row) = view.rows[i] {
                     line = match row.status {
                         Status::Registered(_) | Status::Yielded => "已注册".into(),
+                        Status::Unavailable(Why::Taken) if i == 0 && crate::snip::frees(row.stored, view.standing) => held_by_system(&text),
                         Status::Unavailable(why) => hotkeys::text::unavailable(&text, why),
                     };
                 } else if let Some(why) = view.suspended.as_ref().filter(|_| i == 0 && enabled) {
@@ -519,7 +546,7 @@ mod tests {
                         _ => assert!(enabled),
                     }
                 }
-                assert_eq!(reset, (RESET..RESET + 17).collect::<Vec<_>>());
+                assert_eq!(reset, (RESET..RESET + Key::ALL.len() as Id).collect::<Vec<_>>());
                 if enabled {
                     assert_eq!(out.iter().filter(|i| matches!(i, Item::Hotkey { .. })).count(), 6);
                     assert!(out

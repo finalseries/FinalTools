@@ -3,7 +3,7 @@
 use crate::{
     annotate::AnnotatePrefs,
     notice::{HostNotice, Notice},
-    ocr::Languages,
+    ocr::{Languages, Recognition},
     wire::{Error, FromHelper, QuitReason, SaveFolder, State, ToHelper, VERSION},
 };
 
@@ -87,10 +87,10 @@ pub enum Event {
     /// The settings page wants the installed languages. Always answered by
     /// Effect::Languages. Requests made before the answer share it.
     QueryLanguages,
-    /// The stored recognition language, at startup and after every change.
+    /// The stored settings for recognitions, at startup and after every change.
     /// Handle it before any message already in the pipe: a Ready among them
-    /// passes the language on, followed by the pending Run.
-    Language(Option<String>),
+    /// passes them on, followed by the pending Run.
+    Recognition(Recognition),
     /// The process asked for by StartHelper or StartForQuery could not be created.
     LaunchFailed,
     EndPlugin,
@@ -124,6 +124,9 @@ pub enum Effect {
     DeferAnother,
     /// None if the languages could not be read.
     Languages(Option<Languages>),
+    /// Changed in a result window. Store them, then answer with
+    /// Event::Recognition, also when they could not be stored.
+    Recognition(Recognition),
     Ready,
     Allow,
     Confirm {
@@ -225,7 +228,7 @@ enum Process {
 pub struct Monitor {
     annotate_prefs: Option<AnnotatePrefs>,
     /// None until the host has said it.
-    language: Option<Option<String>>,
+    recognition: Option<Recognition>,
     previous: Option<SaveFolder>,
     process: Process,
     status: Status,
@@ -241,7 +244,7 @@ impl Monitor {
     pub fn new(enabled: bool) -> Self {
         Self {
             annotate_prefs: None,
-            language: None,
+            recognition: None,
             previous: None,
             process: Process::Absent,
             status: if enabled {
@@ -326,12 +329,12 @@ impl Monitor {
                 _ => {}
             },
             Event::QueryLanguages => self.query(now, &mut out),
-            Event::Language(tag) => {
+            Event::Recognition(prefs) => {
                 let ready = matches!(&self.process, Process::Live(live) if live.ready);
-                if ready && self.language.as_ref() != Some(&tag) {
-                    out.push(Effect::Send(ToHelper::Language { tag: tag.clone() }));
+                if ready && self.recognition.as_ref() != Some(&prefs) {
+                    out.push(Effect::Send(ToHelper::Recognition(prefs.clone())));
                 }
-                self.language = Some(tag);
+                self.recognition = Some(prefs);
             }
             Event::LaunchFailed => {
                 self.spare = false;
@@ -437,8 +440,8 @@ impl Monitor {
                 if let Some(prefs) = self.annotate_prefs {
                     out.push(Effect::Send(ToHelper::AnnotatePrefs(prefs)));
                 }
-                if let Some(tag) = self.language.clone() {
-                    out.push(Effect::Send(ToHelper::Language { tag }));
+                if let Some(prefs) = self.recognition.clone() {
+                    out.push(Effect::Send(ToHelper::Recognition(prefs)));
                 }
                 out.push(Effect::Ready);
                 if let Some(query) = &mut self.query {
@@ -455,6 +458,10 @@ impl Monitor {
             }
             Ok(FromHelper::AnnotatePrefs(prefs)) if live.ready => {
                 self.annotate_prefs = Some(prefs);
+            }
+            Ok(FromHelper::Recognition(prefs)) if live.ready => {
+                self.recognition = Some(prefs.clone());
+                out.push(Effect::Recognition(prefs));
             }
             Ok(FromHelper::Mismatch {}) if !live.ready => {
                 self.process = Process::Quitting {

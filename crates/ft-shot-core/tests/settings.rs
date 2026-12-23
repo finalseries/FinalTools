@@ -30,6 +30,11 @@ fn every_setting_has_an_independent_default_validation_and_reset() {
         (Key::ColorFormat, json!("hex"), json!("numbers"), json!("hsl")),
         (Key::DetectWindows, json!(true), json!(false), json!(null)),
         (Key::Language, json!(null), json!("zh-Hans"), json!("removed")),
+        (Key::OcrLayout, json!("lines"), json!("table"), json!("columns")),
+        (Key::OcrCopy, json!(false), json!(true), json!(null)),
+        (Key::OcrPicture, json!(true), json!(false), json!(1)),
+        (Key::OcrMarks, json!(false), json!(true), json!("yes")),
+        (Key::OcrSize, json!("normal"), json!("huge"), json!(120)),
     ] {
         seen.push(key);
         let name = key.name();
@@ -188,4 +193,23 @@ fn import_replaces_known_fields_preserving_local_extensions() {
             assert!(text.contains(key.name()));
         }
     }
+}
+
+#[test]
+fn a_backup_from_before_the_result_settings_still_imports() {
+    let ctx = Context { pictures: r"C:\Pictures", installed: &|_| true };
+    let mut stored = Settings::defaults(&ctx);
+    stored.set_recognition(ft_shot_core::ocr::Recognition {
+        layout: ft_shot_core::ocr::Layout::Table,
+        copy: true,
+        ..Default::default()
+    });
+    let mut data = serde_json::to_value(&stored).unwrap();
+    assert_eq!(Settings::from_backup(&data.to_string(), &ctx).unwrap(), stored);
+    for key in Settings::RECOGNITION.into_iter().filter(|key| *key != Key::Language) {
+        data.as_object_mut().unwrap().remove(key.name());
+    }
+    assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Ok(Settings::defaults(&ctx)));
+    data.as_object_mut().unwrap().remove("language");
+    assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Err(Error::Invalid(Key::Language)));
 }

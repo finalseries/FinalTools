@@ -39,6 +39,7 @@ window did: the history preview's info line, and with it the room a picture is f
 | History window | The selected filter as a capsule, the others as one under the pointer; rows as in the input window; the preview on a raised card behind the pane's content, its info line 36 units high, from 24, to clear the card's corners |
 | Management centre | The input window's row at the top and its edge around; the pages in a column on the ground, the one shown as a pill; settings on raised cards. A card is the one raised layer its texts may lie on, so a control on it has an outline and no pane of its own |
 | Notice | Rounded by the system |
+| Installer | New (`ft-ui`, `setup_window.rs`): the steps in a column on the ground, the one in hand a pill; plug-ins and hotkeys on raised cards. Three coloured lights lie under the ground, where whatever is behind the window is, so section 3 covers them; without glass there are none |
 
 Not changed: the menus, the prompts and the small tools (Win32, `docs/07-gpui`, section 3) and the screenshot
 helper's own windows. They follow the theme's colours as before. The capture screen has since got a glass of its own:

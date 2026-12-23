@@ -13,6 +13,7 @@ pub mod listing;
 mod native;
 pub mod picture;
 pub mod plugin_panel;
+pub mod setup_window;
 pub mod text_field;
 pub mod theme;
 

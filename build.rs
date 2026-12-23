@@ -46,11 +46,15 @@ fn main() {
         println!("cargo:rerun-if-changed=../../Cargo.toml");
         println!("cargo:rerun-if-changed=../../build.rs");
         println!("cargo:rerun-if-changed=src/ft-screenshot.manifest");
+        println!("cargo:rerun-if-changed=../../assets/brand/app-icon.ico.b64");
+        println!("cargo:rerun-if-changed=../ft-launcher-win/src/base64.rs");
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets the package directory");
             let manifest = Path::new(&dir).join("src/ft-screenshot.manifest");
             println!("cargo:rustc-link-arg-bin={BIN}=/MANIFEST:EMBED");
             println!("cargo:rustc-link-arg-bin={BIN}=/MANIFESTINPUT:{}", manifest.display());
+            // Its result and pin manager windows carry the same icon as the launcher's.
+            embed_icon(&Path::new(&dir).join("../../assets/brand/app-icon.ico.b64"));
             // Ship the host's product version even though this internal crate stays at 0.0.0.
             let cargo = std::fs::read_to_string("../../Cargo.toml").expect("workspace manifest");
             let version = cargo.lines().skip_while(|line| *line != "[package]").skip(1)
@@ -71,16 +75,19 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bin=finaltools=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin=finaltools=/MANIFESTINPUT:{}", manifest.display());
-        let out_dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
-        let text = std::fs::read(Path::new(&dir).join("assets").join("brand").join("app-icon.ico.b64"))
-            .expect("assets/brand/app-icon.ico.b64 is in the repository");
-        let res = icon_res(&base64::decode_vec(&text)).expect("assets/brand/app-icon.ico.b64 holds an .ico");
-        let out = Path::new(&out_dir).join("finaltools-icon.res");
-        std::fs::write(&out, res).expect("OUT_DIR is writable");
-        println!("cargo:rustc-link-arg-bin=finaltools={}", out.display());
+        embed_icon(&Path::new(&dir).join("assets").join("brand").join("app-icon.ico.b64"));
         let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets the package version");
         embed_version(&version);
     }
+}
+
+fn embed_icon(base64: &Path) {
+    let text = std::fs::read(base64).expect("assets/brand/app-icon.ico.b64 is in the repository");
+    let res = icon_res(&base64::decode_vec(&text)).expect("assets/brand/app-icon.ico.b64 holds an .ico");
+    let out_dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
+    let out = Path::new(&out_dir).join(format!("{BIN}-icon.res"));
+    std::fs::write(&out, res).expect("OUT_DIR is writable");
+    println!("cargo:rustc-link-arg-bin={BIN}={}", out.display());
 }
 
 fn embed_version(version: &str) {

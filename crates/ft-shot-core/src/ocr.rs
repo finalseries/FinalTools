@@ -6,12 +6,18 @@ use std::collections::TryReserveError;
 mod document;
 mod job;
 mod language;
+mod options;
+mod page;
 mod text;
+mod tidy;
 
 pub use document::{Change, Copy, Document};
 pub use job::{JobId, Jobs, Source, TIMEOUT};
 pub use language::{choose, Choice, Language, Languages};
+pub use options::{Layout, Recognition, TextSize};
+pub use page::{Area, Page};
 pub use text::Text;
+pub use tidy::{Find, Tidy};
 
 /// Carries no sizes or contents. Report it as `Notice::OutOfMemory`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

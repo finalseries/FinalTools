@@ -1,13 +1,13 @@
 use super::{
     engine::{Engine, Failure, Installed, Picture, Stop},
-    fake::Fake,
+    fake::{page, Fake},
     pins::Entries,
 };
 use crate::pin_window::{MenuProvider, PinBoard, NATIVE_TEST};
 use ft_screenshot::{output::copy::Attempt, pin::PinImage};
 use ft_shot_core::{
     notice::Notice,
-    ocr::TIMEOUT,
+    ocr::{Page, Recognition, TIMEOUT},
     pin::PinId,
     region::DesktopRect,
     wire::{Action, State},
@@ -42,15 +42,14 @@ impl Engine for Probe {
         self.limits.installed()
     }
 
-    fn recognize(&self, language: &str, p: Picture, _: &Arc<Stop>) -> Result<Vec<u16>, Failure> {
+    fn recognize(&self, language: &str, p: Picture, _: &Arc<Stop>) -> Result<Page, Failure> {
         self.seen.lock().unwrap().push(Seen {
             language: language.to_owned(),
             size: p.size(),
             bgra: p.bgra().to_vec(),
         });
         let text = self.go.lock().unwrap().recv();
-        text.map(|t| t.encode_utf16().collect())
-            .map_err(|_| Failure::Failed)
+        text.map(page).map_err(|_| Failure::Failed)
     }
 }
 
@@ -100,8 +99,11 @@ impl Desk {
         let notices = &mut self.notices;
         self.board.drain_inputs();
         let now = crate::now() + self.late;
-        self.pins
-            .poll(&self.board, language, now, &mut |n| notices.push(n));
+        self.pins.set_prefs(Recognition {
+            language: language.map(str::to_owned),
+            ..Recognition::default()
+        });
+        self.pins.poll(&self.board, now, &mut |n| notices.push(n));
     }
 
     fn poll(&mut self) {
@@ -436,4 +438,40 @@ fn without_a_language_nothing_starts() {
     assert!(d.pins.hint(id).is_none() && d.enabled(id));
     assert_eq!(d.notices, [Notice::OcrNoLanguage]);
     d.started(0);
+}
+
+#[test]
+fn an_open_result_is_read_again_until_it_is_closed() {
+    let mut d = Desk::new(Fake::default());
+    let id = d.pin(30, 20);
+    d.select(id);
+    d.started(1);
+    d.finish("a");
+    d.until((false, 1));
+
+    // From the picture that the result shows, without the pin.
+    d.board.handle_run(Action::ClosePins, 0, false);
+    d.pins.results.ask(Some("en-US"));
+    d.poll();
+    d.started(2);
+    assert_eq!(d.state(), (true, 1));
+    d.finish("b");
+    d.until((false, 1));
+    {
+        let seen = d.engine.seen.lock().unwrap();
+        assert_eq!(seen[1].language, "en-US");
+        assert!(seen[1].size == (30, 20) && seen[1].bgra == seen[0].bgra);
+    }
+
+    // Nobody waits for the answer once the window is gone.
+    d.pins.results.ask(None);
+    d.poll();
+    d.started(3);
+    d.pins.results.close_all();
+    d.poll();
+    assert_eq!(d.state(), (false, 0));
+    d.finish("c");
+    d.poll();
+    assert_eq!(d.state(), (false, 0));
+    assert!(d.notices.is_empty());
 }

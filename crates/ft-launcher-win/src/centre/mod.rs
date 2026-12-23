@@ -15,6 +15,7 @@ pub mod appearance;
 pub mod command_hotkeys;
 pub mod commands;
 pub mod general;
+pub mod guide;
 pub mod hotkeys;
 mod kit;
 mod launcher;
@@ -72,6 +73,8 @@ const WM_CENTRE_EVENTS: u32 = WM_APP + 29;
 const WM_CENTRE_CHECKED: u32 = WM_APP + 30;
 /// PR 9's pages show the app's values again, once the message in hand is done.
 const WM_CENTRE_MORE: u32 = WM_APP + 31;
+/// The window's timer while 快速设置 shows.
+const GUIDE_TIMER: usize = 0x4654_4755;
 
 /// How the window is reached.
 pub enum Entry {
@@ -189,6 +192,8 @@ thread_local! {
     static SIZE: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
     /// The 快捷键 page's hooks, installed once by the app; without them the page is not listed.
     static HOTKEYS: Cell<Option<HotkeysHooks>> = const { Cell::new(None) };
+    /// What 快速设置 asks for to have its values looked at again; without it the page is not listed.
+    static GUIDE: Cell<Option<fn()>> = const { Cell::new(None) };
     /// The rows the 快捷键 page last took from the app: what a recording is applied against.
     static SHOWN_HOTKEYS: Cell<Option<HotkeysNow>> = const { Cell::new(None) };
     /// The field being recorded and its recorder; ended by a result, Esc, Tab, a click elsewhere, a deactivation, a
@@ -361,6 +366,10 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             more::refresh();
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == GUIDE_TIMER => {
+            guide_look();
+            Some(LRESULT(0))
+        }
         // The window is never destroyed by a close: the close is this module's to carry out, in its own message.
         WM_CLOSE => {
             tell(Told::Close);
@@ -406,6 +415,9 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
                 if shows(PageId::Screenshot) {
                     screenshot::active_again();
+                }
+                if shows(PageId::Guide) {
+                    guide_look();
                 }
                 dirty();
             }
@@ -572,6 +584,12 @@ fn page_event(page: PageId, event: &Event) {
             let _ = more::event(event);
         }
         PageId::Screenshot => screenshot::event(event),
+        PageId::Guide => match guide::said(event) {
+            guide::GuideSaid::Nothing => {}
+            guide::GuideSaid::Page(id) => switch_to(id),
+            guide::GuideSaid::TakeBack => hotkeys_take_back(),
+            guide::GuideSaid::Done => dirty(),
+        },
         PageId::PluginStore | PageId::PluginsInstalled => {
             let _ = plugins::event(event);
         }
@@ -661,6 +679,10 @@ fn build_scene() -> Scene {
         PageId::Commands => commands::items(&mut items),
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::items(&mut items),
         PageId::Screenshot => screenshot::items(&mut items),
+        PageId::Guide => {
+            let said = HOTKEY_SAID.with(|s| s.borrow().clone()).filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
+            guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), plugins::current().as_ref(), said.as_deref(), &mut items);
+        }
         PageId::PluginStore | PageId::PluginsInstalled => plugins::items(&mut items),
     }
     Scene { chip: CHIP.to_string(), nav, page: VISIT.with(|v| v.get()), title: page.title().to_string(), items, focus: FOCUS.with(|f| f.get()) }
@@ -679,6 +701,7 @@ fn listed(id: PageId) -> bool {
     match id {
         PageId::Launcher => true,
         PageId::Screenshot => screenshot::installed(),
+        PageId::Guide => GUIDE.with(|g| g.get().is_some()),
         PageId::PluginStore | PageId::PluginsInstalled => plugins::installed(),
         PageId::General => GENERAL.with(|g| g.get().is_some()),
         PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
@@ -938,6 +961,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
         PageId::Commands => commands::installed(),
         PageId::Launcher => true,
         PageId::Screenshot => screenshot::installed(),
+        PageId::Guide => hotkeys.is_some(),
         PageId::PluginStore | PageId::PluginsInstalled => plugins::create(id),
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::create(id),
     };
@@ -972,7 +996,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
             }
         }
         PageId::Hotkeys => command_hotkeys::enter(),
-        PageId::Screenshot => screenshot::enter(),
+        PageId::Screenshot | PageId::Guide => screenshot::enter(),
         PageId::Quiet => quiet::enter(),
         PageId::Commands => commands::enter(),
         PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About | PageId::PluginStore | PageId::PluginsInstalled => {}
@@ -980,7 +1004,36 @@ fn enter_page(id: PageId, now: Current) -> bool {
     if id == PageId::Hotkeys {
         hotkeys_retry();
     }
+    guide_watch(id == PageId::Guide);
+    if id == PageId::Guide {
+        guide_look();
+    }
     true
+}
+
+/// The timer that has 快速设置 looked at again, on while the page shows.
+fn guide_watch(on: bool) {
+    let Some(hwnd) = hwnd() else { return };
+    // SAFETY: a timer of our own window, answered in its procedure; ending one that is not on does nothing.
+    unsafe {
+        if on {
+            SetTimer(Some(hwnd), GUIDE_TIMER, guide::EVERY_MS, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), GUIDE_TIMER);
+        }
+    }
+}
+
+fn guide_look() {
+    if !shows(PageId::Guide) {
+        return;
+    }
+    if let Some(look) = GUIDE.with(|g| g.get()) {
+        look();
+    }
+    SHOWN_HOTKEYS.with(|s| s.set(hotkeys_now().or(s.get())));
+    screenshot::pull();
+    dirty();
 }
 
 /// Shows page `id`, once the waiting changes ran with no refusal and none waits. Otherwise the page shown stays.
@@ -1018,6 +1071,7 @@ fn hide_now() {
     commands::dispose();
     more::forget();
     plugins::leave();
+    guide_watch(false);
     // Sketch 3.2: the window's going ends a recording, on every path.
     if end_hotkeys_page() {
         log("settings: recording ended (window closed)");
@@ -1103,6 +1157,11 @@ fn sync_input_method() {
 // ---------------------------------------------------------------------------------------------------------------
 // The hooks, and what the app publishes.
 
+/// Installs what 快速设置 asks for to look again; from then on the window lists the page.
+pub fn install_guide(look: fn()) {
+    GUIDE.with(|g| g.set(Some(look)));
+}
+
 /// Installs the 常规 page's hooks; from then on the window lists 常规. Called once, before the message loop.
 pub fn install_general(hooks: GeneralHooks) {
     GENERAL.with(|g| g.set(Some(hooks)));
@@ -1139,6 +1198,8 @@ pub fn plugins_changed() {
         dirty();
     } else if page == PageId::General {
         general::refresh();
+        dirty();
+    } else if page == PageId::Guide {
         dirty();
     }
 }

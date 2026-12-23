@@ -207,14 +207,17 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 
 ## 5. When it connects
 
-Only when 商店 is opened with no index fetched in this run, when 刷新 or 检查插件更新 is pressed, or when 安装 or
-更新 is pressed; never on a clock. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
+Only when 商店 is opened with no index fetched in this run, when 刷新 or 检查插件更新 is pressed, when 安装 or
+更新 is pressed (on 快速设置 too, which fetches the index first), or at a start while plug-ins the person chose in the
+installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
+the store's own checked path; one that could not be had is tried at the next starts, five in all, each counted in the file before anything is fetched (where it cannot be,
+nothing is), and said once, each with its own reason; a start with 允许连接插件商店 off is not one of them. Never on a clock. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
 never in a development build as the update module places it (`policy::place`), never without the public key. One
 step at a time: a second press while one runs is answered with 请等待当前操作完成. The threads deliver to a mailbox
 and post `WM_PLUGINS`; a result after exit is dropped (`stop` sets the flag and waits up to two seconds). Each step has
 a stop of its own, looked at before every request, before every hop of a redirect is sent, as soon as each answer
 comes, and before every chunk: leaving the 插件 pages (another page, or the window closed) sets it for an index
-fetch, so the signature is not asked for once the page is gone, while a package being fetched for an install the
+fetch no such chosen plug-in waits for, so the signature is not asked for once the page is gone, while a package being fetched for an install the
 person confirmed goes on; turning 允许连接插件商店 off sets it for any step, the index or a package, and what such a
 step brings is dropped, even whole: nothing is installed, and the page says 已停止下载插件包。 A failed index (unreachable, a status, unverifiable) is said
 on the page and not retried on its own. When a list is already in hand, a failed 刷新 or 检查插件更新 keeps it on

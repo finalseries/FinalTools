@@ -1,10 +1,17 @@
 //! The left side of a result: the picture that was read. It is moved with the
 //! pointer and scaled with the wheel, so that a text can be compared with where
 //! it came from. The pixels are shared with the pin, if there is one.
-use super::{Class, Notice};
+use super::{
+    theme::{colour, Theme},
+    Class, Notice,
+};
 use crate::platform::draw_pixels;
-use ft_screenshot::pin::{render_viewport, PinImage};
+use ft_screenshot::{
+    glass::{Canvas, Rect},
+    pin::{render_viewport, PinImage},
+};
 use ft_shot_core::{
+    ocr::Area,
     pin::{Borders, Viewport},
     region::DesktopRect,
 };
@@ -12,7 +19,7 @@ use std::cell::{Cell, RefCell};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -204,10 +211,14 @@ pub(super) struct Picture {
     hover: Cell<Option<Control>>,
     wheel: Cell<i32>,
     font: Cell<HFONT>,
+    theme: Cell<Theme>,
+    /// Where the words are, and whether that is shown.
+    words: RefCell<Vec<Area>>,
+    marked: Cell<bool>,
 }
 
 impl Picture {
-    pub fn new(image: PinImage) -> Self {
+    pub fn new(image: PinImage, theme: Theme) -> Self {
         let size = image.as_output_image();
         Self {
             view: Cell::new(View::new(size.width, size.height)),
@@ -217,6 +228,41 @@ impl Picture {
             hover: Cell::new(None),
             wheel: Cell::new(0),
             font: Cell::default(),
+            theme: Cell::new(theme),
+            words: RefCell::default(),
+            marked: Cell::new(false),
+        }
+    }
+
+    pub fn image(&self) -> &PinImage {
+        &self.image
+    }
+
+    pub fn set_words(&self, h: HWND, words: Vec<Area>) {
+        self.words.replace(words);
+        self.repaint(h);
+    }
+
+    pub fn marked(&self) -> bool {
+        self.marked.get()
+    }
+
+    /// Whether the words are marked in the picture.
+    pub fn mark(&self, h: HWND, on: bool) {
+        self.marked.set(on);
+        self.repaint(h);
+    }
+
+    pub fn set_theme(&self, h: HWND, theme: Theme) {
+        self.theme.set(theme);
+        self.repaint(h);
+    }
+
+    /// Everything, also what was painted before for the same view.
+    fn repaint(&self, h: HWND) {
+        self.painted.replace(None);
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
         }
     }
 
@@ -347,7 +393,30 @@ impl Picture {
             };
             out.extend([over(b, under[2]), over(g, under[1]), over(r, under[0]), 255]);
         }
+        if self.marked.get() {
+            self.draw_words(&view, content, &mut out);
+        }
         Ok(out)
+    }
+
+    /// A tinted frame around each word.
+    fn draw_words(&self, view: &View, content: DesktopRect, pixels: &mut [u8]) {
+        let (width, height) = (view.pane.0 as usize, view.pane.1 as usize);
+        let Some(mut canvas) = Canvas::new(width, height, pixels) else {
+            return;
+        };
+        let accent = self.theme.get().accent;
+        for word in &*self.words.borrow() {
+            let at = |n: f32, from: i32| from as f32 + n * view.scale as f32;
+            let (x, y) = (at(word.left, content.left), at(word.top, content.top));
+            let (w, h) = (
+                at(word.right, content.left) - x,
+                at(word.bottom, content.top) - y,
+            );
+            let r = Rect::new(x - 1., y - 1., w + 2., h + 2.);
+            canvas.fill(r, 2., accent, 0.2);
+            canvas.outline(r, 2., 1., accent, 0.95);
+        }
     }
 
     fn control_at(&self, h: HWND, at: POINT) -> Option<Control> {
@@ -382,11 +451,10 @@ impl Picture {
         let area = client(h);
         let view = self.view.get();
         let (width, height) = (view.pane.0 as i32, view.pane.1 as i32);
-        let COLORREF(shade) = COLORREF(GetSysColor(COLOR_BTNSHADOW));
-        let ground = [shade as u8, (shade >> 8) as u8, (shade >> 16) as u8];
+        let theme = self.theme.get();
         let mut painted = self.painted.borrow_mut();
         if painted.as_ref().is_none_or(|(of, _)| *of != view) {
-            *painted = self.render(view, ground).ok().map(|p| (view, p));
+            *painted = self.render(view, theme.field).ok().map(|p| (view, p));
         }
         if let Some((_, pixels)) = &*painted {
             draw_pixels(dc, width, height, pixels);
@@ -395,26 +463,21 @@ impl Picture {
                 bottom: height,
                 ..area
             };
-            FillRect(dc, &all, GetSysColorBrush(COLOR_BTNSHADOW));
+            theme.fill(dc, &all, theme.field);
         }
         let strip = RECT {
             top: height,
             ..area
         };
-        FillRect(dc, &strip, GetSysColorBrush(COLOR_BTNFACE));
+        theme.fill(dc, &strip, theme.ground);
         let old = SelectObject(dc, self.font.get().into());
         SetBkMode(dc, TRANSPARENT);
         for (control, mut r) in slots(h).0 {
             let hot = self.hover.get() == Some(control);
             if hot {
-                FillRect(dc, &r, GetSysColorBrush(COLOR_HIGHLIGHT));
+                theme.fill(dc, &r, theme.accent);
             }
-            let color = if hot {
-                COLOR_HIGHLIGHTTEXT
-            } else {
-                COLOR_BTNTEXT
-            };
-            SetTextColor(dc, COLORREF(GetSysColor(color)));
+            SetTextColor(dc, colour(if hot { theme.on_accent } else { theme.text }));
             let text = match control {
                 Control::Out => "－".to_owned(),
                 Control::Percent => format!("{}%", view.percent()),
@@ -431,6 +494,9 @@ impl Picture {
             );
         }
         if GetFocus() == h {
+            // The pattern is drawn by inverting, so set what it starts from.
+            SetTextColor(dc, colour(theme.text));
+            SetBkColor(dc, colour(theme.ground));
             let _ = DrawFocusRect(dc, &area);
         }
         if !old.is_invalid() {
@@ -568,7 +634,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::theme::DARK, *};
 
     #[test]
     fn a_picture_is_whole_at_first_and_follows_the_pane() {
@@ -662,7 +728,7 @@ mod tests {
     #[test]
     fn what_shows_through_is_white_and_the_rest_is_ground() {
         let image = PinImage::from_vec(2, 1, vec![1, 2, 3, 255, 9, 9, 9, 0]).unwrap();
-        let p = Picture::new(image);
+        let p = Picture::new(image, DARK);
         let mut v = p.view.get();
         v.resize(4, 1);
         let pixels = p.render(v, [7, 8, 9]).unwrap();
@@ -670,5 +736,25 @@ mod tests {
         // Transparent pixels stay clickable in a pin, hence the 1 off.
         let expected = [ground, [1, 2, 3, 255], [255; 4], ground].concat();
         assert!(pixels.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1));
+    }
+
+    #[test]
+    fn marked_words_are_tinted_where_they_are() {
+        let image = PinImage::from_vec(40, 20, vec![255; 40 * 20 * 4]).unwrap();
+        let p = Picture::new(image, DARK);
+        p.words.replace(vec![Area {
+            left: 10.,
+            top: 5.,
+            right: 20.,
+            bottom: 15.,
+        }]);
+        let mut v = p.view.get();
+        v.resize(40, 20);
+        let at = |pixels: &[u8], x: usize, y: usize| pixels[(y * 40 + x) * 4 + 2];
+        assert_eq!(at(&p.render(v, [0; 3]).unwrap(), 15, 10), 255);
+        p.marked.set(true);
+        let pixels = p.render(v, [0; 3]).unwrap();
+        assert!(at(&pixels, 15, 10) < 230 && at(&pixels, 15, 10) > 100);
+        assert_eq!((at(&pixels, 5, 10), at(&pixels, 30, 10)), (255, 255));
     }
 }

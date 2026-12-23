@@ -109,6 +109,8 @@ pub struct PluginsNow {
     pub installed: Vec<InstalledNow>,
     /// The folders that do not load.
     pub broken: Vec<BrokenNow>,
+    /// The plug-ins being installed or waiting for it ([`PluginsAct::Want`]).
+    pub wanted: Vec<String>,
     /// A step under way, as a line; nothing else is started while it is.
     pub busy: Option<String>,
     /// What the last step came to.
@@ -123,6 +125,8 @@ pub enum PluginsAct {
     Refresh,
     /// Install or update the plug-in the index lists under this id, at the version the page showed.
     Install { id: String, version: Version },
+    /// Install the plug-in with this id as the store lists it, the index fetched first if there is none (快速设置).
+    Want(String),
     Remove(String),
     Enable(String, bool),
     /// The person's keywords, or `None` for the manifest's.
@@ -230,8 +234,13 @@ pub fn leave() {
     forget();
 }
 
+/// The values as they stand, for 快速设置.
+pub(super) fn current() -> Option<PluginsNow> {
+    (hooks()?.current)()
+}
+
 /// One act through the hooks; the answer is what the pages show.
-fn act(a: PluginsAct) {
+pub(super) fn act(a: PluginsAct) {
     let Some(h) = hooks() else { return };
     let now = (h.act)(a);
     with_live(|l| l.now = now);
@@ -852,7 +861,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn now() -> PluginsNow {
-        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], busy: None, line: String::new() }
+        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], wanted: vec![], busy: None, line: String::new() }
     }
 
     fn set(now: PluginsNow) {
@@ -880,6 +889,7 @@ pub(crate) mod tests {
                 n.installed.push(installed_now(&id, &version.to_string()));
                 n.line = format!("installed {id}");
             }
+            PluginsAct::Want(id) => n.wanted.push(id),
             PluginsAct::Remove(id) => {
                 n.installed.retain(|p| p.id != id);
                 n.broken.retain(|b| b.id != id);
