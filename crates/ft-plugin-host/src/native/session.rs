@@ -29,6 +29,15 @@ pub(crate) enum Outgoing {
     Theme(bool),
 }
 
+/// How much of what the plug-in was handed it can have known when it sent something: what was read before is no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sent {
+    BeforeThePanel,
+    BeforeTheMessage,
+    /// After it was handed the message it is at work on.
+    Since,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pending {
     Read,
@@ -150,6 +159,8 @@ impl Session {
             return;
         }
         self.open = true;
+        // Nor is one that is longer than what this host hands over.
+        let record = record.map(|r| if matches!(&r, Record::Data(bytes) if bytes.len() > self.payload_limit()) { Record::Failed } else { r });
         // A record that could not be read just now is not written over: the plug-in never saw what is in it. One that
         // can never be opened again (`Unreadable`) is: the next save replaces it, as `RecordOutcome` says.
         self.saves = !matches!(record, None | Some(Record::Failed));
@@ -172,12 +183,11 @@ impl Session {
         self.shut(!waiting);
     }
 
-    /// `Close`, if one waits to be handed over; everything else that waits is forgotten.
-    pub(crate) fn last_words(&mut self) -> Option<ToPlugin> {
-        self.queue.drain(..).find_map(|o| match o {
-            Outgoing::Message(ToPlugin::Close, _) => Some(ToPlugin::Close),
-            _ => None,
-        })
+    /// This was longer than a frame may be: a response is told as too large, and anything else is passed over.
+    pub(crate) fn too_long(&mut self, message: ToPlugin) {
+        if let ToPlugin::Http { request, .. } = message {
+            self.queue.push_front(Outgoing::Message(ToPlugin::Http { request, outcome: HttpOutcome::TooLarge }, Vec::new()));
+        }
     }
 
     fn shut(&mut self, tell: bool) {
@@ -318,14 +328,13 @@ impl Session {
             || self.queue.iter().any(|o| matches!(o, Outgoing::Message(m, _) | Outgoing::Own(m) if answers(m) == Some(theirs)))
     }
 
-    /// One message of the plug-in's, asked for or not: what the program is to do about it, if anything. `of_this_panel` is
-    /// false for one that was on its way before the panel opened.
-    pub(crate) fn receive(&mut self, message: FromPlugin, payload: &[u8], of_this_panel: bool) -> Result<Option<Action>, Fault> {
+    /// One message of the plug-in's, asked for or not: what the program is to do about it, if anything.
+    pub(crate) fn receive(&mut self, message: FromPlugin, payload: &[u8], sent: Sent) -> Result<Option<Action>, Fault> {
         message.check(payload.len()).map_err(Fault::Message)?;
         if let Some(request) = asks(&message).filter(|r| self.is_asked(*r)) {
             return Err(Fault::Request(request));
         }
-        if !self.told || !of_this_panel {
+        if !self.told || sent == Sent::BeforeThePanel {
             return match message {
                 FromPlugin::Notify { text, level } => Ok(Some(Action::Notify { text, level })),
                 FromPlugin::Read { request, .. } => self.answer(Pending::Read.failed(request)),
@@ -374,7 +383,7 @@ impl Session {
             }
             // A `Reveal` opens a window on the person's screen: once for something the person did, and not later.
             FromPlugin::Reveal { file } => {
-                if !std::mem::take(&mut self.may_reveal) {
+                if sent != Sent::Since || !std::mem::take(&mut self.may_reveal) {
                     return Ok(None);
                 }
                 Action::Reveal { path: self.written.get(&file).cloned().ok_or(Fault::Reveal(file))? }
@@ -423,7 +432,7 @@ mod tests {
     }
 
     fn ask(s: &mut Session, message: FromPlugin) -> Option<Action> {
-        s.receive(message, &[], true).unwrap()
+        s.receive(message, &[], Sent::Since).unwrap()
     }
 
     /// Opened, with its tree, and nothing waiting.
@@ -459,7 +468,7 @@ mod tests {
         let file = drop_one(&mut s);
         let Some(Action::Read { request, path, .. }) = ask(&mut s, read(70, file)) else { panic!() };
         assert_eq!(path, dropped("a.PNG").path);
-        assert_eq!(s.receive(read(70, file), &[], true), Err(Fault::Request(RequestId(70))), "still open");
+        assert_eq!(s.receive(read(70, file), &[], Sent::Since), Err(Fault::Request(RequestId(70))), "still open");
         s.saved(request, SaveOutcome::Saved);
         assert!(s.hand_over().is_none(), "an answer of another kind is not one");
         s.file_read(request, FileOutcome::Data { size: 9 }, vec![1, 2, 3]);
@@ -477,14 +486,14 @@ mod tests {
         let Some(Action::Http { target, wait, after, .. }) = ask(&mut s, http) else { panic!() };
         assert_eq!((target.host.as_str(), wait.as_secs(), after.as_secs()), ("any.example", u64::from(protocol::DEFAULT_WAIT), 2));
         let write = FromPlugin::Write { request: RequestId(2), name: "a.png".into(), beside: None };
-        assert!(matches!(s.receive(write, b"x", true), Ok(Some(Action::Write { .. }))));
+        assert!(matches!(s.receive(write, b"x", Sent::Since), Ok(Some(Action::Write { .. }))));
     }
 
     #[test]
     fn a_reveal_is_one_for_each_event_and_passed_over_at_any_other_time() {
         let mut s = opened();
         let write = FromPlugin::Write { request: RequestId(1), name: "a.png".into(), beside: None };
-        let Ok(Some(Action::Write { request, .. })) = s.receive(write, b"x", true) else { panic!() };
+        let Ok(Some(Action::Write { request, .. })) = s.receive(write, b"x", Sent::Since) else { panic!() };
         s.written(request, Ok(r"C:\out\a (1).png".into()));
         let ToPlugin::Written { outcome: WriteOutcome::Written { file, name }, .. } = handed(&mut s) else { panic!() };
         assert_eq!(name, "a (1).png");
@@ -493,6 +502,7 @@ mod tests {
         let click = || Event::Clicked { id: "x".into() };
         s.event(click());
         handed(&mut s);
+        assert_eq!(s.receive(reveal.clone(), &[], Sent::BeforeTheMessage), Ok(None), "sent before the click, and taken after");
         assert_eq!(ask(&mut s, reveal.clone()), Some(Action::Reveal { path: r"C:\out\a (1).png".into() }));
         assert_eq!(ask(&mut s, reveal.clone()), None, "a second one");
         s.event(click());
@@ -501,7 +511,7 @@ mod tests {
         assert_eq!(ask(&mut s, reveal), None, "after the event was handled");
         s.event(click());
         handed(&mut s);
-        assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[], true), Err(Fault::Reveal(FileId(99))));
+        assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[], Sent::Since), Err(Fault::Reveal(FileId(99))));
     }
 
     #[test]
@@ -509,7 +519,7 @@ mod tests {
         let mut s = opened();
         let file = drop_one(&mut s);
         let Some(Action::Read { request: old, .. }) = ask(&mut s, read(1, file)) else { panic!() };
-        s.receive(FromPlugin::Picture { picture: PictureId(1) }, &[0; 10], true).unwrap();
+        s.receive(FromPlugin::Picture { picture: PictureId(1) }, &[0; 10], Sent::Since).unwrap();
         s.input("typed and not handed over");
         s.close();
         s.close();
@@ -541,7 +551,7 @@ mod tests {
         assert!(s.is_open());
         handed(&mut s);
         for message in [FromPlugin::Ui { tree: tree() }, FromPlugin::Close] {
-            assert_eq!(s.receive(message, &[], false), Ok(None), "read before the panel opened, and taken after");
+            assert_eq!(s.receive(message, &[], Sent::BeforeThePanel), Ok(None), "read before the panel opened, and taken after");
         }
         assert!(s.is_open() && s.tree().is_none());
         assert!(ask(&mut s, FromPlugin::Ui { tree: tree() }).is_some());
@@ -572,7 +582,7 @@ mod tests {
         for i in 0..64 {
             assert_eq!(ask(&mut s, read(i, FileId(1))), None);
         }
-        assert_eq!(s.receive(read(64, FileId(1)), &[], true), Err(Fault::Replies));
+        assert_eq!(s.receive(read(64, FileId(1)), &[], Sent::Since), Err(Fault::Replies));
     }
 
     #[test]
@@ -581,32 +591,45 @@ mod tests {
             let mut s = Session::new(Limits::default());
             s.open(record);
             s.hand_over();
-            assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new", true).unwrap().is_some(), saves);
+            assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new", Sent::Since).unwrap().is_some(), saves);
         }
+        let mut s = Session::new(Limits { frame_bytes: wire::HEADER + wire::MAX_JSON + 10, ..Limits::default() });
+        s.open(Some(Record::Data(vec![1; 11])));
+        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Open { api: API, record: Some(RecordOutcome::Failed) }, vec![])), "longer than this host hands over");
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new", Sent::Since), Ok(None));
         let mut s = opened();
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], true), Ok(None));
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], Sent::Since), Ok(None));
         assert_eq!(handed(&mut s), ToPlugin::Saved { request: RequestId(1), outcome: SaveOutcome::TooLarge });
+    }
+
+    #[test]
+    fn a_response_longer_than_a_frame_is_told_as_too_large() {
+        let mut s = opened();
+        s.too_long(ToPlugin::Http { request: RequestId(3), outcome: HttpOutcome::Response { status: 200, headers: vec![] } });
+        assert_eq!(handed(&mut s), ToPlugin::Http { request: RequestId(3), outcome: HttpOutcome::TooLarge });
+        s.too_long(ToPlugin::Input { text: "x".into() });
+        assert!(!s.has_work());
     }
 
     #[test]
     fn so_many_requests_may_be_open() {
         let mut s = opened();
         for i in 0..MAX_REQUESTS as u32 {
-            assert!(s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", true).unwrap().is_some());
+            assert!(s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", Sent::Since).unwrap().is_some());
         }
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", true), Err(Fault::Requests));
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", Sent::Since), Err(Fault::Requests));
     }
 
     #[test]
     fn answers_not_handed_over_count_as_requests_and_their_bytes_are_bounded() {
         let mut s = opened();
         for i in 0..MAX_REQUESTS as u32 {
-            let Some(Action::Save { request, .. }) = s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", true).unwrap() else { panic!() };
+            let Some(Action::Save { request, .. }) = s.receive(FromPlugin::Save { request: RequestId(i) }, b"x", Sent::Since).unwrap() else { panic!() };
             s.saved(request, SaveOutcome::Saved);
         }
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", true), Err(Fault::Requests));
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", Sent::Since), Err(Fault::Requests));
         handed(&mut s);
-        assert!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", true).is_ok());
+        assert!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x", Sent::Since).is_ok());
 
         let mut s = Session::new(Limits { frame_bytes: wire::HEADER + wire::MAX_JSON + 10, ..Limits::default() });
         s.open(None);
@@ -630,23 +653,23 @@ mod tests {
         let file = drop_one(&mut s);
         let Some(Action::Read { request, .. }) = ask(&mut s, read(1, file)) else { panic!() };
         let again = Err(Fault::Request(RequestId(1)));
-        assert_eq!(s.receive(read(1, FileId(99)), &[], true), again, "a file that is not there");
-        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], true), again);
+        assert_eq!(s.receive(read(1, FileId(99)), &[], Sent::Since), again, "a file that is not there");
+        assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, &vec![0; protocol::MAX_RECORD + 1], Sent::Since), again);
         s.file_read(request, FileOutcome::Missing, vec![]);
-        assert_eq!(s.receive(read(1, file), &[], true), again, "answered, and the answer not handed over");
+        assert_eq!(s.receive(read(1, file), &[], Sent::Since), again, "answered, and the answer not handed over");
         handed(&mut s);
-        assert!(s.receive(read(1, file), &[], true).is_ok());
+        assert!(s.receive(read(1, file), &[], Sent::Since).is_ok());
     }
 
     #[test]
     fn pictures_are_bounded_by_number_and_by_bytes() {
         let mut s = opened();
         for i in 0..MAX_PICTURES as u32 {
-            s.receive(FromPlugin::Picture { picture: PictureId(i) }, &[1], true).unwrap();
+            s.receive(FromPlugin::Picture { picture: PictureId(i) }, &[1], Sent::Since).unwrap();
         }
-        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(999) }, &[1], true), Err(Fault::Pictures));
-        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &[1, 2], true), Ok(Some(Action::Picture(PictureId(0)))));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(999) }, &[1], Sent::Since), Err(Fault::Pictures));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &[1, 2], Sent::Since), Ok(Some(Action::Picture(PictureId(0)))));
         assert_eq!(s.picture_bytes(), MAX_PICTURES + 1);
-        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &vec![0; Limits::default().picture_bytes], true), Err(Fault::Pictures));
+        assert_eq!(s.receive(FromPlugin::Picture { picture: PictureId(0) }, &vec![0; Limits::default().picture_bytes], Sent::Since), Err(Fault::Pictures));
     }
 }

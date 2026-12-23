@@ -69,7 +69,7 @@ on a tree that was replaced is dropped, and a plug-in that hangs is noticed. Fra
 | --- | --- |
 | `hello { api, data_dir, dark }` | First message. `data_dir` is a folder of the plug-in's own (section 6) |
 | `theme { dark }` | The person changed the theme |
-| `quit` | End now. Follows `close` for a panel plug-in; comes alone when FinalTools ends or the store changes the plug-in |
+| `quit` | End now. Follows `close` when the panel was open. A plug-in still at work gets it at once and alone: nothing but `quit` comes before its `done` |
 
 | Plug-in to host, new | |
 | --- | --- |
@@ -109,7 +109,7 @@ FinalTools, and a writer thread with a bounded queue. That code moves to `ft-win
 | Job | One per plug-in, `KILL_ON_JOB_CLOSE`, so its own helpers (an `ffmpeg`) end with it and nothing outlives FinalTools |
 | Leaving the job | `BREAKAWAY_OK`, so a program the person meant to keep open can be started outside it. The SDK's call for it is `outlive`; without it, closing a panel would close that program |
 | Foreground | `AllowSetForegroundWindow` for the plug-in's process before `open` and before an event, as for the screenshot process |
-| Close | `close`, then `quit`, then two seconds (today's `CLOSE_GRACE`), then the job is ended |
+| Close | `close` (not to one still at work), then `quit`, then two seconds (today's `CLOSE_GRACE`), then the job is ended |
 | Start | No `ready` for 30 seconds: it is ended |
 | Hang | No `done` for 120 seconds (today's limit): 插件没有响应, and it is ended. Closing its panel ends a busy panel plug-in at once, as now |
 | Crash | The pipe closes without `quit`: the panel closes with 插件意外退出. FinalTools goes on |

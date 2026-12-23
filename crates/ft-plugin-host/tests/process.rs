@@ -49,9 +49,6 @@ impl Drop for Folder {
     }
 }
 
-/// What the end may take past the grace.
-const ENDING: Duration = Duration::from_secs(2);
-
 struct Run {
     host: Host,
     woken: Receiver<()>,
@@ -338,7 +335,7 @@ fn a_plug_in_that_goes_on_sending_holds_up_nobody_and_is_ended() {
     run.host.quit();
     let (end, took) = run.ended_after(began);
     assert_eq!(end, End::Quit);
-    assert!(took < QUIT_GRACE + ENDING, "{took:?}");
+    assert!(took < QUIT_GRACE + Duration::from_secs(2), "{took:?}");
 }
 
 #[test]
@@ -366,7 +363,7 @@ fn a_hung_plug_in_is_ended_after_the_grace_or_at_once_when_dropped() {
     run.host.quit();
     let (end, took) = run.ended_after(began);
     assert_eq!(end, End::Quit);
-    assert!(took >= QUIT_GRACE && took < QUIT_GRACE + ENDING, "{took:?}");
+    assert!(took >= QUIT_GRACE && took < QUIT_GRACE + Duration::from_secs(2), "{took:?}");
 
     let mut run = Run::open("dropped", Limits::default());
     run.host.input("!spin");

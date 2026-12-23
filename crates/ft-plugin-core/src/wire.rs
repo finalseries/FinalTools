@@ -39,6 +39,12 @@ pub fn encode<T: Serialize>(message: &T, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Whether a frame made by [`encode`] is one the other side takes.
+pub fn fits(frame: &[u8]) -> bool {
+    let json = frame.first_chunk().map_or(0, |head| u32::from_le_bytes(*head) as usize);
+    json <= MAX_JSON && frame.len() - HEADER - json <= MAX_PAYLOAD
+}
+
 /// The message and the payload of a frame. Limits first, so a hostile length is never trusted.
 pub fn decode<T: DeserializeOwned>(frame: &[u8]) -> Result<(T, &[u8]), Error> {
     let head: [u8; HEADER] = frame.get(..HEADER).and_then(|h| h.try_into().ok()).ok_or(Error::Short)?;
@@ -103,6 +109,7 @@ mod tests {
         let mut too_long = ((MAX_JSON + 1) as u32).to_le_bytes().to_vec();
         too_long.extend(std::iter::repeat_n(b' ', MAX_JSON + 1));
         assert_eq!(from_plugin(&too_long).err(), Some(Error::Oversize));
+        assert!(!fits(&too_long) && fits(&encode(&FromPlugin::Close, b"x")));
     }
 
     #[test]

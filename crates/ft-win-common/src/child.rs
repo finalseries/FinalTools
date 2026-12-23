@@ -8,9 +8,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::IO::CancelSynchronousIo;
 
 /// The pair returned by CreateProcessW. Never reopen a PID or look up the
 /// program by name. Keep the handle until the exit has been observed.
@@ -133,6 +135,13 @@ pub fn start(
         incoming,
         outgoing,
     })
+}
+
+/// Makes the read `thread` waits in fail. Nothing happens to one that is not
+/// waiting just now, so whoever wants it gone asks until it is.
+pub fn interrupt<T>(thread: &JoinHandle<T>) {
+    // SAFETY: the handle is the thread's own, open while it is borrowed.
+    let _ = unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) };
 }
 
 /// Synchronous handles suitable for std::fs::File, the read end first. Neither
