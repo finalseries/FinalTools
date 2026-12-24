@@ -53,8 +53,9 @@ Windows the button is off for such a region. A change of the monitors ends it wi
 ## 4. How frames are put together
 
 Every row is cut into 12 strips and each strip gets a hash. A textured strip that occurs once in both frames votes for the
-distance between its two places. The distance has to hold for the strips over the whole overlap and on at least 12 rows, or
-the frame is dropped.
+distance between its two places, once for each row. The distance has to hold for the strips over the whole overlap and on at
+least 12 rows, or the frame is dropped. Of several that hold, the one that most strips go along with counts. If the same
+strips fit two of them, the frame is dropped as well.
 
 - **Headers and footers that stay in place** are seen by strips that match at distance 0. They have no vote, and the seam is
   a row that did scroll, near the middle of the overlap. So a header is in the picture once, at the top, and a footer once, at
@@ -65,7 +66,8 @@ the frame is dropped.
   too, unless that is lower than a quarter of the part, such as a small video. Bars above and below the part that moves are left out of that,
   but they can not take up more rows than it does.
 - **A distance of one row** counts only if no larger one holds and more strips moved than stayed. Browsers move columns that
-  stay in place by one pixel while the page scrolls.
+  stay in place by one pixel while the page scrolls. If a larger one holds for fewer strips, the frame is dropped, and the
+  next one tells which it was.
 
 ## 5. Limits
 

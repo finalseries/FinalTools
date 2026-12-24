@@ -46,6 +46,15 @@ type Row = [Cell; STRIPS];
 struct Shift {
     rows: usize,
     moving: [bool; STRIPS],
+    /// How many cells went along.
+    cells: usize,
+}
+
+impl Shift {
+    /// By width first: a page is wider than what moves beside it.
+    fn weight(&self) -> (usize, usize) {
+        (self.moving.iter().filter(|m| **m).count(), self.cells)
+    }
 }
 
 /// How many rows of a strip, and from the first to the last of them.
@@ -242,19 +251,24 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
-    /// Distances by the number of cells that suggest them.
+    /// Distances by the number of rows that suggest them. Many cells of one row
+    /// are one row: a short part that is there twice can be wider than a page.
     fn votes(&self) -> Result<Vec<(isize, usize)>, Error> {
         let full = |_| Error::OutOfMemory;
-        let mut votes: HashMap<isize, usize> = HashMap::new();
-        votes.try_reserve(2 * self.old.len()).map_err(full)?;
+        let mut each: Vec<(isize, usize)> = Vec::new();
+        each.try_reserve_exact(STRIPS * self.old.len())
+            .map_err(full)?;
         for s in 0..STRIPS {
-            self.suggests(s, |up, _| *votes.entry(up).or_default() += 1)?;
+            self.suggests(s, |up, y| each.push((up, y)))?;
         }
-        let mut sorted = Vec::new();
-        sorted.try_reserve_exact(votes.len()).map_err(full)?;
-        sorted.extend(votes);
-        sorted.sort_unstable_by_key(|&(up, n)| (std::cmp::Reverse(n), up));
-        Ok(sorted)
+        each.sort_unstable();
+        each.dedup();
+        let same = || each.chunk_by(|a, b| a.0 == b.0);
+        let mut votes = Vec::new();
+        votes.try_reserve_exact(same().count()).map_err(full)?;
+        votes.extend(same().map(|rows| (rows[0].0, rows.len())));
+        votes.sort_unstable_by_key(|&(up, n)| (std::cmp::Reverse(n), up));
+        Ok(votes)
     }
 
     /// What is not blank mostly stayed: a caret, a hover or a video, not a
@@ -295,31 +309,63 @@ impl<'a> Pair<'a> {
             return Ok(Match::Still);
         }
         let votes = self.votes()?;
-        // The best two of some distances. They are in the order of their votes.
-        let best = |near: bool| {
-            let mut votes = votes.iter().filter(|v| (v.0.abs() == 1) == near);
-            Some((*votes.next()?, votes.next().map_or(0, |v| v.1)))
-        };
-        let back = Pair::new(self.new, self.old);
         // A browser puts a bar that stays on whole pixels by itself, so it can
         // go back and forth by one row while the page scrolls by many.
-        for ((up, n), next) in [best(false), best(true)].into_iter().flatten() {
-            // Two distances that are nearly as good: neither is certain.
-            if n < PROOF || next * 2 > n {
-                continue;
-            }
-            let pair = if up > 0 { self } else { &back };
-            match pair.verify(up.unsigned_abs())? {
-                None => (),
-                Some(_) if up < 0 => return Ok(Match::Behind),
-                Some(shift) => return Ok(Match::Up(shift)),
-            }
+        let far = self.best(votes.iter().filter(|v| v.0.abs() != 1))?;
+        let near = self.best(votes.iter().filter(|v| v.0.abs() == 1))?;
+        let found = match (far, near) {
+            // Such a bar, or a page beside something that is faster. The next
+            // frame is as far from this one, and tells which.
+            (Some(far), Some(near)) if near.1.weight() > far.1.weight() => return Ok(Match::Lost),
+            (far, near) => far.or(near),
+        };
+        if let Some((up, shift)) = found {
+            return Ok(if up > 0 {
+                Match::Up(shift)
+            } else {
+                Match::Behind
+            });
         }
         Ok(if self.mostly_fixed()? {
             Match::Still
         } else {
             Match::Lost
         })
+    }
+
+    /// The one that most goes along with, of the distances with nearly as many
+    /// votes as the first. None if the same strips fit two of them.
+    fn best<'v>(
+        &self,
+        votes: impl Iterator<Item = &'v (isize, usize)>,
+    ) -> Result<Option<(isize, Shift)>, Error> {
+        let back = Pair::new(self.new, self.old);
+        let mut votes = votes.peekable();
+        let most = votes.peek().map_or(0, |v| v.1);
+        let mut best: Option<(isize, Shift)> = None;
+        let mut doubt = false;
+        let votes = votes.take_while(|v| v.1 >= PROOF && v.1 * 2 > most);
+        for (n, &(up, _)) in votes.enumerate() {
+            // This many are none, and would take long to look at.
+            if n == 8 {
+                return Ok(None);
+            }
+            let pair = if up > 0 { self } else { &back };
+            let Some(shift) = pair.verify(up.unsigned_abs())? else {
+                continue;
+            };
+            let Some((_, other)) = &best else {
+                best = Some((up, shift));
+                continue;
+            };
+            let both = (0..STRIPS).any(|s| shift.moving[s] && other.moving[s]);
+            let (less, more) = (shift.cells.min(other.cells), shift.cells.max(other.cells));
+            doubt |= both && less * 2 > more;
+            if shift.weight() > other.weight() {
+                best = Some((up, shift));
+            }
+        }
+        Ok(best.filter(|_| !doubt))
     }
 
     /// Every row of the overlap, not only those that voted.
@@ -341,6 +387,7 @@ impl<'a> Pair<'a> {
         let mut shift = Shift {
             rows: up,
             moving: same.map(|n| n > 0),
+            cells: 0,
         };
         let Some((first, last)) = self.extent(&shift) else {
             return Ok(None);
@@ -404,7 +451,8 @@ impl<'a> Pair<'a> {
             against += usize::from(side(s) || page(&gone));
             others += gone.rows;
         }
-        let moving = shift.moving.iter().filter(|m| **m).count();
+        shift.cells = right;
+        let moving = shift.weight().0;
         let sure = against < 2 * moving
             // One row alone is only a scroll if most of the part goes along, by
             // strips and by rows.

@@ -423,6 +423,53 @@ fn a_side_bar_that_is_faster_does_not_stop_the_page() {
     }
 }
 
+/// Nearly half of the width, so a single row can not tell which is the page.
+#[test]
+fn a_wide_side_bar_that_is_faster_is_not_the_page() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| match strip {
+            0..5 => Some(5_000 + y + 2 * top),
+            _ => Some(y + top),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    for (top, step) in [
+        (1, Step::Lost),
+        (2, Step::Added(2)),
+        (3, Step::Lost),
+        (30, Step::Added(28)),
+        (10, Step::Behind),
+        (40, Step::Added(10)),
+    ] {
+        assert_eq!(stitcher.feed(&view(top)), Ok(step), "{top}");
+    }
+    let page = drawn(280, |strip, y| (strip > 4).then_some(y));
+    let part = |of: &[u8]| -> Vec<u8> {
+        let rows = of.chunks(W * 4);
+        rows.flat_map(|row| row[W * 5 / STRIPS * 4..].to_vec())
+            .collect()
+    };
+    assert!(part(&finish(stitcher).2) == part(&page));
+}
+
+/// It is only in one strip that the rows show how far the page went back.
+#[test]
+fn a_short_part_that_repeats_does_not_outvote_the_page() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| {
+            let p = y + top;
+            let k = if (240..288).contains(&p) { p - 240 } else { p };
+            Some(if strip == 0 || k < 48 {
+                k
+            } else {
+                1_000 + k / 2
+            })
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(80)).unwrap();
+    assert_eq!(stitcher.feed(&view(0)), Ok(Step::Behind));
+}
+
 /// Rows of one colour each, so none of them has anything on it.
 #[test]
 fn another_shade_beside_a_strip_that_rolls_is_no_scroll() {
