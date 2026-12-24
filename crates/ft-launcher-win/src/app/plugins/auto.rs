@@ -42,7 +42,7 @@ fn advance() {
     if !with_live(|l| l.auto.on && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
-    let next = || with_live(|l| l.auto.rules.next(now_secs(), Instant::now(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
+    let next = || with_live(|l| l.auto.rules.next(now(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
     // The folders are not read every minute while no step can be taken.
     match next() {
         None => return let_go(),
@@ -92,10 +92,10 @@ fn step(start: impl FnOnce()) {
     changed();
 }
 
-/// The index did not come: the pages do not hear of it.
+/// The index did not come, whoever asked for it.
 pub(super) fn check_failed(l: &mut Live, why: &FetchFailure) {
     if *why != FetchFailure::Cancelled {
-        l.auto.rules.check_failed(Instant::now());
+        l.auto.rules.check_failed(now());
     }
 }
 
@@ -110,7 +110,7 @@ pub(super) fn fetched(id: &str, result: Result<Box<Package>, String>, stopped: b
             Ok(package) => l.auto.ready = Some((entry, package)),
             Err(line) => {
                 log(&format!("plugins: {id} not updated: {line}"));
-                l.auto.rules.update_failed(Instant::now(), id, entry.version);
+                l.auto.rules.update_failed(now(), id, entry.version);
             }
         }
     });
@@ -127,7 +127,7 @@ fn bring_in(package: &Package) {
             l.auto.done.push((name.clone(), version));
             l.outcome = Some(LastStep { plugin: None, ok: true, text: text::auto_updated(&l.auto.done) });
         } else {
-            l.auto.rules.update_failed(Instant::now(), id, version);
+            l.auto.rules.update_failed(now(), id, version);
             l.outcome = outcome;
         }
     });
@@ -155,6 +155,12 @@ pub(super) fn switch(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The time on a clock nobody can set.
+#[cfg(not(test))]
+pub(super) fn now() -> Instant {
+    Instant::now()
+}
+
 /// Whether the person is away, with neither the input window nor the history up.
 #[cfg(not(test))]
 fn away() -> bool {
@@ -175,6 +181,13 @@ fn in_use(id: &str) -> bool {
 thread_local! {
     static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static IN_USE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How much later than it is.
+    static LATER: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+#[cfg(test)]
+pub(super) fn now() -> Instant {
+    Instant::now() + LATER.with(|l| l.get())
 }
 
 #[cfg(test)]
@@ -341,8 +354,8 @@ mod tests {
     #[test]
     fn a_waiting_update_is_held_to_a_list_that_is_not_too_old() {
         let (data, asked) = waiting("auto-old-list");
+        LATER.with(|l| l.set(auto::CHECK_EVERY));
         let releases = with_live(|l| {
-            l.index.as_mut().unwrap().1 -= ft_plugin_store::auto::CHECK_EVERY_SECS;
             let real = l.releases.clone().unwrap();
             l.releases = Some(real.replace("/r", "/gone"));
             real
@@ -458,6 +471,12 @@ mod tests {
         assert_eq!(act(PluginsAct::Refresh).outcome, None, "not told to wait");
         wait_and_drain();
         assert!(matches!(current().unwrap().index, IndexNow::Failed(_)), "and hear why it failed");
+        tick();
+        assert!(!at_work(), "the next one waits its hour all the same");
+        LATER.with(|l| l.set(auto::RETRY_AFTER));
+        tick();
+        assert!(at_work());
+        wait_and_drain();
         over(&data);
     }
 

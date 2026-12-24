@@ -242,7 +242,7 @@ the page under 刷新失败 and the reason; it is never shown as freshly fetched
 
 **自动更新插件** (2026-12-24, the owner's; it replaces "never on a clock"). While it is on, with 允许连接插件商店 on and at least one
 plug-in here that the store installed, the index is fetched when none was in this run, or when the one in hand is six
-hours old. The update's timer asks once a minute, so the first is a minute after the start. A newer version is fetched
+hours old (every time here is on a clock nobody can set). The update's timer asks once a minute, so the first is a minute after the start. A newer version is fetched
 and installed while the person is away (no key or mouse for a minute, neither the input window nor the history up) and the
 plug-in is not in use (no panel open, not at work, no window of its own): installing ends its process, on the window's
 thread. When the person comes back before the package is here, it waits in memory for the next such minute, and then goes in only
@@ -253,7 +253,7 @@ keywords, 停用 and 在后台运行 stay.
 - A version that runs all the time where the installed one does not is left under 有更新 on 已安装, where the person confirms it.
 - One made for an earlier host API is brought over, since it does not run before that: to the same version or a newer one,
   never an older one, and not when its version cannot be read.
-- A failure is logged and not shown. The next step waits an hour, whatever the system clock is set to, and a version is tried three times in a run. What was
+- A failure is logged and not shown. The next step waits an hour, also after a 刷新 that failed, and a version is tried three times in a run. What was
   updated is said on the 插件 pages, and by no notice.
 - Leaving the pages does not stop such an index fetch; 刷新 pressed meanwhile takes it over, with its failure shown.
   Turning either switch off stops the step under way.

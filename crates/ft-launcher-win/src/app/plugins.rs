@@ -6839,7 +6839,7 @@ struct Live {
     /// last read; a read that fails keeps what was read before, and `None` until one succeeds (each plug-in is shown
     /// 状态未知, never on).
     disabled: Option<Vec<String>>,
-    index: Option<(Index, u64)>,
+    index: Option<(Index, Instant)>,
     /// The last fetch failed; with an index in hand, the page shows that index under a 刷新失败 line.
     index_failed: Option<FetchFailure>,
     job: Option<Job>,
@@ -6911,10 +6911,6 @@ impl Wanted {
 
 thread_local! {
     static LIVE: RefCell<Option<Live>> = const { RefCell::new(None) };
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// `plugins/disabled.txt` as it is on disk; `None`, logged, when it cannot be read (never taken for an empty list).
@@ -7176,12 +7172,12 @@ pub(super) fn drain() {
                         Err(FetchFailure::Cancelled) => log("plugins: the index fetch was stopped"),
                         Err(why) => log(&format!("plugins: the index was not taken: {why:?}{}", if l.index.is_some() { "; the last list stays" } else { "" })),
                     }
-                    match result {
-                        Err(why) if std::mem::take(&mut l.auto.step) => auto::check_failed(l, &why),
-                        result => {
-                            l.auto.step = false;
-                            take_index(&mut l.index, &mut l.index_failed, result, now_secs());
-                        }
+                    if let Err(why) = &result {
+                        auto::check_failed(l, why);
+                    }
+                    // The pages do not hear of a failure of one nobody asked for.
+                    if !std::mem::take(&mut l.auto.step) || result.is_ok() {
+                        take_index(&mut l.index, &mut l.index_failed, result, auto::now());
                     }
                 });
                 if with_live(|l| std::mem::take(&mut l.auto.again)).unwrap_or(false) {
@@ -7362,7 +7358,7 @@ fn say(text: &str) {
 
 /// A fetch's result into the state: a verified index replaces the one in hand and clears the failure; a failure is
 /// kept beside the index in hand (which stays shown); a stopped fetch changes nothing.
-fn take_index(index: &mut Option<(Index, u64)>, failed: &mut Option<FetchFailure>, result: Result<Index, FetchFailure>, now: u64) {
+fn take_index(index: &mut Option<(Index, Instant)>, failed: &mut Option<FetchFailure>, result: Result<Index, FetchFailure>, now: Instant) {
     match result {
         Ok(i) => {
             *index = Some((i, now));
@@ -7374,10 +7370,10 @@ fn take_index(index: &mut Option<(Index, u64)>, failed: &mut Option<FetchFailure
 }
 
 /// The index as the pages show it.
-fn index_now(fetching: bool, index: &Option<(Index, u64)>, failed: &Option<FetchFailure>, now: u64) -> IndexNow {
+fn index_now(fetching: bool, index: &Option<(Index, Instant)>, failed: &Option<FetchFailure>, now: Instant) -> IndexNow {
     match (fetching, index, failed) {
         (true, _, _) => IndexNow::Fetching,
-        (_, Some((i, at)), failed) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now.saturating_sub(*at), refresh_failed: failed.as_ref().map(FetchFailure::line) },
+        (_, Some((i, at)), failed) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now.saturating_duration_since(*at).as_secs(), refresh_failed: failed.as_ref().map(FetchFailure::line) },
         (_, None, Some(f)) => IndexNow::Failed(f.line()),
         (_, None, None) => IndexNow::NotFetched,
     }
@@ -7793,7 +7789,7 @@ fn now_of(l: &Live) -> PluginsNow {
     } else {
         None
     };
-    let index = index_now(l.job == Some(Job::Index), &l.index, &l.index_failed, now_secs());
+    let index = index_now(l.job == Some(Job::Index), &l.index, &l.index_failed, auto::now());
     let busy = match &l.job {
         Some(Job::Index) => Some(text::LOADING.to_string()),
         Some(Job::Install { name, .. }) => Some(text::downloading(name)),
@@ -8225,28 +8221,30 @@ mod tests {
 
     #[test]
     fn a_failed_refresh_keeps_the_list_in_hand_and_says_so() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
         let pair = KeyPair::generate().unwrap();
         let m = manifest();
         let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &package(&m))] });
         let got = fetch_index(&server(signed(&pair, &text)), R, &pair.public().unwrap()).unwrap();
         let (mut index, mut failed) = (None, None);
-        assert_eq!(index_now(false, &index, &failed, 100), IndexNow::NotFetched);
+        assert_eq!(index_now(false, &index, &failed, at(100)), IndexNow::NotFetched);
         // The first fetch fails: nothing in hand, the failure shown alone.
-        take_index(&mut index, &mut failed, Err(FetchFailure::Unreachable("down".into())), 100);
-        assert_eq!(index_now(false, &index, &failed, 100), IndexNow::Failed(text::UNREACHABLE.into()));
+        take_index(&mut index, &mut failed, Err(FetchFailure::Unreachable("down".into())), at(100));
+        assert_eq!(index_now(false, &index, &failed, at(100)), IndexNow::Failed(text::UNREACHABLE.into()));
         // One succeeds.
-        take_index(&mut index, &mut failed, Ok(got.clone()), 100);
-        assert_eq!(index_now(false, &index, &failed, 130), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 30, refresh_failed: None });
+        take_index(&mut index, &mut failed, Ok(got.clone()), at(100));
+        assert_eq!(index_now(false, &index, &failed, at(130)), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 30, refresh_failed: None });
         // A refresh fails: the list stays, with the failure beside it; it is not a plain Ready.
-        take_index(&mut index, &mut failed, Err(FetchFailure::Http(503)), 200);
-        assert_eq!(index_now(false, &index, &failed, 200), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        take_index(&mut index, &mut failed, Err(FetchFailure::Http(503)), at(200));
+        assert_eq!(index_now(false, &index, &failed, at(200)), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
         // A stopped fetch changes nothing; a fetch under way shows as such.
-        take_index(&mut index, &mut failed, Err(FetchFailure::Cancelled), 300);
-        assert_eq!(index_now(false, &index, &failed, 200), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
-        assert_eq!(index_now(true, &index, &failed, 200), IndexNow::Fetching);
+        take_index(&mut index, &mut failed, Err(FetchFailure::Cancelled), at(300));
+        assert_eq!(index_now(false, &index, &failed, at(200)), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        assert_eq!(index_now(true, &index, &failed, at(200)), IndexNow::Fetching);
         // The next good fetch clears the failure.
-        take_index(&mut index, &mut failed, Ok(got.clone()), 400);
-        assert_eq!(index_now(false, &index, &failed, 400), IndexNow::Ready { entries: got.plugins, age_secs: 0, refresh_failed: None });
+        take_index(&mut index, &mut failed, Ok(got.clone()), at(400));
+        assert_eq!(index_now(false, &index, &failed, at(400)), IndexNow::Ready { entries: got.plugins, age_secs: 0, refresh_failed: None });
     }
 
     #[test]
@@ -8285,7 +8283,7 @@ mod tests {
             record_unsaved: false,
             found: Vec::new(),
             disabled: Some(Vec::new()),
-            index: Some((index, 0)),
+            index: Some((index, Instant::now())),
             index_failed: None,
             job: None,
             outcome: None,
@@ -8469,7 +8467,7 @@ mod tests {
         with_live(|l| {
             let mut e = entry_of(&manifest(), b"another package");
             e.package.url = e.package.url.replace(R, &releases);
-            l.index = Some((index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), now_secs()));
+            l.index = Some((index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), Instant::now()));
             l.wanted.asked = true;
         });
         take_setup(&dir);
