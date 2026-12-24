@@ -45,7 +45,7 @@
 | Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
 | Plug-ins | Adds small tools from a reviewed, signed store. A plug-in is a program that runs as you and can reach your files, your network and your other programs, so install only the ones you trust | Plug-ins → Store in the management centre |
 
-Click the logo in the launcher to open the management centre. Every shortcut can be changed there, under Settings → Shortcuts, and the screenshot one under Functions → Screenshots and pins. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
+Click the logo in the launcher to open the management centre; the gear at its bottom left opens the settings. Every shortcut can be changed there: the summon ones under Settings → Shortcuts, the screenshot one under Settings → Screenshots and pins, and those of single commands in the management centre under Command shortcuts. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
 Menu names in this README are translations of the Simplified Chinese interface.
 The windows follow the system's light, dark and high-contrast themes.
 
@@ -73,12 +73,14 @@ Requires Windows 10 or 11, 64-bit (x64). No administrator rights are needed.
 
 ## Updates and privacy
 
-There is no account. FinalTools itself goes online in two places, and each has a switch under Settings → General. Its requests carry the program's name and version and nothing else about you.
+FinalTools works in full without an account. By itself it goes online in two places, and each has a switch under Settings → General. Those requests carry the program's name and version and nothing else about you.
 
 | Connection | When | Switch (on by default) |
 | --- | --- | --- |
 | Updates, from this repository's releases | At start and every six hours | Check for updates automatically |
 | Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in; and at a start, for plug-ins you chose in the installer | Allow connecting to the plug-in store |
+
+If you choose to sign in, FinalTools also connects to yohaneowo.com. You sign in and allow it in your browser; the program never sees a password. It sends this computer's name, so you can tell which sign-in you are allowing, and reads your name and picture, again now and then when you open the window. Your settings, history and plug-ins stay on this computer. The sign-in is kept encrypted for your Windows account until you sign out, here or in the site's account settings.
 
 A plug-in you install is a program of its own and can connect wherever it wants. One made to run in the background starts with FinalTools; you can turn that off, or end it, under Plug-ins → Installed.
 

@@ -30,7 +30,7 @@ use crate::kit::*;
 const QUERY: usize = 5;
 const CLOSE: usize = 3;
 const CLICK: usize = 0;
-const CLASS: &str = ft_launcher_win::centre::CLASS;
+pub const CLASS: &str = ft_launcher_win::centre::CLASS;
 /// The version the test server offers: above any version this program will carry for a while.
 const NEW: &str = "9.9.9";
 const MANIFEST_PATH: &str = "/releases/latest/download/FinalTools-update.json";
@@ -289,6 +289,11 @@ pub fn open_page(l: &Launcher, setup: &Setup, title: &str) -> HWND {
     );
     show_page(l, setup, title);
     hwnd
+}
+
+/// Waits until the window shows the page titled `title`.
+pub fn on_page(l: &Launcher, setup: &Setup, title: &str) {
+    query(l, setup, title, |m| line(m, "page") == title);
 }
 
 pub fn show_page(l: &Launcher, setup: &Setup, title: &str) -> BTreeMap<String, String> {

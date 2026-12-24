@@ -1227,11 +1227,10 @@ overwritten.
 
 ## 13. The page order
 
-The owner's final order (2026-12-17), in `PageId::ALL`: 常规, 输入窗, 外观, 快捷键, 免打扰, 剪贴板历史, 动作, 指令, 数据,
-关于. The window opens on the first page it lists and lists a page only when the app installed its hooks
-(`pages_shown`), keeping this order; the test command for a page (`WM_TEST_SETTINGS` 6) takes its row in that list. In the management
-centre the same ten pages are in one column (`centre/page.rs`): the group 设置 holds seven in this order (数据 second to
-last, 关于 last) and 快速设置 as its second (section 15), 功能 holds 指令, 动作, 剪贴板历史 and the screenshots' page, 插件 the store's two. The logo opens 关于.
+`centre/page.rs` has the pages in their groups, and the groups on the two sides of the centre (section 16). The window
+lists a page only when the app installed its hooks (`pages_shown`), keeping this order; the test command for a page
+(`WM_TEST_SETTINGS` 6) takes its row in that list, 管理中心 first. An entry that names no page (the tray's 设置, the
+设置 action) opens the first page of 设置 listed.
 
 ## 14. The input window grown larger (2026-12-23)
 
@@ -1241,12 +1240,13 @@ minimised and closed on its own, the input and history windows summoned as ever 
 it looks like and where it comes from:
 
 - **One row at the top of both.** The logo, a chip and the box are drawn by the same code (`ft-ui`, `bar.rs`). In the
-  centre the chip says 设置 with a × and the box searches the settings. There is no title bar; the row moves the window,
+  centre the chip says which side is open (section 16) with a × and the box searches it. There is no title bar; the row moves the window,
   its borders size it, and a double click on the row maximises it.
 - **It opens over the input window**: the same top edge, about the same middle, kept inside the work area (`placed`). It
   keeps the size the person gave it until the program ends.
-- **Back and closed are two things.** The × of the chip, and Esc that no field, recording or drag took, lead back: the
-  centre goes and the input window comes up. The × at the right end, Alt+F4 and the system menu close it and nothing comes
+- **Back and closed are two things.** The × of the chip, and Esc that no field, recording or drag took, lead one step
+  back; from the page the person came in by, the centre goes and the input window comes up, if that is where they came
+  from. The × at the right end, Alt+F4 and the system menu close it and nothing comes
   up. Either way a refused value keeps the window open, as REQ-404 and REQ-405 ask. The input window comes up after the
   centre is hidden, so that what it hands the foreground back to later is the program the person came from.
 - **The search** (`PageId::found`) goes by the pages' titles and the names of what is set on them, with 01's matcher, so
@@ -1256,11 +1256,72 @@ it looks like and where it comes from:
   block, a setting and the buttons right after it share a line, the texts after those are its notes, a list is a card of
   its own. No page had to be rewritten for it, and a test checks that no item gets lost.
 
+### 14.1 It grows, and shrinks back
+
+Two windows, one movement (`centre/grow.rs`). REQ-402 needs the centre to be a window of its own, so nothing is
+reparented; what the person sees is one surface changing its size:
+
+- Opened from the input window, the centre is shown at the input window's own rectangle, under it, with its first frame
+  drawn; only then does the input window go. From there it grows to its place in 220 ms, fast first. The logo and the
+  row stay where they are, the chip opens and the page appears as it grows. The page is laid out at its final size the
+  whole way, so nothing in it wraps or moves; the window uncovers it.
+- A window's edges move at once and its picture a frame later. So each step draws at once (`draw_now`), and while it grows
+  the picture is drawn two frames ahead of the window (`AHEAD`): what reaches past the edges is not seen, where a
+  picture behind them would leave a clear strip.
+- The way back is the same in reverse, in 150 ms, to where the input window will be and as high. There the centre gives
+  the foreground to the window below it and stays in sight until the input window lies over it (`gone_back`), so the
+  screen never shows neither, and the input window still hands the foreground back to the right program. Asked for again on
+  its way out, it turns round.
+- The system's own open and close animation is off for the two moments, or the hand-over would fade.
+- With "animation effects" off in Windows (`SPI_GETCLIENTAREAANIMATION`), and for a maximised window, there is no
+  movement. The tray's 设置 and a notice open the centre at its place at once: there is nothing to grow from.
+- A person who takes hold of the window (moves, sizes, maximises it) ends the movement; the rest follows at once.
+
 ## 15. 快速设置 (2026-12-23)
 
 The owner's request: what the installer's hotkey step has, for someone who installed long ago. The page is the second under
-设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐插件, each with how it stands and the button
+系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐插件, each with how it stands and the button
 that leads to where it is set; its first line says how many are open. Nothing on it has to be set. While it shows, the
 registrations that failed are tried again and Windows' choice is read every two seconds, so a combination another program
 let go of appears without a click. The plug-ins and their words are the installer's (`guide::PLUGINS`; a test compares
 them with the script).
+
+## 16. Two sides: 管理中心 and 设置 (2026-12-23)
+
+The owner's request: the window called itself one thing and was the other. Managing goes in 管理中心, settings in 设置,
+opened by a gear beside a picture at the bottom left that can sign in.
+
+**The test for each thing on a page**: does it change *what there is to use*? Then it is managed. Or *how the program
+behaves*? Then it is a setting.
+
+| Side | Group | Pages |
+|---|---|---|
+| 管理中心 | 指令 | 指令, 指令快捷键, 动作与搜索引擎 |
+| 管理中心 | 插件 | 商店, 已安装 |
+| 设置 | 系统 | 常规, 快速设置, 外观, 快捷键, 免打扰 |
+| 设置 | 功能 | 输入窗, 动作, 剪贴板历史, 截图与贴图 |
+| 设置 | 维护 | 数据, 关于 |
+
+- **Two pages held both and were cut.** 快捷键 keeps the two hotkeys that summon a window, with a button to 指令快捷键,
+  the list a person keeps. The built-in actions' switches and the search engines are 动作与搜索引擎; 带入时限 and 终端 stay in 设置 as
+  动作.
+- **管理中心 is home.** The logo leads there: from the input window, and from anywhere in the centre. In 设置 a row at the top
+  of the column does the same.
+- **The foot of the column** does not scroll: the person, and the gear, lit while the settings are open.
+- **Back goes up, never sideways** (`TRAIL`). 管理中心, 设置, the account are three depths. Going deeper remembers the page
+  left; moving on one level or up forgets what is below. So at most three steps back lead out.
+- **A search goes through both sides**, the one open first; the hits of the other are one group that says where they are.
+- **A notice opens the page its hotkey is changed on**: 指令快捷键 for a command's, 快捷键 for the other two.
+- **The account** is the person's at yohaneowo.com (the owner's decision of 2026-12-23), and everything works without. It adds
+  their name and picture and nothing else (`account.rs`, `centre/account.rs`). 登录 waits at a port
+  of 127.0.0.1 and opens the site's page in the browser; the person signs in there, with Google or Discord, and allows it, and the
+  browser brings a code back to that port, which the program trades for a token (RFC 8252, RFC 7636). No password and
+  no browser session comes near the program. A code to compare by eye, the first design, was dropped: it is one step
+  more on the same computer, and a link someone else sends could have the person allow a stranger's sign-in, which an
+  answer that only comes to this computer cannot. The port is closed when the wait ends, after ten minutes at most. The token reads the name
+  and picture and signs itself out. It is kept with them in `account.bin`, encrypted for the Windows account, and no
+  backup takes it along. Nothing is asked of the site before the first 登录; after it, once an hour at most as the centre opens and
+  once a minute at most as the account's page does. A site that does not answer signs nobody out; one that no longer knows the
+  token does. 退出登录 is at once here, and says so when the site could not be told. A test build reaches only a loopback
+  address (`account-test.txt`) and opens no browser. Section 1.2 of the spec leaves accounts and a picture out;
+  the owner asked for them after it was written, and its text, with `specs/GAPS.md`'s question, is theirs to change.

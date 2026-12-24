@@ -288,7 +288,7 @@ fn hooks() -> Option<MoreHooks> {
 }
 
 pub fn is_more(id: PageId) -> bool {
-    matches!(id, PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About)
+    matches!(id, PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About)
 }
 
 fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
@@ -320,7 +320,7 @@ pub fn create(id: PageId) -> bool {
             }
             Shown::Clip(now)
         }
-        PageId::Actions => {
+        PageId::Actions | PageId::ActionSettings => {
             let Some(now) = (h.actions_current)() else { return false };
             for f in [ids::ENGINE_NAME, ids::ENGINE_TEMPLATE, ids::COMMAND] {
                 fields.insert(f, FieldText::new());
@@ -458,7 +458,7 @@ pub fn refresh() {
     let Some(id) = with_live(|l| l.id) else { return };
     let shown = match id {
         PageId::Clipboard => (h.clip_current)().map(Shown::Clip),
-        PageId::Actions => (h.actions_current)().map(Shown::Actions),
+        PageId::Actions | PageId::ActionSettings => (h.actions_current)().map(Shown::Actions),
         PageId::Data => Some(Shown::Data((h.data_current)())),
         // PR B: the update's state changed (a check came back, a download ended): the line and buttons follow.
         PageId::About => Some(Shown::About((h.about)(), (h.update_current)())),
@@ -879,10 +879,20 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(kit::choice(ids::TAKE, text::TAKE, &rows, TAKE_MODES.iter().position(|(t, _)| *t == now.stored.default_take)));
                 out.push(line(ids::CLIP_LINE));
             }
-            Shown::Actions(a) => {
+            Shown::Actions(a) if l.id == PageId::ActionSettings => {
                 let rows: Vec<&str> = BRING_IN.iter().map(|(_, n)| *n).collect();
                 out.push(kit::choice(ids::BRING_IN, text::BRING_IN, &rows, BRING_IN.iter().position(|(b, _)| *b == a.bring_in)));
                 out.push(Item::Gap);
+                let choice = if l.custom_pending { Terminal::Custom } else { a.terminal.choice() };
+                let rows: Vec<&str> = TERMINALS.iter().map(|(_, n)| *n).collect();
+                out.push(kit::choice(ids::TERMINAL, text::TERMINAL, &rows, TERMINALS.iter().position(|(t, _)| *t == choice)));
+                if choice == Terminal::Custom {
+                    out.push(field(ids::COMMAND).wide(ids::COMMAND, text::COMMAND, ""));
+                    out.push(line(ids::COMMAND_REASON));
+                }
+                out.push(line(ids::ACTIONS_LINE));
+            }
+            Shown::Actions(a) => {
                 out.push(kit::heading(text::SWITCHES));
                 for (i, (b, name)) in actionfields::switches().iter().enumerate() {
                     out.push(kit::switch(ids::SWITCH + i as Id, name, a.enabled(*b)));
@@ -901,14 +911,6 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(field(ids::ENGINE_TEMPLATE).wide(ids::ENGINE_TEMPLATE, text::ENGINE_TEMPLATE, ""));
                 out.push(kit::buttons([kit::button(ids::ADD, text::ADD), kit::button(ids::SAVE, text::SAVE)]));
                 out.push(line(ids::ENGINE_REASON));
-                out.push(Item::Gap);
-                let choice = if l.custom_pending { Terminal::Custom } else { a.terminal.choice() };
-                let rows: Vec<&str> = TERMINALS.iter().map(|(_, n)| *n).collect();
-                out.push(kit::choice(ids::TERMINAL, text::TERMINAL, &rows, TERMINALS.iter().position(|(t, _)| *t == choice)));
-                if choice == Terminal::Custom {
-                    out.push(field(ids::COMMAND).wide(ids::COMMAND, text::COMMAND, ""));
-                    out.push(line(ids::COMMAND_REASON));
-                }
                 out.push(line(ids::ACTIONS_LINE));
             }
             Shown::Data(d) => {

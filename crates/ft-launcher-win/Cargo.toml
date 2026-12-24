@@ -25,6 +25,8 @@ ft-ui = { path = "../ft-ui", version = "0.0.0" }
 ft-update-core = { path = "../ft-update-core", version = "0.0.0" }
 ft-update-win = { path = "../ft-update-win", version = "0.0.0" }
 ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
+# The account server's answers.
+serde_json = "1"
 
 [features]
 # Test-only switches: no input method on the input boxes, a state file for the desktop tests, and the test

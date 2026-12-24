@@ -189,3 +189,7 @@ Spec: REQ-287
 Status: resolved
 Question: Under REQ-255 and WIN-204, what happens to the input window when a switch from it to the history window is blocked by the full-screen do-not-disturb setting?
 Spec: REQ-255
+
+## GAP-35
+Status: open
+Question: Which service does signing in from the picture at the foot of the management centre connect to, and what does a signed-in account add to the program?
