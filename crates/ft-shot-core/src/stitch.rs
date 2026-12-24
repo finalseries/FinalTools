@@ -235,7 +235,7 @@ impl Pair<'_> {
         let stays = self.staying(up, first, last);
         // A small thing that moves in a strip that does not is no scroll. The
         // strips that are left have to do without the others.
-        shift.moving = std::array::from_fn(|s| same[s] > 0 && same[s] * 3 >= stays[s]);
+        shift.moving = std::array::from_fn(|s| same[s] > 0 && same[s] >= stays[s]);
         let (first, last) = self.extent(&shift)?;
         let stays = self.staying(up, first, last);
         // A band that rolls has more above and below it that stays than bars

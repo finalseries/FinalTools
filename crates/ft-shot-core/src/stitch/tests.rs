@@ -306,6 +306,25 @@ fn a_long_side_bar_beside_a_short_text_does_not_stop_it() {
     }
 }
 
+/// Together they go from edge to edge, and still the page between them stays.
+#[test]
+fn bands_that_roll_at_both_edges_are_no_scroll() {
+    for band in [20, 40, 55] {
+        let view = |by: usize| {
+            drawn(240, |_, y| match y {
+                _ if y < band || y >= 240 - band => Some(5_000 + y + by),
+                _ => Some(y),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        for by in [2, 4, 6] {
+            let step = stitcher.feed(&view(by)).unwrap();
+            assert!(matches!(step, Step::Still | Step::Lost), "{band}: {step:?}");
+        }
+        assert_eq!(stitcher.height(), 240);
+    }
+}
+
 /// One strip rolls, and all the others show something else.
 #[test]
 fn a_new_page_beside_a_strip_that_rolls_is_no_scroll() {

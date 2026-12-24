@@ -169,6 +169,24 @@ fn a_button_acts_on_a_whole_click_and_escape_cancels() {
     PLACE.set(None);
 }
 
+#[test]
+fn finishing_right_after_a_jump_says_so_first() {
+    let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
+    p.frame(&page(500), 0).unwrap();
+    p.frame(&page(560), 10).unwrap();
+    assert!(!p.just_lost());
+    p.frame(&page(9_000), 20).unwrap();
+    assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 60));
+    assert!(p.just_lost());
+    assert_eq!(p.status(), &Status::Lost);
+    // The second press means it, and going back is still possible.
+    p.frame(&page(9_000), 30).unwrap();
+    assert!(!p.just_lost());
+    p.frame(&page(600), 40).unwrap();
+    assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 100));
+    assert!(!p.just_lost());
+}
+
 const SIDE: usize = 240;
 
 /// Rows of a page where no two places look alike.
@@ -207,6 +225,7 @@ fn progress_says_what_to_do_and_keeps_the_picture_until_it_is_pinned() {
     assert_eq!(p.status(), &Status::Lost);
     p.frame(&page(560), 1_500).unwrap();
     assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 60));
+    assert!(!p.just_lost());
     // The patience starts anew.
     p.frame(&page(9_000), 1_600).unwrap();
     assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 60));

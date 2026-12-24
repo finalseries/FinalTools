@@ -96,6 +96,16 @@ impl Progress {
         }
     }
 
+    /// Whether the last view is not in the picture and nobody said so yet. It
+    /// says so now, and whoever wants to finish without that view can.
+    pub fn just_lost(&mut self) -> bool {
+        let news = self.lost.is_some() && self.status != Status::Lost;
+        if news {
+            self.status = Status::Lost;
+        }
+        news
+    }
+
     /// Hands the picture to `take`, which says whether it worked out. It is
     /// still here afterwards, for another try or to go on.
     pub fn finish(&self, take: impl FnOnce(PinImage) -> bool) -> Result<bool, Notice> {
