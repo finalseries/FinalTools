@@ -37,6 +37,8 @@ impl Unasked {
 /// Once a minute.
 pub(in crate::app) fn tick() {
     drain();
+    // The last input is timed from when it was first seen, so it is looked at also while no step can be taken.
+    away();
     advance();
 }
 
@@ -203,6 +205,8 @@ fn in_use(id: &str) -> bool {
 #[cfg(test)]
 thread_local! {
     static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How often the last input was looked at.
+    static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The plug-in in use.
     static IN_USE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     /// How much later than it is.
@@ -216,6 +220,7 @@ pub(super) fn now() -> Instant {
 
 #[cfg(test)]
 fn away() -> bool {
+    ASKED.with(|a| a.set(a.get() + 1));
     AWAY.with(|a| a.get())
 }
 
@@ -343,8 +348,10 @@ mod tests {
         let (data, asked) = waiting("auto-let-go");
         AWAY.with(|a| a.set(true));
         IN_USE.with(|u| u.set("echo"));
+        let before = ASKED.with(|a| a.get());
         tick();
         assert_eq!((version().as_str(), at_work()), ("0.1.0", false), "in use");
+        assert!(ASKED.with(|a| a.get()) > before, "the last input is timed all the same");
         IN_USE.with(|u| u.set(""));
         // The person's own copy, in place of the store's.
         let folder = data.join("plugins").join("echo");
