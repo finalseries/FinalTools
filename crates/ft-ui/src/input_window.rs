@@ -99,6 +99,8 @@ pub struct Scene {
     pub chip: Option<String>,
     /// The chip has a × that closes what it names: the open plug-in's.
     pub chip_close: bool,
+    /// A key and what it does with the typed text, at the end of the input row; not in a window too narrow for the logo.
+    pub hint: Option<(&'static str, String)>,
     pub shown: Shown,
     /// A plug-in's panel, drawn in the lines' place; the lines are not drawn then.
     pub panel: Option<PanelScene>,
@@ -113,6 +115,8 @@ pub enum Key {
     Up,
     Down,
     Enter,
+    /// Ctrl+Enter with no panel drawn: the typed text is for the plug-in that is asked.
+    Ask,
     Escape,
     /// Backspace on an empty box with something attached (03's REQ-330).
     Backspace,
@@ -427,6 +431,7 @@ impl InputWindow {
         let key = match event.keystroke.key.as_str() {
             "up" => Some(Key::Up),
             "down" => Some(Key::Down),
+            "enter" if m.control && !m.alt && !m.shift && !m.platform && self.panel_tree.is_none() => Some(Key::Ask),
             "enter" => Some(Key::Enter),
             "escape" => Some(Key::Escape),
             _ => None,
@@ -710,7 +715,8 @@ impl Render for InputWindow {
             .when(!lines.is_empty() || panel.is_some(), |d| d.child(glass::hairline(&t, MARGIN).bottom_0()))
             .children(logo.map(|p| bar::logo(&p, move || logo_host.event(InputEvent::LogoClicked))))
             .children(scene.chip.as_ref().map(|label| bar::chip(&t, label, scene.chip_close.then_some(move || chip_host.event(InputEvent::ChipClosed)))))
-            .child(bar::field(&t, &self.field, cx));
+            .child(bar::field(&t, &self.field, cx))
+            .children(scene.hint.as_ref().filter(|_| with_logo).map(|(key, does)| bar::hint(&t, key, does)));
 
         div()
             .id("ft-input-window")
@@ -842,7 +848,7 @@ mod tests {
                     let key = match key {
                         Key::Up => session::Key::Up,
                         Key::Down => session::Key::Down,
-                        Key::Enter => session::Key::Enter,
+                        Key::Enter | Key::Ask => session::Key::Enter,
                         Key::Escape => session::Key::Escape,
                         Key::Backspace => session::Key::Backspace,
                     };
@@ -910,6 +916,21 @@ mod tests {
         let LaunchRequest::Open(LaunchTarget::ShellFile { file, .. }) = opened[0] else { panic!("{:?}", opened[0]) };
         assert!(file.to_lowercase().contains(&second.to_lowercase()), "the selected entry is the one opened: {file} for {second}");
         assert_eq!(*shared.text.borrow(), "note", "Enter is not typed into the box");
+    }
+
+    /// Ctrl+Enter is told apart from Enter while no panel is drawn, and is Enter with Alt or Shift held too.
+    #[gpui::test]
+    fn ctrl_enter_asks_only_without_a_panel(cx: &mut TestAppContext) {
+        let host = PanelHost::open(Tree { root: node("root", Kind::Text { text: "面板".into(), style: TextStyle::Hint }) });
+        let (_, _, window) = window(cx, host.clone());
+        cx.simulate_keystrokes(window, "ctrl-enter");
+        assert_eq!(host.keys(), [Key::Enter], "a panel is open");
+
+        *host.tree.borrow_mut() = None;
+        cx.update_window(window, |_, window, _| window.refresh()).expect("the window is there");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window, "enter ctrl-enter ctrl-alt-enter shift-enter");
+        assert_eq!(host.keys(), [Key::Enter, Key::Ask, Key::Enter, Key::Enter]);
     }
 
     /// The wheel moves the rows and the bar beside them, and the selected row is always one that is drawn (01's REQ-67):
@@ -1101,6 +1122,7 @@ mod tests {
                 extent: Extent::default(),
                 chip: tree.as_ref().map(|_| "插件".to_string()),
                 chip_close: tree.is_some(),
+                hint: None,
                 shown: Shown::default(),
                 covered,
                 panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None }),
