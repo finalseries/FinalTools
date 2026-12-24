@@ -40,6 +40,11 @@ impl Place {
         if self.round { x.hypot(y) <= 1.0 } else { x.abs() <= 1.0 && y.abs() <= 1.0 }
     }
 
+    /// How thick the frame is: thinner than [`FRAME`] on a spot that has no room for two such lines, so that it is always seen.
+    fn line(&self) -> Pixels {
+        FRAME.min(self.bounds.size.width.min(self.bounds.size.height) / 2.0)
+    }
+
     /// The tint and the frame, over what [`Place::holds`] says is the spot.
     fn paint(&self, tint: Hsla, frame: Hsla, window: &mut Window) {
         if !self.round {
@@ -47,10 +52,11 @@ impl Place {
             window.paint_quad(quad(self.bounds, radius, tint, FRAME, frame, BorderStyle::Solid));
             return;
         }
-        for (mut path, inside, colour) in [(PathBuilder::fill(), px(0.0), tint), (PathBuilder::stroke(FRAME), FRAME / 2.0, frame)] {
+        let line = self.line();
+        for (mut path, inside, colour) in [(PathBuilder::fill(), px(0.0), tint), (PathBuilder::stroke(line), line / 2.0, frame)] {
             let bounds = self.bounds.inset(inside);
             let (middle, half) = (bounds.center(), point(bounds.size.width / 2.0, bounds.size.height / 2.0));
-            if colour.a == 0.0 || half.x <= px(0.0) || half.y <= px(0.0) {
+            if colour.a == 0.0 {
                 continue;
             }
             let (left, right) = (point(bounds.left(), middle.y), point(bounds.right(), middle.y));
@@ -86,7 +92,7 @@ impl Panel {
                 let picture = pixels.map(|pixels| ObjectFit::ScaleDown.get_bounds(room, pixels));
                 let places: Rc<[Place]> = picture.iter().flat_map(|picture| spots.iter().map(|s| Place::on(&id, s, *picture))).collect();
                 let mut drawn = drawn.borrow_mut();
-                for spot in &spots {
+                for spot in spots.iter().filter(|_| picture.is_none()) {
                     drawn.remove(&tile_of(&id, &spot.id));
                 }
                 drawn.extend(places.iter().map(|p| (p.key.clone(), p.bounds)));
@@ -160,6 +166,11 @@ mod tests {
         assert_eq!(places[0].bounds, Bounds { origin: point(px(150.0), px(50.0)), size: size(px(100.0), px(100.0)) });
         assert_eq!([hit(152.0, 100.0), hit(200.0, 52.0), hit(156.0, 56.0)], [Some("dial"), Some("dial"), None]);
         assert_eq!([hit(101.0, 51.0), hit(149.0, 99.0), hit(101.0, 101.0)], [Some("box"), Some("box"), None]);
+        // The frame of a thin one is drawn within it, and has a size.
+        for (width, line) in [(0.5, 2.0), (0.015, 1.5), (0.01, 1.0), (0.001, 0.1)] {
+            let thin = spot("thin", 0.0, 0.0, width, 1.0, true);
+            assert!((thin.line() - px(line)).abs() < px(0.001) && thin.bounds.inset(thin.line() / 2.0).size.width > px(0.0), "{width}");
+        }
         assert_eq!([hit(200.0, 100.0), hit(200.0, 80.0), hit(99.0, 60.0)], [Some("top"), Some("dial"), None]);
     }
 }
