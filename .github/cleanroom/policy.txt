@@ -8,8 +8,11 @@
 #   copyright <holder>     a copyright holder allowed in the files a pull request changes
 #                          (exact text)
 #   license-file <path>    a file allowed to contain license text
-#   exempt <path>          a file (or a directory, ending in /) skipped by every diff-scan rule,
+#   exempt <path>          a file (or a directory, ending in /) skipped by content and layout rules,
 #                          including the rule that a scanned file must be UTF-8 text
+#   sealed <path>          file or directory (trailing /) to list in the PR body, even if exempt
+#   strict <path>          file or directory (trailing /) requiring Profile: Strict in the PR body
+#                          Both keys are opt-in, with literal repository-relative paths.
 #   allow-symlink <path>   a symlink prepare-tree.sh accepts; it must resolve inside the tree
 #   allow-gitlink <path>   a gitlink (submodule) prepare-tree.sh accepts
 #

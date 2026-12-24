@@ -1,7 +1,7 @@
 use super::{
     engine::{Engine, Failure, Picture, Stop},
     fake::{blank, picture, Fake, Outcome},
-    recognizer::{Ready, Recognizer},
+    recognizer::{Ready, Recognizer, LOOKUP},
     winrt,
 };
 use ft_shot_core::{
@@ -35,8 +35,10 @@ impl Rig {
         let clock = Arc::new(AtomicU64::new(0));
         let time = clock.clone();
         let now = move || time.load(Ordering::Relaxed);
+        let mut recognizer = Recognizer::new(engine.clone(), now, wake);
+        recognizer.lookup = PATIENCE;
         Self {
-            recognizer: Recognizer::new(engine.clone(), now, wake),
+            recognizer,
             clock,
             engine,
             woken,
@@ -110,10 +112,11 @@ fn a_language_is_settled_before_anything_starts() {
 
 #[test]
 fn a_slow_lookup_counts_as_no_language_and_is_not_repeated_meanwhile() {
-    let rig = Rig::new(Fake {
+    let mut rig = Rig::new(Fake {
         lookup: Duration::from_millis(1_500),
         ..Fake::default()
     });
+    rig.recognizer.lookup = LOOKUP;
     let start = Instant::now();
     assert!(matches!(rig.prepare(None), (None, n) if n == [Notice::OcrNoLanguage]));
     assert!(start.elapsed() >= Duration::from_millis(300));
@@ -168,6 +171,7 @@ fn no_timeout_slips_in_while_a_result_is_being_stored() {
         TIMEOUT
     };
     let mut recognizer = Recognizer::new(engine, clock, || ());
+    recognizer.lookup = PATIENCE;
     let ready = recognizer.prepare(None, &mut |_| ()).unwrap();
     recognizer
         .start(Source::Capture, ready, small(), 0)

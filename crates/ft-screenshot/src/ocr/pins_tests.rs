@@ -75,7 +75,7 @@ impl Desk {
             go: Mutex::new(wait),
         });
         let commit = Box::new(|_: &[u16]| Attempt::Failed);
-        let pins = Entries::new(engine.clone(), commit, HWND::default());
+        let pins = Entries::new(engine.clone(), commit, HWND::default()).patient();
         let mut board = PinBoard::default();
         board.set_menu_provider(pins.provider());
         Self {

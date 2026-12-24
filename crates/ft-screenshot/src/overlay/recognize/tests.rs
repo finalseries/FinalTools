@@ -86,7 +86,7 @@ impl Desk {
         let guard = (crate::pin_window::NATIVE_TEST.lock()).unwrap_or_else(|e| e.into_inner());
         let engine = Arc::new(Keeper(engine, Mutex::default()));
         let commit = Box::new(|_: &[u16]| -> Attempt<()> { panic!("clipboard") });
-        let entries = Entries::new(engine.clone(), commit, HWND::default());
+        let entries = Entries::new(engine.clone(), commit, HWND::default()).patient();
         let mut board = PinBoard::default();
         board.set_menu_provider(entries.provider());
         Self {

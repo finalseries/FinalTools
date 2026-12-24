@@ -1,0 +1,36 @@
+# The headless tests. A required check, so that a pull request can merge without a person running them.
+# The desktop tests (feature `desktop-tests`) and the installer tests (Inno Setup) stay local: docs/releasing.md.
+name: tests
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]              # also fills the build cache that pull requests read
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0       # rust-version in Cargo.toml
+  CARGO_TERM_COLOR: never
+
+jobs:
+  tests:                          # never add an "if:" here: GitHub counts a skipped required job as passed
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
+      - name: Crates
+        run: cargo test --locked --no-fail-fast --workspace --exclude finaltools -- --skip src13_packaged_calculator_has_name_and_icon
+      - name: Launcher binary and version resource
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource

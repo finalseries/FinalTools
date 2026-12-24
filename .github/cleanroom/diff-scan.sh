@@ -20,6 +20,8 @@
 #   - well-known license text, outside the license files policy.txt names;
 #   - content that is not UTF-8 text without NUL bytes (the rules above could
 #     not read it).
+# Optional sealed and strict rules check the event body against all changed
+# paths, including deletions, both sides of renames and exempt files.
 # Fails on new files under vendor/, third_party/ and similar directories.
 # Fails on the head tree:
 #   - a Cargo.lock other than <cargo root>/Cargo.lock;
@@ -127,6 +129,8 @@ trap 'rm -rf "$work"' EXIT
 # rest of the line with blanks at both ends removed.
 spdx_file="$work/spdx"; holder_file="$work/holders"
 licfile_file="$work/license-files"; exempt_file="$work/exempt"
+sealed_file="$work/sealed"; strict_file="$work/strict"
+: >"$sealed_file"; : >"$strict_file"
 : >"$spdx_file"; : >"$holder_file"; : >"$licfile_file"; : >"$exempt_file"
 while IFS= read -r raw || [ -n "$raw" ]; do
   line=${raw%$'\r'}
@@ -142,6 +146,8 @@ while IFS= read -r raw || [ -n "$raw" ]; do
     copyright) printf '%s\n' "$value" >>"$holder_file" ;;
     license-file) printf '%s\n' "$value" >>"$licfile_file" ;;
     exempt) printf '%s\n' "$value" >>"$exempt_file" ;;
+    sealed) printf '%s\n' "$value" >>"$sealed_file" ;;
+    strict) printf '%s\n' "$value" >>"$strict_file" ;;
     allow-symlink | allow-gitlink) ;; # read by prepare-tree.sh
     *) die "policy.txt: unknown key '$key'" ;;
   esac
@@ -151,16 +157,17 @@ done <"$policy"
 esc_data() { local s=$1; s=${s//'%'/%25}; s=${s//$'\r'/%0D}; s=${s//$'\n'/%0A}; printf '%s' "$s"; }
 esc_prop() { local s; s=$(esc_data "$1"); s=${s//:/%3A}; s=${s//,/%2C}; printf '%s' "$s"; }
 
-is_exempt() {
+matches_path() {
   local p=$1 e
   while IFS= read -r e; do
     case "$e" in
       */) case "$p" in "$e"*) return 0 ;; esac ;;
       *) [ "$p" = "$e" ] && return 0 ;;
     esac
-  done <"$exempt_file"
+  done <"$2"
   return 1
 }
+is_exempt() { matches_path "$1" "$exempt_file"; }
 is_license_file() {
   local p=$1 e
   while IFS= read -r e; do [ "$p" = "$e" ] && return 0; done <"$licfile_file"
@@ -311,6 +318,34 @@ scan_file() {
 
 printf 'diff-scan: base %s, merge base %s, head %s, cargo root %s\n' "$base_sha" "$mb" "$head_sha" "$(show "$root")"
 
+# Only jq reads the event. Keep the body out of logs and workflow commands.
+body=''
+profile=undeclared
+if [ -n "${GITHUB_EVENT_PATH:-}" ]; then
+  body=$(jq -er '.pull_request.body | if . == null then "" elif type == "string" then . else error("invalid PR body") end' "$GITHUB_EVENT_PATH") ||
+    die "cannot read PR body"
+  if [[ $body == *'Profile: Strict'* ]]; then profile=Strict
+  elif [[ $body == *'Profile: Lite'* ]]; then profile=Lite
+  fi
+elif [ -s "$sealed_file" ] || [ -s "$strict_file" ]; then
+  die "GITHUB_EVENT_PATH is required for sealed or strict rules"
+fi
+sealed_paths="$work/sealed-paths"
+: >"$sealed_paths"
+check_declaration() {
+  local p=$1
+  if matches_path "$p" "$sealed_file"; then
+    # Four spaces keep filenames in a Markdown code block.
+    printf '    %s\n' "$(show "$p")" >>"$sealed_paths"
+    if [[ $body != *"$p"* ]]; then
+      finding "$p" 0 sealed "path missing from PR description"
+    fi
+  fi
+  if [ "$profile" != Strict ] && matches_path "$p" "$strict_file"; then
+    finding "$p" 0 strict "PR description must contain Profile: Strict"
+  fi
+}
+
 # 1. Files the pull request adds or changes, NUL-separated, read only after
 #    git succeeded. Each record: ":<old mode> <new mode> <old sha> <new sha>
 #    <status>" then the path.
@@ -325,6 +360,7 @@ while IFS= read -r -d '' meta; do
   fi
   nmode=${BASH_REMATCH[2]} nsha=${BASH_REMATCH[4]} status=${BASH_REMATCH[5]}
   meta=''
+  check_declaration "$path"
   [ "$status" != D ] || continue
   if is_exempt "$path"; then
     printf '  %s %s (exempt)\n' "$status" "$(show "$path")"
@@ -344,6 +380,13 @@ while IFS= read -r -d '' meta; do
   esac
 done <"$raw"
 [ -z "$meta" ] || die "truncated output from git diff --raw"
+
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    printf '### PR declarations\n\nProfile: %s\n\nSealed paths changed\n\n' "$profile"
+    if [ -s "$sealed_paths" ]; then cat "$sealed_paths"; else printf 'None\n'; fi
+  } >>"$GITHUB_STEP_SUMMARY"
+fi
 
 # 2. Cargo layout of the head tree, by path and mode only.
 tree="$work/tree"

@@ -111,7 +111,7 @@ Both programs are written to `target\release`. A copy you build yourself never u
 ## How this repository is built
 
 The code is written from the specifications in [specs/][specs], this repository and the dependencies in the lockfile. Questions the specifications leave open are recorded in [specs/GAPS.md][gaps].
-Every pull request into `main` runs `cleanroom-diff` and `cleanroom-deps` from [cleanroom-ai][cleanroom]. Their policy is in [.github/cleanroom/][cleanroom-policy], and the dependency license policy is in [deny.toml][deny].
+Every pull request into `main` runs the `tests` job, and `cleanroom-diff`, `cleanroom-deps` and `redline-guard` from [cleanroom-ai][cleanroom]. `redline-guard` holds changes to sensitive files until the owner approves them. The policy of these three is in [.github/cleanroom/][cleanroom-policy], and the dependency license policy is in [deny.toml][deny].
 
 ## License
 

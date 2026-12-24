@@ -274,6 +274,13 @@ impl Entries {
         self.results.merge_state(state)
     }
 
+    /// On a busy machine a thread can take longer than `LOOKUP` to start.
+    #[cfg(test)]
+    pub fn patient(mut self) -> Self {
+        self.recognizer.lookup = std::time::Duration::from_secs(10);
+        self
+    }
+
     #[cfg(test)]
     pub(super) fn hint(&self, id: PinId) -> Option<HWND> {
         let running = self.menu.running.borrow();

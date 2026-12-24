@@ -1,0 +1,33 @@
+# cleanroom-ai redline pack, for conditional auto-merge (AGENTS.md).
+# The workflow, the script and the rules all come from one commit: the
+# commit this workflow file was read from (github.workflow_sha).
+name: redline-guard
+on:
+  pull_request_target:            # with pull_request, a PR could rewrite this file and approve itself
+    branches: [main]              # must be the default branch
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+permissions:
+  contents: read                  # no secrets, no caches, no write scopes anywhere in this workflow
+concurrency:
+  group: redline-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  REDLINE_PROJECT: rust-desktop   # or browser-extension: reads redline-<name>.txt next to the script
+  PR: ${{ github.event.pull_request.number }}
+  BASE_SHA: ${{ github.workflow_sha }}                   # the commit this workflow came from; check it out
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}   # check exactly this commit
+  GIT_LFS_SKIP_SMUDGE: "1"
+
+jobs:
+  redline-guard:                  # never add an "if:" here: GitHub counts a skipped required job as passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+      - name: Fetch the PR head, check it against the event and check that it contains the base
+        run: .github/cleanroom/fetch-pr.sh "$PR" "$BASE_SHA" "$HEAD_SHA"
+      - name: redline-guard
+        run: .github/cleanroom/redline-guard.sh "$BASE_SHA" "$HEAD_SHA"

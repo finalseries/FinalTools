@@ -16,7 +16,7 @@ use std::{
 };
 
 /// Longest wait for the installed languages. Measured cold: about 5 ms.
-const LOOKUP: Duration = Duration::from_millis(300);
+pub(super) const LOOKUP: Duration = Duration::from_millis(300);
 /// Engines that ignore the request to stop keep their picture. Beyond this
 /// many, a new recognition fails instead of taking more memory.
 const STUCK: usize = 4;
@@ -79,6 +79,8 @@ pub struct Recognizer {
     /// Threads hold it weakly: once this is gone, no text is kept for anyone.
     outbox: Arc<Outbox>,
     looking: Arc<AtomicBool>,
+    /// `LOOKUP`, except in tests that are not about it.
+    pub(super) lookup: Duration,
 }
 
 impl Recognizer {
@@ -97,6 +99,7 @@ impl Recognizer {
             threads: Vec::new(),
             outbox: Arc::default(),
             looking: Arc::default(),
+            lookup: LOOKUP,
         }
     }
 
@@ -140,7 +143,7 @@ impl Recognizer {
         if spawned.is_err() {
             self.looking.store(false, Ordering::Release);
         }
-        rx.recv_timeout(LOOKUP).ok()?
+        rx.recv_timeout(self.lookup).ok()?
     }
 
     /// False if this source is already being recognised (SC-EDGE-808).
