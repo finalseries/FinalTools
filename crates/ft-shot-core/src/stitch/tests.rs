@@ -278,6 +278,50 @@ fn bars_with_all_they_have_beside_the_text_do_not_stop_it() {
     }
 }
 
+/// A frame with something in the pixel at `x`, `y` where `ink` says so. No two
+/// numbers look alike.
+fn drawn(height: usize, ink: impl Fn(usize, usize) -> Option<usize>) -> Vec<u8> {
+    let pixel = |i: usize| {
+        let (strip, y) = (i % W * STRIPS / W, i / W);
+        let number = ink(strip, y).filter(|_| i % 5 < 3)?;
+        Some(0xff00_0000 | (number as u32 * 0x9e37 + strip as u32 * 0x1357) & 0x00ff_ffff)
+    };
+    let pixels: Vec<_> = (0..W * height).map(|i| pixel(i).unwrap_or(WHITE)).collect();
+    bytes(&pixels)
+}
+
+/// The side bar goes down the whole frame, the text only a part of it.
+#[test]
+fn a_long_side_bar_beside_a_short_text_does_not_stop_it() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| match strip {
+            0 => Some(5_000 + y),
+            _ => (y + top < 80).then_some(y + top),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    for top in [2, 4, 20] {
+        let added = top + 240 - stitcher.height();
+        assert_eq!(stitcher.feed(&view(top)), Ok(Step::Added(added)));
+    }
+}
+
+/// The strip with the evidence mostly stays, so its evidence does not count.
+#[test]
+fn a_strip_that_is_left_out_proves_nothing() {
+    let view = |by: usize| {
+        drawn(202, |strip, y| match strip {
+            0 => (y + by == 2).then_some(9_000),
+            1 if y < 160 => Some(y),
+            1 => Some(1_000 + y + by),
+            _ => None,
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 202, &view(0)).unwrap();
+    let step = stitcher.feed(&view(2)).unwrap();
+    assert!(matches!(step, Step::Still | Step::Lost), "{step:?}");
+}
+
 /// The two frames share no part of the page, only a line that is in both.
 #[test]
 fn one_line_in_common_is_no_overlap() {
