@@ -38,6 +38,7 @@ fn main() {
         author: "FinalTools".into(),
         description: "走查用的空壳插件：只有清单和一个不会响应的程序。".into(),
         keywords: vec!["shell".into(), "空壳".into()],
+        amounts: Vec::new(),
         entry: "shell.exe".into(),
         permissions: Default::default(),
         panel: true,
