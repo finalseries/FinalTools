@@ -14,9 +14,17 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.100.0       # rust-version in Cargo.toml
   CARGO_TERM_COLOR: never
+  # The crates of the first two groups. The group "rest" tests every other crate of the workspace, so a new crate is
+  # tested without a change here.
+  CLIPBOARD: ft-clip-win
+  LAUNCHER: ft-launcher-core ft-launcher-win
 
 jobs:
-  tests:                          # never add an "if:" here: GitHub counts a skipped required job as passed
+  group:
+    strategy:
+      fail-fast: false            # like --no-fail-fast: one run shows every failure
+      matrix:
+        group: [clipboard, launcher, rest]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -27,10 +35,37 @@ jobs:
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: ${{ matrix.group }}  # the groups build different crates
           cache-on-failure: true
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       - name: Crates
-        run: cargo test --locked --no-fail-fast --workspace --exclude finaltools -- --skip src13_packaged_calculator_has_name_and_icon
+        shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          case "$GROUP" in
+            clipboard) crates=$(printf -- '-p %s ' $CLIPBOARD) ;;
+            launcher)  crates=$(printf -- '-p %s ' $LAUNCHER) ;;
+            rest)      crates="--workspace $(printf -- '--exclude %s ' finaltools $CLIPBOARD $LAUNCHER)" ;;
+            *)         echo "::error::unknown group: $GROUP"; exit 1 ;;
+          esac
+          set -x
+          cargo test --locked --no-fail-fast $crates -- --skip src13_packaged_calculator_has_name_and_icon
       - name: Launcher binary and version resource
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.group == 'launcher' }}
         run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
+
+  # The required check. GitHub counts a skipped required job as passed, and a job is skipped when one it needs fails.
+  # So this one always runs, and passes only when every group passed. Never remove or narrow its "if:".
+  tests:
+    needs: group
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every group passed
+        env:
+          RESULT: ${{ needs.group.result }}
+        run: |
+          echo "groups: $RESULT"
+          [ "$RESULT" = success ]
