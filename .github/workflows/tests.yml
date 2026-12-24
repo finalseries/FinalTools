@@ -38,19 +38,20 @@ jobs:
           key: ${{ matrix.group }}  # the groups build different crates
           cache-on-failure: true
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
+      # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
+      # test makes unreadable can then still be read.
       - name: Crates
-        shell: bash
         env:
           GROUP: ${{ matrix.group }}
         run: |
-          case "$GROUP" in
-            clipboard) crates=$(printf -- '-p %s ' $CLIPBOARD) ;;
-            launcher)  crates=$(printf -- '-p %s ' $LAUNCHER) ;;
-            rest)      crates="--workspace $(printf -- '--exclude %s ' finaltools $CLIPBOARD $LAUNCHER)" ;;
-            *)         echo "::error::unknown group: $GROUP"; exit 1 ;;
-          esac
-          set -x
-          cargo test --locked --no-fail-fast $crates -- --skip src13_packaged_calculator_has_name_and_icon
+          $crates = switch ($env:GROUP) {
+            'clipboard' { -split $env:CLIPBOARD | ForEach-Object { '-p', $_ } }
+            'launcher'  { -split $env:LAUNCHER | ForEach-Object { '-p', $_ } }
+            'rest'      { '--workspace'; -split "finaltools $env:CLIPBOARD $env:LAUNCHER" | ForEach-Object { '--exclude', $_ } }
+            default     { throw "unknown group: $env:GROUP" }
+          }
+          Write-Host "crates: $crates"
+          cargo test --locked --no-fail-fast @crates -- --skip src13_packaged_calculator_has_name_and_icon
       - name: Launcher binary and version resource
         if: ${{ !cancelled() && matrix.group == 'launcher' }}
         run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
