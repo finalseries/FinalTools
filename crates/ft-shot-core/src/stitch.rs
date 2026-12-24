@@ -107,6 +107,20 @@ impl Pair<'_> {
         !self.old[y][s].flat && self.old[y][s] == self.new[y][s]
     }
 
+    /// Fixed for certain, by cells. What is there more than once, such as the
+    /// lines of a table, looks as if it stayed wherever the page is.
+    fn pinned(&self) -> Vec<[bool; STRIPS]> {
+        let mut seen: HashMap<(usize, u64), usize> = HashMap::new();
+        for row in self.old {
+            for (s, cell) in row.iter().enumerate() {
+                *seen.entry((s, cell.mark)).or_default() += 1;
+            }
+        }
+        let once = |y: usize, s: usize| seen[&(s, self.old[y][s].mark)] == 1;
+        let row = |y| std::array::from_fn(|s| self.fixed(y, s) && once(y, s));
+        (0..self.old.len()).map(row).collect()
+    }
+
     /// Whether what was at `y` is now `up` rows above. None where blank or
     /// fixed content says nothing about it.
     fn agrees(&self, y: usize, up: usize, s: usize) -> Option<bool> {
@@ -164,17 +178,11 @@ impl Pair<'_> {
 
     /// What is not blank mostly stayed: a caret, a hover or a video, not a
     /// scroll that went too far. A side bar can not speak for the page beside
-    /// it, nor can the bars above and below. What is there more than once, such
-    /// as the lines of a table, looks as if it stayed wherever the page is.
+    /// it, nor can the bars above and below.
     fn mostly_fixed(&self) -> bool {
         let height = self.old.len();
-        let mut seen: HashMap<(usize, u64), usize> = HashMap::new();
-        for row in self.old {
-            for (s, cell) in row.iter().enumerate() {
-                *seen.entry((s, cell.mark)).or_default() += 1;
-            }
-        }
-        let stayed = |y: usize, s: usize| self.fixed(y, s) && seen[&(s, self.old[y][s].mark)] == 1;
+        let pinned = self.pinned();
+        let stayed = |y: usize, s: usize| pinned[y][s];
         let changed = |y: usize, s: usize| self.old[y][s] != self.new[y][s];
         let mut rows = (0..height).filter(|&y| (0..STRIPS).any(|s| changed(y, s)));
         let Some(first) = rows.next() else {
@@ -270,21 +278,27 @@ impl Pair<'_> {
         if bars.count() > last + up + 1 - first {
             return None;
         }
-        let moving = (0..STRIPS).filter(|&s| shift.moving[s]);
-        let right: usize = moving.clone().map(|s| same[s]).sum();
+        let part = first..=last + up;
+        let right: usize = (0..STRIPS)
+            .filter(|&s| shift.moving[s])
+            .map(|s| same[s])
+            .sum();
         // Nor is a list or a picture that moves by itself on a page that does
-        // not: over a third of the strips that tell anything have to go along.
-        let left = (0..STRIPS).filter(|&s| !shift.moving[s]);
-        let other = |s: usize| (first..=last + up).filter(|&y| self.gone(y, up, s)).count();
-        let others: usize = left.clone().map(other).sum();
-        let still = left.clone().filter(|&s| side(s)).count();
-        let against = left.filter(|&s| side(s) || other(s) >= PROOF).count();
-        let moving = moving.count();
-        // Strips that show something else can be a video or a bar that trembles.
-        // Those are few, or a small part of a picture where many strips move.
-        let small = others < right && against <= 3 * moving;
-        let sure = still < 2 * moving
-            && (against < 2 * moving || small)
+        // not, or on one that shows something else now. Over a third of the
+        // strips that tell anything have to go along. A video that is low tells
+        // nothing about its strips.
+        let (mut against, mut others) = (0, 0);
+        for s in (0..STRIPS).filter(|&s| !shift.moving[s]) {
+            let mut gone = part.clone().filter(|&y| self.gone(y, up, s));
+            let top = gone.next();
+            let count = usize::from(top.is_some()) + gone.clone().count();
+            let high = top.zip(gone.next_back()).map_or(0, |(top, end)| end - top);
+            let page = count >= PROOF && high * 4 >= part.clone().count();
+            against += usize::from(side(s) || page);
+            others += count;
+        }
+        let moving = shift.moving.iter().filter(|m| **m).count();
+        let sure = against < 2 * moving
             // One row alone is only a scroll if most of the part goes along.
             && (up > 1 || right > others + stays.iter().sum::<usize>());
         sure.then_some(shift)
@@ -304,13 +318,16 @@ impl Pair<'_> {
     /// the outermost rows of the new frame that did. What stays above or below
     /// those is a bar, and says nothing about its strips.
     fn staying(&self, up: usize, first: usize, last: usize) -> [usize; STRIPS] {
+        let pinned = self.pinned();
         std::array::from_fn(|s| {
             let stays = |&y: &usize| {
                 let cell = self.old[y][s];
                 // Rows that repeat can seem to stay although they moved.
                 let above = y >= first + up && self.new[y - up][s] != cell;
                 let below = y <= last && self.old[y + up][s] != cell;
-                self.fixed(y, s) && (above || below)
+                // After a long way there are rows that have no such place.
+                let between = y > last && y < first + up && pinned[y][s];
+                self.fixed(y, s) && (above || below) || between
             };
             (first..=last + up).filter(stays).count()
         })

@@ -187,6 +187,11 @@ fn finishing_without_the_last_view_says_so_first() {
     p.frame(&page(600), 40).unwrap();
     assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 100));
     assert!(p.settled(Some(&Status::Lost)));
+    // As if the lock screen came up just then.
+    p.missed(50);
+    assert!(!p.settled(Some(&Status::Size(SIDE, SIDE + 100))));
+    assert!(p.settled(Some(&Status::Lost)));
+    p.frame(&page(600), 60).unwrap();
     p.fill_up();
     assert!(!p.settled(Some(&grown)));
     assert!(p.settled(Some(&Status::Full)));

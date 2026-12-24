@@ -308,17 +308,31 @@ fn a_long_side_bar_beside_a_short_text_does_not_stop_it() {
 
 /// Every sixth row of the others is new, so one full strip has more to show.
 #[test]
-fn a_full_strip_that_rolls_does_not_outweigh_the_others() {
-    for every in [6, 12, 18] {
+fn full_strips_that_roll_do_not_outweigh_the_others() {
+    for (every, rolls) in [(6, 1), (12, 1), (18, 1), (6, 3), (12, 4)] {
         let view = |top: usize| {
             drawn(240, |strip, y| match strip {
-                1 => Some(y + top),
+                _ if strip < rolls => Some(y + top),
                 _ => (y % every == 0).then_some(3_000 + y + top * 1_000),
             })
         };
         let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
-        assert_eq!(stitcher.feed(&view(6)), Ok(Step::Lost), "{every}");
+        assert_eq!(stitcher.feed(&view(6)), Ok(Step::Lost), "{every} {rolls}");
     }
+}
+
+/// A line at the lower edge that shows up at the upper one instead.
+#[test]
+fn a_line_that_changes_edges_is_no_scroll() {
+    let view = |by: usize| {
+        drawn(240, |_, y| match y {
+            20..220 => Some(y),
+            _ => (220..240).contains(&(y + by)).then_some(5_000 + y + by),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    let step = stitcher.feed(&view(220)).unwrap();
+    assert!(matches!(step, Step::Still | Step::Lost), "{step:?}");
 }
 
 /// Rows of one colour each, so none of them has anything on it.

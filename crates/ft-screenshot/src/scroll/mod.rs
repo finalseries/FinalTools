@@ -197,7 +197,11 @@ impl Scrolling {
         }
         let finish = CHOICE.take() == Some(Button::Finish);
         if finish || crate::now() >= self.next {
-            self.read()?;
+            let seen = self.read()?;
+            if finish && !seen {
+                // What was scrolled since then would be missing.
+                self.progress.missed(crate::now());
+            }
             self.next = crate::now() + REST;
         }
         if finish && self.progress.settled(self.shown.as_ref()) && self.finish(board) {
@@ -207,15 +211,19 @@ impl Scrolling {
         Ok(false)
     }
 
-    fn read(&mut self) -> Result<(), Notice> {
+    /// Whether there was a frame to look at.
+    fn read(&mut self) -> Result<bool, Notice> {
         match capture::read(self.region) {
-            Ok(Some(pixels)) => self.progress.frame(pixels.as_ref(), crate::now()),
+            Ok(Some(pixels)) => {
+                self.progress.frame(pixels.as_ref(), crate::now())?;
+                Ok(true)
+            }
             // The lock screen or a prompt for rights. It goes on after that.
-            Ok(None) => Ok(()),
+            Ok(None) => Ok(false),
             Err(n) if !self.progress.started() => Err(n),
             Err(_) => {
                 self.progress.missed(crate::now());
-                Ok(())
+                Ok(false)
             }
         }
     }

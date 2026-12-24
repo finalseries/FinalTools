@@ -61,7 +61,8 @@ the frame is dropped.
   the end.
 - **Each frame is compared with the last one that was used,** not with the last one read. So a lost place can be found again.
 - **A part that moves by itself,** such as a list that rolls on a page that stays, is no scroll. Over a third of the strips
-  that tell anything have to move. Rows that show something else tell against it too. Bars above and below the part that moves are left out of that,
+  that tell anything have to move. Strips that show something else tell against it
+  too, unless that is lower than a quarter of the part, such as a small video. Bars above and below the part that moves are left out of that,
   but they can not take up more rows than it does.
 - **A distance of one row** counts only if no larger one holds and more strips moved than stayed. Browsers move columns that
   stay in place by one pixel while the page scrolls.
