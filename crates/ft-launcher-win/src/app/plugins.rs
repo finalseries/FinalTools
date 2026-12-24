@@ -8109,6 +8109,7 @@ fn store_switch_apply(on: bool) -> Result<bool, String> {
                 log("plugins: the step under way stops");
             }
             l.pictures.stop();
+            l.auto.ready.clear();
         });
     }
     changed();

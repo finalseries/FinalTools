@@ -21,7 +21,7 @@ pub(super) struct Unasked {
     pub(super) again: bool,
     /// Fetched, and then the person came back or the plug-in was in use: each with the entry it was fetched for. One is
     /// never dropped for another, so none is fetched twice from one list.
-    ready: Vec<(Entry, Box<Package>)>,
+    pub(super) ready: Vec<(Entry, Box<Package>)>,
     /// When the folders were last read for a step.
     looked: Option<Instant>,
     /// Updated since the list in hand came, for the pages.
@@ -404,6 +404,25 @@ mod tests {
         assert!(with_live(|l| !l.auto.ready.is_empty()).unwrap());
         asked();
         (data, asked)
+    }
+
+    #[test]
+    fn a_waiting_update_is_let_go_with_either_switch() {
+        let (data, asked) = waiting("auto-either-switch");
+        let set = |allowed, auto_update| switches_apply(settings::general::StoreSwitches { allowed, auto_update }).unwrap();
+        for off in [(false, true), (true, false)] {
+            set(off.0, off.1);
+            assert!(with_live(|l| l.auto.ready.is_empty()).unwrap(), "{off:?}");
+            // On again, it is fetched again, and waits again.
+            set(true, true);
+            AWAY.with(|a| a.set(true));
+            tick();
+            AWAY.with(|a| a.set(false));
+            wait_and_drain();
+            assert_eq!((asked().len(), version().as_str()), (1, "0.1.0"));
+            assert!(with_live(|l| !l.auto.ready.is_empty()).unwrap());
+        }
+        over(&data);
     }
 
     #[test]
