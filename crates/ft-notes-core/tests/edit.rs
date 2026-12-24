@@ -1,0 +1,482 @@
+//! Editing (specs/11-notes.md, 2.2 and 2.3).
+
+mod common;
+
+use common::{editor, ids, lines, numbers, picture, show};
+use ft_notes_core::edit::{Editor, Pos, Selection, TooLong};
+use ft_notes_core::fragment::Fragment;
+use ft_notes_core::note::{preview, title, Style, Title, TEXT_LIMIT};
+
+/// Runs an edit, looks at the result, and checks that one undo and one redo give the two notes back exactly.
+fn check(before: &[&str], edit: impl FnOnce(&mut Editor), after: &[&str]) {
+    let mut e = editor(before);
+    let old = e.lines().to_vec();
+    edit(&mut e);
+    assert_eq!(show(&e), after);
+    let new = e.lines().to_vec();
+    if new != old {
+        assert!(e.undo());
+        assert_eq!(show(&e), before, "undone");
+        assert!(e.lines() == old, "the ids came back too");
+        assert!(!e.undo(), "it was one step");
+        assert!(e.redo());
+        assert_eq!(show(&e), after, "done again");
+        assert!(e.lines() == new);
+    } else {
+        assert!(!e.can_undo(), "nothing changed, so there is no step");
+    }
+}
+
+fn typed(text: &str) -> impl FnOnce(&mut Editor) + '_ {
+    move |e| e.type_text(text).unwrap()
+}
+
+fn enter(e: &mut Editor) {
+    e.enter().unwrap();
+}
+
+/// Backspace and Delete over one `char`.
+fn back(e: &mut Editor) {
+    let Pos { line, at } = e.selection().caret;
+    let before = e.lines()[line]
+        .words()
+        .and_then(|w| w.text[..at].chars().next_back());
+    e.backspace(at - before.map_or(0, char::len_utf8));
+}
+
+fn forward(e: &mut Editor) {
+    let Pos { line, at } = e.selection().caret;
+    let after = e.lines()[line]
+        .words()
+        .and_then(|w| w.text[at..].chars().next());
+    e.delete_forward(at + after.map_or(0, char::len_utf8));
+}
+
+#[test]
+fn typing_goes_in_at_the_caret_and_over_the_selection() {
+    check(&["买|奶"], typed("牛"), &["买牛|奶"]);
+    check(&["- a^bc|d"], typed("x"), &["- ax|d"]);
+    check(&["ab^c", "- de", "[x] f|g"], typed("x"), &["abx|g"]);
+    check(&["ab^c", "<7>", "[x] f|g"], typed("x"), &["abx|g"]);
+    check(&["<7>|", "a"], typed("x"), &["<7>", "x|", "a"]);
+    check(&["|<7>"], typed("x"), &["x|", "<7>"]);
+    check(&["^<7>|", "a"], typed("x"), &["x|", "a"]);
+}
+
+#[test]
+fn req_1109_marks_typed_at_the_beginning_of_a_line() {
+    for (mark, after) in [("# ", "# |买菜"), ("- ", "- |买菜"), ("[] ", "[ ] |买菜")] {
+        let mut e = editor(&["|买菜"]);
+        for c in mark.chars() {
+            e.type_text(&c.to_string()).unwrap();
+        }
+        assert_eq!(show(&e), [after]);
+        assert!(e.undo());
+        let style = e.lines()[0].words().unwrap().mark.style;
+        assert_eq!(
+            (style, &*e.lines()[0].words().unwrap().text),
+            (Style::Body, &*format!("{mark}买菜")),
+            "one undo gives the characters back"
+        );
+        // Typing on does not make the line a list again.
+        e.type_text("x").unwrap();
+        assert_eq!(e.lines()[0].words().unwrap().mark.style, Style::Body);
+    }
+    // One kind becomes another.
+    check_styles("- |a", "[] ", "[ ] |a");
+}
+
+fn check_styles(before: &str, text: &str, after: &str) {
+    let mut e = editor(&[before]);
+    e.type_text(text).unwrap();
+    assert_eq!(show(&e), [after]);
+}
+
+#[test]
+fn req_1109_only_marks_that_are_typed_there_count() {
+    check(&["a|"], typed("- "), &["a- |"]);
+    check(&["|"], typed("-"), &["-|"]);
+    check(&["|"], typed("#x "), &["#x |"]);
+    // In a line that is one already they are characters.
+    check(&["- |"], typed("- "), &["- - |"]);
+    let mut e = editor(&["|"]);
+    e.paste(Fragment::from_text("- ")).unwrap();
+    assert_eq!(
+        e.lines()[0].words().unwrap().mark.style,
+        Style::Body,
+        "pasted text stays as it is"
+    );
+}
+
+#[test]
+fn req_1109_the_toolbar_switches_every_selected_line() {
+    let todo = |e: &mut Editor| e.switch_style(Style::Todo);
+    check(
+        &["a^", "- b", "<7>", "c|"],
+        todo,
+        &["[ ] a^", "[ ] b", "<7>", "[ ] c|"],
+    );
+    check(&["[ ] ^a", "[x] b|"], todo, &["^a", "b|"]);
+    check(&["[x] |a"], |e| e.switch_style(Style::Item), &["- |a"]);
+    check(&["^a", "|b"], todo, &["[ ] ^a", "|b"]);
+    check(&["|<7>"], todo, &["|<7>"]);
+}
+
+#[test]
+fn req_1110_enter_goes_on_with_a_list_and_leaves_it() {
+    check(&["- a|"], enter, &["- a", "- |"]);
+    check(&["[x] a|"], enter, &["[x] a", "[ ] |"]);
+    check(&["- a", "- |"], enter, &["- a", "|"]);
+    check(&["[ ] |", "b"], enter, &["|", "b"]);
+    check(&["# a|"], enter, &["# a", "|"]);
+    check(&["a|b"], enter, &["a", "|b"]);
+    check(&["[x] a|b"], enter, &["[x] a", "[ ] |b"]);
+    check(&["|"], enter, &["", "|"]);
+    check(&["- ^a|"], enter, &["- ", "- |"]);
+    check(&["<7>|"], enter, &["<7>", "|"]);
+    check(&["|<7>"], enter, &["|", "<7>"]);
+}
+
+#[test]
+fn enter_at_the_beginning_leaves_the_words_their_line() {
+    let mut e = editor(&["[x] |a", "b"]);
+    enter(&mut e);
+    assert_eq!(show(&e), ["[ ] ", "[x] |a", "b"]);
+    assert_eq!(numbers(&e), [1001, 1, 2]);
+    let mut e = editor(&["a|b"]);
+    enter(&mut e);
+    assert_eq!(numbers(&e), [1, 1001]);
+}
+
+#[test]
+fn backspace_leaves_a_list_then_joins_the_lines() {
+    check(&["买牛|奶"], back, &["买|奶"]);
+    check(&["a", "- |b"], back, &["a", "|b"]);
+    check(&["[x] a", "|b"], back, &["[x] a|b"]);
+    check(&["|a"], back, &["|a"]);
+    check(&["a^b", "c|d"], back, &["a|d"]);
+    // A break beside an empty line: the words keep their line.
+    let mut e = editor(&["- ", "|b"]);
+    back(&mut e);
+    assert_eq!((show(&e), numbers(&e)), (vec!["|b".to_owned()], vec![2]));
+}
+
+#[test]
+fn delete_takes_what_follows() {
+    check(&["买|牛奶"], forward, &["买|奶"]);
+    check(&["[x] a|", "- b"], forward, &["[x] a|b"]);
+    check(&["|", "[x] b"], forward, &["[x] |b"]);
+    check(&["a|"], forward, &["a|"]);
+}
+
+#[test]
+fn a_picture_is_selected_before_it_is_deleted() {
+    check(&["<7>", "|b"], back, &["^<7>|", "b"]);
+    check(&["<7>", "|"], back, &["<7>|"]);
+    check(&["a", "<7>|", "b"], back, &["a", "|b"]);
+    check(&["a", "|<7>"], back, &["a|", "<7>"]);
+    check(&["", "|<7>"], back, &["|<7>"]);
+    check(&["<6>", "|<7>"], back, &["^<6>|", "<7>"]);
+    check(&["a|", "<7>"], forward, &["a", "^<7>|"]);
+    check(&["|", "<7>"], forward, &["|<7>"]);
+    check(&["|<7>", "a"], forward, &["|a"]);
+    check(&["<7>|", "a"], forward, &["<7>", "|a"]);
+    check(&["<7>|", ""], forward, &["<7>|"]);
+}
+
+#[test]
+fn deleting_across_lines_keeps_what_was_not_selected() {
+    let cut = |e: &mut Editor| e.delete_selection();
+    check(&["^a", "b", "[x] |c"], cut, &["[x] |c"]);
+    check(&["- ^a", "b|"], cut, &["- |"]);
+    check(&["^<6>", "a", "<7>|"], cut, &["|"]);
+    check(&["a^b", "<7>", "|<8>"], cut, &["a|", "<8>"]);
+    check(&["<7>^", "a", "b|c"], cut, &["<7>|", "c"]);
+    check(&["^ab", "<7>|", "c"], cut, &["|c"]);
+    check(&["x", "^ab", "<7>|"], cut, &["x|"]);
+    check(&["^ab", "|<7>"], cut, &["|<7>"]);
+    check(&["<7>^", "|a"], cut, &["<7>|", "a"]);
+}
+
+#[test]
+fn req_1111_ticking() {
+    check(&["[ ] a", "|b"], |e| e.tick(0), &["[x] a", "|b"]);
+    check(&["[x] a|"], |e| e.tick(0), &["[ ] a|"]);
+    check(
+        &["- a|", "<7>"],
+        |e| (0..9).for_each(|i| e.tick(i)),
+        &["- a|", "<7>"],
+    );
+    check(
+        &["[x] ^a", "b", "[ ] c|"],
+        Editor::tick_selected,
+        &["[x] ^a", "b", "[x] c|"],
+    );
+    check(
+        &["[x] ^a", "[x] c|"],
+        Editor::tick_selected,
+        &["[ ] ^a", "[ ] c|"],
+    );
+}
+
+#[test]
+fn req_1112_moving_lines() {
+    check(&["a", "b|", "c"], Editor::move_up, &["b|", "a", "c"]);
+    check(&["a|", "b"], Editor::move_up, &["a|", "b"]);
+    check(
+        &["a", "^b", "<7>", "c|", "d"],
+        Editor::move_down,
+        &["a", "d", "^b", "<7>", "c|"],
+    );
+    check(
+        &["a", "^b", "c", "|d"],
+        Editor::move_up,
+        &["^b", "c", "|a", "d"],
+    );
+    check(&["^a", "|b"], Editor::move_down, &["b", "^a|"]);
+    check(&["a", "b|"], Editor::move_down, &["a", "b|"]);
+    let mut e = editor(&["a", "b|"]);
+    e.move_up();
+    assert_eq!(numbers(&e), [2, 1], "a line keeps its id");
+}
+
+#[test]
+fn k_1103_undo_goes_back_one_edit_at_a_time() {
+    let mut e = Editor::blank(Box::new(ids(0)));
+    e.type_text("[] ").unwrap();
+    for item in ["一", "二", "三"] {
+        e.type_text(item).unwrap();
+        enter(&mut e);
+    }
+    enter(&mut e);
+    e.tick(1);
+    e.select(Selection::at(Pos::new(1, 0)));
+    e.move_up();
+    assert_eq!(show(&e), ["[x] |二", "[ ] 一", "[ ] 三", ""]);
+    e.undo();
+    assert_eq!(show(&e), ["[ ] 一", "[x] |二", "[ ] 三", ""]);
+    e.undo();
+    assert_eq!(show(&e), ["[ ] 一", "[ ] 二", "[ ] 三", "|"]);
+    e.undo();
+    assert_eq!(show(&e), ["[ ] 一", "[ ] 二", "[ ] 三", "[ ] |"]);
+    while e.undo() {}
+    assert_eq!(show(&e), ["|"]);
+    while e.redo() {}
+    assert_eq!(show(&e), ["[x] |二", "[ ] 一", "[ ] 三", ""]);
+}
+
+#[test]
+fn a_run_of_typing_or_deleting_is_one_step() {
+    let mut e = editor(&["|"]);
+    for c in ["a", "b", "c"] {
+        e.type_text(c).unwrap();
+    }
+    back(&mut e);
+    back(&mut e);
+    e.type_text("x").unwrap();
+    e.select(Selection::at(Pos::new(0, 0)));
+    e.type_text("y").unwrap();
+    forward(&mut e);
+    forward(&mut e);
+    assert_eq!(show(&e), ["y|"]);
+    for before in ["y|ax", "|ax", "a|", "abc|", "|"] {
+        assert!(e.undo());
+        assert_eq!(show(&e), [before]);
+    }
+    assert!(!e.undo());
+    // A new edit leaves nothing to redo.
+    e.redo();
+    assert!(e.can_redo());
+    e.type_text("z").unwrap();
+    assert!(!e.can_redo());
+    assert_eq!(show(&e), ["abcz|"]);
+}
+
+#[test]
+fn req_1113_copies_as_plain_text() {
+    let copied = |entries: &[&str]| editor(entries).copy().text();
+    assert_eq!(
+        copied(&["# ^标题", "- 一", "[ ] 二", "[x] 三", "<7>", "正文|"]),
+        "标题\n- 一\n- [ ] 二\n- [x] 三\n正文"
+    );
+    assert_eq!(copied(&["- a^b|c"]), "b", "a part of a line has no mark");
+    assert_eq!(copied(&["- ^ab|"]), "- ab");
+    assert_eq!(copied(&["- ^a", "- |b"]), "- a\n");
+    assert_eq!(copied(&["a|"]), "");
+}
+
+#[test]
+fn req_1113_pastes_a_part_of_a_note_with_its_styles() {
+    let part = || editor(&["# ^标题", "[x] 三", "<7>", "- 尾|"]).copy();
+    let paste = |e: &mut Editor| e.paste(part()).unwrap();
+    check(&["|"], paste, &["# 标题", "[x] 三", "<7>", "- 尾|"]);
+    check(&["ab|cd"], paste, &["ab标题", "[x] 三", "<7>", "- 尾|cd"]);
+    check(&["|cd"], paste, &["# 标题", "[x] 三", "<7>", "尾|cd"]);
+    check(
+        &["<8>|"],
+        paste,
+        &["<8>", "# 标题", "[x] 三", "<7>", "- 尾|"],
+    );
+    let picture = |e: &mut Editor| e.paste(editor(&["^<7>|"]).copy()).unwrap();
+    check(&["ab|cd"], picture, &["ab", "<7>|", "cd"]);
+    check(&["|cd"], picture, &["<7>|", "cd"]);
+    check(&["|"], picture, &["<7>|"]);
+    check(&["ab|"], picture, &["ab", "<7>|"]);
+}
+
+#[test]
+fn pasted_text_goes_on_with_the_list_it_lands_in() {
+    let paste = |e: &mut Editor| e.paste(Fragment::from_text("一\r\n二\r三\n")).unwrap();
+    check(&["|"], paste, &["一", "二", "三", "|"]);
+    check(
+        &["[x] a|"],
+        paste,
+        &["[x] a一", "[ ] 二", "[ ] 三", "[ ] |"],
+    );
+    check(&["# a|b"], paste, &["# a一", "二", "三", "|b"]);
+    check(
+        &["[x] |b"],
+        paste,
+        &["[ ] 一", "[ ] 二", "[ ] 三", "[x] |b"],
+    );
+    let mut e = editor(&["[x] |b"]);
+    paste(&mut e);
+    assert_eq!(
+        numbers(&e),
+        [1001, 1002, 1003, 1],
+        "the words that were there keep their line"
+    );
+    check(
+        &["a|"],
+        |e| e.paste(Fragment::from_text("")).unwrap(),
+        &["a|"],
+    );
+}
+
+#[test]
+fn req_1115_an_edit_past_the_limit_changes_nothing() {
+    let mut e = Editor::blank(Box::new(ids(0)));
+    e.paste(Fragment::from_text(&"a".repeat(TEXT_LIMIT - 4)))
+        .unwrap();
+    e.type_text("牛").unwrap();
+    assert_eq!(e.size(), TEXT_LIMIT - 1);
+    let (old, place) = (e.lines().to_vec(), e.selection());
+    assert_eq!(e.type_text("牛"), Err(TooLong));
+    assert_eq!(e.paste(Fragment::from_text("b\n")), Err(TooLong));
+    assert_eq!(
+        e.paste(Fragment::from_text(&"b".repeat(TEXT_LIMIT + 1))),
+        Err(TooLong)
+    );
+    assert!(e.lines() == old && e.selection() == place);
+    enter(&mut e);
+    assert_eq!(e.size(), TEXT_LIMIT, "exactly the limit is fine");
+    assert_eq!(e.enter(), Err(TooLong));
+    e.undo();
+    assert!(e.lines() == old, "a refused edit is no step");
+    // Over a selection it is the result that counts, and a refused edit leaves the selection as it was.
+    e.select(Selection::new(Pos::new(0, 0), Pos::new(0, 3)));
+    let selected = e.selection();
+    assert_eq!(e.paste(Fragment::from_text("12345")), Err(TooLong));
+    assert_eq!(e.selection(), selected);
+    assert!(e.lines() == old);
+    e.paste(Fragment::from_text("1234")).unwrap();
+    assert_eq!(e.size(), TEXT_LIMIT);
+}
+
+#[test]
+fn a_note_that_is_too_long_already_can_be_made_shorter() {
+    let long = "a".repeat(TEXT_LIMIT);
+    let mut e = Editor::open(lines(&[&long, "bcd"]), Box::new(ids(100)));
+    assert_eq!(e.size(), TEXT_LIMIT + 4);
+    e.select(Selection::at(Pos::new(1, 3)));
+    back(&mut e);
+    assert_eq!(e.size(), TEXT_LIMIT + 3);
+    assert_eq!(e.type_text("x"), Err(TooLong));
+}
+
+#[test]
+fn req_1116_pictures_stand_on_lines_after_the_caret() {
+    let two = |e: &mut Editor| e.insert_pictures(vec![picture(7), picture(8)]).unwrap();
+    check(&["a|b", "c"], two, &["ab", "<7>", "<8>|", "c"]);
+    check(&["|"], two, &["", "<7>", "<8>|"]);
+    check(&["<6>|"], two, &["<6>", "<7>", "<8>|"]);
+    check(&["^a|"], two, &["a", "<7>", "<8>|"]);
+}
+
+#[test]
+fn req_1123_a_picture_is_in_use_while_an_undo_step_has_it() {
+    let used = |e: &Editor| e.pictures().any(|p| *p == picture(7));
+    let mut e = editor(&["a|"]);
+    assert!(!used(&e));
+    e.insert_pictures(vec![picture(7)]).unwrap();
+    assert!(used(&e));
+    back(&mut e);
+    assert_eq!(show(&e), ["a|"]);
+    assert!(used(&e), "undo can bring it back");
+    e.undo();
+    e.undo();
+    assert!(used(&e), "redo can bring it back");
+    e.type_text("b").unwrap();
+    assert!(!used(&e));
+    assert!(editor(&["^<7>|"]).copy().pictures().eq([&picture(7)]));
+}
+
+#[test]
+fn req_1106_a_note_that_never_held_anything() {
+    let blank = || Editor::blank(Box::new(ids(0)));
+    let mut e = blank();
+    enter(&mut e);
+    e.switch_style(Style::Todo);
+    e.paste(Fragment::from_text("\n")).unwrap();
+    assert!(!e.written());
+    e.type_text("a").unwrap();
+    e.undo();
+    assert!(e.written(), "it held something once");
+    let mut e = blank();
+    e.insert_pictures(vec![picture(7)]).unwrap();
+    assert!(e.written());
+    let mut e = blank();
+    e.paste(Fragment::from_text("a")).unwrap();
+    assert!(e.written());
+    assert!(editor(&["|"]).written(), "a note that was kept");
+}
+
+#[test]
+fn req_1107_names() {
+    let named = |entries: &[&str]| match title(&lines(entries)) {
+        Title::Words(text) => text.to_owned(),
+        Title::Picture => "图片".to_owned(),
+        Title::Empty => "-".to_owned(),
+    };
+    assert_eq!(named(&["", "<7>", "- \u{3000}", "[ ]  买菜 ", "b"]), "买菜");
+    assert_eq!(named(&["", "<7>"]), "图片");
+    assert_eq!(named(&["", " "]), "-");
+    assert_eq!(preview(&lines(&["a", "", "<7>", " b ", "c"])), Some("b"));
+    assert_eq!(preview(&lines(&["a", "<7>"])), None);
+}
+
+#[test]
+fn a_place_that_does_not_exist_becomes_one_that_does() {
+    let mut e = editor(&["牛|", "<7>"]);
+    e.select(Selection::new(Pos::new(0, 2), Pos::new(1, 9)));
+    assert_eq!(
+        e.selection(),
+        Selection::new(Pos::new(0, 0), Pos::new(1, 1))
+    );
+    e.select(Selection::at(Pos::new(9, 0)));
+    assert_eq!(e.selection().caret, Pos::new(1, 1));
+    e.select_all();
+    assert_eq!(
+        e.selection(),
+        Selection::new(Pos::new(0, 0), Pos::new(1, 1))
+    );
+}
+
+#[test]
+fn safe_1105_debug_output_has_no_words() {
+    let shown = format!("{:?}", lines(&["- 秘密"]));
+    assert!(
+        !shown.contains("秘密") && shown.contains("6 bytes"),
+        "{shown}"
+    );
+}

@@ -949,6 +949,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-notes-core"
+version = "0.0.0"
+dependencies = [
+ "ft-common",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ft-plugin-core"
 version = "0.0.0"
 dependencies = [
