@@ -63,12 +63,12 @@ impl Shift {
     }
 
     /// Whether the lighter `other` can be the page as well: as wide beside this
-    /// one, or for the same strips nearly as good or the other way. The page
-    /// can go back a long way, and then has less to show for it. Only to
-    /// add something needs to be certain of that.
-    fn rivals(&self, other: &Shift, back: bool) -> bool {
+    /// one, or for the same strips. If something is to be `added`, any distance
+    /// that fits those is one too many: after a long way there is little left
+    /// to show for it.
+    fn rivals(&self, other: &Shift, added: bool) -> bool {
         if (0..STRIPS).any(|s| self.moving[s] && other.moving[s]) {
-            back || other.cells.saturating_mul(2) >= self.cells
+            added || other.cells.saturating_mul(2) >= self.cells
         } else {
             other.wide() == self.wide()
         }
@@ -327,7 +327,13 @@ impl<'a> Pair<'a> {
         ) {
             part = first..=last;
         }
-        let side: [bool; STRIPS] = std::array::from_fn(|s| !go[s] && count(&part, s).0 > 0);
+        // Together they need as much as in `verify`: a line or two that go across
+        // the frame are in many strips, and still no side bar.
+        let some: [bool; STRIPS] = std::array::from_fn(|s| !go[s] && count(&part, s).0 > 0);
+        let beside = |&y: &usize| (0..STRIPS).any(|s| some[s] && stayed(y, s));
+        let beside = Spread::of(part.clone().filter(beside));
+        let enough = beside.rows >= PROOF || beside.high * 4 >= part.clone().count();
+        let side = some.map(|some| some && enough);
         // What is blank next to the part can be more of the page.
         let bar = |y: usize| (0..STRIPS).any(|s| !side[s] && stayed(y, s));
         let above = (0..*part.start()).rev().take_while(|&y| !bar(y)).count();
@@ -443,17 +449,17 @@ impl<'a> Pair<'a> {
         let Some(mut best) = found.next() else {
             return Ok(None);
         };
-        let mut rest: [Option<(isize, Shift)>; MOST] = Default::default();
+        let mut rest: [Option<Shift>; MOST] = Default::default();
         for (rest, next) in rest.iter_mut().zip(found) {
             let next = if next.1.weight() > best.1.weight() {
                 std::mem::replace(&mut best, next)
             } else {
                 next
             };
-            *rest = Some(next);
+            *rest = Some(next.1);
         }
         let mut rest = rest.iter().flatten();
-        let doubt = rest.any(|(up, other)| best.1.rivals(other, best.0 > 0 && *up < 0));
+        let doubt = rest.any(|other| best.1.rivals(other, best.0 > 0));
         Ok((!doubt).then_some(best))
     }
 

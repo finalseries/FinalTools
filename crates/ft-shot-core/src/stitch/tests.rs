@@ -479,6 +479,33 @@ fn a_page_that_starts_again_can_have_gone_either_way() {
     }
 }
 
+/// A part that is there again further down, so the way can be the short one.
+#[test]
+fn a_part_that_is_there_twice_does_not_hide_the_long_way() {
+    let view = |top: usize| {
+        drawn(240, |_, y| {
+            let p = y + top;
+            Some(if (240..340).contains(&p) { p - 140 } else { p })
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(200)), Ok(Step::Lost));
+}
+
+/// One line across the frame is no side bar, however many strips it is in.
+#[test]
+fn a_line_that_stays_does_not_hide_a_lost_page() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| match strip {
+            0..4 => Some(y + top),
+            _ => (y == 120).then_some(5_000),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(20)), Ok(Step::Added(20)));
+    assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost));
+}
+
 /// Two halves side by side, and none is wider than the other.
 #[test]
 fn two_halves_with_their_own_pace_are_no_page() {
