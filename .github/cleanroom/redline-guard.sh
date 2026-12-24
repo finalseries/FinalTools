@@ -188,8 +188,10 @@ while IFS= read -r -d '' meta; do
     done
   fi
 
-  # Added lines, with their line numbers in a parallel file.
-  git --literal-pathspecs diff --text --no-ext-diff --no-textconv --no-color --no-renames \
+  # Added lines, with their line numbers in a parallel file. A deleted path has none, and
+  # when a directory took its place, git would list the lines of the files in it here.
+  : >"$work/patch"
+  [ "$status" = D ] || git --literal-pathspecs diff --text --no-ext-diff --no-textconv --no-color --no-renames \
     --src-prefix=a/ --dst-prefix=b/ -U0 "$mb" "$head_sha" -- "$path" >"$work/patch" || die "git diff failed"
   : >"$work/added"; : >"$work/numbers"
   awk -v added="$work/added" -v numbers="$work/numbers" '
