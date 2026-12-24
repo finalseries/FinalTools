@@ -1722,7 +1722,7 @@ fn a_page_that_is_drawn_anew_with_every_frame_goes_on() {
         }
         // At rest it is sharp, and as far down as the page is.
         stitcher.feed(&page.view(1054, H)).unwrap();
-        stitcher.rest().unwrap();
+        stitcher.rest();
         assert_eq!(stitcher.height(), 1054 + H);
         let (_, _, picture) = finish(stitcher);
         let end = page.view(1054, H);
@@ -1736,12 +1736,12 @@ fn what_is_only_near_is_added_when_nothing_better_comes() {
     let near = |top| drawn_anew(&page, top, 3, 9);
     let start = || Stitcher::new(W, H, &page.view(0, H)).unwrap();
     let mut stitcher = start();
-    assert_eq!(stitcher.rest(), Ok(Step::Still));
+    assert_eq!(stitcher.rest(), None);
     assert_eq!(stitcher.feed(&near(40)), Ok(Step::Near));
     assert_eq!(stitcher.height(), H);
     // The screen has not changed since.
-    assert_eq!(stitcher.rest(), Ok(Step::Added(40)));
-    assert_eq!(stitcher.rest(), Ok(Step::Still));
+    assert_eq!(stitcher.rest(), Some(Ok(Step::Added(40))));
+    assert_eq!(stitcher.rest(), None);
     // The end of the picture.
     let mut stitcher = start();
     assert_eq!(stitcher.feed_last(&near(40)), Ok(Step::Added(40)));
@@ -1780,7 +1780,7 @@ fn a_wide_video_that_scrolls_along_does_not_stop_it() {
         let step = stitcher.feed(&view(top, i as u32 + 1));
         assert!(matches!(step, Ok(Step::Near | Step::Added(_))), "{step:?}");
     }
-    stitcher.rest().unwrap();
+    stitcher.rest();
     assert_eq!(stitcher.height(), H + 600);
 }
 
@@ -1803,7 +1803,7 @@ fn a_row_under_the_pointer_does_not_stop_it() {
         let step = stitcher.feed(&view(top));
         assert!(matches!(step, Ok(Step::Near | Step::Added(_))), "{step:?}");
     }
-    stitcher.rest().unwrap();
+    stitcher.rest();
     assert_eq!(stitcher.height(), H + 780);
 }
 
@@ -1845,4 +1845,82 @@ fn a_view_far_above_is_behind_and_not_lost() {
     assert!(!found(2100));
     assert_eq!(stitcher.feed(&page.view(1850, H)), Ok(Step::Added(50)));
     assert!(finish(stitcher).2 == page.view(0, 1850 + H));
+}
+
+/// The screen rests, so there is no other frame to look at the next one with.
+#[test]
+fn a_view_far_above_is_found_while_it_rests() {
+    let page = Page::new(W, 2400, Lines::Text, 6, Chrome::default());
+    let mut stitcher = Stitcher::new(W, H, &page.view(0, H)).unwrap();
+    for top in (100..=1800).step_by(100) {
+        assert_eq!(stitcher.feed(&page.view(top, H)), Ok(Step::Added(100)));
+    }
+    let mut rest = |top: usize| {
+        let first = stitcher.feed(&page.view(top, H));
+        assert_eq!(first, Ok(Step::Lost), "{top}");
+        std::iter::from_fn(|| stitcher.rest()).last()
+    };
+    assert_eq!(rest(420), Some(Ok(Step::Behind)));
+    // It ends, also if there is none.
+    assert_eq!(rest(2100), Some(Ok(Step::Lost)));
+    assert_eq!(rest(0), Some(Ok(Step::Behind)));
+}
+
+#[test]
+fn what_waits_and_has_no_room_says_so() {
+    let page = Page::new(W, 900, Lines::Text, 5, Chrome::default());
+    let stitcher = Stitcher::new(W, H, &page.view(0, H)).unwrap();
+    let mut stitcher = stitcher.limited((H + 39) * W * 4);
+    assert_eq!(stitcher.feed(&drawn_anew(&page, 40, 3, 9)), Ok(Step::Near));
+    assert_eq!(stitcher.rest(), Some(Ok(Step::Full)));
+    assert_eq!(stitcher.rest(), None);
+    assert!(finish(stitcher).2 == page.view(0, H));
+}
+
+/// Green and magenta are as bright as each other, with as much red as blue.
+/// Every part of every row has as much of the one as of the other.
+#[test]
+fn patterns_with_the_same_colours_in_them_are_told_apart() {
+    const WIDE: usize = 1280;
+    let view = |seed: u64| {
+        let mut rng = Rng(seed);
+        let mut pixels = Vec::new();
+        for _ in 0..H * WIDE / 20 {
+            let mut part = [0xff00_ff00_u32; 20];
+            part[10..].fill(0xffff_00ff);
+            for i in (1..20).rev() {
+                part.swap(i, rng.below(i + 1));
+            }
+            pixels.extend(part);
+        }
+        bytes(&pixels)
+    };
+    let mut stitcher = Stitcher::new(WIDE, H, &view(7)).unwrap();
+    assert_eq!(stitcher.feed(&view(7)), Ok(Step::Still));
+    assert_eq!(stitcher.feed_last(&view(1234)), Ok(Step::Lost));
+}
+
+/// As `what_goes_its_own_way_beside_the_page_is_known`, for text that is drawn
+/// anew. The side is a third of the width.
+#[test]
+fn what_goes_its_own_way_is_known_if_the_page_is_only_near_too() {
+    let page = Page::new(W, 1200, Lines::Text, 21, Chrome::default());
+    let side = Page::new(W, 1200, Lines::Text, 33, Chrome::default());
+    let view = |top: usize, beside: usize| {
+        let mut view = drawn_anew(&page, top, 3, 9);
+        let side = drawn_anew(&side, beside, 5, 4);
+        for y in 0..H {
+            let row = y * W * 4;
+            let part = row + W / 3 * 2 * 4..row + W * 4;
+            view[part].copy_from_slice(&side[row..row + W / 3 * 4]);
+        }
+        view
+    };
+    // Faster, another one, and one that a browser moves by a row.
+    for (beside, covered) in [(80, true), (700, true), (1, false), (40, false)] {
+        let mut stitcher = Stitcher::new(W, H, &view(0, 0)).unwrap();
+        let step = stitcher.feed_last(&view(40, beside));
+        assert_eq!(step, Ok(Step::Added(40)), "{beside}");
+        assert_eq!(stitcher.covered(), covered, "{beside}");
+    }
 }

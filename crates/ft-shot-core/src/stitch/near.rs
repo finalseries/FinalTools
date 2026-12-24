@@ -2,7 +2,7 @@
 //! between two pixels, a video on the page, a header that fades. It compares
 //! means and allows for small differences, so it asks for more of the
 //! frame to go along, and for no other distance that comes near.
-use super::{Error, PROOF};
+use super::{Error, PROOF, STRIPS};
 
 /// Finer than strips. A few letters of a line still make a difference.
 const BINS: usize = 64;
@@ -13,8 +13,11 @@ const SLACK: u8 = 3;
 /// What makes a part more than its ground, from one row to the next.
 const INK: u8 = 8;
 
-/// The brightness of each part, and then how much more red than blue it has.
-type Line = [u8; 2 * BINS];
+/// What is told of each part: how bright it is, how much more red than blue and
+/// how much more green than both it has, and how that lies in it.
+const KINDS: usize = 4;
+/// All parts for the first of these, then for the next.
+type Line = [u8; KINDS * BINS];
 /// 1 or 0 for each part.
 type Mask = [u8; BINS];
 
@@ -46,28 +49,74 @@ struct Range {
 
 impl Range {
     fn has(&self, line: &Line) -> Mask {
-        let fits: Line = std::array::from_fn(|b| {
-            u8::from(line[b] >= self.low[b]) & u8::from(line[b] <= self.high[b])
-        });
-        std::array::from_fn(|b| fits[b] & fits[b + BINS])
+        self.has_of(line, &[1; BINS])
     }
+
+    /// Only for the parts in `of`. Mostly none of them fits, and then the first
+    /// kind already says so.
+    fn has_of(&self, line: &Line, of: &Mask) -> Mask {
+        let mut fits = *of;
+        for kind in (0..KINDS * BINS).step_by(BINS) {
+            let line = &line[kind..kind + BINS];
+            let low = &self.low[kind..kind + BINS];
+            let high = &self.high[kind..kind + BINS];
+            let mut any = 0;
+            for b in 0..BINS {
+                fits[b] &= u8::from(line[b] >= low[b]) & u8::from(line[b] <= high[b]);
+                any |= fits[b];
+            }
+            if any == 0 {
+                break;
+            }
+        }
+        fits
+    }
+}
+
+/// Whether a colour of a pixel is added or taken away, by where it is in the
+/// row. Two patterns with as much of every colour come out differently, and one
+/// that is a bit off nearly the same. As many are added as taken away.
+fn signs(width: usize) -> Result<Vec<[i32; 3]>, Error> {
+    let mut all = reserved(width)?;
+    all.extend((0..width).map(|x| -> [i32; 3] {
+        let mixed = (x as u32 / 2 + 1).wrapping_mul(0x9e37_79b9);
+        let mixed = (mixed ^ mixed >> 15).wrapping_mul(0x85eb_ca6b);
+        std::array::from_fn(|i| {
+            let add = (mixed >> (20 + i)) as usize + x;
+            if add.is_multiple_of(2) {
+                1
+            } else {
+                -1
+            }
+        })
+    }));
+    Ok(all)
 }
 
 impl Profile {
     pub fn new(width: usize, height: usize, bgra: &[u8]) -> Result<Self, Error> {
         let mut lines = reserved(height)?;
+        let signs = signs(width)?;
         lines.extend(bgra.chunks_exact(width * 4).map(|row| -> Line {
             let pixels = row.as_chunks::<4>().0;
-            let mut line = [0; 2 * BINS];
+            let mut line = [0; KINDS * BINS];
             for b in 0..BINS {
                 // A narrow frame has fewer pixels than parts.
                 let from = width * b / BINS;
-                let part = &pixels[from..(width * (b + 1) / BINS).max(from + 1)];
+                let part = from..(width * (b + 1) / BINS).max(from + 1);
+                let (part, signs) = (&pixels[part.clone()], &signs[part]);
                 let sum = |i: usize| part.iter().map(|p| u32::from(p[i])).sum::<u32>();
                 let (blue, green, red) = (sum(0), sum(1), sum(2));
                 let count = part.len() as u32;
                 line[b] = ((blue + 2 * green + red) / (4 * count)) as u8;
                 line[b + BINS] = ((255 * count + red - blue) / (2 * count)) as u8;
+                let greener = 510 * count + 2 * green - red - blue;
+                line[b + 2 * BINS] = (greener / (4 * count)) as u8;
+                let lies = part.iter().zip(signs).map(|(p, by)| {
+                    i32::from(p[0]) * by[0] + i32::from(p[1]) * by[1] + i32::from(p[2]) * by[2]
+                });
+                let lies = 128 + lies.sum::<i32>() / (3 * count as i32);
+                line[b + 3 * BINS] = lies.clamp(0, 255) as u8;
             }
             line
         }));
@@ -82,7 +131,7 @@ impl Profile {
             low: *line,
             high: *line,
         };
-        for b in 0..2 * BINS {
+        for b in 0..KINDS * BINS {
             let halves = [line[b].midpoint(above[b]), line[b].midpoint(below[b])];
             let low = line[b].min(halves[0]).min(halves[1]);
             let high = line[b].max(halves[0]).max(halves[1]);
@@ -108,7 +157,7 @@ impl Profile {
         let ink: Line = std::array::from_fn(|b| {
             u8::from(line[b].abs_diff(above[b]) > INK) | u8::from(line[b].abs_diff(below[b]) > INK)
         });
-        std::array::from_fn(|b| ink[b] | ink[b + BINS])
+        std::array::from_fn(|b| (0..KINDS).fold(0, |any, kind| any | ink[b + kind * BINS]))
     }
 }
 
@@ -179,8 +228,7 @@ impl Frames<'_> {
             let each = rows.iter().step_by(step).filter(|r| shared.contains(&r.0));
             each.fold((0, 0), |(fit, all), (y, changed)| {
                 let range = &self.ranges[y.wrapping_add_signed(up)];
-                let fits = range.has(&self.new.0[*y]);
-                let both: Mask = std::array::from_fn(|b| changed[b] & fits[b]);
+                let both = range.has_of(&self.new.0[*y], changed);
                 (fit + sum(&both) as isize, all + sum(changed) as isize)
             })
         };
@@ -291,11 +339,46 @@ impl Frames<'_> {
         let middle = told.len() / 2;
         let seam = (0..page.len()).min_by_key(|&i| (cost(i), (first + i).abs_diff(middle)));
         let over = |t: &&Told| (0..BINS).any(|b| goes[b] && t.stays[b] == 1);
+        let over = page.iter().filter(over).count() >= PROOF;
         Ok(seam.map(|i| Near {
             up,
             seam: shared.start + first + i,
-            over: page.iter().filter(over).count() >= PROOF,
+            over: over || self.beside(page, shared.start + first, &goes),
         }))
+    }
+
+    /// Whether something as wide as a strip went its own way beside the parts
+    /// that go along, or is another one now. It is all over a quarter of the
+    /// `page`, whose first row is `top`. One row up or down is no way: a browser
+    /// does that to a side bar.
+    fn beside(&self, page: &[Told], top: usize, goes: &[bool; BINS]) -> bool {
+        let mut rows = [(0usize, 0usize, 0usize); BINS];
+        for (i, t) in page.iter().enumerate() {
+            let y = top + i;
+            let next = [y.saturating_sub(1), (y + 1).min(self.height() - 1)];
+            let next = next.map(|y| self.ranges[y].has(&self.new.0[top + i]));
+            for (b, (count, first, last)) in rows.iter_mut().enumerate() {
+                if t.other[b] == 1 && next[0][b] + next[1][b] == 0 {
+                    if *count == 0 {
+                        *first = i;
+                    }
+                    *count += 1;
+                    *last = i;
+                }
+            }
+        }
+        let stays = |b: usize| page.iter().filter(|t| t.stays[b] == 1).count();
+        let own = |b: usize| {
+            let (count, first, last) = rows[b];
+            let high = 4 * (last - first) >= page.len();
+            !goes[b] && count >= PROOF && high && count > stays(b)
+        };
+        let mut wide = 0;
+        (0..BINS).any(|b| {
+            wide = if own(b) { wide + 1 } else { 0 };
+            // The strip can begin and end within a part.
+            wide >= BINS / STRIPS - 1
+        })
     }
 }
 
@@ -304,7 +387,9 @@ pub(super) fn find(old: &Profile, new: &Profile) -> Result<Option<Near>, Error> 
     let ranges = old.ranges()?;
     let stays = |(range, line): (&Range, &Line)| sum(&range.has(line)) == BINS;
     if ranges.iter().zip(&new.0).all(stays) {
-        return Ok(Some(Near {
+        // Two pages with next to nothing on them look alike as well.
+        let inked = (0..new.0.len()).filter(|&y| sum(&new.inked(y)) > 0);
+        return Ok((inked.count() >= PROOF).then_some(Near {
             up: 0,
             seam: 0,
             over: false,

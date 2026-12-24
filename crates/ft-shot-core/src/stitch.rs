@@ -192,8 +192,10 @@ pub struct Stitcher {
     near: Option<(isize, Vec<u8>)>,
     /// Earlier frames, by the row of the picture where they begin.
     past: Vec<(usize, Profile)>,
-    /// Which of them is looked at next.
+    /// Which of them is looked at next, from the last one on.
     look: usize,
+    /// A frame that fits none so far, and how many are left to look at.
+    lost: Option<(Profile, usize)>,
 }
 
 fn mark(part: &[[u8; 4]]) -> Cell {
@@ -1355,6 +1357,7 @@ impl Stitcher {
             near: None,
             past: Vec::new(),
             look: 0,
+            lost: None,
         })
     }
 
@@ -1393,16 +1396,19 @@ impl Stitcher {
     }
 
     /// The screen still shows the frame that was fed last, so no better one
-    /// comes: it is added now if it was only near.
-    pub fn rest(&mut self) -> Result<Step, Error> {
-        match self.near.take() {
-            Some((_, frame)) => self.step(&frame, true),
-            None => Ok(Step::Still),
+    /// comes: it is added now if it was only near. If it was lost, the next one
+    /// of the earlier frames is looked at. None if nothing was left to do.
+    pub fn rest(&mut self) -> Option<Result<Step, Error>> {
+        if let Some((_, frame)) = self.near.take() {
+            return Some(self.step(&frame, true));
         }
+        let (profile, left) = self.lost.take()?;
+        Some(self.look_back(profile, left))
     }
 
     fn step(&mut self, bgra: &[u8], end: bool) -> Result<Step, Error> {
         let before = self.near.take();
+        self.lost = None;
         let new = rows(self.width, self.height, bgra)?;
         let pair = Pair::new(&self.last, &new);
         let exact = match pair.compare()? {
@@ -1432,7 +1438,7 @@ impl Stitcher {
                             }),
                             other => Ok(other),
                         },
-                        None => self.look_back(&profile),
+                        None => self.look_back(profile, self.past.len()),
                     };
                 };
                 if near.up.abs() <= 2 {
@@ -1462,18 +1468,20 @@ impl Stitcher {
 
     /// The frame does not go on from the last one. Whether it is further up in
     /// the picture, where the user has to scroll down to go on, and not back.
-    fn look_back(&mut self, profile: &Profile) -> Result<Step, Error> {
-        let Some(at) = self.past.len().checked_sub(1 + self.look) else {
-            self.look = 0;
+    /// One of the earlier frames at a time, for a long picture has many: the next
+    /// frame goes on with the next one, and so does `rest` until none is `left`.
+    fn look_back(&mut self, profile: Profile, left: usize) -> Result<Step, Error> {
+        if left == 0 {
             return Ok(Step::Lost);
-        };
-        let (top, past) = &self.past[at];
+        }
+        self.look %= self.past.len();
+        let (top, past) = &self.past[self.past.len() - 1 - self.look];
         let end = (self.height() - self.height) as isize;
-        // One with each frame: a long picture has many.
-        if near::find(past, profile)?.is_some_and(|n| *top as isize + n.up < end) {
+        if near::find(past, &profile)?.is_some_and(|n| *top as isize + n.up < end) {
             return Ok(Step::Behind);
         }
         self.look += 1;
+        self.lost = (left > 1).then_some((profile, left - 1));
         Ok(Step::Lost)
     }
 

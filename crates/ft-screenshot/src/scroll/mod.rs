@@ -156,11 +156,19 @@ impl Scrolling {
         DOWN.set(None);
         CHOICE.set(None);
         PLACE.set(Some(place));
+        // One frame without the capture screen, before the first is read.
+        unsafe { DwmFlush() }.map_err(|_| Notice::CaptureFailed)?;
+        // Before the bar says to scroll, or the top could be gone already. And
+        // before the reader begins, or what it has could be older.
+        let mut progress = Progress::new(region);
+        if let Some(pixels) = capture::read(region)? {
+            progress.frame(pixels.as_ref(), crate::now())?;
+        }
         let mut this = Self {
             region,
             layout,
             topmost,
-            progress: Progress::new(region),
+            progress,
             place,
             bar,
             _border: border,
@@ -187,11 +195,7 @@ impl Scrolling {
             if SetTimer(Some(this.bar.hwnd()), TIMER, USER_TIMER_MINIMUM, None) == 0 {
                 return Err(Notice::OutOfMemory);
             }
-            // One frame without the capture screen, before the first is read.
-            DwmFlush().map_err(|_| Notice::CaptureFailed)?;
         }
-        // Before the bar says to scroll, or the top could be gone already.
-        this.read()?;
         this.show_status()?;
         Ok(this)
     }
@@ -216,15 +220,19 @@ impl Scrolling {
             }
         }
         let finish = CHOICE.take() == Some(Button::Finish);
-        // What was read before the button was pressed comes first. No more than
-        // that: new ones can come faster than they are added, and the button has
-        // to work all the same.
-        for frame in self.reader.waiting() {
-            self.follow(frame)?;
-        }
-        if finish && !self.read()? {
-            // What was scrolled since then would be missing.
-            self.progress.missed(crate::now());
+        let progress = &mut self.progress;
+        if finish {
+            if !self
+                .reader
+                .last(|frame, last| follow(progress, frame, last))?
+            {
+                // What was scrolled since then would be missing.
+                progress.missed(crate::now());
+            }
+        } else {
+            for frame in self.reader.waiting() {
+                follow(progress, frame, false)?;
+            }
         }
         if finish {
             let known = [self.shown.as_ref(), self.asked.as_ref()];
@@ -242,34 +250,6 @@ impl Scrolling {
         let _ = self.show_status();
         let _ = self.show_preview();
         Ok(false)
-    }
-
-    fn follow(&mut self, frame: Frame) -> Result<(), Notice> {
-        let now = crate::now();
-        match frame {
-            Frame::New(pixels) => return self.progress.frame(&pixels, now),
-            Frame::Same => self.progress.same(now),
-            Frame::Failed => self.progress.missed(now),
-            Frame::Away => (),
-        }
-        Ok(())
-    }
-
-    /// The view as it is now. Whether there was a frame to look at.
-    fn read(&mut self) -> Result<bool, Notice> {
-        match capture::read(self.region) {
-            Ok(Some(pixels)) => {
-                self.progress.last_frame(pixels.as_ref(), crate::now())?;
-                Ok(true)
-            }
-            // The lock screen or a prompt for rights. It goes on after that.
-            Ok(None) => Ok(false),
-            Err(n) if !self.progress.started() => Err(n),
-            Err(_) => {
-                self.progress.missed(crate::now());
-                Ok(false)
-            }
-        }
     }
 
     /// Whether there is a pin now. If not, the picture stays, and the user can
@@ -316,6 +296,23 @@ impl Scrolling {
         self.previewed = state;
         Ok(())
     }
+}
+
+/// `last` is for the view that is to be the end of the picture.
+fn follow(progress: &mut Progress, frame: Frame, last: bool) -> Result<(), Notice> {
+    let now = crate::now();
+    match frame {
+        Frame::New(pixels) if last => return progress.last_frame(&pixels, now),
+        Frame::New(pixels) => return progress.frame(&pixels, now),
+        Frame::Same => progress.same(now),
+        // There is nothing to go on with later.
+        Frame::Failed(n) if !progress.started() => return Err(n),
+        Frame::Failed(_) => progress.missed(now),
+        // The lock screen or a prompt for rights. It goes on after that.
+        Frame::Away if last => progress.missed(now),
+        Frame::Away => (),
+    }
+    Ok(())
 }
 
 fn show(window: &Window, r: DesktopRect, bgra: &[u8]) -> Result<(), Notice> {

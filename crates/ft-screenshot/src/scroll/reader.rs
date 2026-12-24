@@ -4,7 +4,11 @@
 use crate::capture;
 use ft_shot_core::{notice::Notice, region::DesktopRect};
 use std::{
-    sync::mpsc::{sync_channel, Receiver, SyncSender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{sync_channel, Receiver, SyncSender},
+        Arc,
+    },
     thread::{Builder, JoinHandle},
     time::Duration,
 };
@@ -21,14 +25,16 @@ pub enum Frame {
     /// The lock screen or a prompt for rights is there.
     Away,
     /// It could not be read.
-    Failed,
+    Failed(Notice),
 }
 
 /// None while there is nothing to read.
 type Read = Result<Option<Vec<u8>>, Notice>;
 
 pub struct Reader {
-    frames: Option<Receiver<Frame>>,
+    /// With each, whether it is the one that was asked for.
+    frames: Option<Receiver<(Frame, bool)>>,
+    asked: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -49,21 +55,38 @@ impl Reader {
 
     pub(super) fn with(read: impl FnMut() -> Read + Send + 'static) -> Result<Self, Notice> {
         let (to, frames) = sync_channel(WAITING);
+        let asked = Arc::new(AtomicBool::new(false));
+        let ask = asked.clone();
         let thread = Builder::new()
             .name("scroll-reader".into())
-            .spawn(move || run(read, &to))
+            .spawn(move || run(read, &to, &ask))
             .map_err(|_| Notice::OutOfMemory)?;
         Ok(Self {
             frames: Some(frames),
+            asked,
             thread: Some(thread),
         })
     }
 
-    /// Those that are there now, and the one that waited for room, in the order
-    /// they were read.
+    /// Those that are there now, in the order they were read. No more than have
+    /// room: new ones can come faster than they are added.
     pub fn waiting(&self) -> Vec<Frame> {
         let frames = self.frames.iter().flat_map(Receiver::try_iter);
-        frames.take(WAITING + 1).collect()
+        frames.take(WAITING).map(|(frame, _)| frame).collect()
+    }
+
+    /// Reads the screen as it is now, and hands over every frame up to that one,
+    /// none left out: any of them can be the only one that links the others.
+    /// Whether that one came. If not, the thread is gone.
+    pub fn last<E>(&self, mut each: impl FnMut(Frame, bool) -> Result<(), E>) -> Result<bool, E> {
+        self.asked.store(true, Ordering::Release);
+        for (frame, last) in self.frames.iter().flatten() {
+            each(frame, last)?;
+            if last {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -80,12 +103,19 @@ fn read(region: DesktopRect) -> Read {
     Ok(Some(pixels))
 }
 
-fn run(mut read: impl FnMut() -> Read, to: &SyncSender<Frame>) {
+fn run(mut read: impl FnMut() -> Read, to: &SyncSender<(Frame, bool)>, asked: &AtomicBool) {
     let mut last = None;
     loop {
-        let frame = match read() {
+        // Before it is read, so that it is not older than the question.
+        let asked = asked.swap(false, Ordering::AcqRel);
+        let read = read();
+        // What comes after a gap has to show that it fits, also if it is as before.
+        if !matches!(read, Ok(Some(_))) {
+            last = None;
+        }
+        let frame = match read {
             Ok(None) => Frame::Away,
-            Err(_) => Frame::Failed,
+            Err(n) => Frame::Failed(n),
             Ok(Some(pixels)) => {
                 let mark = mark(&pixels);
                 if last == Some(mark) {
@@ -98,7 +128,7 @@ fn run(mut read: impl FnMut() -> Read, to: &SyncSender<Frame>) {
         };
         let wait = !matches!(frame, Frame::New(_));
         // Nobody asks any more.
-        if to.send(frame).is_err() {
+        if to.send((frame, asked)).is_err() {
             return;
         }
         if wait {

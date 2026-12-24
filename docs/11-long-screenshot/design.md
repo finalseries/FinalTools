@@ -56,7 +56,8 @@ its own, so it takes as long for a picture of 30 000 rows as for a short one.
 | `ft-screenshot/src/scroll/mod.rs` | The windows and the hot key |
 
 The region is read again as soon as the last reading is done, or 8 milliseconds later if nothing changed. At most three
-frames wait to be added. All pins are hidden for that time, whatever the setting says, since one over
+frames wait to be added, and one more to be handed over. The first frame is there before that begins. 完成 asks for one
+more reading and adds every frame up to that one. All pins are hidden for that time, whatever the setting says, since one over
 the region would be in every frame. The bar goes below the region, above it or at a side. If the region leaves no room, the
 bar goes inside and is left out of what is read (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 version 2004 and later). On an older
 Windows the button is off for such a region. A change of the monitors ends it with the notice that a capture gives then.
@@ -95,8 +96,8 @@ is dropped.
 
 One pixel that is off by one changes the hash of its strip. That was the reason for most frames that were dropped: a page
 that is drawn between two pixels while it scrolls, a video, the row under the pointer. So a frame that no distance fits gets
-a second look (`near`). It cuts each row into 64 parts and compares their mean brightness and colour, with room for half a
-row and for small differences.
+a second look (`near`). It cuts each row into 64 parts and compares their mean brightness and colour, and how both lie in
+the part, with room for half a row and for small differences.
 
 - **What it does not decide.** If the first look found two distances, or bars that hide a part in both frames, the frame is
   dropped as before.
@@ -106,11 +107,12 @@ row and for small differences.
 - **It waits for a better frame.** One that is only near is not added at once, since the page is sharp again when it rests. It
   is added when the screen stays as it is, when it went a third of the frame, when 完成 is pressed, or when the next frame
   fits nothing but this one.
-- **Views further up.** The brightness of some earlier frames is kept, about 400 bytes for each row of the picture. A lost
-  frame is compared with one of them, the next one with another. If one fits, the user is above the end and has to go on
+- **Views further up.** What the second look needs of some earlier frames is kept, about 800 bytes for each row of the
+  picture. A lost frame is compared with one of them, the next one with another, also while the screen rests. If one fits, the user is above the end and has to go on
   down, not back.
 - The seam is one row for all strips, where the least is cut. A button that floats over the page can be there more than once
-  in a picture that needed this, and 完成 gives a hint first.
+  in a picture that needed this, and 完成 gives a hint first. So it does if something as wide as a strip beside the part that
+  goes along shows something else.
 
 ## 5. Limits
 
@@ -149,10 +151,10 @@ this one. The numbers are frames that did not fit, and the most of them in a row
 | | 0.9.0 | Now |
 | --- | --- | --- |
 | As they were | 8, up to 6 | 1 |
-| Drawn 1/8 to 7/8 of a row further down | 236, up to 30 | 2, up to 1 |
-| One pixel in 50 with one colour a bit off | 258, up to 40 | 5, up to 1 |
-| A row of 60 pixels under the pointer 10 % darker | 38, up to 16 | 8, up to 3 |
-| A video of a third of the width and height, every 900 rows | 114, up to 29 | 70, up to 20 |
+| Drawn 1/8 to 7/8 of a row further down | 236, up to 30 | 1 |
+| One pixel in 50 with one colour a bit off | 258, up to 40 | 4, up to 1 |
+| A row of 60 pixels under the pointer 10 % darker | 38, up to 16 | 6, up to 3 |
+| A video of a third of the width and height, every 900 rows | 114, up to 29 | 74, up to 20 |
 
 What is left of the last line are two pages with side columns, where the video hides most of the text.
 

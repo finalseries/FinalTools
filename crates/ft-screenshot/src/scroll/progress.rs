@@ -96,6 +96,7 @@ impl Progress {
             })?;
             self.picture = Some(first);
             self.status = Status::Start;
+            self.lost = None;
             return Ok(());
         };
         let step = if last {
@@ -109,12 +110,16 @@ impl Progress {
 
     /// The screen shows the same as with the last frame.
     pub fn same(&mut self, now: u64) {
-        if self.lost.is_some() {
-            return self.missed(now);
-        }
-        // Nothing new is there, unless that frame still waits for a better one.
-        if let Some(Ok(step @ Step::Added(_))) = self.picture.as_mut().map(Stitcher::rest) {
-            self.follow(Ok(step), now);
+        // That frame can still wait for a better one, or be further up.
+        let step = self.picture.as_mut().and_then(Stitcher::rest);
+        self.rested(step, now);
+    }
+
+    pub(super) fn rested(&mut self, step: Option<Result<Step, Error>>, now: u64) {
+        match step {
+            Some(step) => self.follow(step, now),
+            None if self.lost.is_some() => self.missed(now),
+            None => (),
         }
     }
 
@@ -122,9 +127,12 @@ impl Progress {
         let (width, height) = self.size;
         let Some(picture) = &self.picture else { return };
         // The user has been told, and nothing is new.
-        if matches!(step, Ok(Step::Still | Step::Near | Step::Behind))
-            && self.status == Status::Covered
-        {
+        let told = match step {
+            Ok(Step::Still | Step::Behind) => self.status == Status::Covered,
+            Ok(Step::Near) => matches!(self.status, Status::Covered | Status::Full),
+            _ => false,
+        };
+        if told {
             self.lost = None;
             return;
         }
