@@ -1632,10 +1632,13 @@ pub fn install_row_icons(source: row_icons::Source) {
 
 /// The app's command data changed (04's REQ-424): the 指令 page shows it, if it is shown.
 pub fn commands_changed() {
-    row_icons::retry();
+    let icons = row_icons::changed();
     commands::changed();
     if shows(PageId::Commands) {
         dirty();
+    } else if icons {
+        // The rows of 指令快捷键 name entries too.
+        redraw();
     }
 }
 

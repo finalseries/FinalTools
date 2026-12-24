@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use gpui::{
     canvas, div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
-    FontWeight, Focusable, Hsla, ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
+    FontWeight, Focusable, Hsla, ImageId, ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
@@ -525,7 +525,7 @@ pub struct Centre {
     reveal: Option<Id>,
     logo: Option<(u32, Picture)>,
     /// The pictures drawn before list rows, which are in GPUI's atlas until they are dropped from it.
-    icons: Rc<RefCell<Vec<Picture>>>,
+    icons: Rc<RefCell<HashMap<ImageId, Picture>>>,
     /// The box in the top row.
     search: Entity<TextField>,
     _search_heard: [Subscription; 3],
@@ -976,13 +976,13 @@ impl Centre {
     }
 
     fn drop_icons(&mut self, window: &mut Window) {
-        for icon in self.icons.take() {
+        for icon in self.icons.take().into_values() {
             let _ = window.drop_image(icon.0);
         }
     }
 
     /// What stands before a list row's text, in a box `side` units wide. A picture drawn is put on record in `drawn`.
-    fn row_icon(icon: &RowIcon, side: f32, colour: Hsla, t: &Theme, host: &Rc<dyn CentreHost>, drawn: &RefCell<Vec<Picture>>, scale: f32) -> AnyElement {
+    fn row_icon(icon: &RowIcon, side: f32, colour: Hsla, t: &Theme, host: &Rc<dyn CentreHost>, drawn: &RefCell<HashMap<ImageId, Picture>>, scale: f32) -> AnyElement {
         let side_px = (side * scale).round().max(1.0) as u32;
         let glyph = match icon {
             RowIcon::Picture(name) => {
@@ -990,10 +990,7 @@ impl Centre {
                     return div().flex_none().size(px(side)).rounded(px(side * 0.25)).bg(t.blank).into_any_element();
                 };
                 let picture = picture.drawn_at(side_px);
-                let mut drawn = drawn.borrow_mut();
-                if !drawn.contains(&picture) {
-                    drawn.push(picture.clone());
-                }
+                drawn.borrow_mut().entry(picture.0.id).or_insert_with(|| picture.clone());
                 return img(ImageSource::Render(picture.0)).flex_none().size(px(side)).into_any_element();
             }
             RowIcon::Glyph(glyph) => *glyph,
@@ -2678,7 +2675,7 @@ mod tests {
         let asked = host.asked.take();
         assert!(asked.contains(&("k0".to_string(), side)) && asked.contains(&("k4".to_string(), side)), "{asked:?}");
         assert!(asked.iter().all(|(name, px)| *px == side && name[1..].parse::<u32>().is_ok_and(|i| i < 10)), "rows out of sight ask for nothing: {asked:?}");
-        assert_eq!(view.read_with(&cx, |this, _| this.icons.borrow().clone()), [host.first.clone()], "drawn once, on record once");
+        assert_eq!(view.read_with(&cx, |this, _| this.icons.borrow().values().cloned().collect::<Vec<_>>()), std::slice::from_ref(&host.first), "on record once");
         view.update_in(&mut cx, |this, window, _| this.drop_icons(window));
         assert!(view.read_with(&cx, |this, _| this.icons.borrow().is_empty()));
     }
