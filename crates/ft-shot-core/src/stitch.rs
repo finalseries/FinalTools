@@ -202,6 +202,16 @@ impl<'a> Pair<'a> {
         shade || self.agrees(y, up, s) == Some(false)
     }
 
+    /// Blank and as before, where the blank rows `up` above or below have
+    /// another colour: a ground that did not go along.
+    fn shaded(&self, y: usize, up: usize, s: usize) -> bool {
+        let cell = self.old[y][s];
+        let differs = |other: Cell| other.flat && other != cell;
+        let above = y >= up && differs(self.new[y - up][s]);
+        let below = y + up < self.old.len() && differs(self.old[y + up][s]);
+        cell.flat && cell == self.new[y][s] && (above || below)
+    }
+
     /// Distances by the number of cells that suggest them. Only what is there
     /// once in each frame has a say: rows that repeat fit many distances.
     fn votes(&self) -> Result<Vec<(isize, usize)>, Error> {
@@ -339,11 +349,11 @@ impl<'a> Pair<'a> {
         // However little there is, it is all over the strip.
         let page = |spread: &Spread| spread.high > 0 && spread.high * 4 >= last - first;
         let side = |s: usize| !shift.moving[s] && (stays[s].rows >= PROOF || page(&stays[s]));
+        let stay =
+            |y: usize, s: usize| self.fixed(y, s) || self.shaded(y, up, s) || self.gone(y, up, s);
         let bars = (0..height)
             .filter(|y| !(first..=last + up).contains(y))
-            .filter(|&y| {
-                (0..STRIPS).any(|s| !side(s) && (self.fixed(y, s) || self.gone(y, up, s)))
-            });
+            .filter(|&y| (0..STRIPS).any(|s| !side(s) && stay(y, s)));
         if bars.count() > last + up + 1 - first {
             return Ok(None);
         }

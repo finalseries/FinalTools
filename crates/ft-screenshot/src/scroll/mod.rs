@@ -94,6 +94,8 @@ pub struct Scrolling {
     /// Esc comes here and not to the program with the keyboard.
     escape: bool,
     shown: Option<Status>,
+    /// What the bar last had to say, also if there was no memory to show it.
+    told: Option<Status>,
     next: u64,
 }
 
@@ -146,6 +148,7 @@ impl Scrolling {
             _border: border,
             escape: false,
             shown: None,
+            told: None,
             next: 0,
         };
         unsafe {
@@ -185,14 +188,10 @@ impl Scrolling {
         }
         if tick {
             // Enumeration can straddle a change. The next tick looks again.
-            match snapshot() {
-                Ok(latest) if latest != self.layout => {
-                    return Err(Notice::DisplayChanged {
-                        discarded_marks: false,
-                    })
-                }
-                Err(Notice::OutOfMemory) => return Err(Notice::OutOfMemory),
-                _ => (),
+            if snapshot().is_ok_and(|latest| latest != self.layout) {
+                return Err(Notice::DisplayChanged {
+                    discarded_marks: false,
+                });
             }
         }
         let finish = CHOICE.take() == Some(Button::Finish);
@@ -204,10 +203,11 @@ impl Scrolling {
             }
             self.next = crate::now() + REST;
         }
-        if finish && self.progress.settled(self.shown.as_ref()) && self.finish(board) {
+        if finish && self.progress.settled(self.told.as_ref()) && self.finish(board) {
             return Ok(true);
         }
-        self.show_status()?;
+        // The picture is worth more than what the bar says. It tries again.
+        let _ = self.show_status();
         Ok(false)
     }
 
@@ -247,6 +247,7 @@ impl Scrolling {
 
     fn show_status(&mut self) -> Result<(), Notice> {
         let status = self.progress.status();
+        self.told = Some(status.clone());
         if self.shown.as_ref() != Some(status) {
             let pixels = self.place.paint(&status.text(), self.escape)?;
             show(&self.bar, self.place.rect, &pixels)?;

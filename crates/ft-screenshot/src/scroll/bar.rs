@@ -33,6 +33,16 @@ fn px(dpi: u32, n: i32) -> i32 {
     (dpi as i32 * n + 48) / 96
 }
 
+/// The picture being made can have taken nearly all the memory.
+fn filled(pixel: [u8; 4], count: usize) -> Result<Vec<u8>, Notice> {
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(count * 4)
+        .map_err(|_| Notice::OutOfMemory)?;
+    pixels.extend(std::iter::repeat_n(pixel, count).flatten());
+    Ok(pixels)
+}
+
 fn sized(left: i32, top: i32, (w, h): (i32, i32)) -> DesktopRect {
     DesktopRect {
         left,
@@ -122,7 +132,7 @@ impl Place {
             let (w, h) = (r.width() as f32, r.height() as f32);
             Rect::new(r.left as f32, r.top as f32, w, h)
         };
-        let mut pixels = [38, 27, 22, 255].repeat(w * h);
+        let mut pixels = filled([38, 27, 22, 255], w * h)?;
         let mut canvas = Canvas::new(w, h, &mut pixels).ok_or(Notice::CaptureFailed)?;
         canvas.outline(whole, radius, 1.2 * scale, WHITE, 0.3);
         let size = (14. * scale + 0.5) as u32;
@@ -156,7 +166,7 @@ impl Place {
         let rest = Rect::new(0., 0., buttons[0].1.left as f32, h as f32);
         write(&mut canvas, rest, text, false)?;
         // The shape comes from the same edge that the outline follows.
-        let mut shape = vec![0; w * h * 4];
+        let mut shape = filled([0; 4], w * h)?;
         let mut canvas = Canvas::new(w, h, &mut shape).ok_or(Notice::CaptureFailed)?;
         canvas.fill(whole, radius, WHITE, 1.);
         let cover = shape.as_chunks::<4>().0;
