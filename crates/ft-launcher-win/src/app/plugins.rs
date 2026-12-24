@@ -104,6 +104,7 @@ use ft_ui::input_window::{Line as SceneLine, Marked};
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 
+mod amount;
 mod background;
 mod kept;
 #[cfg(any(test, feature = "desktop-tests"))]
@@ -641,6 +642,8 @@ const MAX_DROPPED: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MatchOn {
     Keyword,
+    /// An amount of a unit the plug-in is for: the whole line is its input. It comes before a name, which may be the unit's.
+    Amount,
     Name,
     Alias,
 }
@@ -651,7 +654,7 @@ pub struct Match {
     /// Into [`Runtime::plugins`].
     pub index: usize,
     pub on: MatchOn,
-    /// Only a match on the first word leaves input for the plug-in.
+    /// Only a match on the first word leaves input for the plug-in, and an amount.
     pub pass_rest: bool,
     /// Keyword or alternate lookup term for the second line.
     pub keyword: String,
@@ -704,6 +707,13 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
                 for term in terms {
                     consider(MatchOn::Alias, term, &first, true);
                 }
+            }
+        }
+        if let Some(unit) = amount::unit(&p.amounts, text) {
+            let marks = (0..unit.chars().count() as u32).collect();
+            let rank = (false, MatchOn::Amount, Tier::Exact, 0, 0, 0);
+            if best.as_ref().is_none_or(|(prev, _)| rank < *prev) {
+                best = Some((rank, Match { index, on: MatchOn::Amount, pass_rest: true, keyword: unit.to_owned(), exact: true, marks }));
             }
         }
         if let Some(hit) = best {
@@ -2207,7 +2217,11 @@ impl Plugins {
     /// open ([`Plugins::is_open`]).
     pub fn open_row(&mut self, row: usize, text: &str) -> Option<String> {
         let m = self.matches(text).into_iter().nth(row)?;
-        let input = if m.pass_rest { rest_of(text) } else { String::new() };
+        let input = match m.on {
+            MatchOn::Amount => text.trim().to_string(),
+            _ if m.pass_rest => rest_of(text),
+            _ => String::new(),
+        };
         self.open_index(m.index, &input).then_some(input)
     }
 
@@ -2958,6 +2972,7 @@ mod panel_tests {
             author: "t".into(),
             description: String::new(),
             keywords: keywords.iter().map(|k| k.to_string()).collect(),
+            amounts: Vec::new(),
             entry: "p.exe".into(),
             panel: true,
             background: false,
@@ -3159,6 +3174,27 @@ mod panel_tests {
         );
         assert_eq!(matches(&plugins, "tinyimgx"), [], "longer than the keyword");
         assert_eq!(matches(&plugins, "c").len(), 1);
+    }
+
+    #[test]
+    fn an_amount_opens_the_plugin_for_its_unit_with_the_whole_line() {
+        let money = Plugin { amounts: vec!["usd".into(), "$".into()], ..plugin("fx", &["hl"]) };
+        for text in ["100 usd", "$99 jpy"] {
+            let mut h = scripted_among(vec![plugin("img", &["img"]), money.clone()], Box::new(|_, _| Ok(vec![])));
+            let hit = &h.p.matches(text)[0];
+            assert_eq!((hit.index, hit.on, hit.exact), (1, MatchOn::Amount, true), "{text}");
+            h.p.text_changed(text);
+            assert_eq!(h.p.selected(), Some(0), "Enter takes it");
+            assert_eq!(h.p.open_row(0, &format!(" {text} ")).as_deref(), Some(text));
+            h.p.settle();
+            assert_eq!(*h.seen.lock().unwrap(), [Got::Open, Got::Input(text.into()), Got::Event(pui::Event::Entered { text: text.into() })]);
+        }
+        let mut h = scripted_among(vec![Plugin { id: "usd".into(), name: "USD".into(), ..money.clone() }], Box::new(|_, _| Ok(vec![])));
+        assert_eq!(h.p.open_row(0, "usd 100").as_deref(), Some("usd 100"), "its name is a unit as well");
+        let plugins = [money, plugin("hundred", &["100"])];
+        assert_eq!(matches(&plugins, "hl 100 usd")[0].on, MatchOn::Keyword);
+        assert_eq!(matches(&plugins, "100 usd")[0].index, 1, "a keyword comes first");
+        assert_eq!(matches(&plugins, "100 users"), matches(&plugins, "100"));
     }
 
     #[test]
@@ -7996,6 +8032,7 @@ mod tests {
             author: "FinalTools".into(),
             description: "Shows the files you drop on it.".into(),
             keywords: vec!["echo".into()],
+            amounts: Vec::new(),
             entry: "echo.exe".into(),
             permissions: Default::default(),
             panel: true,
