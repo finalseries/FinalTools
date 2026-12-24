@@ -680,9 +680,9 @@ fn split_word<'a>(plugins: &[Plugin], text: &'a str) -> (&'a str, &'a str) {
     let text = text.trim_start();
     let end = text.find(char::is_whitespace).unwrap_or(text.len());
     let plain = |s: &str| simplify(s).to_lowercase();
-    let is_keyword = |word: &str| plugins.iter().flat_map(|p| &p.keywords).any(|k| plain(k) == plain(word));
+    let is_keyword = |word: String| plugins.iter().flat_map(|p| &p.keywords).any(|k| plain(k) == word);
     let mark = text.chars().next().filter(|c| ASK_MARKS.contains(c) && plugins.iter().any(|p| has_mark(p, *c)));
-    let end = mark.filter(|_| !is_keyword(&text[..end])).map_or(end, char::len_utf8);
+    let end = mark.filter(|_| !is_keyword(plain(&text[..end]))).map_or(end, char::len_utf8);
     (&text[..end], text[end..].trim_start())
 }
 
