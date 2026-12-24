@@ -56,10 +56,10 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
 
 **Amounts.** With `"amounts": ["usd", "$", "日元"]` the lines `100 usd`, `$99`, `1.5万日元` and `(100+20)*3 usd to jpy` show the
-plug-in's row, selected, as an exact keyword does; an exact keyword of any plug-in comes before it. The unit is right after the
-number or the finished sum (`100 + usd` is none), or right before the number; width, letter case and script aside. A word of
-Latin, Greek or Cyrillic letters is a unit only whole (`100 usdt` is no amount of `usd`). A plug-in names only units that are not words a person would search for after a number. A host from before
-the field ignores it: there the keyword is needed.
+plug-in's row, selected, as an exact keyword does. An exact keyword of any plug-in comes before it, a plug-in's name after. The
+unit is right after the number or the finished sum (`100 + usd` is none), or right before the number; width, letter case and
+script aside. In a script with spaces between words a unit is only a whole word (`100 usdt` is no amount of `usd`). A plug-in
+names only units that are not words a person would search for after a number. A host from before the field ignores it: there the keyword is needed.
 
 Unknown fields are ignored, so a manifest written for a later host still loads where its known fields pass. A
 required field that is not there is `Refusal::Missing` with the field's name; a field outside its rule is the

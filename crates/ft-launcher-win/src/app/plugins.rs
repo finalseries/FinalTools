@@ -642,10 +642,10 @@ const MAX_DROPPED: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MatchOn {
     Keyword,
+    /// An amount of a unit the plug-in is for: the whole line is its input. It comes before a name, which may be the unit's.
+    Amount,
     Name,
     Alias,
-    /// An amount of a unit the plug-in is for: the whole line is its input.
-    Amount,
 }
 
 /// A plug-in's row for the typed text.
@@ -3188,6 +3188,8 @@ mod panel_tests {
             h.p.settle();
             assert_eq!(*h.seen.lock().unwrap(), [Got::Open, Got::Input(text.into()), Got::Event(pui::Event::Entered { text: text.into() })]);
         }
+        let mut h = scripted_among(vec![Plugin { id: "usd".into(), name: "USD".into(), ..money.clone() }], Box::new(|_, _| Ok(vec![])));
+        assert_eq!(h.p.open_row(0, "usd 100").as_deref(), Some("usd 100"), "its name is a unit as well");
         let plugins = [money, plugin("hundred", &["100"])];
         assert_eq!(matches(&plugins, "hl 100 usd")[0].on, MatchOn::Keyword);
         assert_eq!(matches(&plugins, "100 usd")[0].index, 1, "a keyword comes first");
