@@ -117,6 +117,19 @@ impl Pair<'_> {
         Some(old == new)
     }
 
+    /// Whether what was at `y` should be `up` rows above, and something else is
+    /// there. Two blank rows prove nothing by being alike. Another colour at
+    /// both places is another page, though, and not a ground that stays.
+    fn gone(&self, y: usize, up: usize, s: usize) -> bool {
+        if y < up {
+            return false;
+        }
+        let (old, new) = (self.old[y][s], self.new[y - up][s]);
+        let other = |y: usize| self.old[y][s] != self.new[y][s];
+        let shade = old.flat && new.flat && old != new && other(y) && other(y - up);
+        shade || self.agrees(y, up, s) == Some(false)
+    }
+
     /// Distances by the number of cells that suggest them. Only what is there
     /// once in each frame has a say: rows that repeat fit many distances.
     fn votes(&self) -> Vec<(isize, usize)> {
@@ -168,20 +181,21 @@ impl Pair<'_> {
             return true;
         };
         let part = first..=rows.next_back().unwrap_or(first);
+        let count = |s: usize| {
+            let fixed = part.clone().filter(|&y| stayed(y, s)).count();
+            (fixed, part.clone().filter(|&y| changed(y, s)).count())
+        };
+        let count: [_; STRIPS] = std::array::from_fn(count);
+        let side = |s: usize| count[s].0 > 0 && count[s].0 >= count[s].1;
         let bars = (0..height)
             .filter(|y| !part.contains(y))
-            .filter(|&y| (0..STRIPS).any(|s| stayed(y, s)));
+            .filter(|&y| (0..STRIPS).any(|s| !side(s) && stayed(y, s)));
         if bars.count() > part.clone().count() {
             return true;
         }
-        let (mut stay, mut go) = (0, 0);
-        for s in 0..STRIPS {
-            let fixed = part.clone().filter(|&y| stayed(y, s)).count();
-            let changed = part.clone().filter(|&y| changed(y, s)).count();
-            stay += usize::from(fixed > 0 && fixed >= changed);
-            go += usize::from(changed > fixed);
-        }
-        stay > go
+        let stay = (0..STRIPS).filter(|&s| side(s)).count();
+        let go = count.iter().filter(|(fixed, changed)| changed > fixed);
+        stay > go.count()
     }
 
     fn compare(&self) -> Match {
@@ -248,11 +262,11 @@ impl Pair<'_> {
         // A band that rolls has more above and below it that stays than bars
         // take up. A side bar is no such bar, however long it is.
         let side = |s: usize| !shift.moving[s] && stays[s] >= PROOF;
-        // It should be in the new frame, further up, and is not.
-        let gone = |y: usize, s: usize| y >= up && self.agrees(y, up, s) == Some(false);
         let bars = (0..height)
             .filter(|y| !(first..=last + up).contains(y))
-            .filter(|&y| (0..STRIPS).any(|s| !side(s) && (self.fixed(y, s) || gone(y, s))));
+            .filter(|&y| {
+                (0..STRIPS).any(|s| !side(s) && (self.fixed(y, s) || self.gone(y, up, s)))
+            });
         if bars.count() > last + up + 1 - first {
             return None;
         }
@@ -261,7 +275,7 @@ impl Pair<'_> {
         // Nor is a list or a picture that moves by itself on a page that does
         // not: over a third of the strips that tell anything have to go along.
         let left = (0..STRIPS).filter(|&s| !shift.moving[s]);
-        let other = |s: usize| (first..=last + up).filter(|&y| gone(y, s)).count();
+        let other = |s: usize| (first..=last + up).filter(|&y| self.gone(y, up, s)).count();
         let others: usize = left.clone().map(other).sum();
         let still = left.clone().filter(|&s| side(s)).count();
         let against = left.filter(|&s| side(s) || other(s) >= PROOF).count();

@@ -321,6 +321,36 @@ fn a_full_strip_that_rolls_does_not_outweigh_the_others() {
     }
 }
 
+/// Rows of one colour each, so none of them has anything on it.
+#[test]
+fn another_shade_beside_a_strip_that_rolls_is_no_scroll() {
+    let view = |top: usize, shade: u32| {
+        let strip = drawn(240, |strip, y| (strip == 0).then_some(y + top));
+        let mut frame = strip;
+        for (i, pixel) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i % W >= W / STRIPS {
+                *pixel = (0xff00_0000 | ((i / W) as u32) << shade).to_le_bytes();
+            }
+        }
+        frame
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0, 0)).unwrap();
+    assert_eq!(stitcher.feed(&view(6, 16)), Ok(Step::Lost));
+}
+
+/// Only the side bar reaches the lower end.
+#[test]
+fn a_long_side_bar_does_not_hide_that_a_short_page_is_another() {
+    let view = |page: usize| {
+        drawn(240, |strip, y| match strip {
+            0 => Some(y),
+            _ => (y < 80).then_some(1_000 * page + y),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(1)).unwrap();
+    assert_eq!(stitcher.feed(&view(2)), Ok(Step::Lost));
+}
+
 /// The lines between the columns are the same in every row.
 #[test]
 fn the_lines_of_a_table_do_not_hide_that_it_went_too_far() {
