@@ -380,8 +380,14 @@ impl<'a> Pair<'a> {
             return Ok(false);
         }
         let new = |&s: &usize| part.clone().any(|y| self.old[y][s] != self.new[y][s]);
-        let stay =
-            |s: &usize| !new(s) && (0..height).any(|y| pinned[y][*s] && !self.old[y][*s].flat);
+        // At the top and at the bottom that can be bars.
+        let inner = height / 4..height - height / 4;
+        let stay = |s: &usize| {
+            !new(s)
+                && inner
+                    .clone()
+                    .any(|y| pinned[y][*s] && !self.old[y][*s].flat)
+        };
         let (new, stay) = (
             (0..STRIPS).filter(new).count(),
             (0..STRIPS).filter(stay).count(),
@@ -561,9 +567,12 @@ impl<'a> Pair<'a> {
             proof.clear();
             let along = rows.filter(|&y| row(by, y).0 > 0);
             proof.extend(along.map(|y| if by > 0 { self.old[y] } else { self.new[y] }));
+            let rows = proof.len();
             proof.sort_unstable();
             proof.dedup();
-            if proof.len() >= PROOF {
+            // Some can be there twice in it, but not all: that is a frame's edge.
+            let twice = rows >= 2 * PROOF && proof.len() * 2 >= PROOF;
+            if proof.len() >= PROOF || twice {
                 return Ok(true);
             }
         }
@@ -898,13 +907,30 @@ impl<'a> Pair<'a> {
     /// over a part of the page in both frames.
     fn misses(&self, up: usize, s: usize) -> bool {
         let height = self.old.len();
-        // From an edge to the last row there that has something on it.
-        let bar = |rows: &mut dyn Iterator<Item = usize>| {
+        // From an edge to the last row there that has something on it. Blank rows
+        // are a bar as well if the other frame has something for enough of them.
+        let bar = |rows: &mut dyn Iterator<Item = usize>, other: &dyn Fn(usize) -> bool| {
             let rows = rows.take_while(|&y| self.old[y][s] == self.new[y][s]);
-            let ink = rows.enumerate().filter(|&(_, y)| !self.old[y][s].flat);
-            ink.last().map_or(0, |(n, _)| n + 1)
+            let (mut ink, mut all, mut proof) = (0, 0, 0);
+            for y in rows {
+                all += 1;
+                if !self.old[y][s].flat {
+                    ink = all;
+                }
+                proof += usize::from(other(y));
+            }
+            if proof >= PROOF {
+                all
+            } else {
+                ink
+            }
         };
-        let (head, foot) = (bar(&mut (0..height)), bar(&mut (0..height).rev()));
+        let head = bar(&mut (0..height), &|y| {
+            y + up < height && self.covers(y, y, up, s) && !self.old[y + up][s].flat
+        });
+        let foot = bar(&mut (0..height).rev(), &|y| {
+            y >= up && self.covers(y - up, y, up, s) && !self.new[y - up][s].flat
+        });
         // A side bar hides no page, and little on it changes.
         let changed = (0..height).filter(|&y| self.old[y][s] != self.new[y][s]);
         let page = changed.count() * 3 >= head + foot;

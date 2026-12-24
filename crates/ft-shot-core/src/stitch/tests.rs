@@ -645,23 +645,58 @@ fn what_floats_in_the_middle_does_not_hide_the_page() {
     }
 }
 
-/// The head and the foot of seven strips leave a gap, but not the others.
+/// The head and the foot of some strips leave a gap, but not the others. They
+/// can be blank.
 #[test]
 fn bars_that_hide_a_part_in_both_frames_are_no_overlap() {
-    let view = |top: usize| {
+    for (strips, blank) in [(7, false), (5, true)] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                let bar = strip < strips && !(60..180).contains(&y);
+                match bar {
+                    true => (!blank).then_some(5_000 + y),
+                    false => Some(y + top),
+                }
+            })
+        };
+        for (by, step) in [
+            (140, Step::Lost),
+            (121, Step::Lost),
+            (120, Step::Added(120)),
+        ] {
+            let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+            assert_eq!(stitcher.feed(&view(by)), Ok(step), "{by}, {blank}");
+        }
+    }
+}
+
+/// What both frames share is there twice, and the same ten rows four times in
+/// it.
+#[test]
+fn a_part_that_repeats_in_itself_does_not_hide_the_long_way() {
+    let page = |p: usize| match p {
+        40..80 => 1_000 + p % 10,
+        80..200 => 2_000 + p - 80,
+        200..240 | 360..400 => 1_000 + p % 10,
+        240..360 => 2_000 + p - 240,
+        _ => p,
+    };
+    let view = |top: usize| drawn(240, |_, y| Some(page(y + top)));
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(200)), Ok(Step::Lost));
+}
+
+/// A bar at the top does not tell that the blank page below it stayed.
+#[test]
+fn text_that_comes_up_on_a_blank_page_is_not_overlooked() {
+    let view = |text: bool| {
         drawn(240, |strip, y| {
-            let bar = strip < 7 && !(60..180).contains(&y);
-            Some(if bar { 5_000 + y } else { y + top })
+            let new = text && strip < 4 && (190..230).contains(&y);
+            (y < 24 || new).then_some(5_000 + y)
         })
     };
-    for (by, step) in [
-        (140, Step::Lost),
-        (121, Step::Lost),
-        (120, Step::Added(120)),
-    ] {
-        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
-        assert_eq!(stitcher.feed(&view(by)), Ok(step), "{by}");
-    }
+    let mut stitcher = Stitcher::new(W, 240, &view(false)).unwrap();
+    assert_eq!(stitcher.feed(&view(true)), Ok(Step::Lost));
 }
 
 /// A bar over all but one strip, which has something of its own at the top or
