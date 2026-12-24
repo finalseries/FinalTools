@@ -14,11 +14,11 @@ pub fn unit<'a>(units: &'a [String], text: &str) -> Option<&'a str> {
     }
     let text = plain(text);
     let text = text.trim();
-    let after = after_amount(text);
+    let after = amounts(text);
     let is = |unit: &&String| {
         let unit = plain(unit);
-        let first = text.strip_prefix(&unit).is_some_and(|rest| starts_number(rest.trim_start()));
-        first || after.iter().filter_map(|rest| rest.strip_prefix(&unit)).any(|rest| ends_word(&unit, rest))
+        let first = text.strip_prefix(&unit).is_some_and(|rest| starts_amount(rest.trim_start()));
+        first || after.iter().filter_map(|&at| text[at..].strip_prefix(&unit)).any(|rest| ends_word(&unit, rest))
     };
     units.iter().find(is).map(String::as_str)
 }
@@ -35,10 +35,10 @@ fn plain(text: &str) -> String {
     simplify(&text.chars().map(narrow).collect::<String>()).to_lowercase()
 }
 
-/// With signs and brackets before it, as a sum may begin.
-fn starts_number(text: &str) -> bool {
-    let text = text.trim_start_matches(|c: char| "(+-".contains(c) || c.is_whitespace());
-    text.strip_prefix('.').unwrap_or(text).starts_with(|c: char| c.is_ascii_digit())
+/// Whether a number or a finished sum is first, or a number that is still being typed: `1,2` on the way to `1,299`.
+fn starts_amount(text: &str) -> bool {
+    let typing = text.rsplit_once(',').filter(|(_, last)| (1..3).contains(&last.len()) && run(last) == last.len());
+    !amounts(typing.map_or(text, |(before, _)| before)).is_empty()
 }
 
 /// What a sum read so far ends in.
@@ -52,28 +52,27 @@ enum End {
     Bracket,
 }
 
-/// What may come after the number or the sum the text begins with. There is more than one answer: `100m` is an amount of `m`,
-/// or a hundred million of something, and `3万事达` may be 3 of `万事达`. A sum has to be all there: `100 +` and `(100` are not.
-fn after_amount(text: &str) -> Vec<&str> {
+/// Where what follows the number or the sum may begin that the text begins with. There is more than one answer: `100m` is an
+/// amount of `m`, or a hundred million of something, and `3万事达` may be 3 of `万事达`. A sum has to be all there: `100 +` and
+/// `(100` are not.
+fn amounts(text: &str) -> Vec<usize> {
     let mut found = Vec::new();
-    let (mut end, mut open) = (End::Wanting, 0);
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        if end != End::Wanting && open == 0 && !c.is_whitespace() {
-            found.push(rest);
+    let (mut end, mut open, mut at) = (End::Wanting, 0, 0);
+    loop {
+        let rest = &text[at..];
+        let next = rest.chars().next();
+        if end != End::Wanting && open == 0 && !next.is_some_and(char::is_whitespace) {
+            found.push(at);
             // `20k usd`, but not `20krw`.
-            let short = rest.strip_prefix(['k', 'w', 'm']).filter(|r| text[..text.len() - rest.len()].ends_with(|c: char| c.is_ascii_digit()) && !r.starts_with(in_word));
-            found.extend(short.map(str::trim_start));
+            let short = rest.strip_prefix(['k', 'w', 'm']).filter(|r| text[..at].ends_with(|c: char| c.is_ascii_digit()) && !r.starts_with(in_word));
+            found.extend(short.map(|r| text.len() - r.trim_start().len()));
         }
+        let Some(c) = next else { break };
         let mut length = c.len_utf8();
         end = match (c, end) {
             ('0'..='9' | '.', End::Wanting | End::Numeral) => {
-                let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').unwrap_or(rest.len());
-                let number = rest[..digits].trim_end_matches(',');
-                if !is_number(number) {
-                    break;
-                }
-                length = number.len();
+                let Some(number) = number(rest) else { break };
+                length = number;
                 End::Digits
             }
             ('百' | '千' | '万' | '亿', End::Digits | End::Numeral) => End::Numeral,
@@ -90,19 +89,34 @@ fn after_amount(text: &str) -> Vec<&str> {
             (c, end) if c.is_whitespace() => end,
             _ => break,
         };
-        rest = &rest[length..];
+        at += length;
     }
     found
 }
 
-/// `1,299.50`: one point at most, and commas only before three digits.
-fn is_number(text: &str) -> bool {
-    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
-    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
-    let mut groups = whole.split(',');
-    let first = groups.next().unwrap_or_default();
-    let grouped = first.len() == whole.len() || (1..=3).contains(&first.len());
-    grouped && digits(first) && groups.all(|g| g.len() == 3 && digits(g)) && digits(part) && text != "."
+/// The length of the number first in the text: `1,299.50`, `1 299.50`. One point at most, and the thousands in threes.
+fn number(text: &str) -> Option<usize> {
+    let mut at = run(text);
+    if let Some(comma) = text[at..].chars().next().filter(|c| matches!(c, ',' | ' ' | '\u{a0}' | '\u{202f}') && (1..=3).contains(&at)) {
+        while text[at..].strip_prefix(comma).is_some_and(|group| run(group) == 3) {
+            at += comma.len_utf8() + 3;
+        }
+    }
+    if let Some(part) = text[at..].strip_prefix('.') {
+        let digits = run(part);
+        if at + digits == 0 {
+            return None;
+        }
+        at += 1 + digits;
+    }
+    let more = text[at..].strip_prefix(['.', ',']);
+    let ended = !text[at..].starts_with('.') && more.is_none_or(|rest| run(rest) == 0);
+    ended.then_some(at)
+}
+
+/// How many digits are first.
+fn run(text: &str) -> usize {
+    text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len())
 }
 
 /// A word goes on until something else: `100 users` is no amount of `us`.
@@ -147,6 +161,13 @@ mod tests {
             ("20m usd", "usd"),
             ("3万事达", "萬事達"),
             ("3*-2 usd", "usd"),
+            ("1 000 usd", "usd"),
+            ("1 000 000.5 usd", "usd"),
+            ("1\u{202f}000 usd", "usd"),
+            ("usd (100)", "usd"),
+            ("usd 100 +", "usd"),
+            ("$1,2", "$"),
+            ("$1,299,5", "$"),
             ("-100 usd", "usd"),
             ("(-2+3) usd", "usd"),
             ("usd -100", "usd"),
@@ -164,7 +185,7 @@ mod tests {
         ] {
             assert_eq!(unit(&units, text), Some(found), "{text:?}");
         }
-        for text in ["", "100", "usd", "usd jpy", "100 usdt", "100 u", "7zip", "360", "a 100 usd", "() usd", "- usd", "2026-12-24", "100 k", "$", "$HOME", "100 文件 usd", "100 + usd", "100 / usd", "(100 usd", "100) usd", "100 + k usd", "100 złoty", "100 usdé", "100 usdⱥ", "100 usdꙁ", "100 mł", "1.2.3 usd", "100 + 2..3 usd", "1,5 usd", "1,,000 usd", ",5 usd", "1.5,000 usd", ". usd", "1 2 usd", "(1)2 usd"] {
+        for text in ["", "100", "usd", "usd jpy", "100 usdt", "100 u", "7zip", "360", "a 100 usd", "() usd", "- usd", "2026-12-24", "100 k", "$", "$HOME", "100 文件 usd", "100 + usd", "100 / usd", "(100 usd", "100) usd", "100 + k usd", "100 złoty", "100 usdé", "100 usdⱥ", "100 usdꙁ", "100 mł", "1.2.3 usd", "100 + 2..3 usd", "1,5 usd", "1,,000 usd", ",5 usd", "1.5,000 usd", ". usd", "1 2 usd", "(1)2 usd", "10 00 usd", "1000 000 usd", "1000,000 usd", "usd (100", "usd (100 +", "usd 1.2.3", "$1,5 jpy", "$,5"] {
             assert_eq!(unit(&units, text), None, "{text:?}");
         }
         assert_eq!(unit(&[], "100 usd"), None);

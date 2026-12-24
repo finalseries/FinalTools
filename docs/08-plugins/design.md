@@ -57,7 +57,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 
 **Amounts.** With `"amounts": ["usd", "$", "日元"]` the lines `100 usd`, `$99`, `1.5万日元` and `(100+20)*3 usd to jpy` show the
 plug-in's row, selected, as an exact keyword does. An exact keyword of any plug-in comes before it, a plug-in's name after. The
-unit is right after the number or the finished sum (`100 + usd` is none), or right before the number; width, letter case and
+unit is right after the number or the finished sum (`100 + usd` is none), or right before one; `1,299.50` and `1 299.50` are numbers; width, letter case and
 script aside. In a script with spaces between words a unit is only a whole word (`100 usdt` is no amount of `usd`). A plug-in
 names only units that are not words a person would search for after a number. A host from before the field ignores it: there the keyword is needed.
 
