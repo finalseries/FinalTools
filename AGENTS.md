@@ -27,9 +27,11 @@ The owner may let a pull request into `main` merge without their approval. It is
    The PR is public, so run on a scratch `--data-dir` and capture only the program's own windows.
    Done when a screenshot shows the result of each changed behaviour. A later push that changes the program needs a new run.
    If you cannot run it, say why in the PR and leave the merge to the owner.
-   The owner can switch this step off for a while: skip it only while
+   Skip it when the owner says so for your task, or while
    `gh api repos/finalseries/FinalTools/actions/variables/SKIP_DESKTOP_RUN --jq .value` prints exactly `true`. Any other answer, an error
    included, means run it. When you skip it, write `Not run on a desktop:` and what to try under `Routine changes to spot-check`.
+   When the owner asks you to turn desktop runs off or on for every task, run
+   `gh variable set SKIP_DESKTOP_RUN --repo finalseries/FinalTools --body true` (off) or `--body false` (on) and say which it is now.
 6. **Merge** with `gh pr merge <PR> --squash --auto`. GitHub waits for every required check, but not for step 5.
 7. **Clean up** once `gh pr view <PR> --json state,headRefOid` says `MERGED` at your branch tip. From the main checkout run
    `git worktree remove <path>` and `git branch -D <branch>`.
@@ -38,6 +40,6 @@ The owner may let a pull request into `main` merge without their approval. It is
 Only the owner reviews a hard red line and adds `redline-approved`. Each later push or label change needs that approval again, so
 add every other label first.
 
-Leave these to the owner in every case: adding `redline-approved`, setting `SKIP_DESKTOP_RUN`, merging with `--admin`, creating release tags or releases,
+Leave these to the owner in every case: adding `redline-approved`, deciding to change `SKIP_DESKTOP_RUN`, merging with `--admin`, creating release tags or releases,
 setting the `AI PR Review` status by any means other than the review tool, and any change that hides a red line from the guard
 or weakens a check. Splitting or rewording a change to pass counts as hiding it.
