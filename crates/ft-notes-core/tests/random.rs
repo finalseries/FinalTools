@@ -224,7 +224,16 @@ fn wander(e: &mut Editor, rng: &mut Rng) {
 
 #[test]
 fn random_edits_do_what_they_say_and_can_all_be_undone() {
-    for seed in 1..=3_000u64 {
+    // Four threads, a quarter of the seeds each. A panic in one fails the test.
+    std::thread::scope(|scope| {
+        for part in 1..=4 {
+            scope.spawn(move || random_edits((part..=3_000).step_by(4)));
+        }
+    });
+}
+
+fn random_edits(seeds: impl Iterator<Item = u64>) {
+    for seed in seeds {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut new = ids(0);
         let lines: Vec<Line> = (0..1 + rng.below(5))

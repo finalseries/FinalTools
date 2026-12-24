@@ -76,8 +76,9 @@ Synchronising will need such marks, for notes that were sent.
 
 A name matches as names do in the input window, with readings and initials. The content matches text that stands
 together in one line. For it, the full-width forms of all ASCII characters count as the ASCII ones, not only letters and
-digits. `search::Index` holds the folded text of one version of a note. With 1,000 notes of about 2,000 characters a
-search took about 2 ms and making all the indexes about 0.1 s, in a release build on the development machine.
+digits, and all the cases of a letter are one, `ß`, `ẞ` and `SS` too. `search::Index` holds the folded text of one version of a note. With 1,000 notes of about 2,000 characters a
+search took less than 10 ms and making all the indexes about 0.2 s, in a release build on the development machine while
+other programs were being built on it.
 
 ## 6. Markdown
 

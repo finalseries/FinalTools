@@ -117,10 +117,10 @@ fn letters_with_more_than_two_forms() {
     for query in ["ΟΣ", "οσ", "ος"] {
         assert_eq!(found(note, query), some(&["1:ΟΣ", "1:οσ", "1:ος"]));
     }
-    assert_eq!(
-        found(&["x", "Straße STRASSE"], "strasse"),
-        some(&["1:Straße", "1:STRASSE"])
-    );
+    for query in ["Straße", "STRAẞE", "STRASSE"] {
+        let all = some(&["1:Straße", "1:STRAẞE", "1:STRASSE"]);
+        assert_eq!(found(&["x", "Straße STRAẞE STRASSE"], query), all);
+    }
 }
 
 /// Names longer than the part that is indexed for readings.

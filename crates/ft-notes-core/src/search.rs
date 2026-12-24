@@ -20,24 +20,38 @@ pub struct Query {
 impl Query {
     /// `None` when there is nothing to look for.
     pub fn parse(raw: &str) -> Option<Query> {
-        let content: String = raw.chars().flat_map(fold).collect();
         Some(Query {
             name: text::Query::parse(raw)?,
-            content: content.trim().to_owned(),
+            content: folded(raw).trim().to_owned(),
         })
     }
 }
 
 /// One form for all the letter cases of a character, and the full-width forms of ASCII and the ideographic space as
-/// ASCII. A line break is a space. Upper case comes first because some letters have two lower-case forms, such as `σ`
-/// and `ς`.
-fn fold(c: char) -> impl Iterator<Item = char> {
-    let narrow = match c {
+/// ASCII. A line break is a space. Lower case alone is not enough: `σ` and `ς` meet only in upper case, and `ẞ` meets
+/// `ß` and `SS` only when it is made lower case first.
+fn fold(c: char, push: &mut impl FnMut(char)) {
+    let c = match c {
         '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
         '\u{3000}' | '\r' | '\n' => ' ',
         _ => c,
     };
-    narrow.to_uppercase().flat_map(char::to_lowercase)
+    match c {
+        '\0'..='\u{7F}' => push(c.to_ascii_lowercase()),
+        // Kana, Han and what stands between them have no case. Most of a note is this or the line above.
+        '\u{3001}'..='\u{9FFF}' => push(c),
+        _ => c
+            .to_lowercase()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .for_each(push),
+    }
+}
+
+fn folded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    text.chars().for_each(|c| fold(c, &mut |f| out.push(f)));
+    out
 }
 
 /// What a search looks through, made once for each version of a note.
@@ -86,7 +100,7 @@ impl Index {
     pub fn new(lines: &[Line]) -> Index {
         let mut content = String::new();
         for words in lines.iter().filter_map(Line::words) {
-            content.extend(words.text.chars().flat_map(fold));
+            content.push_str(&folded(&words.text));
             content.push('\n');
         }
         Index {
@@ -162,7 +176,7 @@ fn find(text: &str, needle: &str, name: bool) -> Vec<Range<usize>> {
             folded.push(f);
         };
         if !name {
-            fold(c).for_each(&mut push);
+            fold(c, &mut push);
         } else if !c.is_whitespace() {
             text::full_width_to_ascii(c)
                 .to_lowercase()
@@ -194,4 +208,30 @@ fn char_ranges(text: &str, indices: &[u32]) -> Vec<Range<usize>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folded;
+
+    /// REQ-1130: whatever the case a text is written in, it folds to the same.
+    #[test]
+    fn every_case_of_every_character_folds_to_the_same() {
+        // A character that is its own lower and upper case folds to itself.
+        let cased = |c: &char| !c.to_lowercase().eq([*c]) || !c.to_uppercase().eq([*c]);
+        for c in ('\0'..=char::MAX).filter(cased) {
+            let own = folded(&c.to_string());
+            assert_eq!(
+                folded(&c.to_lowercase().to_string()),
+                own,
+                "{c:?} in lower case"
+            );
+            assert_eq!(
+                folded(&c.to_uppercase().to_string()),
+                own,
+                "{c:?} in upper case"
+            );
+            assert_eq!(folded(&own), own, "{c:?} folded twice");
+        }
+    }
 }
