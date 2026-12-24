@@ -24,6 +24,8 @@ path update-and-signing ^crates/ft-update-(core|win)/src/|^crates/ft-launcher-wi
 path plugin-install ^crates/ft-plugin-store/src/(index|install|package|record|zip)\.rs$
 # Files kept on the user's disk: clipboard history, settings, backups, plug-in data.
 path persisted-format ^crates/ft-clip-core/src/(store/|settings\.rs$)|^crates/ft-clip-win/src/store/|^crates/ft-launcher-core/src/(persist|settings|user)\.rs$|^crates/ft-launcher-win/src/(storage|backup_disk|app/plugins/kept)\.rs$|^crates/ft-prefs-core/src/(backup|groups|journal|prefs)\.rs$|^crates/ft-actions-core/src/settings\.rs$
+# Signing in, the account's token, and the encryption of it and of what plug-ins keep.
+path account-and-encryption ^crates/ft-launcher-win/src/(account|sealed)\.rs$
 path system-hook ^crates/ft-launcher-win/src/(guard|takeback)\.rs$
 # Power calls, the Run key, and the tests that keep each in one file.
 path power-and-startup ^src/(power|autostart|gate)\.rs$
