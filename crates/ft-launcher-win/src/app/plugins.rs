@@ -2238,14 +2238,12 @@ impl Plugins {
         asked(plugins).find(|i| !self.is_withheld(&plugins[*i].id))
     }
 
-    /// Opens [`Plugins::asked`] with the whole text, less the question mark that would have summoned it, and returns
+    /// Opens [`Plugins::asked`] with the whole text, less a question mark at its beginning, and returns
     /// what the plug-in was given, as [`Plugins::open_row`] does.
     pub fn ask(&mut self, text: &str) -> Option<String> {
         let index = self.asked_index()?;
         let text = text.trim();
-        let plugins = self.runtime.plugins();
-        let marked = text.chars().next().is_some_and(|c| ASK_MARKS.contains(&c) && has_mark(&plugins[index], c));
-        let input = if marked { rest_of(plugins, text) } else { text.to_string() };
+        let input = text.strip_prefix(ASK_MARKS).unwrap_or(text).trim_start().to_string();
         self.open_index(index, &input).then_some(input)
     }
 
@@ -3284,6 +3282,10 @@ mod panel_tests {
             assert!(h.p.asked().is_none(), "its panel is open");
             assert_eq!(h.p.ask("again"), None);
         }
+        // Either mark goes, whichever of the two the plug-in has.
+        let mut h = scripted_among(vec![plugin("half", &["?"]), plugin("full", &["？"])], Box::new(|_, _| Ok(vec![])));
+        assert_eq!(h.p.ask("？ 天空").as_deref(), Some("天空"));
+        assert_eq!(h.p.open_plugin().map(|p| p.id.as_str()), Some("half"));
         let mut none = scripted_among(vec![plugin("volume", &["音量"])], Box::new(|_, _| Ok(vec![])));
         assert!(none.p.asked().is_none());
         assert_eq!(none.p.ask("rust"), None);

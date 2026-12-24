@@ -650,16 +650,12 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
         return false;
     }
     // Ctrl+Enter is Enter where it asks no plug-in: in a panel, on a blank box, or when none has a question mark as keyword.
-    let key = match key {
-        ui::Key::Ask if with(|a| a.ask_offered().is_some()).unwrap_or(false) => {
-            if !held {
-                open_plugin(plugins::Plugins::ask);
-            }
-            return true;
+    if key == ui::Key::Ask && with(|a| a.ask_offered().is_some()).unwrap_or(false) {
+        if !held {
+            open_plugin(plugins::Plugins::ask);
         }
-        ui::Key::Ask => ui::Key::Enter,
-        key => key,
-    };
+        return true;
+    }
     if open {
         match key {
             ui::Key::Escape | ui::Key::Backspace => {
@@ -667,12 +663,12 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
                     leave_panel();
                 }
             }
-            ui::Key::Enter => {
+            ui::Key::Enter | ui::Key::Ask => {
                 if !held {
                     with(|a| a.plugins.entered());
                 }
             }
-            ui::Key::Up | ui::Key::Down | ui::Key::Ask => {}
+            ui::Key::Up | ui::Key::Down => {}
         }
         return true;
     }
@@ -697,7 +693,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
             write_test_state();
             true
         }
-        ui::Key::Enter => match selected {
+        ui::Key::Enter | ui::Key::Ask => match selected {
             Some(row) => {
                 if !held {
                     open_plugin_row(row);
@@ -706,7 +702,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
             }
             None => false,
         },
-        ui::Key::Escape | ui::Key::Backspace | ui::Key::Ask => false,
+        ui::Key::Escape | ui::Key::Backspace => false,
     }
 }
 
