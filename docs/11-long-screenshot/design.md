@@ -72,7 +72,8 @@ is dropped.
   that tell anything have to move. Strips that show something else tell against it too, and as many of them as move are
   enough to drop the frame, unless that is lower than a quarter of the part, such as a small video. Bars above and below the
   part that moves are left out of that, but they can not take up more rows than it does. If they do, and the part is a
-  quarter of the frame or goes to an edge of it, the frame is dropped with a hint.
+  quarter of the frame or goes to an edge of it, the frame is dropped with a hint. So it is if what stays beside the part is
+  twice as wide or more, and the part is a quarter of the width.
 - **Rows that do not fit and are under nothing** may not be more than a sixth of the overlap, without those near its ends,
   where a page can shine through a bar.
 - **A distance of one row** counts only if no larger one holds and more strips moved than stayed. Browsers move columns that

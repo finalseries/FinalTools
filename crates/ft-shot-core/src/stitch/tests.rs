@@ -769,6 +769,37 @@ fn what_goes_away_covered_adds_up() {
     assert!(stitcher.covered());
 }
 
+/// Six rows went away, and ten are still there. Neither is much by itself.
+#[test]
+fn what_is_gone_and_what_is_still_covered_count_together() {
+    let view = |top: usize| {
+        drawn(240, |_, y| {
+            Some(if (4..24).contains(&y) {
+                5_000 + y
+            } else {
+                y + top
+            })
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(200)).unwrap();
+    assert_eq!(stitcher.feed(&view(210)), Ok(Step::Added(10)));
+    assert!(stitcher.covered());
+}
+
+/// A side bar twice as wide as the page. One strip that rolls is no page.
+#[test]
+fn a_narrow_page_beside_a_wide_bar_is_not_taken_for_still() {
+    for (from, step) in [(8, Step::Lost), (9, Step::Lost), (11, Step::Still)] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                Some(if strip < from { 5_000 + y } else { y + top })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(30)), Ok(step), "{from}");
+    }
+}
+
 /// One other pixel in the strip, far from what is over the page. The strip is
 /// no longer taken apart, but a part of the page is missing as before.
 #[test]

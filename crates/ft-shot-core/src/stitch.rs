@@ -52,7 +52,8 @@ struct Shift {
     sure: bool,
     /// How many strips show something else now that did not go along.
     another: usize,
-    /// Whether what stays above and below is higher than what went.
+    /// Whether what stays above and below is higher than what went, or what does
+    /// not go along beside it a lot wider.
     low: bool,
     /// Whether that can be a page all the same: it goes to an edge of the frame,
     /// or is a quarter of it. Else it is more likely something that plays.
@@ -102,7 +103,7 @@ impl Spread {
 /// What the distances of one kind come to.
 enum Best {
     None,
-    /// One that is lower than its bars, and can be the page.
+    /// One that is less than what stays around it, and can be the page.
     Low,
     /// More than one can be the page.
     Doubt,
@@ -144,8 +145,8 @@ struct Join {
     covered: Covered,
     /// How many rows of each strip went away with something over the page.
     gone: [usize; STRIPS],
-    /// Whether there is one that can still come up.
-    open: bool,
+    /// How many rows of each can still come up.
+    open: [usize; STRIPS],
 }
 
 pub struct Stitcher {
@@ -162,8 +163,8 @@ pub struct Stitcher {
     gone: [usize; STRIPS],
     /// Whether something beside the page went its own way.
     beside: bool,
-    /// The same for a part in these rows.
-    open: bool,
+    /// The same for these rows, for which more can come up.
+    open: [usize; STRIPS],
     max_bytes: usize,
 }
 
@@ -775,7 +776,8 @@ impl<'a> Pair<'a> {
         shift.another = another;
         let moving = shift.wide();
         if against >= 2 * moving {
-            return Ok(None);
+            shift.low = true;
+            shift.page &= moving * 4 >= STRIPS;
         }
         // After a long way, most of the frame has no place in the other one. If
         // it looks as before there, and is a lot more, then only the edges are
@@ -1181,11 +1183,10 @@ impl<'a> Pair<'a> {
         }));
         // A few rows are the edge of a scroll bar or the like. What is at the
         // bottom of the last frame belongs there, as at the top of the first.
-        let open = (0..STRIPS).any(|s| {
+        let open = std::array::from_fn(|s| {
             let rows = 0..height - foot[s];
             rows.filter(|&y| now[y][s] == From::Bar || covered[y][s] || y >= shared && hidden(y, s))
                 .count()
-                >= PROOF
         });
         Ok(Some(Join {
             seam,
@@ -1260,7 +1261,7 @@ impl Stitcher {
             covered,
             gone: [0; STRIPS],
             beside: false,
-            open: false,
+            open: [0; STRIPS],
             max_bytes: MAX_BYTES,
         })
     }
@@ -1285,7 +1286,8 @@ impl Stitcher {
     /// whether something beside the page went its own way, so that a part of it
     /// can be missing.
     pub fn covered(&self) -> bool {
-        self.beside || self.open || self.gone.iter().any(|&rows| rows >= PROOF)
+        let mut rows = self.gone.iter().zip(&self.open);
+        self.beside || rows.any(|(gone, open)| gone + open >= PROOF)
     }
 
     /// An error leaves the picture as it was.
