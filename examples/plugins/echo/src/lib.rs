@@ -390,7 +390,7 @@ impl Echo {
             children.push(Node { id: "clear".into(), kind: Kind::Button { label: "清空".into(), enabled: true, strong: false } });
         }
         if self.picture {
-            children.push(Node { id: "picture".into(), kind: Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "sent".into(), large: false } });
+            children.push(Node { id: "picture".into(), kind: Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "sent".into(), large: false, spots: vec![] } });
         }
         Tree { root: Node { id: "root".into(), kind: Kind::Column { children } } }
     }
