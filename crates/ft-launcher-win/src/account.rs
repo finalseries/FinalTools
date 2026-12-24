@@ -163,7 +163,7 @@ impl Site {
         format!("{}/settings", self.origin)
     }
 
-    fn ask(&self, method: Method, path: &str, token: Option<&str>, body: Option<&Value>, longest: usize, cancelled: &dyn Fn() -> bool) -> Result<(u16, Vec<u8>), Why> {
+    fn ask(&self, method: Method, path: &str, token: Option<&str>, body: Option<&Value>, longest: usize) -> Result<(u16, Vec<u8>), Why> {
         let target = url::parse(&format!("{}/api/app-login/{path}", self.origin)).ok_or(Why::Site)?;
         let mut headers = Vec::new();
         if let Some(token) = token {
@@ -173,9 +173,8 @@ impl Site {
             headers.push(Header { name: "Content-Type".into(), value: "application/json".into() });
         }
         let body = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
-        match plugin_request(&target, method, &headers, &body, &self.user_agent, PATIENCE, &|size| size <= longest, cancelled) {
+        match plugin_request(&target, method, &headers, &body, &self.user_agent, PATIENCE, &|size| size <= longest, &|| false) {
             Ok(r) => Ok((r.status, r.body)),
-            Err(_) if cancelled() => Err(Why::Cancelled),
             Err(e) => {
                 log(&format!("account: no answer to {path} ({e:?})"));
                 Err(Why::Offline)
@@ -192,7 +191,7 @@ impl Site {
             return Err(Why::Denied);
         };
         // Not ended by a cancel: the site gives the token once, and one that came must be signed out, not lost.
-        let answered = self.ask(Method::Post, "token", None, Some(&json!({ "code": code, "verifier": door.verifier })), MAX_ANSWER, &|| false);
+        let answered = self.ask(Method::Post, "token", None, Some(&json!({ "code": code, "verifier": door.verifier })), MAX_ANSWER);
         let got = match answered {
             Ok((200, answer)) => token_and_profile(&answer).ok_or(Why::Site),
             Ok((status, _)) => {
@@ -214,7 +213,7 @@ impl Site {
 
     /// Asks the site whose token it is now, and for the picture when it is another one or never came.
     pub fn look_again(&self, kept: &Kept) -> Standing {
-        let mut profile = match self.ask(Method::Get, "me", Some(&kept.token), None, MAX_ANSWER, &|| false) {
+        let mut profile = match self.ask(Method::Get, "me", Some(&kept.token), None, MAX_ANSWER) {
             Ok((200, answer)) => match serde_json::from_slice(&answer).ok().as_ref().and_then(profile) {
                 Some(p) => p,
                 None => return Standing::Unknown,
@@ -242,12 +241,12 @@ impl Site {
     /// Tells the site to forget the token. False when it did not say it has.
     fn sign_out(&self, token: &str) -> bool {
         // A token the site does not know is one it has forgotten.
-        matches!(self.ask(Method::Post, "sign-out", Some(token), None, MAX_ANSWER, &|| false), Ok((200 | 401, _)))
+        matches!(self.ask(Method::Post, "sign-out", Some(token), None, MAX_ANSWER), Ok((200 | 401, _)))
     }
 
     /// The picture, when what came can be shown as one.
     fn picture(&self, token: &str) -> Option<Vec<u8>> {
-        match self.ask(Method::Get, "avatar", Some(token), None, MAX_PICTURE, &|| false) {
+        match self.ask(Method::Get, "avatar", Some(token), None, MAX_PICTURE) {
             Ok((200, bytes)) if Picture::from_sent(&bytes).is_some() => Some(bytes),
             _ => None,
         }

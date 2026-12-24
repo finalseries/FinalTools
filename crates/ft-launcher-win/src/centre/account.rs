@@ -74,13 +74,17 @@ struct Account {
     asked: Option<Instant>,
     /// What an earlier run kept is being read: until then it is not known whether the person is signed in.
     reading: bool,
+    /// It could not be begun: the window's next opening tries again.
+    unread: bool,
     /// A look asked for meanwhile, by the age it allows.
     look: Option<Duration>,
+    /// Counts the tries at the browser, and the sign-ins that ended: only the last one's failure is said.
+    tries: u32,
 }
 
 impl Account {
     fn new(site: Option<Site>, store: Store) -> Account {
-        Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, look: None }
+        Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, unread: false, look: None, tries: 0 }
     }
 
     /// The site was not told of the sign-out; a file that could not be deleted is still said.
@@ -88,8 +92,10 @@ impl Account {
         self.said = Some(if self.said == Some(text::NOT_FORGOTTEN) { text::NEITHER } else { text::NOT_TOLD });
     }
 
-    fn tries_the_browser(&mut self) {
+    fn tries_the_browser(&mut self) -> u32 {
+        self.tries += 1;
         self.said = self.said.filter(|s| *s != text::NO_BROWSER);
+        self.tries
     }
 
     fn can_sign_in(&self) -> bool {
@@ -105,7 +111,7 @@ enum News {
     Changed(Kept, Option<Picture>),
     Gone,
     NotTold,
-    NoBrowser,
+    NoBrowser(u32),
 }
 
 thread_local! {
@@ -173,9 +179,7 @@ pub fn start() {
                 (k, p)
             })))
         });
-        if !started {
-            with(|a| a.reading = false);
-        }
+        with(|a| a.unread = !started);
     }
 }
 
@@ -183,6 +187,9 @@ pub fn start() {
 pub fn opened() {
     // What the window could not be told of.
     arrived();
+    if with(|a| a.unread) == Some(true) {
+        start();
+    }
     look_again(OPENED);
 }
 
@@ -244,11 +251,13 @@ pub fn arrived() -> bool {
                     }
                 }
                 News::SignedIn(k, p) => {
+                    a.tries += 1;
                     a.said = keep(&a.store, &k);
                     a.asked = Some(Instant::now());
                     a.state = State::In(k, p);
                 }
                 News::Failed(why) => {
+                    a.tries += 1;
                     a.state = State::Out;
                     a.said = match why {
                         Why::Offline => Some(text::OFFLINE),
@@ -268,7 +277,8 @@ pub fn arrived() -> bool {
                     a.state = State::Out;
                 }
                 News::NotTold => a.not_told(),
-                News::NoBrowser => a.said = Some(text::NO_BROWSER),
+                News::NoBrowser(n) if n == a.tries => a.said = Some(text::NO_BROWSER),
+                News::NoBrowser(_) => {}
             }
         }
     });
@@ -299,11 +309,11 @@ fn forget(store: &Store) -> Option<&'static str> {
 
 /// Opens `address`, made by [`Site`], in the person's browser. That an earlier try did not is no longer said.
 fn browse(turn: u32, address: String) {
-    with(Account::tries_the_browser);
+    let Some(n) = with(Account::tries_the_browser) else { return };
     let started = aside(turn, move |tell| {
         let _com = Apartment::enter();
         if !matches!(open(&address), Outcome::Done) {
-            tell(News::NoBrowser);
+            tell(News::NoBrowser(n));
         }
     });
     if !started {
@@ -571,10 +581,18 @@ mod tests {
     fn another_try_at_the_browser_takes_back_that_it_did_not_open() {
         alone(|| {
             waiting();
-            hear(1, News::NoBrowser);
-            assert!(shown().contains(&kit::warn(text::NO_BROWSER)));
-            with(Account::tries_the_browser);
-            assert!(!shown().contains(&kit::warn(text::NO_BROWSER)));
+            let no_browser = || shown().contains(&kit::warn(text::NO_BROWSER));
+            let first = with(Account::tries_the_browser).unwrap();
+            hear(1, News::NoBrowser(first));
+            assert!(no_browser());
+            let second = with(Account::tries_the_browser).unwrap();
+            assert!(!no_browser());
+            hear(1, News::NoBrowser(first));
+            assert!(!no_browser(), "the first one's failure comes late");
+            // Nor does it hide what the sign-in said of itself.
+            hear(1, News::SignedIn(account::kept_for_tests("夜羽"), None));
+            hear(1, News::NoBrowser(second));
+            assert!(shown().contains(&kit::warn(text::NOT_KEPT)));
         });
     }
 

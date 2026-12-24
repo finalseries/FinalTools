@@ -1011,6 +1011,8 @@ fn arrive() {
     } else {
         put(hwnd, way.to);
         WAY.with(|w| w.set(None));
+        // From here on it is a window as any other: minimised and brought back as the system does.
+        system_fades(hwnd, true);
         dirty();
         draw_now(hwnd);
     }
