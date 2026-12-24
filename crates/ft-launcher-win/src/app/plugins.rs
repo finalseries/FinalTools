@@ -3922,7 +3922,7 @@ mod panel_tests {
         std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe")).unwrap()
     }
 
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/plugins/echo/built.rs"));
+    include!("../../../../examples/plugins/echo/built.rs");
 
     /// The example plug-in's program, built once per test run.
     pub(super) fn echo_program() -> &'static Path {
