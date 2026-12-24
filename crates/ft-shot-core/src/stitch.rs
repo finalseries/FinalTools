@@ -487,6 +487,7 @@ impl<'a> Pair<'a> {
             return Ok(None);
         };
         let stays = self.staying(up, first, last)?;
+        let moving = shift.moving;
         // The votes came from all strips, and can be from others only. Many
         // cells of one row are one proof.
         let mut proof = Vec::new();
@@ -498,6 +499,7 @@ impl<'a> Pair<'a> {
             self.suggests(s, |by, y| proof[y] |= by == up as isize)?;
         }
         let proof = proof.into_iter().filter(|p| *p).count();
+        let whole = |a: &Row, b: &Row| (0..STRIPS).all(|s| !moving[s] || a[s] == b[s]);
         // Rows of another colour count here, and not in a single strip: there
         // can be more of them under a bar that the page shines through.
         let gone = (up..height).filter(|&y| {
@@ -507,7 +509,9 @@ impl<'a> Pair<'a> {
             };
             of(&|s| self.gone(y, up, s)) > of(&|s| self.agrees(y, up, s) == Some(true))
         });
-        if proof < PROOF || gone.count() > last + 1 - first {
+        // Blank rows of the same colour as well: a page is not all text.
+        let like = (up..height).filter(|&y| whole(&self.old[y], &self.new[y - up]));
+        if proof < PROOF || gone.count() > like.count() {
             return Ok(None);
         }
         // A band that rolls has more above and below it that stays than bars
@@ -534,7 +538,14 @@ impl<'a> Pair<'a> {
         // to what both frames share, tells nothing about its strips.
         let (mut against, mut others) = (0, 0);
         for s in (0..STRIPS).filter(|&s| !shift.moving[s]) {
-            let gone = Spread::of(part.clone().filter(|&y| self.gone(y, up, s)));
+            // After a long way there are rows between those that both frames
+            // share. If they are not as before there, that can be another page.
+            let between = |y: usize| {
+                let (old, new) = (self.old[y][s], self.new[y][s]);
+                y > last && y < first + up && old != new && !(old.flat && new.flat)
+            };
+            let gone = |&y: &usize| self.gone(y, up, s) || between(y);
+            let gone = Spread::of(part.clone().filter(gone));
             against += usize::from(side(s) || page(&gone));
             others += gone.rows;
         }
@@ -556,7 +567,6 @@ impl<'a> Pair<'a> {
         }
         // Whole rows tell more than their cells do: each cell can be as the one
         // `up` rows away, and the row be another one.
-        let whole = |a: &Row, b: &Row| (0..STRIPS).all(|s| !shift.moving[s] || a[s] == b[s]);
         let still = |&y: &usize| {
             let (old, new) = (&self.old[y], &self.new[y]);
             let above = y >= first + up && !whole(old, &self.new[y - up]);

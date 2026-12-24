@@ -646,6 +646,37 @@ fn a_line_on_a_page_of_another_colour_is_no_overlap() {
     }
 }
 
+/// Two lines in common, far apart, are not more of an overlap than one.
+#[test]
+fn two_lines_on_a_page_of_another_colour_are_no_overlap() {
+    let view = |top: usize, ground: u8| {
+        let line = |p: usize| (60..68).contains(&p) || (232..240).contains(&p);
+        let mut frame = drawn(240, |_, y| line(y + top).then_some(y + top));
+        for (i, pixel) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if !line(i / W + top) {
+                *pixel = [ground, ground, ground, 255];
+            }
+        }
+        frame
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0, 255)).unwrap();
+    assert_eq!(stitcher.feed(&view(60, 0)), Ok(Step::Lost));
+}
+
+/// The side bar is slower, so it has an overlap when the page has none left.
+#[test]
+fn a_slow_side_bar_does_not_speak_for_a_page_that_is_gone() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| match (strip, y) {
+            (0, _) => Some(5_000 + y + top / 2),
+            (_, 40..200) => Some(y + top),
+            _ => None,
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost));
+}
+
 /// A table whose rows are alike went 24 rows. Something small went 8.
 #[test]
 fn a_table_does_not_follow_what_moves_beside_it() {
