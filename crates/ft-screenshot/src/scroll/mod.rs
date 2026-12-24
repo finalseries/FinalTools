@@ -3,7 +3,9 @@
 //! program anything. The screen stays live, so the border and the bar are
 //! windows of their own beside the region, which never take the focus.
 mod bar;
+mod preview;
 mod progress;
+mod reader;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +22,7 @@ use ft_shot_core::{
     wire::State,
 };
 use progress::{Progress, Status};
+use reader::{Frame, Reader};
 use std::{cell::Cell, sync::OnceLock};
 use windows::{
     core::{s, w, PCWSTR},
@@ -37,8 +40,8 @@ use windows::{
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.Scroll");
 const TIMER: usize = 1;
 const ESCAPE: i32 = 1;
-/// Between the end of one frame and the start of the next, in milliseconds.
-const REST: u64 = 10;
+/// Between two pictures of the preview, in milliseconds.
+const PREVIEW: u64 = 80;
 /// Of a side of the region. Less leaves too little to compare.
 const LEAST: i32 = 64;
 
@@ -97,6 +100,12 @@ pub struct Scrolling {
     /// What was missing when 完成 was last pressed and refused. The bar can
     /// have failed to show it, and the second press counts all the same.
     asked: Option<Status>,
+    reader: Reader,
+    /// None if there is no room, or if it would be in the frames.
+    preview: Option<(preview::Place, Window)>,
+    /// The length of the picture in it, and whether the end was lost.
+    previewed: Option<(usize, bool)>,
+    /// When it can be drawn again.
     next: u64,
 }
 
@@ -136,6 +145,14 @@ impl Scrolling {
         if place.inside && left_out.is_err() {
             return Err(Notice::CaptureFailed);
         }
+        let preview = preview::place(&layout, region, place.rect).and_then(|at| {
+            // The wheel goes through it, to the page below.
+            let window = Window::new(CLASS, WS_EX_TOPMOST | WS_EX_TRANSPARENT).ok()?;
+            let left_out =
+                unsafe { SetWindowDisplayAffinity(window.hwnd(), WDA_EXCLUDEFROMCAPTURE) };
+            let clear = !at.inside || can_leave_out() && left_out.is_ok();
+            clear.then_some((at, window))
+        });
         DOWN.set(None);
         CHOICE.set(None);
         PLACE.set(Some(place));
@@ -150,6 +167,9 @@ impl Scrolling {
             escape: false,
             shown: None,
             asked: None,
+            reader: Reader::new(region)?,
+            preview,
+            previewed: None,
             next: 0,
         };
         unsafe {
@@ -196,13 +216,15 @@ impl Scrolling {
             }
         }
         let finish = CHOICE.take() == Some(Button::Finish);
-        if finish || crate::now() >= self.next {
-            let seen = self.read()?;
-            if finish && !seen {
-                // What was scrolled since then would be missing.
-                self.progress.missed(crate::now());
-            }
-            self.next = crate::now() + REST;
+        // What was read before the button was pressed comes first. No more than
+        // that: new ones can come faster than they are added, and the button has
+        // to work all the same.
+        for frame in self.reader.waiting() {
+            self.follow(frame)?;
+        }
+        if finish && !self.read()? {
+            // What was scrolled since then would be missing.
+            self.progress.missed(crate::now());
         }
         if finish {
             let known = [self.shown.as_ref(), self.asked.as_ref()];
@@ -218,14 +240,26 @@ impl Scrolling {
         }
         // The picture is worth more than what the bar says. It tries again.
         let _ = self.show_status();
+        let _ = self.show_preview();
         Ok(false)
     }
 
-    /// Whether there was a frame to look at.
+    fn follow(&mut self, frame: Frame) -> Result<(), Notice> {
+        let now = crate::now();
+        match frame {
+            Frame::New(pixels) => return self.progress.frame(&pixels, now),
+            Frame::Same => self.progress.same(now),
+            Frame::Failed => self.progress.missed(now),
+            Frame::Away => (),
+        }
+        Ok(())
+    }
+
+    /// The view as it is now. Whether there was a frame to look at.
     fn read(&mut self) -> Result<bool, Notice> {
         match capture::read(self.region) {
             Ok(Some(pixels)) => {
-                self.progress.frame(pixels.as_ref(), crate::now())?;
+                self.progress.last_frame(pixels.as_ref(), crate::now())?;
                 Ok(true)
             }
             // The lock screen or a prompt for rights. It goes on after that.
@@ -262,6 +296,24 @@ impl Scrolling {
             show(&self.bar, self.place.rect, &pixels)?;
             self.shown = Some(status.clone());
         }
+        Ok(())
+    }
+
+    fn show_preview(&mut self) -> Result<(), Notice> {
+        let (Some((place, window)), Some(picture)) = (&self.preview, self.progress.picture())
+        else {
+            return Ok(());
+        };
+        let now = crate::now();
+        let state = Some((picture.bgra.len(), self.progress.lost()));
+        if self.previewed == state || now < self.next {
+            return Ok(());
+        }
+        // Also if it fails, or it would be tried with every frame.
+        self.next = now + PREVIEW;
+        let pixels = place.paint(picture, self.progress.lost())?;
+        show(window, place.rect, &pixels)?;
+        self.previewed = state;
         Ok(())
     }
 }

@@ -297,3 +297,98 @@ fn progress_says_what_to_do_and_keeps_the_picture_until_it_is_pinned() {
     assert!(output.bgra[..SIDE * SIDE * 4] == page(500));
     assert!(output.bgra[150 * SIDE * 4..] == page(650));
 }
+
+#[test]
+fn the_preview_is_beside_the_region_or_over_a_wide_one() {
+    let screen = rect(0, 0, 2560, 1440);
+    for dpi in [96, 120, 144] {
+        let layout = layout(&[(screen, dpi)]);
+        for (region, inside) in [
+            (rect(400, 200, 1600, 1100), false),
+            // Up to the right edge, then low, then all of it.
+            (rect(700, 200, 2560, 1100), false),
+            (rect(700, 900, 1500, 980), false),
+            (screen, true),
+        ] {
+            let bar = place(&layout, region).unwrap().rect;
+            let p = preview::place(&layout, region, bar).unwrap();
+            assert_eq!(p.inside, inside, "{region:?} at {dpi}");
+            assert_eq!(p.rect.intersection(screen), Some(p.rect));
+            assert_eq!(p.rect.intersection(bar), None);
+            assert_eq!(p.rect.intersection(region).is_some(), inside);
+        }
+    }
+    // No room beside it, and it would hide most of it.
+    let narrow = layout(&[(rect(0, 0, 480, 900), 96)]);
+    let region = rect(20, 0, 460, 800);
+    let bar = place(&narrow, region).unwrap().rect;
+    assert_eq!(preview::place(&narrow, region, bar), None);
+}
+
+#[test]
+fn the_preview_shows_the_end_of_the_picture_and_where_to_go_back_to() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let place = preview::Place {
+        rect: rect(0, 0, 200, 400),
+        dpi: 96,
+        inside: false,
+    };
+    // Red, and green from row 9_000 on.
+    let picture = |rows: usize| -> Vec<u8> {
+        let row = |y| {
+            if y < 9_000 {
+                [0, 0, 255, 255]
+            } else {
+                [0, 255, 0, 255]
+            }
+        };
+        (0..rows).flat_map(|y| row(y).repeat(1_000)).collect()
+    };
+    let paint = |bgra: &[u8], lost| {
+        let picture = preview::Picture { width: 1_000, bgra };
+        place.paint(picture, lost).unwrap()
+    };
+    let at = |of: &[u8], x: usize, y: usize| -> [u8; 4] {
+        of[(y * 200 + x) * 4..][..4].try_into().unwrap()
+    };
+    let long = paint(&picture(10_000), false);
+    // 188 pixels for 1000, so the last 1000 rows are the last 188 of 388.
+    assert_eq!(at(&long, 100, 390), [0, 255, 0, 255]);
+    assert_eq!(at(&long, 100, 210), [0, 255, 0, 255]);
+    assert_eq!(at(&long, 100, 202), [0, 0, 255, 255]);
+    assert_eq!(at(&long, 0, 0)[3], 0);
+    // A short one begins at the top, and nothing is below it.
+    let short = paint(&picture(500), false);
+    assert_eq!(at(&short, 100, 50), [0, 0, 255, 255]);
+    assert_eq!(at(&short, 100, 200), at(&short, 100, 300));
+    for rows in [1, 500, 10_000] {
+        assert!(paint(&picture(rows), true) != paint(&picture(rows), false));
+    }
+}
+
+#[test]
+fn the_reader_hands_over_every_frame_in_order_and_ends() {
+    let mut views = [Some(1), Some(1), None, Some(1), Some(2), Some(3)].into_iter();
+    let read = move || match views.next() {
+        Some(view) => Ok(view.map(|n| vec![n; 12])),
+        None => Err(Notice::CaptureFailed),
+    };
+    let reader = Reader::with(read).unwrap();
+    let mut seen = String::new();
+    while !seen.contains("FF") {
+        for frame in reader.waiting() {
+            match frame {
+                Frame::New(pixels) => seen += &pixels[0].to_string(),
+                Frame::Same => seen.push('='),
+                Frame::Away => seen.push('-'),
+                Frame::Failed => seen.push('F'),
+            }
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen.starts_with("1=-=23FF"), "{seen}");
+    // It waits for room by now, and must not wait for ever.
+    drop(reader);
+}

@@ -29,12 +29,12 @@ pub struct Place {
     pub inside: bool,
 }
 
-fn px(dpi: u32, n: i32) -> i32 {
+pub fn px(dpi: u32, n: i32) -> i32 {
     (dpi as i32 * n + 48) / 96
 }
 
 /// The picture being made can have taken nearly all the memory.
-fn filled(pixel: [u8; 4], count: usize) -> Result<Vec<u8>, Notice> {
+pub fn filled(pixel: [u8; 4], count: usize) -> Result<Vec<u8>, Notice> {
     let mut pixels = Vec::new();
     pixels
         .try_reserve_exact(count * 4)
@@ -43,13 +43,27 @@ fn filled(pixel: [u8; 4], count: usize) -> Result<Vec<u8>, Notice> {
     Ok(pixels)
 }
 
-fn sized(left: i32, top: i32, (w, h): (i32, i32)) -> DesktopRect {
+pub fn sized(left: i32, top: i32, (w, h): (i32, i32)) -> DesktopRect {
     DesktopRect {
         left,
         top,
         right: left + w,
         bottom: top + h,
     }
+}
+
+/// Cuts the corners off. The shape comes from the same edge that an outline
+/// with this radius follows.
+pub fn rounded(pixels: &mut [u8], (w, h): (usize, usize), radius: f32) -> Result<(), Notice> {
+    let mut shape = filled([0; 4], w * h)?;
+    let mut canvas = Canvas::new(w, h, &mut shape).ok_or(Notice::CaptureFailed)?;
+    canvas.fill(Rect::new(0., 0., w as f32, h as f32), radius, WHITE, 1.);
+    let cover = shape.as_chunks::<4>().0;
+    for (pixel, cover) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(cover) {
+        let a = u16::from(cover[0]);
+        *pixel = pixel.map(|c| ((u16::from(c) * a + 127) / 255) as u8);
+    }
+    Ok(())
 }
 
 /// On the monitor that shows most of the region: below it, above it or at a
@@ -165,15 +179,7 @@ impl Place {
         }
         let rest = Rect::new(0., 0., buttons[0].1.left as f32, h as f32);
         write(&mut canvas, rest, text, false)?;
-        // The shape comes from the same edge that the outline follows.
-        let mut shape = filled([0; 4], w * h)?;
-        let mut canvas = Canvas::new(w, h, &mut shape).ok_or(Notice::CaptureFailed)?;
-        canvas.fill(whole, radius, WHITE, 1.);
-        let cover = shape.as_chunks::<4>().0;
-        for (pixel, cover) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(cover) {
-            let a = u16::from(cover[0]);
-            *pixel = pixel.map(|c| ((u16::from(c) * a + 127) / 255) as u8);
-        }
+        rounded(&mut pixels, (w, h), radius)?;
         Ok(pixels)
     }
 }

@@ -286,10 +286,10 @@ fn drawn(height: usize, ink: impl Fn(usize, usize) -> Option<usize>) -> Vec<u8> 
     let pixel = |i: usize| {
         let (strip, y) = (i % W * STRIPS / W, i / W);
         let number = ink(strip, y).filter(|_| i % 5 < 3)?;
-        Some(
-            0xff00_0000
-                | ((number as u32).wrapping_mul(0x9e37) + strip as u32 * 0x1357) & 0x00ff_ffff,
-        )
+        // Mixed well, or rows at some distances would nearly be the same.
+        let mixed = (number as u32 * 12 + strip as u32).wrapping_mul(0x9e37_79b9);
+        let mixed = (mixed ^ mixed >> 15).wrapping_mul(0x85eb_ca6b);
+        Some(0xff00_0000 | mixed >> 8)
     };
     let pixels: Vec<_> = (0..W * height).map(|i| pixel(i).unwrap_or(WHITE)).collect();
     bytes(&pixels)
@@ -1694,4 +1694,155 @@ fn narrow_and_blank_frames_are_no_trouble() {
         assert_eq!(stitcher.feed(&blank), Ok(Step::Still));
         assert_eq!(finish(stitcher), (w, 50, blank));
     }
+}
+
+/// A page as `Page` has it, drawn a part of a row further down, and the numbers
+/// of a few pixels a bit off.
+fn drawn_anew(page: &Page, top: usize, eighths: u32, seed: u64) -> Vec<u8> {
+    let (mut view, below) = (page.view(top, H), page.view(top + 1, H));
+    let mut rng = Rng(seed);
+    for (a, b) in view.iter_mut().zip(below) {
+        *a = ((u32::from(*a) * (8 - eighths) + u32::from(b) * eighths + 4) / 8) as u8;
+        if rng.below(20) == 0 {
+            *a = a.saturating_sub(rng.below(3) as u8);
+        }
+    }
+    view
+}
+
+/// Text between two pixels while it scrolls. Every frame is unlike the page.
+#[test]
+fn a_page_that_is_drawn_anew_with_every_frame_goes_on() {
+    for seed in 1..=3 {
+        let page = Page::new(W, 1500, Lines::Text, seed, BARS);
+        let mut stitcher = Stitcher::new(W, H, &page.view(0, H)).unwrap();
+        for (i, top) in (31..=1023).step_by(31).enumerate() {
+            let step = stitcher.feed(&drawn_anew(&page, top, i as u32 % 2, i as u64 + 1));
+            assert!(matches!(step, Ok(Step::Near | Step::Added(_))), "{step:?}");
+        }
+        // At rest it is sharp, and as far down as the page is.
+        stitcher.feed(&page.view(1054, H)).unwrap();
+        stitcher.rest().unwrap();
+        assert_eq!(stitcher.height(), 1054 + H);
+        let (_, _, picture) = finish(stitcher);
+        let end = page.view(1054, H);
+        assert!(picture[picture.len() - H * W * 2..] == end[H * W * 2..]);
+    }
+}
+
+#[test]
+fn what_is_only_near_is_added_when_nothing_better_comes() {
+    let page = Page::new(W, 900, Lines::Text, 5, Chrome::default());
+    let near = |top| drawn_anew(&page, top, 3, 9);
+    let start = || Stitcher::new(W, H, &page.view(0, H)).unwrap();
+    let mut stitcher = start();
+    assert_eq!(stitcher.rest(), Ok(Step::Still));
+    assert_eq!(stitcher.feed(&near(40)), Ok(Step::Near));
+    assert_eq!(stitcher.height(), H);
+    // The screen has not changed since.
+    assert_eq!(stitcher.rest(), Ok(Step::Added(40)));
+    assert_eq!(stitcher.rest(), Ok(Step::Still));
+    // The end of the picture.
+    let mut stitcher = start();
+    assert_eq!(stitcher.feed_last(&near(40)), Ok(Step::Added(40)));
+    // It fits better a moment later.
+    let mut stitcher = start();
+    assert_eq!(stitcher.feed(&near(40)), Ok(Step::Near));
+    assert_eq!(stitcher.feed(&page.view(41, H)), Ok(Step::Added(41)));
+    assert!(finish(stitcher).2 == page.view(0, H + 41));
+    // Only the frame between them shows how they belong together.
+    let mut stitcher = start();
+    assert_eq!(stitcher.feed(&near(90)), Ok(Step::Near));
+    assert_eq!(stitcher.feed(&near(290)), Ok(Step::Added(290)));
+    assert_eq!(stitcher.height(), H + 290);
+}
+
+/// Up to a third of the frame, in the middle of the page: that is more than a
+/// distance may leave open which has to fit pixel for pixel.
+#[test]
+fn a_wide_video_that_scrolls_along_does_not_stop_it() {
+    let page = Page::new(W, 1200, Lines::Text, 21, Chrome::default());
+    let view = |top: usize, shown: u32| {
+        let mut view = page.view(top, H);
+        let mut rng = Rng(u64::from(shown) + 5);
+        for (i, pixel) in view.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % W, i / W + top);
+            if (60..240).contains(&x) && (230..320).contains(&y) {
+                let shade = (x as u32 / 12 * 31 + y as u32 / 12 * 57 + shown * 83) % 256;
+                let color = (shade * 0x01_01_01 + rng.below(3) as u32) | 0xff00_0000;
+                *pixel = color.to_le_bytes();
+            }
+        }
+        view
+    };
+    let mut stitcher = Stitcher::new(W, H, &view(0, 0)).unwrap();
+    for (i, top) in (40..=600).step_by(40).enumerate() {
+        let step = stitcher.feed(&view(top, i as u32 + 1));
+        assert!(matches!(step, Ok(Step::Near | Step::Added(_))), "{step:?}");
+    }
+    stitcher.rest().unwrap();
+    assert_eq!(stitcher.height(), H + 600);
+}
+
+/// The row under the pointer has another ground, before and after.
+#[test]
+fn a_row_under_the_pointer_does_not_stop_it() {
+    let page = Page::new(W, 1200, Lines::Text, 8, Chrome::default());
+    let view = |top: usize| {
+        let mut view = page.view(top, H);
+        let row = (top + 150) / 48 * 48;
+        for (i, pixel) in view.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if (row..row + 48).contains(&(i / W + top)) && (20..280).contains(&(i % W)) {
+                *pixel = pixel.map(|c| (u32::from(c) * 9 / 10) as u8);
+            }
+        }
+        view
+    };
+    let mut stitcher = Stitcher::new(W, H, &view(0)).unwrap();
+    for top in (60..=780).step_by(60) {
+        let step = stitcher.feed(&view(top));
+        assert!(matches!(step, Ok(Step::Near | Step::Added(_))), "{step:?}");
+    }
+    stitcher.rest().unwrap();
+    assert_eq!(stitcher.height(), H + 780);
+}
+
+/// To allow for differences must not make two parts of a page one. The lines
+/// of the table fit in many places.
+#[test]
+fn views_with_nothing_in_common_are_not_near_either() {
+    for lines in [Lines::Text, Lines::Table, Lines::Same] {
+        let mut page = Page::new(W, 2400, lines, 17, Chrome::default());
+        if lines != Lines::Text {
+            for (i, pixel) in page.pixels.iter_mut().enumerate() {
+                if (i / W).is_multiple_of(2 * LINE) {
+                    *pixel = 0xffd0_d0d0;
+                }
+            }
+        }
+        let mut rng = Rng(3);
+        for _ in 0..15 {
+            let (from, to) = (rng.below(800), 1200 + rng.below(800));
+            let mut stitcher = Stitcher::new(W, H, &page.view(from, H)).unwrap();
+            let step = stitcher.feed_last(&drawn_anew(&page, to, 3, 7));
+            assert_eq!(step, Ok(Step::Lost), "{from} {to}");
+        }
+    }
+}
+
+#[test]
+fn a_view_far_above_is_behind_and_not_lost() {
+    let page = Page::new(W, 2400, Lines::Text, 6, Chrome::default());
+    let mut stitcher = Stitcher::new(W, H, &page.view(0, H)).unwrap();
+    for top in (100..=1800).step_by(100) {
+        assert_eq!(stitcher.feed(&page.view(top, H)), Ok(Step::Added(100)));
+    }
+    // One of the earlier frames is looked at with each.
+    let mut found =
+        |top: usize| (0..30).any(|_| stitcher.feed(&page.view(top, H)) == Ok(Step::Behind));
+    assert!(found(420));
+    assert!(found(1300));
+    assert!(!found(2100));
+    assert_eq!(stitcher.feed(&page.view(1850, H)), Ok(Step::Added(50)));
+    assert!(finish(stitcher).2 == page.view(0, 1850 + H));
 }
