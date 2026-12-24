@@ -84,6 +84,14 @@ fn ordinary_text_stays_readable() {
     assert_eq!(md(&["- ", "[ ] ", "# "]), "-\n- [ ]\n#\n");
 }
 
+/// `-` right under a paragraph would make the paragraph a heading.
+#[test]
+fn an_empty_item_after_text() {
+    assert_eq!(md(&["正文", "- ", "- "]), "正文\n\n-\n-\n");
+    assert_eq!(md(&["<7>", "- "]), "![](<图/1.png>)\n\n-\n");
+    assert_eq!(md(&["正文", "- a", "- ", "[ ] "]), "正文\n- a\n-\n- [ ]\n");
+}
+
 #[test]
 fn file_names_windows_takes() {
     for (name, file) in [

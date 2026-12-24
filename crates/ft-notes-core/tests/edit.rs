@@ -162,6 +162,15 @@ fn backspace_leaves_a_list_then_joins_the_lines() {
 }
 
 #[test]
+fn an_empty_line_goes_and_the_line_after_it_stays_as_it_is() {
+    check(&["|", "[x] "], forward, &["[x] |"]);
+    check(&["- ", "|"], back, &["|"]);
+    let mut e = editor(&["|", "[x] ", "c"]);
+    forward(&mut e);
+    assert_eq!(numbers(&e), [2, 3]);
+}
+
+#[test]
 fn delete_takes_what_follows() {
     check(&["买|牛奶"], forward, &["买|奶"]);
     check(&["[x] a|", "- b"], forward, &["[x] a|b"]);

@@ -41,7 +41,10 @@ pub fn markdown(lines: &[Line], folder: &str) -> Markdown {
                 Style::Body => (Block::Body, escape(&w.text)),
             },
         };
+        let text = text.trim_end();
         match (before, block) {
+            // Right under a paragraph, an empty item would be the line that makes it a heading.
+            (Block::Body | Block::Picture, Block::List) if text == "-" => out.text.push('\n'),
             // Two spaces: the next line of the same paragraph begins on a line of its own.
             (Block::Body, Block::Body) => out.text.insert_str(out.text.len() - 1, "  "),
             // Without an empty line these would be read as one paragraph, or as a part of the list.
@@ -51,7 +54,7 @@ pub fn markdown(lines: &[Line], folder: &str) -> Markdown {
             }
             _ => {}
         }
-        out.text.push_str(text.trim_end());
+        out.text.push_str(text);
         out.text.push('\n');
         before = block;
     }

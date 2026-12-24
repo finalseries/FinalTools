@@ -751,8 +751,8 @@ impl Editor {
 
     /// Takes out what is between two places and puts the caret there.
     ///
-    /// Two lines of words become one: the first one, or the last one when nothing is left of the first, so that a line
-    /// whose words are all still there keeps its id, its style and its tick. A picture is not joined to anything.
+    /// Two lines of words become one: the first one, or the last one when nothing is left of the first and the last is
+    /// not all gone too. So a line that lost nothing keeps its id, its style and its tick. A picture is not joined to anything.
     /// When nothing is left of any line, `replace` leaves an empty one there, so that what is put in its place does not
     /// run into the next line.
     fn cut_out(&mut self, out: &mut Vec<Change>, from: Pos, to: Pos, replace: bool) {
@@ -772,7 +772,7 @@ impl Editor {
         }
         if let (Some(head), Some(tail)) = (first.words(), last.words()) {
             let (head_end, tail) = (head.text.len(), tail.text[to.at..].to_owned());
-            if from.at == 0 && !tail.is_empty() {
+            if from.at == 0 && (to.at == 0 || !tail.is_empty()) {
                 self.change_text(out, to.line, 0, to.at, "");
                 self.change_lines(out, from.line, to.line, Vec::new());
             } else {

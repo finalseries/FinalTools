@@ -6,9 +6,9 @@
 
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::library::Folder;
+use crate::library::{Folder, Library};
 use crate::note::{Body, FolderId, Head, Line, LineId, Mark, NoteId, Picture, Style, Words};
 
 pub const VERSION: u32 = 1;
@@ -33,10 +33,13 @@ struct Stored<T> {
 #[serde(deny_unknown_fields)]
 struct StoredNote<L> {
     id: NoteId,
+    // Without this, a field that is missing would be read as none.
+    #[serde(deserialize_with = "Option::deserialize")]
     folder: Option<FolderId>,
     pinned: bool,
     created: u64,
     modified: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
     trashed: Option<u64>,
     lines: L,
 }
@@ -59,10 +62,19 @@ struct LineOut<'a> {
 #[serde(deny_unknown_fields)]
 struct LineIn {
     id: LineId,
+    #[serde(default, deserialize_with = "some")]
     style: Option<Style>,
+    #[serde(default, deserialize_with = "some")]
     done: Option<bool>,
+    #[serde(default, deserialize_with = "some")]
     text: Option<String>,
+    #[serde(default, deserialize_with = "some")]
     picture: Option<Picture>,
+}
+
+/// A field that can be left out but is never null.
+fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -133,18 +145,17 @@ pub fn write_folders(folders: &[Folder]) -> String {
     )
 }
 
+/// Only folders that could have been made one after the other are read: no name or id twice, no name that is not
+/// allowed (REQ-1125).
 pub fn read_folders(text: &str) -> Result<Vec<Folder>, ReadError> {
-    let folders: Vec<StoredFolder> = read(text)?;
-    if !unique(folders.iter().map(|f| f.id)) {
-        return Err(ReadError::Damaged);
+    let mut library = Library::default();
+    for StoredFolder { id, name } in read::<Vec<StoredFolder>>(text)? {
+        let made = library.create_folder(id, &name);
+        if made.is_err() || name.trim() != name {
+            return Err(ReadError::Damaged);
+        }
     }
-    Ok(folders
-        .into_iter()
-        .map(|f| Folder {
-            id: f.id,
-            name: f.name,
-        })
-        .collect())
+    Ok(library.folders().to_vec())
 }
 
 fn write<T: Serialize>(data: T) -> String {

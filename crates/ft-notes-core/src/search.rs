@@ -28,14 +28,16 @@ impl Query {
     }
 }
 
-/// Lower case, and the full-width forms of ASCII and the ideographic space as ASCII. A line break is a space.
+/// One form for all the letter cases of a character, and the full-width forms of ASCII and the ideographic space as
+/// ASCII. A line break is a space. Upper case comes first because some letters have two lower-case forms, such as `σ`
+/// and `ς`.
 fn fold(c: char) -> impl Iterator<Item = char> {
     let narrow = match c {
         '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
         '\u{3000}' | '\r' | '\n' => ' ',
         _ => c,
     };
-    narrow.to_lowercase()
+    narrow.to_uppercase().flat_map(char::to_lowercase)
 }
 
 /// What a search looks through, made once for each version of a note.
@@ -48,7 +50,7 @@ pub struct Index {
 struct Name {
     flat: String,
     head: IndexedName,
-    /// Letters, digits and Han characters in the head: what readings and initials go by.
+    /// Words and Han characters in the head: what initials and readings go by.
     units: usize,
     /// The name, when the head is only its beginning.
     long: Option<Box<str>>,
@@ -63,7 +65,7 @@ impl Name {
             units: head
                 .chars
                 .iter()
-                .filter(|c| c.is_word() || c.is_han())
+                .filter(|c| c.word_start || c.is_han())
                 .count(),
             head,
             long: end.map(|_| name.into()),
@@ -120,10 +122,8 @@ pub fn marks(lines: &[Line], q: &Query, m: &mut Matcher) -> Vec<Found> {
                 .map(move |range| Found { line, range })
         })
         .collect();
-    // The name can match in ways its characters do not show: by readings, by initials, or with spaces left out.
-    if let Some((line, name)) =
-        title_line(lines).filter(|(line, _)| found.iter().all(|f| f.line != *line))
-    {
+    // The name can match in more ways than the content does: with spaces left out, by readings or by initials.
+    if let Some((line, name)) = title_line(lines) {
         let whole = lines[line].words().map_or("", |w| &w.text);
         let shift = whole.len() - whole.trim_start().len();
         let mut ranges = find(name, &q.name.key, true);
@@ -132,12 +132,19 @@ pub fn marks(lines: &[Line], q: &Query, m: &mut Matcher) -> Vec<Found> {
             let hit = Name::new(name).match_start(&q.name, m);
             ranges = hit.map_or_else(Vec::new, |hit| char_ranges(name, &hit.highlights));
         }
-        let named = ranges.into_iter().map(|r| Found {
+        found.extend(ranges.into_iter().map(|r| Found {
             line,
             range: r.start + shift..r.end + shift,
+        }));
+        found.sort_by_key(|f| (f.line, f.range.start));
+        // What was found both ways is marked once.
+        found.dedup_by(|next, last| {
+            let same = next.line == last.line && next.range.start < last.range.end;
+            if same {
+                last.range.end = last.range.end.max(next.range.end);
+            }
+            same
         });
-        let at = found.partition_point(|f| f.line < line);
-        found.splice(at..at, named);
     }
     found
 }

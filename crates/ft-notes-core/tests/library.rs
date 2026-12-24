@@ -4,7 +4,7 @@ mod common;
 
 use common::lines;
 use ft_notes_core::file::{read_folders, read_note, write_folders, write_note, ReadError};
-use ft_notes_core::library::{days_left, Folder, Library, NameError, Place};
+use ft_notes_core::library::{days_left, Folder, FolderError, Library, Place};
 use ft_notes_core::note::{FolderId, Head, NoteId};
 
 const DAY: u64 = 86_400_000;
@@ -77,6 +77,10 @@ fn req_1126_a_note_is_in_one_folder() {
     assert_eq!(l.move_to(&[note(1)], None), [note(1)]);
     assert_eq!(list(&l, Place::Unfiled), [1]);
     assert_eq!(l.move_to(&[note(1)], Some(folder(9))), [], "no such folder");
+    // The same note again is not a second one.
+    l.add(head(1, Some(folder(1)), 11));
+    assert_eq!(list(&l, Place::All), [4, 3, 2, 1]);
+    l.add(head(1, None, 10));
     // A note whose folder was lost is not lost with it.
     l.add(head(5, Some(folder(9)), 5));
     assert_eq!(list(&l, Place::Unfiled), [1, 5]);
@@ -86,12 +90,15 @@ fn req_1126_a_note_is_in_one_folder() {
 fn req_1125_folder_names() {
     let mut l = library();
     for name in ["", " \u{3000}"] {
-        assert_eq!(l.create_folder(folder(3), name), Err(NameError::Empty));
+        assert_eq!(
+            l.create_folder(folder(3), name),
+            Err(FolderError::EmptyName)
+        );
     }
     for name in ["工作", " HOME ", "全部笔记", "未分类", "最近删除"] {
         assert_eq!(
             l.create_folder(folder(3), name),
-            Err(NameError::Taken),
+            Err(FolderError::NameTaken),
             "{name}"
         );
     }
@@ -100,7 +107,14 @@ fn req_1125_folder_names() {
         Ok(()),
         "its own name in other letters"
     );
-    assert_eq!(l.rename_folder(folder(2), "工作"), Err(NameError::Taken));
+    assert_eq!(
+        l.rename_folder(folder(2), "工作"),
+        Err(FolderError::NameTaken)
+    );
+    assert_eq!(
+        l.create_folder(folder(1), "旅行"),
+        Err(FolderError::IdTaken)
+    );
     l.create_folder(folder(3), "旅行").unwrap();
     let names = |l: &Library| {
         l.folders()
@@ -232,20 +246,39 @@ fn safe_1102_and_1103_a_file_that_is_not_understood_whole_is_refused() {
     }
     let none = write_note(&head(1, None, 7), &[]);
     assert_eq!(read_note(&none).err(), damaged, "a note has a line");
-    let twice = [
-        Folder {
-            id: folder(1),
-            name: "a".into(),
-        },
-        Folder {
-            id: folder(1),
-            name: "b".into(),
-        },
-    ];
+    // Every field that is always written has to be there, and none is null that never is.
+    assert_eq!(bad(r#""folder":null,"#, ""), damaged);
+    assert_eq!(bad(r#""trashed":null,"#, ""), damaged);
+    assert_eq!(bad(r#""pinned":false,"#, ""), damaged);
     assert_eq!(
-        read_folders(&write_folders(&twice)),
-        Err(ReadError::Damaged)
+        bad(r#""text":"b""#, r#""text":"b","picture":null"#),
+        damaged
     );
+}
+
+#[test]
+fn folders_that_could_not_have_been_made_are_refused() {
+    let read = |folders: &[(u8, &str)]| {
+        let made = |(id, name): &(u8, &str)| Folder {
+            id: folder(*id),
+            name: (*name).to_owned(),
+        };
+        read_folders(&write_folders(
+            &folders.iter().map(made).collect::<Vec<_>>(),
+        ))
+        .map(|f| f.len())
+    };
+    assert_eq!(read(&[(1, "Home"), (2, "工作")]), Ok(2));
+    assert_eq!(read(&[]), Ok(0));
+    for folders in [
+        [(1, "a"), (1, "b")],
+        [(1, "Home"), (2, "HOME")],
+        [(1, "a"), (2, "")],
+        [(1, "a"), (2, " b")],
+        [(1, "a"), (2, "未分类")],
+    ] {
+        assert_eq!(read(&folders), Err(ReadError::Damaged), "{folders:?}");
+    }
 }
 
 #[test]

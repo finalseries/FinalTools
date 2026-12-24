@@ -97,6 +97,32 @@ fn pictures_and_empty_notes_match_nothing() {
     assert!(Query::parse(" \u{3000}\n").is_none());
 }
 
+#[test]
+fn a_name_is_marked_where_it_matches_first() {
+    assert_eq!(
+        found(&["Buy Milk buymilk"], "buymilk"),
+        some(&["0:Buy Milk", "0:buymilk"])
+    );
+    assert_eq!(
+        found(&["  a aa"], "aa"),
+        some(&["0:a aa"]),
+        "two that overlap are one"
+    );
+    assert_eq!(found(&["牛奶 牛奶"], "牛奶"), some(&["0:牛奶", "0:牛奶"]));
+}
+
+#[test]
+fn letters_with_more_than_two_forms() {
+    let note = &["x", "ΟΣ οσ ος"];
+    for query in ["ΟΣ", "οσ", "ος"] {
+        assert_eq!(found(note, query), some(&["1:ΟΣ", "1:οσ", "1:ος"]));
+    }
+    assert_eq!(
+        found(&["x", "Straße STRASSE"], "strasse"),
+        some(&["1:Straße", "1:STRASSE"])
+    );
+}
+
 /// Names longer than the part that is indexed for readings.
 #[test]
 fn long_names() {
@@ -114,6 +140,9 @@ fn long_names() {
         Some(202)
     );
     assert_eq!(found(&[&words], &"n".repeat(601)), None);
+    // One very long word is one initial.
+    let word = format!("B{} Milk", "u".repeat(127));
+    assert_eq!(found(&[&word], "bm"), some(&["0:B", "0:M"]));
     // Han and Latin together match only whole (01, REQ-46): the beginning of a long name is not the whole of it.
     let mixed = format!("牛奶a{}", "b".repeat(200));
     assert_eq!(found(&[&mixed], &format!("nna{}", "b".repeat(125))), None);

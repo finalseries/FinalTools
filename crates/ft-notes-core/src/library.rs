@@ -37,11 +37,13 @@ pub enum Place {
     Trash,
 }
 
-/// REQ-1125: why a folder cannot have a name.
+/// REQ-1125: why a folder cannot be made or renamed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NameError {
-    Empty,
-    Taken,
+pub enum FolderError {
+    EmptyName,
+    NameTaken,
+    /// There is a folder with this id: make another id.
+    IdTaken,
 }
 
 #[derive(Default)]
@@ -64,7 +66,9 @@ impl Library {
         self.heads.iter().find(|h| h.id == id)
     }
 
+    /// Adds a note, in place of the one with its id if there is one: that is one file.
     pub fn add(&mut self, head: Head) {
+        self.heads.retain(|h| h.id != head.id);
         self.heads.push(head);
     }
 
@@ -168,14 +172,17 @@ impl Library {
     // ---- Folders ----
 
     /// REQ-1125: a new folder, after the others.
-    pub fn create_folder(&mut self, id: FolderId, name: &str) -> Result<(), NameError> {
+    pub fn create_folder(&mut self, id: FolderId, name: &str) -> Result<(), FolderError> {
         let name = self.check_name(name, None)?;
+        if self.index(id).is_some() {
+            return Err(FolderError::IdTaken);
+        }
         self.folders.push(Folder { id, name });
         Ok(())
     }
 
     /// REQ-1125.
-    pub fn rename_folder(&mut self, id: FolderId, name: &str) -> Result<(), NameError> {
+    pub fn rename_folder(&mut self, id: FolderId, name: &str) -> Result<(), FolderError> {
         let name = self.check_name(name, Some(id))?;
         if let Some(at) = self.index(id) {
             self.folders[at].name = name;
@@ -204,10 +211,10 @@ impl Library {
     }
 
     /// The name without the white space around it, when a folder other than `own` can have it.
-    fn check_name(&self, name: &str, own: Option<FolderId>) -> Result<String, NameError> {
+    fn check_name(&self, name: &str, own: Option<FolderId>) -> Result<String, FolderError> {
         let name = name.trim();
         if name.is_empty() {
-            return Err(NameError::Empty);
+            return Err(FolderError::EmptyName);
         }
         let others = self
             .folders
@@ -220,7 +227,7 @@ impl Library {
             .chain(others)
             .any(|n| n.to_lowercase() == wanted)
         {
-            return Err(NameError::Taken);
+            return Err(FolderError::NameTaken);
         }
         Ok(name.to_owned())
     }
