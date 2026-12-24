@@ -1,6 +1,6 @@
 //! 08-plugins, a large panel: where the input window goes for one, from the launcher's own place.
 
-use ft_common::placement::{dragged, enlarged, place, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
+use ft_common::placement::{dragged, enlarged, launcher_left, place, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
 use ft_common::summon::SummonPosition;
 
 fn monitor(left: i32, width: i32, height: i32, dpi: u32) -> MonitorInfo {
@@ -32,6 +32,26 @@ fn it_stays_in_the_work_area_and_is_never_smaller() {
             assert!(large.width >= p.width && large.max_height >= p.max_height, "{i} {at:?} {large:?}");
             // It covers the launcher's place, which is where it comes from and goes back to.
             assert!(large.x <= p.x && large.x + large.width >= p.x + p.width, "{i} {at:?} {large:?}");
+        }
+    }
+}
+
+#[test]
+fn dragged_it_stays_where_it_was_let_go() {
+    let m = [monitor(0, 1920, 1080, 96), monitor(1920, 1366, 768, 144), monitor(3286, 700, 460, 96)];
+    let back = |x: i32, i: usize| enlarged(&dragged(LAUNCHER_SURFACE, PointPx { x, y: 100 }, i, &m), LARGE_PANEL_SURFACE, &m[i]);
+    for (i, m_i) in m.iter().enumerate() {
+        let last = m_i.work.right - back(m_i.work.left, i).width;
+        // The launcher was at the left edge, in the middle, at the right edge or on another monitor.
+        for was in [m_i.work.left, (m_i.work.left + m_i.work.right) / 2, m_i.work.right - 640, -5000, 9000] {
+            for left in (m_i.work.left - 50..m_i.work.right).step_by(7).chain([last - 1, last, last + 1]) {
+                let x = launcher_left(left, was, LAUNCHER_SURFACE, LARGE_PANEL_SURFACE, m_i);
+                assert_eq!(back(x, i).x, left.clamp(m_i.work.left, last), "{i} {was} {left}");
+            }
+        }
+        // Not moved, or only up and down: the launcher stays in its own place, at an edge too.
+        for x in m_i.work.left..=m_i.work.right - dragged(LAUNCHER_SURFACE, PointPx { x: 0, y: 0 }, i, &m).width {
+            assert_eq!(launcher_left(back(x, i).x, x, LAUNCHER_SURFACE, LARGE_PANEL_SURFACE, m_i), x);
         }
     }
 }

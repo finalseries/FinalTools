@@ -52,8 +52,6 @@ use gpui::{
     UniformListScrollHandle, Window,
 };
 
-use ft_common::placement::LARGE_PANEL_SURFACE;
-
 use crate::input_window::{InputEvent, InputHost, InputWindow, MARGIN};
 use crate::listing;
 use crate::picture::Picture;
@@ -122,8 +120,8 @@ pub struct PanelScene {
     pub pictures: Vec<(ui::Picture, Picture)>,
     /// The plug-in's last notice, shown under the tree.
     pub notice: Option<Notice>,
-    /// The window has the room of [`LARGE_PANEL_SURFACE`] for it.
-    pub large: bool,
+    /// A large panel: how high it may be under the input row, in logical units, where the window is.
+    pub room: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,12 +164,9 @@ fn list_rows(scene: &PanelScene) -> usize {
             kind => usize::from(matches!(kind, Kind::List { .. })),
         }
     }
-    if !scene.large || lists(&scene.tree.root) != 1 {
-        return LIST_ROWS;
-    }
-    let room = (LARGE_PANEL_SURFACE.max_lines * LARGE_PANEL_SURFACE.line_height_dip) as f32;
-    let left = room - (height_with(scene, 1) - ROW_HEIGHT);
-    ((left / ROW_HEIGHT) as usize).max(LIST_ROWS)
+    let Some(room) = scene.room.filter(|_| lists(&scene.tree.root) == 1) else { return LIST_ROWS };
+    let most = (room / ROW_HEIGHT) as usize;
+    (LIST_ROWS..=most).rev().find(|rows| height_with(scene, *rows) <= room).unwrap_or(LIST_ROWS)
 }
 
 fn has_select(node: &Node) -> bool {
@@ -1924,7 +1919,7 @@ mod tests {
 
     #[test]
     fn the_wanted_height_adds_the_column_and_takes_the_tallest_of_a_row() {
-        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, large: false };
+        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, room: None };
         let one = scene(node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }));
         assert_eq!(wanted_height(&one), 2.0 * PAD + BUTTON_HEIGHT);
         let column = scene(node("c", Kind::Column { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }), node("d", Kind::Divider)] }));
@@ -1935,16 +1930,24 @@ mod tests {
         let list = scene(node("l", Kind::List { rows }));
         assert_eq!(wanted_height(&list), 2.0 * PAD + LIST_ROWS as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER, "a long list scrolls");
         // In a large panel it has the room there is, and no more than its rows.
-        let large = PanelScene { large: true, ..list.clone() };
+        let room = 528.0;
+        let large = PanelScene { room: Some(room), ..list.clone() };
         assert_eq!(wanted_height(&large), 2.0 * PAD + 11.0 * ROW_HEIGHT + 2.0 * LIST_BORDER);
-        let room = (LARGE_PANEL_SURFACE.max_lines * LARGE_PANEL_SURFACE.line_height_dip) as f32;
-        let beside = |root: &Node, more: Vec<Node>| PanelScene { large: true, ..scene(node("all", Kind::Column { children: [vec![root.clone()], more].concat() })) };
+        let beside = |root: &Node, more: Vec<Node>| PanelScene { room: Some(room), ..scene(node("all", Kind::Column { children: [vec![root.clone()], more].concat() })) };
         let button = node("b", Kind::Button { label: "x".into(), enabled: true, strong: false });
         let less = beside(&list.tree.root, vec![button]);
         assert!(wanted_height(&less) <= room && list_rows(&less) == 10, "{}", wanted_height(&less));
         let mut other = list.tree.root.clone();
         other.id = "other".into();
         assert_eq!(list_rows(&beside(&list.tree.root, vec![other])), LIST_ROWS, "two share the panel as they did");
+        // Near the end of the work area there is less, and never less than any panel has.
+        for (room, rows) in [(352.0, 7), (300.0, 6), (100.0, 6)] {
+            assert_eq!(list_rows(&PanelScene { room: Some(room), ..list.clone() }), rows, "{room}");
+        }
+        // What stands beside the list takes nothing from its height.
+        let area = node("a", Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 10 });
+        let row = scene(node("r", Kind::Row { children: vec![list.tree.root.clone(), area] }));
+        assert_eq!(list_rows(&PanelScene { room: Some(room), ..row }), 11);
         let mut with_notice = scene(node("t", Kind::Text { text: "a\nb".into(), style: TextStyle::Hint }));
         with_notice.notice = Some(Notice { text: "x".into(), level: Level::Info });
         assert_eq!(wanted_height(&with_notice), 2.0 * PAD + 2.0 * SMALL_LINE + NOTICE_HEIGHT);
@@ -1952,7 +1955,7 @@ mod tests {
 
     #[test]
     fn a_panel_with_a_menu_has_room_for_it() {
-        let scene = |children| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, large: false };
+        let scene = |children| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, room: None };
         let action = |id: &str| ui::Action { id: id.into(), label: String::new(), shortcut: String::new(), enabled: true, danger: false };
         let bar = |n: usize| node("do", Kind::Actions { actions: (0..n).map(|i| action(&i.to_string())).collect() });
         let button = || node("b", Kind::Button { label: "x".into(), enabled: true, strong: false });

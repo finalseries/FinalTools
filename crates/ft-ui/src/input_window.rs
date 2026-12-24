@@ -1125,7 +1125,7 @@ mod tests {
                 hint: None,
                 shown: Shown::default(),
                 covered,
-                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, large: false }),
+                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: None }),
             }
         }
 

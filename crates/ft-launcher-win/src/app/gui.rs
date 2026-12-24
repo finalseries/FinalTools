@@ -943,9 +943,13 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let _ = GetWindowRect(hwnd, &mut rc);
             }
             refresh_monitors();
-            if let Some((monitor, aside)) = with(|a| (a.monitors.of_window(hwnd), left_of_launcher(a))) {
+            let at = with(|a| {
+                let monitor = a.monitors.of_window(hwnd);
+                (monitor, dragged_left(a, monitor, rc.left))
+            });
+            if let Some((monitor, x)) = at {
                 // The place that is remembered is the launcher's, also when a large panel was dragged.
-                dispatch(Event::DragEnded { top_left: PointPx { x: rc.left + aside, y: rc.top }, monitor });
+                dispatch(Event::DragEnded { top_left: PointPx { x, y: rc.top }, monitor });
             }
             Some(r)
         }

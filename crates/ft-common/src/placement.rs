@@ -145,6 +145,20 @@ pub fn enlarged(p: &Placement, to: SurfaceSpec, m: &MonitorInfo) -> Placement {
     Placement { surface: to, x, width, max_height, max_lines, ..*p }
 }
 
+/// The left edge of the launcher's place on `m` when the window, enlarged from `from` to `to`, was let go with its own at `left`:
+/// the place [`enlarged`] comes to `left` from. At an edge of the work area several do; then it is the one next to `was`, where
+/// the launcher was before, so a window that was not moved leaves it there.
+pub fn launcher_left(left: i32, was: i32, from: SurfaceSpec, to: SurfaceSpec, m: &MonitorInfo) -> i32 {
+    let width = size_on(from, m).0;
+    let large = size_on(to, m).0.max(width);
+    let aside = (large - width) / 2;
+    let (first, last) = (m.work.left, m.work.right - large);
+    let only = first >= last;
+    let least = if only || left <= first { first } else { left.min(last) + aside };
+    let most = if only || left >= last { m.work.right - width } else { left.max(first) + aside };
+    was.clamp(least, most)
+}
+
 pub fn primary_index(monitors: &[MonitorInfo]) -> usize {
     monitors.iter().position(|m| m.primary).unwrap_or(0)
 }

@@ -67,7 +67,8 @@ and the panel scrolls for whatever wraps longer than the estimate.
 **Large panels.** A plug-in whose manifest says `large` gets a window 800 units wide and up to 12 lines of 44 units high under the
 input row (`LARGE_PANEL_SURFACE`), from the moment it opens until its panel closes or a confirm step covers it. The window grows to both sides of the
 launcher's place and down, within the work area, so the input row stays at its height on the screen (`placement::enlarged`); the place that is
-remembered is always the launcher's. When the tree has one list, the list shows as many rows as everything else leaves room for, at least six.
+remembered is always the launcher's, for a dragged one the place it comes to where it was let go from (`placement::launcher_left`). When the tree has one list, the list shows as many rows as everything else leaves room
+for where the window is, at least six.
 
 ## 3. Keyboard and focus
 
